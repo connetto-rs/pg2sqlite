@@ -11,10 +11,14 @@ mod case_fold;
 mod helper_function;
 mod jsonb;
 pub mod statement_refusals;
+mod temporal;
 mod typmod;
 pub mod write_guard;
 
 pub use case_fold::CaseFoldFunctions;
 pub use helper_function::HelperFunction;
 pub use jsonb::JsonbFunctions;
-pub use typmod::{RoundingError, TypmodRounding};
+pub use temporal::{
+    TemporalArgument, TemporalError, TemporalFunction, TemporalFunctions, TemporalKind,
+    TemporalValue, extract_scale,
+};
