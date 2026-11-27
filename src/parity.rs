@@ -42,7 +42,9 @@ use diesel::{
     sql_types::{Binary, Bool, Nullable, Text},
     sqlite::{Sqlite, SqliteFunctionBehavior, SqliteType, SqliteValue},
 };
-use pg2sqlite_runtime::statement_refusals::Authorizer;
+use pg2sqlite_runtime::{
+    ExecutionGroup, JiffUtcProvider, ManagedConnection, statement_refusals::Authorizer,
+};
 use sql_traits::{
     errors::DeploymentError,
     parity::{Answer, Case, EngineAnswer, Table, identifier, text_of},
@@ -54,7 +56,11 @@ use sqlparser::ast::{Ident, ObjectName, Statement, TableObject, TriggerPeriod};
 use crate::{
     impls::translator_impls::view_writes::{output_names, resolve_view},
     prelude::*,
+    script::{FreshFiles, OpenError},
 };
+
+/// The managed connection a replica runs on.
+type ReplicaConnection = ManagedConnection<JiffUtcProvider>;
 
 /// One caller, row and statement to answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -372,7 +378,7 @@ impl ToSql<Text, Sqlite> for Stored {
 /// pg2sqlite's own conversion turns the case's text into the stored form, so
 /// the replica runs it once per setting.
 fn stored_settings(
-    connection: &mut SqliteConnection,
+    connection: &mut ReplicaConnection,
     owner: &Pg2SqliteOptions,
     settings: &BTreeMap<String, String>,
     role: &str,
@@ -423,7 +429,7 @@ struct KeyRow {
 }
 
 struct Replica {
-    connection: SqliteConnection,
+    connection: ReplicaConnection,
     session: Arc<Session>,
     schema: ParserDB,
     options: Pg2SqliteOptions,
@@ -463,7 +469,7 @@ impl Replica {
             .sql(&case.seed)
             .and_then(|seed| seed.translate_with_schema(&schema, owner))
             .map_err(failed)?;
-        let mut connection = SqliteConnection::establish(":memory:")
+        let mut connection = ReplicaConnection::establish(":memory:")
             .map_err(|source| ParityError::Connection { role: role.to_owned(), source })?;
         let callers = case
             .config
@@ -480,16 +486,20 @@ impl Replica {
         let database = |action: String| {
             move |source| ParityError::Database { role: role.to_owned(), action, source }
         };
-        register_functions(&mut connection, owner, &session)
+        let mut registration = connection
+            .registration()
+            .map_err(DieselError::from)
+            .map_err(database("Opening the registration".to_owned()))?;
+        register_functions(registration.sqlite(), owner, &session)
             .map_err(database("Registering the replica functions".to_owned()))?;
-        script
-            .register_functions(&mut connection)
-            .map_err(database("Registering the helper functions".to_owned()))?;
-        for statement in script.iter() {
-            connection
-                .batch_execute(&format!("{statement};"))
-                .map_err(database(format!("Applying {statement}")))?;
-        }
+        script.initialize_managed(&mut connection, FreshFiles::Both).map_err(|error| {
+            match error {
+                OpenError::Unavailable(source) => failed(source),
+                OpenError::Execution(source) => {
+                    database("Initializing the script".to_owned())(source.into())
+                }
+            }
+        })?;
         session.exempt.store(true, Ordering::Relaxed);
         for mut statement in seed.into_vec() {
             if let Statement::Insert(insert) = &mut statement {
@@ -516,9 +526,15 @@ impl Replica {
         session.exempt.store(false, Ordering::Relaxed);
         let untraced = track_changes(&mut connection, &case.config.tables, &schema, &manifest)
             .map_err(database("Tracking the changed rows".to_owned()))?;
-        let authorizer = Authorizer::load(&mut connection)
-            .map_err(database("Reading the recorded refusals".to_owned()))?;
-        authorizer.install(&mut connection);
+        let authorizer = {
+            let mut registration = connection.registration().map_err(|error| {
+                database("Reading the recorded refusals".to_owned())(error.into())
+            })?;
+            let authorizer = Authorizer::load(registration.sqlite())
+                .map_err(database("Reading the recorded refusals".to_owned()))?;
+            authorizer.install(registration.sqlite());
+            authorizer
+        };
         Ok(Prepared::Ready(Self {
             connection,
             session,
@@ -547,13 +563,13 @@ impl Replica {
         let reads = matches!(source.statements(), [Statement::Query(_)]);
         let translated = match source.translate_with_schema(&self.schema, &self.options) {
             Ok(script) => {
-                match script.register_functions(&mut self.connection) {
+                match script.register_managed(&mut self.connection) {
                     Ok(()) => script.into_vec(),
                     Err(source) => {
                         return Err(ParityError::Database {
                             role: self.options.get_acting_role().unwrap_or_default().to_owned(),
                             action: format!("Registering the helper functions of {statement}"),
-                            source,
+                            source: source.into(),
                         });
                     }
                 }
@@ -590,8 +606,8 @@ impl Replica {
         }
     }
 
-    /// Run the translated write in a savepoint that is rolled back, collecting
-    /// the keys of the rows of `table` it wrote.
+    /// Run the translated write as one statement in a savepoint that is
+    /// rolled back, collecting the keys of the rows of `table` it wrote.
     fn write(&mut self, table: &Table, translated: &[Statement]) -> Result<Measured, ParityError> {
         let Self { connection, options, untraced, authorizer, .. } = self;
         let role = options.get_acting_role().unwrap_or_default();
@@ -601,23 +617,23 @@ impl Replica {
         };
         connection.batch_execute("SAVEPOINT probe").map_err(database("Opening a savepoint"))?;
         let measured = (|| {
-            for statement in translated {
-                // The case's write is runtime fixture data, as pg2sqlite
-                // translated it.
-                if let Err(error) = connection.batch_execute(&format!("{statement};")) {
-                    let refusal = authorizer.refusal(&error);
-                    let message = match (&refusal, &error) {
-                        (Some(message), _) => Some(message.as_str()),
-                        (None, DieselError::DatabaseError(_, information)) => {
-                            Some(information.message())
-                        }
-                        (None, _) => None,
-                    };
-                    if let Some(refusal) = message.and_then(postgres_error) {
-                        return Measured::Rejected(refusal.sqlstate().to_string());
+            // The case's write is runtime fixture data, as pg2sqlite
+            // translated it.
+            let group: ExecutionGroup<_> = ExecutionGroup::statements(translated);
+            if let Err(error) = connection.execute_group(group) {
+                let error = DieselError::from(error);
+                let refusal = authorizer.refusal(&error);
+                let message = match (&refusal, &error) {
+                    (Some(message), _) => Some(message.as_str()),
+                    (None, DieselError::DatabaseError(_, information)) => {
+                        Some(information.message())
                     }
-                    return Measured::Failed(error.to_string());
+                    (None, _) => None,
+                };
+                if let Some(refusal) = message.and_then(postgres_error) {
+                    return Measured::Rejected(refusal.sqlstate().to_string());
                 }
+                return Measured::Failed(error.to_string());
             }
             match probe_changes::table
                 .filter(probe_changes::logical.eq(&table.name))
@@ -794,7 +810,7 @@ fn landing<'m, 'n>(
 /// view's key. Answers why each measured view whose key reaches no column of
 /// the table a write through it lands on goes unwatched.
 fn track_changes(
-    connection: &mut SqliteConnection,
+    connection: &mut ReplicaConnection,
     tables: &[Table],
     schema: &ParserDB,
     manifest: &[TableManifestEntry],

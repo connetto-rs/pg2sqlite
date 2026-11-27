@@ -5,7 +5,7 @@
 //! replica runs no trigger it leaves to the server, so such a constraint
 //! leaves the replica with the trigger and is reported.
 
-use diesel::{QueryResult, RunQueryDsl, SqliteConnection, prelude::*};
+use diesel::{QueryResult, RunQueryDsl, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, TranslationWarning};
 
 use crate::helpers;
@@ -167,7 +167,7 @@ END";
     }
 }
 
-fn insert(connection: &mut SqliteConnection, note: Option<&str>) -> QueryResult<usize> {
+fn insert(connection: &mut helpers::Replica, note: Option<&str>) -> QueryResult<usize> {
     diesel::insert_into(children::table)
         .values((
             children::id.eq(1),
