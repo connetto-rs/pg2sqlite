@@ -437,10 +437,15 @@ fn final_triggers(schema: &ParserDB, sources: &[&Statement]) -> Vec<CreateTrigge
             Statement::DropTrigger(drop) => {
                 triggers.retain(|kept| {
                     !same(&kept.name, &drop.trigger_name)
-                        || drop.table_name.as_ref().is_some_and(|table| !same(&kept.table_name, table))
+                        || drop
+                            .table_name
+                            .as_ref()
+                            .is_some_and(|table| !same(&kept.table_name, table))
                 });
             }
-            Statement::Drop { object_type: ObjectType::Table | ObjectType::View, names, .. } => {
+            Statement::Drop {
+                object_type: ObjectType::Table | ObjectType::View, names, ..
+            } => {
                 triggers.retain(|kept| !names.iter().any(|name| same(&kept.table_name, name)));
             }
             Statement::AlterTable(alter) => {

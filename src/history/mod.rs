@@ -311,7 +311,8 @@ fn replay_fresh(
     file: Files,
     placed: &mut Placed,
 ) -> Forms<Statement> {
-    let mut schema = ReplaySchema::new(final_schema, file | Files::CONNECTION, &placed.homes, None)?;
+    let mut schema =
+        ReplaySchema::new(final_schema, file | Files::CONNECTION, &placed.homes, None)?;
     let mut forms = Vec::with_capacity(units.len());
     for (index, unit) in units.iter().enumerate() {
         let owned = placed.unit_files[index].contains(file);

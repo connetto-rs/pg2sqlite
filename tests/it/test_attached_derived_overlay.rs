@@ -627,7 +627,11 @@ fn a_dropped_last_read_policy_hides_every_row_after_a_migration() {
         &options,
         |alice| {
             diesel::insert_into(documents::table)
-                .values((documents::id.eq(1), documents::title.eq("seed"), documents::body.eq("seed")))
+                .values((
+                    documents::id.eq(1),
+                    documents::title.eq("seed"),
+                    documents::body.eq("seed"),
+                ))
                 .execute(alice)
                 .expect("seed documents");
         },

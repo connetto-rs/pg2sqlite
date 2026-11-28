@@ -1004,7 +1004,8 @@ fn a_renamed_column_under_an_earlier_view_reaches_a_new_connection() {
         "ALTER TABLE items RENAME COLUMN id TO item_id;",
         "INSERT INTO items (item_id) VALUES (1)",
     );
-    let ids: Vec<i32> = item_view::table.select(item_view::id).load(&mut bob).expect("read the view");
+    let ids: Vec<i32> =
+        item_view::table.select(item_view::id).load(&mut bob).expect("read the view");
     assert_eq!(ids, [1]);
 }
 
