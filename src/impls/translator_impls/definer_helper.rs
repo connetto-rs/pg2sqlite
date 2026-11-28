@@ -47,6 +47,7 @@ use crate::{
         privileges::{RoleTable, has_backing_table},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
+            table_function_factor,
         },
         session_variable,
         shared_helpers::leaf_factors,
@@ -552,6 +553,8 @@ const PREVIOUS: &str = "previous";
 const CALLED: &str = "called";
 /// The one column of a list of labels.
 const LABEL: &str = "label";
+/// The alias of the rows a set of rows the request carries unpacks to.
+const REQUEST_ROWS: &str = "request_rows";
 
 /// Writes a helper's set as a PostgreSQL query over the tables its arms read,
 /// under their declared names so the translation resolves their columns.
@@ -1383,12 +1386,16 @@ fn time_bounds<'r>(
     })
 }
 
-/// The arm's column compared with the value or the set the request carries,
-/// read as the body reads it.
+/// The arm's columns compared with the value, the set or the set of rows the
+/// request carries, read as the body reads it.
 fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
     let name = comparison.setting().name();
     let read = |empty_is_null| setting_read(name, comparison.raises_when_unset(), empty_is_null);
-    let column = qualified(ARM, declared_column_ident(comparison.column()));
+    let column = row(comparison
+        .columns()
+        .iter()
+        .map(|column| qualified(ARM, declared_column_ident(column)))
+        .collect());
     match comparison.value() {
         SettingValue::Caller(declared)
         | SettingValue::Principal { identity: declared, .. }
@@ -1430,6 +1437,37 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
                 None,
             );
             in_query(column, single_expr_query(cast(elements, element.clone()), Vec::new(), None))
+        }
+        SettingValue::RowSet { fields } => {
+            let field = |name: &str| Ident::with_quote('"', name);
+            let definitions = fields
+                .iter()
+                .map(|declared| {
+                    TableAliasColumnDef {
+                        name: field(&declared.name),
+                        data_type: Some(declared.data_type.clone()),
+                    }
+                })
+                .collect();
+            let rows = table_function_factor(
+                "jsonb_to_recordset",
+                vec![cast(read(comparison.excludes_unset()), DataType::JSONB)],
+                Some(TableAlias {
+                    explicit: true,
+                    name: Ident::new(REQUEST_ROWS),
+                    columns: definitions,
+                    at: None,
+                }),
+                false,
+            );
+            let projection = fields
+                .iter()
+                .map(|declared| {
+                    SelectItem::UnnamedExpr(qualified(REQUEST_ROWS, field(&declared.name)))
+                })
+                .collect();
+            let select = make_simple_select(projection, from_relation(rows), None);
+            in_query(column, make_query(None, SetExpr::Select(Box::new(select))))
         }
     }
 }

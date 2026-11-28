@@ -1380,7 +1380,7 @@ pub(crate) fn guarded_json_write(
 /// statement on a path that does not start with `$`, quoting the path as
 /// `bad JSON path: '<message>'`. A `CASE` evaluates only the branch it takes,
 /// so the error fires only for the rows PostgreSQL refuses.
-fn raised_error(message: &str) -> Expr {
+pub(crate) fn raised_error(message: &str) -> Expr {
     simple_function_expr("json_extract", vec![string_literal("{}"), string_literal(message)], None)
 }
 
