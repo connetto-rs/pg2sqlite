@@ -5,7 +5,9 @@
 use pg2sqlite::prelude::{
     Error, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
-use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, SettingValue};
+use sql_traits::structs::{
+    Deployment, JsonField, RowField, SessionSetting, SetPacking, SettingValue,
+};
 use sqlparser::ast::DataType;
 
 use crate::helpers::deployment::{caller, delimited, set};
@@ -26,6 +28,16 @@ fn deployment() -> Deployment {
             set("app.teams", "integer", SetPacking::Delimited(",".into())),
             set("app.prices", "numeric(10,2)", SetPacking::Delimited(",".into())),
             set("app.ids", "uuid", SetPacking::JsonArray),
+            SessionSetting::value(
+                "app.links",
+                SettingValue::RowSet {
+                    fields: vec![
+                        RowField { name: "namespace_id".into(), data_type: DataType::Uuid },
+                        RowField { name: "id".into(), data_type: DataType::Uuid },
+                    ],
+                },
+            )
+            .expect("a custom setting name"),
             SessionSetting::json(
                 "request.jwt.claims",
                 [
@@ -69,6 +81,7 @@ fn mapped(options: Pg2SqliteOptions) -> Pg2SqliteOptions {
         "app.teams",
         "app.prices",
         "app.ids",
+        "app.links",
         "request.jwt.claims",
     ]
     .into_iter()
@@ -316,6 +329,59 @@ fn a_set_unpacked_another_way_than_declared_is_refused() {
         matches!(&split, Error::SessionVariablePackingDisagrees { declared, written, .. }
             if declared == "packed as a JSON array" && written == "joined by ','"),
         "{split}"
+    );
+}
+
+#[test]
+fn a_set_of_rows_read_other_than_declared_is_refused() {
+    let rows = |setting: &str, columns: &str| {
+        format!(
+            "SELECT id FROM t WHERE (id, id) IN (SELECT * FROM jsonb_to_recordset(current_setting('{setting}', true)::jsonb) AS r({columns}));"
+        )
+    };
+    let typed = refusal(&rows("app.links", "namespace_id text, id uuid"), &options());
+    assert!(
+        matches!(&typed, Error::SessionVariableTypeDisagrees { pattern, declared, written }
+            if pattern.contains("the field namespace_id") && declared == "UUID" && written == "TEXT"),
+        "{typed}"
+    );
+    let undeclared = refusal(&rows("app.links", "namespace_id uuid, kind uuid"), &options());
+    assert!(
+        matches!(&undeclared, Error::SessionJsonFieldNotDeclared { path, declared, .. }
+            if path == "kind" && declared == "namespace_id, id"),
+        "{undeclared}"
+    );
+    let one_value = refusal(
+        "SELECT id FROM t WHERE id = current_setting('app.links', true)::uuid;",
+        &options(),
+    );
+    assert!(
+        matches!(&one_value, Error::SessionVariableReadAsScalar { packing, .. }
+            if packing == "of rows packed as a JSON array of objects"),
+        "{one_value}"
+    );
+    let elements = refusal(
+        "SELECT id FROM t WHERE id IN (SELECT jsonb_array_elements_text(current_setting('app.links', true)::jsonb)::uuid);",
+        &options(),
+    );
+    assert!(
+        matches!(&elements, Error::SessionVariablePackingDisagrees { declared, written, .. }
+            if declared == "of rows packed as a JSON array of objects"
+                && written == "packed as a JSON array"),
+        "{elements}"
+    );
+    let set = refusal(&rows("app.ids", "namespace_id uuid, id uuid"), &options());
+    assert!(
+        matches!(&set, Error::SessionVariablePackingDisagrees { declared, written, .. }
+            if declared == "packed as a JSON array"
+                && written == "of rows packed as a JSON array of objects"),
+        "{set}"
+    );
+    let scalar = refusal(&rows("app.user_id", "namespace_id uuid, id uuid"), &options());
+    assert!(
+        matches!(&scalar, Error::SessionVariableReadAsSet { written, .. }
+            if written == "of rows packed as a JSON array of objects"),
+        "{scalar}"
     );
 }
 

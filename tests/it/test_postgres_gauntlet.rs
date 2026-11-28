@@ -51,6 +51,9 @@ mod parity_scalar_helpers;
 #[path = "gauntlet/parity_request_pairs.rs"]
 mod parity_request_pairs;
 
+#[path = "gauntlet/parity_row_set_setting.rs"]
+mod parity_row_set_setting;
+
 #[path = "gauntlet/parity_set_returning_helpers.rs"]
 mod parity_set_returning_helpers;
 

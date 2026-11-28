@@ -11,15 +11,16 @@ use core::fmt;
 
 use sql_traits::{
     structs::{
-        Deployment, JsonField, ParserDB, SessionSetting, SetPacking, SettingContent,
+        Deployment, JsonField, ParserDB, RowField, SessionSetting, SetPacking, SettingContent,
         SettingPresence, SettingValue,
     },
     traits::DatabaseLike,
 };
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, ObjectName, Query, SelectItem, SetExpr, Subscript,
-    TableFactor, TimezoneInfo, Value, ValueWithSpan,
+    FunctionArgumentList, FunctionArguments, Ident, InTarget, ObjectName, Query, Select,
+    SelectItem, SetExpr, Subscript, TableAlias, TableFactor, TableWithJoins, TimezoneInfo, Value,
+    ValueWithSpan, WildcardAdditionalOptions,
 };
 
 #[cfg(not(feature = "std"))]
@@ -27,8 +28,13 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        function_helpers::{simple_function_expr, single_quoted_literal, string_literal},
-        query_builder::{from_relation, single_expr_query, table_function_factor},
+        expr_helpers::case_when,
+        function_helpers::{
+            number_literal, simple_function_expr, single_quoted_literal, string_literal,
+        },
+        query_builder::{
+            from_relation, make_query, make_simple_select, single_expr_query, table_function_factor,
+        },
     },
     options::Pg2SqliteOptions,
     traits::SessionVariableMapping,
@@ -263,6 +269,12 @@ impl<'o> Setting<'o> {
                     packing: packing_description(packing),
                 })
             }
+            SettingContent::Value(SettingValue::RowSet { .. }) => {
+                Err(Error::SessionVariableReadAsScalar {
+                    pattern: self.pattern(),
+                    packing: ROWS_PACKING.to_string(),
+                })
+            }
             SettingContent::Json(fields) => Ok(OneValue::Document(fields)),
         }
     }
@@ -302,10 +314,38 @@ fn packed_set<'v>(
                 written: written.to_string(),
             })
         }
+        SettingValue::RowSet { .. } => {
+            Err(Error::SessionVariablePackingDisagrees {
+                pattern: pattern.to_string(),
+                declared: ROWS_PACKING.to_string(),
+                written: written.to_string(),
+            })
+        }
         SettingValue::Caller(_) | SettingValue::Principal { .. } | SettingValue::Scalar(_) => {
             Err(Error::SessionVariableReadAsSet {
                 pattern: pattern.to_string(),
                 written: written.to_string(),
+            })
+        }
+    }
+}
+
+/// The fields of `value` when it is a set of rows, refusing one value and a
+/// set of values.
+fn row_fields<'v>(pattern: &str, value: &'v SettingValue) -> Result<&'v [RowField], Error> {
+    match value {
+        SettingValue::RowSet { fields } => Ok(fields),
+        SettingValue::Set { packing, .. } => {
+            Err(Error::SessionVariablePackingDisagrees {
+                pattern: pattern.to_string(),
+                declared: packing_description(packing),
+                written: ROWS_PACKING.to_string(),
+            })
+        }
+        SettingValue::Caller(_) | SettingValue::Principal { .. } | SettingValue::Scalar(_) => {
+            Err(Error::SessionVariableReadAsSet {
+                pattern: pattern.to_string(),
+                written: ROWS_PACKING.to_string(),
             })
         }
     }
@@ -365,6 +405,8 @@ fn packing_description(packing: &SetPacking) -> String {
         SetPacking::JsonArray => "packed as a JSON array".to_string(),
     }
 }
+
+const ROWS_PACKING: &str = "of rows packed as a JSON array of objects";
 
 /// Refuses reading a JSON setting as a whole.
 fn whole_document(setting: Setting<'_>, fields: &[JsonField]) -> Error {
@@ -657,6 +699,12 @@ pub(crate) fn translate_json_read(
                 packing: packing_description(packing),
             });
         }
+        SettingValue::RowSet { .. } => {
+            return Err(Error::SessionVariableReadAsScalar {
+                pattern,
+                packing: ROWS_PACKING.to_string(),
+            });
+        }
     };
     if !read.text {
         return Err(Error::forward_refusal(format!(
@@ -758,7 +806,8 @@ pub(crate) fn paired_answer(
             | SettingValue::Principal { identity: declared, .. }
             | SettingValue::Scalar(declared),
         ) => stored_value(&setting.pattern(), declared, text, options),
-        SettingContent::Value(SettingValue::Set { .. }) | SettingContent::Json(_) => Ok(text),
+        SettingContent::Value(SettingValue::Set { .. } | SettingValue::RowSet { .. })
+        | SettingContent::Json(_) => Ok(text),
     }
 }
 
@@ -790,6 +839,20 @@ fn json_set_of<'o>(
     options: &'o Pg2SqliteOptions,
 ) -> Result<JsonSet<'o>, Error> {
     const WRITTEN: &str = "packed as a JSON array";
+    let (value, array, pattern) = json_document(root, steps, options)?;
+    let element =
+        packed_set(&pattern, value, |packing| matches!(packing, SetPacking::JsonArray), WRITTEN)?;
+    Ok(JsonSet { array, element, pattern })
+}
+
+/// The value a read of `root` down `steps` names, the setting's own or a
+/// field's, with the SQLite expression answering its JSON document and the
+/// read as messages name it.
+fn json_document<'o>(
+    root: &DocumentRoot,
+    steps: &[Step<'_>],
+    options: &'o Pg2SqliteOptions,
+) -> Result<(&'o SettingValue, Expr, String), Error> {
     let name = root.name.as_str();
     let setting = setting(name, options)?;
     let (path, text) = json_path(name, steps)?;
@@ -808,23 +871,16 @@ fn json_set_of<'o>(
     } else {
         setting.call()
     };
-    let (value, array) = if read.path.is_empty() {
-        match setting.declared.content() {
-            SettingContent::Value(value) => (value, document),
-            SettingContent::Json(fields) => return Err(whole_document(setting, fields)),
-        }
-    } else {
-        let field = declared_field(setting, &read.path)?;
-        let array = json_operator(
-            document,
-            BinaryOperator::Arrow,
-            &sqlite_json_path(&pattern, &read.path)?,
-        );
-        (field.value(), array)
-    };
-    let element =
-        packed_set(&pattern, value, |packing| matches!(packing, SetPacking::JsonArray), WRITTEN)?;
-    Ok(JsonSet { array, element, pattern })
+    if read.path.is_empty() {
+        return match setting.declared.content() {
+            SettingContent::Value(value) => Ok((value, document, pattern)),
+            SettingContent::Json(fields) => Err(whole_document(setting, fields)),
+        };
+    }
+    let field = declared_field(setting, &read.path)?;
+    let array =
+        json_operator(document, BinaryOperator::Arrow, &sqlite_json_path(&pattern, &read.path)?);
+    Ok((field.value(), array, pattern))
 }
 
 /// The set a membership subquery expands from a setting, and the element cast
@@ -854,21 +910,7 @@ fn sole_argument(args: &[FunctionArg]) -> Option<&Expr> {
 /// `SELECT jsonb_array_elements_text(d)[::T]` or
 /// `SELECT e[::T] FROM jsonb_array_elements_text(d) AS e`.
 fn set_subquery(query: &Query) -> Option<SetSubquery<'_>> {
-    if query.with.is_some()
-        || query.order_by.is_some()
-        || query.limit_clause.is_some()
-        || query.fetch.is_some()
-    {
-        return None;
-    }
-    let SetExpr::Select(select) = query.body.as_ref() else { return None };
-    if select.distinct.is_some()
-        || select.selection.is_some()
-        || select.having.is_some()
-        || !matches!(&select.group_by, sqlparser::ast::GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
-    {
-        return None;
-    }
+    let select = plain_select(query)?;
     let [item] = select.projection.as_slice() else { return None };
     let (SelectItem::UnnamedExpr(projected) | SelectItem::ExprWithAlias { expr: projected, .. }) =
         item
@@ -888,15 +930,9 @@ fn set_subquery(query: &Query) -> Option<SetSubquery<'_>> {
             }
             sole_argument(&list.args)?
         }
-        [from] if from.joins.is_empty() => {
-            let (name, args, alias) = match &from.relation {
-                TableFactor::Table { name, args: Some(args), alias, .. } => {
-                    (name, args.args.as_slice(), alias)
-                }
-                TableFactor::Function { name, args, alias, .. } => (name, args.as_slice(), alias),
-                _ => return None,
-            };
-            if !is_array_elements_text(name) || !names_the_element(element, alias.as_ref()) {
+        [from] => {
+            let (name, args, alias) = function_factor(from)?;
+            if !is_array_elements_text(name) || !names_the_element(element, alias) {
                 return None;
             }
             sole_argument(args)?
@@ -906,9 +942,109 @@ fn set_subquery(query: &Query) -> Option<SetSubquery<'_>> {
     Some(SetSubquery { document, cast })
 }
 
+/// The `SELECT` of `query` when it keeps, groups, orders and limits nothing.
+fn plain_select(query: &Query) -> Option<&Select> {
+    if query.with.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+    {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else { return None };
+    if select.distinct.is_some()
+        || select.selection.is_some()
+        || select.having.is_some()
+        || !matches!(&select.group_by, sqlparser::ast::GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
+    {
+        return None;
+    }
+    Some(select)
+}
+
+/// The name, arguments and alias of a call `from` reads alone, joining nothing.
+fn function_factor(
+    from: &TableWithJoins,
+) -> Option<(&ObjectName, &[FunctionArg], Option<&TableAlias>)> {
+    if !from.joins.is_empty() {
+        return None;
+    }
+    match &from.relation {
+        TableFactor::Table { name, args: Some(args), alias, .. } => {
+            Some((name, args.args.as_slice(), alias.as_ref()))
+        }
+        TableFactor::Function { name, args, alias, .. } => {
+            Some((name, args.as_slice(), alias.as_ref()))
+        }
+        _ => None,
+    }
+}
+
+/// The rows a membership subquery expands from a JSON document.
+struct RowsSubquery<'q> {
+    document: &'q Expr,
+    /// The key and the type of each column the alias defines.
+    definitions: Vec<(String, &'q DataType)>,
+    /// The position in `definitions` of each column the subquery answers.
+    projected: Vec<usize>,
+}
+
+/// The rows of a subquery written `SELECT * FROM jsonb_to_recordset(d) [AS]
+/// r(<key> <type>, ...)`, or naming the alias's columns in place of `*`.
+fn rows_subquery(query: &Query) -> Option<RowsSubquery<'_>> {
+    let select = plain_select(query)?;
+    let [from] = select.from.as_slice() else { return None };
+    let (name, args, alias) = function_factor(from)?;
+    let alias = alias?;
+    if function_name_lower(name) != "jsonb_to_recordset" {
+        return None;
+    }
+    let definitions = alias
+        .columns
+        .iter()
+        .map(|column| Some((folded(&column.name), column.data_type.as_ref()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let projected = match select.projection.as_slice() {
+        [SelectItem::Wildcard(options)] if *options == WildcardAdditionalOptions::default() => {
+            (0..definitions.len()).collect()
+        }
+        items => {
+            items
+                .iter()
+                .map(|item| {
+                    let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) =
+                        item
+                    else {
+                        return None;
+                    };
+                    let key = match expr {
+                        Expr::Identifier(column) => folded(column),
+                        Expr::CompoundIdentifier(parts) => {
+                            match parts.as_slice() {
+                                [relation, column] if folded(relation) == folded(&alias.name) => {
+                                    folded(column)
+                                }
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    };
+                    definitions.iter().position(|(defined, _)| *defined == key)
+                })
+                .collect::<Option<Vec<_>>>()?
+        }
+    };
+    Some(RowsSubquery { document: sole_argument(args)?, definitions, projected })
+}
+
+/// The name PostgreSQL reads `ident` as, folded to lower case unless quoted.
+fn folded(ident: &Ident) -> String {
+    if ident.quote_style.is_some() { ident.value.clone() } else { ident.value.to_ascii_lowercase() }
+}
+
 /// Whether `expr` names the element of a `FROM` expansion aliased `alias`:
 /// its column, or the alias, which PostgreSQL reads as the row's one value.
-fn names_the_element(expr: &Expr, alias: Option<&sqlparser::ast::TableAlias>) -> bool {
+fn names_the_element(expr: &Expr, alias: Option<&TableAlias>) -> bool {
     let column = alias
         .and_then(|alias| alias.columns.first())
         .map_or("value", |column| column.name.value.as_str());
@@ -928,8 +1064,8 @@ fn names_the_element(expr: &Expr, alias: Option<&sqlparser::ast::TableAlias>) ->
 }
 
 /// `x IN (SELECT <stored value> FROM json_each(<array>))` for a membership
-/// test over a set packed as a JSON array, or `None` when `query` expands no
-/// setting.
+/// test over a set packed as a JSON array, the same over the stored fields of
+/// each row for a set of rows, or `None` when `query` expands no setting.
 ///
 /// Both engines expand a NULL document into no row, so an unset setting is
 /// an empty set and needs no guard.
@@ -939,21 +1075,105 @@ pub(crate) fn json_set_membership(
     negated: bool,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
-    let Some(SetSubquery { document, cast }) = set_subquery(query) else { return Ok(None) };
+    let Some(SetSubquery { document, cast }) = set_subquery(query) else {
+        return json_rows_membership(translated_left, query, negated, options);
+    };
     let Some(set) = json_set(document, options) else { return Ok(None) };
     let JsonSet { array, element, pattern } = set?;
     let value = typed_reading(
         &format!("the elements of {pattern}"),
         element,
         cast,
-        Expr::Identifier(sqlparser::ast::Ident::new("value")),
+        Expr::Identifier(Ident::new("value")),
         options,
     )?;
     let each = table_function_factor("json_each", vec![array], None, false);
     let elements = single_expr_query(value, from_relation(each), None);
     Ok(Some(Expr::In {
         expr: Box::new(translated_left()?),
-        target: sqlparser::ast::InTarget::Subquery(Box::new(elements)),
+        target: InTarget::Subquery(Box::new(elements)),
+        negated,
+        global: false,
+    }))
+}
+
+/// `(x, ...) IN (SELECT <stored field>, ... FROM json_each(<array>))` for a
+/// membership test over a set of rows packed as a JSON array of objects, or
+/// `None` when `query` expands no setting into rows.
+///
+/// PostgreSQL raises where the document is no array or an element is no
+/// object, while SQLite's `json_each` walks an object's values and answers a
+/// scalar as one row, so the replica raises PostgreSQL's message for both. A
+/// key an object lacks or holds `null` under reads as `NULL`, which matches
+/// no row on either engine.
+fn json_rows_membership(
+    translated_left: impl FnOnce() -> Result<Expr, Error>,
+    query: &Query,
+    negated: bool,
+    options: &Pg2SqliteOptions,
+) -> Result<Option<Expr>, Error> {
+    let Some(rows) = rows_subquery(query) else { return Ok(None) };
+    let Some((root, steps)) = document_spine(rows.document) else { return Ok(None) };
+    let (value, array, pattern) = json_document(&root, &steps, options)?;
+    let fields = row_fields(&pattern, value)?;
+    let field_pattern = |key: &str| format!("the field {key} of the rows of {pattern}");
+    for (key, written) in &rows.definitions {
+        let field = fields.iter().find(|field| field.name == *key).ok_or_else(|| {
+            Error::SessionJsonFieldNotDeclared {
+                pattern: pattern.clone(),
+                path: key.clone(),
+                declared: fields
+                    .iter()
+                    .map(|field| field.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }
+        })?;
+        if !same_postgres_type(&field.data_type, written) {
+            return Err(Error::SessionVariableTypeDisagrees {
+                pattern: field_pattern(key),
+                declared: field.data_type.to_string(),
+                written: written.to_string(),
+            });
+        }
+    }
+    let values = rows
+        .projected
+        .iter()
+        .map(|&position| {
+            let (key, data_type) = &rows.definitions[position];
+            let text = json_operator(
+                Expr::Identifier(Ident::new("value")),
+                BinaryOperator::LongArrow,
+                &sqlite_json_path(&pattern, core::slice::from_ref(key))?,
+            );
+            stored_value(&field_pattern(key), data_type, text, options).map(SelectItem::UnnamedExpr)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let raised = crate::impls::translator_impls::expr::raised_error;
+    let document = case_when(
+        Expr::BinaryOp {
+            left: Box::new(simple_function_expr("json_type", vec![array.clone()], None)),
+            op: BinaryOperator::NotEq,
+            right: Box::new(string_literal("array")),
+        },
+        raised("cannot call jsonb_to_recordset on a non-array"),
+        Some(array),
+    );
+    let objects = case_when(
+        Expr::BinaryOp {
+            left: Box::new(Expr::Identifier(Ident::new("type"))),
+            op: BinaryOperator::Eq,
+            right: Box::new(string_literal("object")),
+        },
+        number_literal("1"),
+        Some(raised("argument of jsonb_to_recordset must be an array of objects")),
+    );
+    let each = table_function_factor("json_each", vec![document], None, false);
+    let select = make_simple_select(values, from_relation(each), Some(objects));
+    Ok(Some(Expr::In {
+        expr: Box::new(translated_left()?),
+        target: InTarget::Subquery(Box::new(make_query(None, SetExpr::Select(Box::new(select))))),
         negated,
         global: false,
     }))
