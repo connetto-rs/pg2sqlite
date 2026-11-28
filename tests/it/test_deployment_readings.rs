@@ -5,7 +5,9 @@
 use pg2sqlite::prelude::{
     Error, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
-use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, SettingValue};
+use sql_traits::structs::{
+    Deployment, JsonField, RowField, SessionSetting, SetPacking, SettingValue,
+};
 use sqlparser::ast::DataType;
 
 use crate::helpers::deployment::{caller, delimited, set};
@@ -274,6 +276,27 @@ fn a_set_read_as_one_value_is_refused() {
             if packing == "joined by ','"),
         "{error}"
     );
+}
+
+#[test]
+fn a_set_of_rows_is_refused_however_it_is_read() {
+    let fields = vec![RowField { name: "owner".into(), data_type: DataType::Text }];
+    let links = SessionSetting::value("app.links", SettingValue::RowSet { fields })
+        .expect("a custom setting name");
+    let options = base()
+        .with_deployment(Deployment::new("web", ["alice"], [links]).expect("a valid deployment"))
+        .with_acting_role("alice")
+        .with_session_variable(SessionVariableMapping::new("app.links", "app_links"));
+    for query in [
+        "SELECT owner FROM t WHERE owner = current_setting('app.links', true);",
+        "SELECT id FROM t WHERE owner = ANY(string_to_array(current_setting('app.links', true), ','));",
+    ] {
+        let error = refusal(query, &options).to_string();
+        assert!(
+            error.contains("current_setting('app.links')") && error.contains("set of rows"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

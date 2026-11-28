@@ -10,7 +10,7 @@ use pg2sqlite::{
     prelude::{Pg2SqliteOptions, SessionVariableMapping},
     script::Script,
 };
-use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
+use sql_traits::structs::{Deployment, RowField, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
 
 use crate::helpers;
@@ -401,6 +401,44 @@ fn an_alias_typing_a_helpers_column_is_refused() {
     )
     .to_string();
     assert!(error.contains("docs_with()") && error.contains("data type"), "{error}");
+}
+
+/// A helper granting the rows a request lists as a JSON array of objects is
+/// refused, since the replica unpacks no set of rows.
+#[test]
+fn a_helper_comparing_with_a_set_of_rows_is_refused() {
+    let schema = "
+CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+CREATE TABLE docs (id TEXT PRIMARY KEY);
+CREATE TABLE doc_links (doc_id TEXT NOT NULL REFERENCES docs (id), link_id TEXT NOT NULL, \
+PRIMARY KEY (doc_id, link_id));
+CREATE FUNCTION linked_docs() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT doc_id FROM doc_links WHERE (doc_id, link_id) IN (SELECT * FROM \
+jsonb_to_recordset(NULLIF(current_setting('app.links', true), '')::jsonb) AS link(doc_id text, link_id text))
+$$;
+ALTER FUNCTION linked_docs() OWNER TO helper_owner;
+GRANT SELECT ON doc_links TO helper_owner;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_links ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_read ON docs FOR SELECT USING (id IN (SELECT linked_docs()));
+";
+    let fields = ["doc_id", "link_id"]
+        .map(|name| RowField { name: name.into(), data_type: DataType::Text })
+        .to_vec();
+    let links = SessionSetting::value("app.links", SettingValue::RowSet { fields })
+        .expect("a custom setting name");
+    let options = Pg2SqliteOptions::default()
+        .with_rls_audit_table_name("rls_audit")
+        .with_session_variable(SessionVariableMapping::new("app.links", "app_links"))
+        .with_deployment(
+            Deployment::new("authenticator", ["app"], [links]).expect("a valid deployment"),
+        );
+    let error = refusal(schema, &options).to_string();
+    assert!(
+        error.contains("current_setting('app.links')") && error.contains("set of rows"),
+        "{error}"
+    );
 }
 
 /// A helper reading a table without row-level security reads the table

@@ -257,6 +257,9 @@ impl<'o> Setting<'o> {
                 | SettingValue::Principal { identity: declared, .. }
                 | SettingValue::Scalar(declared),
             ) => Ok(OneValue::Typed(declared)),
+            SettingContent::Value(SettingValue::RowSet { .. }) => {
+                Err(row_set_refusal(&self.pattern()))
+            }
             SettingContent::Value(SettingValue::Set { packing, .. }) => {
                 Err(Error::SessionVariableReadAsScalar {
                     pattern: self.pattern(),
@@ -308,7 +311,19 @@ fn packed_set<'v>(
                 written: written.to_string(),
             })
         }
+        SettingValue::RowSet { .. } => Err(row_set_refusal(pattern)),
     }
+}
+
+/// Refuses reading the set of rows the setting `pattern` names, which SQLite
+/// has no `jsonb_to_recordset` to unpack.
+pub(crate) fn row_set_refusal(pattern: &str) -> Error {
+    Error::forward_refusal(format!(
+        "The deployment declares {pattern} as a set of rows packed as a JSON array of objects, \
+         and the replica reads no set of rows, since SQLite has no jsonb_to_recordset to unpack \
+         one. Declare the setting as a set of single values, or leave the statement to the \
+         server."
+    ))
 }
 
 /// The call the replica makes instead of reading the setting.
@@ -657,6 +672,7 @@ pub(crate) fn translate_json_read(
                 packing: packing_description(packing),
             });
         }
+        SettingValue::RowSet { .. } => return Err(row_set_refusal(&pattern)),
     };
     if !read.text {
         return Err(Error::forward_refusal(format!(
@@ -758,7 +774,8 @@ pub(crate) fn paired_answer(
             | SettingValue::Principal { identity: declared, .. }
             | SettingValue::Scalar(declared),
         ) => stored_value(&setting.pattern(), declared, text, options),
-        SettingContent::Value(SettingValue::Set { .. }) | SettingContent::Json(_) => Ok(text),
+        SettingContent::Value(SettingValue::Set { .. } | SettingValue::RowSet { .. })
+        | SettingContent::Json(_) => Ok(text),
     }
 }
 

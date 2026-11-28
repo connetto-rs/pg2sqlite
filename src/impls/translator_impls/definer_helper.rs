@@ -980,7 +980,11 @@ impl<'db> Lowering<'_, 'db> {
             conditions.extend(time_bounds(&name, joined.time_bounds()));
         }
         match grant.granted_to() {
-            GrantedTo::Request(comparisons) => conditions.extend(comparisons.iter().map(request)),
+            GrantedTo::Request(comparisons) => {
+                for comparison in comparisons {
+                    conditions.push(request(comparison)?);
+                }
+            }
             GrantedTo::Set(grantees) => {
                 let set = self.called_set(grantees.function(), grantees.arguments());
                 conditions
@@ -1383,13 +1387,21 @@ fn time_bounds<'r>(
     })
 }
 
-/// The arm's column compared with the value or the set the request carries,
+/// The arm's columns compared with the value or the set the request carries,
 /// read as the body reads it.
-fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
+///
+/// # Errors
+///
+/// Refuses a set of rows, which the replica does not read.
+fn request(comparison: &SettingComparison<'_, ParserDB>) -> Result<Expr, Error> {
     let name = comparison.setting().name();
     let read = |empty_is_null| setting_read(name, comparison.raises_when_unset(), empty_is_null);
-    let column = qualified(ARM, declared_column_ident(comparison.column()));
-    match comparison.value() {
+    let column = row(comparison
+        .columns()
+        .iter()
+        .map(|column| qualified(ARM, declared_column_ident(column)))
+        .collect());
+    Ok(match comparison.value() {
         SettingValue::Caller(declared)
         | SettingValue::Principal { identity: declared, .. }
         | SettingValue::Scalar(declared) => {
@@ -1431,7 +1443,10 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
             );
             in_query(column, single_expr_query(cast(elements, element.clone()), Vec::new(), None))
         }
-    }
+        SettingValue::RowSet { .. } => {
+            return Err(session_variable::row_set_refusal(&format!("current_setting('{name}')")));
+        }
+    })
 }
 
 /// `<setting> IS NULL`, read as the body reads it.
