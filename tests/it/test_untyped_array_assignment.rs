@@ -39,6 +39,24 @@ fn accepted(sql: &str) -> Vec<String> {
     translate(sql).unwrap_or_else(|error| panic!("{sql} must translate, got {error}"))
 }
 
+/// Asserts that parsing `sql` stops at PostgreSQL's datatype mismatch for a
+/// `date[]` column given a `text[]` default or generation expression.
+fn mismatched_default(sql: &str) {
+    match translate(sql) {
+        Err(Error::SchemaError(error)) => {
+            assert!(
+                matches!(
+                    &*error,
+                    sql_traits::errors::Error::DefaultTypeMismatch { column_type, default_type, .. }
+                        if column_type == "date[]" && default_type == "text[]"
+                ),
+                "{sql}: {error:?}"
+            );
+        }
+        other => panic!("{sql} must be a datatype mismatch, got {other:?}"),
+    }
+}
+
 #[test]
 fn an_untyped_array_into_a_timestamptz_array_is_refused() {
     let message = refusal(&format!(
@@ -124,15 +142,19 @@ fn an_upsert_is_refused() {
 }
 
 #[test]
-fn a_column_default_is_refused() {
-    refusal("CREATE TABLE y (id INT PRIMARY KEY, d DATE[] DEFAULT ARRAY['2024-01-01']);");
-    refusal(&format!("{TABLE} ALTER TABLE z ADD COLUMN e DATE[] DEFAULT ARRAY['2024-01-01'];"));
+fn a_column_default_is_a_datatype_mismatch() {
+    mismatched_default(
+        "CREATE TABLE y (id INT PRIMARY KEY, d DATE[] DEFAULT ARRAY['2024-01-01']);",
+    );
+    mismatched_default(&format!(
+        "{TABLE} ALTER TABLE z ADD COLUMN e DATE[] DEFAULT ARRAY['2024-01-01'];"
+    ));
     accepted("CREATE TABLE y (id INT PRIMARY KEY, tags TEXT[] DEFAULT ARRAY['a']);");
 }
 
 #[test]
-fn a_generated_column_is_refused() {
-    refusal(
+fn a_generated_column_is_a_datatype_mismatch() {
+    mismatched_default(
         "CREATE TABLE y (id INT PRIMARY KEY, \
          d DATE[] GENERATED ALWAYS AS (ARRAY['2024-01-01']) STORED);",
     );
