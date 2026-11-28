@@ -130,10 +130,14 @@ fn a_column_default_is_refused() {
     accepted("CREATE TABLE y (id INT PRIMARY KEY, tags TEXT[] DEFAULT ARRAY['a']);");
 }
 
+/// The schema refuses the generation expression before translation starts.
 #[test]
 fn a_generated_column_is_refused() {
-    refusal(
-        "CREATE TABLE y (id INT PRIMARY KEY, \
-         d DATE[] GENERATED ALWAYS AS (ARRAY['2024-01-01']) STORED);",
+    let sql = "CREATE TABLE y (id INT PRIMARY KEY, \
+               d DATE[] GENERATED ALWAYS AS (ARRAY['2024-01-01']) STORED);";
+    let refused = translate(sql);
+    assert!(
+        matches!(refused, Err(Error::SchemaError(_))),
+        "{sql} must be refused, got {refused:?}"
     );
 }
