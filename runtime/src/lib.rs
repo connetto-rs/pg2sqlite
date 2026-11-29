@@ -2,9 +2,8 @@
 #![no_std]
 
 extern crate alloc;
-// The `Arbitrary` derive names `std`, and the diesel authorizer keeps its
-// last refusal behind a `std` mutex.
-#[cfg(any(feature = "arbitrary", feature = "diesel"))]
+// The `Arbitrary` derive names `std`.
+#[cfg(feature = "arbitrary")]
 extern crate std;
 
 mod case_fold;

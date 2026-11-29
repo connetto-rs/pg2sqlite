@@ -42,7 +42,7 @@ use diesel::{
     sql_types::{Binary, Bool, Nullable, Text},
     sqlite::{Sqlite, SqliteFunctionBehavior, SqliteType, SqliteValue},
 };
-use pg2sqlite_runtime::statement_refusals::Authorizer;
+use pg2sqlite_diesel::{Authorizer, Register};
 use sql_traits::{
     errors::DeploymentError,
     parity::{Answer, Case, EngineAnswer, Table, identifier, text_of},

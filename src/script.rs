@@ -81,8 +81,8 @@ pub struct Script<S = Statement> {
     ///
     /// Under an acting role, the main file records the writes the role may
     /// not run once the last statement changing a relation or a grant ran,
-    /// and `pg2sqlite_runtime::statement_refusals::Authorizer` refuses them
-    /// while SQLite prepares them, before any row.
+    /// and `pg2sqlite_diesel::Authorizer` refuses them while SQLite prepares
+    /// them, before any row.
     pub files: InitializationPlan<S>,
     /// The committed `TEMP` objects and rows the source leaves behind,
     /// recreated on a connection to an existing database file.
@@ -196,6 +196,8 @@ impl<S: core::fmt::Display> Script<S> {
         &self,
         connection: &mut diesel::sqlite::SqliteConnection,
     ) -> diesel::QueryResult<()> {
+        use pg2sqlite_diesel::Register;
+
         self.functions.iter().try_for_each(|function| function.register(connection))
     }
 }
