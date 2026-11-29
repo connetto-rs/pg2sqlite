@@ -978,21 +978,27 @@ fn a_literal_cast_to_the_parameter_type_reads_as_the_bare_literal() {
 }
 
 /// A call in the body of a function translated in place of its call names
-/// types on that function's `search_path`.
+/// types on that function's `search_path`, and on its caller's where the
+/// function sets none.
 #[test]
 fn a_cast_in_an_inlined_body_resolves_on_the_bodys_search_path() {
-    let policy = |argument: &str| {
+    let policy = |setting: &str, argument: &str| {
         format!(
             "{TYPED_DOCS}CREATE FUNCTION readable_docs() RETURNS SETOF TEXT
-             LANGUAGE sql STABLE SET search_path = '' AS $$
+             LANGUAGE sql STABLE {setting} AS $$
                SELECT * FROM public.docs_with({argument})
              $$;
              CREATE POLICY docs_read ON docs FOR SELECT USING (id IN (SELECT * FROM readable_docs()));"
         )
     };
-    assert_eq!(statements(&policy("'write'::public.doc_role")), statements(&policy("'write'")));
-    let error = refusal(&policy("'write'::doc_role"), &options()).to_string();
+    let emptied = "SET search_path = ''";
+    assert_eq!(
+        statements(&policy(emptied, "'write'::public.doc_role")),
+        statements(&policy(emptied, "'write'"))
+    );
+    let error = refusal(&policy(emptied, "'write'::doc_role"), &options()).to_string();
     assert!(error.contains("not a comparable literal"), "{error}");
+    assert_eq!(statements(&policy("", "'write'::doc_role")), statements(&policy("", "'write'")));
 }
 
 /// A cast to another type, one with a modifier that may cut the literal, and
