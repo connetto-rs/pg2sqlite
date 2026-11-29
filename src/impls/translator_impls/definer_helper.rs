@@ -20,10 +20,10 @@ use core::{convert::Infallible, ops::ControlFlow, ptr};
 use sql_traits::{
     errors::HelperSetError,
     structs::{
-        AntiJoin, ArmCondition, CalledArm, CallerGate, CapOperand, ExcludedSet, GrantArm,
-        GrantedTo, HelperArm, HelperSet, ParentArm, ParserDB, RequestNormalization, Restriction,
-        Returned, RowCap, SetPacking, SetSetting, SettingComparison, SettingContent, SettingValue,
-        TimeBound, TimeComparison, UnsetSetting, WalkArm, WalkDirection,
+        AntiJoin, ArmCondition, CalledArm, CallerGate, CapOperand, ComparisonOperands, ExcludedSet,
+        GrantArm, GrantedTo, HelperArm, HelperSet, ParentArm, ParserDB, RequestNormalization,
+        Restriction, Returned, RowCap, SetPacking, SetSetting, SettingComparison, SettingContent,
+        SettingValue, TimeBound, TimeComparison, UnsetSetting, WalkArm, WalkDirection,
     },
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
     utils::identifier_resolution::SearchPath,
@@ -1497,15 +1497,11 @@ fn time_bounds<'r>(
 fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
     let name = comparison.setting().name();
     let read = |empty_is_null| setting_read(name, comparison.raises_when_unset(), empty_is_null);
-    let column = row(comparison
-        .columns()
-        .iter()
-        .map(|column| qualified(ARM, declared_column_ident(column)))
-        .collect());
-    match comparison.value() {
-        SettingValue::Caller(declared)
-        | SettingValue::Principal { identity: declared, .. }
-        | SettingValue::Scalar(declared) => {
+    let arm_column = |column| qualified(ARM, declared_column_ident(column));
+    match comparison.operands() {
+        ComparisonOperands::Caller { column, identity: declared }
+        | ComparisonOperands::Principal { column, identity: declared, .. }
+        | ComparisonOperands::Scalar { column, data_type: declared } => {
             let mut value = read(comparison.excludes_unset());
             if let Some(normalization) = comparison.normalization() {
                 let function = match normalization {
@@ -1513,9 +1509,9 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
                 };
                 value = simple_function_expr(function, vec![value], None);
             }
-            equals(column, cast(value, declared.clone()))
+            equals(arm_column(column), cast(value, (*declared).clone()))
         }
-        SettingValue::Set { element, packing: SetPacking::Delimited(delimiter) } => {
+        ComparisonOperands::Set { column, element, packing: SetPacking::Delimited(delimiter) } => {
             // `string_to_array` unpacks `''` to no element, so the read needs
             // no `NULLIF`.
             let elements = simple_function_expr(
@@ -1524,31 +1520,34 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
                 None,
             );
             Expr::AnyOp {
-                left: Box::new(column),
+                left: Box::new(arm_column(column)),
                 compare_op: BinaryOperator::Eq,
                 right: Box::new(cast(
                     elements,
                     DataType::Array(ArrayElemTypeDef::SquareBracket(
-                        Box::new(element.clone()),
+                        Box::new((*element).clone()),
                         None,
                     )),
                 )),
                 is_some: false,
             }
         }
-        SettingValue::Set { element, packing: SetPacking::JsonArray } => {
+        ComparisonOperands::Set { column, element, packing: SetPacking::JsonArray } => {
             let elements = simple_function_expr(
                 "jsonb_array_elements_text",
                 vec![cast(read(comparison.excludes_unset()), DataType::JSONB)],
                 None,
             );
-            in_query(column, single_expr_query(cast(elements, element.clone()), Vec::new(), None))
+            in_query(
+                arm_column(column),
+                single_expr_query(cast(elements, (*element).clone()), Vec::new(), None),
+            )
         }
-        SettingValue::RowSet { fields } => {
+        ComparisonOperands::RowSet { columns } => {
             let field = |name: &str| Ident::with_quote('"', name);
-            let definitions = fields
+            let definitions = columns
                 .iter()
-                .map(|declared| {
+                .map(|(_, declared)| {
                     TableAliasColumnDef {
                         name: field(&declared.name),
                         data_type: Some(declared.data_type.clone()),
@@ -1566,14 +1565,17 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
                 }),
                 false,
             );
-            let projection = fields
+            let projection = columns
                 .iter()
-                .map(|declared| {
+                .map(|(_, declared)| {
                     SelectItem::UnnamedExpr(qualified(REQUEST_ROWS, field(&declared.name)))
                 })
                 .collect();
             let select = make_simple_select(projection, from_relation(rows), None);
-            in_query(column, make_query(None, SetExpr::Select(Box::new(select))))
+            in_query(
+                row(columns.iter().map(|(column, _)| arm_column(column)).collect()),
+                make_query(None, SetExpr::Select(Box::new(select))),
+            )
         }
     }
 }
