@@ -914,3 +914,98 @@ fn repeated_definer_calls_return_rows_at_every_call_site() {
         assert_eq!(repeated, first);
     }
 }
+
+const TYPED_DOCS: &str = "
+CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+CREATE TYPE doc_role AS ENUM ('read', 'write', 'admin');
+CREATE DOMAIN doc_tag AS TEXT;
+CREATE TABLE docs (id TEXT PRIMARY KEY);
+CREATE TABLE doc_grants (doc_id TEXT NOT NULL REFERENCES docs (id), principal_id TEXT NOT NULL, role doc_role NOT NULL, label TEXT NOT NULL);
+CREATE FUNCTION docs_with(min_role doc_role) RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT doc_id FROM doc_grants
+  WHERE principal_id = current_setting('app.user_id', true) AND (role = 'admin'::doc_role OR role = min_role)
+$$;
+CREATE FUNCTION docs_labelled(wanted VARCHAR) RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT doc_id FROM doc_grants WHERE principal_id = current_setting('app.user_id', true) AND label = wanted
+$$;
+CREATE FUNCTION docs_tagged(wanted doc_tag) RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT doc_id FROM doc_grants WHERE principal_id = current_setting('app.user_id', true) AND label = wanted
+$$;
+ALTER FUNCTION docs_with(doc_role) OWNER TO helper_owner;
+ALTER FUNCTION docs_labelled(VARCHAR) OWNER TO helper_owner;
+ALTER FUNCTION docs_tagged(doc_tag) OWNER TO helper_owner;
+GRANT SELECT ON doc_grants TO helper_owner;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_grants ENABLE ROW LEVEL SECURITY;
+";
+
+fn typed_read_policy(predicate: &str) -> String {
+    format!("{TYPED_DOCS}CREATE POLICY docs_read ON docs FOR SELECT USING ({predicate});")
+}
+
+/// The statements `sql` translates to under [`options`].
+fn statements(sql: &str) -> Vec<String> {
+    helpers::translate_pg(sql, &options()).unwrap_or_else(|error| panic!("refused: {error}"))
+}
+
+/// A string literal or `NULL` cast to the type the helper declares for its
+/// parameter is the value PostgreSQL reads the literal written bare as, so
+/// the call translates as the bare one does in every spelling of the call.
+#[test]
+fn a_literal_cast_to_the_parameter_type_reads_as_the_bare_literal() {
+    let roles = ["'write'::doc_role", "CAST('write' AS public.doc_role)", "doc_role 'write'"];
+    let labels = ["'write'::VARCHAR", "CAST('write' AS CHARACTER VARYING)", "VARCHAR 'write'"];
+    for (call, typed) in [
+        ("id IN (SELECT docs_with({}))", roles),
+        ("id = ANY (ARRAY(SELECT docs_with({})))", roles),
+        ("id = (SELECT docs_with({}))", roles),
+        ("id IN (SELECT * FROM docs_with({}))", roles),
+        ("id IN (SELECT docs_labelled({}))", labels),
+    ] {
+        let expected = statements(&typed_read_policy(&call.replace("{}", "'write'")));
+        for argument in typed {
+            let predicate = call.replace("{}", argument);
+            assert_eq!(statements(&typed_read_policy(&predicate)), expected, "{predicate}");
+        }
+    }
+    assert_eq!(
+        statements(&typed_read_policy("id IN (SELECT docs_with(NULL::doc_role))")),
+        statements(&typed_read_policy("id IN (SELECT docs_with(NULL))"))
+    );
+}
+
+/// A call in the body of a function translated in place of its call names
+/// types on that function's `search_path`.
+#[test]
+fn a_cast_in_an_inlined_body_resolves_on_the_bodys_search_path() {
+    let policy = |argument: &str| {
+        format!(
+            "{TYPED_DOCS}CREATE FUNCTION readable_docs() RETURNS SETOF TEXT
+             LANGUAGE sql STABLE SET search_path = '' AS $$
+               SELECT * FROM public.docs_with({argument})
+             $$;
+             CREATE POLICY docs_read ON docs FOR SELECT USING (id IN (SELECT * FROM readable_docs()));"
+        )
+    };
+    assert_eq!(statements(&policy("'write'::public.doc_role")), statements(&policy("'write'")));
+    let error = refusal(&policy("'write'::doc_role"), &options()).to_string();
+    assert!(error.contains("not a comparable literal"), "{error}");
+}
+
+/// A cast to another type, one with a modifier that may cut the literal, and
+/// one to a domain, whose checks the bare literal skips, are refused.
+#[test]
+fn a_literal_cast_to_another_type_than_the_parameter_type_is_refused() {
+    for predicate in [
+        "id IN (SELECT docs_labelled('write'::TEXT))",
+        "id IN (SELECT docs_with(('write'::TEXT)::doc_role))",
+        "id IN (SELECT docs_labelled('write'::VARCHAR(3)))",
+        "id IN (SELECT docs_tagged('write'::doc_tag))",
+    ] {
+        let error = refusal(&typed_read_policy(predicate), &options()).to_string();
+        assert!(error.contains("not a comparable literal"), "{predicate}: {error}");
+    }
+}

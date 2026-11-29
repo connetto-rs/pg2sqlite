@@ -14,7 +14,7 @@
 //! past the acting role's grants. A table on which the acting role holds no
 //! privilege is left out of the replica, so a helper reading one is refused.
 
-use alloc::collections::BTreeMap;
+use alloc::{borrow::Cow, collections::BTreeMap};
 use core::{convert::Infallible, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -26,6 +26,7 @@ use sql_traits::{
         TimeBound, TimeComparison, UnsetSetting, WalkArm, WalkDirection,
     },
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
+    utils::identifier_resolution::SearchPath,
 };
 use sqlparser::ast::{
     ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, CreateTable, Cte, DataType, Distinct,
@@ -59,7 +60,7 @@ use crate::{
             sql_helper::{self, declared_helper, hidden_read, inlined_rows},
         },
     },
-    options::TranslationContext,
+    options::{InlinedBody, TranslationContext},
     traits::TranslatorWithContext,
     warnings::{TranslationWarning, WarningSink},
 };
@@ -86,7 +87,8 @@ pub(crate) fn helper_membership(
     emit: WarningSink<'_>,
 ) -> Result<Option<Query>, Error> {
     let Some((call, helper)) = set_call(subquery, schema, options)? else { return Ok(None) };
-    helper_query(helper, &call.name, call_arguments(call), &[], schema, options, emit).map(Some)
+    let arguments = call_arguments(call, helper, &call_search_path(schema, options)?, schema);
+    helper_query(helper, &call.name, arguments, &[], schema, options, emit).map(Some)
 }
 
 /// The SQLite expression answering the scalar subquery `subquery`, when
@@ -118,10 +120,11 @@ pub(crate) fn helper_value(
         )));
     }
     let value = Ident::new(VALUE);
+    let arguments = call_arguments(call, helper, &call_search_path(schema, options)?, schema);
     let set = helper_query(
         helper,
         name,
-        call_arguments(call),
+        arguments,
         core::slice::from_ref(&value),
         schema,
         options,
@@ -168,12 +171,17 @@ fn set_call<'q, 's>(
     Ok(helper.filter(|helper| helper.returns_set()).map(|helper| (call, helper)))
 }
 
-/// The literal arguments of `call`, or the refusal of the first one that is
-/// none.
-fn call_arguments(call: &Function) -> Result<Vec<Value>, HelperSetError> {
+/// The literals `call` passes to `helper`, read on `search_path`, or the
+/// refusal of the first argument that is none.
+fn call_arguments(
+    call: &Function,
+    helper: &<ParserDB as DatabaseLike>::Function,
+    search_path: &SearchPath<'_>,
+    schema: &ParserDB,
+) -> Result<Vec<Value>, HelperSetError> {
     match &call.args {
         FunctionArguments::List(list) if list.clauses.is_empty() => {
-            arguments(&call.name, &list.args)
+            arguments(helper, &list.args, search_path, schema)
         }
         other => Err(unsupported_argument(&call.name, other)),
     }
@@ -231,19 +239,14 @@ pub(crate) fn helper_rows(
             column.clone_from(&renamed.name);
         }
     }
-    let rows = match inlined_rows(name, arguments, helper, &columns, schema, options, emit)? {
-        Some(rows) => rows,
-        None => {
-            helper_query(
-                helper,
-                name,
-                self::arguments(name, arguments),
-                &columns,
-                schema,
-                options,
-                emit,
-            )?
-        }
+    let rows = if let Some(rows) =
+        inlined_rows(name, arguments, helper, &columns, schema, options, emit)?
+    {
+        rows
+    } else {
+        let search_path = call_search_path(schema, options)?;
+        let arguments = self::arguments(helper, arguments, &search_path, schema);
+        helper_query(helper, name, arguments, &columns, schema, options, emit)?
     };
     Ok(Some(TableFactor::Derived {
         lateral: false,
@@ -599,19 +602,34 @@ struct TranslatedSet {
     warnings: Vec<TranslationWarning>,
 }
 
-/// The literals a call passes, one per argument.
-fn arguments(name: &ObjectName, arguments: &[FunctionArg]) -> Result<Vec<Value>, HelperSetError> {
+/// The literals a call to `helper` passes, one per argument, as
+/// `FunctionLike::helper_argument` reads each on `search_path`.
+fn arguments(
+    helper: &<ParserDB as DatabaseLike>::Function,
+    arguments: &[FunctionArg],
+    search_path: &SearchPath<'_>,
+    schema: &ParserDB,
+) -> Result<Vec<Value>, HelperSetError> {
     arguments
         .iter()
-        .map(|argument| {
-            match argument {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value))) => {
-                    Ok(value.value.clone())
-                }
-                other => Err(unsupported_argument(name, other)),
-            }
-        })
+        .enumerate()
+        .map(|(position, argument)| helper.helper_argument(position, argument, search_path, schema))
         .collect()
+}
+
+/// The path an unqualified name a call writes resolves on, the `search_path`
+/// of the innermost function translated in place of a call that sets one,
+/// and the session's otherwise.
+fn call_search_path<'s>(
+    schema: &'s ParserDB,
+    context: &'s TranslationContext<'_>,
+) -> Result<SearchPath<'s>, Error> {
+    for function in context.inlined_body().into_iter().flat_map(InlinedBody::chain) {
+        if let Some(path) = function.search_path(schema)? {
+            return Ok(path);
+        }
+    }
+    Ok(schema.search_path().map(|(name, exact)| (Cow::Borrowed(name), exact)).collect())
 }
 
 /// The refusal of `argument`, which is no literal a helper set can bind.
