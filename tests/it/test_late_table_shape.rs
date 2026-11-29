@@ -1007,3 +1007,35 @@ fn a_grant_reading_a_withheld_column_keeps_rows_holding_it_and_its_constraints()
         .expect_err("secret is NOT NULL again");
     assert!(refusal.to_string().contains("NOT NULL constraint failed"), "{refusal}");
 }
+
+diesel::table! {
+    uses (id) {
+        id -> Integer,
+        code -> Nullable<Text>,
+    }
+}
+
+const KEYED: &str = "
+CREATE ROLE app NOLOGIN;
+CREATE TABLE codes (id INTEGER PRIMARY KEY, label TEXT, code TEXT UNIQUE);
+CREATE TABLE uses (id INTEGER PRIMARY KEY, code TEXT REFERENCES codes (code));
+GRANT SELECT (id, label), INSERT, UPDATE, DELETE ON codes TO app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON uses TO app;
+";
+
+/// Stores a row of `uses` referencing a code no row of `codes` holds.
+fn dangling_use(connection: &mut SqliteConnection) -> diesel::QueryResult<usize> {
+    diesel::insert_into(uses::table)
+        .values((uses::id.eq(1), uses::code.eq("missing")))
+        .execute(connection)
+}
+
+#[test]
+fn a_grant_reading_a_withheld_referenced_column_brings_back_the_key() {
+    let (mut early, _exempt) = loaded(KEYED);
+    dangling_use(&mut early).expect("the key into the withheld code is the server's");
+
+    let (mut late, _exempt) = migrated(KEYED, "GRANT SELECT ON codes TO app;");
+    let refusal = dangling_use(&mut late).expect_err("the key holds again");
+    assert!(refusal.to_string().contains("FOREIGN KEY constraint failed"), "{refusal}");
+}

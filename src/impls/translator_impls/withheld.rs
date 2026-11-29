@@ -13,6 +13,8 @@
 //! raises.
 //!
 //! A key column stays as declared, since the replica finds a row by its key.
+//! A foreign key referencing a withheld column is left to the server, since
+//! the replica never holds the values it compares.
 
 use alloc::borrow::Cow;
 
@@ -21,8 +23,9 @@ use sql_traits::{
     traits::{CheckConstraintLike, ColumnLike, TableLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, ColumnDef, ColumnOption, CreateTable, Expr, Ident, NullsDistinctOption,
-    ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod, UniqueConstraint,
+    BinaryOperator, ColumnDef, ColumnOption, CreateTable, Expr, ForeignKeyConstraint, Ident,
+    NullsDistinctOption, ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod,
+    UniqueConstraint,
 };
 
 #[cfg(not(feature = "std"))]
@@ -98,6 +101,26 @@ impl Withheld {
 
     pub(crate) const fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The columns `key` references that the acting role cannot read, in
+    /// the order the key names them.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::of_named`] does.
+    pub(crate) fn referenced_by(
+        key: &ForeignKeyConstraint,
+        schema: &ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Vec<Ident>, Error> {
+        // A key naming no columns references the primary key, which is never
+        // withheld.
+        if key.referred_columns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let withheld = Self::of_named(&key.foreign_table, schema, options)?;
+        Ok(key.referred_columns.iter().filter(|column| withheld.holds(column)).cloned().collect())
     }
 
     /// Whether `column` is withheld.

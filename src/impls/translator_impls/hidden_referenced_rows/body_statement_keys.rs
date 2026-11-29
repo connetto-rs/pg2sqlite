@@ -252,6 +252,7 @@ impl Capture {
             })
             || OffReplica::of(&key.table.name, replica, options)?.is_some()
             || no_key(&key.constraint.foreign_table)?
+            || key.references_withheld(replica, options)?
         {
             return Ok(None);
         }

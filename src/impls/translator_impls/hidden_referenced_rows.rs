@@ -39,7 +39,8 @@
 //! in part. A key into a table the acting role reads in full stays a SQLite
 //! foreign key, as every key does when no acting role is named. Under
 //! [`with_foreign_keys_omitted`](crate::options::Pg2SqliteOptions::with_foreign_keys_omitted)
-//! neither half of any key stays.
+//! neither half of any key stays, and neither half of a key referencing a
+//! column the acting role cannot read, which the replica holds as NULL.
 //!
 //! A key whose actions write referencing rows the acting role may not write
 //! itself, in a table under row-level security or one the role may not write
@@ -86,6 +87,7 @@ use crate::{
             off_replica::OffReplica,
             overlay,
             rls::{hiding_policies, write_guard_condition_expr},
+            withheld::Withheld,
         },
     },
     options::TranslationContext,
@@ -489,6 +491,16 @@ impl<'s> Key<'s> {
         drops
     }
 
+    /// Whether the replica keeps no half of the key, since it references a
+    /// column the acting role cannot read.
+    fn references_withheld(
+        &self,
+        schema: &ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<bool, Error> {
+        Ok(!Withheld::referenced_by(self.constraint, schema, options)?.is_empty())
+    }
+
     /// Whether the replica keeps the key's referenced side as triggers, as it
     /// does for a key into rows a policy may hide and one whose actions write
     /// rows past the referencing table's guards.
@@ -497,6 +509,9 @@ impl<'s> Key<'s> {
         schema: &ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<bool, Error> {
+        if self.references_withheld(schema, options)? {
+            return Ok(false);
+        }
         if hidden_rows(&self.constraint.foreign_table, schema, options)?.is_some() {
             return Ok(true);
         }
@@ -631,7 +646,7 @@ fn referenced_side(
         Some(child) => acts_past_guards(child, key.constraint, schema, options)?,
         None => false,
     };
-    if !hides && !past_guards {
+    if (!hides && !past_guards) || key.references_withheld(schema, options)? {
         return Ok(Vec::new());
     }
     let names = key.names(rename);
@@ -886,6 +901,7 @@ pub(crate) fn deferred_checks(
         let events = key.queued_events();
         if events.is_empty()
             || hidden_rows(&key.constraint.foreign_table, schema, options)?.is_none()
+            || key.references_withheld(schema, options)?
         {
             continue;
         }
