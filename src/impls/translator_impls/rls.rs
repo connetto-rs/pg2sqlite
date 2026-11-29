@@ -3514,12 +3514,7 @@ fn generate_monitoring_trigger_statement(
                 string_literal(&monitor_detail(operation)),
             ]),
             Vec::new(),
-            Some(Expr::UnaryOp {
-                op: UnaryOperator::Not,
-                expr: Box::new(Expr::Nested(Box::new(row_visibility_expr(
-                    table_name, pk_columns, "NEW",
-                )))),
-            }),
+            None,
         ))),
     );
     let audit_columns = [
@@ -3540,7 +3535,12 @@ fn generate_monitoring_trigger_statement(
         TriggerPeriod::After,
         event,
         true,
-        None,
+        Some(Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(Expr::Nested(Box::new(row_visibility_expr(
+                table_name, pk_columns, "NEW",
+            )))),
+        }),
         vec![ast_builder::insert(generated_object_name(audit_table_name), audit_columns, source)],
     )
 }
