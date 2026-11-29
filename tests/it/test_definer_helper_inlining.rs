@@ -403,6 +403,23 @@ fn an_alias_typing_a_helpers_column_is_refused() {
     assert!(error.contains("docs_with()") && error.contains("data type"), "{error}");
 }
 
+/// PostgreSQL answers each row of `(SELECT f())` over a helper returning
+/// several columns as a record, which it tests for `NULL` and the replica
+/// holds no type for, so the translation refuses it.
+#[test]
+fn a_scalar_subquery_over_a_helper_returning_several_columns_is_refused() {
+    let pairs = format!(
+        "{DOCS}CREATE FUNCTION doc_roles() RETURNS TABLE (doc_id TEXT, role TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT doc_id, role FROM doc_grants WHERE principal_id = current_setting('app.user_id', true)
+$$;
+ALTER FUNCTION doc_roles() OWNER TO helper_owner;
+CREATE POLICY docs_read ON docs FOR SELECT USING ((SELECT doc_roles()) IS NOT NULL);"
+    );
+    let error = refusal(&pairs, &options()).to_string();
+    assert!(error.contains("doc_roles()") && error.contains("2 columns"), "{error}");
+}
+
 /// A helper reading a table without row-level security reads the table
 /// itself, and a column named like a keyword keeps its quotes.
 #[test]
