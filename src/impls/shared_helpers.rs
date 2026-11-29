@@ -647,9 +647,11 @@ fn evaluate_definition<T>(
             let scoped = options.with_definition_scope(*scope);
             Ok(DefinitionValue::Known(read_expression(expression, schema, &scoped)?))
         }
-        // PostgreSQL settles a set operation on its two arms, a nested one
-        // first, and a VALUES list on all of its rows at once.
-        ColumnDefinition::SetOperation { left, right, .. } => {
+        // PostgreSQL types a set operation on its two arms, a nested one
+        // first, a column a USING or NATURAL join merged on its two sides,
+        // and a VALUES list on all of its rows at once.
+        ColumnDefinition::SetOperation { left, right, .. }
+        | ColumnDefinition::Merged { left, right, .. } => {
             Ok(combined([evaluate(&left.definition())?, evaluate(&right.definition())?], combine))
         }
         ColumnDefinition::Values { rows } => {
@@ -961,7 +963,8 @@ fn definition_find<T>(
         ColumnDefinition::Expression { expression, scope } => {
             read_expression(expression, schema, &options.with_definition_scope(*scope))
         }
-        ColumnDefinition::SetOperation { left, right, .. } => {
+        ColumnDefinition::SetOperation { left, right, .. }
+        | ColumnDefinition::Merged { left, right, .. } => {
             match definition_find(
                 &left.definition(),
                 schema,
