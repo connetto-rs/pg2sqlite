@@ -15,7 +15,8 @@
 use core::ops::ControlFlow;
 
 use pg2sqlite_runtime::write_guard::{
-    RLS_VIOLATION, WriteCommand, no_policy, permission_denied, read_only, unreadable_key,
+    RLS_VIOLATION, WriteCommand, no_policy, permission_denied, read_only,
+    sequence_permission_denied, unreadable_key,
 };
 use sql_traits::{
     errors::{LookupError, RowSecurityError},
@@ -2232,6 +2233,29 @@ fn insert_permission_gate(
         })
 }
 
+/// Refuses an insert drawing a default from a sequence the role may not
+/// advance. A view hands the trigger an omitted column as `NULL`, so a key
+/// left `NULL` draws, and a column the view does not hold always does.
+fn sequence_draw_gates<'a>(
+    columns: &'a [TriggerColumn],
+    grants: &'a RoleTable,
+    options: &'a Pg2SqliteOptions,
+) -> impl Iterator<Item = Statement> + 'a {
+    grants.undrawn_defaults().map(move |(column, sequence)| {
+        let drawn = columns
+            .iter()
+            .find(|candidate| {
+                candidate.is_forwarded() && candidate.name.eq_ignore_ascii_case(column)
+            })
+            .map(|_| Expr::IsNull(Box::new(prefixed_column_expr("NEW", column))));
+        ast_builder::raise_statement(
+            "ABORT",
+            Some(&sequence_permission_denied(sequence)),
+            write_guard_condition_expr(drawn, options),
+        )
+    })
+}
+
 /// The insert an `INSTEAD OF INSERT` trigger hands `backing`, leaving a column
 /// the view does not hold to the backing table's default.
 ///
@@ -2327,9 +2351,11 @@ fn generate_insert_trigger_sql(
         }
     };
 
-    // PostgreSQL checks privileges before policies.
+    // PostgreSQL checks privileges before policies, and draws the defaults
+    // before it checks the row against them.
     let mut body = insert_permission_gate(&columns, table_name, grants, options)
         .into_iter()
+        .chain(sequence_draw_gates(&columns, grants, options))
         .chain(guard)
         .collect::<Vec<_>>();
     body.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Insert));

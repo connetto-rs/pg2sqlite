@@ -15,14 +15,14 @@ use sql_traits::{
 use sqlparser::ast::{
     ColumnDef, ColumnOption, DataType, Expr, GroupByExpr, Ident, IndexColumn, ObjectName,
     OrderByExpr, OrderByOptions, PrimaryKeyConstraint, Query, Select, SelectItem, SetExpr,
-    Statement, TableConstraint, TableFactor, TableWithJoins, Value,
+    SqliteTableOption, Statement, TableConstraint, TableFactor, TableWithJoins, Value,
 };
 
 use super::{
     off_replica::OffReplica,
     query::is_aggregate_expression,
     view_outputs::pin_outputs,
-    view_triggers::{Runner, runner, table_guards},
+    view_triggers::{Runner, runner, table_guards, undrawn_outputs},
     view_writes::{output_names, resolve_view},
 };
 #[cfg(not(feature = "std"))]
@@ -242,7 +242,9 @@ impl ViewTable {
 
     /// The statements creating the table holding `view` under `sqlite_name`,
     /// with the guards refusing the client's writes PostgreSQL refuses
-    /// through the view.
+    /// through the view. A key the acting role may not draw is no rowid alias,
+    /// in a table `WITHOUT ROWID`, so its guard sees a key the insert leaves
+    /// out as `NULL`.
     ///
     /// # Errors
     ///
@@ -255,8 +257,16 @@ impl ViewTable {
         options: &TranslationContext<'_>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
+        let undrawn_key: Vec<usize> = undrawn_outputs(view, schema, options)?
+            .into_iter()
+            .filter_map(|(position, _)| position.filter(|position| self.key.contains(position)))
+            .collect();
         let mut create = blank_create_table(sqlite_name.clone());
         create.columns.clone_from(&self.columns);
+        for position in &undrawn_key {
+            let column = &mut create.columns[*position];
+            column.data_type = integer_of(&column.data_type);
+        }
         create.constraints.push(TableConstraint::PrimaryKey(PrimaryKeyConstraint {
             name: None,
             index_name: None,
@@ -282,8 +292,11 @@ impl ViewTable {
         }));
         let names: Vec<String> =
             self.columns.iter().map(|column| column.name.value.clone()).collect();
-        let mut statements =
-            vec![Statement::CreateTable(create.translate_with_warnings(schema, options, emit)?)];
+        let mut table = create.translate_with_warnings(schema, options, emit)?;
+        if !undrawn_key.is_empty() {
+            table.sqlite_table_options.options.push(SqliteTableOption::WithoutRowid);
+        }
+        let mut statements = vec![Statement::CreateTable(table)];
         statements.extend(table_guards(view, sqlite_name, &names, schema, options)?);
         Ok(statements)
     }
@@ -614,6 +627,23 @@ fn serial_of(data_type: &DataType) -> DataType {
         _ => "serial",
     };
     DataType::Custom(ObjectName::from(vec![Ident::new(serial)]), Vec::new())
+}
+
+/// The integer type of the width of the serial type `data_type`, which
+/// [`serial_of`] answers, and any other type as it is.
+fn integer_of(data_type: &DataType) -> DataType {
+    let DataType::Custom(name, modifiers) = data_type else { return data_type.clone() };
+    match name.0.as_slice() {
+        [part] if modifiers.is_empty() => {
+            match part.as_ident().map(|ident| ident.value.as_str()) {
+                Some("smallserial") => DataType::SmallInt(None),
+                Some("bigserial") => DataType::BigInt(None),
+                Some("serial") => DataType::Integer(None),
+                _ => data_type.clone(),
+            }
+        }
+        _ => data_type.clone(),
+    }
 }
 
 /// The data type `type_name` carrying `typmod` spells, a type of the

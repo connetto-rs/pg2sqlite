@@ -22,7 +22,8 @@ pub enum WrapperKind {
     /// writes.
     ReadOnly,
     /// The acting role's grants on a table without row-level security, which
-    /// it cannot read in full or can insert into only in part. The physical
+    /// it cannot read in full, can insert into only in part, or whose default
+    /// draws from a sequence it may not advance. The physical
     /// table carries the configured suffix, a view holds the logical name with
     /// the columns the role may read, and INSTEAD OF triggers refuse the
     /// writes it may not make. A column the role cannot read, other than a
@@ -44,7 +45,10 @@ pub enum WrapperKind {
     /// embedder fills the table by subscribing to the view as the role, lands
     /// the rows by that key, and applies a write the client makes to the
     /// table as the same write on the view. `BEFORE` triggers refuse the
-    /// writes PostgreSQL refuses through the view.
+    /// writes PostgreSQL refuses through the view. A table whose key draws
+    /// from a sequence the role may not advance is `WITHOUT ROWID`, so the
+    /// client's insert leaving the key out is refused rather than assigned
+    /// one.
     ViewTable,
 }
 

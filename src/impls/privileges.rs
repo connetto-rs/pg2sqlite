@@ -2,9 +2,10 @@
 //! its translation takes as a result.
 //!
 //! A table the role reads and writes in full stays a plain table. A table the
-//! role cannot read in full, or can insert into only in part, has a backing
-//! table behind a view holding its logical name, as a table with row-level
-//! security does. The view projects the readable columns, and its `INSTEAD OF`
+//! role cannot read in full, can insert into only in part, or holds a default
+//! drawing from a sequence the role may not advance has a backing table
+//! behind a view holding its logical name, as a table with row-level security
+//! does. The view projects the readable columns, and its `INSTEAD OF`
 //! triggers see which columns an insert supplied, which a `BEFORE` trigger on
 //! a plain table cannot tell from a default.
 
@@ -14,7 +15,7 @@ pub(crate) mod statement_refusals;
 pub(crate) use needs::{Checked, unheld_table};
 use sql_traits::{
     structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, TableLike},
+    traits::{ColumnLike, DatabaseLike, SequenceLike, TableLike},
 };
 use sqlparser::ast::{CreateTable, ObjectName};
 
@@ -38,6 +39,14 @@ struct ColumnGrant {
     update: bool,
 }
 
+/// A column whose default draws from a sequence the acting role may not
+/// advance, holding neither `USAGE` nor `UPDATE` on it.
+#[derive(Debug, Clone)]
+struct UndrawnDefault {
+    column: String,
+    sequence: String,
+}
+
 /// What the acting role may do with one table, as PostgreSQL's privilege
 /// checks answer for each command and column.
 #[derive(Debug, Clone)]
@@ -46,6 +55,8 @@ pub(crate) struct RoleTable {
     columns: Vec<ColumnGrant>,
     delete: bool,
     truncate: bool,
+    /// The columns whose default the role may not draw, in declaration order.
+    undrawn: Vec<UndrawnDefault>,
 }
 
 impl RoleTable {
@@ -72,7 +83,7 @@ impl RoleTable {
                     }
                 })
                 .collect();
-            return Ok(Self { columns, delete: true, truncate: true });
+            return Ok(Self { columns, delete: true, truncate: true, undrawn: Vec::new() });
         };
         let held = table.privileges(role, schema)?;
         let columns = table
@@ -86,7 +97,20 @@ impl RoleTable {
                 }
             })
             .collect();
-        Ok(Self { columns, delete: held.delete, truncate: held.truncate })
+        let mut undrawn = Vec::new();
+        for column in table.columns(schema)? {
+            for sequence in column.drawn_sequences(schema) {
+                let drawable = sequence.privileges(role, schema)?;
+                if !(drawable.usage || drawable.update) {
+                    undrawn.push(UndrawnDefault {
+                        column: column.column_name().to_string(),
+                        sequence: sequence.stored_sequence_name().into_owned(),
+                    });
+                    break;
+                }
+            }
+        }
+        Ok(Self { columns, delete: held.delete, truncate: held.truncate, undrawn })
     }
 
     /// What `role` holds on `table` of `schema`, an epoch's schema of the
@@ -193,11 +217,21 @@ impl RoleTable {
     }
 
     /// Whether a plain table cannot carry the role's grants, because a column
-    /// has to be hidden or an insert has to be told apart from a default.
+    /// has to be hidden, an insert has to be told apart from a default, or a
+    /// default draws from a sequence the role may not advance.
     pub(crate) fn needs_view(&self) -> bool {
         self.reads_any()
             && (!self.columns.iter().all(|column| column.select)
-                || (self.inserts_any() && !self.columns.iter().all(|column| column.insert)))
+                || (self.inserts_any()
+                    && (!self.columns.iter().all(|column| column.insert)
+                        || !self.undrawn.is_empty())))
+    }
+
+    /// Each column whose default draws from a sequence the role may not
+    /// advance, with the first such sequence, as PostgreSQL's
+    /// `permission denied for sequence` names it.
+    pub(crate) fn undrawn_defaults(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.undrawn.iter().map(|undrawn| (undrawn.column.as_str(), undrawn.sequence.as_str()))
     }
 
     /// The columns the role may `SELECT`, in declaration order.
