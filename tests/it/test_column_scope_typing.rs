@@ -122,6 +122,22 @@ fn a_bare_reference_two_relations_expose_is_refused() {
     );
 }
 
+/// A name a `USING` or `NATURAL` join merges reads at the type its two
+/// joined columns meet at.
+#[test]
+fn a_merged_join_column_reads_its_sides_type() {
+    for join in ["JOIN b USING (flag)", "LEFT JOIN b USING (flag)", "NATURAL JOIN b"] {
+        let value = run(&format!(
+            "CREATE TABLE a (flag BOOLEAN);
+             CREATE TABLE b (flag BOOLEAN);
+             INSERT INTO a VALUES (TRUE);
+             INSERT INTO b VALUES (TRUE);
+             SELECT to_json(flag)::text FROM a {join};"
+        ));
+        assert_eq!(value, "true", "{join}");
+    }
+}
+
 #[test]
 fn an_alias_resolves_to_the_table_it_names() {
     let value = run(r#"

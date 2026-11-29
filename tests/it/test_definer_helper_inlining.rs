@@ -528,24 +528,27 @@ fn a_declared_user_defined_function_is_called_rather_than_inlined() {
     );
 }
 
-/// Resources, the grants on them, and helpers over them whose arms call
-/// another helper, pair their rows with enum labels, or cap the key they
-/// return by another helper's set, returning one column or, as connetto's
-/// `sharable_grants` does, which role the caller may grant on which resource.
+/// Resources, the grants on them, grants retired under an enum declaring no
+/// label, and helpers over them whose arms call another helper, pair their
+/// rows with enum labels, or cap the key they return by another helper's set,
+/// returning one column or, as connetto's `sharable_grants` does, which role
+/// the caller may grant on which resource.
 const SHARING: &str = "
 CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
 CREATE TYPE share_role AS ENUM ('reader', 'writer', 'admin');
 CREATE TYPE no_role AS ENUM ();
 CREATE TABLE resources (id TEXT PRIMARY KEY, writers_can_share BOOLEAN NOT NULL);
 CREATE TABLE share_grants (
-  resource_id TEXT NOT NULL REFERENCES resources (id), principal_id TEXT NOT NULL, role TEXT NOT NULL
+  resource_id TEXT NOT NULL REFERENCES resources (id), principal_id TEXT NOT NULL,
+  role share_role NOT NULL
 );
-CREATE FUNCTION resources_with(min_role TEXT) RETURNS SETOF TEXT
+CREATE TABLE retired_grants (principal_id TEXT NOT NULL, role no_role NOT NULL);
+CREATE FUNCTION resources_with(min_role share_role) RETURNS SETOF TEXT
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   SELECT resource_id FROM share_grants
   WHERE principal_id = current_setting('app.user_id', true) AND (role = 'admin' OR role = min_role)
 $$;
-CREATE FUNCTION resources_administered(min_role TEXT) RETURNS SETOF TEXT
+CREATE FUNCTION resources_administered(min_role share_role) RETURNS SETOF TEXT
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   SELECT resource_id FROM share_grants
   WHERE principal_id = current_setting('app.user_id', true) AND min_role = 'admin'
@@ -600,8 +603,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   CROSS JOIN (VALUES ('reader'::share_role), ('writer'::share_role)) allowed(role)
   WHERE resource.writers_can_share AND resource.id IN (SELECT resources_with('writer'))
 $$;
-ALTER FUNCTION resources_with(TEXT) OWNER TO helper_owner;
-ALTER FUNCTION resources_administered(TEXT) OWNER TO helper_owner;
+ALTER FUNCTION resources_with(share_role) OWNER TO helper_owner;
+ALTER FUNCTION resources_administered(share_role) OWNER TO helper_owner;
 ALTER FUNCTION administered_resources() OWNER TO helper_owner;
 ALTER FUNCTION unreached_resources() OWNER TO helper_owner;
 ALTER FUNCTION granted_roles() OWNER TO helper_owner;
@@ -614,6 +617,7 @@ ALTER FUNCTION sharable_grants() OWNER TO helper_owner;
 GRANT SELECT ON resources, share_grants TO helper_owner;
 ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
 ALTER TABLE share_grants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE retired_grants ENABLE ROW LEVEL SECURITY;
 ";
 
 /// What `resources_with('admin')` returns, as the body of its helper
@@ -626,30 +630,33 @@ const ADMINISTERED: &str = "SELECT arm.resource_id FROM share_grants_rls AS arm 
 const WRITTEN: &str = "SELECT arm.resource_id FROM share_grants_rls AS arm \
                        WHERE arm.principal_id = app_user() AND arm.role IN ('admin', 'writer')";
 
-/// The script translating [`SHARING`] under a policy keeping the grants
-/// `predicate` holds for, and the condition its view `share_grants` keeps
-/// them by.
-fn shared(predicate: &str) -> (Script<String>, String) {
+/// A table of [`SHARING`] under row-level security, by its name and the
+/// columns its view reads.
+type Table = (&'static str, &'static str);
+
+const SHARE_GRANTS: Table = ("share_grants", "resource_id, principal_id, role");
+
+const RETIRED_GRANTS: Table = ("retired_grants", "principal_id, role");
+
+/// The script translating [`SHARING`] under a policy keeping the rows of
+/// `table` `predicate` holds for, and the condition its view keeps them by.
+fn shared((table, columns): Table, predicate: &str) -> (Script<String>, String) {
     let script = translated(
-        &format!(
-            "{SHARING}CREATE POLICY share_grants_read ON share_grants FOR SELECT \
-             USING ({predicate});"
-        ),
+        &format!("{SHARING}CREATE POLICY {table}_read ON {table} FOR SELECT USING ({predicate});"),
         &options(),
     );
-    let view = statement(&script, "share_grants");
-    let prefix = "CREATE VIEW share_grants AS SELECT resource_id, principal_id, role \
-                  FROM share_grants_rls WHERE ";
-    let condition = view.strip_prefix(prefix).unwrap_or_else(|| panic!("{view}")).to_owned();
+    let view = statement(&script, table);
+    let prefix = format!("CREATE VIEW {table} AS SELECT {columns} FROM {table}_rls WHERE ");
+    let condition = view.strip_prefix(&prefix).unwrap_or_else(|| panic!("{view}")).to_owned();
     (script, condition)
 }
 
 /// The body of the function `helper` answers a call by, under a policy
-/// keeping the grants whose `column` that call returns, with the hash of
-/// each helper function the body calls written `#`, and the script holding
-/// those.
-fn helper_body(column: &str, helper: &str) -> (Script<String>, String) {
-    let (script, condition) = shared(&format!("{column} IN (SELECT {helper}())"));
+/// keeping the rows of `table` whose `column` that call returns, with the
+/// hash of each helper function the body calls written `#`, and the script
+/// holding those.
+fn helper_body(table: Table, column: &str, helper: &str) -> (Script<String>, String) {
+    let (script, condition) = shared(table, &format!("{column} IN (SELECT {helper}())"));
     assert_eq!(
         helpers::unhashed(&condition),
         format!("({column} IN (SELECT {helper} FROM {helper}_#()))")
@@ -661,7 +668,7 @@ fn helper_body(column: &str, helper: &str) -> (Script<String>, String) {
 /// An arm reading another helper's rows reads them by position.
 #[test]
 fn a_called_arm_reads_the_called_helpers_rows() {
-    let (script, body) = helper_body("resource_id", "administered_resources");
+    let (script, body) = helper_body(SHARE_GRANTS, "resource_id", "administered_resources");
     assert_eq!(
         helpers::unhashed(&body),
         "SELECT called.column_0 FROM (SELECT resources_with AS column_0 FROM resources_with_#()) \
@@ -673,7 +680,7 @@ fn a_called_arm_reads_the_called_helpers_rows() {
 /// An arm calling a helper that keeps no row for its arguments keeps none.
 #[test]
 fn a_called_arm_over_no_row_keeps_no_row() {
-    let (script, body) = helper_body("resource_id", "unreached_resources");
+    let (script, body) = helper_body(SHARE_GRANTS, "resource_id", "unreached_resources");
     assert_eq!(
         helpers::unhashed(&body),
         "SELECT called.column_0 FROM (SELECT resources_administered AS column_0 FROM \
@@ -686,7 +693,7 @@ fn a_called_arm_over_no_row_keeps_no_row() {
 /// order, or with each label a `VALUES` list writes.
 #[test]
 fn an_arm_pairs_its_rows_with_each_label() {
-    let (script, body) = helper_body("role", "granted_roles");
+    let (script, body) = helper_body(SHARE_GRANTS, "role", "granted_roles");
     assert_eq!(
         helpers::unhashed(&body),
         "SELECT labels_0.label FROM (SELECT resources_with AS column_0 FROM resources_with_#()) \
@@ -694,7 +701,7 @@ fn an_arm_pairs_its_rows_with_each_label() {
          UNION ALL SELECT 'admin' AS label) AS labels_0"
     );
     assert_eq!(called_body(&script, &body, "resources_with"), ADMINISTERED);
-    let (_, body) = helper_body("role", "listed_roles");
+    let (_, body) = helper_body(SHARE_GRANTS, "role", "listed_roles");
     assert_eq!(
         body,
         "SELECT labels_0.label FROM share_grants_rls AS arm \
@@ -706,7 +713,7 @@ fn an_arm_pairs_its_rows_with_each_label() {
 /// An enum declaring no label pairs a row with none.
 #[test]
 fn an_enum_without_labels_pairs_a_row_with_none() {
-    let (_, body) = helper_body("role", "no_roles");
+    let (_, body) = helper_body(RETIRED_GRANTS, "role", "no_roles");
     assert_eq!(
         body,
         "SELECT labels_0.label FROM share_grants_rls AS arm \
@@ -719,7 +726,7 @@ fn an_enum_without_labels_pairs_a_row_with_none() {
 /// other conditions, keeps the rows whose key that set holds.
 #[test]
 fn a_returned_key_is_capped_by_another_helpers_set() {
-    let (script, body) = helper_body("resource_id", "sharable_resources");
+    let (script, body) = helper_body(SHARE_GRANTS, "resource_id", "sharable_resources");
     assert_eq!(
         helpers::unhashed(&body),
         "SELECT arm.id FROM resources_rls AS arm WHERE arm.writers_can_share IN (true) \
@@ -744,8 +751,10 @@ const WRITTEN_SHARES: &str = "SELECT arm.id, labels_1.label FROM resources_rls A
 /// keeping the grants whose resource `helper` returns, and the script
 /// holding it.
 fn keyed_by(helper: &str) -> (Script<String>, String) {
-    let (script, condition) =
-        shared(&format!("resource_id IN (SELECT share.resource_id FROM {helper}() share)"));
+    let (script, condition) = shared(
+        SHARE_GRANTS,
+        &format!("resource_id IN (SELECT share.resource_id FROM {helper}() share)"),
+    );
     assert_eq!(
         helpers::unhashed(&condition),
         format!(
