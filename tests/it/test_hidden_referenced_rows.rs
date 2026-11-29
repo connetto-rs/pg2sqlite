@@ -389,6 +389,19 @@ fn a_key_into_a_withheld_column_of_hidden_rows_is_left_to_the_server_whole() {
           references handle of users, which the acting role cannot read and the replica holds as \
           NULL"]
     );
+
+    // Renaming the referencing table or dropping its key column has no
+    // referenced side to move or drop.
+    let script = Pg2Sqlite::default()
+        .sql(&format!(
+            "{pg} ALTER TABLE memberships RENAME TO members; ALTER TABLE members DROP COLUMN handle;"
+        ))
+        .expect("parse")
+        .translate_to_sql(&options())
+        .expect("translate");
+    for statement in script.into_vec() {
+        assert!(!statement.contains("_pg2sqlite_key"), "{statement}");
+    }
 }
 
 #[test]
