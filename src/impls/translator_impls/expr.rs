@@ -70,7 +70,7 @@ use crate::{
             case_fold,
             create_index::FtsKey,
             data_type::{MAX_NUMERIC_PRECISION, exact_numeric_info, numeric_precision_and_scale},
-            definer_helper::helper_membership,
+            definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
             helpers::Forward,
             uuid::uuid_as_text,
@@ -5373,6 +5373,12 @@ impl TranslateUnfinished for Expr {
                          Restructure as separate GROUP BY queries and UNION ALL the results."
                         .to_string(),
                 ));
+            }
+            Expr::Subquery(subquery) => {
+                match helper_value(subquery, schema, options, emit)? {
+                    Some(value) => value,
+                    None => translate_expr_recursive::<Forward>(self, schema, options, emit)?,
+                }
             }
             Expr::In { expr: operand, target: InTarget::Subquery(subquery), negated, global } => {
                 if crate::impls::expression_type::is_interval_typed(operand, schema, options) {
