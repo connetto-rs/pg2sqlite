@@ -25,8 +25,9 @@ use crate::{
         shared_helpers::{
             ColumnReferences, ColumnRewrites, carries_default_keyword, declares_always_identity,
             extract_columns_from_expr, is_default_keyword, is_generated_expression_column,
-            substituted_assignment_default, translate_conflict_predicate,
-            translate_on_conflict_do_update, without_generated_defaults,
+            reject_generated_key_assignment, substituted_assignment_default,
+            translate_conflict_predicate, translate_on_conflict_do_update,
+            without_generated_defaults,
         },
         translator_impls::rls,
     },
@@ -460,6 +461,16 @@ fn translate_on_insert(
             let scope = crate::options::query_column_scope(&scope_query, written)?;
             let scoped = options.with_scope(&scope);
             let options = &scoped;
+            if let Some(table) = target.optional() {
+                for assignment in &do_update.assignments {
+                    reject_generated_key_assignment(
+                        &assignment.target,
+                        &assignment.value,
+                        table,
+                        schema,
+                    )?;
+                }
+            }
             // PostgreSQL writes the declared default for a DO UPDATE DEFAULT.
             let substituted = substitute_do_update_defaults(
                 do_update,
