@@ -9,9 +9,14 @@
 //! different wrappers. An explicit `NULL` key is the one place the replica
 //! answers differently, since SQLite hands its trigger the same `NULL` for a
 //! key the statement left out.
+//!
+//! The strict cases run statements PostgreSQL takes as written through the
+//! translation under strict validation, which sends `RETURNING` and
+//! `ON CONFLICT` past the view, so the translation refuses the draws there.
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{
+    errors::Error,
     manifest::WrapperKind,
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
 };
@@ -100,6 +105,9 @@ enum Statement {
     /// `INSERT INTO t (body) SELECT body FROM t WHERE id = $1`, which draws
     /// the key for every row selected.
     InsertSelectedBody(i32),
+    /// A statement PostgreSQL runs as written and the replica runs as the
+    /// translation emits it.
+    Translated(&'static str),
 }
 
 /// A row as the storage holds it, `(id, body)`.
@@ -178,6 +186,11 @@ macro_rules! runner {
                             wrote,
                         )
                     }
+                    // The translation's input and output are runtime text no
+                    // typed DSL carries.
+                    Statement::Translated(sql) => {
+                        answer(diesel::sql_query(sql).execute(connection), wrote)
+                    }
                 }
             }
         }
@@ -238,16 +251,22 @@ impl Source {
 struct Replica {
     runner: SqliteRunner,
     wrapper: WrapperKind,
+    /// The PostgreSQL schema the replica was translated from.
+    source: String,
+    options: Pg2SqliteOptions,
+    /// How many statements the schema alone translates to.
+    translated_schema: usize,
 }
 
 impl Replica {
-    fn new(table: &str, grants: &str, row_security: bool, acting: &str) -> Self {
+    fn new(table: &str, grants: &str, row_security: bool, strict: bool, acting: &str) -> Self {
         let security = if row_security { ROW_SECURITY } else { "" };
         let source = format!("{ROLES}{table}{security}{grants}");
         let options = Pg2SqliteOptions::default()
             .with_rls_audit_table_name("rls_audit")
             .with_deployment(deployment([acting], []))
             .with_acting_role(acting);
+        let options = if strict { options.with_strict_rls_validation() } else { options };
         let translator = Pg2Sqlite::default().sql(&source).expect("parse");
         let wrapper = translator
             .translation_manifest(&options)
@@ -274,7 +293,13 @@ impl Replica {
                 .execute(&mut connection)
                 .unwrap_or_else(|error| panic!("{error}\n{statement}"));
         }
-        let mut replica = Self { runner: SqliteRunner { connection }, wrapper };
+        let mut replica = Self {
+            runner: SqliteRunner { connection },
+            wrapper,
+            source,
+            options,
+            translated_schema: translated.len(),
+        };
         replica.seed();
         for statement in &triggers {
             diesel::sql_query(statement)
@@ -297,6 +322,32 @@ impl Replica {
             diesel::insert_into(t::table).values(t::body.eq("a")).execute(connection)
         }
         .expect("seed the row");
+    }
+
+    fn run(&mut self, statement: Statement) -> Answer {
+        let Statement::Translated(sql) = statement else { return self.runner.run(statement) };
+        let translated = match Pg2Sqlite::default()
+            .sql(&format!("{}{sql};", self.source))
+            .expect("parse")
+            .translate(&self.options)
+        {
+            Ok(script) => script.into_vec(),
+            Err(Error::TranslationRefusal(refusal)) => return refused(refusal.detail()),
+            Err(error) => panic!("pg2sqlite failed on {sql}: {error}"),
+        };
+        let mut answered = Answer::Wrote;
+        for emitted in &translated[self.translated_schema..] {
+            let emitted = emitted.to_string();
+            // The translation's output is runtime text no typed DSL carries.
+            answered =
+                answer(diesel::sql_query(&emitted).execute(&mut self.runner.connection), |_| {
+                    Answer::Wrote
+                });
+            if answered != Answer::Wrote {
+                break;
+            }
+        }
+        answered
     }
 
     fn stored(&mut self) -> Vec<Stored> {
@@ -332,15 +383,26 @@ const fn diverge(statement: Statement, postgres: Answer, replica: Answer) -> Ste
 /// and without row-level security, comparing every answer and, after every
 /// step both engines answer alike, the storage.
 fn assert_parity(table: &str, grants: &str, acting: &str, steps: &[Step]) {
+    assert_parity_in(false, table, grants, acting, steps);
+}
+
+/// [`assert_parity`] with the replica translated under strict validation.
+fn assert_strict_parity(table: &str, grants: &str, acting: &str, steps: &[Step]) {
+    assert_parity_in(true, table, grants, acting, steps);
+}
+
+fn assert_parity_in(strict: bool, table: &str, grants: &str, acting: &str, steps: &[Step]) {
     for row_security in [false, true] {
         let mut postgres = Source::new(table, grants, row_security, acting);
-        let mut replica = Replica::new(table, grants, row_security, acting);
+        let mut replica = Replica::new(table, grants, row_security, strict, acting);
         for step in steps {
-            let context =
-                format!("{:?} as {acting} under {grants:?}, RLS {row_security}", step.statement);
+            let context = format!(
+                "{:?} as {acting} under {grants:?}, RLS {row_security}, strict {strict}",
+                step.statement
+            );
             assert_eq!(postgres.run(step.statement), step.postgres, "PostgreSQL, {context}");
             let expected = step.replica.as_ref().unwrap_or(&step.postgres);
-            assert_eq!(&replica.runner.run(step.statement), expected, "the replica, {context}");
+            assert_eq!(&replica.run(step.statement), expected, "the replica, {context}");
             if step.replica.is_none() {
                 assert_eq!(replica.stored(), postgres.stored(), "the storage, {context}");
             }
@@ -545,35 +607,185 @@ fn a_draw_through_a_superuser_view_held_as_a_table_is_checked_against_the_caller
     assert_view_draw_checks_the_caller("GRANT SELECT, INSERT ON v TO alice;");
 }
 
-/// Under strict validation an insert with `RETURNING` goes to the backing
-/// table past the view's trigger, so the translation refuses there the draws
-/// PostgreSQL refuses when the insert runs.
+/// Every way a statement sent past the view can draw the key, by leaving it
+/// out, writing `DEFAULT` into it, or filling it from an implicit column list,
+/// is refused whole, with the keyed rows of a mixed `VALUES` list. A keyed
+/// insert and an `ON CONFLICT` skipping a keyed row go through.
 #[test]
-fn a_returning_insert_drawing_the_key_is_refused_at_translation() {
-    let options = Pg2SqliteOptions::default()
-        .with_rls_audit_table_name("rls_audit")
-        .with_strict_rls_validation()
-        .with_deployment(deployment(["alice"], []))
-        .with_acting_role("alice");
-    let translated = |statement: &str| {
-        Pg2Sqlite::default()
-            .sql(&format!("{ROLES}{SERIAL}GRANT SELECT, INSERT ON t TO alice; {statement};"))
-            .expect("parse")
-            .translate(&options)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    };
-    for drawn in [
-        "INSERT INTO t (body) VALUES ('b') RETURNING id",
-        "INSERT INTO t (id, body) VALUES (DEFAULT, 'b') RETURNING id",
-        "INSERT INTO t DEFAULT VALUES RETURNING id",
-        // PostgreSQL answers 23502 here, and the replica's rowid would assign a
-        // key.
-        "INSERT INTO t (id, body) VALUES (NULL, 'b') RETURNING id",
-    ] {
-        let refusal = translated(drawn).expect_err(drawn);
-        assert!(refusal.contains(DENIED), "{drawn}: {refusal}");
-    }
-    translated("INSERT INTO t (id, body) VALUES (5, 'b') RETURNING id")
-        .expect("an explicit key draws nothing");
+fn a_translated_insert_drawing_the_key_is_refused_past_the_view() {
+    assert_strict_parity(
+        SERIAL,
+        "GRANT SELECT, INSERT ON t TO alice;",
+        "alice",
+        &[
+            agree(
+                Statement::Translated("INSERT INTO t (body) VALUES ('b') RETURNING id"),
+                refused(DENIED),
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (id, body) VALUES (DEFAULT, 'b') RETURNING id",
+                ),
+                refused(DENIED),
+            ),
+            agree(
+                Statement::Translated("INSERT INTO t DEFAULT VALUES RETURNING id"),
+                refused(DENIED),
+            ),
+            agree(
+                Statement::Translated("INSERT INTO t VALUES (DEFAULT, 'b') RETURNING id"),
+                refused(DENIED),
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (id, body) VALUES (2, 'c'), (DEFAULT, 'd') RETURNING id",
+                ),
+                refused(DENIED),
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (body) VALUES ('b') ON CONFLICT (id) DO NOTHING",
+                ),
+                refused(DENIED),
+            ),
+            agree(
+                Statement::Translated("INSERT INTO t (body) VALUES ('b') ON CONFLICT DO NOTHING"),
+                refused(DENIED),
+            ),
+            diverge(
+                Statement::Translated("INSERT INTO t (id, body) VALUES (NULL, 'b') RETURNING id"),
+                refused(
+                    r#"null value in column "id" of relation "t" violates not-null constraint"#,
+                ),
+                refused(DENIED),
+            ),
+            agree(
+                Statement::Translated("INSERT INTO t (id, body) VALUES (2, 'c') RETURNING id"),
+                Answer::Wrote,
+            ),
+            agree(
+                Statement::Translated("INSERT INTO t VALUES (3, 'd') RETURNING id"),
+                Answer::Wrote,
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (id, body) VALUES (1, 'z') ON CONFLICT (id) DO NOTHING",
+                ),
+                Answer::Wrote,
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (id, body) VALUES (4, 'e') ON CONFLICT DO NOTHING",
+                ),
+                Answer::Wrote,
+            ),
+            agree(Statement::Select, rows(&[(1, "a"), (2, "c"), (3, "d"), (4, "e")])),
+        ],
+    );
+}
+
+/// An upsert drawing the key is refused before it can reach the row it would
+/// update, and one naming the key updates it.
+#[test]
+fn a_translated_upsert_drawing_the_key_is_refused_past_the_view() {
+    assert_strict_parity(
+        SERIAL,
+        "GRANT SELECT, INSERT, UPDATE ON t TO alice;",
+        "alice",
+        &[
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (body) VALUES ('b') \
+                     ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+                ),
+                refused(DENIED),
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (id, body) VALUES (1, 'z') \
+                     ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+                ),
+                Answer::Wrote,
+            ),
+            agree(Statement::Select, rows(&[(1, "z")])),
+        ],
+    );
+}
+
+/// The translation refuses an `INSERT ... SELECT` leaving the key out whatever
+/// it selects, where PostgreSQL draws nothing for a query returning no row.
+#[test]
+fn a_translated_insert_selecting_no_row_is_refused_past_the_view() {
+    assert_strict_parity(
+        SERIAL,
+        "GRANT SELECT, INSERT ON t TO alice;",
+        "alice",
+        &[diverge(
+            Statement::Translated(
+                "INSERT INTO t (body) SELECT body FROM t WHERE id = 999 RETURNING id",
+            ),
+            Answer::Wrote,
+            refused(DENIED),
+        )],
+    );
+}
+
+/// With `USAGE` on the sequence every shape drawing the key past the view goes
+/// through and draws what PostgreSQL draws.
+#[test]
+fn usage_on_the_sequence_lets_a_translated_insert_draw_the_key() {
+    assert_strict_parity(
+        SERIAL,
+        "GRANT SELECT, INSERT ON t TO alice; GRANT USAGE ON SEQUENCE t_id_seq TO alice;",
+        "alice",
+        &[
+            agree(
+                Statement::Translated("INSERT INTO t (body) VALUES ('b') RETURNING id"),
+                Answer::Wrote,
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (body) VALUES ('c') ON CONFLICT (id) DO NOTHING",
+                ),
+                Answer::Wrote,
+            ),
+            agree(
+                Statement::Translated("INSERT INTO t (body) VALUES ('d') ON CONFLICT DO NOTHING"),
+                Answer::Wrote,
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (id, body) VALUES (DEFAULT, 'e'), (10, 'f') RETURNING id",
+                ),
+                Answer::Wrote,
+            ),
+            agree(
+                Statement::Select,
+                rows(&[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (10, "f")]),
+            ),
+        ],
+    );
+}
+
+/// An identity column drawn past the view needs no sequence privilege either.
+#[test]
+fn an_identity_key_drawn_past_the_view_needs_no_sequence_privilege() {
+    assert_strict_parity(
+        IDENTITY,
+        "GRANT SELECT, INSERT ON t TO alice;",
+        "alice",
+        &[
+            agree(
+                Statement::Translated("INSERT INTO t (body) VALUES ('b') RETURNING id"),
+                Answer::Wrote,
+            ),
+            agree(
+                Statement::Translated(
+                    "INSERT INTO t (body) VALUES ('c') ON CONFLICT (id) DO NOTHING",
+                ),
+                Answer::Wrote,
+            ),
+            agree(Statement::Select, rows(&[(1, "a"), (2, "b"), (3, "c")])),
+        ],
+    );
 }
