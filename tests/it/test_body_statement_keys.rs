@@ -276,6 +276,49 @@ fn hidden_referenced_rows_have_no_body_check() {
     }
 }
 
+diesel::table! {
+    /// The backing table of `p`.
+    p_rls (id) {
+        id -> Integer,
+        code -> Nullable<Text>,
+    }
+}
+
+#[test]
+fn a_key_into_a_withheld_column_has_no_body_check() {
+    let options = Pg2SqliteOptions::default()
+        .with_deployment(crate::helpers::deployment::deployment(["app"], []))
+        .with_rls_audit_table_name("rls_audit")
+        .with_rls_exemption_function("key_write_exempt")
+        .with_acting_role("app");
+    let statements = translated(
+        "CREATE ROLE app;
+         CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE);
+         CREATE TABLE t (id INT PRIMARY KEY, code TEXT REFERENCES p (code));
+         GRANT SELECT (id) ON p TO app;
+         GRANT ALL ON t TO app;",
+        "INSERT INTO t VALUES (3, 'x');",
+        &options,
+    );
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    connection.batch_execute("PRAGMA foreign_keys = ON;").expect("enable foreign keys");
+    key_write_exempt_utils::register_nondeterministic_impl(&mut connection, || true)
+        .expect("exempt the delivery");
+    for statement in &statements {
+        connection.batch_execute(statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    // The backing table holds what the server sends a reader of `id` alone.
+    diesel::insert_into(p_rls::table)
+        .values((p_rls::id.eq(1), p_rls::code.eq(None::<&str>)))
+        .execute(&mut connection)
+        .expect("deliver p");
+    key_write_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
+        .expect("end the exemption");
+    connection
+        .batch_execute("INSERT INTO requests VALUES (1)")
+        .expect("the key into the withheld code is the server's");
+}
+
 #[test]
 fn an_inlined_helper_checks_each_statement() {
     let schema = format!(
@@ -359,7 +402,7 @@ fn a_definer_helper_checks_each_statement() {
 }
 
 diesel::define_sql_function! {
-    /// Whether a write passes the guards, which no write in these tests does.
+    /// Whether a write passes the guards.
     fn key_write_exempt() -> diesel::sql_types::Bool;
 }
 

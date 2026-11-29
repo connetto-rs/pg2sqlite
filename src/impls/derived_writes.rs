@@ -41,6 +41,7 @@ use crate::{
         session_variable::acting_role_and_deployment,
         translator_impls::{
             off_replica::OffReplica, overlay, rls::hiding_policies, trigger_slots::TableKey,
+            withheld::Withheld,
         },
         unlabelled_body::unlabelled_body,
     },
@@ -471,10 +472,12 @@ fn action_writes_rows(action: Option<ReferentialAction>) -> Option<ReferentialAc
 /// Reports and answers `true` when the replica leaves out `key`, declared on
 /// `table` over `columns` and named `name`: every key under
 /// [`Pg2SqliteOptions::with_foreign_keys_omitted`](crate::options::Pg2SqliteOptions::with_foreign_keys_omitted),
-/// else one whose actions write child rows the server writes itself under
-/// [`Pg2SqliteOptions::with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function).
-/// A key into a table left off the replica answers `false`, since it leaves
-/// with that table unreported.
+/// one whose actions write child rows the server writes itself under
+/// [`Pg2SqliteOptions::with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function),
+/// and one referencing a column the acting role cannot read, which the
+/// replica holds as NULL in every row the server sends. A key into a table
+/// left off the replica answers `false`, since it leaves with that table
+/// unreported.
 ///
 /// The key goes whole. Kept as `NO ACTION` it would refuse an offline delete
 /// of a parent whose children the server removes, which the replica still
@@ -501,7 +504,19 @@ pub(crate) fn foreign_key_left_to_server(
              overlay, where SQLite cannot check a key across the merged rows"
                 .to_owned()
         }
-        None => return Ok(false),
+        None => {
+            let withheld = Withheld::referenced_by(key, schema, options)?;
+            if withheld.is_empty() {
+                return Ok(false);
+            }
+            let columns: Vec<&str> = withheld.iter().map(|column| column.value.as_str()).collect();
+            format!(
+                "it references {} of {}, which the acting role cannot read and the replica holds \
+                 as NULL",
+                columns.join(", "),
+                last_ident_value_or_display(&key.foreign_table)
+            )
+        }
     };
     if OffReplica::of(&key.foreign_table, schema, options)?.is_some() {
         return Ok(false);
@@ -576,9 +591,6 @@ pub(crate) fn column_without_keys_left_to_server(
     options: &TranslationContext<'_>,
     emit: WarningSink<'_>,
 ) -> Result<Option<ColumnDef>, Error> {
-    if options.get_server_derived_write_function().is_none() && !options.is_foreign_keys_omitted() {
-        return Ok(None);
-    }
     let mut kept: Option<Vec<_>> = None;
     for (index, option) in column.options.iter().enumerate() {
         if let ColumnOption::ForeignKey(key) = &option.option

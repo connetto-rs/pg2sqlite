@@ -354,6 +354,44 @@ fn the_report_names_no_policy_when_none_lets_the_role_read() {
 }
 
 #[test]
+fn a_key_into_a_withheld_column_of_hidden_rows_is_left_to_the_server_whole() {
+    let pg = "CREATE ROLE app;
+              CREATE TABLE users (id INT PRIMARY KEY, handle TEXT UNIQUE);
+              ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+              GRANT SELECT (id), DELETE ON users TO app;
+              CREATE POLICY users_select ON users FOR SELECT TO app USING (id > 0);
+              CREATE POLICY users_delete ON users FOR DELETE TO app USING (true);
+              CREATE TABLE memberships (
+                  id INT PRIMARY KEY,
+                  handle TEXT REFERENCES users (handle) ON DELETE CASCADE
+              );
+              GRANT SELECT, INSERT, UPDATE, DELETE ON memberships TO app;";
+    let report = Pg2Sqlite::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_with_report(&options())
+        .expect("translate");
+    let keys: Vec<String> = report
+        .warnings
+        .iter()
+        .filter(|warning| {
+            matches!(
+                warning,
+                TranslationWarning::HiddenReferencedRows { .. }
+                    | TranslationWarning::LeftToServer { .. }
+            )
+        })
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        keys,
+        ["left FOREIGN KEY (handle) REFERENCES users on memberships to the server, since it \
+          references handle of users, which the acting role cannot read and the replica holds as \
+          NULL"]
+    );
+}
+
+#[test]
 fn renaming_the_referencing_table_moves_the_referenced_side() {
     let pg = script_with(
         "name = 'visible'",

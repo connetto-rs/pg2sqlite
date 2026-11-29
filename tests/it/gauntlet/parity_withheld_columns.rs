@@ -1,17 +1,18 @@
 //! Parity test: a column the acting role cannot read reaches its replica as
 //! NULL, since the server sends a reader of part of a table only the columns
 //! it may read. The backing table stores such a row whatever the column's
-//! `NOT NULL`, `CHECK` or `NULLS NOT DISTINCT` key declares, and the role's
-//! own writes are still held to them, so both engines answer each write
-//! alike.
+//! `NOT NULL`, `CHECK` or `NULLS NOT DISTINCT` key declares, and whatever
+//! foreign key references the column, and the role's own writes are still
+//! held to the first three, so both engines answer each write alike.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use diesel::{
     pg::PgConnection, prelude::*, result::Error as DieselError, sql_types::Bool,
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, TranslationWarning};
 
 use crate::helpers::{deployment::deployment, establish_connection, postgres as postgres_harness};
 
@@ -47,9 +48,30 @@ mod schema {
             state -> Nullable<Text>,
         }
     }
+    diesel::table! {
+        codes (id) {
+            id -> Integer,
+            label -> Nullable<Text>,
+            code -> Nullable<Text>,
+        }
+    }
+    diesel::table! {
+        /// The table behind the `codes` view on the SQLite side.
+        codes_rls (id) {
+            id -> Integer,
+            label -> Nullable<Text>,
+            code -> Nullable<Text>,
+        }
+    }
+    diesel::table! {
+        uses (id) {
+            id -> Integer,
+            code -> Nullable<Text>,
+        }
+    }
 }
 
-use schema::{docs, docs_rls, notes, notes_rls};
+use schema::{codes, codes_rls, docs, docs_rls, notes, notes_rls, uses};
 
 const TABLES: &str = "
 CREATE TABLE docs (
@@ -73,13 +95,17 @@ GRANT UPDATE (body) ON notes TO alice;
 CREATE UNIQUE INDEX notes_state_key ON notes (state) NULLS NOT DISTINCT;
 ";
 
+const KEYS: &str = "
+CREATE TABLE codes (id INTEGER PRIMARY KEY, label TEXT, code TEXT UNIQUE);
+CREATE TABLE uses (id INTEGER PRIMARY KEY, code TEXT REFERENCES codes (code));
+GRANT SELECT (id, label) ON codes TO alice;
+GRANT SELECT ON uses TO alice;
+";
+
 #[declare_sql_function]
 extern "SQL" {
     fn write_exempt() -> Bool;
 }
-
-/// Raised while the replica stores the rows the server delivers.
-static EXEMPT: AtomicBool = AtomicBool::new(false);
 
 /// What an insert answered.
 #[derive(Debug, PartialEq, Eq)]
@@ -154,21 +180,23 @@ fn postgres() -> PgConnection {
     connection
 }
 
-/// The replica for alice, holding the rows the server sends her, with every
-/// column she cannot read left NULL.
-fn replica() -> SqliteConnection {
+/// The replica for alice of `tables`, with the switch raised while it stores
+/// the rows the server delivers and the warnings its translation reports.
+fn translated(tables: &str) -> (SqliteConnection, Arc<AtomicBool>, Vec<TranslationWarning>) {
     let options = Pg2SqliteOptions::default()
         .with_deployment(deployment(["alice"], []))
         .with_acting_role("alice")
         .with_rls_exemption_function("write_exempt");
     let report = Pg2Sqlite::default()
-        .sql(&format!("CREATE ROLE alice;{TABLES}"))
+        .sql(&format!("CREATE ROLE alice;{tables}"))
         .expect("parse")
         .translate_with_report(&options)
         .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"));
     let mut connection = establish_connection();
-    write_exempt_utils::register_nondeterministic_impl(&mut connection, || {
-        EXEMPT.load(Ordering::Relaxed)
+    let exempt = Arc::new(AtomicBool::new(false));
+    let state = Arc::clone(&exempt);
+    write_exempt_utils::register_nondeterministic_impl(&mut connection, move || {
+        state.load(Ordering::Relaxed)
     })
     .expect("register the exemption");
     for statement in report.script.into_vec() {
@@ -178,7 +206,14 @@ fn replica() -> SqliteConnection {
             .execute(&mut connection)
             .unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
-    EXEMPT.store(true, Ordering::Relaxed);
+    (connection, exempt, report.warnings)
+}
+
+/// The replica for alice, holding the rows the server sends her, with every
+/// column she cannot read left NULL.
+fn replica() -> SqliteConnection {
+    let (mut connection, exempt, _) = translated(TABLES);
+    exempt.store(true, Ordering::Relaxed);
     diesel::insert_into(docs_rls::table)
         .values(&vec![
             (
@@ -203,7 +238,7 @@ fn replica() -> SqliteConnection {
         ])
         .execute(&mut connection)
         .expect("store the delivered notes");
-    EXEMPT.store(false, Ordering::Relaxed);
+    exempt.store(false, Ordering::Relaxed);
     connection
 }
 
@@ -235,4 +270,62 @@ fn a_replica_stores_withheld_columns_as_null_and_checks_the_roles_own_writes() {
         Some("open".to_owned()),
         "the role's insert takes the withheld column's default"
     );
+}
+
+#[test]
+fn a_replica_stores_rows_referencing_a_withheld_column() {
+    let mut postgres = postgres_harness::fresh_database();
+    postgres_harness::apply(&mut postgres, KEYS)
+        .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
+    diesel::insert_into(codes::table)
+        .values((codes::id.eq(1), codes::label.eq("one"), codes::code.eq("x")))
+        .execute(&mut postgres)
+        .expect("store the code");
+    diesel::insert_into(uses::table)
+        .values((uses::id.eq(1), uses::code.eq("x")))
+        .execute(&mut postgres)
+        .expect("store the use");
+    // A role switch has no typed DSL form.
+    diesel::sql_query("SET ROLE alice").execute(&mut postgres).expect("act as alice");
+
+    let (mut replica, exempt, warnings) = translated(KEYS);
+    let left: Vec<TranslationWarning> = warnings
+        .into_iter()
+        .filter(|warning| matches!(warning, TranslationWarning::LeftToServer { .. }))
+        .collect();
+    assert_eq!(
+        left,
+        [TranslationWarning::LeftToServer {
+            construct: "FOREIGN KEY".to_owned(),
+            name: "(code) REFERENCES codes".to_owned(),
+            table: "uses".to_owned(),
+            reason: "it references code of codes, which the acting role cannot read and the \
+                     replica holds as NULL"
+                .to_owned(),
+        }]
+    );
+    exempt.store(true, Ordering::Relaxed);
+    let delivered = replica.transaction(|connection| {
+        diesel::insert_into(codes_rls::table)
+            .values((
+                codes_rls::id.eq(1),
+                codes_rls::label.eq("one"),
+                codes_rls::code.eq(None::<&str>),
+            ))
+            .execute(connection)?;
+        diesel::insert_into(uses::table)
+            .values((uses::id.eq(1), uses::code.eq("x")))
+            .execute(connection)
+    });
+    exempt.store(false, Ordering::Relaxed);
+    delivered.expect("store the delivered rows");
+
+    let codes = codes::table.select((codes::id, codes::label)).order(codes::id);
+    let expected = vec![(1, Some("one".to_owned()))];
+    assert_eq!(codes.load::<(i32, Option<String>)>(&mut postgres).expect("read codes"), expected);
+    assert_eq!(codes.load::<(i32, Option<String>)>(&mut replica).expect("read codes"), expected);
+    let uses = uses::table.select((uses::id, uses::code)).order(uses::id);
+    let expected = vec![(1, Some("x".to_owned()))];
+    assert_eq!(uses.load::<(i32, Option<String>)>(&mut postgres).expect("read uses"), expected);
+    assert_eq!(uses.load::<(i32, Option<String>)>(&mut replica).expect("read uses"), expected);
 }
