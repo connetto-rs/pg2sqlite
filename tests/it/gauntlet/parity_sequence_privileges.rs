@@ -544,3 +544,36 @@ fn a_draw_through_a_superuser_view_over_a_replica_table_is_checked_against_the_c
 fn a_draw_through_a_superuser_view_held_as_a_table_is_checked_against_the_caller() {
     assert_view_draw_checks_the_caller("GRANT SELECT, INSERT ON v TO alice;");
 }
+
+/// Under strict validation an insert with `RETURNING` goes to the backing
+/// table past the view's trigger, so the translation refuses there the draws
+/// PostgreSQL refuses when the insert runs.
+#[test]
+fn a_returning_insert_drawing_the_key_is_refused_at_translation() {
+    let options = Pg2SqliteOptions::default()
+        .with_rls_audit_table_name("rls_audit")
+        .with_strict_rls_validation()
+        .with_deployment(deployment(["alice"], []))
+        .with_acting_role("alice");
+    let translated = |statement: &str| {
+        Pg2Sqlite::default()
+            .sql(&format!("{ROLES}{SERIAL}GRANT SELECT, INSERT ON t TO alice; {statement};"))
+            .expect("parse")
+            .translate(&options)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    for drawn in [
+        "INSERT INTO t (body) VALUES ('b') RETURNING id",
+        "INSERT INTO t (id, body) VALUES (DEFAULT, 'b') RETURNING id",
+        "INSERT INTO t DEFAULT VALUES RETURNING id",
+        // PostgreSQL answers 23502 here, and the replica's rowid would assign a
+        // key.
+        "INSERT INTO t (id, body) VALUES (NULL, 'b') RETURNING id",
+    ] {
+        let refusal = translated(drawn).expect_err(drawn);
+        assert!(refusal.contains(DENIED), "{drawn}: {refusal}");
+    }
+    translated("INSERT INTO t (id, body) VALUES (5, 'b') RETURNING id")
+        .expect("an explicit key draws nothing");
+}

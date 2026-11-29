@@ -1314,32 +1314,7 @@ fn gate_backing_redirect(
         }
     }
 
-    // PostgreSQL draws a default as it builds each row, past every privilege
-    // check, so an omitted or `DEFAULT` column refuses for its sequence here.
-    // An `INSERT ... SELECT` leaving the column out is refused whatever it
-    // selects, where PostgreSQL draws nothing for a query returning no row.
-    let values = match insert.source.as_deref().map(|source| source.body.as_ref()) {
-        Some(SetExpr::Values(values)) => Some(values),
-        _ => None,
-    };
-    for (column, sequence) in grants.undrawn_defaults() {
-        let written = targets
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(column))
-            .is_some_and(|index| {
-                values.is_none_or(|values| {
-                    !values
-                        .rows
-                        .iter()
-                        .any(|row| row.content.get(index).is_some_and(is_default_keyword))
-                })
-            });
-        if !written {
-            return Err(crate::errors::Error::forward_refusal(sequence_permission_denied(
-                sequence,
-            )));
-        }
-    }
+    refuse_undrawn_defaults(insert, &targets, &grants)?;
 
     if let Some(items) = &mut insert.returning {
         let mut narrowed_items = Vec::with_capacity(items.len());
@@ -1368,6 +1343,53 @@ fn gate_backing_redirect(
         *items = narrowed_items;
     }
     Ok(())
+}
+
+/// Refuses an insert drawing a default from a sequence the acting role may
+/// not advance, by leaving its column out of `targets` or writing `DEFAULT` or
+/// `NULL` into it, which the rowid alias the key becomes fills in alike.
+///
+/// PostgreSQL draws a default as it builds each row, past every privilege
+/// check. An `INSERT ... SELECT` leaving the column out is refused whatever it
+/// selects, where PostgreSQL draws nothing for a query returning no row.
+fn refuse_undrawn_defaults(
+    insert: &Insert,
+    targets: &[String],
+    grants: &RoleTable,
+) -> Result<(), crate::errors::Error> {
+    let values = match insert.source.as_deref().map(|source| source.body.as_ref()) {
+        Some(SetExpr::Values(values)) => Some(values),
+        _ => None,
+    };
+    for (column, sequence) in grants.undrawn_defaults() {
+        let written = targets
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(column))
+            .is_some_and(|index| {
+                values.is_none_or(|values| {
+                    !values
+                        .rows
+                        .iter()
+                        .any(|row| row.content.get(index).is_some_and(is_drawn_value))
+                })
+            });
+        if !written {
+            return Err(crate::errors::Error::forward_refusal(sequence_permission_denied(
+                sequence,
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `value` leaves a rowid alias to fill itself in, the `DEFAULT`
+/// keyword or the `NULL` [`default_expr_for_column`] writes in its place.
+fn is_drawn_value(value: &Expr) -> bool {
+    is_default_keyword(value)
+        || matches!(
+            value,
+            Expr::Value(sqlparser::ast::ValueWithSpan { value: sqlparser::ast::Value::Null, .. })
+        )
 }
 
 /// How many columns each row of `body` holds, `None` when a wildcard leaves it
