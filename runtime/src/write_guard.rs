@@ -17,6 +17,7 @@ const NO_POLICY: &str = "no ";
 const NO_POLICY_ON: &str = " policy on ";
 const READ_ONLY: &str = " is read-only for this role";
 const PERMISSION_DENIED_FOR_TABLE: &str = "permission denied for table ";
+const PERMISSION_DENIED_FOR_SEQUENCE: &str = "permission denied for sequence ";
 const UNREADABLE_KEY: &str = "cannot update or delete a row of ";
 const UNREADABLE_KEY_ROLE: &str =
     " on the replica, since the acting role cannot read its key column ";
@@ -71,6 +72,14 @@ pub fn permission_denied(table: &str) -> String {
     format!("{PERMISSION_DENIED_FOR_TABLE}{table}")
 }
 
+/// The refusal for an insert drawing a default from `sequence`, which the
+/// session role holds neither `USAGE` nor `UPDATE` on, in PostgreSQL's
+/// wording.
+#[must_use]
+pub fn sequence_permission_denied(sequence: &str) -> String {
+    format!("{PERMISSION_DENIED_FOR_SEQUENCE}{sequence}")
+}
+
 /// The refusal for an `UPDATE` or `DELETE` on `table` when the session role
 /// cannot read `column`, part of the key the replica finds the row by.
 #[must_use]
@@ -96,14 +105,21 @@ pub enum GuardRefusal<'a> {
         /// The table without a policy for the command.
         table: Option<&'a str>,
     },
+    /// The session role may not advance `sequence`, which a default the
+    /// insert left to the table draws from.
+    SequencePrivilege {
+        /// The sequence the default draws from.
+        sequence: &'a str,
+    },
 }
 
 /// The refusal a pg2sqlite write guard raised as `message`, or `None` when no
 /// guard refused the write for a policy or a role.
 ///
 /// A guard refuses a write for a role when it lacks the privilege for the
-/// command or a column, when it may only read the table, or when it cannot
-/// read the key the replica finds the row by. It refuses it for a policy when
+/// command or a column, when it may only read the table, when it cannot read
+/// the key the replica finds the row by, or when it may not advance the
+/// sequence a default draws from. It refuses it for a policy when
 /// the row fails a row-level security predicate, or when the table has no
 /// policy for the command. SQLite reports each as a trigger constraint
 /// failure, which drivers such as diesel surface as an unclassified database
@@ -126,6 +142,10 @@ pub enum GuardRefusal<'a> {
 ///     Some(GuardRefusal::Privilege { table: "orders" }),
 /// );
 /// assert_eq!(
+///     guard_refusal("permission denied for sequence orders_id_seq"),
+///     Some(GuardRefusal::SequencePrivilege { sequence: "orders_id_seq" }),
+/// );
+/// assert_eq!(
 ///     guard_refusal("permission denied: no DELETE policy on orders"),
 ///     Some(GuardRefusal::Policy { table: Some("orders") }),
 /// );
@@ -146,6 +166,9 @@ pub fn guard_refusal(message: &str) -> Option<GuardRefusal<'_>> {
     }
     if let Some(table) = named(message.strip_prefix(PERMISSION_DENIED_FOR_TABLE)) {
         return Some(GuardRefusal::Privilege { table });
+    }
+    if let Some(sequence) = named(message.strip_prefix(PERMISSION_DENIED_FOR_SEQUENCE)) {
+        return Some(GuardRefusal::SequencePrivilege { sequence });
     }
     if let Some((table, column)) =
         message.strip_prefix(UNREADABLE_KEY).and_then(|rest| rest.split_once(UNREADABLE_KEY_ROLE))
@@ -172,7 +195,7 @@ pub fn guard_refusal(message: &str) -> Option<GuardRefusal<'_>> {
 mod tests {
     use super::{
         GuardRefusal, RLS_VIOLATION, WriteCommand, guard_refusal, no_policy, permission_denied,
-        read_only, unreadable_key,
+        read_only, sequence_permission_denied, unreadable_key,
     };
 
     const PRIVILEGE: Option<GuardRefusal<'_>> = Some(GuardRefusal::Privilege { table: "orders" });
@@ -185,6 +208,14 @@ mod tests {
     #[test]
     fn a_missing_privilege_is_a_privilege_refusal_on_its_table() {
         assert_eq!(guard_refusal(&permission_denied("orders")), PRIVILEGE);
+    }
+
+    #[test]
+    fn an_undrawn_sequence_is_a_sequence_refusal_naming_it() {
+        assert_eq!(
+            guard_refusal(&sequence_permission_denied("orders_id_seq")),
+            Some(GuardRefusal::SequencePrivilege { sequence: "orders_id_seq" }),
+        );
     }
 
     #[test]
@@ -212,6 +243,7 @@ mod tests {
         assert_eq!(guard_refusal(&read_only("")), None);
         assert_eq!(guard_refusal(&no_policy(WriteCommand::Insert, "")), None);
         assert_eq!(guard_refusal(&permission_denied("")), None);
+        assert_eq!(guard_refusal(&sequence_permission_denied("")), None);
         assert_eq!(guard_refusal(&unreadable_key("", "id")), None);
         assert_eq!(guard_refusal(&unreadable_key("orders", "")), None);
         assert_eq!(guard_refusal("permission denied: no TRUNCATE policy on orders"), None);

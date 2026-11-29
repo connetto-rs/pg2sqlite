@@ -1,7 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Insert` type.
 
-use pg2sqlite_runtime::write_guard::permission_denied;
+use pg2sqlite_runtime::write_guard::{permission_denied, sequence_permission_denied};
 use sql_traits::{
     structs::{ColumnScope, IdentifierCase, ParserDB, QueryOutput},
     traits::{ColumnLike, DatabaseLike, TableIndexLike, TableLike, UniqueIndexLike},
@@ -1311,6 +1311,33 @@ fn gate_backing_redirect(
                     return Err(denied());
                 }
             }
+        }
+    }
+
+    // PostgreSQL draws a default as it builds each row, past every privilege
+    // check, so an omitted or `DEFAULT` column refuses for its sequence here.
+    // An `INSERT ... SELECT` leaving the column out is refused whatever it
+    // selects, where PostgreSQL draws nothing for a query returning no row.
+    let values = match insert.source.as_deref().map(|source| source.body.as_ref()) {
+        Some(SetExpr::Values(values)) => Some(values),
+        _ => None,
+    };
+    for (column, sequence) in grants.undrawn_defaults() {
+        let written = targets
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(column))
+            .is_some_and(|index| {
+                values.is_none_or(|values| {
+                    !values
+                        .rows
+                        .iter()
+                        .any(|row| row.content.get(index).is_some_and(is_default_keyword))
+                })
+            });
+        if !written {
+            return Err(crate::errors::Error::forward_refusal(sequence_permission_denied(
+                sequence,
+            )));
         }
     }
 

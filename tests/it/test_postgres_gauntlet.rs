@@ -121,6 +121,9 @@ mod parity_timestamptz_reads;
 #[path = "gauntlet/parity_privileges.rs"]
 mod parity_privileges;
 
+#[path = "gauntlet/parity_sequence_privileges.rs"]
+mod parity_sequence_privileges;
+
 #[path = "gauntlet/parity_withheld_columns.rs"]
 mod parity_withheld_columns;
 

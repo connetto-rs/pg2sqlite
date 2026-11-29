@@ -6,6 +6,7 @@
 //! Each refusal PostgreSQL makes before writing is its own trigger, created
 //! after the write's since SQLite fires the newest trigger first.
 
+use pg2sqlite_runtime::write_guard::sequence_permission_denied;
 use sql_traits::{
     structs::{ParserDB, View, ViewCheckOption, WrittenRelation},
     traits::{ColumnLike, DatabaseLike, RoleLike, TableLike, ViewLike},
@@ -428,6 +429,57 @@ fn view_privileges(
     })
 }
 
+/// Each default of the table an insert through `view` lands on that the
+/// acting role may not draw, with the sequence it draws from and the output
+/// column passing it through, `None` for one the view leaves out. PostgreSQL
+/// draws a default as the caller, whoever the write runs as.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving the views runs into.
+pub(super) fn undrawn_outputs(
+    view: &View,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Vec<(Option<usize>, String)>, Error> {
+    let mut outer: Vec<Option<usize>> = (0..output_names(view, schema)?.len()).map(Some).collect();
+    let mut level = view;
+    loop {
+        let Some(base) = level.updatable_base(schema)? else { return Ok(Vec::new()) };
+        match base.relation {
+            WrittenRelation::View { view: inner, columns, .. } => {
+                outer = (0..output_names(inner, schema)?.len())
+                    .map(|inner_position| {
+                        columns
+                            .iter()
+                            .position(|written| *written == Some(inner_position))
+                            .and_then(|position| outer.get(position).copied().flatten())
+                    })
+                    .collect();
+                level = inner;
+            }
+            WrittenRelation::Table { table, columns, .. } => {
+                let grants = RoleTable::acting(table, schema, options)?;
+                return Ok(grants
+                    .undrawn_defaults()
+                    .map(|(column, sequence)| {
+                        let position = columns
+                            .iter()
+                            .position(|written| {
+                                written.is_some_and(|written| {
+                                    written.column_name().eq_ignore_ascii_case(column)
+                                })
+                            })
+                            .and_then(|position| outer.get(position).copied().flatten());
+                        (position, sequence.to_owned())
+                    })
+                    .collect());
+            }
+            WrittenRelation::ForeignTable { .. } => return Ok(Vec::new()),
+        }
+    }
+}
+
 impl Written<'_> {
     /// The triggers of the command, the write's first and the refusals after
     /// it in the reverse of the order PostgreSQL makes them.
@@ -458,7 +510,8 @@ impl Written<'_> {
         options: &TranslationContext<'_>,
         computed_guard: Option<&Expr>,
     ) -> Result<Vec<Statement>, Error> {
-        let mut triggers = Vec::new();
+        let mut triggers: Vec<Statement> =
+            self.sequence_refusal(schema, options)?.into_iter().collect();
         if let Some(held) = self.running_privileges(runner, schema)? {
             triggers.extend(self.refusal(
                 "owner_grant",
@@ -524,6 +577,36 @@ impl Written<'_> {
             }
         }
         Ok(triggers)
+    }
+
+    /// The refusal of an insert drawing a default from a sequence the caller
+    /// may not advance, the last PostgreSQL makes, as it builds the row.
+    /// `None` when the caller may draw every default. The trigger sees an
+    /// omitted column as `NULL`, and a column the view leaves out always
+    /// draws.
+    fn sequence_refusal(
+        &self,
+        schema: &ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Option<Statement>, Error> {
+        if self.event != Event::Insert {
+            return Ok(None);
+        }
+        let delivered = write_guard_condition_expr(None, options);
+        let raises: Vec<Statement> = undrawn_outputs(self.view, schema, options)?
+            .into_iter()
+            .map(|(position, sequence)| {
+                let drawn = position.map(|position| {
+                    Expr::IsNull(Box::new(new_column("NEW", &self.outputs[position].name)))
+                });
+                ast_builder::raise_statement(
+                    "ABORT",
+                    Some(&sequence_permission_denied(&sequence)),
+                    and(delivered.clone(), drawn),
+                )
+            })
+            .collect();
+        Ok((!raises.is_empty()).then(|| self.trigger("sequence", Vec::new(), raises)))
     }
 
     /// The trigger of the command named `suffix` after the view, firing for
@@ -763,7 +846,7 @@ pub(crate) fn superseded(
         return Ok(Vec::new());
     };
     let width = output_names(view, schema)?.len();
-    let suffixes = ["", "owner_grant", "grant", "not_updatable"]
+    let suffixes = ["", "owner_grant", "grant", "not_updatable", "sequence"]
         .into_iter()
         .map(String::from)
         .chain((0..width).map(|position| format!("computed_{position}")));
