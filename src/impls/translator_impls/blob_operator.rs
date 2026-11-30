@@ -15,7 +15,7 @@ use crate::{
     errors::Error,
     impls::{
         bind_once::{bind_once, is_atomic},
-        expr_helpers::case_when,
+        expr_helpers::{case_when, is_not_null},
         expression_type::{UNKNOWN, parse_type_name, type_name},
         function_helpers::{simple_function_expr, single_quoted_literal, string_literal},
         replay::is_replayable,
@@ -385,7 +385,7 @@ fn strict<const N: usize>(
             .iter()
             .zip(checked)
             .filter(|(_, checked)| *checked)
-            .map(|(operand, _)| Expr::IsNotNull(Box::new(operand.clone())))
+            .map(|(operand, _)| is_not_null(operand.clone()))
             .reduce(|left, right| {
                 Expr::BinaryOp {
                     left: Box::new(left),

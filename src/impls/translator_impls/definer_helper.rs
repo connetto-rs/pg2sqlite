@@ -44,6 +44,7 @@ use crate::{
     impls::{
         batch_cache::address,
         column_access::{from_names, holds},
+        expr_helpers::{is_not_null, is_null},
         function_helpers::{
             number_literal, query_projection, simple_function_expr, string_literal,
         },
@@ -1138,7 +1139,7 @@ impl<'db> Lowering<'_, 'db> {
             };
             read = cast(read, declared.clone());
         }
-        let mut conditions = vec![Expr::IsNotNull(Box::new(read.clone()))];
+        let mut conditions = vec![is_not_null(read.clone())];
         conditions.extend(gate.excluded().iter().map(|value| {
             Expr::BinaryOp {
                 left: Box::new(read.clone()),
@@ -1441,11 +1442,11 @@ fn restrictions<'r>(
     restrictions: &'r [Restriction<'_, ParserDB>],
 ) -> impl Iterator<Item = Expr> + 'r {
     restrictions.iter().map(move |restriction| {
-        let column = Box::new(qualified(relation, declared_column_ident(restriction.column())));
+        let column = qualified(relation, declared_column_ident(restriction.column()));
         match restriction {
             Restriction::In(set) => {
                 Expr::In {
-                    expr: column,
+                    expr: Box::new(column),
                     target: InTarget::List(
                         set.values()
                             .iter()
@@ -1456,8 +1457,8 @@ fn restrictions<'r>(
                     global: false,
                 }
             }
-            Restriction::Null(_) => Expr::IsNull(column),
-            Restriction::NotNull(_) => Expr::IsNotNull(column),
+            Restriction::Null(_) => is_null(column),
+            Restriction::NotNull(_) => is_not_null(column),
         }
     })
 }
@@ -1487,7 +1488,7 @@ fn time_bounds<'r>(
         Expr::Nested(Box::new(Expr::BinaryOp {
             left: Box::new(compared),
             op: BinaryOperator::Or,
-            right: Box::new(Expr::IsNull(Box::new(column))),
+            right: Box::new(is_null(column)),
         }))
     })
 }
@@ -1582,20 +1583,20 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
 
 /// `<setting> IS NULL`, read as the body reads it.
 fn unset(setting: &UnsetSetting<'_>) -> Expr {
-    Expr::IsNull(Box::new(setting_read(
+    is_null(setting_read(
         setting.setting().name(),
         setting.raises_when_unset(),
         setting.reads_empty_as_unset(),
-    )))
+    ))
 }
 
 /// `<setting> IS NOT NULL`, read as the body reads it.
 fn carried(setting: &SetSetting<'_>) -> Expr {
-    Expr::IsNotNull(Box::new(setting_read(
+    is_not_null(setting_read(
         setting.setting().name(),
         setting.raises_when_unset(),
         setting.reads_empty_as_unset(),
-    )))
+    ))
 }
 
 /// `current_setting('<name>'[, true])`, through `NULLIF(..., '')` when

@@ -65,6 +65,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        expr_helpers::is_null,
         function_helpers::string_literal,
         object_name::{append_suffix, last_ident, last_ident_value_or_display},
         query_builder::{from_relation, plain_table_factor, single_expr_query},
@@ -171,7 +172,7 @@ pub(crate) fn clear_unclaimed(records: &ObjectName) -> Statement {
         Some(Expr::BinaryOp {
             left: Box::new(marks_row("NEW")),
             op: BinaryOperator::And,
-            right: Box::new(Expr::IsNull(Box::new(Expr::Identifier(Ident::new(FRAME))))),
+            right: Box::new(is_null(Expr::Identifier(Ident::new(FRAME)))),
         }),
     )
 }

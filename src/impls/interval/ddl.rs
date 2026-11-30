@@ -422,7 +422,9 @@ fn is_keyed_position(expr: &Expr, refs: &IntervalRefs) -> bool {
             refs.is_ref(operand) && matches!(target, InTarget::List(_))
         }
         Expr::Between { expr: operand, .. } => refs.is_ref(operand),
-        Expr::IsNull(inner) | Expr::IsNotNull(inner) => refs.is_ref(inner),
+        Expr::IsNull { expr: inner, .. } | Expr::IsNotNull { expr: inner, .. } => {
+            refs.is_ref(inner)
+        }
         _ => false,
     }
 }

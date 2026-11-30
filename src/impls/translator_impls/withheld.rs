@@ -34,6 +34,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        expr_helpers::{is_not_null, is_null},
         object_name::{
             declared_column_ident, quoted_ident, reads_column, resolve_translation_table,
             same_identifier,
@@ -231,7 +232,7 @@ impl Withheld {
                 inserted.push(ast_builder::raise_statement(
                     "ABORT",
                     Some(&crate::write_guard::not_null_violation(column.column_name(), &relation)),
-                    Some(Expr::IsNull(Box::new(new_column(ident)))),
+                    Some(is_null(new_column(ident))),
                 ));
             }
         }
@@ -277,7 +278,7 @@ impl Withheld {
             // row holding each one the check reads is judged on update.
             let judged = held.into_iter().rev().fold(violation, |judged, column| {
                 Expr::BinaryOp {
-                    left: Box::new(Expr::IsNotNull(Box::new(new_column(column)))),
+                    left: Box::new(is_not_null(new_column(column))),
                     op: BinaryOperator::And,
                     right: Box::new(judged),
                 }

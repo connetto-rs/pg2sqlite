@@ -295,3 +295,14 @@ fn update_conflict_clauses_have_no_postgres_form() {
 fn fts_match_has_no_bare_postgres_operator() {
     check(&[("SELECT n FROM t WHERE t MATCH 'x'", Rejected)]);
 }
+
+/// SQLite's postfix `NOT NULL` is no PostgreSQL operator, so every spelling of
+/// a null test reverses to `IS [NOT] NULL`.
+#[test]
+fn null_tests_reverse_to_the_is_spelling() {
+    check(&[
+        ("SELECT n FROM t WHERE n NOT NULL", Emits("WHERE n IS NOT NULL")),
+        ("SELECT n FROM t WHERE n NOTNULL", Emits("WHERE n IS NOT NULL")),
+        ("SELECT n FROM t WHERE n ISNULL", Emits("WHERE n IS NULL")),
+    ]);
+}

@@ -3505,8 +3505,8 @@ impl Visitor for RaisingSearch<'_> {
             | Expr::UnaryOp { .. }
             | Expr::Cast { .. }
             | Expr::Case { .. }
-            | Expr::IsNull(_)
-            | Expr::IsNotNull(_)
+            | Expr::IsNull { .. }
+            | Expr::IsNotNull { .. }
             | Expr::IsTrue(_)
             | Expr::IsNotTrue(_)
             | Expr::IsFalse(_)

@@ -46,7 +46,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        expr_helpers::{concat, for_each_child_expr, map_expr_children},
+        expr_helpers::{concat, for_each_child_expr, is_not_null, is_null, map_expr_children},
         function_helpers::{integer_literal, simple_function_expr, string_literal},
         object_name::{append_suffix, last_ident, quote_identifier, quoted_ident},
         privileges::{RoleTable, has_backing_table},
@@ -356,7 +356,7 @@ fn refuse_computed_write_statements(
         .map(|column| {
             let new_value = prefixed_column_expr("NEW", &column.name);
             let supplied = match guard {
-                GuardKind::Insert => Expr::IsNotNull(Box::new(new_value)),
+                GuardKind::Insert => is_not_null(new_value),
                 GuardKind::Update => Expr::IsDistinctFrom(
                     Box::new(new_value),
                     Box::new(prefixed_column_expr("OLD", &column.name)),
@@ -2224,7 +2224,7 @@ fn insert_permission_gate(
     columns
         .iter()
         .filter(|column| column.is_forwarded() && !grants.inserts(&column.name))
-        .map(|column| Expr::IsNotNull(Box::new(prefixed_column_expr("NEW", &column.name))))
+        .map(|column| is_not_null(prefixed_column_expr("NEW", &column.name)))
         .reduce(|left, right| {
             Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::Or, right: Box::new(right) }
         })
@@ -2247,7 +2247,7 @@ fn sequence_draw_gates<'a>(
             .find(|candidate| {
                 candidate.is_forwarded() && candidate.name.eq_ignore_ascii_case(column)
             })
-            .map(|_| Expr::IsNull(Box::new(prefixed_column_expr("NEW", column))));
+            .map(|_| is_null(prefixed_column_expr("NEW", column)));
         ast_builder::raise_statement(
             "ABORT",
             Some(&sequence_permission_denied(sequence)),

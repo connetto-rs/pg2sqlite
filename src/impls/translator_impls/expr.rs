@@ -25,7 +25,8 @@ use crate::{
             is_offset_less_timestamp_call, local_timestamp_text,
         },
         expr_helpers::{
-            case_when, for_each_child_expr, not_predicate, null_safe_eq, null_safe_neq, rebuild,
+            case_when, for_each_child_expr, is_not_null, is_null, not_predicate, null_safe_eq,
+            null_safe_neq, rebuild,
         },
         function_helpers::{
             array_constructor_subquery, integer_literal, integer_literal_value, number_literal,
@@ -400,7 +401,7 @@ pub(crate) fn boolean_from_text(value: Expr) -> Expr {
             // Without this the NULL falls through every IN, which answers NULL
             // rather than true, and lands on the error branch.
             CaseWhen {
-                condition: Expr::IsNull(Box::new(value.clone())),
+                condition: is_null(value.clone()),
                 result: Expr::Value(Value::Null.with_empty_span()),
             },
             // A number is not read as text: PostgreSQL takes any nonzero
@@ -490,8 +491,8 @@ pub(crate) fn is_boolean_by_construction(expr: &Expr) -> bool {
     match expr {
         Expr::Value(ValueWithSpan { value: Value::Boolean(_), .. })
         | Expr::UnaryOp { op: UnaryOperator::Not, .. }
-        | Expr::IsNull(_)
-        | Expr::IsNotNull(_)
+        | Expr::IsNull { .. }
+        | Expr::IsNotNull { .. }
         | Expr::IsTrue(_)
         | Expr::IsNotTrue(_)
         | Expr::IsFalse(_)
@@ -1355,11 +1356,11 @@ pub(crate) fn guarded_json_write(
     }
     if keys.len() > 1 {
         conditions.push(CaseWhen {
-            condition: Expr::IsNull(Box::new(simple_function_expr(
+            condition: is_null(simple_function_expr(
                 "json_type",
                 vec![document.clone(), string_literal(&path[..parent_length])],
                 None,
-            ))),
+            )),
             result: document.clone(),
         });
     }
@@ -4006,13 +4007,9 @@ fn translate_binary_op(
         if can_be_null(left) && can_be_null(right) {
             return Ok(case_when(
                 Expr::BinaryOp {
-                    left: Box::new(Expr::IsNull(Box::new(
-                        left.translate_with_warnings(schema, options, emit)?,
-                    ))),
+                    left: Box::new(is_null(left.translate_with_warnings(schema, options, emit)?)),
                     op: BinaryOperator::And,
-                    right: Box::new(Expr::IsNull(Box::new(
-                        right.translate_with_warnings(schema, options, emit)?,
-                    ))),
+                    right: Box::new(is_null(right.translate_with_warnings(schema, options, emit)?)),
                 },
                 Expr::Value(Value::Null.with_empty_span()),
                 Some(concatenated),
@@ -4231,7 +4228,7 @@ fn translate_binary_op(
                     vec![translated_doc, string_literal(&path)],
                     None,
                 );
-                Ok(Expr::IsNotNull(Box::new(call)))
+                Ok(is_not_null(call))
             });
         }
         // doc ?| ARRAY[...] -> OR chain of json_type IS NOT NULL
@@ -4259,7 +4256,7 @@ fn translate_binary_op(
                             vec![translated_doc.clone(), string_literal(&path)],
                             None,
                         );
-                        Expr::IsNotNull(Box::new(call))
+                        is_not_null(call)
                     })
                     .collect();
                 let fold_op = if is_all { BinaryOperator::And } else { BinaryOperator::Or };
@@ -5123,10 +5120,10 @@ impl TranslateUnfinished for Expr {
             // UNKNOWN is rewritten as a NULL check on the boolean expression
             // result.
             Expr::IsUnknown(inner) => {
-                Expr::IsNull(Box::new(inner.translate_with_warnings(schema, options, emit)?))
+                is_null(inner.translate_with_warnings(schema, options, emit)?)
             }
             Expr::IsNotUnknown(inner) => {
-                Expr::IsNotNull(Box::new(inner.translate_with_warnings(schema, options, emit)?))
+                is_not_null(inner.translate_with_warnings(schema, options, emit)?)
             }
             Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
                 let is_not_distinct = matches!(self, Expr::IsNotDistinctFrom(..));

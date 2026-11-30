@@ -11,6 +11,7 @@ use sqlparser::ast::{
 use crate::no_std::prelude::*;
 use crate::{
     impls::{
+        expr_helpers::{is_not_null, is_null},
         privileges::sqlite_referenced_table,
         shared_helpers::match_partial_not_supported_error,
         translator_impls::{
@@ -257,16 +258,10 @@ fn match_full_guard(
         return Ok(None);
     }
 
-    let all_null = fk
-        .columns
-        .iter()
-        .map(|column| Expr::IsNull(Box::new(Expr::Identifier(column.clone()))))
-        .reduce(and);
-    let none_null = fk
-        .columns
-        .iter()
-        .map(|column| Expr::IsNotNull(Box::new(Expr::Identifier(column.clone()))))
-        .reduce(and);
+    let all_null =
+        fk.columns.iter().map(|column| is_null(Expr::Identifier(column.clone()))).reduce(and);
+    let none_null =
+        fk.columns.iter().map(|column| is_not_null(Expr::Identifier(column.clone()))).reduce(and);
     let (Some(all_null), Some(none_null)) = (all_null, none_null) else {
         return Ok(None);
     };

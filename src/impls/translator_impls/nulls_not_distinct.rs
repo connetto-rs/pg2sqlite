@@ -20,6 +20,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        expr_helpers::is_null,
         function_helpers::{integer_literal, simple_function_expr},
         object_name::{
             COLUMN_LOOKUP_CASE, last_ident, last_ident_value_or_display, quoted_ident,
@@ -155,7 +156,7 @@ pub(crate) fn companion_index(
             }
         };
         let value = simple_function_expr("ifnull", vec![operand.clone(), integer_literal(0)], None);
-        columns.push(index_column(Expr::IsNull(Box::new(operand.clone()))));
+        columns.push(index_column(is_null(operand.clone())));
         columns.push(index_column(match collation {
             Some(collation) => Expr::Collate { expr: Box::new(value), collation },
             None => value,

@@ -17,6 +17,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        expr_helpers::is_null,
         query_builder::{from_relation, make_query, make_simple_select, plain_table_factor},
         translator_impls::{
             condition_injection::inject_condition_into_dml_statement,
@@ -318,7 +319,7 @@ impl Frame {
                     value: frame_id(&records),
                 }],
                 Some(and(
-                    and(marks_row("NEW"), Expr::IsNull(Box::new(identifier(FRAME)))),
+                    and(marks_row("NEW"), is_null(identifier(FRAME))),
                     Expr::BinaryOp {
                         left: Box::new(identifier(MEMBER)),
                         op: BinaryOperator::NotEq,

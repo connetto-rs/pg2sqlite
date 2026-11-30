@@ -28,6 +28,7 @@ use crate::{
     impls::{
         ast_builder,
         derived_writes::Event,
+        expr_helpers::{is_not_null, is_null},
         function_helpers::simple_function_expr,
         privileges::RoleTable,
         query_builder::{from_relation, plain_table_factor, single_expr_query},
@@ -596,9 +597,8 @@ impl Written<'_> {
         let raises: Vec<Statement> = undrawn_outputs(self.view, schema, options)?
             .into_iter()
             .map(|(position, sequence)| {
-                let drawn = position.map(|position| {
-                    Expr::IsNull(Box::new(new_column("NEW", &self.outputs[position].name)))
-                });
+                let drawn = position
+                    .map(|position| is_null(new_column("NEW", &self.outputs[position].name)));
                 ast_builder::raise_statement(
                     "ABORT",
                     Some(&sequence_permission_denied(&sequence)),
@@ -908,9 +908,7 @@ impl Written<'_> {
             Event::Insert | Event::Delete | Event::Truncate => {
                 let supplied = positions
                     .iter()
-                    .map(|position| {
-                        Expr::IsNotNull(Box::new(new_column("NEW", &self.outputs[*position].name)))
-                    })
+                    .map(|position| is_not_null(new_column("NEW", &self.outputs[*position].name)))
                     .reduce(|left, right| {
                         Expr::BinaryOp {
                             left: Box::new(left),
