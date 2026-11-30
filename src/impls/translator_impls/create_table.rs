@@ -16,7 +16,7 @@ use crate::{
     impls::{
         ast_builder::blank_create_table,
         derived_writes::foreign_key_left_to_server,
-        object_name::normalize_declared_relation_name_for_sqlite,
+        object_name::{normalize_declared_relation_name_for_sqlite, unqualify_own_columns},
         translator_impls::{
             column::{folded_primary_key, translate_column_def},
             column_option::warn_no_inherit_dropped,
@@ -343,6 +343,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
             }
         }
 
+        unqualify_own_columns(&mut created_table, &self.name);
         Ok(created_table)
     }
 }

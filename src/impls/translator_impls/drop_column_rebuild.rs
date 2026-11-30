@@ -32,8 +32,8 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable, DataType, Expr,
-        Ident, ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind, Statement,
-        TableConstraint, visit_expressions_mut, visit_relations_mut,
+        Ident, ObjectName, ObjectType, RenameTableNameKind, Statement, TableConstraint,
+        visit_relations_mut,
     },
     dialect::SQLiteDialect,
     parser::Parser,
@@ -722,7 +722,6 @@ pub(crate) fn rebuild_rows(
     }
     let mut renamed = created.clone();
     renamed.name = fresh.clone();
-    unqualify_own_columns(&mut renamed, &table_name);
     statements.push(Statement::CreateTable(renamed));
     let stored = |column: &&ColumnDef| {
         !column.options.iter().any(|option| matches!(option.option, ColumnOption::Generated { .. }))
@@ -829,22 +828,6 @@ fn not_null(table: &CreateTable, column: &Ident) -> bool {
         same_identifier(&held.name, column)
             && held.options.iter().any(|option| matches!(option.option, ColumnOption::NotNull))
     })
-}
-
-/// Strips `table`, the name `create` takes after the rebuild, from the column
-/// references of its definition, which SQLite resolves against the name the
-/// table is created under.
-fn unqualify_own_columns(create: &mut CreateTable, table: &ObjectName) {
-    let Some(ObjectNamePart::Identifier(table)) = table.0.last() else { return };
-    let _ = visit_expressions_mut(create, |expr| {
-        if let Expr::CompoundIdentifier(parts) = expr
-            && let [.., qualifier, column] = parts.as_slice()
-            && same_identifier(qualifier, table)
-        {
-            *expr = Expr::Identifier(column.clone());
-        }
-        ControlFlow::<()>::Continue(())
-    });
 }
 
 /// Whether `create` keeps a high-water mark in `sqlite_sequence`.

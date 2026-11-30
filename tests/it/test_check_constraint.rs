@@ -289,3 +289,25 @@ fn test_unsupported_check_on_withheld_column_removed_with_option() {
     assert!(!stmts.join("\n").contains("starts_with"), "{stmts:#?}");
     helpers::apply_statements(&stmts);
 }
+
+/// A check naming its column through the table, which the replica creates
+/// under another name when the table has row security.
+#[test]
+fn a_check_qualifying_its_column_holds_on_a_table_with_row_security() {
+    let mut connection = helpers::apply_with_options(
+        "CREATE ROLE app;
+         CREATE TABLE t (id INT PRIMARY KEY, a INT, CONSTRAINT positive CHECK (t.a > 0));
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON t TO app USING (true) WITH CHECK (true);
+         GRANT SELECT, INSERT ON t TO app;",
+        &acting_app().with_rls_audit_table_name("rls_audit"),
+    )
+    .expect("apply the replica");
+    diesel::sql_query("INSERT INTO t (id, a) VALUES (1, 1)")
+        .execute(&mut connection)
+        .expect("a positive value passes");
+    let error = diesel::sql_query("INSERT INTO t (id, a) VALUES (2, 0)")
+        .execute(&mut connection)
+        .expect_err("zero breaks the check");
+    assert!(error.to_string().contains("positive"), "{error}");
+}
