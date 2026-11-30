@@ -77,6 +77,20 @@ fn the_other_advisory_lock_functions_stay_refused() {
     }
 }
 
+/// PostgreSQL has no `pg_advisory_xact_lock` taking three keys or a named
+/// one, nor one in another database, so each call fails there and is not
+/// dropped here.
+#[test]
+fn a_call_no_lock_answers_stays_refused() {
+    for body in [
+        "PERFORM pg_advisory_xact_lock(1, 2, 3);",
+        "PERFORM pg_advisory_xact_lock(key => 1);",
+        "PERFORM other.pg_catalog.pg_advisory_xact_lock(1);",
+    ] {
+        assert_refused(&ledger("", body, ""), "pg_advisory_xact_lock");
+    }
+}
+
 /// PostgreSQL computes the key before it takes the lock, so a key reading a
 /// relation or calling a function the schema declares raises what they raise.
 #[test]
@@ -92,4 +106,21 @@ fn a_key_reading_a_relation_or_a_declared_function_is_refused() {
     ] {
         assert_refused(&format!("{extra}{}", ledger("", body, "")), "computes its key");
     }
+}
+
+/// A key calling a name the schema declares twice resolves to no single
+/// function, so the call is refused rather than dropped.
+#[test]
+fn a_key_calling_an_overloaded_declared_name_is_refused() {
+    let overloaded = "CREATE FUNCTION asset_key(asset TEXT) RETURNS BIGINT LANGUAGE sql
+         AS $$ SELECT length(asset)::bigint $$;
+         CREATE FUNCTION asset_key(asset INT) RETURNS BIGINT LANGUAGE sql
+         AS $$ SELECT asset::bigint $$;";
+    assert_refused(
+        &format!(
+            "{overloaded}{}",
+            ledger("", "PERFORM pg_advisory_xact_lock(asset_key(NEW.asset_id));", "")
+        ),
+        "asset_key",
+    );
 }
