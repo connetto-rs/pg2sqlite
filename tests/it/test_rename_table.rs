@@ -241,3 +241,14 @@ fn a_rename_without_row_level_security_still_translates() {
             .unwrap_or_else(|e| panic!("emitted DDL failed: {e}\n{stmt}"));
     }
 }
+
+/// PostgreSQL refuses a rename onto a name another table holds, and the
+/// statements after it never change that answer.
+#[test]
+fn a_rename_onto_a_taken_name_is_refused_whatever_follows() {
+    let renamed = "CREATE TABLE t (id INT); CREATE TABLE u (id INT); ALTER TABLE t RENAME TO u;";
+    assert_eq!(
+        translate_err(&format!("{renamed} CREATE TABLE w (id INT);")),
+        translate_err(renamed)
+    );
+}
