@@ -27,7 +27,7 @@ use crate::{
             append_suffix, fts_keys_table_name, fts_table_name, last_ident_value_or_display,
             normalize_schema_qualified_object_name_for_sqlite, postgres_catalog_function_name,
             quoted_ident, resolve_translation_table, sqlite_unqualified_object_name,
-            sync_trigger_name,
+            sync_trigger_name, unqualify_own_columns,
         },
         privileges::names_table_with_backing,
         query_builder::{
@@ -787,16 +787,18 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
         };
         let definition_options = options.without_subqueries();
         let options = &definition_options;
-        let columns = self
+        let mut columns = self
             .columns
             .iter()
             .map(|column| translate_index_column(column, schema, options, emit))
             .collect::<Result<Vec<_>, _>>()?;
-        let predicate = self
+        let mut predicate = self
             .predicate
             .as_ref()
             .map(|predicate| predicate.translate_with_warnings(schema, options, emit))
             .transpose()?;
+        unqualify_own_columns(&mut columns, &self.table_name);
+        unqualify_own_columns(&mut predicate, &self.table_name);
 
         // A column the acting role cannot read arrives NULL in every row the
         // server delivers, so a companion making NULLs collide over one would

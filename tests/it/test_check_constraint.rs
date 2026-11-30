@@ -311,3 +311,26 @@ fn a_check_qualifying_its_column_holds_on_a_table_with_row_security() {
         .expect_err("zero breaks the check");
     assert!(error.to_string().contains("positive"), "{error}");
 }
+
+/// A column added to a table with row security lands on the backing table,
+/// where the table's own name names nothing.
+#[test]
+fn a_column_added_with_a_check_qualifying_it_holds_on_a_table_with_row_security() {
+    let mut connection = helpers::apply_with_options(
+        "CREATE ROLE app;
+         CREATE TABLE t (id INT PRIMARY KEY);
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON t TO app USING (true) WITH CHECK (true);
+         GRANT SELECT, INSERT ON t TO app;
+         ALTER TABLE t ADD COLUMN b INT CONSTRAINT positive CHECK (t.b > 0);",
+        &acting_app().with_rls_audit_table_name("rls_audit"),
+    )
+    .expect("apply the replica");
+    diesel::sql_query("INSERT INTO t (id, b) VALUES (1, 1)")
+        .execute(&mut connection)
+        .expect("a positive value passes");
+    let error = diesel::sql_query("INSERT INTO t (id, b) VALUES (2, 0)")
+        .execute(&mut connection)
+        .expect_err("zero breaks the check");
+    assert!(error.to_string().contains("positive"), "{error}");
+}

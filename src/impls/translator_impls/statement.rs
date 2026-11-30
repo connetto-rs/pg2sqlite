@@ -59,7 +59,7 @@ use crate::{
             append_suffix, last_ident, last_ident_value_or_display,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident, reads_column,
             resolve_declared_table, resolve_translation_table, same_identifier,
-            sqlite_unqualified_object_name,
+            sqlite_unqualified_object_name, unqualify_own_columns,
         },
         placeholder::rewrite_placeholders_for_sqlite,
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
@@ -1018,23 +1018,21 @@ fn translate_alter_table_operation(
             let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
             let options = scoped.as_ref().unwrap_or(options);
             let withheld = super::withheld::Withheld::of_named(&alter_table.name, schema, options)?;
+            // No key columns, since SQLite cannot add a primary key with ALTER
+            // TABLE.
+            let mut added = translate_column_def(
+                &withheld.release_column(column_def),
+                &alter_table.name,
+                &[],
+                schema,
+                options,
+                emit,
+            )?;
+            unqualify_own_columns(&mut added, &alter_table.name);
             Ok(Some(AlterTableOperation::AddColumn {
                 column_keyword: *column_keyword,
                 if_not_exists: *if_not_exists,
-                // Route through the same translator the CREATE TABLE path uses
-                // so type mapping, STRICT-legal types, and the parenthesisation
-                // SQLite requires of a non-literal DEFAULT all apply. No
-                // primary key columns are passed: SQLite cannot add a primary
-                // key with ALTER TABLE, so an added column is never its rowid
-                // alias.
-                column_def: translate_column_def(
-                    &withheld.release_column(column_def),
-                    &alter_table.name,
-                    &[],
-                    schema,
-                    options,
-                    emit,
-                )?,
+                column_def: added,
                 column_position: column_position.clone(),
             }))
         }

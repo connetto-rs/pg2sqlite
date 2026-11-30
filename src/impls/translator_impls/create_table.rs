@@ -343,7 +343,8 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
             }
         }
 
-        unqualify_own_columns(&mut created_table, &self.name);
+        unqualify_own_columns(&mut created_table.columns, &self.name);
+        unqualify_own_columns(&mut created_table.constraints, &self.name);
         Ok(created_table)
     }
 }
