@@ -1929,6 +1929,9 @@ impl Pg2Sqlite {
         });
         context.batch_cache().borrow_mut().forget();
         let (mut translated, rebuilt_triggers, mut warnings) = units?;
+        // A schema failing mid-batch leaves the statements after it
+        // untranslated.
+        let schema = schema?;
         let held_views = crate::impls::translator_impls::held_views::hold_forward_views(
             statements,
             &mut translated,
@@ -1943,8 +1946,6 @@ impl Pg2Sqlite {
                 pass_through_view(&epochs, context, (index, at), create_table)
             },
         )?;
-
-        let schema = schema?;
         let schemas = core::iter::once(&schema).chain(epochs.iter().map(|epoch| &*epoch.schema));
         let prelude = generated_prelude(&translated, schemas, &options, had_rls_tables, context)?;
         let client_functions =
