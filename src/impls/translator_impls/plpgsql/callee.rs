@@ -335,8 +335,8 @@ impl PlPgSqlTranslator {
             | Expr::IsNotTrue(inner)
             | Expr::IsFalse(inner)
             | Expr::IsNotFalse(inner)
-            | Expr::IsNull(inner)
-            | Expr::IsNotNull(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::IsNotNull { expr: inner, .. }
             | Expr::IsUnknown(inner)
             | Expr::IsNotUnknown(inner)
             | Expr::Cast { expr: inner, .. } => inline(inner, evaluated, scope),

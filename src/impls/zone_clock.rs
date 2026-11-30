@@ -22,7 +22,7 @@ use crate::{
             local_timestamp_text, pg_to_char_format_to_strftime, split_at_offset_codes,
             time_of_day, to_char_zone_codes, to_char_zone_codes_to_literals,
         },
-        expr_helpers::{case_when, concat},
+        expr_helpers::{case_when, concat, is_null},
         function_helpers::{integer_literal, simple_function_expr, string_literal},
         replay::{is_replayable, reject_duplicated_operand},
         request_zone::RequestZone,
@@ -525,7 +525,7 @@ pub(crate) fn zoned_offset_of(
     guard(operation, expr, translated, InfiniteAnswer::Null, options, |translated| {
         if let ZonedWallClock::Utc = zoned {
             return Ok(case_when(
-                Expr::IsNull(Box::new(translated)),
+                is_null(translated),
                 Expr::Value(sqlparser::ast::Value::Null.with_empty_span()),
                 Some(integer_literal(0)),
             ));

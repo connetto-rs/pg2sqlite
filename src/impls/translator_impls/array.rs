@@ -44,7 +44,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        expr_helpers::{case_when, null_safe_eq, null_safe_neq},
+        expr_helpers::{case_when, is_not_null, is_null, null_safe_eq, null_safe_neq},
         function_helpers::{
             extract_exactly, integer_literal, integer_literal_value, simple_function_expr,
             string_literal,
@@ -751,7 +751,7 @@ fn array_to_string(array: Expr, separator: Expr) -> Expr {
         None,
     );
     case_when(
-        Expr::IsNotNull(Box::new(array)),
+        is_not_null(array),
         simple_function_expr("coalesce", vec![joined, string_literal("")], None),
         None,
     )
@@ -821,7 +821,7 @@ fn array_positions(array: Expr, value: Expr) -> Expr {
         from,
         Some(null_safe_eq(json_each_column(VALUE_COLUMN), value)),
     );
-    case_when(Expr::IsNotNull(Box::new(array)), inner, None)
+    case_when(is_not_null(array), inner, None)
 }
 
 /// `array_remove(a, v)`:
@@ -839,7 +839,7 @@ fn array_remove(array: Expr, value: Expr) -> Expr {
         from,
         Some(null_safe_neq(json_each_column(VALUE_COLUMN), value)),
     );
-    case_when(Expr::IsNotNull(Box::new(array)), inner, None)
+    case_when(is_not_null(array), inner, None)
 }
 
 /// `array_replace(a, from, to)`:
@@ -857,7 +857,7 @@ fn array_replace(array: Expr, from: Expr, to: Expr) -> Expr {
         Some(json_each_column(VALUE_COLUMN)),
     );
     let inner = scalar_subquery(ordered_aggregate("json_group_array", vec![replaced]), walk, None);
-    case_when(Expr::IsNotNull(Box::new(array)), inner, None)
+    case_when(is_not_null(array), inner, None)
 }
 
 /// `array_cat(a, b)`: route through `array_concat` with a both-NULL guard.
@@ -870,9 +870,9 @@ fn array_cat_expr(a: Expr, b: Expr) -> Expr {
     let concat = array_concat(a.clone(), b.clone());
     case_when(
         Expr::BinaryOp {
-            left: Box::new(Expr::IsNull(Box::new(a))),
+            left: Box::new(is_null(a)),
             op: BinaryOperator::And,
-            right: Box::new(Expr::IsNull(Box::new(b))),
+            right: Box::new(is_null(b)),
         },
         Expr::Value(ValueWithSpan::from(Value::Null)),
         Some(concat),

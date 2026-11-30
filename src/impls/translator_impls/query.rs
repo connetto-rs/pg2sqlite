@@ -1069,8 +1069,8 @@ fn contains_call(expr: &Expr, matches: &dyn Fn(&Function) -> bool) -> bool {
         Expr::UnaryOp { expr, .. }
         | Expr::Nested(expr)
         | Expr::Cast { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
+        | Expr::IsNull { expr, .. }
+        | Expr::IsNotNull { expr, .. }
         | Expr::IsTrue(expr)
         | Expr::IsNotTrue(expr)
         | Expr::IsFalse(expr)

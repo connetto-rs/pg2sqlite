@@ -17,7 +17,7 @@ use crate::{
     errors::Error,
     impls::{
         bind_once::bind_once,
-        expr_helpers::case_when,
+        expr_helpers::{case_when, is_not_null},
         function_helpers::{number_literal, simple_function_expr, string_literal},
         object_name::{last_catalog_name, last_ident},
         shared_helpers::{
@@ -433,7 +433,7 @@ fn substr(value: Expr, start: &str, length: Expr) -> Expr {
 
 /// `rendered` where `value` is set, since `hex(NULL)` answers the empty string.
 fn unless_null(value: &Expr, rendered: Expr) -> Expr {
-    case_when(Expr::IsNotNull(Box::new(value.clone())), rendered, None)
+    case_when(is_not_null(value.clone()), rendered, None)
 }
 
 /// `'\x' || lower(hex(b))`, PostgreSQL's default `bytea_output`.

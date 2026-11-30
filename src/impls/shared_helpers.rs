@@ -33,6 +33,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        expr_helpers::is_null,
         object_name::{COLUMN_LOOKUP_CASE, last_ident, resolve_translation_table},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor,
@@ -3084,7 +3085,7 @@ pub(crate) fn render_minor_units_as_text(value: &Expr, scale: u32) -> Expr {
         None,
     );
     case_when(
-        Expr::IsNull(Box::new(value.clone())),
+        is_null(value.clone()),
         Expr::Value(ValueWithSpan {
             value: Value::Null,
             span: sqlparser::tokenizer::Span::empty(),

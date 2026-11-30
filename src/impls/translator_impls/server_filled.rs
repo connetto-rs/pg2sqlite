@@ -39,6 +39,7 @@ use crate::{
     errors::Error,
     impls::{
         derived_writes::{ServerFilled, server_filled},
+        expr_helpers::is_null,
         object_name::{last_ident_value_or_display, reads_column},
         translator_impls::{
             check_triggers::{Enforced, TriggerConstraint, and},
@@ -257,7 +258,7 @@ impl Site<'_, '_> {
             // PostgreSQL's name for the constraint.
             name: format!("{relation}_{column}_not_null"),
             message: crate::write_guard::not_null_violation(column, relation),
-            broken: Expr::IsNull(Box::new(prefixed_column_expr("NEW", column))),
+            broken: is_null(prefixed_column_expr("NEW", column)),
             reads,
             insert,
             update,

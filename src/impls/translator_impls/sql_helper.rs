@@ -56,6 +56,7 @@ use crate::{
     errors::Error,
     impls::{
         bind_once::is_atomic,
+        expr_helpers::is_null,
         object_name::{last_ident, resolve_translation_table, same_identifier},
         privileges::{RoleTable, names_table_with_backing},
         query_builder::{
@@ -2401,7 +2402,7 @@ impl<'f> Arguments<'f> {
         self.bound
             .iter()
             .enumerate()
-            .map(|(position, bound)| Expr::IsNull(Box::new(reference(position, bound))))
+            .map(|(position, bound)| is_null(reference(position, bound)))
             .reduce(|left, right| {
                 Expr::BinaryOp {
                     left: Box::new(left),

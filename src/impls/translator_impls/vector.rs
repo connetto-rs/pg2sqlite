@@ -42,6 +42,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        expr_helpers::is_not_null,
         function_helpers::{
             scalar_subquery_projection, simple_function_expr, single_quoted_literal,
         },
@@ -225,7 +226,7 @@ fn create_vec0_triggers(
             SetExpr::Select(Box::new(make_simple_select(
                 ast_builder::select_items(vec![pk, vector.clone()]),
                 Vec::new(),
-                Some(Expr::IsNotNull(Box::new(vector))),
+                Some(is_not_null(vector)),
             ))),
         );
         ast_builder::insert(

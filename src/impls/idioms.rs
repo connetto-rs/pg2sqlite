@@ -13,7 +13,7 @@ use sqlparser::ast::{
 };
 
 use crate::impls::{
-    expr_helpers::{case_when, concat, not_predicate},
+    expr_helpers::{case_when, concat, is_not_null, is_null, not_predicate},
     function_helpers::{
         integer_literal, number_literal, simple_function_expr, single_quoted_literal,
         string_literal,
@@ -219,7 +219,7 @@ pub(crate) fn delimited_membership(left: Expr, text: Expr, delimiter: char, nega
         op: BinaryOperator::Eq,
         right: Box::new(integer_literal(0)),
     };
-    let text_is_present = Expr::IsNotNull(Box::new(text.clone()));
+    let text_is_present = is_not_null(text.clone());
     let text_is_split = Expr::BinaryOp {
         left: Box::new(text.clone()),
         op: BinaryOperator::NotEq,
@@ -450,7 +450,7 @@ pub(crate) fn infinite_epoch_guard_finite(expr: &Expr) -> Option<&Expr> {
 #[must_use]
 pub(crate) fn strict_infinite_temporal_guard(other: Expr, guarded: Expr) -> Expr {
     crate::impls::expr_helpers::case_when(
-        Expr::IsNull(Box::new(other)),
+        is_null(other),
         Expr::Value(Value::Null.with_empty_span()),
         Some(guarded),
     )
@@ -462,7 +462,7 @@ pub(crate) fn strict_infinite_temporal_guard(other: Expr, guarded: Expr) -> Expr
 pub(crate) fn infinite_temporal_guard_finite(expr: &Expr) -> Option<&Expr> {
     use crate::impls::temporal_infinity::InfiniteAnswer;
     if let Expr::Case { operand: None, conditions, else_result: Some(guarded), .. } = expr
-        && let [CaseWhen { condition: Expr::IsNull(_), result: Expr::Value(null) }] =
+        && let [CaseWhen { condition: Expr::IsNull { .. }, result: Expr::Value(null) }] =
             conditions.as_slice()
         && null.value == Value::Null
     {
@@ -750,7 +750,7 @@ mod tests {
         let Expr::Case { conditions, .. } = &mut crossed else {
             unreachable!("the builder builds a CASE")
         };
-        conditions[0].condition = Expr::IsNotNull(Box::new(ident_expr("other")));
+        conditions[0].condition = is_not_null(ident_expr("other"));
         assert_eq!(delimited_membership_operands(&crossed), None);
     }
 }

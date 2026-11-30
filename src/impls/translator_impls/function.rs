@@ -22,7 +22,7 @@ use crate::{
             DatePartKey, build_date_trunc_quarter_call, build_date_trunc_week_call,
             build_date_trunc_year_span_call, build_strftime_call, parse_date_part_key,
         },
-        expr_helpers::case_when,
+        expr_helpers::{case_when, is_not_null, is_null},
         function_helpers::{
             extract_exactly, integer_literal, integer_literal_value, number_literal,
             positional_arity, simple_function_expr, single_quoted_literal, string_literal,
@@ -1532,7 +1532,7 @@ fn make_closed_form(format: &str, parts: &[Expr], fractional_seconds: bool) -> E
 
     let present = parts
         .iter()
-        .map(|part| Expr::IsNotNull(Box::new(part.clone())))
+        .map(|part| is_not_null(part.clone()))
         .reduce(|left, right| {
             Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::And, right: Box::new(right) }
         })
@@ -1693,12 +1693,12 @@ fn build_concatenation(exprs: Vec<Expr>) -> Option<Expr> {
 fn any_not_null_condition(exprs: &[Expr]) -> Option<Expr> {
     let mut iter = exprs.iter();
     let first = iter.next()?.clone();
-    let mut condition = Expr::IsNotNull(Box::new(first));
+    let mut condition = is_not_null(first);
     for expr in iter {
         condition = Expr::BinaryOp {
             left: Box::new(condition),
             op: BinaryOperator::Or,
-            right: Box::new(Expr::IsNotNull(Box::new(expr.clone()))),
+            right: Box::new(is_not_null(expr.clone())),
         };
     }
     Some(condition)
@@ -1717,7 +1717,7 @@ fn build_concat_ws_piece(value: Expr, separator: &Expr, prior_values: &[Expr]) -
     };
 
     // PostgreSQL CONCAT_WS skips NULL values entirely.
-    case_when(Expr::IsNull(Box::new(value)), string_literal(""), Some(prefixed_value))
+    case_when(is_null(value), string_literal(""), Some(prefixed_value))
 }
 
 fn build_concat_ws_expression(separator: &Expr, values: Vec<Expr>) -> Option<Expr> {
@@ -1739,7 +1739,7 @@ fn build_concat_ws_expression(separator: &Expr, values: Vec<Expr>) -> Option<Exp
     // every value was NULL too.
     let concatenated = build_concatenation(pieces)?;
     Some(crate::impls::expr_helpers::case_when(
-        Expr::IsNull(Box::new(separator.clone())),
+        is_null(separator.clone()),
         Expr::Value(sqlparser::ast::ValueWithSpan {
             value: Value::Null,
             span: sqlparser::tokenizer::Span::empty(),
@@ -2304,11 +2304,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                         )
                     },
                 );
-                Ok(if strict {
-                    case_when(Expr::IsNotNull(Box::new(value)), written, None)
-                } else {
-                    written
-                })
+                Ok(if strict { case_when(is_not_null(value), written, None) } else { written })
             }
             FunctionTranslation::Chr => {
                 let exprs = extract_exactly(&func.args, 1, "chr")?;

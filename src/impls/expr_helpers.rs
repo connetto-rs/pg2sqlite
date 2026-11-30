@@ -5,7 +5,8 @@
 //! can delegate the mechanical child-traversal to one of these functions.
 
 use sqlparser::ast::{
-    CaseWhen, Expr, InTarget, JsonPathElem, helpers::attached_token::AttachedToken,
+    CaseWhen, Expr, InTarget, IsNotNullSyntax, IsNullSyntax, JsonPathElem,
+    helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -69,8 +70,10 @@ pub(crate) fn try_map_expr_children<E>(
         Expr::IsNotFalse(e) => rebuild(|| Ok(Expr::IsNotFalse(Box::new(f(e)?))))?,
         Expr::IsTrue(e) => rebuild(|| Ok(Expr::IsTrue(Box::new(f(e)?))))?,
         Expr::IsNotTrue(e) => rebuild(|| Ok(Expr::IsNotTrue(Box::new(f(e)?))))?,
-        Expr::IsNull(e) => rebuild(|| Ok(Expr::IsNull(Box::new(f(e)?))))?,
-        Expr::IsNotNull(e) => rebuild(|| Ok(Expr::IsNotNull(Box::new(f(e)?))))?,
+        // Rebuilt as `IS [NOT] NULL`, the spelling both engines read, since
+        // PostgreSQL has no postfix `NOT NULL`.
+        Expr::IsNull { expr: e, .. } => rebuild(|| Ok(is_null(f(e)?)))?,
+        Expr::IsNotNull { expr: e, .. } => rebuild(|| Ok(is_not_null(f(e)?)))?,
         Expr::IsUnknown(e) => rebuild(|| Ok(Expr::IsUnknown(Box::new(f(e)?))))?,
         Expr::IsNotUnknown(e) => rebuild(|| Ok(Expr::IsNotUnknown(Box::new(f(e)?))))?,
         Expr::Nested(e) => rebuild(|| Ok(Expr::Nested(Box::new(f(e)?))))?,
@@ -724,8 +727,8 @@ pub(crate) fn for_each_child_expr(expr: &Expr, f: &mut impl FnMut(&Expr)) {
         | Expr::IsNotFalse(e)
         | Expr::IsTrue(e)
         | Expr::IsNotTrue(e)
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::IsNotNull { expr: e, .. }
         | Expr::IsUnknown(e)
         | Expr::IsNotUnknown(e)
         | Expr::Nested(e)
@@ -1082,6 +1085,18 @@ pub(crate) fn not_predicate(expr: Expr) -> Expr {
 #[must_use]
 pub(crate) fn null_safe_neq(left: Expr, right: Expr) -> Expr {
     Expr::IsDistinctFrom(Box::new(left), Box::new(right))
+}
+
+/// `<expr> IS NULL`.
+#[must_use]
+pub(crate) fn is_null(expr: Expr) -> Expr {
+    Expr::IsNull { expr: Box::new(expr), syntax: IsNullSyntax::IsNull }
+}
+
+/// `<expr> IS NOT NULL`.
+#[must_use]
+pub(crate) fn is_not_null(expr: Expr) -> Expr {
+    Expr::IsNotNull { expr: Box::new(expr), syntax: IsNotNullSyntax::IsNotNull }
 }
 
 /// `<left> || <right>`, SQLite's text concatenation.
