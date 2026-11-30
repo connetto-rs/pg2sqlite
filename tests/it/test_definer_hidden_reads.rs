@@ -5,7 +5,8 @@
 //! the replica holds only the rows the acting role reads. Such a trigger
 //! would judge a write on a partial copy, so the replica leaves it to the
 //! server and reports it, unless the facts the firing row carries confine
-//! every deciding read to rows the acting role reads.
+//! every deciding read to rows the acting role reads, or the read can only
+//! add refusals, which on fewer rows the replica misses and the server makes.
 
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, TranslationWarning};
@@ -365,10 +366,11 @@ const TEAM: &str = "team_id = current_setting('app.team_id')::INT";
 
 const COMPOSITE_RUN_KEY: &str = "FOREIGN KEY (run_id, team_id) REFERENCES runs (id, team_id)";
 
-/// `bindings_guard`, refusing a binding whose run `key` names is not open,
+/// `bindings_guard`, refusing a binding unless the run `key` names is open,
 /// the run of each binding referenced by `run_key`. `runs_select` admits the
 /// runs `readable` holds of, and `bindings_insert` the bindings `writable`
-/// holds of, after `extra`.
+/// holds of, after `extra`. A run the replica lacks would refuse, so the
+/// guard decides on more than the refusals the rows it finds add.
 fn bindings(key: &str, run_key: &str, readable: &str, writable: &str, extra: &str) -> String {
     format!(
         "CREATE ROLE app;
@@ -389,7 +391,7 @@ fn bindings(key: &str, run_key: &str, readable: &str, writable: &str, extra: &st
          CREATE FUNCTION guard_binding() RETURNS trigger
          LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
          BEGIN
-           IF EXISTS (SELECT 1 FROM public.runs run WHERE run.id = {key} AND run.status <> 'open')
+           IF NOT EXISTS (SELECT 1 FROM public.runs run WHERE run.id = {key} AND run.status = 'open')
            THEN
              RAISE EXCEPTION 'run % is closed', {key} USING ERRCODE = 'check_violation';
            END IF;
@@ -452,7 +454,7 @@ fn triggers_left(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, String)> 
 fn a_definer_read_the_firing_rows_key_confines_to_the_team_stays_and_refuses_on_the_replica() {
     let pg = bindings("NEW.run_id", COMPOSITE_RUN_KEY, TEAM, TEAM, "");
     assert_eq!(triggers_left(&pg, &team_options()), []);
-    let locking = pg.replace("run.status <> 'open')", "run.status <> 'open' FOR UPDATE)");
+    let locking = pg.replace("run.status = 'open')", "run.status = 'open' FOR UPDATE)");
     assert_eq!(triggers_left(&locking, &team_options()), [], "{locking}");
 
     let script = Pg2Sqlite::default()
@@ -584,4 +586,161 @@ fn a_write_policy_on_a_narrower_declared_set_confines_the_definer_read() {
         .with_set_within("authz.teams_with('writer')", "authz.teams_with('reader')")
         .expect("valid set expressions");
     assert_eq!(triggers_left(&pg, &options(declared)), []);
+}
+
+/// `nodes`, of which the acting role `app` reads the rows owner 1 holds, and
+/// `refuse_cycle()`, which `checker` runs before each parent change with
+/// `declare` and `body` for a body.
+fn nodes(declare: &str, body: &str) -> String {
+    format!(
+        "CREATE ROLE app;
+         CREATE ROLE checker BYPASSRLS;
+         CREATE TABLE nodes (id INT PRIMARY KEY, parent INT, owner INT NOT NULL);
+         ALTER TABLE nodes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY nodes_own ON nodes TO app USING (owner = 1);
+         GRANT SELECT, UPDATE (parent) ON nodes TO app;
+         GRANT SELECT ON nodes TO checker;
+         CREATE FUNCTION refuse_cycle() RETURNS trigger
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+         {declare}
+         BEGIN
+           {body}
+           RETURN NEW;
+         END
+         $$;
+         ALTER FUNCTION refuse_cycle() OWNER TO checker;
+         CREATE TRIGGER nodes_acyclic BEFORE UPDATE OF parent ON nodes
+           FOR EACH ROW EXECUTE FUNCTION refuse_cycle();"
+    )
+}
+
+const CYCLE: &str = "IF EXISTS (
+             WITH RECURSIVE ancestors (id) AS (
+               SELECT NEW.parent
+               UNION
+               SELECT node.parent FROM public.nodes node JOIN ancestors ON node.id = ancestors.id
+               WHERE node.parent IS NOT NULL
+             )
+             SELECT 1 FROM ancestors WHERE ancestors.id = NEW.id
+           ) THEN
+             RAISE EXCEPTION 'node % would become its own ancestor', NEW.id
+               USING ERRCODE = 'check_violation';
+           END IF;";
+
+/// `pg` applied to a fresh connection holding the nodes owner 1 holds, node
+/// 1 at the root, node 2 under it, node 3 under node 2, and node 4 alone.
+fn node_replica(pg: &str) -> SqliteConnection {
+    let script = Pg2Sqlite::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&options())
+        .unwrap_or_else(|error| panic!("{error}\n{pg}"));
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    script.register_functions(&mut connection).expect("register helper functions");
+    member_write_exempt_utils::register_nondeterministic_impl(&mut connection, || true)
+        .expect("exempt the delivery");
+    for statement in script.into_vec() {
+        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    connection
+        .batch_execute(
+            "INSERT INTO nodes_rls (id, parent, owner)
+             VALUES (1, NULL, 1), (2, 1, 1), (3, 2, 1), (4, NULL, 1)",
+        )
+        .expect("deliver the nodes owner 1 holds");
+    member_write_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
+        .expect("end the exemption");
+    connection
+}
+
+/// What the replica answers when `app` moves `node` under `parent`.
+fn move_node(connection: &mut SqliteConnection, node: i32, parent: i32) -> QueryResult<()> {
+    connection.batch_execute(&format!("UPDATE nodes SET parent = {parent} WHERE id = {node}"))
+}
+
+#[test]
+fn a_definer_walk_raising_only_on_rows_it_finds_stays_and_refuses_on_the_replica() {
+    let pg = nodes("", CYCLE);
+    assert_eq!(left_to_server(&pg), []);
+    let mut connection = node_replica(&pg);
+
+    let refused = move_node(&mut connection, 1, 2).expect_err("node 2 descends from node 1");
+    assert!(refused.to_string().contains("would become its own ancestor"), "{refused}");
+    move_node(&mut connection, 4, 3).expect("node 4 descends from no node");
+}
+
+#[test]
+fn aggregates_a_definer_walk_selects_into_variables_for_its_raises_stay_on_the_replica() {
+    let pg = nodes(
+        "DECLARE
+           ancestor_depth INT;
+           contains_cycle BOOLEAN;",
+        "WITH RECURSIVE ancestors (id, depth) AS (
+             SELECT NEW.parent, 1
+             UNION
+             SELECT node.parent, ancestors.depth + 1
+             FROM public.nodes node JOIN ancestors ON node.id = ancestors.id
+             WHERE node.parent IS NOT NULL
+           )
+           SELECT max(ancestors.depth), bool_or(ancestors.id = NEW.id)
+             INTO ancestor_depth, contains_cycle FROM ancestors;
+           IF contains_cycle THEN
+             RAISE EXCEPTION 'node % would become its own ancestor', NEW.id
+               USING ERRCODE = 'check_violation';
+           END IF;
+           IF coalesce(ancestor_depth, 0) + 1 > 3 THEN
+             RAISE EXCEPTION 'node % would sit too deep', NEW.id
+               USING ERRCODE = 'check_violation';
+           END IF;",
+    );
+    assert_eq!(left_to_server(&pg), [], "{pg}");
+    let mut connection = node_replica(&pg);
+
+    let cycle = move_node(&mut connection, 1, 2).expect_err("node 2 descends from node 1");
+    assert!(cycle.to_string().contains("would become its own ancestor"), "{cycle}");
+    let deep = move_node(&mut connection, 4, 3).expect_err("node 3 has three ancestors");
+    assert!(deep.to_string().contains("would sit too deep"), "{deep}");
+    move_node(&mut connection, 4, 2).expect("node 2 has two ancestors");
+}
+
+#[test]
+fn a_definer_lock_whose_value_the_trigger_discards_leaves_no_trigger_to_the_server() {
+    let pg = nodes("", &format!("PERFORM public.lock_org(NEW.owner);\n{CYCLE}"))
+        .replace("USING (owner = 1)", "USING (true)")
+        .replace(
+            "CREATE FUNCTION refuse_cycle()",
+            "CREATE TABLE orgs (id INT PRIMARY KEY, blocked BOOLEAN NOT NULL);
+             ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY orgs_open ON orgs TO app USING (NOT blocked);
+             GRANT SELECT ON orgs TO app;
+             GRANT SELECT, UPDATE ON orgs TO checker;
+             CREATE FUNCTION lock_org(target INT) RETURNS BOOLEAN
+             LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+             BEGIN
+               PERFORM org.id FROM public.orgs org WHERE org.id = target FOR NO KEY UPDATE;
+               RETURN FOUND;
+             END
+             $$;
+             ALTER FUNCTION lock_org(INT) OWNER TO checker;
+             REVOKE EXECUTE ON FUNCTION lock_org(INT) FROM PUBLIC;
+             GRANT EXECUTE ON FUNCTION lock_org(INT) TO checker;
+             CREATE FUNCTION refuse_cycle()",
+        );
+    assert_eq!(left_to_server(&pg), [], "{pg}");
+    let mut connection = node_replica(&pg);
+
+    let refused = move_node(&mut connection, 1, 2).expect_err("node 2 descends from node 1");
+    assert!(refused.to_string().contains("would become its own ancestor"), "{refused}");
+
+    let consulted = pg.replace(
+        "PERFORM public.lock_org(NEW.owner);",
+        "IF NOT public.lock_org(NEW.owner) THEN
+             RAISE EXCEPTION 'organization % is gone', NEW.owner;
+           END IF;",
+    );
+    let left = left_to_server(&consulted);
+    let [TranslationWarning::LeftToServer { reason, .. }] = left.as_slice() else {
+        panic!("one trigger left to the server: {left:?}\n{consulted}");
+    };
+    assert!(reason.contains("implies orgs_open"), "{reason}");
 }

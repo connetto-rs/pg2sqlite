@@ -183,13 +183,17 @@ pub(crate) fn derived_targets<'t>(
 /// sync.
 ///
 /// Whether such a read reaches only rows the acting role reads is
-/// [`TriggerLike::unconfined_definer_read`]'s answer for the whole chain,
-/// which knows what the trigger's `WHEN`, the write policies of its events,
-/// the trigger table's foreign keys and the deployment's set declarations
-/// hold of `NEW` and `OLD`. The proof stops at the first read it cannot
-/// confine, which the reason names, so a trigger is kept only when every
-/// definer read the proof counts is confined. The answer is kept in the
-/// batch cache, since the trigger follower translates a trigger again
+/// [`TriggerLike::unconfined_definer_read`]'s answer for the whole chain
+/// under [`DefinerReading::Refusal`], which knows what the trigger's `WHEN`,
+/// the write policies of its events, the trigger table's foreign keys and
+/// the deployment's set declarations hold of `NEW` and `OLD`. A read whose
+/// rows can only add refusals counts only for the columns it reads, such as
+/// an ancestor walk raising when it finds the written row, or a lock helper
+/// whose value the trigger discards. On fewer rows it only misses refusals,
+/// which the server makes at upload. The proof stops at the first read it
+/// cannot confine, which the reason names, so a trigger is kept only when
+/// every definer read the proof counts is confined. The answer is kept in
+/// the batch cache, since the trigger follower translates a trigger again
 /// against the same schema.
 ///
 /// An `INSTEAD OF` trigger is kept, since its writes are the view's own and
@@ -228,7 +232,7 @@ pub(crate) fn definer_hidden_read(
             schema,
             deployment,
             ActingRole::Declared(role),
-            DefinerReading::Outcome,
+            DefinerReading::Refusal,
         )?
         .as_ref()
         .map(unconfined_reason);
