@@ -48,7 +48,7 @@ use crate::{
             truncation,
         },
     },
-    options::{Declaration, Pg2SqliteOptions, TranslationContext},
+    options::{Pg2SqliteOptions, TranslationContext},
     prelude::ReverseTranslator,
     script::{HelperFunction, Script},
     traits::translator::TranslatorWithContext,
@@ -780,8 +780,6 @@ impl Trackers {
             attachments: &self.attachments,
             in_transaction: at.in_transaction,
         });
-        let written =
-            written.with_declaration(Declaration::Statement { statement, schema: at.binding });
         column_access::resolve_columns(statement, at.binding, &written)?
             .translated(statement.translate_with_warnings(at.schema, &written, emit), &written)
     }
@@ -2200,16 +2198,16 @@ impl Pg2Sqlite {
         } else {
             vec![deferred_constraint::drain()]
         };
-        let mut script = Script { setup: Vec::new(), files, connection, before_commit, functions };
+        let mut script = Script {
+            setup: Vec::new(),
+            files,
+            connection,
+            before_commit,
+            functions,
+            temporal: options.get_temporal_functions().cloned(),
+        };
         // Last, so the replay and rebinding forms built above are covered too.
-        for statement in script
-            .files
-            .statements_mut()
-            .chain(script.connection.iter_mut().flatten())
-            .chain(script.functions.iter_mut().map(|function| &mut function.body))
-        {
-            crate::impls::sqlite_keywords::quote_reserved_identifiers(statement);
-        }
+        quote_reserved_identifiers(&mut script);
 
         // PostgreSQL's LIKE is case-sensitive. SQLite's is case-insensitive for
         // ASCII unless the connection says otherwise, and no expression-level
@@ -2734,5 +2732,18 @@ impl Pg2Sqlite {
                 })?;
 
         stmts.iter().map(|stmt| self.reverse_translate(stmt, schema, options)).collect()
+    }
+}
+
+/// Quotes the identifiers SQLite reserves in every statement `script` holds,
+/// its connection part and helper bodies included.
+fn quote_reserved_identifiers(script: &mut Script<Statement>) {
+    for statement in script
+        .files
+        .statements_mut()
+        .chain(script.connection.iter_mut().flatten())
+        .chain(script.functions.iter_mut().map(|function| &mut function.body))
+    {
+        crate::impls::sqlite_keywords::quote_reserved_identifiers(statement);
     }
 }
