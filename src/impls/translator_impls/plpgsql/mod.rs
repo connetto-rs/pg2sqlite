@@ -4,6 +4,7 @@
 //! bindings represented by CTEs and generated values held in invocation slots.
 //! `IF` conditions become `WHERE` clauses on enclosed statements.
 
+mod advisory_lock;
 mod callee;
 mod cte_builder;
 pub(crate) use cte_builder::VARIABLE_VALUE_COLUMN;

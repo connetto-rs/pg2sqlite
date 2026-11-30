@@ -527,6 +527,9 @@ impl PlPgSqlTranslator {
             }
             NodeKind::Perform { query } => {
                 let query = Self::prepare(query.as_ref().clone(), scope, schema, options)?;
+                if Self::perform_advisory_lock(&query, scope, schema, options)? {
+                    return Ok(Vec::new());
+                }
                 if let Some(inlined) = Self::perform_helper(&query, scope, schema, options, emit)? {
                     return Ok(inlined);
                 }
