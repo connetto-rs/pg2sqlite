@@ -9,8 +9,8 @@ use sql_traits::{
     utils::identifier_resolution::{identifiers_match, is_temporary_schema},
 };
 use sqlparser::ast::{
-    CreateTable, Expr, Ident, ObjectName, ObjectNamePart, TriggerEvent, visit_expressions,
-    visit_expressions_mut,
+    CreateTable, Expr, Ident, ObjectName, ObjectNamePart, TriggerEvent, VisitMut,
+    visit_expressions, visit_expressions_mut,
 };
 
 use crate::errors::Error;
@@ -112,13 +112,11 @@ pub(crate) fn append_suffix(name: &ObjectName, suffix: &str) -> ObjectName {
     updated
 }
 
-/// Strips `table`, the name `create` is written under, from the column
-/// references of its columns and constraints, which SQLite resolves against
-/// the name the table is created under, another one for a table with row
-/// security, an overlay or a rebuild.
-pub(crate) fn unqualify_own_columns(create: &mut CreateTable, table: &ObjectName) {
+/// Strips `table`, the table `node` belongs to, from its column references,
+/// since SQLite places the table under another name or forbids any qualifier.
+pub(crate) fn unqualify_own_columns<V: VisitMut>(node: &mut V, table: &ObjectName) {
     let Some(table) = last_ident(table) else { return };
-    let mut unqualify = |expr: &mut Expr| {
+    let _ = visit_expressions_mut(node, |expr| {
         if let Expr::CompoundIdentifier(parts) = expr
             && let [.., qualifier, column] = parts.as_slice()
             && same_identifier(qualifier, table)
@@ -126,9 +124,7 @@ pub(crate) fn unqualify_own_columns(create: &mut CreateTable, table: &ObjectName
             *expr = Expr::Identifier(column.clone());
         }
         ControlFlow::<()>::Continue(())
-    };
-    let _ = visit_expressions_mut(&mut create.columns, &mut unqualify);
-    let _ = visit_expressions_mut(&mut create.constraints, &mut unqualify);
+    });
 }
 
 /// The FTS5 shadow table built over `base`, derived in one place by the

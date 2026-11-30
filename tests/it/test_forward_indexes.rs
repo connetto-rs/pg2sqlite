@@ -696,3 +696,63 @@ fn an_index_with_an_ordering_qualifier_is_ingested() {
         build(index).unwrap_or_else(|e| panic!("{index} must ingest, got: {e}"));
     }
 }
+
+/// Applies `index` to `t (id, a, x)`, with row security when `secured`, and
+/// answers whether each of `rows` is accepted in turn.
+fn qualified_index_accepts(
+    index: &str,
+    secured: bool,
+    rows: &[(i32, i32, Option<i32>)],
+) -> Vec<bool> {
+    use diesel::RunQueryDsl;
+
+    let security = if secured {
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY anyone ON t USING (true) WITH CHECK (true);"
+    } else {
+        ""
+    };
+    let mut connection = helpers::apply_translated_ddl(
+        &format!("CREATE TABLE t (id INT PRIMARY KEY, a INT, x INT); {security} {index}"),
+        &Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"),
+    );
+    rows.iter()
+        .map(|(id, a, x)| {
+            let x = x.map_or_else(|| "NULL".to_owned(), |x| x.to_string());
+            diesel::sql_query(format!("INSERT INTO t (id, a, x) VALUES ({id}, {a}, {x})"))
+                .execute(&mut connection)
+                .is_ok()
+        })
+        .collect()
+}
+
+/// SQLite refuses a qualified column in an index expression.
+#[test]
+fn an_index_expression_qualifying_its_column_holds() {
+    let rows = [(1, 1, None), (2, 1, None), (3, 2, None)];
+    for secured in [false, true] {
+        assert_eq!(
+            qualified_index_accepts("CREATE UNIQUE INDEX t_next ON t ((t.a + 1));", secured, &rows),
+            [true, false, true],
+            "secured: {secured}"
+        );
+    }
+}
+
+/// A secured table's index lands on its backing table, where the table's own
+/// name names nothing.
+#[test]
+fn a_partial_index_qualifying_its_column_holds_on_a_secured_table() {
+    let rows = [(1, 1, Some(1)), (2, 1, Some(2)), (3, 1, None)];
+    for secured in [false, true] {
+        assert_eq!(
+            qualified_index_accepts(
+                "CREATE UNIQUE INDEX t_a ON t (a) WHERE t.x IS NOT NULL;",
+                secured,
+                &rows
+            ),
+            [true, false, true],
+            "secured: {secured}"
+        );
+    }
+}
