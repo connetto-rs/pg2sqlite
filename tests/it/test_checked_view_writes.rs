@@ -293,6 +293,32 @@ fn a_move_out_of_the_view_is_a_check_option_violation() {
     assert_eq!(parent(&mut connection, 1), Some(1));
 }
 
+/// PostgreSQL fires the table's `BEFORE` row triggers on the rewritten
+/// update before it tests the row against the view's check option.
+#[test]
+fn a_table_trigger_refusing_the_move_answers_before_the_check_option() {
+    let mut connection = replica(
+        CHECKED,
+        &format!(
+            "{MOVES}
+             CREATE FUNCTION refuse_negative_parent() RETURNS trigger
+             LANGUAGE plpgsql SET search_path = '' AS $$
+             BEGIN
+               IF NEW.parent_id < 0 THEN
+                 RAISE EXCEPTION 'resource % cannot move under %', NEW.id, NEW.parent_id
+                   USING ERRCODE = 'check_violation';
+               END IF;
+               RETURN NEW;
+             END
+             $$;
+             CREATE TRIGGER resources_parent BEFORE UPDATE OF parent_id ON resources
+               FOR EACH ROW EXECUTE FUNCTION refuse_negative_parent();"
+        ),
+    );
+    assert_eq!(refusal(move_to(&mut connection, 1, -1)), pg::CHECK_VIOLATION);
+    assert_eq!(parent(&mut connection, 1), Some(1));
+}
+
 /// The view's condition admits the source row, so a row it hides is not
 /// moved.
 #[test]
