@@ -479,7 +479,7 @@ pub enum Error {
         /// The acting role.
         role: String,
         /// Why the functions cannot be listed by their bare names.
-        source: sql_traits::errors::CallableFunctionsError,
+        source: Box<sql_traits::errors::CallableFunctionsError>,
     },
     /// Error when a function the acting role may call does not translate as
     /// a call, so the replica cannot register it under its name.

@@ -50,7 +50,8 @@ pub(crate) fn client_functions(
     };
     let Some(deployment) = context.get_deployment() else { return Ok(Vec::new()) };
     let role = role.name();
-    let listing = |source| Error::ClientFunctions { role: role.to_owned(), source };
+    let listing =
+        |source| Error::ClientFunctions { role: role.to_owned(), source: Box::new(source) };
     let resolved = deployment.resolve(schema).map_err(|error| listing(error.into()))?;
     let functions = resolved.callable_functions(role).map_err(listing)?;
     let mut registered = Vec::with_capacity(functions.len());
