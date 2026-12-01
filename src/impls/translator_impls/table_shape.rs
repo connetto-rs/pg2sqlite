@@ -55,7 +55,9 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        object_name::{resolve_declared_table, sqlite_unqualified_object_name},
+        object_name::{
+            resolve_declared_table, sqlite_unqualified_object_name, unqualify_own_columns,
+        },
     },
     options::TranslationContext,
     warnings::{TranslationWarning, WarningSink},
@@ -433,6 +435,9 @@ fn change<'s>(
 ) -> Result<Option<Change<'s>>, Error> {
     let source = drop_column_rebuild::as_declared(table, before)?;
     let mut target = source.clone();
+    // Columns the old name qualifies stay the table's own under the new one.
+    unqualify_own_columns(&mut target.columns, &source.name);
+    unqualify_own_columns(&mut target.constraints, &source.name);
     // A rename keeps the table in its schema.
     if let (Some(last), Some(to)) =
         (target.name.0.last_mut(), renamed_to.and_then(|to| to.0.last()))

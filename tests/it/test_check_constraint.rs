@@ -334,3 +334,22 @@ fn a_column_added_with_a_check_qualifying_it_holds_on_a_table_with_row_security(
         .expect_err("zero breaks the check");
     assert!(error.to_string().contains("positive"), "{error}");
 }
+
+/// PostgreSQL binds a check's qualified column to the column, so the check
+/// follows its table through a rename and the rebuild a later drop needs.
+#[test]
+fn a_check_qualifying_its_column_follows_its_table_through_a_rename() {
+    let mut connection = helpers::apply_default(
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, x INT, CONSTRAINT positive CHECK (t.a > 0));
+         ALTER TABLE t RENAME TO u;
+         ALTER TABLE u DROP COLUMN x;",
+    )
+    .expect("apply the replica");
+    diesel::sql_query("INSERT INTO u (id, a) VALUES (1, 1)")
+        .execute(&mut connection)
+        .expect("a positive value passes");
+    let error = diesel::sql_query("INSERT INTO u (id, a) VALUES (2, 0)")
+        .execute(&mut connection)
+        .expect_err("zero breaks the check");
+    assert!(error.to_string().contains("positive"), "{error}");
+}
