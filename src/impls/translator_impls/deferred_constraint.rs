@@ -29,9 +29,10 @@ use crate::{
     impls::{
         ast_builder,
         function_helpers::{simple_function_expr, string_literal},
-        object_name::{append_suffix, last_ident, quoted_ident},
+        object_name::{append_suffix, last_ident, quoted_ident, strip_folded_suffix},
         translator_impls::rls::{generated_key_column, generated_text_column, one_of},
     },
+    manifest::HelperKind,
     traits::translator::TranslatorWithContext,
 };
 
@@ -40,6 +41,21 @@ pub(crate) const CHECKS: &str = "pg2sqlite_deferred_checks";
 
 /// The always-empty table a queued firing's deferred foreign key names.
 const BARRIERS: &str = "pg2sqlite_deferred_barriers";
+
+/// What a trigger's name takes on to name the table holding its queued
+/// firings.
+const PAYLOAD_SUFFIX: &str = "_pg2sqlite_rows";
+
+/// The kind of queue table `name` names, `None` for any other name.
+pub(crate) fn helper_kind(name: &str) -> Option<HelperKind> {
+    if name.eq_ignore_ascii_case(CHECKS) {
+        Some(HelperKind::DeferredChecks)
+    } else if name.eq_ignore_ascii_case(BARRIERS) {
+        Some(HelperKind::DeferredBarriers)
+    } else {
+        strip_folded_suffix(name, PAYLOAD_SUFFIX).map(|_| HelperKind::DeferredFirings)
+    }
+}
 
 /// The key of [`BARRIERS`], of [`CHECKS`] and of every payload table, which
 /// orders the firings.
@@ -392,7 +408,7 @@ fn queue_trigger_name(name: &ObjectName, event: DeferredEvent) -> ObjectName {
 
 /// The name of the table holding the trigger's queued firings.
 fn payload_name(name: &ObjectName) -> ObjectName {
-    append_suffix(name, "_pg2sqlite_rows")
+    append_suffix(name, PAYLOAD_SUFFIX)
 }
 
 fn plain_name(name: &str) -> ObjectName {

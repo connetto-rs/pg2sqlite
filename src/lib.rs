@@ -44,8 +44,8 @@ pub mod prelude {
         errors::{Error, RefusalCategory, SqlParseError, TranslationDirection, TranslationRefusal},
         initialization::{InitializationError, InitializationPlan},
         manifest::{
-            ColumnManifestEntry, ColumnStorage, Placement, TableManifestEntry, VectorElement,
-            WrapperKind,
+            ColumnManifestEntry, ColumnStorage, HelperKind, HelperTable, Placement,
+            TableManifestEntry, TranslationManifest, VectorElement, WrapperKind,
         },
         options::{AttachedTables, Pg2SqliteOptions, TranslationContext},
         pg2sqlite::Pg2Sqlite,

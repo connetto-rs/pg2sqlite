@@ -23,6 +23,7 @@ fn storage_of(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, ColumnStorag
         .expect("parse")
         .translation_manifest(options)
         .expect("manifest")
+        .tables
         .into_iter()
         .flat_map(|entry| entry.columns)
         .map(|column| (column.name, column.storage))

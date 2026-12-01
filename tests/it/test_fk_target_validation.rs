@@ -100,6 +100,7 @@ fn closing_the_document_builds_the_manifest() {
         .sql(DANGLING_TABLE)
         .unwrap()
         .translation_manifest(&Pg2SqliteOptions::default())
-        .expect("declaring the target in the same document must build the manifest");
+        .expect("declaring the target in the same document must build the manifest")
+        .tables;
     assert!(manifest.iter().any(|entry| entry.logical == "child"));
 }

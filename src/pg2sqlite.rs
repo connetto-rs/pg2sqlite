@@ -2443,10 +2443,12 @@ impl Pg2Sqlite {
         Self::build_translation_schema(self.pg_statements.clone())
     }
 
-    /// Logical-to-physical table map produced under `options`,
-    /// one [`TableManifestEntry`](crate::manifest::TableManifestEntry) per
-    /// emitted table. A role-configured `options` omits tables the role
-    /// cannot SELECT.
+    /// The tables the translation under `options` emits: one
+    /// [`TableManifestEntry`](crate::manifest::TableManifestEntry) per
+    /// source table, mapping its logical name to the physical table, and one
+    /// [`HelperTable`](crate::manifest::HelperTable) per table the
+    /// translation adds for itself. A role-configured `options` omits the
+    /// source tables the role cannot SELECT.
     ///
     /// # Errors
     ///
@@ -2463,8 +2465,9 @@ impl Pg2Sqlite {
     ///     .unwrap()
     ///     .translation_manifest(&options)
     ///     .unwrap();
-    /// assert_eq!(manifest[0].logical, "users");
-    /// assert_eq!(manifest[0].wrapper, WrapperKind::Plain);
+    /// assert_eq!(manifest.tables[0].logical, "users");
+    /// assert_eq!(manifest.tables[0].wrapper, WrapperKind::Plain);
+    /// assert!(manifest.helpers.is_empty());
     /// ```
     ///
     /// A `NUMERIC(p, s)` column stores minor units, so reading it back gives
@@ -2478,7 +2481,7 @@ impl Pg2Sqlite {
     ///     .unwrap()
     ///     .translation_manifest(&Pg2SqliteOptions::default())
     ///     .unwrap();
-    /// let amount = manifest[0].columns.iter().find(|c| c.name == "amount").unwrap();
+    /// let amount = manifest.tables[0].columns.iter().find(|c| c.name == "amount").unwrap();
     /// let ColumnStorage::MinorUnits { scale } = amount.storage else {
     ///     panic!("a scaled column publishes its scale");
     /// };
@@ -2488,10 +2491,30 @@ impl Pg2Sqlite {
     /// let divisor = 10_i64.pow(scale);
     /// assert_eq!(format!("{}.{:02}", stored / divisor, stored % divisor), "19.99");
     /// ```
+    ///
+    /// A `BEFORE` trigger assigning `NEW` makes the translation keep a marker
+    /// table beside the table, which a write to the table writes too:
+    ///
+    /// ```
+    /// # use pg2sqlite::{pg2sqlite::Pg2Sqlite, options::Pg2SqliteOptions, manifest::HelperKind};
+    /// let manifest = Pg2Sqlite::default()
+    ///     .sql(
+    ///         "CREATE TABLE effects (id INT PRIMARY KEY, stamp TEXT);
+    ///          CREATE FUNCTION stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+    ///          BEGIN NEW.stamp := 'stamped'; RETURN NEW; END $$;
+    ///          CREATE TRIGGER effects_stamp BEFORE INSERT ON effects
+    ///          FOR EACH ROW EXECUTE FUNCTION stamp();",
+    ///     )
+    ///     .unwrap()
+    ///     .translation_manifest(&Pg2SqliteOptions::default())
+    ///     .unwrap();
+    /// assert_eq!(manifest.helpers[0].name, "effects_pg2sqlite_reentries");
+    /// assert_eq!(manifest.helpers[0].kind, HelperKind::ReentryMarker);
+    /// ```
     pub fn translation_manifest(
         &self,
         options: &Pg2SqliteOptions,
-    ) -> Result<Vec<crate::manifest::TableManifestEntry>, crate::errors::Error> {
+    ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| self.translation_manifest_here(options))
     }
 
@@ -2500,18 +2523,18 @@ impl Pg2Sqlite {
     fn translation_manifest_here(
         &self,
         options: &Pg2SqliteOptions,
-    ) -> Result<Vec<crate::manifest::TableManifestEntry>, crate::errors::Error> {
+    ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
         use sql_traits::traits::{ColumnLike, DatabaseLike, TableLike};
 
         use crate::{
             impls::translator_impls::rls::resolve_trigger_table_name,
-            manifest::{ColumnManifestEntry, TableManifestEntry, WrapperKind},
+            manifest::{ColumnManifestEntry, TableManifestEntry, TranslationManifest, WrapperKind},
         };
 
         let prepared = self.prepare_schema(options, None)?;
         let recorded = prepared.options.clone();
         let mut context = prepared.context(&recorded);
-        let PreparedStatements { sources, schema, options, mut statements, .. } =
+        let PreparedStatements { sources, schema, options, mut statements, prelude, .. } =
             Self::translate_prepared(
                 prepared,
                 &mut context,
@@ -2595,7 +2618,15 @@ impl Pg2Sqlite {
             |name| placed.home(name),
         )?);
 
-        Ok(entries)
+        let helpers = crate::impls::helper_tables::listed(
+            core::iter::once(prelude.as_slice())
+                .chain(statements.iter().map(Vec::as_slice))
+                .zip(core::iter::once(None).chain(sources.iter().map(Some))),
+            &entries,
+            schema,
+            &context,
+        )?;
+        Ok(TranslationManifest { tables: entries, helpers })
     }
 
     /// Reverse translates a single SQLite DML statement to PostgreSQL.

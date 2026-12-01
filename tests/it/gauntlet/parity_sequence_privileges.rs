@@ -271,6 +271,7 @@ impl Replica {
         let wrapper = translator
             .translation_manifest(&options)
             .expect("manifest")
+            .tables
             .into_iter()
             .find(|entry| entry.logical == "t")
             .map(|entry| entry.wrapper)

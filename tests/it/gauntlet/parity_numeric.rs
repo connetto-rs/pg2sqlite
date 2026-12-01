@@ -193,7 +193,7 @@ fn sqlite_i64(conn: &mut SqliteConnection, sql: &str) -> i64 {
 #[test]
 fn numeric_write_read_back() {
     let base = base_translator();
-    let manifest = base.translation_manifest(&options()).expect("manifest");
+    let manifest = base.translation_manifest(&options()).expect("manifest").tables;
     let price_scale = column_scale(&manifest, "price");
     let rate_scale = column_scale(&manifest, "rate");
     let units_scale = column_scale(&manifest, "units");
@@ -287,7 +287,7 @@ fn numeric_write_read_back() {
 #[test]
 fn numeric_arithmetic() {
     let base = base_translator();
-    let manifest = base.translation_manifest(&options()).expect("manifest");
+    let manifest = base.translation_manifest(&options()).expect("manifest").tables;
     let price_scale = column_scale(&manifest, "price");
     let rate_scale = column_scale(&manifest, "rate");
 
@@ -399,7 +399,7 @@ fn numeric_arithmetic() {
 #[test]
 fn numeric_precision_bound() {
     let base = base_translator();
-    let manifest = base.translation_manifest(&options()).expect("manifest");
+    let manifest = base.translation_manifest(&options()).expect("manifest").tables;
     let price_scale = column_scale(&manifest, "price");
     let units_scale = column_scale(&manifest, "units");
 
@@ -502,7 +502,7 @@ fn numeric_division_finding() {
     let mut pg_conn = pg_setup();
     let mut sqlite_conn = sqlite_setup(&base);
 
-    let manifest = base.translation_manifest(&options()).expect("manifest");
+    let manifest = base.translation_manifest(&options()).expect("manifest").tables;
     let price_scale = column_scale(&manifest, "price");
     let rate_scale = column_scale(&manifest, "rate");
 
@@ -572,7 +572,7 @@ fn numeric_assignments_convert_to_the_column() {
     use ledger_schema::ledger;
 
     let base = Pg2Sqlite::default().sql(LEDGER).expect("parse ledger DDL");
-    let manifest = base.translation_manifest(&options()).expect("manifest");
+    let manifest = base.translation_manifest(&options()).expect("manifest").tables;
     let scale = |column: &str| {
         let entry = manifest
             .iter()

@@ -815,7 +815,8 @@ fn the_manifest_names_the_shared_rows_and_the_overlay() {
         .sql(NOTES)
         .expect("parse")
         .translation_manifest(&options())
-        .expect("manifest");
+        .expect("manifest")
+        .tables;
     let entry = |name: &str| manifest.iter().find(|entry| entry.logical == name).expect("an entry");
     let notes = entry("notes");
     assert_eq!(

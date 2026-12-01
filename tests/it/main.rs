@@ -172,6 +172,7 @@ mod test_like_escape;
 mod test_literal_forms;
 mod test_literal_scale_folding;
 mod test_maintenance_trigger;
+mod test_manifest_helper_tables;
 mod test_math_function_capability;
 mod test_merge;
 mod test_migration_discovery;

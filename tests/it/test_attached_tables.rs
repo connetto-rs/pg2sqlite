@@ -458,7 +458,8 @@ fn the_manifest_says_where_each_object_lives() {
         .sql(PAPERS)
         .expect("parse")
         .translation_manifest(&placed_options())
-        .expect("manifest");
+        .expect("manifest")
+        .tables;
     let entry = |name: &str| {
         let entry = manifest.iter().find(|entry| entry.logical == name).expect("an entry");
         (entry.logical_placement, entry.physical_placement)

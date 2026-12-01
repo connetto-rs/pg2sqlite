@@ -10,13 +10,16 @@ use sqlparser::ast::{
     TableConstraint, visit_expressions, visit_expressions_mut, visit_relations,
 };
 
-use crate::impls::{
-    ast_builder,
-    function_helpers::{integer_literal, simple_function_expr, string_literal},
-    query_builder::{from_relation, plain_table_factor, single_expr_query},
-};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
+use crate::{
+    impls::{
+        ast_builder,
+        function_helpers::{integer_literal, simple_function_expr, string_literal},
+        query_builder::{from_relation, plain_table_factor, single_expr_query},
+    },
+    manifest::HelperKind,
+};
 
 /// The immutable generated values belonging to each invocation.
 pub(crate) const VALUES: &str = "pg2sqlite_body_values";
@@ -178,11 +181,12 @@ fn ignores(expression: &Expr) -> bool {
 fn cleanup_delete(statement: &Statement) -> bool {
     let Statement::Delete(delete) = statement else { return false };
     visit_relations(&delete.from, |relation: &ObjectName| {
-        if relation_name(relation).is_some_and(|value| {
-            value == super::definer::STACK
-                || value.ends_with("_pg2sqlite_records")
-                || value.ends_with("_pg2sqlite_reentries")
-        }) {
+        if relation_name(relation).is_some_and(|value| value == super::definer::STACK)
+            || matches!(
+                super::reentry::helper_kind(relation),
+                Some(HelperKind::ReentryMarker | HelperKind::TriggerRecords)
+            )
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
