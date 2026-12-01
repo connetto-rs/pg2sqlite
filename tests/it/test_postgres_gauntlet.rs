@@ -34,6 +34,9 @@ mod parity_helper_conditions;
 #[path = "gauntlet/parity_pair_walks.rs"]
 mod parity_pair_walks;
 
+#[path = "gauntlet/parity_body_items.rs"]
+mod parity_body_items;
+
 #[path = "gauntlet/parity_lateral.rs"]
 mod parity_lateral;
 
