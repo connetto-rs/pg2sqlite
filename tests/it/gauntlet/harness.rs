@@ -68,6 +68,77 @@ pub fn apply_with_seed(
     }
 }
 
+/// Options for a deployment whose `app` reader acts for the caller
+/// `app.user_id` names, which the replica reads through `app_user_id`.
+pub fn caller_options() -> Pg2SqliteOptions {
+    let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+        .expect("a custom setting name")
+        .may_be_unset();
+    Pg2SqliteOptions::default()
+        .with_rls_audit_table_name("rls_audit")
+        .with_session_variable(SessionVariableMapping::new("app.user_id", "app_user_id"))
+        .with_deployment(
+            Deployment::new("authenticator", ["app"], [caller]).expect("a valid deployment"),
+        )
+}
+
+/// The replica of `document` under [`caller_options`], seeded by `seed`,
+/// whose `app.user_id` reads `caller`.
+pub fn caller_replica(
+    document: &str,
+    caller: &Caller,
+    seed: impl FnOnce(&mut SqliteConnection),
+) -> SqliteConnection {
+    let translated = Pg2Sqlite::default()
+        .sql(document)
+        .expect("parse")
+        .translate(&caller_options())
+        .unwrap_or_else(|error| panic!("pg2sqlite refused the document: {error}"));
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    translated.register_functions(&mut connection).expect("register helper functions");
+    let read = Arc::clone(caller);
+    app_user_id_utils::register_impl(&mut connection, move || {
+        Some((*read.lock().expect("the caller lock")).to_owned())
+    })
+    .expect("register app_user_id");
+    apply_with_seed(&mut connection, &translated.into_vec(), seed);
+    connection
+}
+
+/// Asserts that under each of `cases`, a `(name, predicate)`, the replica
+/// keeps the rows PostgreSQL keeps before any caller and as each of
+/// `callers`, and that some caller keeps a row.
+pub fn assert_caller_parity(
+    cases: &[(&str, &str)],
+    callers: &[&'static str],
+    source: impl Fn(&str) -> PgConnection,
+    replica: impl Fn(&str, &Caller) -> SqliteConnection,
+    read_source: impl Fn(&mut PgConnection) -> Vec<String>,
+    read_replica: impl Fn(&mut SqliteConnection) -> Vec<String>,
+) {
+    for (case, predicate) in cases {
+        let mut source = source(predicate);
+        let current = Arc::new(Mutex::new(postgres_harness::DEFAULT_SESSION_USER));
+        let mut replica = replica(predicate, &current);
+        assert_eq!(
+            read_replica(&mut replica),
+            read_source(&mut source),
+            "{case} before any caller"
+        );
+        let mut kept_any = false;
+        for caller in callers {
+            diesel::select(set_config("app.user_id", caller, false))
+                .execute(&mut source)
+                .expect("set app.user_id");
+            *current.lock().expect("the caller lock") = caller;
+            let expected = read_source(&mut source);
+            kept_any |= !expected.is_empty();
+            assert_eq!(read_replica(&mut replica), expected, "{case} as {caller:?}");
+        }
+        assert!(kept_any, "{case} keeps no row for any caller, which measures nothing");
+    }
+}
+
 /// One fixture that needs a session variable, one that needs a role the
 /// prelude creates, and one that composes on another. Between them they cover
 /// everything the harness has to supply.
