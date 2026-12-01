@@ -457,7 +457,7 @@ impl Replica {
         };
         let failed =
             |source| ParityError::Translation { role: role.to_owned(), source: Box::new(source) };
-        let manifest = translator.translation_manifest(&options).map_err(failed)?;
+        let manifest = translator.translation_manifest(&options).map_err(failed)?.tables;
         let schema = translator.build_schema().map_err(failed)?;
         let seed = Pg2Sqlite::default()
             .sql(&case.seed)

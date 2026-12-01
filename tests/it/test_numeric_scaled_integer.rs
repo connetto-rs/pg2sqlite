@@ -558,7 +558,8 @@ fn the_manifest_publishes_the_scale() {
         .sql("CREATE TABLE t (id INT PRIMARY KEY, price NUMERIC(10,2), note TEXT);")
         .expect("parse")
         .translation_manifest(&Pg2SqliteOptions::default())
-        .expect("manifest");
+        .expect("manifest")
+        .tables;
 
     let table = manifest.iter().find(|entry| entry.logical == "t").expect("the table");
     let scaled: Vec<_> = table
@@ -912,7 +913,8 @@ fn the_manifest_publishes_a_dec_scale() {
         .sql("CREATE TABLE t (id INT PRIMARY KEY, price DEC(10,2), note TEXT);")
         .expect("parse")
         .translation_manifest(&Pg2SqliteOptions::default())
-        .expect("manifest");
+        .expect("manifest")
+        .tables;
 
     let table = manifest.iter().find(|entry| entry.logical == "t").expect("the table");
     let scaled: Vec<_> = table

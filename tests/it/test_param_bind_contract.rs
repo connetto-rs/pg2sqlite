@@ -109,7 +109,8 @@ mod numeric {
             .sql("CREATE TABLE t (id INT PRIMARY KEY, amount NUMERIC(10,2));")
             .expect("parse")
             .translation_manifest(&opts)
-            .expect("manifest");
+            .expect("manifest")
+            .tables;
 
         let entry = manifest.iter().find(|e| e.logical == "t").expect("table t");
         let col = entry.columns.iter().find(|c| c.name == "amount").expect("amount");

@@ -11,9 +11,9 @@ use sqlparser::dialect::SQLiteDialect;
 
 use crate::helpers;
 
-const AUDIT_TABLE: &str = "rls_violations";
+pub(crate) const AUDIT_TABLE: &str = "rls_violations";
 
-const SOURCE: &str = "
+pub(crate) const SOURCE: &str = "
 CREATE ROLE app;
 CREATE ROLE note_owner BYPASSRLS;
 CREATE TABLE notes (

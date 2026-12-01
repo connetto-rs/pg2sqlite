@@ -445,7 +445,8 @@ fn the_manifest_names_the_view_held_as_a_table() {
         )))
         .expect("parse")
         .translation_manifest(&acting())
-        .expect("manifest");
+        .expect("manifest")
+        .tables;
     let entry = manifest
         .iter()
         .find(|entry| entry.logical == "resource_moves")

@@ -67,9 +67,12 @@ use crate::{
         ast_builder,
         expr_helpers::is_null,
         function_helpers::string_literal,
-        object_name::{append_suffix, last_ident, last_ident_value_or_display},
+        object_name::{
+            append_suffix, last_ident, last_ident_value_or_display, strip_folded_suffix,
+        },
         query_builder::{from_relation, plain_table_factor, single_expr_query},
     },
+    manifest::HelperKind,
 };
 
 /// What a table's name takes on to name its marker table.
@@ -270,9 +273,7 @@ pub(crate) fn not_forwarding(marker: &ObjectName) -> Expr {
 
 /// The name `marker` takes on `suffix` to, when it ends with `suffix`.
 fn stripped<'m>(marker: &'m ObjectName, suffix: &str) -> Option<&'m str> {
-    let marker = last_ident(marker)?.value.as_str();
-    let split = marker.len().checked_sub(suffix.len())?;
-    marker.get(split..)?.eq_ignore_ascii_case(suffix).then(|| marker.get(..split)).flatten()
+    strip_folded_suffix(&last_ident(marker)?.value, suffix)
 }
 
 /// The name of the table `marker` belongs to, when `marker` names a marker
@@ -286,6 +287,17 @@ pub(crate) fn marked_table(marker: &ObjectName) -> Option<&str> {
 /// Whether `name` names a marker table.
 pub(crate) fn is_marker_table(name: &ObjectName) -> bool {
     marked_table(name).is_some()
+}
+
+/// The kind of marker table `name` names, `None` for any other name.
+pub(crate) fn helper_kind(name: &ObjectName) -> Option<HelperKind> {
+    [
+        (SUFFIX, HelperKind::ReentryMarker),
+        (FORWARD_SUFFIX, HelperKind::ForwardingMarker),
+        (RECORD_SUFFIX, HelperKind::TriggerRecords),
+    ]
+    .into_iter()
+    .find_map(|(suffix, kind)| stripped(name, suffix).map(|_| kind))
 }
 
 /// The folded name SQLite files `name` under, which the marker tables are

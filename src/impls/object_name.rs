@@ -135,11 +135,29 @@ pub(crate) fn fts_table_name(base: &str) -> String {
     format!("{base}_fts")
 }
 
+/// What a table's name takes on to name the table pairing each row of its
+/// FTS5 index with its primary key.
+const FTS_KEYS_SUFFIX: &str = "_pg2sqlite_fts_keys";
+
 /// The table pairing each row of the FTS5 index over `base` with `base`'s
 /// primary key, when that key cannot be the FTS5 rowid.
 #[must_use]
 pub(crate) fn fts_keys_table_name(base: &str) -> String {
-    format!("{base}_pg2sqlite_fts_keys")
+    format!("{base}{FTS_KEYS_SUFFIX}")
+}
+
+/// Whether `name` names a table [`fts_keys_table_name`] derives.
+#[must_use]
+pub(crate) fn is_fts_keys_table(name: &str) -> bool {
+    strip_folded_suffix(name, FTS_KEYS_SUFFIX).is_some()
+}
+
+/// What `name` holds ahead of `suffix`, compared as SQLite folds names,
+/// `None` when `name` does not end with `suffix`.
+#[must_use]
+pub(crate) fn strip_folded_suffix<'n>(name: &'n str, suffix: &str) -> Option<&'n str> {
+    let split = name.len().checked_sub(suffix.len())?;
+    name.get(split..)?.eq_ignore_ascii_case(suffix).then(|| name.get(..split)).flatten()
 }
 
 /// The name of an AFTER sync trigger of a shadow table (`fts5`, `vec0`),

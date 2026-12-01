@@ -1,4 +1,5 @@
-//! Logical to physical table map for a translation.
+//! Logical to physical table map for a translation, and the tables the
+//! translation adds for itself.
 //!
 //! RLS translation and the acting role's column grants rename a table's
 //! storage behind a view, and read-only translation denies writes, so the
@@ -164,6 +165,86 @@ pub enum VectorElement {
     Float16,
 }
 
+/// The tables a translation stores the source's rows in, and the tables it
+/// adds for its own bookkeeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationManifest {
+    /// One entry per source table the acting role may read, then one per
+    /// view held as a table.
+    pub tables: Vec<TableManifestEntry>,
+    /// The tables the script leaves in the replica for its own bookkeeping,
+    /// in the order the script creates them.
+    pub helpers: Vec<HelperTable>,
+}
+
+/// A table the translation creates for itself, which holds no row of the
+/// source's.
+///
+/// A write to a source table may write helpers too, so SQLite's update hook
+/// and a session changeset report them beside the source's tables. An
+/// embedder reporting changed tables, recording a changeset or exporting rows
+/// leaves them out by [`name`](Self::name).
+///
+/// The shadow tables SQLite creates for a virtual table are not listed.
+/// `PRAGMA table_list` reports each of them as type `shadow`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperTable {
+    /// The table's name as SQLite holds it, which is the name its update
+    /// hook reports.
+    pub name: String,
+    /// The database holding the table.
+    pub placement: Placement,
+    /// What the table holds.
+    pub kind: HelperKind,
+}
+
+/// What a [`HelperTable`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperKind {
+    /// The rows a maintenance trigger's own `UPDATE` is writing, which keep
+    /// the table's `UPDATE` triggers from firing on that write, as PostgreSQL
+    /// fires none for what a `BEFORE` trigger assigns.
+    ReentryMarker,
+    /// The mark a view over a table with row-level security sets while it
+    /// forwards an insert to the backing table, under strict validation.
+    ForwardingMarker,
+    /// The per-row records a framed `AFTER UPDATE` trigger reads.
+    TriggerRecords,
+    /// The firings one `DEFERRABLE INITIALLY DEFERRED` constraint trigger
+    /// queued, with the `OLD` and `NEW` values its body reads.
+    DeferredFirings,
+    /// The queue of deferred constraint trigger firings not yet checked,
+    /// which [`Script::before_commit`](crate::script::Script::before_commit)
+    /// drains.
+    DeferredChecks,
+    /// The always empty table a queued firing's deferred foreign key names,
+    /// so a commit fails while a firing is still queued.
+    DeferredBarriers,
+    /// The owners of the `SECURITY DEFINER` bodies running.
+    DefinerFrames,
+    /// The values translated procedural bodies hold between their
+    /// statements.
+    BodyValues,
+    /// The rows one translated procedural body reads into its variables.
+    BodyInputs,
+    /// The pairing of a full-text index's FTS5 rowids with the primary keys
+    /// of a table keyed by anything but one integer column.
+    FullTextKeys,
+    /// The FTS5 virtual table holding a full-text index.
+    FullTextIndex,
+    /// The `vec0` virtual table sqlite-vec searches a vector column through.
+    VectorIndex,
+    /// The keys one translated body statement writes, held until the foreign
+    /// key checks that statement owns run.
+    ReferencedKeyRecords,
+    /// The writes the acting role may not run, which the runtime's
+    /// authorizer refuses.
+    StatementRefusals,
+    /// The row-security audit table named with
+    /// [`with_rls_audit_table_name`](crate::options::Pg2SqliteOptions::with_rls_audit_table_name).
+    RowSecurityAudit,
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use sqlparser::ast::Statement;
@@ -177,6 +258,7 @@ mod tests {
             .expect("input should parse")
             .translation_manifest(options)
             .expect("manifest should build")
+            .tables
     }
 
     /// Backing-table name of the sole `CREATE TABLE` carrying the RLS suffix in
@@ -334,7 +416,8 @@ mod tests {
 
             let entries = translator
                 .translation_manifest(&options)
-                .expect("non-schema SQL should not affect the manifest");
+                .expect("non-schema SQL should not affect the manifest")
+                .tables;
             assert_eq!(
                 entries.iter().map(|entry| entry.logical.as_str()).collect::<Vec<_>>(),
                 vec!["t"]

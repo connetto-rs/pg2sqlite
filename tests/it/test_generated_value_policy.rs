@@ -352,7 +352,7 @@ fn attached_generated_body_storage_stays_in_main_and_out_of_the_manifest() {
         .with_server_derived_write_function("derived_policy")
         .with_attached_tables("shared", ["outputs"]);
     let manifest =
-        Pg2Sqlite::default().sql(&source).unwrap().translation_manifest(&options).unwrap();
+        Pg2Sqlite::default().sql(&source).unwrap().translation_manifest(&options).unwrap().tables;
     let mut logical_names: Vec<&str> =
         manifest.iter().map(|entry| entry.logical.as_str()).collect();
     logical_names.sort_unstable();
