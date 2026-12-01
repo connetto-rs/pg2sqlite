@@ -5,18 +5,9 @@
 //! unfollowed, so a walk comparing one key component, or reading a condition
 //! off another row, keeps rows PostgreSQL does not.
 
-extern crate alloc;
-
-use alloc::sync::Arc;
-// `register_impl` takes an unwind-safe closure, which a poisoning mutex is.
-use std::sync::Mutex;
-
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
-use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
-use sqlparser::ast::DataType;
 
-use super::harness::apply_with_seed;
+use super::harness::{Caller, assert_caller_parity, caller_replica};
 use crate::helpers::postgres as postgres_harness;
 
 const OWNER: &str = "CREATE ROLE pair_walks_owner NOLOGIN BYPASSRLS;";
@@ -170,18 +161,6 @@ mod schema {
     }
 }
 
-#[declare_sql_function]
-extern "SQL" {
-    /// PostgreSQL's `set_config`, which sets `name` to `value` for the session.
-    fn set_config(
-        name: diesel::sql_types::Text,
-        value: diesel::sql_types::Text,
-        is_local: diesel::sql_types::Bool,
-    ) -> diesel::sql_types::Text;
-    /// The replica's stand-in for `current_setting('app.user_id', true)`.
-    fn app_user_id() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
-}
-
 /// Seeds the rows through the path that bypasses the policy, the table owner
 /// on PostgreSQL and the backing table on SQLite.
 macro_rules! seed {
@@ -256,18 +235,6 @@ where
         .collect()
 }
 
-fn options() -> Pg2SqliteOptions {
-    let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
-        .expect("a custom setting name")
-        .may_be_unset();
-    Pg2SqliteOptions::default()
-        .with_rls_audit_table_name("rls_audit")
-        .with_session_variable(SessionVariableMapping::new("app.user_id", "app_user_id"))
-        .with_deployment(
-            Deployment::new("authenticator", ["app"], [caller]).expect("a valid deployment"),
-        )
-}
-
 fn policy(predicate: &str) -> String {
     format!("CREATE POLICY grantees_read ON grantees FOR SELECT USING ({predicate});")
 }
@@ -285,42 +252,13 @@ fn postgres(predicate: &str) -> PgConnection {
 }
 
 /// The replica, whose `app.user_id` reads `caller`.
-fn sqlite(predicate: &str, caller: &Arc<Mutex<&'static str>>) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
-        .sql(&format!("{OWNER}{SCHEMA}{}", policy(predicate)))
-        .expect("parse")
-        .translate(&options())
-        .unwrap_or_else(|error| panic!("pg2sqlite refused {predicate}: {error}"));
-    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
-    translated.register_functions(&mut connection).expect("register helper functions");
-    let read = Arc::clone(caller);
-    app_user_id_utils::register_impl(&mut connection, move || {
-        Some((*read.lock().expect("the caller lock")).to_owned())
-    })
-    .expect("register app_user_id");
-    apply_with_seed(&mut connection, &translated.into_vec(), |connection| {
+fn sqlite(predicate: &str, caller: &Caller) -> SqliteConnection {
+    caller_replica(&format!("{OWNER}{SCHEMA}{}", policy(predicate)), caller, |connection| {
         seed!(connection, replica, grantees_rls);
-    });
-    connection
+    })
 }
 
 #[test]
 fn a_walk_over_a_composite_key_keeps_the_rows_postgresql_keeps() {
-    for (case, predicate) in CASES {
-        let mut source = postgres(predicate);
-        let current = Arc::new(Mutex::new(postgres_harness::DEFAULT_SESSION_USER));
-        let mut replica = sqlite(predicate, &current);
-        assert_eq!(visible(&mut replica), visible(&mut source), "{case} before any caller");
-        let mut kept_any = false;
-        for caller in CALLERS {
-            diesel::select(set_config("app.user_id", caller, false))
-                .execute(&mut source)
-                .expect("set app.user_id");
-            *current.lock().expect("the caller lock") = caller;
-            let expected = visible(&mut source);
-            kept_any |= !expected.is_empty();
-            assert_eq!(visible(&mut replica), expected, "{case} as {caller:?}");
-        }
-        assert!(kept_any, "{case} keeps no row for any caller, which measures nothing");
-    }
+    assert_caller_parity(&CASES, &CALLERS, postgres, sqlite, visible, visible);
 }

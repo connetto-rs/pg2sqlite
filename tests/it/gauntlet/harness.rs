@@ -1,11 +1,34 @@
 //! The shared PostgreSQL harness works, so the gauntlets built on it start
 //! from a known-good base.
 
-use diesel::{prelude::*, sqlite::SqliteConnection};
+extern crate alloc;
+
+use alloc::sync::Arc;
+// `register_impl` takes an unwind-safe closure, which a poisoning mutex is.
+use std::sync::Mutex;
+
+use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 use postgres_harness::{FIXTURES, apply, fixture_source, fresh_database, read_every_table};
-use sqlparser::ast::Statement;
+use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
+use sqlparser::ast::{DataType, Statement};
 
 use crate::helpers::postgres as postgres_harness;
+
+/// The caller a replica's `app_user_id` reads, `''` standing for none.
+pub type Caller = Arc<Mutex<&'static str>>;
+
+#[declare_sql_function]
+extern "SQL" {
+    /// PostgreSQL's `set_config`, which sets `name` to `value` for the session.
+    fn set_config(
+        name: diesel::sql_types::Text,
+        value: diesel::sql_types::Text,
+        is_local: diesel::sql_types::Bool,
+    ) -> diesel::sql_types::Text;
+    /// The replica's stand-in for `current_setting('app.user_id', true)`.
+    fn app_user_id() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
 
 /// Executes every statement of `statements` on `connection`, panicking with
 /// the statement when SQLite refuses it.
