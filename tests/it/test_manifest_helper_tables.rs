@@ -93,6 +93,16 @@ fn own_tables_options() -> Pg2SqliteOptions {
         .with_strict_rls_validation()
 }
 
+/// A table keyed by two columns with a full-text index, created by `create`,
+/// so the index takes a key table beside its FTS5 table.
+fn searched(create: &str) -> String {
+    format!(
+        "{create} docs (id INT NOT NULL, locale TEXT NOT NULL, body TEXT NOT NULL,
+         PRIMARY KEY (id, locale));
+         CREATE INDEX docs_search ON docs USING GIN (to_tsvector('english', body));"
+    )
+}
+
 /// The tables and virtual tables a replica built from `source` holds, by
 /// database, which are the tables a write to it can touch.
 fn replica_tables(source: &str, options: &Pg2SqliteOptions) -> BTreeSet<(String, String)> {
@@ -202,6 +212,28 @@ fn a_helper_follows_its_table_through_a_rename_and_a_drop() {
 }
 
 #[test]
+fn a_helper_lives_in_the_database_of_its_table() {
+    let search_helpers = |placement| {
+        [
+            helper("docs_pg2sqlite_fts_keys", placement, HelperKind::FullTextKeys),
+            helper("docs_fts", placement, HelperKind::FullTextIndex),
+        ]
+    };
+    assert_eq!(
+        manifest(&searched("CREATE TEMP TABLE"), &Pg2SqliteOptions::default()).helpers,
+        search_helpers(Placement::Temp)
+    );
+    assert_eq!(
+        manifest(
+            &searched("CREATE TABLE"),
+            &Pg2SqliteOptions::default().with_attached_tables("shared", ["docs"])
+        )
+        .helpers,
+        search_helpers(Placement::Attached)
+    );
+}
+
+#[test]
 fn the_overlay_markers_live_in_main() {
     let source = "
         CREATE TABLE sources (id INTEGER PRIMARY KEY);
@@ -239,10 +271,12 @@ fn the_overlay_markers_live_in_main() {
 #[test]
 fn the_manifest_names_every_table_the_replica_holds() {
     let plain = Pg2SqliteOptions::default();
+    let temporary = searched("CREATE TEMP TABLE");
     for (source, options) in [
         (STAMPED, &plain),
         (REFERENCED_KEYS, &plain),
         (LOOPED, &uuid_options()),
+        (temporary.as_str(), &plain),
         (crate::test_own_tables_sqlippy::SOURCE, &own_tables_options()),
     ] {
         assert_eq!(
