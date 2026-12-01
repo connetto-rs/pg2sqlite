@@ -87,15 +87,14 @@ fn apply(
                 create_helper(helpers, &create.name, create.temporary, kind);
             }
         }
+        // The translation's own virtual tables are FTS5 or vec0 indexes.
         Statement::CreateVirtualTable { name, module_name, .. }
             if !matches!(source, Some(Statement::CreateVirtualTable { .. })) =>
         {
-            let kind = if module_name.value.eq_ignore_ascii_case("fts5") {
-                HelperKind::FullTextIndex
-            } else if module_name.value.eq_ignore_ascii_case("vec0") {
+            let kind = if module_name.value.eq_ignore_ascii_case("vec0") {
                 HelperKind::VectorIndex
             } else {
-                return;
+                HelperKind::FullTextIndex
             };
             create_helper(helpers, name, false, kind);
         }
@@ -152,12 +151,7 @@ fn create_helper(
     kind: HelperKind,
 ) {
     let placement = if temporary { Placement::Temp } else { qualified_placement(name) };
-    let unqualified = last_ident_value_or_display(name);
-    if !helpers.iter().any(|helper| {
-        helper.placement == placement && helper.name.eq_ignore_ascii_case(&unqualified)
-    }) {
-        helpers.push(HelperTable { name: unqualified, placement, kind });
-    }
+    helpers.push(HelperTable { name: last_ident_value_or_display(name), placement, kind });
 }
 
 /// The database a name's qualifier names, `main` for an unqualified name.
