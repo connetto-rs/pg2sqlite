@@ -381,11 +381,25 @@ fn data_type_typmod(
 
 /// `intervaltypmodin` over `fields` and `precision`, a precision above six
 /// clamped to six, or `None` for a precision after fields not ending in
-/// `SECOND`.
+/// `SECOND`, which PostgreSQL's grammar refuses before `intervaltypmodin` runs.
 fn typmod(
     fields: Option<sql_values::postgres::IntervalFields>,
     precision: Option<u64>,
 ) -> Option<IntervalTypmod> {
+    use sql_values::postgres::IntervalFields as Fields;
+    if precision.is_some()
+        && fields.is_some_and(|fields| {
+            !matches!(
+                fields,
+                Fields::Second
+                    | Fields::DayToSecond
+                    | Fields::HourToSecond
+                    | Fields::MinuteToSecond
+            )
+        })
+    {
+        return None;
+    }
     let precision = precision.map(|precision| u8::try_from(precision).unwrap_or(u8::MAX));
     IntervalTypmod::new(fields, precision)
 }
