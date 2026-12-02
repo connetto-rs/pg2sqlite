@@ -1073,3 +1073,44 @@ fn window_null_treatment_is_refused() {
         }
     }
 }
+
+/// Each frame exclusion keeps PostgreSQL's results over rows with ties. The
+/// expected values are PostgreSQL 16's for the same rows.
+#[test]
+fn frame_exclusions_keep_postgresql_results() {
+    let sql = "
+        CREATE TABLE w (id INT PRIMARY KEY, n INT NOT NULL);
+        SELECT id,
+               sum(n) OVER (ORDER BY n, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS current_row,
+               sum(n) OVER (ORDER BY n GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) AS ties,
+               sum(n) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) AS grp,
+               sum(n) OVER (ORDER BY n, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) AS no_others
+        FROM w ORDER BY id;
+    ";
+    let (translated, select_stmt) =
+        helpers::translate::translate_default_statements_and_first_query(sql);
+    let connection = apply_ddl_rusqlite(&translated);
+    connection
+        .execute_batch(
+            "INSERT INTO w (id, n) VALUES (1, 1), (2, 2), (3, 2), (4, 3), (5, 3), (6, 5);",
+        )
+        .expect("insert the rows");
+    let mut statement = connection.prepare(&select_stmt).expect("prepare the query");
+    let rows: Vec<[Option<i64>; 5]> = statement
+        .query_map([], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?]))
+        .expect("run the query")
+        .collect::<Result<_, _>>()
+        .expect("read the rows");
+    assert_eq!(
+        rows,
+        [
+            [Some(1), Some(2), Some(1), Some(4), Some(1)],
+            [Some(2), Some(3), Some(3), Some(7), Some(3)],
+            [Some(3), Some(5), Some(3), Some(7), Some(5)],
+            [Some(4), Some(5), Some(7), Some(4), Some(8)],
+            [Some(5), Some(8), Some(7), Some(4), Some(11)],
+            [Some(6), Some(3), Some(11), None, Some(16)],
+        ],
+        "{select_stmt}"
+    );
+}
