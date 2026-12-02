@@ -3,7 +3,8 @@
 //! engines.
 //!
 //! The roles cross as the names PostgreSQL answers, the acting role for
-//! `current_user`, `current_role` and `user` and the login role for
+//! `current_user`, `current_role`, `user` and `current_setting('role')`, the
+//! last also inside `SECURITY DEFINER` helpers, and the login role for
 //! `session_user`. The settings cross through the functions the replica
 //! registers, read as the deployment declares them: a set of integers joined
 //! by a comma, the same set packed as a JSON array, and the fields of a JSON
@@ -23,6 +24,13 @@ const SCHEMA: &str = "
 CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, team INTEGER NOT NULL);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 GRANT SELECT ON docs TO alice, bob;
+CREATE FUNCTION caller_kind() RETURNS TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT current_setting('role') $$;
+ALTER FUNCTION caller_kind() OWNER TO bob;
+CREATE FUNCTION nested_caller_kind() RETURNS TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT caller_kind() $$;
+ALTER FUNCTION nested_caller_kind() OWNER TO alice;
 ";
 
 /// The roles the harness creates for the cluster, declared for the
@@ -245,6 +253,22 @@ fn current_role_is_the_acting_role() {
 #[test]
 fn session_user_is_the_login_role() {
     assert_role_parity("owner = session_user", "alice", &["d3"]);
+}
+
+/// `current_setting('role')` is the role `SET ROLE` selected, the acting role,
+/// also inside helpers running as their owners, where `current_user` names
+/// the owner.
+#[test]
+fn the_selected_role_is_the_acting_role_inside_definer_helpers() {
+    for predicate in [
+        "owner = current_setting('role')",
+        "owner = pg_catalog.current_setting('Role', true)",
+        "owner = (SELECT caller_kind())",
+        "owner = nested_caller_kind()",
+    ] {
+        assert_role_parity(predicate, "alice", &["d1"]);
+        assert_role_parity(predicate, "bob", &["d2"]);
+    }
 }
 
 #[test]

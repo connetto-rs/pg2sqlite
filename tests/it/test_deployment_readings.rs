@@ -246,6 +246,70 @@ fn a_server_setting_without_a_faithful_answer_is_refused() {
 }
 
 #[test]
+fn the_selected_role_answers_the_acting_role() {
+    let translated = translate(
+        "SELECT current_setting('role'), pg_catalog.current_setting('ROLE', true), \
+         current_setting('role', false)::text;",
+        &options(),
+    )
+    .expect("translates");
+    assert_eq!(translated, "SELECT 'alice', 'alice', CAST('alice' AS TEXT)");
+}
+
+/// A `SECURITY DEFINER` body runs as its owner, which `current_user` names,
+/// while the role the request selected stays the acting role.
+#[test]
+fn the_selected_role_inside_a_definer_helper_is_the_acting_role() {
+    let translated = translate(
+        "CREATE FUNCTION caller_kind() RETURNS TEXT LANGUAGE sql STABLE SECURITY DEFINER \
+           SET search_path = pg_catalog, pg_temp AS $$ SELECT current_setting('role') $$; \
+         ALTER FUNCTION caller_kind() OWNER TO bob; \
+         SELECT owner FROM t WHERE owner = (SELECT caller_kind());",
+        &options(),
+    )
+    .expect("translates");
+    assert!(translated.contains("'alice'") && !translated.contains("'bob'"), "{translated}");
+}
+
+#[test]
+fn the_selected_role_without_an_acting_role_is_refused() {
+    let options = mapped(base().with_deployment(deployment()));
+    let error = refusal("SELECT current_setting('role');", &options);
+    assert!(
+        matches!(&error, Error::ActingRoleRequired { reading }
+            if reading == "current_setting('role')"),
+        "{error}"
+    );
+}
+
+/// A request acting as its login role need not run `SET ROLE`, and then
+/// PostgreSQL answers `none`.
+#[test]
+fn the_selected_role_of_an_acting_login_role_is_refused() {
+    let options = base()
+        .with_deployment(Deployment::new("web", ["web"], []).expect("a valid deployment"))
+        .with_acting_role("web");
+    let error = refusal("SELECT current_setting('role');", &options);
+    assert!(
+        matches!(&error, Error::TranslationRefusal(_))
+            && error.to_string().contains("current_setting('role')")
+            && error.to_string().contains("login role"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_helper_setting_the_role_and_reading_the_selected_role_is_refused() {
+    let error = refusal(
+        "CREATE FUNCTION pinned() RETURNS TEXT LANGUAGE sql STABLE SET role = 'bob' \
+           AS $$ SELECT current_setting('role') $$; \
+         SELECT owner FROM t WHERE owner = pinned();",
+        &options(),
+    );
+    assert!(error.to_string().contains("sets role"), "{error}");
+}
+
+#[test]
 fn a_declared_setting_no_mapping_pairs_is_refused() {
     let options = base().with_deployment(deployment());
     let error = refusal("SELECT current_setting('app.user_id', true)::uuid;", &options);

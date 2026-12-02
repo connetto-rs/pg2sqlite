@@ -2223,7 +2223,9 @@ fn check_session_reads<'f, N: Visit>(
                     SessionRead::Setting(setting) | SessionRead::ServerSetting(setting) => {
                         setting.eq_ignore_ascii_case(&set)
                     }
-                    SessionRead::ActingRole(_) | SessionRead::LoginRole => changes_role,
+                    SessionRead::ActingRole(_)
+                    | SessionRead::SelectedRole
+                    | SessionRead::LoginRole => changes_role,
                 }
             });
             if read {
