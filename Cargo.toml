@@ -54,7 +54,7 @@ diesel-dynamic-schema = { git = "https://github.com/diesel-rs/diesel", branch = 
 half = "2.7"
 insta = "1.47.2"
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "postgres", "sqlite"] }
-rusqlite = { version = "0.41", features = ["bundled", "functions", "window"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions", "window"] }
 sqlite-vec = "0.1.9"
 # Lints the tables the translation adds for itself.
 sqlippy = { git = "https://github.com/connetto-rs/SQLippy", branch = "main" }
@@ -72,13 +72,13 @@ pg2sqlite = { path = ".", features = ["diesel", "parity"] }
 # `optional = true` on regular dependencies. Still test-only: nothing
 # in `src/` references it unless `feature = "sqlitegis"` is set.
 [dependencies.sqlitegis]
-version = "0.3.2"
+version = "0.4.1"
 default-features = false
 features = ["sqlite", "diesel-sqlite"]
 optional = true
 
 [dependencies.libsqlite3-sys]
-version = "0.39"
+version = "0.40"
 optional = true
 
 # Registers the replica's `jsonb` and case fold functions on a native or WebAssembly diesel connection.
