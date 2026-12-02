@@ -1824,8 +1824,12 @@ impl Pg2SqliteOptions {
     #[must_use]
     /// Names the deployment acting role this translation runs as, whose grants
     /// decide which tables, columns and writes reach the replica, which
-    /// policies apply, and which `current_user`, `current_role` and `user`
-    /// answer.
+    /// policies apply, and which `current_user`, `current_role`, `user` and
+    /// `current_setting('role')` answer.
+    ///
+    /// `current_setting('role')` answers the role a request selected with
+    /// `SET ROLE`, so it is refused when the acting role is the login role,
+    /// which a request may act as without one.
     ///
     /// The role has to be one of the acting roles of the deployment passed
     /// with [`with_deployment`](Self::with_deployment), declared in the

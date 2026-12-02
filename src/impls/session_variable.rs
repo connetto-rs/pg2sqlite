@@ -2,10 +2,12 @@
 //! the replica itself.
 //!
 //! The role keywords become the names the deployment and `with_acting_role`
-//! give. A custom setting becomes the call a mapping pairs it with, read only
-//! the way the deployment declares it, and refused in either direction
-//! otherwise. One of PostgreSQL's own settings becomes the literal the replica
-//! answers it with, or is refused when the replica has no faithful answer.
+//! give, and so does `current_setting('role')`, the role a request selected
+//! with `SET ROLE`. A custom setting becomes the call a mapping pairs it with,
+//! read only the way the deployment declares it, and refused in either
+//! direction otherwise. One of PostgreSQL's own settings becomes the literal
+//! the replica answers it with, or is refused when the replica has no faithful
+//! answer.
 
 use core::fmt;
 
@@ -73,8 +75,11 @@ pub(crate) enum SessionRead {
     /// dotted name the deployment declares.
     Setting(String),
     /// `current_setting(name[, missing_ok])` of one of PostgreSQL's own
-    /// settings, whose name has no dot.
+    /// settings other than `role`, whose name has no dot.
     ServerSetting(String),
+    /// `current_setting('role'[, missing_ok])`, the role the request selected
+    /// with `SET ROLE`, which a `SECURITY DEFINER` body reads unchanged.
+    SelectedRole,
     /// `current_user`, `current_role` or `user`, as written.
     ActingRole(&'static str),
     /// `session_user`.
@@ -97,6 +102,8 @@ pub(crate) fn session_read_of(name: &str, args: &FunctionArguments) -> Option<Se
             setting_name(args).map(|name| {
                 if name.contains('.') {
                     SessionRead::Setting(name)
+                } else if name.eq_ignore_ascii_case("role") {
+                    SessionRead::SelectedRole
                 } else {
                     SessionRead::ServerSetting(name)
                 }
@@ -178,6 +185,31 @@ pub(crate) fn acting_role_and_deployment<'s, 'o>(
     Ok(schema.role(role).map(|role| (role, deployment)))
 }
 
+/// The role a request selected with `SET ROLE`, which is the acting role, and
+/// the deployment declaring it, `context` saying where the statement reads
+/// it.
+///
+/// A request acting as its login role may never run `SET ROLE`, and then
+/// PostgreSQL answers `none` where one that ran it answers the role's name,
+/// so the replica has no faithful answer for that acting role.
+fn selected_role<'o>(
+    options: &'o Pg2SqliteOptions,
+    context: &str,
+) -> Result<(&'o str, &'o Deployment), Error> {
+    let (role, deployment) = acting_role_in_deployment(options)?.ok_or_else(|| {
+        Error::ActingRoleRequired { reading: format!("current_setting('role'){context}") }
+    })?;
+    if role == deployment.login_role() {
+        return Err(Error::forward_refusal(format!(
+            "current_setting('role'){context} reads the role a request selected with SET ROLE, \
+             and the acting role '{role}' is the login role, which a request acts as without \
+             SET ROLE, when PostgreSQL answers 'none', so the SQLite replica has no faithful \
+             answer for it."
+        )));
+    }
+    Ok((role, deployment))
+}
+
 /// Refuses a reading of the session whose declarations are missing, short of
 /// the schema check, `context` saying where the statement reads it.
 pub(crate) fn check_read(
@@ -188,6 +220,7 @@ pub(crate) fn check_read(
     match read {
         SessionRead::Setting(name) => setting_in(name, options, context).map(drop),
         SessionRead::ServerSetting(name) => server_setting(name, context).map(drop),
+        SessionRead::SelectedRole => selected_role(options, context).map(drop),
         SessionRead::ActingRole(spelling) => {
             acting_role_in_deployment(options)?.map(drop).ok_or_else(|| {
                 Error::ActingRoleRequired { reading: format!("{spelling}{context}") }
@@ -429,7 +462,8 @@ fn path_display(path: &[String]) -> String {
 }
 
 /// What reading the session as one value becomes. The role a definer body
-/// runs as is its owner.
+/// runs as is its owner, while the role a request selected stays the acting
+/// role there.
 pub(crate) fn translate_session_read(
     read: &SessionRead,
     schema: &ParserDB,
@@ -445,6 +479,10 @@ pub(crate) fn translate_session_read(
         SessionRead::LoginRole => {
             let deployment = deployment(options, &"session_user")?;
             return role_literal(deployment.login_role(), deployment, schema);
+        }
+        SessionRead::SelectedRole => {
+            let (role, deployment) = selected_role(options, "")?;
+            return role_literal(role, deployment, schema);
         }
         SessionRead::Setting(name) => name,
         SessionRead::ServerSetting(name) => return server_setting(name, "").map(string_literal),
