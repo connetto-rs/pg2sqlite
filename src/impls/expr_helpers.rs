@@ -635,6 +635,7 @@ fn try_map_window_spec<E>(
                         Some(bound) => Some(try_map_window_frame_bound(bound, f)?),
                         None => None,
                     },
+                    exclusion: frame.exclusion,
                 })
             }
             None => None,
