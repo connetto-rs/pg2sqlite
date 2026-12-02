@@ -7,14 +7,17 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, FunctionLike, TableLike},
-    utils::normalize_sqlparser_type,
+    utils::{
+        normalize_sqlparser_type,
+        walk::{walk, walk_expressions, walk_expressions_mut, walk_mut},
+    },
 };
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, FunctionReturnType, GroupByExpr, Ident, InTarget, ObjectName,
     ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
     TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
-    helpers::attached_token::AttachedToken, visit_expressions, visit_expressions_mut,
+    helpers::attached_token::AttachedToken,
 };
 use sqlparser_plpgsql::embedded::{
     self, Block, Branch, DeclarationKind, DeclaredType, If, IntoTargets, LoopControl, Node,
@@ -108,7 +111,7 @@ impl Survey {
             if let DeclarationKind::Variable(variable) = &declaration.kind
                 && let Some(default) = &variable.default
             {
-                let _: ControlFlow<()> = default.visit(self);
+                let _: ControlFlow<()> = walk(default, self);
             }
         }
         self.nodes(&block.statements);
@@ -120,34 +123,34 @@ impl Survey {
         for node in nodes {
             match &node.kind {
                 NodeKind::Statement { statement, .. } => {
-                    let _: ControlFlow<()> = statement.visit(self);
+                    let _: ControlFlow<()> = walk(statement, self);
                 }
                 NodeKind::Perform { query } => {
-                    let _: ControlFlow<()> = query.visit(self);
+                    let _: ControlFlow<()> = walk(query, self);
                 }
                 NodeKind::Assignment(assignment) => {
-                    let _: ControlFlow<()> = assignment.value.visit(self);
+                    let _: ControlFlow<()> = walk(&assignment.value, self);
                 }
                 NodeKind::Block(block) => self.block(block),
                 NodeKind::Loop(looped) => {
                     if let LoopControl::Query { query, .. } = &looped.control {
-                        let _: ControlFlow<()> = query.visit(self);
+                        let _: ControlFlow<()> = walk(query, self);
                     }
                     self.nodes(&looped.statements);
                 }
                 NodeKind::If(conditional) => {
                     for branch in &conditional.branches {
-                        let _: ControlFlow<()> = branch.condition.visit(self);
+                        let _: ControlFlow<()> = walk(&branch.condition, self);
                         self.nodes(&branch.statements);
                     }
                     self.nodes(&conditional.otherwise);
                 }
                 NodeKind::Return { value: Some(value) } => {
-                    let _: ControlFlow<()> = value.visit(self);
+                    let _: ControlFlow<()> = walk(value, self);
                 }
                 NodeKind::Raise(raise) => {
                     for argument in &raise.arguments {
-                        let _: ControlFlow<()> = argument.visit(self);
+                        let _: ControlFlow<()> = walk(argument, self);
                     }
                 }
                 // Every other node is refused where it is translated.
@@ -209,7 +212,7 @@ impl PlPgSqlTranslator {
         let mut result =
             Self::translate_block(function, &block, &mut scope, schema, options, emit)?;
         for statement in &mut result {
-            let _: ControlFlow<()> = VisitMut::visit(statement, &mut UnreadCtePruner);
+            let _: ControlFlow<()> = walk_mut(statement, &mut UnreadCtePruner);
         }
         Ok(result)
     }
@@ -379,7 +382,7 @@ impl PlPgSqlTranslator {
         // `NULL` as a variable with no value does.
         for (_, value) in &mut values {
             Self::for_each_bound_expr_mut(value, &mut |expr| {
-                let _: ControlFlow<()> = visit_expressions_mut(expr, |expr| {
+                let _: ControlFlow<()> = walk_expressions_mut(expr, |expr| {
                     if bare_identifier(expr).is_some_and(|ident| declared.contains(&fold(ident))) {
                         *expr = Expr::Value(Value::Null.with_empty_span());
                     }
@@ -1353,7 +1356,7 @@ impl PlPgSqlTranslator {
     ) -> Result<Expr, Error> {
         let bindings: Vec<_> = scope.bindings().cloned().collect();
         let mut transformed = condition.clone();
-        let _: ControlFlow<()> = visit_expressions_mut(&mut transformed, |expression| {
+        let _: ControlFlow<()> = walk_expressions_mut(&mut transformed, |expression| {
             if let Expr::Function(function) = expression
                 && function.name.0.len() > 1
                 && is_uuid_generator(function)
@@ -1742,7 +1745,7 @@ impl PlPgSqlTranslator {
             rows.unstar(&mut node, &record, schema)?;
         }
         let mut failure = None;
-        let _: ControlFlow<()> = visit_expressions_mut(&mut node, |expr| {
+        let _: ControlFlow<()> = walk_expressions_mut(&mut node, |expr| {
             if failure.is_none()
                 && let Err(error) = Self::read_record(expr, scope)
             {
@@ -1810,7 +1813,7 @@ impl PlPgSqlTranslator {
         facts: &TriggerFacts,
     ) -> Result<N, Error> {
         let mut failure = None;
-        let _: ControlFlow<()> = visit_expressions_mut(&mut node, |expr| {
+        let _: ControlFlow<()> = walk_expressions_mut(&mut node, |expr| {
             if failure.is_none()
                 && let Err(error) = Self::fold_trigger_specials(expr, facts)
             {
@@ -2032,11 +2035,11 @@ impl PlPgSqlTranslator {
             let mut body = (*cte.query).clone();
             for (name, earlier) in &inlined {
                 let _: ControlFlow<()> =
-                    VisitMut::visit(&mut body, &mut CteInliner { name, body: earlier });
+                    walk_mut(&mut body, &mut CteInliner { name, body: earlier });
             }
             let body = Self::name_cte_columns(body, &cte.alias)?;
             let _: ControlFlow<()> =
-                statement.visit(&mut CteInliner { name: &cte.alias.name, body: &body });
+                walk_mut(statement, &mut CteInliner { name: &cte.alias.name, body: &body });
             inlined.push((cte.alias.name.clone(), body));
         }
 
@@ -3008,7 +3011,7 @@ fn substitute_variables<N: VisitMut>(node: &mut N, scope: &VariableScope) -> Res
     if scope.is_empty() {
         return Ok(());
     }
-    match node.visit(&mut VariableSubstituter(scope)) {
+    match walk_mut(node, &mut VariableSubstituter(scope)) {
         ControlFlow::Break(reason) => Err(Error::forward_refusal(reason)),
         ControlFlow::Continue(()) => Ok(()),
     }
@@ -3043,7 +3046,7 @@ fn reserve_variables<N: VisitMut>(node: &mut N, bindings: &[Binding]) {
     if bindings.is_empty() {
         return;
     }
-    let _: ControlFlow<()> = visit_expressions_mut(node, |expr| {
+    let _: ControlFlow<()> = walk_expressions_mut(node, |expr| {
         if let Some(name) = bare_identifier(expr).map(fold)
             && bindings.iter().any(|binding| binding.name == name)
         {
@@ -3086,7 +3089,7 @@ fn reserved_variables(
 
 /// True when `node` reads the variable `var_name`, folded, anywhere inside it.
 fn references_variable<N: Visit>(node: &N, var_name: &str) -> bool {
-    visit_expressions(node, |expr| {
+    walk_expressions(node, |expr| {
         let names = match expr {
             Expr::Identifier(ident) => fold(ident) == var_name,
             Expr::CompoundIdentifier(idents) => idents.iter().any(|ident| fold(ident) == var_name),
@@ -3164,7 +3167,7 @@ pub(crate) fn written_relations<N: Visit>(node: &N) -> Vec<String> {
     }
 
     let mut writes = Writes(Vec::new());
-    let _: ControlFlow<()> = node.visit(&mut writes);
+    let _: ControlFlow<()> = walk(node, &mut writes);
     writes.0
 }
 
@@ -3215,7 +3218,7 @@ fn returns_set(projection: &[SelectItem], schema: &ParserDB) -> bool {
         })
     };
     projection.iter().any(|item| {
-        visit_expressions(item, |expr| {
+        walk_expressions(item, |expr| {
             if let Expr::Function(function) = expr
                 && let Some(name) = function_name(function)
                 && (SET_RETURNING_BUILTINS.contains(&name.as_str()) || declared_set(&name))
@@ -3232,7 +3235,7 @@ fn returns_set(projection: &[SelectItem], schema: &ParserDB) -> bool {
 /// second run would repeat.
 fn schema_function_call(query: &Query, schema: &ParserDB) -> Option<String> {
     let mut found = None;
-    let _: ControlFlow<()> = visit_expressions(query, |expr| {
+    let _: ControlFlow<()> = walk_expressions(query, |expr| {
         if let Expr::Function(function) = expr
             && let Some(name) = function_name(function)
             && schema.functions().any(|declared| {
@@ -3254,7 +3257,7 @@ fn invokes_volatile<Node: Visit>(
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    match visit_expressions(node, |inner| {
+    match walk_expressions(node, |inner| {
         let Expr::Function(function) = inner else {
             return ControlFlow::Continue(());
         };
@@ -3390,7 +3393,7 @@ fn reads_relation<N: Visit>(node: &N, name: &str) -> bool {
         }
     }
 
-    node.visit(&mut RelationSearch(name)).is_break()
+    walk(node, &mut RelationSearch(name)).is_break()
 }
 
 /// Counts the calls in a node that answer a different value each time they
@@ -3413,7 +3416,7 @@ impl<'a> VolatileCalls<'a> {
 
     fn count<N: Visit>(&self, node: &N) -> usize {
         let mut counter = VolatileCounter { names: self, found: 0 };
-        let _: ControlFlow<()> = node.visit(&mut counter);
+        let _: ControlFlow<()> = walk(node, &mut counter);
         counter.found
     }
 
@@ -3456,7 +3459,7 @@ fn may_raise<N: Visit>(node: &N, options: &crate::options::TranslationContext<'_
         Some(options.get_uuid_function_name()),
         options.get_uuid_v7_function_name(),
     ];
-    node.visit(&mut RaisingSearch { generators }).is_break()
+    walk(node, &mut RaisingSearch { generators }).is_break()
 }
 
 struct RaisingSearch<'a> {

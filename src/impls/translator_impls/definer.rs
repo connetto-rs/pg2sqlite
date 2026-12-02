@@ -37,12 +37,12 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::{ParserDB, RowSecurity, RowStatement},
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
+    utils::walk::{walk_expressions, walk_relations, walk_relations_mut},
 };
 use sqlparser::ast::{
     BinaryOperator, CreateFunction, CreateRole, CreateTable, DataType, Expr, FunctionReturnType,
     FunctionSecurity, Ident, InTarget, ObjectName, ObjectNamePart, RoleKeyword, SelectItem,
-    SetExpr, SqliteTableOption, Statement, TriggerEvent, visit_expressions, visit_relations,
-    visit_relations_mut,
+    SetExpr, SqliteTableOption, Statement, TriggerEvent,
 };
 
 use super::{
@@ -317,7 +317,7 @@ pub(crate) fn stack_table() -> Statement {
 
 /// Whether `statement` reads or writes [`STACK`].
 pub(crate) fn uses_stack(statement: &Statement) -> bool {
-    visit_relations(statement, |name: &ObjectName| {
+    walk_relations(statement, |name: &ObjectName| {
         if is_stack(name) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     })
     .is_break()
@@ -747,7 +747,7 @@ fn backed(
                 && !super::body_storage::is_internal_write(statement, options)
         });
     for statement in &mut statements {
-        let outcome = visit_relations_mut(statement, |name: &mut ObjectName| {
+        let outcome = walk_relations_mut(statement, |name: &mut ObjectName| {
             if super::body_storage::is_internal(name, options) {
                 return ControlFlow::Continue(());
             }
@@ -799,7 +799,7 @@ pub(crate) fn run_as_firing_owner(
         )
     };
     for statement in &statements {
-        let outcome = visit_relations(statement, |name: &ObjectName| {
+        let outcome = walk_relations(statement, |name: &ObjectName| {
             if super::body_storage::is_internal(name, options) {
                 return ControlFlow::Continue(());
             }
@@ -951,7 +951,7 @@ fn binding_refusal(function: &CreateFunction, table: &CreateTable, owner: &Role)
 /// Whether `statement` can raise `RAISE(IGNORE)`, which ends the trigger and
 /// keeps what it wrote.
 fn ignores_the_write(statement: &Statement) -> bool {
-    visit_expressions(statement, |expr| {
+    walk_expressions(statement, |expr| {
         if let Expr::Function(function) = expr
             && function
                 .name

@@ -11,13 +11,18 @@ use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB, traits::TableLike, utils::identifier_resolution::identifiers_match,
+    structs::ParserDB,
+    traits::TableLike,
+    utils::{
+        identifier_resolution::identifiers_match,
+        walk::{walk, walk_expressions, walk_mut},
+    },
 };
 use sqlparser::ast::{
     BinaryOperator, ColumnDef, ColumnOption, Cte, Expr, GroupByExpr, Ident, InTarget, Join,
     JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, visit_expressions,
+    SetQuantifier, TableFactor, TableWithJoins, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions,
 };
 
 #[cfg(not(feature = "std"))]
@@ -261,7 +266,7 @@ fn arms(
 /// A `COLLATE` is not among them, since PostgreSQL carries it out of the
 /// lateral as an implicit collation, which written in place stays explicit.
 fn is_operator_tree(expr: &Expr) -> bool {
-    visit_expressions(expr, |expr| {
+    walk_expressions(expr, |expr| {
         match expr {
             Expr::Function(_)
             | Expr::Subquery(_)
@@ -489,7 +494,7 @@ fn rereads<'c>(
     }
     checking.push(cte);
     let mut relations = Relations { names: Vec::new(), nested_with: false };
-    let _: ControlFlow<()> = cte.query.visit(&mut relations);
+    let _: ControlFlow<()> = walk(&cte.query, &mut relations);
     // A `WITH` inside the query could give a relation it reads a name this
     // reads as another.
     !relations.nested_with
@@ -537,7 +542,7 @@ fn is_plain(select: &Select) -> bool {
         && select.sort_by.is_empty()
         && select.value_table_mode.is_none()
         && select.exclude.is_none()
-        && visit_expressions(&select.projection, |expr| {
+        && walk_expressions(&select.projection, |expr| {
             match expr {
                 Expr::Function(call)
                     if call.over.is_some() || super::query::is_aggregate_call(call) =>
@@ -661,13 +666,13 @@ fn captures(
     }
     let mut capture = Capture { alias: lateral.alias, columns, arm_names };
     let joined = lateral.before.iter().flat_map(|table| &table.joins).filter_map(join_condition);
-    select.projection.visit(&mut capture).is_break()
+    walk(&select.projection, &mut capture).is_break()
         || lateral
             .condition
             .into_iter()
             .chain(select.selection.as_ref())
             .chain(joined)
-            .any(|expr| expr.visit(&mut capture).is_break())
+            .any(|expr| walk(expr, &mut capture).is_break())
 }
 
 /// Whether `arm` reads a column by its bare name, which the relations before
@@ -680,8 +685,8 @@ fn reads_bare_name(arm: &Select) -> bool {
             ControlFlow::Continue(())
         }
     };
-    visit_expressions(&arm.projection, bare).is_break()
-        || visit_expressions(&arm.selection, bare).is_break()
+    walk_expressions(&arm.projection, bare).is_break()
+        || walk_expressions(&arm.selection, bare).is_break()
 }
 
 /// Reads of the lateral's columns, each replaced by one arm's expression.
@@ -703,7 +708,7 @@ impl Substitution<'_> {
     }
 
     fn apply<T: VisitMut>(&self, node: &mut T) {
-        let ControlFlow::Continue(()) = node.visit(&mut Replace { substitution: self });
+        let ControlFlow::Continue(()) = walk_mut(node, &mut Replace { substitution: self });
     }
 }
 

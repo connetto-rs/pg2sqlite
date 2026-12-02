@@ -5,7 +5,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, traits::FunctionLike};
+use sql_traits::{structs::ParserDB, traits::FunctionLike, utils::walk::walk};
 use sqlparser::ast::{
     CreateFunction, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
     ObjectNamePart, Select, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableFactor,
@@ -381,7 +381,7 @@ fn reads_found<N: Visit>(node: &N) -> bool {
             }
         }
     }
-    node.visit(&mut Found).is_break()
+    walk(node, &mut Found).is_break()
 }
 
 /// The functions the schema declares that `node` calls, in the order it names
@@ -393,7 +393,7 @@ pub(super) fn helpers<'s, N: Visit>(
     options: &TranslationContext<'_>,
 ) -> Result<Vec<&'s CreateFunction>, Error> {
     let mut calls = Calls { schema, options, called: Vec::new() };
-    match node.visit(&mut calls) {
+    match walk(node, &mut calls) {
         ControlFlow::Break(error) => Err(error),
         ControlFlow::Continue(()) => Ok(calls.called),
     }
@@ -444,7 +444,7 @@ impl Visitor for Calls<'_, '_, '_> {
 /// Adds the fields of `OLD` and `NEW` that `node` reads to `old` and `new`,
 /// folded, the whole row where it reads a record itself or `OLD.*`.
 pub(super) fn record_reads<N: Visit>(node: &N, old: &mut Columns, new: &mut Columns) {
-    let _: ControlFlow<()> = node.visit(&mut RecordReads { old, new });
+    let _: ControlFlow<()> = walk(node, &mut RecordReads { old, new });
 }
 
 /// The fields of `OLD` and `NEW` a node reads.

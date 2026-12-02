@@ -9,10 +9,11 @@ use sql_traits::{
     prelude::SqlparserDialect,
     structs::{IdentifierCase, ParserDB, RowSecurity, RowStatement, TargetName, View},
     traits::{DatabaseLike, Relation, RoleLike, TableLike, ViewLike},
+    utils::walk::walk_mut,
 };
 use sqlparser::ast::{
     CreateTable, CreateTableOptions, CreateView, Expr, Ident, ObjectName, ObjectNamePart, Query,
-    SqlOption, TableFactor, Value, VisitMut, VisitorMut,
+    SqlOption, TableFactor, Value, VisitorMut,
 };
 
 #[cfg(not(feature = "std"))]
@@ -223,7 +224,7 @@ fn retarget_reads(
     }
     if !replacements.is_empty() {
         let _: ControlFlow<()> =
-            query.visit(&mut BoundReads { replacements, scopes: RelationScopes::default() });
+            walk_mut(query, &mut BoundReads { replacements, scopes: RelationScopes::default() });
     }
     Ok(())
 }

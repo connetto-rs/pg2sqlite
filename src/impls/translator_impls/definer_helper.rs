@@ -29,15 +29,18 @@ use sql_traits::{
         WalkArm, WalkDirection,
     },
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
-    utils::identifier_resolution::SearchPath,
+    utils::{
+        identifier_resolution::SearchPath,
+        walk::{walk, walk_expressions, walk_mut},
+    },
 };
 use sqlparser::ast::{
     ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, CreateTable, Cte, DataType, Distinct,
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     InTarget, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, SelectItem,
     SetExpr, SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor,
-    TableFunctionArgs, TableWithJoins, Value, ValueWithSpan, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken, visit_expressions,
+    TableFunctionArgs, TableWithJoins, Value, ValueWithSpan, Visitor, VisitorMut,
+    WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -294,7 +297,7 @@ pub(crate) fn check_lateral_calls(
             TableFactor::Function { name, args, .. } => (name, args),
             _ => continue,
         };
-        let reads_column = visit_expressions(arguments, |expr| {
+        let reads_column = walk_expressions(arguments, |expr| {
             let reaches = match expr {
                 Expr::Identifier(ident) => !options.is_variable(&ident.value),
                 Expr::CompoundIdentifier(parts) => {
@@ -451,8 +454,10 @@ fn lower<'db>(
         }
     }
     let mut lowered = lowered.translate_with_warnings(schema, options, emit)?;
-    let ControlFlow::Continue(()) = lowered
-        .visit(&mut BackingTables { guarded: &guarded, suffix: options.get_rls_table_suffix() });
+    let ControlFlow::Continue(()) = walk_mut(
+        &mut lowered,
+        &mut BackingTables { guarded: &guarded, suffix: options.get_rls_table_suffix() },
+    );
     Ok(lowered)
 }
 
@@ -509,7 +514,7 @@ impl HelperQueries {
     #[cfg_attr(feature = "std", recursive::recursive)]
     fn keep(&mut self, call: Box<HelperCall>, query: &Query, warnings: &[TranslationWarning]) {
         let mut nesting = Nesting { depth: 0, deepest: 0 };
-        let ControlFlow::Continue(()) = sqlparser::ast::Visit::visit(query, &mut nesting);
+        let ControlFlow::Continue(()) = walk(query, &mut nesting);
         self.0.insert(
             call,
             TranslatedSet {

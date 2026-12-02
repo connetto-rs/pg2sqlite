@@ -25,6 +25,7 @@ use sql_traits::{
         RowVersion, TargetName,
     },
     traits::{ColumnLike, DatabaseLike, PolicyLike, TableLike, TriggerLike},
+    utils::walk::{walk, walk_mut},
 };
 use sqlparser::{
     ast::{
@@ -35,7 +36,7 @@ use sqlparser::{
         ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction, OnInsert,
         SelectItem, SetExpr, Statement, TableAlias, TableFactor, TriggerEvent, TriggerExecBody,
         TriggerExecBodyType, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator, Value,
-        ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut, WindowType,
+        ValueWithSpan, Visitor, VisitorMut, WindowType,
     },
     tokenizer::{Token, Word},
 };
@@ -233,7 +234,7 @@ fn fold_guard(expr: &mut Expr, prefix: &str, substitutions: &[GuardSubstitution]
     if substitutions.is_empty() {
         return;
     }
-    let _: ControlFlow<()> = VisitMut::visit(expr, &mut GuardFolder { prefix, substitutions });
+    let _: ControlFlow<()> = walk_mut(expr, &mut GuardFolder { prefix, substitutions });
 }
 
 /// Which write a guard sits in, which decides what a `NEW.<column>` reference
@@ -583,7 +584,7 @@ fn expr_contains_identifier(expr: &Expr, name: &str) -> bool {
         }
     }
     let mut finder = IdentFinder { found: false, name };
-    let _: ControlFlow<()> = expr.visit(&mut finder);
+    let _: ControlFlow<()> = walk(expr, &mut finder);
     finder.found
 }
 
@@ -626,7 +627,7 @@ fn scrub_policy_stable_exprs(
         }
     }
     let mut copy = expr.clone();
-    let _: ControlFlow<()> = VisitMut::visit(&mut copy, &mut Scrubber { options });
+    let _: ControlFlow<()> = walk_mut(&mut copy, &mut Scrubber { options });
     copy
 }
 

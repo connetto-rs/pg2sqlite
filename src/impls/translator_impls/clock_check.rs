@@ -22,10 +22,11 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{CheckConstraintLike, TableLike},
+    utils::walk::{walk_expressions, walk_expressions_mut},
 };
 use sqlparser::ast::{
     CheckConstraint, ColumnOption, CreateTable, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, TableConstraint, visit_expressions, visit_expressions_mut,
+    FunctionArguments, Ident, TableConstraint,
 };
 
 #[cfg(not(feature = "std"))]
@@ -262,7 +263,7 @@ pub(crate) fn refuse_clock_check(source: &Expr, condition: &Expr) -> Result<(), 
 
 /// Whether the translated `expr` reads SQLite's clock.
 pub(super) fn reads_clock(expr: &Expr) -> bool {
-    visit_expressions(expr, |node| {
+    walk_expressions(expr, |node| {
         match node {
             Expr::Function(function) if is_clock_call(function) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
@@ -297,7 +298,7 @@ pub(crate) fn read_through_new(condition: &mut Expr, columns: &[&Ident]) {
     let column = |ident: &Ident| {
         columns.iter().any(|column| column.value.eq_ignore_ascii_case(&ident.value))
     };
-    let _: ControlFlow<()> = visit_expressions_mut(condition, |node| {
+    let _: ControlFlow<()> = walk_expressions_mut(condition, |node| {
         let read = match node {
             Expr::Identifier(ident) if column(ident) => {
                 Some(core::mem::replace(ident, Ident::new("")))

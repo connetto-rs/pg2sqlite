@@ -21,10 +21,11 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::{ColumnScope, IdentifierCase, ParserDB},
     traits::{ColumnLike, TableLike},
+    utils::walk::walk_mut,
 };
 use sqlparser::ast::{
     Expr, FromTable, Ident, ObjectName, Query, SelectItem, SelectItemQualifiedWildcardKind,
-    TableFactor, TableWithJoins, VisitMut, VisitorMut,
+    TableFactor, TableWithJoins, VisitorMut,
 };
 
 use super::{
@@ -129,7 +130,7 @@ pub(crate) fn translate_target_returning<D: TranslationDirection>(
         statement,
         shadowed: vec![],
     };
-    if let ControlFlow::Break(error) = items.visit(&mut references) {
+    if let ControlFlow::Break(error) = walk_mut(items, &mut references) {
         return Err(error);
     }
     Ok(returning)

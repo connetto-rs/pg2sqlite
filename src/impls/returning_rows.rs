@@ -6,12 +6,12 @@ use core::{ops::ControlFlow, ptr};
 use sql_traits::{
     structs::{ColumnScope, ParserDB},
     traits::{ColumnLike, TableLike},
+    utils::walk::{walk, walk_expressions, walk_mut},
 };
 use sqlparser::ast::{
     Delete, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Insert, ObjectName,
     OnConflictAction, OnInsert, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
-    TableFactor, TableObject, Update, Value, Visit, VisitMut, Visitor, VisitorMut,
-    visit_expressions,
+    TableFactor, TableObject, Update, Value, Visitor, VisitorMut,
 };
 
 use super::{
@@ -67,8 +67,8 @@ impl<'a> ReturningRows<'a> {
     pub(crate) fn update(update: &'a Update) -> Self {
         let mut bindings = Bindings::default();
         if update.returning.is_some() {
-            let _ = update.table.visit(&mut bindings);
-            let _ = update.from.visit(&mut bindings);
+            let _ = walk(&update.table, &mut bindings);
+            let _ = walk(&update.from, &mut bindings);
         }
         let qualifier = update.from.as_ref().and_then(|_| factor_qualifier(&update.table.relation));
         Self {
@@ -83,8 +83,8 @@ impl<'a> ReturningRows<'a> {
     pub(crate) fn delete(delete: &'a Delete) -> Self {
         let mut bindings = Bindings::default();
         if delete.returning.is_some() {
-            let _ = delete.from.visit(&mut bindings);
-            let _ = delete.using.visit(&mut bindings);
+            let _ = walk(&delete.from, &mut bindings);
+            let _ = walk(&delete.using, &mut bindings);
         }
         let qualifier = delete
             .using
@@ -176,7 +176,7 @@ impl<'a> ReturningRows<'a> {
                 }
                 continue;
             }
-            let mentions_version = visit_expressions(item.as_ref(), |expr| {
+            let mentions_version = walk_expressions(item.as_ref(), |expr| {
                 let possible = match expr {
                     Expr::Identifier(ident) => version_index(ident).is_some(),
                     Expr::CompoundIdentifier(parts) => parts.first().is_some_and(|ident| version_index(ident).is_some()),
@@ -198,13 +198,13 @@ impl<'a> ReturningRows<'a> {
                 };
                 if possible { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
             }).is_break();
-            if !mentions_version && Visit::visit(item.as_ref(), &mut StarProbe).is_continue() {
+            if !mentions_version && walk(item.as_ref(), &mut StarProbe).is_continue() {
                 output.push(transform(item)?);
                 continue;
             }
             let mut rewritten = item.into_owned();
             let mut visitor = Rewrite::new(self, schema);
-            if let ControlFlow::Break(error) = VisitMut::visit(&mut rewritten, &mut visitor) {
+            if let ControlFlow::Break(error) = walk_mut(&mut rewritten, &mut visitor) {
                 return Err(error);
             }
             output.push(transform(Cow::Owned(rewritten))?);
@@ -335,7 +335,7 @@ impl VisitorMut for Rewrite<'_, '_> {
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Error> {
         let mut bindings =
             Bindings { target: self.rows.target.and_then(last_ident), ..Bindings::default() };
-        let _ = Visit::visit(&select.from, &mut bindings);
+        let _ = walk(&select.from, &mut bindings);
         bindings.columns = self
             .local_columns
             .iter()
@@ -398,7 +398,7 @@ impl VisitorMut for Rewrite<'_, '_> {
 impl Rewrite<'_, '_> {
     fn enter_query(&mut self, query: &Query) -> Result<(), Error> {
         if self.query_depth == 0
-            && visit_expressions(query, |expr| {
+            && walk_expressions(query, |expr| {
                 if matches!(expr, Expr::Identifier(ident) if version_index(ident).is_some()) {
                     ControlFlow::Break(())
                 } else {
@@ -416,7 +416,7 @@ impl Rewrite<'_, '_> {
                     Expr::Identifier(Ident::new("new")),
                 ],
             };
-            let _ = Visit::visit(query, &mut collector);
+            let _ = walk(query, &mut collector);
         }
         self.query_depth += 1;
         Ok(())

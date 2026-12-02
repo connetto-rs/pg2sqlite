@@ -28,6 +28,7 @@
 use alloc::collections::BTreeMap;
 use core::{convert::Infallible, ops::ControlFlow};
 
+use sql_traits::utils::walk::{walk, walk_mut};
 use sqlparser::{
     ast::{Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut},
     tokenizer::Location,
@@ -153,14 +154,14 @@ pub(crate) fn rewrite_placeholders_for_postgres<N: Visit + VisitMut>(
     node: &mut N,
 ) -> Result<(), Error> {
     let mut collector = PlaceholderCollector { found: Vec::new() };
-    if let ControlFlow::Break(placeholder) = Visit::visit(&*node, &mut collector) {
+    if let ControlFlow::Break(placeholder) = walk(&*node, &mut collector) {
         return Err(Error::UnsupportedNamedPlaceholder { placeholder });
     }
     if collector.found.is_empty() {
         return Ok(());
     }
     let mut rewriter = PlaceholderRewriter { mapping: assign_numbers(&collector.found) };
-    let _ = VisitMut::visit(node, &mut rewriter);
+    let _ = walk_mut(node, &mut rewriter);
     Ok(())
 }
 
@@ -198,5 +199,5 @@ impl VisitorMut for PostgresToSqlite {
 /// numbered placeholder (`?N`), preserving the number so a round trip keeps the
 /// bind index. Other placeholder forms are left untouched.
 pub(crate) fn rewrite_placeholders_for_sqlite<N: VisitMut>(node: &mut N) {
-    let _ = VisitMut::visit(node, &mut PostgresToSqlite);
+    let _ = walk_mut(node, &mut PostgresToSqlite);
 }

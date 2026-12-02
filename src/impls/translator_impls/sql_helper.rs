@@ -33,7 +33,13 @@ use sql_traits::{
         ParserDB, ReturnedOutput, ReturnedValue, TargetName, UnqualifiedName,
     },
     traits::{ColumnLike, DatabaseLike, FunctionLike, RoleLike, SchemaLike, TableLike},
-    utils::identifier_resolution::identifiers_match,
+    utils::{
+        identifier_resolution::identifiers_match,
+        walk::{
+            walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations,
+            walk_relations_mut,
+        },
+    },
 };
 use sqlparser::{
     ast::{
@@ -43,8 +49,7 @@ use sqlparser::{
         ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
         SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
         TableWithJoins, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut, With,
-        helpers::attached_token::AttachedToken, visit_expressions, visit_expressions_mut,
-        visit_relations, visit_relations_mut,
+        helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -277,7 +282,7 @@ fn reads_a_column_in_place(expr: &Expr) -> bool {
             }
         }
     }
-    expr.visit(&mut Columns { depth: 0 }).is_break()
+    walk(expr, &mut Columns { depth: 0 }).is_break()
 }
 
 /// `expr` with every call it makes to a scalar `LANGUAGE sql` function the
@@ -494,7 +499,7 @@ impl<'s> Inliner<'s, '_> {
             outputs: &outputs,
             selected: vec![false; outputs.len()],
         };
-        match VisitMut::visit(&mut body, &mut substitution) {
+        match walk_mut(&mut body, &mut substitution) {
             ControlFlow::Continue(()) => {}
             ControlFlow::Break(None) => return Ok(None),
             ControlFlow::Break(Some(output)) => {
@@ -681,7 +686,7 @@ impl<'s> Inliner<'s, '_> {
             + self.options.inlined_body().map_or(0, |body| body.chain().count());
         let relation = Ident::new(format!("{ARGUMENTS}_{depth}"));
         let parameters = self.body_parameters(name, helper, reader, &statement, arguments.len())?;
-        let _: ControlFlow<()> = visit_expressions_mut(&mut statement, |expr| {
+        let _: ControlFlow<()> = walk_expressions_mut(&mut statement, |expr| {
             if let Some(position) = parameters.position(expr) {
                 *expr = argument_column(&relation, position);
             }
@@ -806,7 +811,7 @@ impl<'s> Inliner<'s, '_> {
     /// Expands every call `body` makes to a declared function, running as
     /// `role`.
     fn expand(&mut self, body: &mut Expr, role: Option<&'s Role>) -> Result<(), Error> {
-        let flow = visit_expressions_mut(body, |expr| {
+        let flow = walk_expressions_mut(body, |expr| {
             let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
             let expanded =
                 declared_helper(&call.name, self.schema, self.options).and_then(|helper| {
@@ -850,7 +855,7 @@ impl<'s> Inliner<'s, '_> {
         body: &mut N,
     ) -> Result<(), Error> {
         let reached = helper.unqualified_names(self.schema)?;
-        let flow = visit_expressions_mut(body, |expr| {
+        let flow = walk_expressions_mut(body, |expr| {
             let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
             let [ObjectNamePart::Identifier(written)] = call.name.0.as_slice() else {
                 return ControlFlow::Continue(());
@@ -1676,7 +1681,7 @@ fn wildcard_qualifiers(
 
 /// Whether `node` reads a column of `relation`, the arguments of a call.
 fn reads_arguments<N: Visit>(node: &N, relation: &Ident) -> bool {
-    visit_expressions(node, |expr| {
+    walk_expressions(node, |expr| {
         match expr {
             Expr::CompoundIdentifier(parts) if parts.first() == Some(relation) => {
                 ControlFlow::Break(())
@@ -1715,7 +1720,7 @@ fn read_backing_tables(
         }
     }
     let mut named = WithNames(Vec::new());
-    let _: ControlFlow<()> = Visit::visit(&*translated, &mut named);
+    let _: ControlFlow<()> = walk(&*translated, &mut named);
     let WithNames(named) = named;
     for name in named {
         if names_table_with_backing(schema, &ObjectName::from(vec![name.clone()]), options)? {
@@ -1728,7 +1733,7 @@ fn read_backing_tables(
             ));
         }
     }
-    let flow = visit_relations_mut(translated, |relation| {
+    let flow = walk_relations_mut(translated, |relation| {
         match backing_name(helper, owner, relation, schema, options) {
             Ok(Some(backing)) => {
                 *relation = backing;
@@ -1783,7 +1788,7 @@ fn check_reads_relations(
         }
         Ok(())
     };
-    let flow = visit_relations(statement, |relation| {
+    let flow = walk_relations(statement, |relation| {
         match check(relation) {
             Ok(()) => ControlFlow::Continue(()),
             Err(error) => ControlFlow::Break(error),
@@ -1851,7 +1856,7 @@ fn wildcard_relations(statement: &Statement) -> Vec<ObjectName> {
         }
     }
     let mut wildcards = Wildcards(Vec::new());
-    let _: ControlFlow<()> = statement.visit(&mut wildcards);
+    let _: ControlFlow<()> = walk(statement, &mut wildcards);
     wildcards.0
 }
 
@@ -1952,7 +1957,7 @@ fn statement_query(
 
 /// Whether `node` names a table, a view or any other relation.
 fn names_relation<N: sqlparser::ast::Visit>(node: &N) -> bool {
-    visit_relations(node, |_| ControlFlow::Break(())).is_break()
+    walk_relations(node, |_| ControlFlow::Break(())).is_break()
 }
 
 /// The expression `query` selects, when it is `SELECT <expression>` over no
@@ -2100,7 +2105,7 @@ fn check_groups_no_rows(name: &ObjectName, body: &Expr, schema: &ParserDB) -> Re
         }
     }
     let mut outer = OuterCalls::default();
-    let _: ControlFlow<Infallible> = body.visit(&mut outer);
+    let _: ControlFlow<Infallible> = walk(body, &mut outer);
     for call in &outer.calls {
         let groups = call.over.is_some()
             || crate::impls::translator_impls::query::is_aggregate_call(call)
@@ -2170,7 +2175,7 @@ fn plain_cast_type(expr: &Expr) -> Option<&DataType> {
 /// What `body` reads of the session.
 fn session_reads<N: Visit>(body: &N) -> Vec<SessionRead> {
     let mut reads = Vec::new();
-    let _: ControlFlow<()> = visit_expressions(body, |expr| {
+    let _: ControlFlow<()> = walk_expressions(body, |expr| {
         if let Some(read) = session_variable::session_read(expr) {
             reads.push(read);
         }
@@ -2430,7 +2435,7 @@ impl<'f> Arguments<'f> {
         options: &TranslationContext<'_>,
     ) -> Result<(), Error> {
         let mut uses = vec![0_usize; self.bound.len()];
-        let _: ControlFlow<()> = visit_expressions_mut(node, |expr| {
+        let _: ControlFlow<()> = walk_expressions_mut(node, |expr| {
             if let Some(position) = parameters.position(expr) {
                 uses[position] += 1;
                 *expr = self.bound[position].value.clone();
@@ -2515,7 +2520,7 @@ impl Parameters {
         mut named: impl FnMut(&Expr) -> Result<Option<usize>, Error>,
     ) -> Result<Self, Error> {
         let mut references = Vec::new();
-        let flow = visit_expressions(node, |expr| {
+        let flow = walk_expressions(node, |expr| {
             let position = match expr {
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                     match named(expr) {
@@ -2563,7 +2568,7 @@ impl Parameters {
     /// session, and a `$n` past the parameters: left as written either would
     /// name something of the caller.
     fn check_references(&self, name: &ObjectName, body: &Expr) -> Result<(), Error> {
-        let flow = visit_expressions(body, |expr| {
+        let flow = walk_expressions(body, |expr| {
             let stray = match expr {
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                     self.unbound.binary_search(&address(expr)).is_ok()

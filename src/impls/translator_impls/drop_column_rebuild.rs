@@ -28,12 +28,12 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, IndexLike, TableLike, TriggerLike},
+    utils::walk::walk_relations_mut,
 };
 use sqlparser::{
     ast::{
         AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable, DataType, Expr,
         Ident, ObjectName, ObjectType, RenameTableNameKind, Statement, TableConstraint,
-        visit_relations_mut,
     },
     dialect::SQLiteDialect,
     parser::Parser,
@@ -313,7 +313,7 @@ impl LiveAttachments {
                 }
             }
             if !legacy {
-                let _ = visit_relations_mut(statement, |name| {
+                let _ = walk_relations_mut(statement, |name| {
                     rename(name);
                     ControlFlow::<()>::Continue(())
                 });

@@ -9,11 +9,11 @@ use alloc::{
 };
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, traits::DatabaseLike};
+use sql_traits::{structs::ParserDB, traits::DatabaseLike, utils::walk::walk_expressions_mut};
 use sqlparser::ast::{
     AlterFunction, AlterFunctionOperation, AlterFunctionSignature, AlterRoleOperation,
     AlterTableOperation, CreateTrigger, DropTrigger, Expr, Ident, ObjectName, ObjectType,
-    RenameTableNameKind, RoleOption, Statement, TriggerEvent, visit_expressions_mut,
+    RenameTableNameKind, RoleOption, Statement, TriggerEvent,
 };
 
 use super::{
@@ -301,7 +301,7 @@ fn carry(trigger: &mut CreateTrigger, event: &Statement) {
                     }
                 }
                 let rows = [Ident::new("new"), Ident::new("old")];
-                let _ = visit_expressions_mut(&mut trigger.condition, |expr| {
+                let _ = walk_expressions_mut(&mut trigger.condition, |expr| {
                     if let Expr::CompoundIdentifier(parts) = expr
                         && let [row, column] = parts.as_mut_slice()
                         && rows.iter().any(|name| same_identifier(row, name))

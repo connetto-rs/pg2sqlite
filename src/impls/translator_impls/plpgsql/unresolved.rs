@@ -13,12 +13,15 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{FunctionLike, RoleLike},
-    utils::identifier_resolution::stored_ident_name,
+    utils::{
+        identifier_resolution::stored_ident_name,
+        walk::{walk, walk_expressions_mut},
+    },
 };
 use sqlparser::{
     ast::{
         CreateFunction, Expr, Ident, Merge, ObjectName, ObjectNamePart, SetExpr, Spanned,
-        Statement, TableFactor, Value, Visit, Visitor, visit_expressions_mut,
+        Statement, TableFactor, Value, Visitor,
     },
     tokenizer::Span,
 };
@@ -199,7 +202,7 @@ pub(crate) fn unresolved_aborts(
             continue;
         };
         let mut reached = field.value;
-        let _: ControlFlow<()> = visit_expressions_mut(&mut reached, |expression| {
+        let _: ControlFlow<()> = walk_expressions_mut(&mut reached, |expression| {
             if let Expr::CompoundIdentifier(parts) = expression
                 && parts.last().is_some_and(|part| part.value == field.field.value)
             {
@@ -282,15 +285,15 @@ impl BodyNames {
                 let Ok(sites) = block.sites(signature, |_| true) else { return Self::Unknown };
                 for site in sites {
                     let _: ControlFlow<()> = match site.sql {
-                        Sql::Statement(statement) => statement.visit(&mut names),
-                        Sql::Expression(query) => query.visit(&mut names),
+                        Sql::Statement(statement) => walk(statement, &mut names),
+                        Sql::Expression(query) => walk(query, &mut names),
                         Sql::Dynamic(_) => return Self::Unknown,
                     };
                 }
             }
             Body::Sql(statements) => {
                 for statement in statements.iter() {
-                    let _: ControlFlow<()> = statement.visit(&mut names);
+                    let _: ControlFlow<()> = walk(statement, &mut names);
                 }
             }
         }

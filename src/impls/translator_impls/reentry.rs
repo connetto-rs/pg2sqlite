@@ -50,12 +50,12 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, TableLike, TriggerLike},
-    utils::identifier_resolution::is_temporary_schema,
+    utils::{identifier_resolution::is_temporary_schema, walk::walk_relations},
 };
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, BinaryOperator, CreateTrigger, DataType, Expr, Ident,
     ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind, Statement, TriggerEvent,
-    TriggerPeriod, helpers::attached_token::AttachedToken, visit_relations,
+    TriggerPeriod, helpers::attached_token::AttachedToken,
 };
 
 use super::trigger_slots::{TableKey, renamed_owner};
@@ -393,7 +393,7 @@ impl MarkerTables {
     pub(crate) fn create_named(&mut self, emitted: &mut Vec<Statement>) {
         let mut named = Vec::new();
         for statement in emitted.iter() {
-            let _ = visit_relations(statement, |name: &ObjectName| {
+            let _ = walk_relations(statement, |name: &ObjectName| {
                 let key = table_key(name);
                 if is_marker_table(name)
                     && !self.created.contains(&key)

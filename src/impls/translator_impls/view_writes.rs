@@ -21,6 +21,7 @@ use sql_traits::{
         QueryOutput, TargetName, View, WrittenRelation,
     },
     traits::{ColumnLike, DatabaseLike, TableLike, ViewLike},
+    utils::walk::{walk, walk_mut},
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, CaseWhen, ConflictTarget, Delete, Expr,
@@ -1045,7 +1046,7 @@ fn decide<N: Visit + ?Sized>(
         }
     }
     let mut decisions = Decisions { position: 0, chosen: Vec::new(), choose: &mut choose };
-    match node.visit(&mut decisions) {
+    match walk(node, &mut decisions) {
         ControlFlow::Break(error) => Err(error),
         ControlFlow::Continue(()) => Ok(decisions.chosen),
     }
@@ -1072,8 +1073,10 @@ fn replace<N: VisitMut + ?Sized>(node: &mut N, replacements: Vec<(usize, Expr)>)
     if replacements.is_empty() {
         return;
     }
-    let _ =
-        node.visit(&mut Replacements { position: 0, pending: replacements.into_iter().peekable() });
+    let _ = walk_mut(
+        node,
+        &mut Replacements { position: 0, pending: replacements.into_iter().peekable() },
+    );
 }
 
 /// The name of each output column of `view` in order, as PostgreSQL stores

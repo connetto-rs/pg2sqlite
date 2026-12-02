@@ -11,7 +11,8 @@
 
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{BinaryOperator, Expr, Function, UnaryOperator, Value, visit_expressions_mut};
+use sql_traits::utils::walk::walk_expressions_mut;
+use sqlparser::ast::{BinaryOperator, Expr, Function, UnaryOperator, Value};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -216,7 +217,7 @@ pub(crate) fn strict_guard(
 /// whether the rest replays.
 fn without_subqueries(source: &Expr) -> Expr {
     let mut source = source.clone();
-    let _: ControlFlow<()> = visit_expressions_mut(&mut source, |expr| {
+    let _: ControlFlow<()> = walk_expressions_mut(&mut source, |expr| {
         if matches!(expr, Expr::Subquery(_)) {
             *expr = Expr::Value(Value::Null.with_empty_span());
         }

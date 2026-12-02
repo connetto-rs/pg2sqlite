@@ -10,6 +10,7 @@ use pg2sqlite_runtime::write_guard::sequence_permission_denied;
 use sql_traits::{
     structs::{ParserDB, View, ViewCheckOption, WrittenRelation},
     traits::{ColumnLike, DatabaseLike, RoleLike, TableLike, ViewLike},
+    utils::walk::walk_mut,
 };
 use sqlparser::ast::{
     BinaryOperator, ColumnOption, Expr, Ident, ObjectName, Statement, TriggerEvent, TriggerPeriod,
@@ -734,10 +735,8 @@ impl Written<'_> {
             }
         }
         let mut rewritten = condition.clone();
-        let _: core::ops::ControlFlow<()> = sqlparser::ast::VisitMut::visit(
-            &mut rewritten,
-            &mut PreOrderReplacements { position: 0, replacements },
-        );
+        let _: core::ops::ControlFlow<()> =
+            walk_mut(&mut rewritten, &mut PreOrderReplacements { position: 0, replacements });
         Ok(rewritten)
     }
 

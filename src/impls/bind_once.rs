@@ -3,9 +3,8 @@
 
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{
-    BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, TableFactor, visit_expressions,
-};
+use sql_traits::utils::walk::walk_expressions;
+use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, SelectItem, SetExpr, TableFactor};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -111,7 +110,7 @@ enum Held {
 /// True when `expr` holds the construct, given an operand that holds no nested
 /// query.
 fn holds(expr: &Expr, held: Held) -> bool {
-    visit_expressions(expr, |node| {
+    walk_expressions(expr, |node| {
         let found = match (held, node) {
             (Held::AggregateOrWindow, Expr::Function(call)) => {
                 call.over.is_some() || is_aggregate_call(call)

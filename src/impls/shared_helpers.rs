@@ -10,6 +10,7 @@ use sql_traits::{
         ParserDB, QueryOutput,
     },
     traits::{ColumnLike, DatabaseLike, TableLike},
+    utils::walk::{walk, walk_expressions},
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, CastKind, ColumnOption, Cte, CteAsMaterialized,
@@ -21,11 +22,10 @@ use sqlparser::ast::{
     Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Setting, Statement, SymbolDefinition,
     TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample,
     TableSampleBucket, TableSampleKind, TableSampleQuantity, TableVersion, TableWithJoins,
-    UnaryOperator, UpdateTableFromKind, Value, ValueWithSpan, Values, Visit, Visitor,
+    UnaryOperator, UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor,
     WildcardAdditionalOptions, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec,
     WindowType, With, WithFill, XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause,
     XmlTableColumn, XmlTableColumnOption, helpers::attached_token::AttachedToken,
-    visit_expressions,
 };
 
 #[cfg(not(feature = "std"))]
@@ -290,7 +290,7 @@ pub(crate) fn extract_columns_from_expr(expr: &Expr) -> ColumnReferences {
 #[must_use]
 pub(crate) fn extract_column_references_from_function(function: &Function) -> Option<Vec<Expr>> {
     let mut collector = FunctionColumnCollector { references: Vec::new() };
-    match function.visit(&mut collector) {
+    match walk(function, &mut collector) {
         ControlFlow::Continue(()) => Some(collector.references),
         ControlFlow::Break(()) => None,
     }
@@ -5763,7 +5763,7 @@ fn subquery_is_trivially_uncorrelated(query: &Query) -> bool {
     if !from_is_empty {
         return false;
     }
-    !visit_expressions(query, |expr| {
+    !walk_expressions(query, |expr| {
         if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             ControlFlow::Break(())
         } else {
