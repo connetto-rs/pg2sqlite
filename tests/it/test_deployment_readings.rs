@@ -309,6 +309,74 @@ fn a_helper_setting_the_role_and_reading_the_selected_role_is_refused() {
     assert!(error.to_string().contains("sets role"), "{error}");
 }
 
+const ROLE_SET_WRAPPER: &str = "GRANT INSERT ON t TO PUBLIC; \
+     CREATE FUNCTION kind_owners(kind TEXT) RETURNS TABLE (owner TEXT) \
+       LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+       AS $$ SELECT entry.owner FROM public.t entry WHERE entry.owner = kind $$; \
+     REVOKE EXECUTE ON FUNCTION kind_owners(TEXT) FROM PUBLIC; \
+     CREATE FUNCTION caller_owners() RETURNS TABLE (owner TEXT) \
+       LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+       AS $$ SELECT * FROM public.kind_owners(current_setting('role')) $$; \
+     ALTER FUNCTION kind_owners(TEXT) OWNER TO bob; \
+     ALTER FUNCTION caller_owners() OWNER TO bob; \
+     SELECT owner FROM t WHERE owner IN (SELECT * FROM caller_owners());";
+
+diesel::table! {
+    t (owner) {
+        owner -> Text,
+    }
+}
+
+#[derive(diesel::QueryableByName)]
+struct Owner {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    owner: String,
+}
+
+#[test]
+fn the_selected_role_passed_through_a_set_wrapper_is_the_acting_role() {
+    use diesel::{
+        Connection, ExpressionMethods, RunQueryDsl, SqliteConnection, connection::SimpleConnection,
+    };
+
+    let script = Pg2Sqlite::default()
+        .sql(&format!("{ROLES}{TABLE}{ROLE_SET_WRAPPER}"))
+        .expect("parse")
+        .translate(&options())
+        .expect("translates");
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    script.register_functions(&mut connection).expect("register helper functions");
+    let mut statements: Vec<String> = script.into_vec().iter().map(ToString::to_string).collect();
+    let read = statements.pop().expect("the query is emitted");
+    // Translated DDL is runtime text no typed DSL carries.
+    connection.batch_execute(&statements.join(";\n")).expect("install the schema");
+    diesel::insert_into(t::table)
+        .values([t::owner.eq("alice"), t::owner.eq("bob")])
+        .execute(&mut connection)
+        .expect("seed t");
+    // The translated read is runtime text too.
+    let owners: Vec<String> = diesel::sql_query(read)
+        .load::<Owner>(&mut connection)
+        .expect("read t")
+        .into_iter()
+        .map(|row| row.owner)
+        .collect();
+    assert_eq!(owners, ["alice"]);
+}
+
+#[test]
+fn the_selected_role_passed_through_a_set_wrapper_as_the_login_role_is_refused() {
+    let options = base()
+        .with_deployment(Deployment::new("web", ["web"], []).expect("a valid deployment"))
+        .with_acting_role("web");
+    let error = refusal(ROLE_SET_WRAPPER, &options);
+    assert!(
+        error.to_string().contains("current_setting('role')")
+            && error.to_string().contains("login role"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_declared_setting_no_mapping_pairs_is_refused() {
     let options = base().with_deployment(deployment());

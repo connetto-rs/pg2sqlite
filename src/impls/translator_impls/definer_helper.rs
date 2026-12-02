@@ -380,6 +380,7 @@ fn helper_query(
             helper.helper_set(
                 &arguments,
                 deployment,
+                options.get_acting_role(),
                 schema,
                 &[
                     ArmCondition::Exclusion,

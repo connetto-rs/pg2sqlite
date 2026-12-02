@@ -4,11 +4,11 @@
 //!
 //! The roles cross as the names PostgreSQL answers, the acting role for
 //! `current_user`, `current_role`, `user` and `current_setting('role')`, the
-//! last also inside `SECURITY DEFINER` helpers, and the login role for
-//! `session_user`. The settings cross through the functions the replica
-//! registers, read as the deployment declares them: a set of integers joined
-//! by a comma, the same set packed as a JSON array, and the fields of a JSON
-//! document.
+//! last also inside `SECURITY DEFINER` helpers and passed by one to the set
+//! helper it calls, and the login role for `session_user`. The settings cross
+//! through the functions the replica registers, read as the deployment
+//! declares them: a set of integers joined by a comma, the same set packed as
+//! a JSON array, and the fields of a JSON document.
 
 use std::cell::RefCell;
 
@@ -31,11 +31,35 @@ ALTER FUNCTION caller_kind() OWNER TO bob;
 CREATE FUNCTION nested_caller_kind() RETURNS TEXT
   LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT caller_kind() $$;
 ALTER FUNCTION nested_caller_kind() OWNER TO alice;
+CREATE SCHEMA private;
+GRANT USAGE ON SCHEMA private TO deployment_helper_owner;
+GRANT SELECT ON docs TO deployment_helper_owner;
+CREATE FUNCTION private.gated_docs(caller_kind TEXT) RETURNS TABLE (id TEXT)
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT doc.id FROM public.docs doc WHERE caller_kind = 'alice' $$;
+CREATE FUNCTION private.owned_docs(caller_kind TEXT) RETURNS TABLE (id TEXT)
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT doc.id FROM public.docs doc WHERE doc.owner = caller_kind $$;
+ALTER FUNCTION private.gated_docs(TEXT) OWNER TO deployment_helper_owner;
+ALTER FUNCTION private.owned_docs(TEXT) OWNER TO deployment_helper_owner;
+REVOKE EXECUTE ON FUNCTION private.gated_docs(TEXT), private.owned_docs(TEXT) FROM PUBLIC;
+CREATE FUNCTION gated_docs() RETURNS TABLE (id TEXT)
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT * FROM private.gated_docs(current_setting('role')) $$;
+CREATE FUNCTION owned_docs() RETURNS TABLE (id TEXT)
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT * FROM private.owned_docs(pg_catalog.current_setting('role', true)) $$;
+ALTER FUNCTION gated_docs() OWNER TO deployment_helper_owner;
+ALTER FUNCTION owned_docs() OWNER TO deployment_helper_owner;
 ";
+
+const PG_OWNER: &str = "DO $$ BEGIN CREATE ROLE deployment_helper_owner NOLOGIN BYPASSRLS; \
+                        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;";
 
 /// The roles the harness creates for the cluster, declared for the
 /// translation, which reads them from the schema.
-const ROLES: &str = "CREATE ROLE postgres; CREATE ROLE alice; CREATE ROLE bob;";
+const ROLES: &str = "CREATE ROLE postgres; CREATE ROLE alice; CREATE ROLE bob; \
+                     CREATE ROLE deployment_helper_owner NOLOGIN BYPASSRLS;";
 
 /// Document, owner and team.
 const SEED: [(&str, &str, i32); 4] =
@@ -154,7 +178,7 @@ fn policy(predicate: &str) -> String {
 
 fn postgres(predicate: &str, acting: &str) -> PgConnection {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, &format!("{SCHEMA}{}", policy(predicate)))
+    postgres_harness::apply(&mut connection, &format!("{PG_OWNER}{SCHEMA}{}", policy(predicate)))
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
     seed!(&mut connection, docs);
     // A role switch has no typed DSL form.
@@ -180,16 +204,16 @@ fn sqlite(predicate: &str, acting: &str) -> SqliteConnection {
         .sql(&format!("{ROLES}{SCHEMA}{}", policy(predicate)))
         .expect("parse")
         .translate(&options(acting))
-        .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"))
-        .into_vec();
+        .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"));
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    translated.register_functions(&mut connection).expect("register helper functions");
     app_teams_utils::register_impl(&mut connection, current_value).expect("register app_teams");
     app_owners_utils::register_impl(&mut connection, current_value).expect("register app_owners");
     app_team_ids_utils::register_impl(&mut connection, current_value)
         .expect("register app_team_ids");
     jwt_claims_utils::register_impl(&mut connection, current_value).expect("register jwt_claims");
     jsonb_functions::register(&mut connection);
-    apply_with_seed(&mut connection, &translated, |connection| {
+    apply_with_seed(&mut connection, &translated.into_vec(), |connection| {
         seed!(connection, docs_rls);
     });
     connection
@@ -269,6 +293,17 @@ fn the_selected_role_is_the_acting_role_inside_definer_helpers() {
         assert_role_parity(predicate, "alice", &["d1"]);
         assert_role_parity(predicate, "bob", &["d2"]);
     }
+}
+
+/// An owner-rights wrapper passes `current_setting('role')` to a private set
+/// helper, which then sees the acting role and leaves the caller no way to
+/// pass another.
+#[test]
+fn the_selected_role_flows_through_a_set_returning_wrapper() {
+    assert_role_parity("id IN (SELECT * FROM gated_docs())", "alice", &["d1", "d2", "d3", "d4"]);
+    assert_role_parity("id IN (SELECT * FROM gated_docs())", "bob", &[]);
+    assert_role_parity("id IN (SELECT * FROM owned_docs())", "alice", &["d1"]);
+    assert_role_parity("id IN (SELECT * FROM owned_docs())", "bob", &["d2"]);
 }
 
 #[test]
