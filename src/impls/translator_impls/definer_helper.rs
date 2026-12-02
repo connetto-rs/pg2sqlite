@@ -428,19 +428,11 @@ fn lower<'db>(
         Lowering { helper: name, schema, read: Vec::new(), named: 0, items: Vec::new() };
     let mut lowered = lowering.set(set, names)?;
     if !lowering.items.is_empty() {
-        let items = lowering.items.into_iter().map(|item| item.cte);
-        match &mut lowered.with {
-            Some(with) => {
-                with.cte_tables.splice(0..0, items);
-            }
-            None => {
-                lowered.with = Some(With {
-                    with_token: AttachedToken::empty(),
-                    recursive: false,
-                    cte_tables: items.collect(),
-                });
-            }
-        }
+        // Items go ahead of any walk the set already names.
+        let mut cte_tables: Vec<Cte> = lowering.items.into_iter().map(|item| item.cte).collect();
+        let recursive = lowered.with.as_ref().is_some_and(|with| with.recursive);
+        cte_tables.extend(lowered.with.take().into_iter().flat_map(|with| with.cte_tables));
+        lowered.with = Some(With { with_token: AttachedToken::empty(), recursive, cte_tables });
     }
     let acting = session_variable::acting_role(schema, options)?;
     let mut guarded = Vec::new();

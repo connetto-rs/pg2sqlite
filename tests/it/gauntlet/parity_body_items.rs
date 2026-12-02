@@ -1,9 +1,11 @@
 //! Parity for `SECURITY DEFINER` helpers reading their set from the items of
 //! their body's `WITH`, the shape of connetto-schema's `authz.resources_with`.
 //! One item is read by several others, one is excluded from another, one is
-//! compared with two columns of a table, and the last reads one that reads
-//! another, so a replica copying an item per reader or reading items out of
-//! order keeps rows PostgreSQL does not.
+//! compared with two columns of a table, one reads one that reads another,
+//! one seeds a walk through the helper reading it, and one sits beside a
+//! helper call compared on the same key, so a replica copying an item per
+//! reader, reading items out of order or merging an item with a call keeps
+//! rows PostgreSQL does not.
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 
@@ -58,8 +60,31 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT resource.id FROM public.resources resource WHERE resource.parent_id IN (SELECT * FROM orgs)
 $$;
 
+CREATE FUNCTION public.below_visible() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  WITH RECURSIVE reached (id) AS (
+    SELECT resource.id FROM public.resources resource WHERE resource.id IN (SELECT public.visible())
+    UNION
+    SELECT child.id FROM public.resources child JOIN reached ON child.parent_id = reached.id
+  )
+  SELECT reached.id FROM reached
+$$;
+
+CREATE FUNCTION public.granted_or_below_visible() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  WITH granted AS MATERIALIZED (
+    SELECT grant_row.resource_id FROM public.grants grant_row
+    WHERE grant_row.user_id = current_setting('app.user_id', true)
+  )
+  SELECT resource.id FROM public.resources resource WHERE resource.id IN (SELECT * FROM granted)
+  UNION
+  SELECT resource.id FROM public.resources resource WHERE resource.parent_id IN (SELECT public.visible())
+$$;
+
 ALTER FUNCTION public.visible() OWNER TO body_items_owner;
 ALTER FUNCTION public.reachable() OWNER TO body_items_owner;
+ALTER FUNCTION public.below_visible() OWNER TO body_items_owner;
+ALTER FUNCTION public.granted_or_below_visible() OWNER TO body_items_owner;
 GRANT SELECT ON resources, grants TO body_items_owner;
 
 ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
@@ -68,12 +93,15 @@ ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
 /// The reader role's rights on PostgreSQL, which the cluster creates.
 const PG_READER_GRANTS: &str = "
 GRANT SELECT ON resources TO app;
-GRANT EXECUTE ON FUNCTION public.visible(), public.reachable() TO app;
+GRANT EXECUTE ON FUNCTION public.visible(), public.reachable(), public.below_visible(),
+  public.granted_or_below_visible() TO app;
 ";
 
-const CASES: [(&str, &str); 2] = [
+const CASES: [(&str, &str); 4] = [
     ("one item joined", "id IN (SELECT public.visible())"),
     ("items read by items", "id IN (SELECT public.reachable())"),
+    ("a walk seeded by a helper reading an item", "id IN (SELECT public.below_visible())"),
+    ("an item beside a helper call", "id IN (SELECT public.granted_or_below_visible())"),
 ];
 
 /// The callers each case reads as, `''` standing for none.
