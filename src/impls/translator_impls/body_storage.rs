@@ -3,11 +3,12 @@
 use alloc::collections::BTreeSet;
 use core::ops::ControlFlow;
 
+use sql_traits::utils::walk::{walk_expressions, walk_expressions_mut, walk_relations};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
     DataType, DropTrigger, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
     ObjectName, ObjectNamePart, PrimaryKeyConstraint, SelectItem, SetExpr, Statement,
-    TableConstraint, visit_expressions, visit_expressions_mut, visit_relations,
+    TableConstraint,
 };
 
 #[cfg(not(feature = "std"))]
@@ -53,7 +54,7 @@ pub(crate) fn append_dispatchers(
     }
     let mut pending = options.body_dispatchers();
     let mut referenced = BTreeSet::new();
-    let _ = visit_relations(statements, |name| {
+    let _ = walk_relations(statements, |name| {
         referenced.insert(name.clone());
         ControlFlow::<()>::Continue(())
     });
@@ -62,7 +63,7 @@ pub(crate) fn append_dispatchers(
     }) {
         let dispatcher = pending.swap_remove(index);
         emitted.insert(dispatcher.name.clone());
-        let _ = visit_relations(&dispatcher, |name| {
+        let _ = walk_relations(&dispatcher, |name| {
             referenced.insert(name.clone());
             ControlFlow::<()>::Continue(())
         });
@@ -145,7 +146,7 @@ pub(crate) fn uses_storage(
     statement: &Statement,
     options: &crate::options::TranslationContext<'_>,
 ) -> bool {
-    visit_relations(statement, |relation: &ObjectName| {
+    walk_relations(statement, |relation: &ObjectName| {
         if relation_name(relation) == Some(VALUES) || options.has_body_table(relation) {
             ControlFlow::Break(())
         } else {
@@ -180,7 +181,7 @@ fn ignores(expression: &Expr) -> bool {
 
 fn cleanup_delete(statement: &Statement) -> bool {
     let Statement::Delete(delete) = statement else { return false };
-    visit_relations(&delete.from, |relation: &ObjectName| {
+    walk_relations(&delete.from, |relation: &ObjectName| {
         if relation_name(relation).is_some_and(|value| value == super::definer::STACK)
             || matches!(
                 super::reentry::helper_kind(relation),
@@ -273,7 +274,7 @@ pub(crate) fn wrap_guarded(
         return statements;
     }
     let mut inputs = BTreeSet::new();
-    let _: ControlFlow<()> = visit_relations(&statements, |relation: &ObjectName| {
+    let _: ControlFlow<()> = walk_relations(&statements, |relation: &ObjectName| {
         if options.has_body_table(relation) {
             inputs.insert(relation.clone());
         }
@@ -290,7 +291,7 @@ pub(crate) fn wrap_guarded(
             wrapped.push(Statement::Query(query));
             continue;
         };
-        let cancels = visit_expressions(select.as_ref(), |expression| {
+        let cancels = walk_expressions(select.as_ref(), |expression| {
             if ignores(expression) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         })
         .is_break();
@@ -299,7 +300,7 @@ pub(crate) fn wrap_guarded(
             continue;
         }
         let condition = select.selection.clone();
-        let _: ControlFlow<()> = visit_expressions_mut(query.as_mut(), |expression| {
+        let _: ControlFlow<()> = walk_expressions_mut(query.as_mut(), |expression| {
             if ignores(expression) {
                 *expression = integer_literal(1);
             }
@@ -308,7 +309,7 @@ pub(crate) fn wrap_guarded(
         let cleanup = cleanup_start(&wrapped);
         let mut trailing = wrapped.split_off(cleanup);
         if let Some(condition) = condition {
-            let _: ControlFlow<()> = visit_expressions_mut(&mut trailing, |expression| {
+            let _: ControlFlow<()> = walk_expressions_mut(&mut trailing, |expression| {
                 if *expression == condition {
                     *expression = cancelled();
                 }

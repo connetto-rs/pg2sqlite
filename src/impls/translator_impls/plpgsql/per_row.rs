@@ -5,12 +5,13 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, TableLike, ViewLike},
+    utils::walk::walk_expressions_mut,
 };
 use sqlparser::{
     ast::{
         BinaryOperator, ColumnOption, ColumnOptionDef, DataType, Expr, GroupByExpr, Ident,
         ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
-        TriggerEvent, TriggerPeriod, Value, visit_expressions_mut,
+        TriggerEvent, TriggerPeriod, Value,
     },
     keywords::Keyword,
     tokenizer::{Token, Word},
@@ -228,7 +229,7 @@ impl PlPgSqlTranslator {
             }
             dispatched
         } else {
-            let _: ControlFlow<()> = visit_expressions_mut(&mut statements, |expression| {
+            let _: ControlFlow<()> = walk_expressions_mut(&mut statements, |expression| {
                 if let Expr::CompoundIdentifier(parts) = expression
                     && parts.len() == 2
                     && parts[0].value == qualifier
@@ -474,7 +475,7 @@ fn capture_iteration_context(
 ) -> Vec<Expr> {
     let frame = body_storage::current_frame();
     let mut captures = Vec::new();
-    let _: ControlFlow<()> = visit_expressions_mut(statements, |expression| {
+    let _: ControlFlow<()> = walk_expressions_mut(statements, |expression| {
         if *expression == frame {
             *expression = field("NEW", "frame");
         } else if previous_iteration.is_some_and(|(_, iteration)| expression == iteration) {

@@ -15,13 +15,13 @@
 use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
-use sql_traits::{errors::LookupError, structs::ParserDB};
+use sql_traits::{errors::LookupError, structs::ParserDB, utils::walk::walk_mut};
 use sql_values::postgres::IntervalTypmod;
 use sqlparser::{
     ast::{
         BinaryOperator, Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
         FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, ObjectName, ObjectNamePart,
-        Select, SelectItem, SetExpr, TableFactor, Value, ValueWithSpan, VisitMut, VisitorMut,
+        Select, SelectItem, SetExpr, TableFactor, Value, ValueWithSpan, VisitorMut,
     },
     dialect::SQLiteDialect,
     parser::Parser,
@@ -248,7 +248,7 @@ fn substitute(operand: &Expr, template: &str) -> Result<Expr, Error> {
             ))
         })?;
     let mut replacer = ReplacePlaceholder { operand: operand.clone() };
-    let _: ControlFlow<()> = expr.visit(&mut replacer);
+    let _: ControlFlow<()> = walk_mut(&mut expr, &mut replacer);
     Ok(expr)
 }
 
@@ -1048,8 +1048,9 @@ fn with_rank(keyed_text: Expr, rank: &str) -> Expr {
 mod tests {
     use core::ops::ControlFlow;
 
+    use sql_traits::utils::walk::walk;
     use sqlparser::{
-        ast::{Expr, Ident, SelectItem, Visit, Visitor},
+        ast::{Expr, Ident, SelectItem, Visitor},
         dialect::SQLiteDialect,
         parser::Parser,
     };
@@ -1085,7 +1086,7 @@ mod tests {
         }
 
         let mut finder = Finder(None);
-        let _ = expr.visit(&mut finder);
+        let _ = walk(expr, &mut finder);
         finder.0
     }
 

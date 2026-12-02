@@ -30,8 +30,9 @@
 
 use core::ops::ControlFlow;
 
+use sql_traits::utils::walk::walk_mut;
 use sqlparser::{
-    ast::{DataType, Expr, Ident, VisitMut, VisitorMut},
+    ast::{DataType, Expr, Ident, VisitorMut},
     dialect::SQLiteDialect,
     parser::Parser,
 };
@@ -103,7 +104,7 @@ fn substitute(template: &str, column: &Ident) -> Expr {
         .try_with_sql(template)
         .and_then(|mut parser| parser.parse_expr())
         .expect("every stored text template is a SQLite expression");
-    let _: ControlFlow<()> = expr.visit(&mut NameColumn { column });
+    let _: ControlFlow<()> = walk_mut(&mut expr, &mut NameColumn { column });
     expr
 }
 

@@ -6,7 +6,7 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, TableLike},
-    utils::identifier_resolution::identifiers_match,
+    utils::{identifier_resolution::identifiers_match, walk::walk},
 };
 use sqlparser::ast::{
     Delete, Expr, Ident, Insert, ObjectName, Query, SetExpr, Statement, TableObject,
@@ -308,7 +308,7 @@ impl Visitor for RlsAstVisitor<'_> {
 
 fn walk_for_rls<T: Visit>(node: &T, names: &RlsTableNames<'_>) -> Result<(), Error> {
     let mut visitor = RlsAstVisitor { names, cte_scopes: Vec::new() };
-    match node.visit(&mut visitor) {
+    match walk(node, &mut visitor) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(err) => Err(*err),
     }

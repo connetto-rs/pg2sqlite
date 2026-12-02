@@ -2,7 +2,8 @@
 
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{DataType, Expr, Ident, ObjectName, Value, visit_expressions_mut};
+use sql_traits::utils::walk::walk_expressions_mut;
+use sqlparser::ast::{DataType, Expr, Ident, ObjectName, Value};
 use sqlparser_plpgsql::{
     embedded::{Assignment, Block, Branch, If, Node, NodeKind, Target},
     namespace::Signature,
@@ -136,7 +137,7 @@ impl<'assignments> MaintenanceBody<'assignments> {
 }
 
 fn with_initial(mut value: Expr, name: &str, initial: &Value) -> Expr {
-    let _: ControlFlow<()> = visit_expressions_mut(&mut value, |expression| {
+    let _: ControlFlow<()> = walk_expressions_mut(&mut value, |expression| {
         if let Expr::CompoundIdentifier(parts) = expression
             && parts.len() == 2
             && parts[0].value.eq_ignore_ascii_case("new")

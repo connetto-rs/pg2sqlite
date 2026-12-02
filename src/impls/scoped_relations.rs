@@ -2,6 +2,7 @@
 
 use core::ops::ControlFlow;
 
+use sql_traits::utils::walk::walk;
 use sqlparser::ast::{Ident, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor};
 
 use crate::impls::{
@@ -33,7 +34,7 @@ pub(crate) fn relation_occurrences<V: Visit>(node: &V) -> Vec<ObjectName> {
         scopes: RelationScopes::default(),
         inside_table_factor: false,
     };
-    let _: ControlFlow<()> = node.visit(&mut collector);
+    let _: ControlFlow<()> = walk(node, &mut collector);
     collector.occurrences
 }
 

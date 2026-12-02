@@ -6,11 +6,13 @@ use sql_traits::{
     errors::LookupError,
     structs::{IdentifierCase, ParserDB, TargetName},
     traits::{ColumnLike, DatabaseLike, IndexLike, TableLike, ViewLike},
-    utils::identifier_resolution::{identifiers_match, is_temporary_schema},
+    utils::{
+        identifier_resolution::{identifiers_match, is_temporary_schema},
+        walk::{walk_expressions, walk_expressions_mut},
+    },
 };
 use sqlparser::ast::{
     CreateTable, Expr, Ident, ObjectName, ObjectNamePart, TriggerEvent, VisitMut,
-    visit_expressions, visit_expressions_mut,
 };
 
 use crate::errors::Error;
@@ -39,7 +41,7 @@ pub(crate) fn same_identifier(left: &Ident, right: &Ident) -> bool {
 
 /// Whether `expr` names `column`, bare or qualified.
 pub(crate) fn reads_column(expr: &Expr, column: &Ident) -> bool {
-    visit_expressions(expr, |node| {
+    walk_expressions(expr, |node| {
         match node {
             Expr::Identifier(ident) if same_identifier(ident, column) => ControlFlow::Break(()),
             Expr::CompoundIdentifier(parts)
@@ -116,7 +118,7 @@ pub(crate) fn append_suffix(name: &ObjectName, suffix: &str) -> ObjectName {
 /// since SQLite places the table under another name or forbids any qualifier.
 pub(crate) fn unqualify_own_columns<V: VisitMut>(node: &mut V, table: &ObjectName) {
     let Some(table) = last_ident(table) else { return };
-    let _ = visit_expressions_mut(node, |expr| {
+    let _ = walk_expressions_mut(node, |expr| {
         if let Expr::CompoundIdentifier(parts) = expr
             && let [.., qualifier, column] = parts.as_slice()
             && same_identifier(qualifier, table)

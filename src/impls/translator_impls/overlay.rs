@@ -50,12 +50,13 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, TableLike},
+    utils::walk::walk_relations_mut,
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
     CreateTable, CreateTrigger, DataType, DropTrigger, Expr, ObjectName, ObjectNamePart,
     SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableConstraint, TriggerEvent,
-    TriggerPeriod, UnaryOperator, visit_relations_mut,
+    TriggerPeriod, UnaryOperator,
 };
 
 use super::reentry;
@@ -1044,7 +1045,7 @@ fn copies_of(trigger: &CreateTrigger, mirrored: &Mirrored) -> Vec<Statement> {
             copy.events = vec![event];
             // The mapping reads the storage itself, so it joins after the
             // renaming.
-            let _ = visit_relations_mut(&mut copy, |relation| {
+            let _ = walk_relations_mut(&mut copy, |relation| {
                 let relation_name = folded(relation);
                 if relation_name == storage {
                     *relation = overlay.clone();

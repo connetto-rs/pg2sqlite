@@ -14,6 +14,7 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, TableLike},
+    utils::walk::walk_mut,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
@@ -120,7 +121,7 @@ impl<'a> TriggerRows<'a> {
         record: &dyn Fn(&Ident) -> Option<Ident>,
         schema: &ParserDB,
     ) -> Result<(), Error> {
-        match node.visit(&mut Unstar { rows: self, record, schema }) {
+        match walk_mut(node, &mut Unstar { rows: self, record, schema }) {
             ControlFlow::Break(error) => Err(error),
             ControlFlow::Continue(()) => Ok(()),
         }

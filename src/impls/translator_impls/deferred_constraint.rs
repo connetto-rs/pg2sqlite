@@ -15,11 +15,12 @@
 use alloc::collections::BTreeMap;
 use core::ops::ControlFlow;
 
+use sql_traits::utils::walk::walk_mut;
 use sqlparser::ast::{
     BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef, ConditionalStatements,
     ConstraintCharacteristics, CreateTrigger, DataType, DeferrableInitial, DropTrigger, Expr,
     ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, ObjectType, ReferentialAction,
-    Statement, TriggerEvent, TriggerPeriod, VisitMut, VisitorMut,
+    Statement, TriggerEvent, TriggerPeriod, VisitorMut,
 };
 
 #[cfg(not(feature = "std"))]
@@ -493,7 +494,7 @@ impl PayloadColumns {
     /// read to the payload column of the deleted queue row.
     fn read_from(&mut self, statement: &mut Statement) -> Result<(), Error> {
         let mut rewriter = Rewriter { columns: self };
-        match statement.visit(&mut rewriter) {
+        match walk_mut(statement, &mut rewriter) {
             ControlFlow::Continue(()) => Ok(()),
             ControlFlow::Break(error) => Err(error),
         }

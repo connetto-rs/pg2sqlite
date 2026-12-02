@@ -22,10 +22,10 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, TableLike, ViewLike},
+    utils::walk::walk_expressions,
 };
 use sqlparser::ast::{
     AlterTableOperation, CreateTable, Expr, ObjectName, ObjectType, RenameTableNameKind, Statement,
-    visit_expressions,
 };
 
 #[cfg(not(feature = "std"))]
@@ -345,7 +345,7 @@ fn change(columns: &mut BTreeSet<String>, operation: &AlterTableOperation) {
 /// Whether `statement` names one of `columns`, keyed as SQLite folds names,
 /// alone or as the last part of a qualified name.
 fn reads(statement: &Statement, columns: &BTreeSet<String>) -> bool {
-    visit_expressions(statement, |expression| {
+    walk_expressions(statement, |expression| {
         let column = match expression {
             Expr::Identifier(ident) => Some(ident),
             Expr::CompoundIdentifier(parts) => parts.last(),

@@ -2,7 +2,8 @@
 
 use core::{convert::Infallible, ops::ControlFlow};
 
-use sqlparser::ast::{Expr, Ident, Statement, VisitMut, VisitorMut};
+use sql_traits::utils::walk::walk_mut;
+use sqlparser::ast::{Expr, Ident, Statement, VisitorMut};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -116,7 +117,7 @@ impl VisitorMut for ReservedIdentifierQuoter {
 
 /// Double-quotes every bare identifier in `statement` that SQLite reserves.
 pub(crate) fn quote_reserved_identifiers(statement: &mut Statement) {
-    let _ = statement.visit(&mut ReservedIdentifierQuoter::default());
+    let _ = walk_mut(statement, &mut ReservedIdentifierQuoter::default());
 }
 
 #[cfg(test)]

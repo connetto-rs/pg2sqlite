@@ -12,12 +12,15 @@ use sql_traits::{
         ParserDB, TargetName,
     },
     traits::{ColumnLike, DatabaseLike, TableLike},
-    utils::identifier_resolution::{identifiers_match, stored_ident_name},
+    utils::{
+        identifier_resolution::{identifiers_match, stored_ident_name},
+        walk::{walk, walk_expressions},
+    },
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, ConflictTarget, Expr, FromTable, FunctionArg, FunctionArguments,
     Ident, Insert, ObjectName, ObjectNamePart, OnConflictAction, OnInsert, Select, Statement,
-    TableAlias, TableFactor, TableObject, TableWithJoins, Visit, Visitor, visit_expressions,
+    TableAlias, TableFactor, TableObject, TableWithJoins, Visit, Visitor,
 };
 use sqlparser_plpgsql::{
     embedded,
@@ -300,7 +303,7 @@ fn expression_in_body(
 /// alone.
 fn missing_relation<V: Visit>(node: &V, schema: &ParserDB) -> Result<(), Error> {
     let mut functions = FunctionFactors(Vec::new());
-    let _ = node.visit(&mut functions);
+    let _ = walk(node, &mut functions);
     let FunctionFactors(functions) = functions;
     for name in relation_occurrences(node) {
         if functions.contains(&name) || relation_exists(&name, schema) != Some(false) {
@@ -383,7 +386,7 @@ fn read_names<'c, N: Visit>(
 ) -> Result<Reads<'c>, Error> {
     let mut reads = Reads { columns: Vec::new(), ambiguous: None };
     let mut failure = None;
-    let _ = visit_expressions(root, |expression| {
+    let _ = walk_expressions(root, |expression| {
         let address = ptr::from_ref(expression).addr();
         let resolved = if relations.argument_names.contains(&address) {
             Ok(Reference::Other)
@@ -436,7 +439,7 @@ pub(crate) fn resolve_trigger_condition(
     schema: &ParserDB,
 ) -> Result<(), Error> {
     let mut failure = None;
-    let _ = visit_expressions(condition, |expression| {
+    let _ = walk_expressions(condition, |expression| {
         let Some(parts) = name_parts(expression) else { return ControlFlow::Continue(()) };
         match condition_name(parts, table, schema) {
             Ok(()) => ControlFlow::Continue(()),
@@ -709,7 +712,7 @@ impl<'s> Arbiter<'s> {
             && let TableObject::TableName(name) = &insert.table
         {
             arbiter.table = resolve_translation_table(schema, name)?;
-            let _ = visit_expressions(predicate, |expression| {
+            let _ = walk_expressions(predicate, |expression| {
                 arbiter.predicate.push(ptr::from_ref(expression).addr());
                 ControlFlow::<()>::Continue(())
             });
@@ -953,7 +956,7 @@ impl Relations {
             _ => None,
         };
         if let Some(returning) = returning {
-            let _ = visit_expressions(returning, |expression| {
+            let _ = walk_expressions(returning, |expression| {
                 if let Expr::Identifier(ident) = expression
                     && matches!(stored_ident_name(ident).as_ref(), "old" | "new")
                 {
@@ -967,7 +970,7 @@ impl Relations {
 
     /// These relations with the `FROM` items `node` holds.
     fn read<N: Visit>(mut self, node: &N) -> Self {
-        let _ = node.visit(&mut self);
+        let _ = walk(node, &mut self);
         self
     }
 

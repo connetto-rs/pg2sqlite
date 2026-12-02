@@ -31,12 +31,12 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::structs::ParserDB;
+use sql_traits::{structs::ParserDB, utils::walk::walk_expressions};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArguments, Ident, InTarget, ObjectName, OrderByExpr, OrderByOptions, SelectItem,
     SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, TableWithJoins, Value,
-    ValueWithSpan, visit_expressions,
+    ValueWithSpan,
 };
 
 #[cfg(not(feature = "std"))]
@@ -1402,7 +1402,7 @@ fn aliased(expr: Expr, name: &str) -> SelectItem {
 /// non-correlated one.
 #[must_use]
 fn references_a_column(expr: &Expr) -> bool {
-    visit_expressions(expr, |inner| {
+    walk_expressions(expr, |inner| {
         if matches!(inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             ControlFlow::Break(())
         } else {

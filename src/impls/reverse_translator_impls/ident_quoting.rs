@@ -30,6 +30,7 @@
 
 use core::{convert::Infallible, ops::ControlFlow};
 
+use sql_traits::utils::walk::walk_mut;
 use sqlparser::ast::{DoUpdate, Expr, Ident, ObjectName, Query, VisitMut, VisitorMut};
 
 use crate::errors::Error;
@@ -66,7 +67,7 @@ impl VisitorMut for IdentQuoteNormalizer {
 ///
 /// Refuses an empty delimited identifier.
 pub(crate) fn normalize_identifier_quotes<N: VisitMut>(node: &mut N) -> Result<(), Error> {
-    match node.visit(&mut IdentQuoteNormalizer) {
+    match walk_mut(node, &mut IdentQuoteNormalizer) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }
@@ -115,10 +116,10 @@ pub(crate) fn is_postgres_pseudo_expression(name: &str) -> bool {
 pub(crate) fn qualify_do_update_column_refs(do_update: &mut DoUpdate, table_name: &str) {
     let mut qualifier = DoUpdateQualifier { table_name, subquery_depth: 0 };
     for assignment in &mut do_update.assignments {
-        let _: ControlFlow<Infallible> = assignment.value.visit(&mut qualifier);
+        let _: ControlFlow<Infallible> = walk_mut(&mut assignment.value, &mut qualifier);
     }
     if let Some(selection) = &mut do_update.selection {
-        let _: ControlFlow<Infallible> = selection.visit(&mut qualifier);
+        let _: ControlFlow<Infallible> = walk_mut(selection, &mut qualifier);
     }
 }
 

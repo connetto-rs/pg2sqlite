@@ -6,7 +6,10 @@ use std::path::PathBuf;
 
 #[cfg(feature = "git")]
 use git2::Repository;
-use sql_traits::structs::{AccessResolution, Deployment, ParseOptions, ParserDB, ParserDBIngestor};
+use sql_traits::{
+    structs::{AccessResolution, Deployment, ParseOptions, ParserDB, ParserDBIngestor},
+    utils::walk::walk_relations,
+};
 use sqlparser::{
     ast::{
         AlterTableOperation, CreateIndex, CreateTrigger, DropTrigger, Ident, IndexType, ObjectName,
@@ -413,7 +416,7 @@ fn generated_prelude<'s>(
         prelude.push(("the generated body storage", body_storage::table()));
         let mut referenced_inputs = BTreeSet::new();
         for statement in translated.iter().flatten() {
-            let _ = sqlparser::ast::visit_relations(statement, |name| {
+            let _ = walk_relations(statement, |name| {
                 if let Some(ObjectNamePart::Identifier(identifier)) = name.0.last()
                     && identifier.value.starts_with("pg2sqlite_body_input_")
                 {

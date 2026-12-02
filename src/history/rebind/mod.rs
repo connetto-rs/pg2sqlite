@@ -25,8 +25,9 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, TableLike, ViewLike},
+    utils::walk::walk_mut,
 };
-use sqlparser::ast::{Expr, ObjectName, Statement, TableFactor, VisitMut};
+use sqlparser::ast::{Expr, ObjectName, Statement, TableFactor};
 
 use self::{
     edits::Edits,
@@ -71,7 +72,7 @@ pub(super) fn rebind(
         return Ok(None);
     }
     let mut rebound = statement.clone();
-    let _: ControlFlow<()> = rebound.visit(&mut planner.edits);
+    let _: ControlFlow<()> = walk_mut(&mut rebound, &mut planner.edits);
     Ok(Some(rebound))
 }
 

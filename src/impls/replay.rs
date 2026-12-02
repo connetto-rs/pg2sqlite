@@ -9,7 +9,8 @@
 
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, Function, InTarget, Query, SetExpr, TableFactor, Visit, Visitor};
+use sql_traits::utils::walk::walk;
+use sqlparser::ast::{Expr, Function, InTarget, Query, SetExpr, TableFactor, Visitor};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -70,7 +71,7 @@ pub(crate) fn is_volatile_call(name: &str, options: &TranslationContext<'_>) -> 
 /// derived tables or no source at all, replays when what it evaluates does.
 pub(crate) fn is_replayable(expr: &Expr, options: &TranslationContext<'_>) -> bool {
     let mut check = ReplayCheck { options, replayable: true };
-    let _: ControlFlow<()> = expr.visit(&mut check);
+    let _: ControlFlow<()> = walk(expr, &mut check);
     check.replayable
 }
 
@@ -79,7 +80,7 @@ pub(crate) fn is_replayable(expr: &Expr, options: &TranslationContext<'_>) -> bo
 /// statement reads the same rows wherever the relations it reads do.
 pub(crate) fn calls_replay(query: &Query, options: &TranslationContext<'_>) -> bool {
     let mut check = CallCheck { check: ReplayCheck { options, replayable: true } };
-    let _: ControlFlow<()> = query.visit(&mut check);
+    let _: ControlFlow<()> = walk(query, &mut check);
     check.check.replayable
 }
 

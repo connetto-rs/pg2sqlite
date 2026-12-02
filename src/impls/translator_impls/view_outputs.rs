@@ -10,10 +10,12 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::structs::{ColumnBinding, ColumnScope, IdentifierCase, ParserDB, QueryOutput};
+use sql_traits::{
+    structs::{ColumnBinding, ColumnScope, IdentifierCase, ParserDB, QueryOutput},
+    utils::walk::{walk, walk_mut},
+};
 use sqlparser::ast::{
-    Expr, Ident, Query, Select, SelectItem, SetExpr, TableFactor, Visit, VisitMut, Visitor,
-    VisitorMut,
+    Expr, Ident, Query, Select, SelectItem, SetExpr, TableFactor, Visitor, VisitorMut,
 };
 
 use crate::errors::Error;
@@ -42,10 +44,10 @@ pub(super) fn pin_outputs(query: &Query, written: &ParserDB) -> Result<Query, Er
         pinned: Vec::new(),
         lists: Vec::new(),
     };
-    let _: ControlFlow<()> = query.visit(&mut planner);
+    let _: ControlFlow<()> = walk(query, &mut planner);
     let mut pinned = query.clone();
     let _: ControlFlow<()> =
-        VisitMut::visit(&mut pinned, &mut Applier { lists: planner.lists.into_iter() });
+        walk_mut(&mut pinned, &mut Applier { lists: planner.lists.into_iter() });
     Ok(pinned)
 }
 

@@ -17,6 +17,7 @@ use sql_traits::{
         SettingPresence, SettingValue,
     },
     traits::DatabaseLike,
+    utils::walk::walk_mut,
 };
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -1299,8 +1300,7 @@ fn split_membership(left: Expr, text: Expr, delimiter: &str, value: Expr, negate
         ),
         value,
     };
-    let _: core::ops::ControlFlow<()> =
-        sqlparser::ast::VisitMut::visit(&mut expr, &mut placeholders);
+    let _: core::ops::ControlFlow<()> = walk_mut(&mut expr, &mut placeholders);
     if negated { crate::impls::expr_helpers::not_predicate(expr) } else { expr }
 }
 

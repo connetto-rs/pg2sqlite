@@ -10,11 +10,17 @@
 use alloc::{borrow::Cow, collections::BTreeSet, format, string::String, vec::Vec};
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, utils::identifier_resolution::stored_ident_name};
+use sql_traits::{
+    structs::ParserDB,
+    utils::{
+        identifier_resolution::stored_ident_name,
+        walk::{walk, walk_expressions_mut},
+    },
+};
 use sqlparser::{
     ast::{
         CreateFunction, CreateTrigger, Expr, Ident, ObjectNamePart, Select, SelectItem,
-        SelectItemQualifiedWildcardKind, Visit, Visitor, visit_expressions_mut,
+        SelectItemQualifiedWildcardKind, Visitor,
     },
     tokenizer::Location,
 };
@@ -77,7 +83,7 @@ pub(crate) fn folded_namespace(
 /// declares nothing that could hide a name of the function's level.
 pub(crate) fn unlabelled_value(mut value: Expr, namespace: Option<&Namespace>) -> Expr {
     let Some(namespace) = namespace else { return value };
-    let _: ControlFlow<()> = visit_expressions_mut(&mut value, |expr| {
+    let _: ControlFlow<()> = walk_expressions_mut(&mut value, |expr| {
         if let Expr::CompoundIdentifier(parts) = expr {
             let drops =
                 matches!(droppable(&parts.iter().collect::<Vec<_>>(), namespace), Ok(Some(_)));
@@ -126,12 +132,12 @@ fn droppable_labels(
     for site in &sites {
         let mut reach = Labels { namespace: &site.namespace, found: &mut labels };
         let flow = match site.sql {
-            Sql::Statement(statement) => statement.visit(&mut reach),
-            Sql::Expression(query) => query.visit(&mut reach),
+            Sql::Statement(statement) => walk(statement, &mut reach),
+            Sql::Expression(query) => walk(query, &mut reach),
             Sql::Dynamic(dynamic) => {
                 core::iter::once(&*dynamic.command)
                     .chain(&dynamic.arguments)
-                    .try_for_each(|query| query.visit(&mut reach))
+                    .try_for_each(|query| walk(query, &mut reach))
             }
         };
         if let ControlFlow::Break(error) = flow {

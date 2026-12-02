@@ -11,10 +11,10 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::structs::ParserDB;
+use sql_traits::{structs::ParserDB, utils::walk::walk_mut};
 use sql_values::postgres::{IntervalTypmod, PgInterval};
 use sqlparser::{
-    ast::{BinaryOperator, Expr, Ident, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut},
+    ast::{BinaryOperator, Expr, Ident, UnaryOperator, Value, ValueWithSpan, VisitorMut},
     dialect::SQLiteDialect,
     parser::Parser,
 };
@@ -184,7 +184,7 @@ fn substitute(operands: &[(&str, &Expr)], template: &str) -> Result<Expr, Error>
         }
     };
     let mut replacer = ReplacePlaceholders { operands };
-    let _: ControlFlow<()> = expr.visit(&mut replacer);
+    let _: ControlFlow<()> = walk_mut(&mut expr, &mut replacer);
     Ok(expr)
 }
 

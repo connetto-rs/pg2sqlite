@@ -6,10 +6,11 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, ViewLike},
+    utils::walk::{walk, walk_expressions, walk_expressions_mut},
 };
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, DataType, Expr, Ident, TableFactor, TriggerEvent, Value, Visit,
-    Visitor, helpers::attached_token::AttachedToken, visit_expressions, visit_expressions_mut,
+    Visitor, helpers::attached_token::AttachedToken,
 };
 
 use super::translator::bare_identifier;
@@ -199,7 +200,7 @@ impl RowValue {
 
 /// Whether `expr` reads the variable `name`, folded.
 fn reads_variable(expr: &Expr, name: &str) -> bool {
-    visit_expressions(expr, |expr| {
+    walk_expressions(expr, |expr| {
         if bare_identifier(expr).is_some_and(|ident| fold(ident) == name) {
             ControlFlow::Break(())
         } else {
@@ -212,7 +213,7 @@ fn reads_variable(expr: &Expr, name: &str) -> bool {
 /// Rewrites each read of the variable `name`, folded, in `expr` to
 /// `replacement`.
 fn replace_reads(expr: &mut Expr, name: &str, replacement: &Expr) {
-    let _: ControlFlow<()> = visit_expressions_mut(expr, |expr| {
+    let _: ControlFlow<()> = walk_expressions_mut(expr, |expr| {
         if bare_identifier(expr).is_some_and(|ident| fold(ident) == name) {
             *expr = replacement.clone();
         }
@@ -284,7 +285,7 @@ fn table_names<N: Visit>(node: &N) -> Vec<String> {
         }
     }
     let mut names = Names(Vec::new());
-    let _: ControlFlow<()> = node.visit(&mut names);
+    let _: ControlFlow<()> = walk(node, &mut names);
     names.0
 }
 

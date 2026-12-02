@@ -15,10 +15,12 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::structs::ParserDB;
+use sql_traits::{
+    structs::ParserDB,
+    utils::walk::{walk_expressions, walk_relations},
+};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Statement, Value,
-    visit_expressions, visit_relations,
 };
 use sqlparser_plpgsql::embedded;
 
@@ -112,7 +114,7 @@ fn held_by_the_writer(
         return Ok(false);
     }
     for key in keys.flatten() {
-        if visit_relations(key, |_| ControlFlow::Break(())).is_break()
+        if walk_relations(key, |_| ControlFlow::Break(())).is_break()
             || calls_declared_function(key, schema)?
         {
             return Err(Error::forward_refusal(format!(
@@ -129,7 +131,7 @@ fn held_by_the_writer(
 
 /// Whether `key` calls a function the schema declares.
 fn calls_declared_function(key: &Expr, schema: &ParserDB) -> Result<bool, Error> {
-    let flow = visit_expressions(key, |expr| {
+    let flow = walk_expressions(key, |expr| {
         let Expr::Function(called) = expr else { return ControlFlow::Continue(()) };
         match schema_helper(&called.name, schema) {
             Ok(None) => ControlFlow::Continue(()),

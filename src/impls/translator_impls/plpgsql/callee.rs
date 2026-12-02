@@ -14,13 +14,13 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{FunctionLike, RoleLike},
+    utils::walk::{walk_expressions, walk_expressions_mut, walk_relations},
 };
 use sqlparser::{
     ast::{
         BinaryOperator, CastKind, CreateFunction, Expr, Function, FunctionArg, FunctionArgExpr,
         FunctionArguments, FunctionReturnType, FunctionSecurity, GroupByExpr, ObjectName, Query,
-        SelectItem, SetExpr, Statement, UnaryOperator, Value, visit_expressions,
-        visit_expressions_mut, visit_relations,
+        SelectItem, SetExpr, Statement, UnaryOperator, Value,
     },
     tokenizer::Span,
 };
@@ -661,7 +661,7 @@ fn first_helper_call<N: sqlparser::ast::Visit>(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Option<ObjectName>, Error> {
-    let flow = visit_expressions(node, |expr| {
+    let flow = walk_expressions(node, |expr| {
         let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
         match plpgsql_helper(call, schema, options) {
             Ok(Some(_)) => ControlFlow::Break(Ok(call.name.clone())),
@@ -696,7 +696,7 @@ pub(super) fn refuse_skippable_calls<N: sqlparser::ast::Visit>(
 
 /// Whether `expr` reads a table or a view.
 fn reads_relation(expr: &Expr) -> bool {
-    visit_relations(expr, |_| ControlFlow::Break(())).is_break()
+    walk_relations(expr, |_| ControlFlow::Break(())).is_break()
 }
 
 /// `expr` with every variable `scope` binds written as the value it holds,
@@ -730,7 +730,7 @@ fn resolved(mut expr: Expr, scope: &BodyScope) -> Result<Expr, Error> {
 
 /// Writes each read of a name `values` binds in `expr` as its value.
 pub(super) fn substitute(expr: &mut Expr, values: &[(String, BoundValue)]) -> Result<(), Error> {
-    let flow = visit_expressions_mut(expr, |expr| {
+    let flow = walk_expressions_mut(expr, |expr| {
         let Some(name) = bare_identifier(expr).map(fold) else { return ControlFlow::Continue(()) };
         match values.iter().find(|(bound, _)| *bound == name).map(|(_, value)| value) {
             Some(BoundValue::Expr(value)) => {

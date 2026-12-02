@@ -3,10 +3,13 @@
 use alloc::{borrow::Cow, collections::BTreeSet};
 use core::ops::ControlFlow;
 
-use sql_traits::structs::{ColumnScope, ParserDB, QueryOutput};
+use sql_traits::{
+    structs::{ColumnScope, ParserDB, QueryOutput},
+    utils::walk::{walk, walk_mut},
+};
 use sqlparser::ast::{
     Cte, CteAsMaterialized, Ident, ObjectName, ObjectNamePart, Query, SelectItem, SetExpr,
-    Statement, TableAlias, TableAliasColumnDef, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
+    Statement, TableAlias, TableAliasColumnDef, TableFactor, Visitor, VisitorMut,
     WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
 };
 
@@ -53,7 +56,7 @@ pub(super) fn preserve_bindings(query: &Query) -> Cow<'_, Query> {
     let Some(with) = &query.with else { return Cow::Borrowed(query) };
     let mut captures =
         Captures { scopes: RelationScopes::default(), aliases: vec![false; with.cte_tables.len()] };
-    let _: ControlFlow<()> = query.visit(&mut captures);
+    let _: ControlFlow<()> = walk(query, &mut captures);
     if !captures.aliases.iter().any(|&captured| captured) {
         return Cow::Borrowed(query);
     }
@@ -67,7 +70,7 @@ pub(super) fn preserve_bindings(query: &Query) -> Cow<'_, Query> {
         .collect();
     let mut rewritten = query.clone();
     let mut renamer = Renamer { scopes: RelationScopes::default(), replacements };
-    let _: ControlFlow<()> = VisitMut::visit(&mut rewritten, &mut renamer);
+    let _: ControlFlow<()> = walk_mut(&mut rewritten, &mut renamer);
     Cow::Owned(rewritten)
 }
 
@@ -153,7 +156,7 @@ struct Names(BTreeSet<String>);
 impl Names {
     fn of(query: &Query) -> Self {
         let mut names = Self::default();
-        let _: ControlFlow<()> = query.visit(&mut names);
+        let _: ControlFlow<()> = walk(query, &mut names);
         names
     }
 

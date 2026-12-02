@@ -10,11 +10,12 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, TableLike, ViewLike},
+    utils::walk::walk_statements_mut,
 };
 use sqlparser::ast::{
     AlterTableOperation, ColumnOption, CreateTable, CreateTrigger, FromTable, Grant, GrantObjects,
     ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind, Revoke, SetExpr, Statement,
-    TableConstraint, TableFactor, TableObject, Visit, visit_statements_mut,
+    TableConstraint, TableFactor, TableObject, Visit,
 };
 
 #[cfg(not(feature = "std"))]
@@ -968,7 +969,7 @@ fn unqualify_trigger_writes(
     trigger: &mut CreateTrigger,
     placement: Placement,
 ) -> Result<(), Error> {
-    let result = visit_statements_mut(&mut trigger.statements, |statement| {
+    let result = walk_statements_mut(&mut trigger.statements, |statement| {
         let target = match statement {
             Statement::Insert(insert) => {
                 match &mut insert.table {

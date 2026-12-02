@@ -8,6 +8,7 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, PolicyLike, TableLike, ViewLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     CreatePolicyCommand, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint,
@@ -332,7 +333,7 @@ fn reads_of<N: Visit>(
     schema: &ParserDB,
 ) -> Result<BTreeMap<String, Columns>, Error> {
     let mut factors = Factors::default();
-    let _: ControlFlow<()> = node.visit(&mut factors);
+    let _: ControlFlow<()> = walk(node, &mut factors);
     let named = factors.factors.len();
     if let Some(own) = own {
         factors.factors.push(Factor { relation: own.to_owned(), alias: None });
@@ -346,7 +347,7 @@ fn reads_of<N: Visit>(
             .collect(),
         locks: false,
     };
-    let _: ControlFlow<()> = node.visit(&mut reads);
+    let _: ControlFlow<()> = walk(node, &mut reads);
     let locks = reads.locks;
     let mut read = reads.read;
     for relation in &factors.renamed {
@@ -384,7 +385,7 @@ fn reads_of<N: Visit>(
                 read: BTreeMap::from([(relation.clone(), Columns::none())]),
                 locks: false,
             };
-            let _: ControlFlow<()> = using.visit(&mut policy_reads);
+            let _: ControlFlow<()> = walk(using, &mut policy_reads);
             for policy_columns in policy_reads.read.into_values() {
                 columns.extend(policy_columns);
             }

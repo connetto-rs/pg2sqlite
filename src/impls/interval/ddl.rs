@@ -3,11 +3,11 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, traits::TableLike};
+use sql_traits::{structs::ParserDB, traits::TableLike, utils::walk::walk};
 use sqlparser::ast::{
     BinaryOperator, ColumnOption, CreateTable, Expr, ForeignKeyConstraint, Ident, InTarget,
     IndexColumn, ObjectName, ObjectNamePart, OrderByExpr, OrderByOptions, Statement,
-    TableConstraint, Visit, Visitor,
+    TableConstraint, Visitor,
 };
 
 use super::{is_interval_data_type, keys};
@@ -406,7 +406,7 @@ fn validate_constraint_expressions(table: &CreateTable, refs: &IntervalRefs) -> 
 /// Runs the keyed-position validator over one CHECK or generated expression.
 fn validate_constraint_expr(expr: &Expr, refs: &IntervalRefs) -> Result<(), Error> {
     let mut validator = RefValidator { refs, depth: 0 };
-    match expr.visit(&mut validator) {
+    match walk(expr, &mut validator) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }
