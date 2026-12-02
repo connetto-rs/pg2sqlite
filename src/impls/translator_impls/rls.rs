@@ -1461,6 +1461,7 @@ fn transform_expr_generic(
                                             b, options, table, schema, strategy,
                                         )
                                     }),
+                                    exclusion: frame.exclusion,
                                 }
                             }),
                         })

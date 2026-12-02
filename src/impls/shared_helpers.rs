@@ -4490,6 +4490,7 @@ fn translate_window_frame<D: TranslationDirection>(
                 translate_window_frame_bound::<D>(b, schema, options, emit, range_numeric_scale)
             })
             .transpose()?,
+        exclusion: frame.exclusion,
     })
 }
 
