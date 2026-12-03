@@ -1056,7 +1056,11 @@ impl<'db> Lowering<'_, 'db> {
         };
         let mut conditions: Vec<Expr> = restrictions(ARM, walk.restrictions())
             .chain(time_bounds(ARM, walk.time_bounds()))
+            .chain(walk.request_conditions().iter().map(|held| held.condition().clone()))
             .collect();
+        for test in walk.table_tests() {
+            conditions.push(self.table_test(test));
+        }
         for exclusion in walk.exclusions() {
             conditions.push(self.exclusion(exclusion)?);
         }
@@ -1083,6 +1087,10 @@ impl<'db> Lowering<'_, 'db> {
             vec![in_query(qualified(ARM, declared_column_ident(parent.column())), parents)];
         conditions.extend(restrictions(ARM, parent.restrictions()));
         conditions.extend(time_bounds(ARM, parent.time_bounds()));
+        conditions.extend(parent.request_conditions().iter().map(|held| held.condition().clone()));
+        for test in parent.table_tests() {
+            conditions.push(self.table_test(test));
+        }
         for exclusion in parent.exclusions() {
             conditions.push(self.exclusion(exclusion)?);
         }
@@ -1389,7 +1397,9 @@ impl<'a, 'db> Membership<'a, 'db> {
                 let unconditioned = parent.restrictions().is_empty()
                     && parent.time_bounds().is_empty()
                     && parent.exclusions().is_empty()
-                    && parent.caps().is_empty();
+                    && parent.caps().is_empty()
+                    && parent.request_conditions().is_empty()
+                    && parent.table_tests().is_empty();
                 unconditioned.then(|| {
                     Self {
                         table: parent.table(),
