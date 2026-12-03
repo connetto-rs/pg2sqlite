@@ -223,42 +223,27 @@ fn refusal_under(pg: &str, options: &Pg2SqliteOptions) -> Error {
         .expect_err("translation should be refused")
 }
 
-/// The deployment declares what the setting holds, and a reading that
-/// disagrees is refused rather than emitted, since one `owner` against the
-/// whole joined text admits a row the server never does.
+/// A set joined by a delimiter is one text on the server, so a policy reading
+/// the setting as one value compares against that whole text, which is what
+/// the replica's function answers.
 #[test]
-fn a_set_valued_setting_read_as_one_value_is_refused() {
+fn a_set_valued_setting_read_as_one_value_is_its_joined_text() {
     for predicate in [
         "owner = current_setting('app.subjects', true)",
         "owner = current_setting('app.subjects', true)::text",
     ] {
-        let error = refusal_under(
-            &format!("CREATE TABLE t (owner TEXT);\nSELECT owner FROM t WHERE {predicate};"),
+        let mut connection = open(
+            &format!(
+                "CREATE TABLE t (owner TEXT);\n\
+                 ALTER TABLE t ENABLE ROW LEVEL SECURITY;\n\
+                 CREATE POLICY p ON t USING ({predicate});"
+            ),
             &share_key_options(),
+            Some("k1,k2"),
         );
-        assert!(
-            matches!(&error, Error::SessionVariableReadAsScalar { pattern, packing }
-                if pattern == "current_setting('app.subjects')" && *packing == "joined by ','"),
-            "{predicate} reads the set as one value, got: {error}"
-        );
+        seed(&mut connection, &[Some("k1"), Some("k1,k2")]);
+        assert_eq!(visible(&mut connection), vec![Some("k1,k2".to_string())], "{predicate}");
     }
-}
-
-/// A policy reads the setting through the same translation as a query, so
-/// the guard it would emit is refused before it can admit the wrong rows.
-#[test]
-fn a_policy_reading_a_set_valued_setting_as_one_value_is_refused() {
-    let error = refusal_under(
-        "CREATE TABLE t (owner TEXT);\n\
-         ALTER TABLE t ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY p ON t USING (owner = current_setting('app.subjects', true));",
-        &share_key_options(),
-    );
-    assert!(
-        matches!(&error, Error::SessionVariableReadAsScalar { packing, .. }
-            if *packing == "joined by ','"),
-        "the policy reads the set as one value, got: {error}"
-    );
 }
 
 /// `current_setting` answers text, so parentheses or a cast to text inside

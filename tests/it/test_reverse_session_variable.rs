@@ -242,18 +242,19 @@ fn the_negated_membership_shape_becomes_all_over_the_split() {
     );
 }
 
+/// A set joined by a delimiter is one text on the server, which the paired
+/// function answers, so the function read as one value is the setting itself.
 #[test]
-fn a_set_valued_setting_read_as_one_value_refuses() {
-    let error = reverse(
+fn a_set_valued_setting_read_as_one_value_reverses_to_the_setting() {
+    let postgres = reverse(
         "SELECT * FROM project_members WHERE user_id = current_app_subjects()",
         &set_paired(),
     )
-    .expect_err("one user_id against the whole joined text matches nobody the server admits");
+    .expect("the paired function answers the joined text the setting holds");
 
-    assert!(
-        matches!(&error, Error::SessionVariableReadAsScalar { pattern, packing }
-            if pattern == "current_setting('app.subjects')" && *packing == "joined by ','"),
-        "the refusal names the setting and its packing, got: {error}"
+    assert_eq!(
+        postgres,
+        "SELECT * FROM project_members WHERE user_id = current_setting('app.subjects', true)"
     );
 }
 
