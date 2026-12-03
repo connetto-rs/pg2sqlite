@@ -3,11 +3,11 @@
 //! `uuid` stored as their 16 bytes. A `SECURITY DEFINER` helper keeps the
 //! links whose pair of columns is a row of the set, read through an accessor
 //! returning the rows, unpacked in the arm in another column order, and a
-//! policy compares its own pair with the set directly. An unset or empty
-//! setting, an object missing a field or holding `null` in it, a key of
-//! another case and a pair split across two links keep no row, and a
-//! document that is no array or holds an element that is no object raises
-//! PostgreSQL's error.
+//! policy compares its own pair with the accessor's rows and with the set
+//! directly. An unset or empty setting, an object missing a field or holding
+//! `null` in it, a key of another case and a pair split across two links
+//! keep no row, and a document that is no array or holds an element that is
+//! no object raises PostgreSQL's error.
 
 extern crate alloc;
 
@@ -86,9 +86,14 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app;
 ";
 
 /// Each policy over `docs`.
-const CASES: [(&str, &str); 3] = [
+const CASES: [(&str, &str); 4] = [
     ("an accessor's rows", "id IN (SELECT authz.linked_docs())"),
     ("rows unpacked in another column order", "id IN (SELECT authz.reversed_linked_docs())"),
+    (
+        "a policy reading the accessor's rows",
+        "id IN (SELECT link.doc_id FROM share_links link WHERE (link.namespace_id, link.id) IN \
+         (SELECT * FROM authz.link_ids()))",
+    ),
     (
         "a policy unpacking the rows",
         "id IN (SELECT link.doc_id FROM share_links link WHERE (link.namespace_id, link.id) IN \

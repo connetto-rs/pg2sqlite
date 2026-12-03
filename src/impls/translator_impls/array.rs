@@ -34,7 +34,7 @@ use core::ops::ControlFlow;
 use sql_traits::{structs::ParserDB, utils::walk::walk_expressions};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
-    FunctionArguments, Ident, InTarget, ObjectName, OrderByExpr, OrderByOptions, SelectItem,
+    FunctionArguments, Ident, InTarget, ObjectName, OrderByExpr, OrderByOptions, Query, SelectItem,
     SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, TableWithJoins, Value,
     ValueWithSpan,
 };
@@ -929,7 +929,8 @@ const UNNEST_DEFAULT_COLUMN: &str = "unnest";
 const ORDINALITY_DEFAULT_COLUMN: &str = "ordinality";
 
 /// Translate `FROM unnest(<array>) [WITH ORDINALITY] [AS alias[(cols)]]` into a
-/// derived table over `json_each`.
+/// derived table over `json_each`, or over the elements a delimited session
+/// setting splits into.
 ///
 /// The derived table exists to name the element column. PostgreSQL names it
 /// after the alias (or `unnest` when there is none), and SQLite accepts no
@@ -945,6 +946,19 @@ pub(crate) fn translate_unnest_factor(
     options: &crate::options::TranslationContext<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableFactor, Error> {
+    let table_name = alias.map_or(UNNEST_DEFAULT_COLUMN, |a| a.name.value.as_str());
+    let declared: Vec<&str> = alias
+        .map(|a| a.columns.iter().map(|c| c.name.value.as_str()).collect())
+        .unwrap_or_default();
+    let element_name = declared.first().copied().unwrap_or(table_name);
+    if let [array_expr] = array_exprs
+        && !with_offset
+        && !with_ordinality
+        && let Some(elements) =
+            super::expr::delimited_setting_rows(array_expr, Ident::new(element_name), options)
+    {
+        return Ok(derived_relation(elements?, table_name));
+    }
     if !is_json_array_representation(options) {
         return Err(representation_required("UNNEST in a FROM clause"));
     }
@@ -973,12 +987,6 @@ pub(crate) fn translate_unnest_factor(
         ));
     }
 
-    let table_name = alias.map_or(UNNEST_DEFAULT_COLUMN, |a| a.name.value.as_str());
-    let declared: Vec<&str> = alias
-        .map(|a| a.columns.iter().map(|c| c.name.value.as_str()).collect())
-        .unwrap_or_default();
-
-    let element_name = declared.first().copied().unwrap_or(table_name);
     let mut projection = vec![aliased(json_each_column(VALUE_COLUMN), element_name)];
     if with_ordinality {
         let ordinal_name = declared.get(1).copied().unwrap_or(ORDINALITY_DEFAULT_COLUMN);
@@ -993,24 +1001,32 @@ pub(crate) fn translate_unnest_factor(
     }
 
     let translated_array = array_expr.translate_with_warnings(schema, options, emit)?;
-    Ok(TableFactor::Derived {
-        lateral: false,
-        subquery: Box::new(make_query(
+    Ok(derived_relation(
+        make_query(
             None,
             SetExpr::Select(Box::new(make_simple_select(
                 projection,
                 from_relation(json_each_factor(translated_array)),
                 None,
             ))),
-        )),
+        ),
+        table_name,
+    ))
+}
+
+/// `(<subquery>) AS <name>`.
+fn derived_relation(subquery: Query, name: &str) -> TableFactor {
+    TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(subquery),
         alias: Some(TableAlias {
             explicit: true,
-            name: Ident::new(table_name),
+            name: Ident::new(name),
             columns: Vec::new(),
             at: None,
         }),
         sample: None,
-    })
+    }
 }
 
 /// Which columns a set-returning JSON function exposes.
@@ -1227,8 +1243,9 @@ impl<'w> WholeRow<'w> {
 }
 
 /// Translate `FROM <set returning function>(<json>)` into a derived table over
-/// `json_each`, `FROM <helper>(...)` into the set the helper returns, or refuse
-/// the function.
+/// `json_each`, `FROM jsonb_to_recordset(<setting>)` into the rows the
+/// setting holds, `FROM <helper>(...)` into the set the helper returns, or
+/// refuse the function.
 ///
 /// SQLite has no table-valued form for any of these, so the alternative to a
 /// projection is emitting the call verbatim, which produces `no such table`
@@ -1253,6 +1270,12 @@ pub(crate) fn translate_set_returning_factor(
         .map(|ident| ident.value.to_ascii_lowercase())
         .unwrap_or_default();
 
+    if lowered == "jsonb_to_recordset"
+        && let Some(rows) = crate::impls::session_variable::json_rows_relation(args, alias, options)
+    {
+        let name = alias.map_or(lowered.as_str(), |alias| alias.name.value.as_str());
+        return Ok(derived_relation(rows?, name));
+    }
     let Some((shape, requote)) = json_set_shape(&lowered) else {
         if options.declares_user_defined_function(&lowered) {
             return Ok(TableFactor::Function {
@@ -1338,17 +1361,7 @@ pub(crate) fn translate_set_returning_factor(
     if lowered.starts_with("jsonb_") && !matches!(shape, JsonSetShape::Value) {
         subquery.order_by = Some(canonical_key_order());
     }
-    Ok(TableFactor::Derived {
-        lateral: false,
-        subquery: Box::new(subquery),
-        alias: Some(TableAlias {
-            explicit: true,
-            name: Ident::new(table_name),
-            columns: Vec::new(),
-            at: None,
-        }),
-        sample: None,
-    })
+    Ok(derived_relation(subquery, table_name))
 }
 
 /// The document a set-returning JSON function expands, translated.

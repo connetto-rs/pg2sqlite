@@ -531,6 +531,37 @@ fn a_longer_delimiter_splits_into_rows() {
 }
 
 #[test]
+fn a_set_unpacked_where_a_table_goes_reads_its_declared_rows() {
+    let records = "jsonb_to_recordset(current_setting('app.links', true)::jsonb)";
+    let rows = translate(
+        &format!("SELECT r.id FROM {records} AS r (namespace_id uuid, id uuid);"),
+        &options(),
+    )
+    .expect("translates");
+    assert!(rows.contains("json_each(") && rows.contains("app_links()"), "{rows}");
+    for alias in ["AS r", "AS r (namespace_id, id)"] {
+        let untyped = refusal(&format!("SELECT * FROM {records} {alias};"), &options());
+        assert!(untyped.to_string().contains("column definition list"), "{alias}: {untyped}");
+    }
+    let split = "string_to_array(current_setting('app.teams', true), ',')";
+    let elements =
+        translate(&format!("SELECT e FROM unnest({split}::integer[]) AS e;"), &options())
+            .expect("translates");
+    assert!(elements.contains("WITH RECURSIVE") && elements.contains("app_teams()"), "{elements}");
+    let mistyped = refusal(&format!("SELECT e FROM unnest({split}::text[]) AS e;"), &options());
+    assert!(
+        matches!(&mistyped, Error::SessionVariableTypeDisagrees { declared, written, .. }
+            if declared == "INTEGER" && written == "TEXT"),
+        "{mistyped}"
+    );
+    let computed = refusal(
+        "SELECT e FROM unnest(string_to_array(current_setting('app.teams', true), ',' || '')::integer[]) AS e;",
+        &options(),
+    );
+    assert!(computed.to_string().contains("string literal"), "{computed}");
+}
+
+#[test]
 fn a_set_element_read_without_its_declared_type_is_refused() {
     let missing = refusal(
         "SELECT id FROM t WHERE owner = ANY(string_to_array(current_setting('app.teams', true), ','));",

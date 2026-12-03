@@ -24,9 +24,9 @@ use sql_traits::{
     structs::{
         AntiJoin, ArmCondition, BodyItem, CalledArm, CallerGate, CapOperand, ComparisonOperands,
         ExcludedSet, GrantArm, GrantedTo, HelperArm, HelperSet, ParentArm, ParserDB,
-        RequestNormalization, Restriction, Returned, RowCap, SetPacking, SetSetting, SetSource,
-        SettingComparison, SettingContent, SettingValue, TimeBound, TimeComparison, UnsetSetting,
-        WalkArm, WalkDirection,
+        RequestNormalization, Restriction, Returned, RowCap, RowField, SetPacking, SetSetting,
+        SetSource, SettingArm, SettingComparison, SettingContent, SettingRows, SettingValue,
+        TimeBound, TimeComparison, UnsetSetting, WalkArm, WalkDirection,
     },
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
     utils::{
@@ -675,7 +675,8 @@ const PREVIOUS: &str = "previous";
 const CALLED: &str = "called";
 /// The one column of a list of labels.
 const LABEL: &str = "label";
-/// The alias of the rows a set of rows the request carries unpacks to.
+/// The alias of the rows a set or a set of rows the request carries unpacks
+/// to.
 const REQUEST_ROWS: &str = "request_rows";
 const VALUE: &str = "value";
 
@@ -743,6 +744,7 @@ impl<'db> Lowering<'_, 'db> {
                 HelperArm::Parent(parent) => arms.push(self.parent(parent, arm_names)?),
                 HelperArm::Called(called) => arms.push(self.called(called, arm_names)?),
                 HelperArm::Walk(walk) => edges.push(self.edge(walk)?),
+                HelperArm::Setting(setting) => arms.push(setting_rows(setting, arm_names)),
             }
         }
         let selection = match set.selection() {
@@ -1400,7 +1402,7 @@ impl<'a, 'db> Membership<'a, 'db> {
                 };
                 Some(Self { table: grant.table(), key, column, source, set })
             }
-            HelperArm::Called(_) | HelperArm::Walk(_) => None,
+            HelperArm::Called(_) | HelperArm::Walk(_) | HelperArm::Setting(_) => None,
         }
     }
 
@@ -1663,21 +1665,10 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
         ComparisonOperands::Set { column, element, packing: SetPacking::Delimited(delimiter) } => {
             // `string_to_array` unpacks `''` to no element, so the read needs
             // no `NULLIF`.
-            let elements = simple_function_expr(
-                "string_to_array",
-                vec![read(false), string_literal(delimiter)],
-                None,
-            );
             Expr::AnyOp {
                 left: Box::new(arm_column(column)),
                 compare_op: BinaryOperator::Eq,
-                right: Box::new(cast(
-                    elements,
-                    DataType::Array(ArrayElemTypeDef::SquareBracket(
-                        Box::new((*element).clone()),
-                        None,
-                    )),
-                )),
+                right: Box::new(cast(split(read(false), delimiter), array_of(element))),
                 is_some: false,
             }
         }
@@ -1693,26 +1684,9 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
             )
         }
         ComparisonOperands::RowSet { columns } => {
-            let field = |name: &str| Ident::with_quote('"', name);
-            let definitions = columns
-                .iter()
-                .map(|(_, declared)| {
-                    TableAliasColumnDef {
-                        name: field(&declared.name),
-                        data_type: Some(declared.data_type.clone()),
-                    }
-                })
-                .collect();
-            let rows = table_function_factor(
-                "jsonb_to_recordset",
-                vec![cast(read(comparison.excludes_unset()), DataType::JSONB)],
-                Some(TableAlias {
-                    explicit: true,
-                    name: Ident::new(REQUEST_ROWS),
-                    columns: definitions,
-                    at: None,
-                }),
-                false,
+            let rows = request_records(
+                read(comparison.excludes_unset()),
+                columns.iter().map(|(_, declared)| *declared),
             );
             let projection = columns
                 .iter()
@@ -1727,6 +1701,96 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
             )
         }
     }
+}
+
+/// `SELECT <returned> FROM <unpacked> AS request_rows (...)`, every element
+/// or every row of the set the request carries, read as the body reads it,
+/// projected under `names`.
+fn setting_rows(arm: &SettingArm<'_>, names: &[Ident]) -> SetExpr {
+    let read =
+        |empty_is_null| setting_read(arm.setting().name(), arm.raises_when_unset(), empty_is_null);
+    let elements = || {
+        TableAlias {
+            explicit: true,
+            name: Ident::new(REQUEST_ROWS),
+            columns: vec![TableAliasColumnDef { name: Ident::new(VALUE), data_type: None }],
+            at: None,
+        }
+    };
+    let element = || qualified(REQUEST_ROWS, Ident::new(VALUE));
+    let (rows, returned) = match arm.returned() {
+        SettingRows::Set { element: data_type, packing: SetPacking::Delimited(delimiter) } => {
+            // `string_to_array` unpacks `''` to no element, so the read needs
+            // no `NULLIF`.
+            let rows = TableFactor::UNNEST {
+                alias: Some(elements()),
+                array_exprs: vec![cast(split(read(false), delimiter), array_of(data_type))],
+                with_offset: false,
+                with_offset_alias: None,
+                with_ordinality: false,
+            };
+            (rows, vec![element()])
+        }
+        SettingRows::Set { element: data_type, packing: SetPacking::JsonArray } => {
+            let rows = table_function_factor(
+                "jsonb_array_elements_text",
+                vec![cast(read(arm.excludes_unset()), DataType::JSONB)],
+                Some(elements()),
+                false,
+            );
+            (rows, vec![cast(element(), (*data_type).clone())])
+        }
+        SettingRows::RowSet { fields } => {
+            let rows = request_records(read(arm.excludes_unset()), fields.iter().copied());
+            let returned =
+                fields.iter().map(|declared| qualified(REQUEST_ROWS, field(&declared.name)));
+            (rows, returned.collect())
+        }
+    };
+    SetExpr::Select(Box::new(make_simple_select(
+        projection(returned, names),
+        from_relation(rows),
+        None,
+    )))
+}
+
+/// `jsonb_to_recordset(<read>::jsonb) AS request_rows ("<field>" <type>,
+/// ...)`, the rows of a set of rows the request carries, defining `fields`.
+fn request_records<'f>(read: Expr, fields: impl Iterator<Item = &'f RowField>) -> TableFactor {
+    let definitions = fields
+        .map(|declared| {
+            TableAliasColumnDef {
+                name: field(&declared.name),
+                data_type: Some(declared.data_type.clone()),
+            }
+        })
+        .collect();
+    table_function_factor(
+        "jsonb_to_recordset",
+        vec![cast(read, DataType::JSONB)],
+        Some(TableAlias {
+            explicit: true,
+            name: Ident::new(REQUEST_ROWS),
+            columns: definitions,
+            at: None,
+        }),
+        false,
+    )
+}
+
+/// The field `name` of the rows the request carries, quoted as declared.
+fn field(name: &str) -> Ident {
+    Ident::with_quote('"', name)
+}
+
+/// `string_to_array(<text>, '<delimiter>')`.
+fn split(text: Expr, delimiter: &str) -> Expr {
+    simple_function_expr("string_to_array", vec![text, string_literal(delimiter)], None)
+}
+
+/// `<element>[]`.
+fn array_of(element: &DataType) -> DataType {
+    DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(element.clone()), None))
 }
 
 /// `<setting> IS NULL`, read as the body reads it.

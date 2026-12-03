@@ -2152,14 +2152,7 @@ fn translate_delimited_membership(
     options: &crate::options::TranslationContext<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Expr>, crate::errors::Error> {
-    let (call, element_cast) = match right {
-        Expr::Cast { expr, data_type: DataType::Array(element), format: None, .. } => {
-            let ArrayElemTypeDef::SquareBracket(element, _) = element else { return Ok(None) };
-            (expr.as_ref(), Some(element.as_ref()))
-        }
-        _ => (right, None),
-    };
-    let Some(arguments) = string_to_array_arguments(call) else { return Ok(None) };
+    let Some((arguments, element_cast)) = string_to_array_call(right) else { return Ok(None) };
     let [text, delimiter] = arguments else {
         return Err(crate::errors::Error::forward_refusal(
             "Only the two-argument string_to_array(text, delimiter) has a membership test in \
@@ -2172,22 +2165,7 @@ fn translate_delimited_membership(
     else {
         return Ok(None);
     };
-    let setting = match session_variable::setting_operand(text) {
-        Expr::Function(function) => {
-            let (read, empty_is_null) =
-                match crate::impls::idioms::extract_nullif_wrapped(function, "current_setting", "")
-                {
-                    Some(read) => (read, true),
-                    None => (function, false),
-                };
-            match session_variable::session_read_of_function(read) {
-                Some(session_variable::SessionRead::Setting(name)) => Some((name, empty_is_null)),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    let split = match setting {
+    let split = match session_variable::setting_text(text) {
         Some((name, empty_is_null)) => {
             let written = single_quoted_literal(delimiter).ok_or_else(|| {
                 crate::errors::Error::forward_refusal(
@@ -2248,6 +2226,46 @@ fn translate_delimited_membership(
             Ok(Some(delimited_membership(translated_left, translated_text, delimiter, negated)))
         }
     }
+}
+
+/// The arguments of `string_to_array(...)[::T[]]` and the element type `T`
+/// of its cast, or `None` when `expr` is no plain `string_to_array` call.
+fn string_to_array_call(expr: &Expr) -> Option<(&[FunctionArg], Option<&DataType>)> {
+    let (call, element_cast) = match expr {
+        Expr::Cast { expr, data_type: DataType::Array(element), format: None, .. } => {
+            let ArrayElemTypeDef::SquareBracket(element, _) = element else { return None };
+            (expr.as_ref(), Some(element.as_ref()))
+        }
+        _ => (expr, None),
+    };
+    Some((string_to_array_arguments(call)?, element_cast))
+}
+
+/// The rows `unnest(string_to_array(<setting>, '<delimiter>')[::T[]])` reads
+/// where a table goes, each element in the column `column`, or `None` when
+/// `array` splits no session setting with two arguments.
+///
+/// # Errors
+///
+/// Refuses a delimiter written as anything but a string literal, and the set
+/// as [`delimited_set_rows`](session_variable::delimited_set_rows) refuses
+/// it.
+pub(crate) fn delimited_setting_rows(
+    array: &Expr,
+    column: Ident,
+    options: &crate::options::Pg2SqliteOptions,
+) -> Option<Result<Query, crate::errors::Error>> {
+    let (arguments, element_cast) = string_to_array_call(array)?;
+    let [text, delimiter] = arguments else { return None };
+    let (name, _) = session_variable::setting_text(unnamed_argument(text)?)?;
+    let Some(written) = single_quoted_literal(unnamed_argument(delimiter)?) else {
+        return Some(Err(crate::errors::Error::forward_refusal(
+            "unnest(string_to_array(...)) over a session setting splits on the delimiter the \
+             deployment declares, so it has to be written as a string literal."
+                .to_string(),
+        )));
+    };
+    Some(session_variable::delimited_set_rows(&name, written, element_cast, column, options))
 }
 
 /// What a membership test over `string_to_array` splits.
