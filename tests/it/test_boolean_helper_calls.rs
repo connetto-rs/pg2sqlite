@@ -1,12 +1,13 @@
 //! A policy calling a boolean SQL helper whose body reads tables is refused
 //! wherever its translation would answer differently from PostgreSQL: an
-//! owner the table's policies bind, an owner or caller lacking `SELECT` on a
-//! table or on a column the body reads, a table the replica leaves out, a
-//! helper calling itself, a setting the helper pins and a function in its
-//! body reads, a call in the body of a `SECURITY DEFINER` helper reading no
-//! relation, a `WITH` query named after a table with row-level security, and
-//! a call where SQLite takes no subquery. Any other call reads the helper
-//! function holding the body, which takes each argument once.
+//! owner the table's policies bind, whether the helper's own or the one the
+//! definer body calling an invoker helper runs as, an owner or caller lacking
+//! `SELECT` on a table or on a column the body reads, a table the replica
+//! leaves out, a helper calling itself, a setting the helper pins and a
+//! function in its body reads, a `WITH` query named after a table with
+//! row-level security, and a call where SQLite takes no subquery. Any other
+//! call reads the helper function holding the body, which takes each argument
+//! once.
 
 use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
@@ -86,6 +87,29 @@ fn an_owner_the_policies_bind_is_refused() {
     let error = refusal(&format!("{}{HELPER}{GRANTS}{READ}", roles("")));
     assert!(
         error.contains("is_archived") && error.contains("archive_owner") && error.contains("bind"),
+        "{error}"
+    );
+}
+
+/// An invoker helper called in the body of a definer one runs as its owner.
+#[test]
+fn an_invoker_helper_called_as_an_owner_the_policies_bind_is_refused() {
+    let helper = HELPER
+        .replace("SECURITY DEFINER ", "")
+        .replace("ALTER FUNCTION authz.is_archived(UUID) OWNER TO archive_owner;", "");
+    let wrapper = "
+CREATE FUNCTION authz.is_live(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT NOT authz.is_archived(resource)
+$$;
+ALTER FUNCTION authz.is_live(UUID) OWNER TO archive_owner;
+GRANT EXECUTE ON FUNCTION authz.is_live(UUID) TO app;
+GRANT SELECT ON resources TO app;
+CREATE POLICY resources_read ON resources FOR SELECT TO app USING (authz.is_live(id));
+";
+    let error = refusal(&format!("{}{helper}{GRANTS}{wrapper}", roles("")));
+    assert!(
+        error.contains("'authz.is_archived' runs as 'archive_owner'") && error.contains("bind"),
         "{error}"
     );
 }
@@ -293,28 +317,6 @@ GRANT EXECUTE ON FUNCTION authz.scope() TO app, archive_owner;
             .with_session_variable(SessionVariableMapping::new("app.scope", "app_scope")),
     );
     assert!(error.contains("is_archived") && error.contains("own duration"), "{error}");
-}
-
-/// The call stays as written in the body of a helper that reads no relation,
-/// for the translation to reach as the role translating the policy, where
-/// PostgreSQL runs it as that helper's owner.
-#[test]
-fn a_call_in_the_body_of_a_definer_helper_reading_no_relation_is_refused() {
-    let wrapper = "
-CREATE FUNCTION authz.is_live(resource UUID) RETURNS BOOLEAN
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-  SELECT NOT authz.is_archived(resource)
-$$;
-ALTER FUNCTION authz.is_live(UUID) OWNER TO archive_owner;
-GRANT EXECUTE ON FUNCTION authz.is_live(UUID) TO app;
-GRANT SELECT ON resources TO app;
-CREATE POLICY resources_read ON resources FOR SELECT TO app USING (authz.is_live(id));
-";
-    let error = refusal(&format!("{}{HELPER}{GRANTS}{wrapper}", roles("BYPASSRLS")));
-    assert!(
-        error.contains("is_archived") && error.contains("called in the body of authz.is_live"),
-        "{error}"
-    );
 }
 
 /// The translation reads the table with row-level security through its
