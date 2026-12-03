@@ -23,7 +23,7 @@ default-members = [".", "runtime"]
 [dependencies]
 sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
 sqlparser-plpgsql = { git = "https://github.com/connetto-rs/sqlparser-plpgsql", branch = "main", features = ["body-parse"] }
-sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "upstream/settings-only-set-helper", default-features = false }
+sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false }
 # Reads, prints and computes PostgreSQL intervals, timestamps and time zones the way PostgreSQL 18 does.
 sql-values = { version = "0.8", default-features = false, features = ["tzdb"] }
 # The `jsonb` and case fold functions a replica registers, which the options name.
