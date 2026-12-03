@@ -47,7 +47,7 @@ fn regex_column_pattern_is_refused() {
 
 #[test]
 fn regex_literal_wrappers_preserve_negation() {
-    for pattern in ["'^a'", "('^a')", "('^a'::text)", "('^a'::varchar)"] {
+    for pattern in ["'^a'", "$$^a$$", "('^a')", "('^a'::text)", "('^a'::varchar)"] {
         for (operator, expected) in
             [("~", "pg_regex_match('abc', '^a')"), ("!~", "NOT pg_regex_match('abc', '^a')")]
         {
