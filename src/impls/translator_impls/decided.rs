@@ -1,5 +1,6 @@
-//! The conditions a helper's body decides for the arguments it is called
-//! with, written as their value, as PostgreSQL plans the body for them.
+//! The conditions the body of a helper, naming no relation, decides for the
+//! arguments it is called with, written as their value, as PostgreSQL plans
+//! the body for them.
 //!
 //! A comparison of literals and of the session reads the replica answers with
 //! a literal, as `current_setting('role')` answers the acting role, is
@@ -10,20 +11,18 @@
 //! evaluates them in, so an operand left of the deciding one stays. A `CASE`
 //! is decided only where the branch left has the type its branches share.
 //!
-//! PostgreSQL checks `EXECUTE` on every function a statement calls and
-//! `SELECT` on every relation it reads before running any branch of it, and
-//! runs a helper's statement under a plan kept for any argument once it has
-//! run a few times. A branch reading a relation therefore stays, and every
-//! call a dropped branch makes is handed to the caller's privilege check.
+//! PostgreSQL checks `EXECUTE` on every function a statement calls before
+//! running any branch of it, and runs a helper's statement under a plan kept
+//! for any argument once it has run a few times. Every call a dropped branch
+//! makes is therefore handed to the caller's privilege check.
 
+use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
-use sql_traits::{
-    structs::ParserDB,
-    utils::walk::{walk_expressions, walk_relations},
-};
+use sql_traits::{prelude::DatabaseLike, structs::ParserDB, utils::walk::walk_expressions};
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, InTarget, UnaryOperator, Value,
+    helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -63,31 +62,28 @@ impl Decider<'_, '_> {
         expr: &Expr,
         check: &mut dyn FnMut(&Function) -> Result<(), Error>,
     ) -> Result<Option<Expr>, Error> {
-        if let Expr::Case { .. } = expr {
-            return self.fold_case(expr, check);
+        if let Expr::Case { operand, conditions, else_result, .. } = expr {
+            return self.fold_case(operand.as_deref(), conditions, else_result.as_deref(), check);
         }
         if is_boolean_literal(expr) {
             return Ok(None);
         }
         let Some(Known::Bool(value)) = self.known(expr) else { return Ok(None) };
-        if names_relation(expr) {
-            return Ok(None);
-        }
         check_calls(expr, check)?;
         Ok(Some(Expr::Value(Value::Boolean(value).into())))
     }
 
-    /// [`Decider::fold`] for a `CASE`, which keeps the arms no decided
-    /// condition rules out, up to the first one a decided condition selects.
+    /// [`Decider::fold`] for a `CASE` over `operand`, `conditions` and
+    /// `else_result`, which keeps the arms no decided condition rules out, up
+    /// to the first one a decided condition selects.
     fn fold_case(
         &self,
-        case: &Expr,
+        operand: Option<&Expr>,
+        conditions: &[CaseWhen],
+        else_result: Option<&Expr>,
         check: &mut dyn FnMut(&Function) -> Result<(), Error>,
     ) -> Result<Option<Expr>, Error> {
-        let Expr::Case { case_token, end_token, operand, conditions, else_result } = case else {
-            unreachable!("fold hands fold_case a CASE")
-        };
-        let operand_value = match operand.as_deref() {
+        let operand_value = match operand {
             Some(operand) => {
                 match self.known(operand) {
                     Some(value) => Some(value),
@@ -107,7 +103,7 @@ impl Decider<'_, '_> {
         };
         let mut kept = Vec::new();
         let mut dropped = Vec::new();
-        let mut last = else_result.as_deref();
+        let mut last = else_result;
         for (position, arm) in conditions.iter().enumerate() {
             match selects(arm) {
                 Some(false) => dropped.extend([&arm.condition, &arm.result]),
@@ -118,38 +114,60 @@ impl Decider<'_, '_> {
                             .iter()
                             .flat_map(|arm| [&arm.condition, &arm.result]),
                     );
-                    dropped.extend(else_result.as_deref());
+                    dropped.extend(else_result);
                     last = Some(&arm.result);
                     break;
                 }
                 None => kept.push(arm),
             }
         }
-        if dropped.is_empty() || dropped.iter().any(|part| names_relation(part)) {
+        if dropped.is_empty() {
             return Ok(None);
         }
-        let Some(shared) = type_name(case, self.schema, self.options)? else { return Ok(None) };
+        let shared =
+            self.common_type(conditions.iter().map(|arm| &arm.result).chain(else_result))?;
+        let left = self.common_type(kept.iter().map(|arm| &arm.result).chain(last))?;
+        if !shared.is_some_and(|shared| left.is_some_and(|left| left.eq_ignore_ascii_case(&shared)))
+        {
+            return Ok(None);
+        }
         let folded = if kept.is_empty() {
-            dropped.extend(operand.as_deref());
+            dropped.extend(operand);
             last.cloned().unwrap_or_else(|| Expr::Value(Value::Null.into()))
         } else {
             Expr::Case {
-                case_token: case_token.clone(),
-                end_token: end_token.clone(),
-                operand: operand.clone(),
+                case_token: AttachedToken::empty(),
+                end_token: AttachedToken::empty(),
+                operand: operand.cloned().map(Box::new),
                 conditions: kept.into_iter().cloned().collect(),
                 else_result: last.cloned().map(Box::new),
             }
         };
-        if !type_name(&folded, self.schema, self.options)?
-            .is_some_and(|folded| folded.eq_ignore_ascii_case(&shared))
-        {
-            return Ok(None);
-        }
         for part in dropped {
             check_calls(part, check)?;
         }
         Ok(Some(folded))
+    }
+
+    /// The type PostgreSQL settles `results`, the results of a `CASE`, on.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failure to type a result.
+    fn common_type<'e>(
+        &self,
+        results: impl IntoIterator<Item = &'e Expr>,
+    ) -> Result<Option<String>, Error> {
+        let mut types = Vec::new();
+        for result in results {
+            types.push(if is_condition(result) {
+                Some(Cow::Borrowed("BOOLEAN"))
+            } else {
+                type_name(result, self.schema, self.options)?
+            });
+        }
+        let types: Vec<Option<&str>> = types.iter().map(Option::as_deref).collect();
+        Ok(self.schema.common_type_name(&types).map(Cow::into_owned))
     }
 
     /// The value `expr` has on every request, when the translation knows it.
@@ -233,6 +251,28 @@ impl Decider<'_, '_> {
     }
 }
 
+/// Whether `expr` is a comparison, `AND`, `OR`, `NOT` or `IN`, which answer
+/// `boolean`.
+fn is_condition(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_condition(inner),
+        Expr::BinaryOp { op, .. } => {
+            matches!(
+                op,
+                BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+                    | BinaryOperator::And
+                    | BinaryOperator::Or
+            )
+        }
+        other => matches!(other, Expr::UnaryOp { op: UnaryOperator::Not, .. } | Expr::In { .. }),
+    }
+}
+
 /// Whether `expr` is `TRUE` or `FALSE`, which is its own value.
 fn is_boolean_literal(expr: &Expr) -> bool {
     match expr {
@@ -240,11 +280,6 @@ fn is_boolean_literal(expr: &Expr) -> bool {
         Expr::Value(value) => matches!(value.value, Value::Boolean(_)),
         _ => false,
     }
-}
-
-/// Whether `part` reads a relation.
-fn names_relation(part: &Expr) -> bool {
-    walk_relations(part, |_| ControlFlow::Break(())).is_break()
 }
 
 /// Hands every call `part` makes to `check`.

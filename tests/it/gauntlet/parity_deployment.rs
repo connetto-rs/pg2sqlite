@@ -86,6 +86,8 @@ CREATE FUNCTION picks(caller_kind TEXT, doc_owner TEXT) RETURNS BOOLEAN
       OR (caller_kind <> 'bob' AND doc_owner = 'alice'))
     AND CASE WHEN NOT (caller_kind <> 'bob' OR caller_kind = 'carol') THEN doc_owner = 'bob'
       ELSE doc_owner = 'alice' END
+    AND CASE WHEN doc_owner = 'nobody' THEN FALSE WHEN caller_kind = 'bob' THEN doc_owner = 'bob'
+      WHEN caller_kind = 'carol' THEN FALSE ELSE doc_owner = 'alice' END
 $$;
 ";
 

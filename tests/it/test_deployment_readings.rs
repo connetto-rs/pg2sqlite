@@ -426,6 +426,78 @@ fn a_branch_the_selected_role_rules_out_keeps_its_execute_check() {
     assert!(error.to_string().contains("lacks EXECUTE"), "{error}");
 }
 
+/// The `work_mem` reading the translation refuses, guarded by `condition`.
+fn guarded(condition: &str) -> String {
+    wrapped(&format!(
+        "SELECT CASE WHEN {condition} THEN current_setting('work_mem') = '4MB' ELSE TRUE END"
+    ))
+}
+
+#[test]
+fn a_case_over_a_decided_boolean_drops_the_arms_it_rules_out() {
+    translate(
+        &wrapped(
+            "SELECT CASE caller_kind = 'bob' \
+               WHEN TRUE THEN (current_setting('work_mem') = '4MB') ELSE TRUE END",
+        ),
+        &options(),
+    )
+    .expect("alice never reads work_mem");
+}
+
+/// PostgreSQL reads an untyped literal beside a boolean as a boolean, so
+/// `'true'` selects the branch it guards.
+#[test]
+fn an_untyped_literal_read_as_a_boolean_keeps_its_branch() {
+    for body in [
+        guarded("(caller_kind = 'alice') = 'true'"),
+        guarded("caller_kind = 'alice' AND 'true'"),
+        wrapped(
+            "SELECT CASE caller_kind = 'alice' \
+               WHEN 'true' THEN current_setting('work_mem') = '4MB' ELSE TRUE END",
+        ),
+    ] {
+        let error = refusal(&body, &options());
+        assert!(error.to_string().contains("work_mem"), "{error}");
+    }
+}
+
+/// PostgreSQL checks `SELECT` on every relation a statement names before
+/// running any branch of it.
+#[test]
+fn a_decided_condition_naming_a_relation_keeps_its_check() {
+    let error = refusal(
+        &format!(
+            "CREATE TABLE hidden (x TEXT); \
+             {}",
+            wrapped("SELECT caller_kind = 'alice' OR EXISTS (SELECT 1 FROM public.hidden)")
+        ),
+        &options(),
+    );
+    assert!(error.to_string().contains("hidden"), "{error}");
+}
+
+/// Dropping the `numeric` arm would leave an `integer`, which divides and
+/// compares as an integer.
+#[test]
+fn a_case_whose_type_the_dropped_arm_decides_is_kept() {
+    let error = refusal(
+        &wrapped(
+            "SELECT CASE WHEN caller_kind = 'bob' \
+               THEN current_setting('work_mem')::numeric(10,2) ELSE 1 END / 2 > 0",
+        ),
+        &options(),
+    );
+    assert!(error.to_string().contains("work_mem"), "{error}");
+}
+
+/// A setting the replica reads on each request decides nothing on its own.
+#[test]
+fn a_condition_on_a_request_setting_keeps_its_branch() {
+    let error = refusal(&guarded("current_setting('app.user_id', true) = 'x'"), &options());
+    assert!(error.to_string().contains("work_mem"), "{error}");
+}
+
 #[test]
 fn a_declared_setting_no_mapping_pairs_is_refused() {
     let options = base().with_deployment(deployment());

@@ -401,8 +401,14 @@ impl<'s> Inliner<'s, '_> {
         check_groups_no_rows(name, &body, self.schema)?;
         self.check_immutable(helper, &body)?;
         self.qualify_calls(name, helper, &mut body)?;
+        let parameters = Parameters::of_expression(&body, helper, self.schema, arguments.len())?;
+        parameters.check_references(name, &body)?;
         let runs_as = self.runs_as(name, helper, caller)?;
-        self.fold_decided(&mut body, helper, &arguments, runs_as)?;
+        // PostgreSQL checks `SELECT` on every relation a statement names
+        // before running any branch of it.
+        (!names_relation(&body))
+            .then(|| self.fold_decided(&mut body, &parameters, &arguments, runs_as))
+            .transpose()?;
         // The query a `SECURITY DEFINER` body runs, read as a body reading
         // relations where its expansion leaves such a call as written.
         let query = (helper.security_mode() == FunctionSecurity::Definer)
@@ -410,7 +416,6 @@ impl<'s> Inliner<'s, '_> {
         body = arguments.null_on_null(helper, body, Bound::reference);
         body = cast_to(body, returned);
         let parameters = Parameters::of_expression(&body, helper, self.schema, arguments.len())?;
-        parameters.check_references(name, &body)?;
         arguments.bind(name, &mut body, &parameters, self.options)?;
 
         let left_before = core::mem::take(&mut self.left_reading);
@@ -447,19 +452,19 @@ impl<'s> Inliner<'s, '_> {
         }
     }
 
-    /// Writes each condition `body`, the body of `helper` called with
+    /// Writes each condition `body`, a body naming no relation whose
+    /// references to its parameters `parameters` holds, called with
     /// `arguments` and running as `role`, decides as its value and drops the
     /// branches it rules out, checking that `role` may make every call those
     /// branches make.
     fn fold_decided(
         &self,
         body: &mut Expr,
-        helper: &'s CreateFunction,
+        parameters: &Parameters,
         arguments: &Arguments<'s>,
         role: Option<&'s Role>,
     ) -> Result<(), Error> {
-        let parameters = Parameters::of_expression(body, helper, self.schema, arguments.len())?;
-        let references = arguments.stand_in(body, &parameters);
+        let references = arguments.stand_in(body, parameters);
         let bound =
             |expr: &Expr| stood_in(expr).map(|index| &arguments.bound[references[index].0].value);
         let decider = Decider { schema: self.schema, options: self.options, bound: &bound };
@@ -2348,19 +2353,17 @@ fn parameter_value(written: &Expr, data_type: &DataType) -> Expr {
     }
 }
 
-/// The name a stand-in for a parameter reference carries, with a space no
-/// unquoted identifier a statement writes holds.
+/// The placeholder a stand-in for a parameter reference holds, spelled with a
+/// space no placeholder a statement writes holds.
 const STAND_IN: &str = "pg2sqlite parameter";
 
 /// The index of the reference `expr` stands in for, when it is a stand-in
 /// [`Arguments::stand_in`] wrote.
 fn stood_in(expr: &Expr) -> Option<usize> {
     let Expr::Cast { expr, .. } = expr else { return None };
-    let Expr::Identifier(ident) = expr.as_ref() else { return None };
-    if ident.quote_style.is_some() {
-        return None;
-    }
-    ident.value.strip_prefix(STAND_IN)?.strip_prefix(' ')?.parse().ok()
+    let Expr::Value(value) = expr.as_ref() else { return None };
+    let Value::Placeholder(placeholder) = &value.value else { return None };
+    placeholder.strip_prefix(STAND_IN)?.strip_prefix(' ')?.parse().ok()
 }
 
 /// The arguments of one call, bound to the parameters of the function it
@@ -2455,8 +2458,11 @@ impl<'f> Arguments<'f> {
         let mut references = Vec::new();
         let _: ControlFlow<()> = walk_expressions_mut(body, |expr| {
             if let Some(position) = parameters.position(expr) {
-                let name = Expr::Identifier(Ident::new(format!("{STAND_IN} {}", references.len())));
-                let stand_in = parameter_value(&name, self.bound[position].data_type);
+                let placeholder = Value::Placeholder(format!("{STAND_IN} {}", references.len()));
+                let stand_in = parameter_value(
+                    &Expr::Value(placeholder.into()),
+                    self.bound[position].data_type,
+                );
                 references.push((position, core::mem::replace(expr, stand_in)));
             }
             ControlFlow::Continue(())
