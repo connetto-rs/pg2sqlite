@@ -361,7 +361,19 @@ fn translate_view_definition(
     let translated = create_view.translate_with_warnings(schema, options, emit)?;
     let triggers = match declared {
         Some(view) => {
-            super::view_triggers::view_triggers(view, &translated.name, schema, options, emit)?
+            let checked = if view.check_option().is_some() {
+                super::create_view::checked_body(create_view, schema, options)?
+            } else {
+                None
+            };
+            super::view_triggers::view_triggers(
+                view,
+                &translated.name,
+                checked.as_ref(),
+                schema,
+                options,
+                emit,
+            )?
         }
         None => Vec::new(),
     };

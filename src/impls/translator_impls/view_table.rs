@@ -55,7 +55,9 @@ pub(crate) enum ViewForm {
     /// The table holding the rows the view shows the role.
     Table,
     /// Nothing, the role holding no privilege on a view that reads a table
-    /// off the replica with its owner's rights.
+    /// off the replica with its owner's rights, or no privilege at all on a
+    /// view whose owner the policies of a table it reads bind, since
+    /// PostgreSQL refuses the role before the owner's policies run.
     Off,
 }
 
@@ -64,8 +66,9 @@ impl ViewForm {
     ///
     /// # Errors
     ///
-    /// Fails as [`OffReplica::of`] does and returns the lookup errors
-    /// resolving the view runs into.
+    /// Fails as [`OffReplica::of`] and resolving the row-level security of a
+    /// table the view reads do, and returns the lookup errors resolving the
+    /// view runs into.
     pub(crate) fn of(
         view: &View,
         schema: &ParserDB,
@@ -74,17 +77,42 @@ impl ViewForm {
         let Some(role) = session_variable::acting_role(schema, options)? else {
             return Ok(Self::View);
         };
-        if matches!(runner(view, schema, options)?, Runner::Caller)
-            || !reaches_off(view, schema, options)?
-        {
+        let runner = runner(view, schema, options)?;
+        if matches!(runner, Runner::Caller) {
             return Ok(Self::View);
         }
-        Ok(if view.privileges(role, schema)?.select.on_any_column() {
-            Self::Table
-        } else {
-            Self::Off
-        })
+        let privileges = view.privileges(role, schema)?;
+        if reaches_off(view, schema, options)? {
+            return Ok(if privileges.select.on_any_column() { Self::Table } else { Self::Off });
+        }
+        if let Runner::Owner(owner) = runner
+            && !(privileges.select.on_any_column()
+                || privileges.insert.on_any_column()
+                || privileges.update.on_any_column()
+                || privileges.delete)
+            && policies_bind(view, owner, schema)?
+        {
+            return Ok(Self::Off);
+        }
+        Ok(Self::View)
     }
+}
+
+/// Whether the policies of a table `view` reads bind `owner`.
+fn policies_bind(
+    view: &View,
+    owner: &<ParserDB as DatabaseLike>::Role,
+    schema: &ParserDB,
+) -> Result<bool, Error> {
+    for name in relation_occurrences(view.definition()) {
+        if let Some(table) = resolve_translation_table(schema, &name)?
+            && table.has_row_level_security(schema)?
+            && super::rls::binds_owner(table, owner, schema)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `view` reads a table left off the replica, in its definition or

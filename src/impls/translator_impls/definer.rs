@@ -363,6 +363,9 @@ struct RunningOwners<'s> {
     /// run as, and the owners a write through an updatable view runs as,
     /// each named once.
     roles: Vec<&'s Role>,
+    /// The owners a write through an updatable view runs as, whose view
+    /// triggers hold the write to the policies binding them.
+    views: Vec<&'s Role>,
     /// Whether a foreign key action fires the triggers of a table whose owner
     /// is undeclared, or a write runs through a view whose owner is, either
     /// running as [`KEY_ACTION_OWNER`].
@@ -379,7 +382,7 @@ fn running_owners<'s>(
     schema: &'s ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<RunningOwners<'s>, Error> {
-    let mut owners = RunningOwners { roles: Vec::new(), superuser: false };
+    let mut owners = RunningOwners { roles: Vec::new(), views: Vec::new(), superuser: false };
     let mut add = |owner: &'s Role| {
         if !owners.roles.iter().any(|listed| listed.name() == owner.name()) {
             owners.roles.push(owner);
@@ -394,7 +397,7 @@ fn running_owners<'s>(
         }
     }
     let (view_owners, mut superuser) = super::view_triggers::view_owners(schema, options)?;
-    for owner in view_owners {
+    for owner in &view_owners {
         add(owner);
     }
     for (_, owner) in action_owned_tables(schema, options)? {
@@ -403,12 +406,17 @@ fn running_owners<'s>(
             ActionOwner::Undeclared => superuser = true,
         }
     }
+    owners.views = view_owners;
     owners.superuser = superuser;
     Ok(owners)
 }
 
-/// The roles whose bodies a trigger runs that `table`'s row-level security
-/// exempts, the ones whose bodies its guards let through.
+/// The roles whose bodies a trigger runs that `table`'s guards let through,
+/// those its row-level security exempts and the owners writes through a view
+/// run as, whose view triggers apply the policies binding them themselves.
+///
+/// A body running as such an owner writes a table whose policies bind it only
+/// from a view trigger, since a definer body naming the table is refused.
 ///
 /// A definer function whose owner is undeclared exempts nothing, and a trigger
 /// running it is refused.
@@ -421,14 +429,16 @@ pub(crate) fn exempt_owners<'s>(
     schema: &'s ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Vec<&'s str>, Error> {
-    let running = running_owners(schema, options)?;
-    let mut owners: Vec<&str> = running
-        .roles
+    let RunningOwners { roles, views, superuser } = running_owners(schema, options)?;
+    let mut owners: Vec<&str> = roles
         .into_iter()
-        .filter(|owner| exempts(table, owner, schema))
+        .filter(|owner| {
+            exempts(table, owner, schema)
+                || views.iter().any(|viewing| viewing.name() == owner.name())
+        })
         .map(RoleLike::name)
         .collect();
-    if running.superuser {
+    if superuser {
         owners.push(KEY_ACTION_OWNER);
     }
     owners.sort_unstable();
@@ -704,14 +714,16 @@ pub(crate) fn run_as_owner(
     run_as(
         owner,
         statements,
-        &|table: &CreateTable| binding_refusal(function, table, owner),
+        &|table: &CreateTable| Some(binding_refusal(function, table, owner)),
         schema,
         options,
     )
 }
 
 /// Rewrites translated `statements` that run as `owner`, as
-/// [`run_as_owner`] does for a definer body.
+/// [`run_as_owner`] does for a definer body. A table whose policies bind
+/// `owner` and for which `refusal` answers `None` is one the statements hold
+/// to those policies themselves, so they read and write its backing table.
 ///
 /// # Errors
 ///
@@ -719,7 +731,7 @@ pub(crate) fn run_as_owner(
 pub(crate) fn run_as(
     owner: &Role,
     statements: Vec<Statement>,
-    refusal: &dyn Fn(&CreateTable) -> String,
+    refusal: &dyn Fn(&CreateTable) -> Option<String>,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -737,7 +749,7 @@ pub(crate) fn run_as(
 fn backed(
     owner: &Role,
     mut statements: Vec<Statement>,
-    refusal: &dyn Fn(&CreateTable) -> String,
+    refusal: &dyn Fn(&CreateTable) -> Option<String>,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<(Vec<Statement>, bool), Error> {
@@ -818,6 +830,7 @@ pub(crate) fn run_as_firing_owner(
             return Ok(vec![raised]);
         }
     }
+    let refusal = |table: &CreateTable| Some(refusal(table));
     let (statements, guarded) = backed(owner, statements, &refusal, schema, options)?;
     Ok(framed(owner, statements, guarded, Some(guard)))
 }
@@ -894,7 +907,7 @@ pub(crate) fn backing_name(
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<ObjectName>, Error> {
-    let refusal = |table: &CreateTable| binding_refusal(function, table, owner);
+    let refusal = |table: &CreateTable| Some(binding_refusal(function, table, owner));
     backing_or_refusal(owner, name, &refusal, schema, options)
 }
 
@@ -908,7 +921,7 @@ pub(crate) fn invoked_backing_name(
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<ObjectName>, Error> {
     let refusal = |table: &CreateTable| {
-        format!(
+        Some(format!(
             "function '{}' runs as '{}', the owner the code calling it runs as, and reads or \
              writes table '{}' as that role, whom the table's row-level security policies bind. \
              The translation cannot apply another role's policies, only the caller's or none. \
@@ -916,22 +929,25 @@ pub(crate) fn invoked_backing_name(
             function.name,
             owner.name(),
             table.table_name()
-        )
+        ))
     };
     backing_or_refusal(owner, name, &refusal, schema, options)
 }
 
 /// As [`backing_name`], refusing with `refusal` of a table whose policies
-/// bind `owner`.
+/// bind `owner`, and reading and writing the backing table of one for which
+/// it answers `None`.
 fn backing_or_refusal(
     owner: &Role,
     name: &ObjectName,
-    refusal: &dyn Fn(&CreateTable) -> String,
+    refusal: &dyn Fn(&CreateTable) -> Option<String>,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<ObjectName>, Error> {
-    if let Some(table) = binding_table(owner, name, schema, options)? {
-        return Err(Error::forward_refusal(refusal(table)));
+    if let Some(table) = binding_table(owner, name, schema, options)?
+        && let Some(refusal) = refusal(table)
+    {
+        return Err(Error::forward_refusal(refusal));
     }
     let Some(table) = resolve_translation_table(schema, name)? else {
         return Ok(None);
