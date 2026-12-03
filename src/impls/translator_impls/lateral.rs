@@ -29,6 +29,7 @@ use sqlparser::ast::{
 use crate::no_std::prelude::*;
 use crate::{
     impls::{
+        expr_helpers::nested,
         object_name::{last_ident, resolve_translation_table},
         query_builder::{from_relation, make_query, make_simple_select},
         replay, session_variable,
@@ -724,19 +725,5 @@ impl VisitorMut for Replace<'_, '_> {
             *expr = nested(self.substitution.values[position].clone());
         }
         ControlFlow::Continue(())
-    }
-}
-
-/// `expr` in parentheses unless it is atomic, so it keeps its grouping where
-/// it lands.
-fn nested(expr: Expr) -> Expr {
-    match expr {
-        Expr::Identifier(_)
-        | Expr::CompoundIdentifier(_)
-        | Expr::Value(_)
-        | Expr::Nested(_)
-        | Expr::Function(_)
-        | Expr::Subquery(_) => expr,
-        other => Expr::Nested(Box::new(other)),
     }
 }
