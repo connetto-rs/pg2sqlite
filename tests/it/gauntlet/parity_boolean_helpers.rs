@@ -2,22 +2,37 @@
 //! bodies read tables: a recursive walk up a resource tree over two edge
 //! tables, an `OR` of two `EXISTS` over those tables calling the walk, a
 //! `STRICT` read answering `NULL` for a `NULL` argument, a helper answering
-//! an array a policy compares under `= ANY`, and an invoker helper reading
-//! no relation whose body calls the walk. The tree holds an unarchived
-//! chain, an archived root, an archived middle, an ownable under an archived
-//! project, and two cycles, one of them archived. The caller's own policies
-//! hide every edge, which the helpers' owner reads past. Both engines read
-//! under `USING` and take writes under `WITH CHECK`, each helper called
-//! positive and under `NOT`.
+//! an array a policy compares under `= ANY`, an invoker helper reading no
+//! relation whose body calls the walk, `SECURITY DEFINER` helpers reading no
+//! relation whose bodies call, as their owner, an invoker helper reading
+//! tables, a definer helper in a schema only the owner reaches, passed what a
+//! setting of the caller's session holds, and the invoker helper calling the
+//! walk, and a definer helper reading tables that calls that invoker helper
+//! reading tables. The tree holds an unarchived chain, an archived root, an
+//! archived middle, an ownable under an archived project, and two cycles, one
+//! of them archived. The caller's own policies hide every edge, which the
+//! helpers' owner reads past. Both engines read under `USING` and take writes
+//! under `WITH CHECK`, each helper called positive and under `NOT`.
 
-use core::str::FromStr;
+use core::{cell::RefCell, str::FromStr};
 
-use diesel::{data_types::PgTimestamp, pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use diesel::{
+    data_types::PgTimestamp,
+    pg::PgConnection,
+    prelude::*,
+    sql_types::{Bool, Nullable, Text},
+    sqlite::SqliteConnection,
+};
+use pg2sqlite::prelude::{
+    ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
+};
 use rosetta_uuid::Uuid;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{deployment::deployment, postgres as postgres_harness};
+use crate::helpers::{
+    deployment::{deployment, scalar},
+    postgres as postgres_harness,
+};
 
 /// The owner the helpers run as, exempt from the policies they read past.
 const OWNER: &str = "CREATE ROLE app; CREATE ROLE archive_owner NOLOGIN BYPASSRLS;";
@@ -97,15 +112,70 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   )
 $$;
 
+CREATE SCHEMA authz_private;
+
+CREATE FUNCTION authz_private.has_archived_parent(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SET search_path = '' AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.resource_parents edge
+    JOIN public.resources parent ON parent.id = edge.parent_id
+    WHERE edge.id = resource AND parent.archived_at IS NOT NULL
+  )
+$$;
+
+CREATE FUNCTION authz.archive_scope() RETURNS TEXT
+LANGUAGE sql STABLE SET search_path = '' AS $$
+  SELECT NULLIF(current_setting('app.archive_scope', true), '')
+$$;
+
+CREATE FUNCTION authz_private.is_archived(resource UUID, scope TEXT) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT scope IS NULL AND EXISTS (
+    SELECT 1 FROM public.resources r WHERE r.id = resource AND r.archived_at IS NOT NULL
+  )
+$$;
+
+CREATE FUNCTION authz.has_archived_parent(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT authz_private.has_archived_parent(resource)
+$$;
+
+CREATE FUNCTION authz.is_archived_privately(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT authz_private.is_archived(resource, authz.archive_scope())
+$$;
+
+CREATE FUNCTION authz.is_kept(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT authz.is_live(resource)
+$$;
+
+CREATE FUNCTION authz.is_under_archived_parent(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.resources r
+    WHERE r.id = resource AND authz_private.has_archived_parent(r.id)
+  )
+$$;
+
 ALTER FUNCTION authz.is_archived(UUID) OWNER TO archive_owner;
 ALTER FUNCTION authz.has_archived_ancestor(UUID) OWNER TO archive_owner;
 ALTER FUNCTION authz.is_unarchived(UUID) OWNER TO archive_owner;
 ALTER FUNCTION authz.archived_ids() OWNER TO archive_owner;
 ALTER FUNCTION authz.archived_by_query_name(UUID) OWNER TO archive_owner;
 ALTER FUNCTION authz.archived_by_alias(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz.has_archived_parent(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz.is_archived_privately(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz.is_kept(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz.is_under_archived_parent(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz_private.has_archived_parent(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz_private.is_archived(UUID, TEXT) OWNER TO archive_owner;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz_private FROM PUBLIC;
 GRANT USAGE ON SCHEMA authz TO app, archive_owner;
+GRANT USAGE ON SCHEMA authz_private TO archive_owner;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app, archive_owner;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz_private TO archive_owner;
 GRANT SELECT ON resources, resource_parents, ownables TO archive_owner;
 GRANT SELECT ON resources, resource_parents TO app;
 GRANT SELECT, INSERT ON ownables TO app;
@@ -117,7 +187,7 @@ CREATE POLICY ownables_read ON ownables FOR SELECT TO app USING (false);
 /// answers `NULL` for the `NULL` argument, where its body would answer true,
 /// and a body may name a relation as the translation names the arguments it
 /// reads.
-const READS: [&str; 10] = [
+const READS: [&str; 16] = [
     "NOT authz.is_archived(id)",
     "authz.is_archived(id)",
     "NOT authz.has_archived_ancestor(id)",
@@ -128,13 +198,21 @@ const READS: [&str; 10] = [
     "authz.is_live(id)",
     "authz.archived_by_query_name(id)",
     "authz.archived_by_alias(id)",
+    "authz.has_archived_parent(id)",
+    "NOT authz.has_archived_parent(id)",
+    "authz.is_archived_privately(id)",
+    "NOT authz.is_archived_privately(id)",
+    "authz.is_kept(id)",
+    "authz.is_under_archived_parent(id)",
 ];
 
 /// The predicates an insert policy over `ownables` holds.
-const WRITES: [&str; 4] = [
+const WRITES: [&str; 6] = [
     "NOT authz.is_archived(project_id)",
     "authz.is_archived(project_id)",
     "NOT authz.has_archived_ancestor(project_id) AND NOT authz.is_archived(id)",
+    "authz.has_archived_parent(project_id)",
+    "NOT authz.has_archived_parent(project_id)",
     "authz.has_archived_ancestor(project_id)",
 ];
 
@@ -269,7 +347,11 @@ fn options() -> Pg2SqliteOptions {
         .with_rls_audit_table_name("rls_audit")
         .with_uuid_representation(UuidRepresentation::Text)
         .with_array_representation(ArrayRepresentation::Json)
-        .with_deployment(deployment(["app"], []))
+        .with_deployment(deployment(["app"], [scalar("app.archive_scope", "text")]))
+        .with_session_variable(SessionVariableMapping::new(
+            "app.archive_scope",
+            "app_archive_scope",
+        ))
         .with_acting_role("app")
 }
 
@@ -293,6 +375,10 @@ fn sqlite(policy: &str) -> SqliteConnection {
         .unwrap_or_else(|error| panic!("pg2sqlite refused {policy}: {error}"));
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
+    app_archive_scope_utils::register_impl(&mut connection, || {
+        SCOPE.with(|scope| scope.borrow().clone())
+    })
+    .expect("register app_archive_scope");
     let translated = translated.into_vec();
     apply_with_seed(&mut connection, &translated, |connection| {
         seed!(
@@ -308,39 +394,77 @@ fn sqlite(policy: &str) -> SqliteConnection {
     connection
 }
 
+#[declare_sql_function]
+extern "SQL" {
+    /// The replica's stand-in for `current_setting('app.archive_scope', true)`.
+    fn app_archive_scope() -> Nullable<Text>;
+
+    /// PostgreSQL's `set_config`, which sets a setting for the session where
+    /// `is_local` is false.
+    fn set_config(name: Text, value: Text, is_local: Bool) -> Text;
+}
+
+thread_local! {
+    static SCOPE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The resources `source` keeps, then those `replica` keeps.
+fn kept(source: &mut PgConnection, replica: &mut SqliteConnection) -> (Vec<String>, Vec<String>) {
+    let expected = {
+        use schema::source::resources;
+        resources::table
+            .select(resources::id)
+            .order(resources::id)
+            .load::<Uuid>(source)
+            .expect("read resources on PostgreSQL")
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect()
+    };
+    let kept = {
+        use schema::replica::resources;
+        resources::table
+            .select(resources::id)
+            .order(resources::id)
+            .load(replica)
+            .expect("read resources on SQLite")
+    };
+    (expected, kept)
+}
+
 #[test]
 fn every_read_policy_keeps_the_resources_postgresql_keeps() {
     for predicate in READS {
         let policy = format!(
             "CREATE POLICY resources_read ON resources FOR SELECT TO app USING ({predicate});"
         );
-        let mut source = postgres(&policy);
-        let mut replica = sqlite(&policy);
-        let expected: Vec<String> = {
-            use schema::source::resources;
-            resources::table
-                .select(resources::id)
-                .order(resources::id)
-                .load::<Uuid>(&mut source)
-                .expect("read resources on PostgreSQL")
-                .into_iter()
-                .map(|id| id.to_string())
-                .collect()
-        };
-        let kept: Vec<String> = {
-            use schema::replica::resources;
-            resources::table
-                .select(resources::id)
-                .order(resources::id)
-                .load(&mut replica)
-                .expect("read resources on SQLite")
-        };
+        let (expected, kept) = kept(&mut postgres(&policy), &mut sqlite(&policy));
         assert_eq!(kept, expected, "{predicate}");
         assert!(
             !expected.is_empty() && expected.len() < RESOURCES.len(),
             "{predicate} keeps every resource or none, which measures nothing"
         );
     }
+}
+
+/// A definer helper passes what a setting of the caller's session holds to
+/// the helper it calls as its owner.
+#[test]
+fn a_setting_a_definer_helper_passes_on_is_the_callers() {
+    let policy = "CREATE POLICY resources_read ON resources FOR SELECT TO app USING (NOT \
+                  authz.is_archived_privately(id));";
+    let mut source = postgres(policy);
+    let mut replica = sqlite(policy);
+    SCOPE.with(|scope| *scope.borrow_mut() = None);
+    let (unset, kept_unset) = kept(&mut source, &mut replica);
+    assert_eq!(kept_unset, unset, "app.archive_scope unset");
+    diesel::select(set_config("app.archive_scope", "elsewhere", false))
+        .execute(&mut source)
+        .expect("set app.archive_scope");
+    SCOPE.with(|scope| *scope.borrow_mut() = Some("elsewhere".to_owned()));
+    let (set, kept_set) = kept(&mut source, &mut replica);
+    assert_eq!(kept_set, set, "app.archive_scope set");
+    assert_ne!(set, unset, "the setting changes no resource kept, which measures nothing");
 }
 
 #[test]

@@ -20,8 +20,10 @@
 //! under the function's own `search_path`, its own calls to other helpers
 //! expand under the role it runs as, the owner for `SECURITY DEFINER`, and
 //! every call checks that role's `EXECUTE` on the function and `USAGE` on its
-//! schema. A call whose equivalence the inliner cannot establish is refused
-//! with the function's name and the reason.
+//! schema. A `SECURITY DEFINER` body reading no relation whose calls reach a
+//! body reading relations is read as a body reading relations, so those calls
+//! translate as its owner. A call whose equivalence the inliner cannot
+//! establish is refused with the function's name and the reason.
 
 use alloc::borrow::Cow;
 use core::{convert::Infallible, ops::ControlFlow};
@@ -70,7 +72,7 @@ use crate::{
         },
         replay::is_replayable,
         session_variable::{self, SessionRead},
-        translator_impls::definer::backing_name,
+        translator_impls::definer::{backing_name, invoked_backing_name},
     },
     options::{InlinedBody, TranslationContext},
     traits::{TranslatorWithContext, schema::lookup_target},
@@ -184,7 +186,8 @@ pub(crate) fn inlined_call<'s>(
     let helper = declared_helper(&call.name, schema, options)?;
     let Some(helper) = helper.filter(|helper| written_in_sql(helper)) else { return Ok(None) };
     let caller = calling_role(schema, options)?;
-    let mut inliner = Inliner { schema, options, expanding: Vec::new(), keep_sets: false };
+    let mut inliner =
+        Inliner { schema, options, expanding: Vec::new(), keep_sets: false, left_reading: false };
     match inliner.call(call, helper, caller)? {
         Expansion::Expression(expression) => Ok(Some(Inlined::Postgres(expression))),
         Expansion::Rows(rows) => {
@@ -228,7 +231,8 @@ pub(crate) fn inlined_rows<'s>(
     }
     let columns = columns.iter().cloned().zip(returned_row_types(name, helper, schema)?).collect();
     let caller = calling_role(schema, options)?;
-    let mut inliner = Inliner { schema, options, expanding: Vec::new(), keep_sets: false };
+    let mut inliner =
+        Inliner { schema, options, expanding: Vec::new(), keep_sets: false, left_reading: false };
     let rows = inliner.set(name, arguments, helper, caller, columns)?;
     rows.translate(is_called_in_from(helper), schema, options, emit).map(Some)
 }
@@ -300,7 +304,8 @@ pub(crate) fn inlined_calls<'s>(
     options: &TranslationContext<'s>,
 ) -> Result<Expr, Error> {
     let caller = calling_role(schema, options)?;
-    let mut inliner = Inliner { schema, options, expanding: Vec::new(), keep_sets: true };
+    let mut inliner =
+        Inliner { schema, options, expanding: Vec::new(), keep_sets: true, left_reading: false };
     let mut expr = expr.clone();
     inliner.expand(&mut expr, caller)?;
     Ok(expr)
@@ -327,6 +332,9 @@ struct Inliner<'s, 'o> {
     /// Leaves a call to a function returning a set as written, and writes a
     /// body reading relations as the PostgreSQL query it runs.
     keep_sets: bool,
+    /// Whether the expansion left a call to a function whose body reads
+    /// relations as written, for the translation to reach.
+    left_reading: bool,
 }
 
 /// What a call expands to.
@@ -387,6 +395,10 @@ impl<'s> Inliner<'s, '_> {
         check_groups_no_rows(name, &body, self.schema)?;
         self.check_immutable(helper, &body)?;
         self.qualify_calls(name, helper, &mut body)?;
+        // The query a `SECURITY DEFINER` body runs, read as a body reading
+        // relations where its expansion leaves such a call as written.
+        let query = (helper.security_mode() == FunctionSecurity::Definer)
+            .then(|| Box::new(select_of(body.clone())));
         body = arguments.null_on_null(helper, body, Bound::reference);
         body = cast_to(body, returned);
         let parameters = Parameters::of_expression(&body, helper, self.schema, arguments.len())?;
@@ -394,10 +406,18 @@ impl<'s> Inliner<'s, '_> {
         arguments.bind(name, &mut body, &parameters, self.options)?;
 
         let runs_as = self.runs_as(name, helper, caller)?;
+        let left_before = core::mem::take(&mut self.left_reading);
         self.expanding.push(helper);
         let expanded = self.expand(&mut body, runs_as);
         self.expanding.pop();
         expanded?;
+        if let Some(query) = query.filter(|_| self.left_reading) {
+            self.left_reading = left_before;
+            return self
+                .rows(name, helper, caller, &arguments, query, Answer::Value(returned))
+                .map(Expansion::Rows);
+        }
+        self.left_reading |= left_before;
         // `cast_to` left the body a `CAST(... AS ...)`, one operand of
         // whatever surrounds the call.
         Ok(Expansion::Expression(body))
@@ -674,9 +694,12 @@ impl<'s> Inliner<'s, '_> {
                 ));
             }
         }
+        // An invoker body runs as its caller, which reads past the acting
+        // role's grants where the call is translated in a body running as its
+        // owner.
         let owner = match helper.security_mode() {
             FunctionSecurity::Definer => Some(owner(name, helper, self.schema)?),
-            FunctionSecurity::Invoker => None,
+            FunctionSecurity::Invoker => self.options.running_as(),
         };
         let reader = owner.or(caller);
         if let Some(reader) = reader {
@@ -777,33 +800,18 @@ impl<'s> Inliner<'s, '_> {
     /// A body reading relations is the PostgreSQL query it runs where the
     /// expression is only checked. Where the expression is translated, the
     /// call stays as written for the translation to reach, which translates
-    /// it as the role translating the expression, so a call in the body of a
-    /// `SECURITY DEFINER` function, which runs as another role, is refused.
-    fn place(&self, name: &ObjectName, expansion: Expansion<'s>) -> Result<Option<Expr>, Error> {
+    /// it as the role translating the expression, and is recorded in
+    /// `left_reading` for [`Self::call`] to read the `SECURITY DEFINER` body
+    /// holding it as a body reading relations, translated as its owner.
+    fn place(&mut self, expansion: Expansion<'s>) -> Option<Expr> {
         match expansion {
-            Expansion::Expression(expanded) => Ok(Some(expanded)),
+            Expansion::Expression(expanded) => Some(expanded),
             Expansion::Rows(rows) if self.keep_sets => {
-                Ok(Some(Expr::Subquery(Box::new(rows.into_query(false)))))
+                Some(Expr::Subquery(Box::new(rows.into_query(false))))
             }
             Expansion::Rows(_) => {
-                match self
-                    .expanding
-                    .iter()
-                    .find(|function| function.security_mode() == FunctionSecurity::Definer)
-                {
-                    Some(definer) => {
-                        Err(refusal(
-                            name,
-                            &format!(
-                                "reads relations and is called in the body of {}, which reads \
-                                 none and runs as its owner, and only a call translated as the \
-                                 role translating the caller reads relations",
-                                definer.name
-                            ),
-                        ))
-                    }
-                    None => Ok(None),
-                }
+                self.left_reading = true;
+                None
             }
         }
     }
@@ -823,8 +831,7 @@ impl<'s> Inliner<'s, '_> {
                             Ok(None)
                         }
                         Some(helper) => {
-                            self.call(call, helper, role)
-                                .and_then(|expansion| self.place(&call.name, expansion))
+                            self.call(call, helper, role).map(|expansion| self.place(expansion))
                         }
                         None => Ok(None),
                     }
@@ -1252,7 +1259,9 @@ enum Answered<'s> {
 /// arguments.
 struct RowsCall<'s> {
     helper: &'s CreateFunction,
-    /// The role a `SECURITY DEFINER` body runs as.
+    /// The role the body runs as where that is not the acting role, a
+    /// `SECURITY DEFINER` function's owner, or for an invoker one the owner
+    /// the code calling it runs as.
     owner: Option<&'s Role>,
     /// The `WITH` query holding the arguments.
     relation: Ident,
@@ -1370,8 +1379,8 @@ impl RowsCall<'_> {
     /// calls a function it does not inline, and with the body written in
     /// place of the call otherwise.
     ///
-    /// The body translates as the role it runs as, a `SECURITY DEFINER` one
-    /// reading the backing table of each table it names, and the arguments
+    /// The body translates as the role it runs as, one other than the acting
+    /// role reading the backing table of each table it names, and the arguments
     /// translate where the call stands. A called body reads the arguments as
     /// the parameters `?1..?n` and runs as a statement of its own, so a body
     /// reading the table the enclosing `INSERT` writes is written in place,
@@ -1380,10 +1389,10 @@ impl RowsCall<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses a body or arguments that do not translate, a definer body
-    /// naming a table whose policies bind its owner, and an argument that may
-    /// answer differently on each evaluation passed to a body written in
-    /// place.
+    /// Refuses a body or arguments that do not translate, a body running as
+    /// a role other than the acting one naming a table whose policies bind
+    /// that role, and an argument that may answer differently on each
+    /// evaluation passed to a body written in place.
     fn translate(
         self,
         called: bool,
@@ -1734,7 +1743,13 @@ fn read_backing_tables(
         }
     }
     let flow = walk_relations_mut(translated, |relation| {
-        match backing_name(helper, owner, relation, schema, options) {
+        let backing = match helper.security_mode() {
+            FunctionSecurity::Definer => backing_name(helper, owner, relation, schema, options),
+            FunctionSecurity::Invoker => {
+                invoked_backing_name(helper, owner, relation, schema, options)
+            }
+        };
+        match backing {
             Ok(Some(backing)) => {
                 *relation = backing;
                 ControlFlow::Continue(())

@@ -898,6 +898,29 @@ pub(crate) fn backing_name(
     backing_or_refusal(owner, name, &refusal, schema, options)
 }
 
+/// [`backing_name`] for a `SECURITY INVOKER` `function` called where the
+/// code calling it runs as `owner`, which its body then runs as.
+pub(crate) fn invoked_backing_name(
+    function: &CreateFunction,
+    owner: &Role,
+    name: &ObjectName,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<Option<ObjectName>, Error> {
+    let refusal = |table: &CreateTable| {
+        format!(
+            "function '{}' runs as '{}', the owner the code calling it runs as, and reads or \
+             writes table '{}' as that role, whom the table's row-level security policies bind. \
+             The translation cannot apply another role's policies, only the caller's or none. \
+             Make the owner the table's owner or a BYPASSRLS role.",
+            function.name,
+            owner.name(),
+            table.table_name()
+        )
+    };
+    backing_or_refusal(owner, name, &refusal, schema, options)
+}
+
 /// As [`backing_name`], refusing with `refusal` of a table whose policies
 /// bind `owner`.
 fn backing_or_refusal(
