@@ -664,16 +664,6 @@ fn referenced_side(
     let parent_backed =
         hides || names_table_with_backing(schema, &key.constraint.foreign_table, options)?;
     let parts = Parts::of(key, written, written, parent_backed, options, rename)?;
-    let refusal = |sqlstate, setting| {
-        format!(
-            "{}update or delete on table \"{}\" violates {setting}foreign key constraint \"{}\" on \
-             table \"{}\"",
-            message_prefix(sqlstate),
-            names.parent,
-            key.name,
-            names.child,
-        )
-    };
     let mut statements = Vec::new();
     let mut queued = Vec::new();
     for (event, action) in key.actions() {
@@ -682,42 +672,28 @@ fn referenced_side(
         {
             continue;
         }
-        let body = match action {
-            ReferentialAction::NoAction => {
-                parts.refusal(&refusal(sqlstate::pg::FOREIGN_KEY_VIOLATION, ""), true)
+        let (body, refused) = match action {
+            ReferentialAction::NoAction | ReferentialAction::Restrict => {
+                (
+                    raise(&refusal_message(key, &names, event, action, options)?),
+                    Some(parts.refused(action == ReferentialAction::NoAction)),
+                )
             }
-            ReferentialAction::Restrict => {
-                let message = match options.get_postgres_major() {
-                    Some(major) if major >= 18 => {
-                        refusal(sqlstate::pg::RESTRICT_VIOLATION, "RESTRICT setting of ")
-                    }
-                    Some(_) => refusal(sqlstate::pg::FOREIGN_KEY_VIOLATION, ""),
-                    None => {
-                        return Err(Error::forward_refusal(format!(
-                            "the foreign key {} of {} is ON {} RESTRICT into rows a policy may \
-                             hide from the acting role, so the replica refuses its writes as \
-                             the server does, and PostgreSQL 18 refuses them as \
-                             restrict_violation (23001) where earlier majors refuse them as \
-                             foreign_key_violation (23503). Name the server's major with \
-                             with_postgres_major.",
-                            key.name,
-                            names.child,
-                            event.keyword(),
-                        )));
-                    }
-                };
-                parts.refusal(&message, false)
-            }
-            ReferentialAction::Cascade => parts.cascade(event),
+            ReferentialAction::Cascade => (parts.cascade(event), None),
             ReferentialAction::SetNull => {
-                parts.assign(&vec!["NULL".to_string(); parts.columns.len()])
+                (parts.assign(&vec!["NULL".to_string(); parts.columns.len()]), None)
             }
             ReferentialAction::SetDefault => {
                 let defaults = parts.defaults(key.table, written, options, emit)?;
-                parts.assign(&defaults)
+                (parts.assign(&defaults), None)
             }
         };
-        let mut firing = parts.event(event, &body, hides, options)?;
+        // A queued check tests its condition when the commit drains it.
+        let (body, when) = match refused {
+            Some(condition) if key.queues(action) => (format!("{body} WHERE {condition}"), None),
+            refused => (body, refused),
+        };
+        let mut firing = parts.event(event, &body, when, hides, options)?;
         if past_guards && writes_rows(action) {
             firing.body = definer::as_key_action(firing.body);
         }
@@ -740,6 +716,50 @@ fn referenced_side(
         statements.extend(deferred_constraint::queued(&plain_name(&names.base), queued)?);
     }
     Ok(statements)
+}
+
+/// The message refusing `event` under the `NO ACTION` or `RESTRICT` `action`
+/// of `key`, as the server's major words it.
+///
+/// # Errors
+///
+/// Returns [`Error::TranslationRefusal`] for a `RESTRICT` key when `options`
+/// names no server major, since PostgreSQL 18 and earlier majors refuse it
+/// with different SQLSTATEs.
+fn refusal_message(
+    key: &Key<'_>,
+    names: &Names,
+    event: Event,
+    action: ReferentialAction,
+    options: &TranslationContext<'_>,
+) -> Result<String, Error> {
+    let refusal = |sqlstate, setting| {
+        format!(
+            "{}update or delete on table \"{}\" violates {setting}foreign key constraint \"{}\" on \
+             table \"{}\"",
+            message_prefix(sqlstate),
+            names.parent,
+            key.name,
+            names.child,
+        )
+    };
+    match (action, options.get_postgres_major()) {
+        (ReferentialAction::Restrict, Some(major)) if major >= 18 => {
+            Ok(refusal(sqlstate::pg::RESTRICT_VIOLATION, "RESTRICT setting of "))
+        }
+        (ReferentialAction::Restrict, None) => {
+            Err(Error::forward_refusal(format!(
+                "the foreign key {} of {} is ON {} RESTRICT into rows a policy may hide from the \
+             acting role, so the replica refuses its writes as the server does, and PostgreSQL \
+             18 refuses them as restrict_violation (23001) where earlier majors refuse them as \
+             foreign_key_violation (23503). Name the server's major with with_postgres_major.",
+                key.name,
+                names.child,
+                event.keyword(),
+            )))
+        }
+        _ => Ok(refusal(sqlstate::pg::FOREIGN_KEY_VIOLATION, "")),
+    }
 }
 
 /// One node of the walk over the actions writing rows: an event on a table,
@@ -1078,12 +1098,12 @@ impl Parts {
             .join(" AND ")
     }
 
-    /// `RAISE`s `message` while a referencing row remains, and, `again`, no
-    /// referenced row holds the key once more.
-    fn refusal(&self, message: &str, again: bool) -> String {
+    /// Whether a referencing row remains, and, `again`, no referenced row
+    /// holds the key once more.
+    fn refused(&self, again: bool) -> String {
         let remaining =
             format!("EXISTS (SELECT 1 FROM {} WHERE {})", self.referencing, self.referencing_old());
-        let condition = if again {
+        if again {
             let held = self
                 .referenced_columns
                 .iter()
@@ -1093,8 +1113,7 @@ impl Parts {
             format!("{remaining} AND NOT EXISTS (SELECT 1 FROM {} WHERE {held})", self.referenced)
         } else {
             remaining
-        };
-        format!("SELECT RAISE(ABORT, {}) WHERE {condition};", string_literal(message))
+        }
     }
 
     /// Deletes the referencing rows, every descendant when they sit in the
@@ -1190,13 +1209,15 @@ impl Parts {
         Ok(defaults)
     }
 
-    /// The firing of `event` on the referenced table running `body`, for an
-    /// update only when it moves the key, and, `delivered_skips`, only for a
-    /// write the delivery function does not mark as the server's.
+    /// The firing of `event` on the referenced table running `body` when
+    /// `when` holds, for an update only when it moves the key, and,
+    /// `delivered_skips`, only for a write the delivery function does not mark
+    /// as the server's.
     fn event(
         &self,
         event: Event,
         body: &str,
+        when: Option<String>,
         delivered_skips: bool,
         options: &TranslationContext<'_>,
     ) -> Result<QueuedEvent, Error> {
@@ -1219,6 +1240,7 @@ impl Parts {
                 TriggerEvent::Update(self.referenced_columns.clone())
             }
         };
+        conditions.extend(when);
         let condition = if conditions.is_empty() {
             None
         } else {
@@ -1256,6 +1278,11 @@ fn quoted_name(name: &ObjectName) -> String {
 
 fn plain_name(name: &str) -> ObjectName {
     ObjectName::from(vec![quoted_ident(name)])
+}
+
+/// The statement `RAISE`ing `message`.
+fn raise(message: &str) -> String {
+    format!("SELECT RAISE(ABORT, {})", string_literal(message))
 }
 
 /// `text` as a SQL string literal.

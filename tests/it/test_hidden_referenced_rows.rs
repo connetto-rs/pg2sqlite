@@ -181,6 +181,41 @@ fn rekeying_a_referenced_row_is_refused_while_a_referencing_row_remains() {
 }
 
 #[test]
+fn a_refusal_tests_its_condition_in_the_trigger_when_clause() {
+    for (key, major) in [
+        ("REFERENCES users (id)", None),
+        ("REFERENCES users (id) ON DELETE RESTRICT ON UPDATE RESTRICT", Some(18)),
+    ] {
+        let options = major.map_or_else(options, |major| options().with_postgres_major(major));
+        let triggers: Vec<String> = Pg2Sqlite::default()
+            .sql(&script(key))
+            .expect("parse")
+            .translate_to_sql(&options)
+            .expect("translate")
+            .into_vec()
+            .into_iter()
+            .filter(|statement| {
+                statement.starts_with(
+                    "CREATE TRIGGER memberships_memberships_user_id_fkey_pg2sqlite_key_",
+                )
+            })
+            .collect();
+        assert_eq!(triggers.len(), 2, "{key}: {triggers:#?}");
+        for trigger in triggers {
+            let (head, body) = trigger.split_once(" BEGIN ").expect("a trigger body");
+            assert!(
+                head.contains("EXISTS (SELECT 1 FROM memberships WHERE user_id = OLD.id)"),
+                "{trigger}"
+            );
+            assert!(
+                body.starts_with("SELECT RAISE(ABORT, '") && !body.contains(" WHERE "),
+                "{trigger}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_restrict_key_is_refused_without_the_server_major() {
     for key in
         ["REFERENCES users (id) ON DELETE RESTRICT", "REFERENCES users (id) ON UPDATE RESTRICT"]
