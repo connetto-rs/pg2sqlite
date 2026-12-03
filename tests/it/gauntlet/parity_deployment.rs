@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, RegexFunctions, SessionVariableMapping};
 use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
 
@@ -190,6 +190,7 @@ fn postgres(predicate: &str, acting: &str) -> PgConnection {
 
 fn options(acting: &str) -> Pg2SqliteOptions {
     jsonb_functions::with_functions(Pg2SqliteOptions::default())
+        .with_regex_functions(RegexFunctions::new("pg_regex_match"))
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment())
         .with_acting_role(acting)
@@ -213,6 +214,9 @@ fn sqlite(predicate: &str, acting: &str) -> SqliteConnection {
         .expect("register app_team_ids");
     jwt_claims_utils::register_impl(&mut connection, current_value).expect("register jwt_claims");
     jsonb_functions::register(&mut connection);
+    RegexFunctions::new("pg_regex_match")
+        .register(&mut connection)
+        .expect("register the regex functions");
     apply_with_seed(&mut connection, &translated.into_vec(), |connection| {
         seed!(connection, docs_rls);
     });
@@ -351,6 +355,29 @@ fn a_set_split_on_a_longer_delimiter_shows_the_same_rows() {
         "app.owners",
         &[None, Some("alice~~bob"), Some("~"), Some("alice~~"), Some("carol~~~alice"), Some("")],
         &[&[], &["d1", "d2"], &[], &["d1"], &["d4"], &[]],
+    );
+}
+
+/// A set joined by a delimiter is one text on the server, so a policy checking
+/// that text's format before testing membership reads what the replica's
+/// function answers. A trailing delimiter leaves `alice` an element but fails
+/// the format.
+#[test]
+fn a_delimited_set_read_as_its_joined_text_shows_the_same_rows() {
+    let setting = "current_setting('app.owners', true)";
+    assert_setting_parity(
+        &format!(
+            "{setting} ~ '^[a-z]+(~~[a-z]+)*$' AND owner = ANY (string_to_array({setting}, '~~'))"
+        ),
+        "app.owners",
+        &[None, Some("alice"), Some("alice~~bob"), Some("alice~~"), Some("")],
+        &[&[], &["d1"], &["d1", "d2"], &[], &[]],
+    );
+    assert_setting_parity(
+        &format!("owner = {setting}::text"),
+        "app.owners",
+        &[None, Some("alice"), Some("alice~~bob")],
+        &[&[], &["d1"], &[]],
     );
 }
 

@@ -268,11 +268,11 @@ pub enum Error {
         declared: String,
     },
     /// Error when a statement reads a session setting that holds a set as one
-    /// value.
+    /// value other than the text of a set joined by a delimiter.
     #[error(
-        "The deployment declares {pattern} as a set {packing}, which is read only through a \
-         membership test, and this statement reads it as one value. Compare against the set, or \
-         declare the setting as one value."
+        "The deployment declares {pattern} as a set {packing}, and this statement reads it as one \
+         value. Compare against the set, read a set joined by a delimiter as its text, or declare \
+         the setting as one value."
     )]
     SessionVariableReadAsScalar {
         /// The PostgreSQL pattern that was encountered.

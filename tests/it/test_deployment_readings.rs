@@ -55,6 +55,14 @@ fn deployment() -> Deployment {
                         },
                     )
                     .expect("a non-empty path"),
+                    JsonField::new(
+                        ["scopes"],
+                        SettingValue::Set {
+                            element: DataType::Text,
+                            packing: SetPacking::Delimited(",".into()),
+                        },
+                    )
+                    .expect("a non-empty path"),
                     JsonField::new(["we\"ird"], SettingValue::Scalar(DataType::Text))
                         .expect("a non-empty path"),
                     JsonField::new(
@@ -410,15 +418,46 @@ fn a_cast_to_another_type_than_declared_is_refused() {
     );
 }
 
+/// A set joined by a delimiter is one text on the server, which the paired
+/// function answers, so the set read as one value is that text, whatever its
+/// elements are.
 #[test]
-fn a_set_read_as_one_value_is_refused() {
-    let error =
-        refusal("SELECT owner FROM t WHERE owner = current_setting('app.tags', true);", &options());
-    assert!(
-        matches!(&error, Error::SessionVariableReadAsScalar { packing, .. }
-            if packing == "joined by ','"),
-        "{error}"
-    );
+fn a_delimited_set_read_as_one_value_is_its_joined_text() {
+    for (read, call) in [
+        ("current_setting('app.tags', true)", "app_tags()"),
+        ("current_setting('app.tags', true)::text", "app_tags()"),
+        ("current_setting('app.teams', true)", "app_teams()"),
+    ] {
+        let translated =
+            translate(&format!("SELECT owner FROM t WHERE owner = {read};"), &options())
+                .expect("translates");
+        assert!(translated.ends_with(&format!("WHERE owner = {call}")), "{read}: {translated}");
+    }
+}
+
+#[test]
+fn a_set_read_as_one_value_other_than_its_joined_text_is_refused() {
+    for (query, packing) in [
+        (
+            "SELECT id FROM t WHERE team = current_setting('app.teams', true)::integer;",
+            "joined by ','",
+        ),
+        (
+            "SELECT id FROM t WHERE id = current_setting('app.ids', true)::uuid;",
+            "packed as a JSON array",
+        ),
+        (
+            "SELECT id FROM t WHERE owner = current_setting('app.ids', true);",
+            "packed as a JSON array",
+        ),
+    ] {
+        let error = refusal(query, &options());
+        assert!(
+            matches!(&error, Error::SessionVariableReadAsScalar { packing: refused, .. }
+                if refused == packing),
+            "{query}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -602,7 +641,7 @@ fn a_field_the_deployment_does_not_declare_is_refused() {
     );
     assert!(
         matches!(&error, Error::SessionJsonFieldNotDeclared { path, declared, .. }
-            if path == "'email'" && declared == "'sub', 'app' -> 'role', 'admin', 'teams', 'we\"ird', 'act'"),
+            if path == "'email'" && declared == "'sub', 'app' -> 'role', 'admin', 'teams', 'scopes', 'we\"ird', 'act'"),
         "{error}"
     );
 }
@@ -769,14 +808,35 @@ fn a_key_with_no_sqlite_path_spelling_is_refused() {
 
 #[test]
 fn a_set_field_read_as_one_value_is_refused() {
-    let error = refusal(
-        "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims')::jsonb ->> 'teams';",
+    for (query, packing) in [
+        (
+            "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims')::jsonb ->> 'teams';",
+            "packed as a JSON array",
+        ),
+        (
+            "SELECT id FROM t WHERE team = (current_setting('request.jwt.claims')::jsonb ->> 'scopes')::integer;",
+            "joined by ','",
+        ),
+    ] {
+        let error = refusal(query, &options());
+        assert!(
+            matches!(&error, Error::SessionVariableReadAsScalar { packing: refused, .. }
+                if refused == packing),
+            "{query}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_delimited_set_field_read_as_one_value_is_its_joined_text() {
+    let translated = translate(
+        "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims')::jsonb ->> 'scopes';",
         &options(),
-    );
+    )
+    .expect("translates");
     assert!(
-        matches!(&error, Error::SessionVariableReadAsScalar { packing, .. }
-            if packing == "packed as a JSON array"),
-        "{error}"
+        translated.ends_with("WHERE owner = pg_jsonb_text(request_jwt_claims() -> '$.\"scopes\"')"),
+        "{translated}"
     );
 }
 

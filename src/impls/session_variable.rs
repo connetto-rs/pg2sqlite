@@ -272,7 +272,7 @@ pub(crate) struct Setting<'o> {
 
 /// What a setting read as one value holds.
 enum OneValue<'o> {
-    /// A value of the declared type.
+    /// A value of this type, the joined text for a set joined by a delimiter.
     Typed(&'o DataType),
     /// A JSON document with these fields.
     Document(&'o [JsonField]),
@@ -289,25 +289,13 @@ impl<'o> Setting<'o> {
         paired_call(self.mapping)
     }
 
-    /// What the setting holds read as one value, refusing a set.
-    fn one_value(self) -> Result<OneValue<'o>, Error> {
+    /// What the setting holds read as one value, `cast` being the type the
+    /// statement casts it to, refusing a set read other than as its joined
+    /// text.
+    fn one_value(self, cast: Option<&DataType>) -> Result<OneValue<'o>, Error> {
         match self.declared.content() {
-            SettingContent::Value(
-                SettingValue::Caller(declared)
-                | SettingValue::Principal { identity: declared, .. }
-                | SettingValue::Scalar(declared),
-            ) => Ok(OneValue::Typed(declared)),
-            SettingContent::Value(SettingValue::Set { packing, .. }) => {
-                Err(Error::SessionVariableReadAsScalar {
-                    pattern: self.pattern(),
-                    packing: packing_description(packing),
-                })
-            }
-            SettingContent::Value(SettingValue::RowSet { .. }) => {
-                Err(Error::SessionVariableReadAsScalar {
-                    pattern: self.pattern(),
-                    packing: ROWS_PACKING.to_string(),
-                })
+            SettingContent::Value(value) => {
+                one_value_type(&self.pattern(), value, cast).map(OneValue::Typed)
             }
             SettingContent::Json(fields) => Ok(OneValue::Document(fields)),
         }
@@ -328,6 +316,32 @@ impl<'o> Setting<'o> {
             SettingContent::Json(fields) => Err(whole_document(self, fields)),
         }
     }
+}
+
+static JOINED_TEXT: DataType = DataType::Text;
+
+/// The type `value` holds read as one value, `cast` being the type the
+/// statement casts it to: the declared type of one value, or text for a set
+/// joined by a delimiter, which the setting holds as that joined text. A set
+/// read as another type, and a set packed as JSON, is refused.
+fn one_value_type<'v>(
+    pattern: &str,
+    value: &'v SettingValue,
+    cast: Option<&DataType>,
+) -> Result<&'v DataType, Error> {
+    let packing = match value {
+        SettingValue::Caller(declared)
+        | SettingValue::Principal { identity: declared, .. }
+        | SettingValue::Scalar(declared) => return Ok(declared),
+        SettingValue::Set { packing: SetPacking::Delimited(_), .. }
+            if cast.is_none_or(|cast| same_postgres_type(cast, &JOINED_TEXT)) =>
+        {
+            return Ok(&JOINED_TEXT);
+        }
+        SettingValue::Set { packing, .. } => packing_description(packing),
+        SettingValue::RowSet { .. } => ROWS_PACKING.to_string(),
+    };
+    Err(Error::SessionVariableReadAsScalar { pattern: pattern.to_string(), packing })
 }
 
 /// The element type of `value` when it is a set whose packing `wanted`
@@ -489,7 +503,7 @@ pub(crate) fn translate_session_read(
         SessionRead::ServerSetting(name) => return server_setting(name, "").map(string_literal),
     };
     let setting = setting(name, options)?;
-    match setting.one_value()? {
+    match setting.one_value(None)? {
         OneValue::Typed(_) => Ok(setting.call()),
         OneValue::Document(fields) => Err(whole_document(setting, fields)),
     }
@@ -526,7 +540,7 @@ pub(crate) fn translate_cast(
         return Ok(None);
     };
     let setting = setting(&name, options)?;
-    match setting.one_value()? {
+    match setting.one_value(Some(data_type))? {
         OneValue::Typed(declared) if same_postgres_type(declared, data_type) => {
             Ok(Some(setting.call()))
         }
@@ -733,23 +747,7 @@ pub(crate) fn translate_json_read(
     let setting = setting(&read.name, options)?;
     let field = declared_field(setting, &read.path)?;
     let pattern = read.pattern();
-    let declared = match field.value() {
-        SettingValue::Caller(declared)
-        | SettingValue::Principal { identity: declared, .. }
-        | SettingValue::Scalar(declared) => declared,
-        SettingValue::Set { packing, .. } => {
-            return Err(Error::SessionVariableReadAsScalar {
-                pattern,
-                packing: packing_description(packing),
-            });
-        }
-        SettingValue::RowSet { .. } => {
-            return Err(Error::SessionVariableReadAsScalar {
-                pattern,
-                packing: ROWS_PACKING.to_string(),
-            });
-        }
-    };
+    let declared = one_value_type(&pattern, field.value(), cast)?;
     if !read.text {
         return Err(Error::forward_refusal(format!(
             "{pattern} answers the field as jsonb, which compares as a document rather than as \
@@ -1485,8 +1483,8 @@ pub(crate) fn reverse_pattern(setting: Setting<'_>) -> Expr {
 }
 
 /// The PostgreSQL expression a paired function stands for when read as one
-/// value: the setting cast to its declared type, or to `jsonb` for a
-/// document.
+/// value: the setting, cast to its declared type unless that is text, as a
+/// set joined by a delimiter reads, or to `jsonb` for a document.
 pub(crate) fn reverse_expression(
     mapping: &SessionVariableMapping,
     options: &Pg2SqliteOptions,
@@ -1500,7 +1498,7 @@ pub(crate) fn reverse_expression(
             kind: CastKind::DoubleColon,
         }
     };
-    Ok(match setting.one_value()? {
+    Ok(match setting.one_value(None)? {
         OneValue::Typed(DataType::Text) => reverse_pattern(setting),
         OneValue::Typed(declared) => cast(declared.clone()),
         OneValue::Document(_) => cast(DataType::JSONB),

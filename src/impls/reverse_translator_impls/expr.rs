@@ -712,9 +712,8 @@ fn restore_lowered_idiom(
 ///
 /// The search reads its text three times and its left side twice where
 /// PostgreSQL reads each once, so a volatile operand is refused. A text that
-/// is a paired function has to be declared a set of text joined by `d`, and
-/// becomes the setting directly, since the ordinary function path refuses
-/// reading a set as one value.
+/// is a paired function becomes the setting, which has to be declared a set
+/// of text joined by `d`, the only set the forward direction searches.
 ///
 /// The search compares bytes and the restored test compares under the
 /// column's collation, which agree because the forward direction emits the
