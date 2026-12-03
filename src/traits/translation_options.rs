@@ -1,6 +1,6 @@
 //! Submodule defining a set of translation options.
 
-pub use pg2sqlite_runtime::{CaseFoldFunctions, JsonbFunctions};
+pub use pg2sqlite_runtime::{CaseFoldFunctions, JsonbFunctions, RegexFunctions};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;

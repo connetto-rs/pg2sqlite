@@ -54,6 +54,9 @@ mod parity_scalar_helpers;
 #[path = "gauntlet/parity_request_pairs.rs"]
 mod parity_request_pairs;
 
+#[path = "gauntlet/parity_regex_match.rs"]
+mod parity_regex_match;
+
 #[path = "gauntlet/parity_request_conditions.rs"]
 mod parity_request_conditions;
 
