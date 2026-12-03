@@ -3,8 +3,9 @@
 //! Such a table is left off the replica, and every statement whose target it
 //! is leaves with it, since the replica holds only what the role reads, as
 //! does every foreign key into it. A statement whose effect could still reach
-//! a table the role reads, through a trigger on the table or a foreign key
-//! acting on its referencing rows, is refused instead.
+//! a table the role reads, through the triggers and the foreign keys acting
+//! on referencing rows it fires and those their writes fire in turn, is
+//! refused instead.
 
 use diesel::prelude::*;
 use pg2sqlite::{
@@ -166,44 +167,163 @@ fn a_write_firing_a_trigger_on_a_table_left_off_the_replica_is_refused() {
 
 #[test]
 fn an_update_trigger_on_other_columns_does_not_fire() {
+    let touched = "CREATE FUNCTION touch() RETURNS trigger AS $$
+         BEGIN
+             INSERT INTO kinds VALUES (3, NEW.kind);
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER grantees_kind BEFORE UPDATE OF kind ON grantees
+             FOR EACH ROW EXECUTE FUNCTION touch();";
     helpers::apply_with_options(
-        &script(
-            "CREATE FUNCTION touch() RETURNS trigger AS $$
-             BEGIN
-                 RETURN NEW;
-             END;
-             $$ LANGUAGE plpgsql;
-             CREATE TRIGGER grantees_kind BEFORE UPDATE OF kind ON grantees
-                 FOR EACH ROW EXECUTE FUNCTION touch();
-             UPDATE grantees SET id = gen_random_uuid();",
-        ),
+        &script(&format!("{touched} UPDATE grantees SET id = gen_random_uuid();")),
         &options(),
     )
     .expect("the script runs on SQLite");
 
-    let message = refusal(
-        "CREATE FUNCTION touch() RETURNS trigger AS $$
-         BEGIN
-             RETURN NEW;
-         END;
-         $$ LANGUAGE plpgsql;
-         CREATE TRIGGER grantees_kind BEFORE UPDATE OF kind ON grantees
-             FOR EACH ROW EXECUTE FUNCTION touch();
-         UPDATE grantees SET kind = 'b';",
-    );
+    let message = refusal(&format!("{touched} UPDATE grantees SET kind = 'b';"));
     assert!(message.contains("grantees_kind"), "{message}");
 
-    let message = refusal(
-        "CREATE FUNCTION touch() RETURNS trigger AS $$
+    let message =
+        refusal(&format!("{touched} UPDATE grantees SET (id, kind) = (gen_random_uuid(), 'b');"));
+    assert!(message.contains("grantees_kind"), "{message}");
+}
+
+#[test]
+fn a_trigger_writing_only_tables_left_off_the_replica_leaves_with_the_write() {
+    // `audit_events` is left off the replica too, and its own trigger writes
+    // back into `grantees`, whose triggers were already followed.
+    let audited = "CREATE TABLE audit_events (
+             id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+             table_name TEXT NOT NULL
+         );
+         CREATE FUNCTION record_audit_event() RETURNS trigger
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
          BEGIN
-             RETURN NEW;
+             INSERT INTO public.audit_events (table_name) VALUES (TG_TABLE_NAME);
+             RETURN NULL;
+         END
+         $$;
+         CREATE TRIGGER grantees_audit AFTER INSERT OR DELETE ON grantees
+             FOR EACH ROW EXECUTE FUNCTION record_audit_event();
+         CREATE FUNCTION prune_grantees() RETURNS trigger AS $$
+         BEGIN
+             DELETE FROM grantees WHERE kind = NEW.table_name;
+             RETURN NULL;
          END;
          $$ LANGUAGE plpgsql;
-         CREATE TRIGGER grantees_kind BEFORE UPDATE OF kind ON grantees
-             FOR EACH ROW EXECUTE FUNCTION touch();
-         UPDATE grantees SET (id, kind) = (gen_random_uuid(), 'b');",
+         CREATE TRIGGER audit_events_pruned AFTER INSERT ON audit_events
+             FOR EACH ROW EXECUTE FUNCTION prune_grantees();";
+    let options = options();
+    for options in [options.clone(), options.with_server_derived_write_function("derived")] {
+        let mut connection = helpers::apply_with_options(
+            &script(&format!(
+                "{audited}
+                 INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');
+                 DELETE FROM grantees;
+                 INSERT INTO kinds VALUES (1, 'kept');"
+            )),
+            &options,
+        )
+        .expect("the script runs on SQLite");
+
+        let labels: Vec<String> = kinds::table
+            .select(kinds::label)
+            .load(&mut connection)
+            .expect("kinds is on the replica");
+        assert_eq!(labels, ["kept"]);
+    }
+}
+
+#[test]
+fn a_write_reaching_a_read_table_through_a_second_trigger_is_refused() {
+    let message = refusal(
+        "CREATE TABLE audit_events (table_name TEXT NOT NULL);
+         CREATE FUNCTION record_audit_event() RETURNS trigger AS $$
+         BEGIN
+             INSERT INTO audit_events VALUES (TG_TABLE_NAME);
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER grantees_audit AFTER INSERT ON grantees
+             FOR EACH ROW EXECUTE FUNCTION record_audit_event();
+         CREATE FUNCTION count_audit_event() RETURNS trigger AS $$
+         BEGIN
+             INSERT INTO kinds VALUES (3, NEW.table_name);
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER audit_events_counted AFTER INSERT ON audit_events
+             FOR EACH ROW EXECUTE FUNCTION count_audit_event();
+         INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');",
     );
-    assert!(message.contains("grantees_kind"), "{message}");
+    for named in ["grantees_audit", "audit_events_counted", "app reads kinds"] {
+        assert!(message.contains(named), "{message}");
+    }
+}
+
+#[test]
+fn a_trigger_reaching_a_read_table_through_a_foreign_key_is_refused() {
+    let signed_out = "CREATE TABLE sessions (id INTEGER PRIMARY KEY);
+         CREATE TABLE logins (session INTEGER REFERENCES sessions ON DELETE CASCADE);
+         GRANT ALL ON logins TO app;
+         CREATE FUNCTION end_sessions() RETURNS trigger AS $$
+         BEGIN
+             DELETE FROM sessions;
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER grantees_signed_out AFTER DELETE ON grantees
+             FOR EACH ROW EXECUTE FUNCTION end_sessions();";
+
+    let message = refusal(&format!("{signed_out} DELETE FROM grantees;"));
+    for named in ["grantees_signed_out", "logins", "ON DELETE CASCADE"] {
+        assert!(message.contains(named), "{message}");
+    }
+
+    // The server applies the key's action and syncs what it writes.
+    helpers::apply_with_options(
+        &script(&format!("{signed_out} DELETE FROM grantees;")),
+        &options().with_server_derived_write_function("derived"),
+    )
+    .expect("the script runs on SQLite");
+}
+
+#[test]
+fn a_trigger_writing_through_a_view_is_refused() {
+    let message = refusal(
+        "CREATE VIEW kind_labels AS SELECT id, label FROM kinds;
+         GRANT ALL ON kind_labels TO app;
+         CREATE FUNCTION label_grantee() RETURNS trigger AS $$
+         BEGIN
+             INSERT INTO kind_labels VALUES (3, NEW.kind);
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER grantees_labelled AFTER INSERT ON grantees
+             FOR EACH ROW EXECUTE FUNCTION label_grantee();
+         INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');",
+    );
+    for named in ["grantees_labelled", "kind_labels"] {
+        assert!(message.contains(named), "{message}");
+    }
+}
+
+#[test]
+fn a_trigger_whose_writes_cannot_be_read_is_refused() {
+    let message = refusal(
+        "CREATE FUNCTION run_hook() RETURNS trigger AS $$
+         BEGIN
+             EXECUTE format('DELETE FROM %I', TG_TABLE_NAME || '_log');
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER grantees_hooked AFTER INSERT ON grantees
+             FOR EACH ROW EXECUTE FUNCTION run_hook();
+         INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');",
+    );
+    assert!(message.contains("grantees_hooked"), "{message}");
+    assert!(message.contains("cannot be read"), "{message}");
 }
 
 #[test]

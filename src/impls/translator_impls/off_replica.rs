@@ -8,12 +8,13 @@
 //! [`RoleTable::in_batch`] reads it, so the rows written before then are
 //! there once the role reads them. Leaving a write off holds only while the
 //! write stays inside the table. A trigger on the table may write a table the
-//! role reads, and a foreign key acting on its
-//! referencing rows writes the table holding them, so a write PostgreSQL
-//! would follow with either is refused rather than left off. A replica that
-//! leaves the writes the server derives to the server leaves those triggers and
-//! keys out, and the rows they write reach it from the server. So does a
-//! replica leaving every foreign key to the server, for the keys.
+//! role reads, and a foreign key acting on its referencing rows writes the
+//! table holding them, so a write PostgreSQL would follow with either, or
+//! with the triggers and keys the rows they write fire in turn, into a table
+//! the role reads is refused rather than left off. A replica that leaves the
+//! writes the server derives to the server leaves those triggers and keys
+//! out, and the rows they write reach it from the server. So does a replica
+//! leaving every foreign key to the server, for the keys.
 //!
 //! A foreign key into the table leaves with it too, since SQLite resolves the
 //! referenced table on every write to the referencing one. The refusal above
@@ -35,6 +36,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        derived_writes::trigger_writes,
         object_name::{last_ident, last_ident_value_or_display, resolve_translation_table},
         privileges::RoleTable,
         session_variable,
@@ -147,9 +149,8 @@ impl<'s> OffReplica<'s> {
     ///
     /// # Errors
     ///
-    /// Refuses a write PostgreSQL follows with a trigger on the table or with
-    /// a foreign key acting on its referencing rows in a table the acting
-    /// role reads, and fails as [`Self::of`] does.
+    /// Refuses a write as [`Self::refuse_reaching_effects`] does, and fails
+    /// as [`Self::of`] does.
     pub(crate) fn leaves_with(
         name: &ObjectName,
         write: &Write<'_>,
@@ -161,57 +162,193 @@ impl<'s> OffReplica<'s> {
         Ok(true)
     }
 
-    /// Refuses `write` when PostgreSQL follows it with something that can
-    /// reach a table the acting role reads and the replica does not leave to
-    /// the server.
+    /// Refuses `write` when the triggers and key actions PostgreSQL follows
+    /// it with, and those the rows they write fire in turn, reach a table the
+    /// acting role reads or run a trigger function whose writes cannot be
+    /// read. A table a trigger or a key writes is followed for every event,
+    /// since a function's writes are read without their kind.
     fn refuse_reaching_effects(
         &self,
         write: &Write<'_>,
         schema: &ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<(), Error> {
-        let table = self.table.table_name();
-        let role = self.role.name();
-        let owner = super::trigger_slots::TableKey::from(self.table);
-        if let Some(trigger) = options.trigger_firing(&owner, |event| write.fires(event)) {
-            return Err(Error::forward_refusal(format!(
-                "{verb} on {table} would be left off the replica with {table}, which the acting \
-                 role {role} holds no privilege on, but PostgreSQL fires trigger {trigger} for \
-                 it, and what the trigger writes can reach a table {role} reads. Grant {role} a \
-                 privilege on {table}, or leave the write out of the translated statements.",
-                verb = write.verb(),
-            )));
-        }
-        // Every key acting on its referencing rows is left to the server.
-        if options.get_server_derived_write_function().is_some()
-            || options.is_foreign_keys_omitted()
-        {
-            return Ok(());
-        }
-        for referencing in schema.tables() {
-            if !RoleTable::in_batch(referencing, Some(self.role), schema, options)?.reads_any() {
+        let keys_left_to_server = options.get_server_derived_write_function().is_some()
+            || options.is_foreign_keys_omitted();
+        let mut reached = vec![Reached { table: self.table, any_write: false, from: None }];
+        let mut next = 0;
+        while let Some(&Reached { table, any_write, .. }) = reached.get(next) {
+            let index = next;
+            next += 1;
+            let owner = super::trigger_slots::TableKey::from(table);
+            for trigger in
+                options.triggers_firing(owner, move |event| any_write || write.fires(event))
+            {
+                let written = trigger
+                    .function
+                    .as_ref()
+                    .map(|function| trigger_writes(function, schema, options))
+                    .transpose()?
+                    .flatten();
+                let fired = || {
+                    format!("PostgreSQL fires trigger {} on {}", trigger.name, table.table_name())
+                };
+                let Some(written) = written else {
+                    let mut steps = path(&reached, index);
+                    steps.push(format!("{}, and what its function writes cannot be read", fired()));
+                    return Err(self.refusal(write, &steps.join(", then ")));
+                };
+                for name in &written {
+                    let mut targets = schema
+                        .tables()
+                        .filter(|target| target.stored_table_name() == *name)
+                        .peekable();
+                    if targets.peek().is_none() {
+                        let mut steps = path(&reached, index);
+                        steps.push(format!(
+                            "{}, whose function writes {name}, which names no table of the schema",
+                            fired()
+                        ));
+                        return Err(self.refusal(write, &steps.join(", then ")));
+                    }
+                    for target in targets {
+                        let step = Step::Trigger(&trigger.name);
+                        self.reach(write, &mut reached, target, (index, step), schema, options)?;
+                    }
+                }
+            }
+            if keys_left_to_server {
                 continue;
             }
-            for key in referencing.foreign_keys(schema)? {
-                if !core::ptr::eq(key.referenced_table(schema)?, self.table) {
-                    continue;
-                }
-                if let Some((clause, action)) = write.referential_action(key, schema)? {
-                    return Err(Error::forward_refusal(format!(
-                        "{verb} on {table} would be left off the replica with {table}, which the \
-                         acting role {role} holds no privilege on, but a foreign key of {holder}, \
-                         which {role} reads, references it {clause} {action}, so PostgreSQL \
-                         changes the rows of {holder} that reference what the {verb} touches. \
-                         Grant {role} a privilege on {table}, or leave the write out of the \
-                         translated statements.",
-                        verb = write.verb(),
-                        holder = referencing.table_name(),
-                    )));
+            for referencing in schema.tables() {
+                for key in referencing.foreign_keys(schema)? {
+                    if !core::ptr::eq(key.referenced_table(schema)?, table) {
+                        continue;
+                    }
+                    let action = if any_write {
+                        any_write_referential_action(key, schema)
+                    } else {
+                        write.referential_action(key, schema)?
+                    };
+                    if let Some((clause, action)) = action {
+                        let step = Step::Key { clause, action };
+                        self.reach(
+                            write,
+                            &mut reached,
+                            referencing,
+                            (index, step),
+                            schema,
+                            options,
+                        )?;
+                    }
                 }
             }
         }
         Ok(())
     }
+
+    /// Records that the entry of `reached` that `from` names writes `table`,
+    /// to follow what that write fires.
+    ///
+    /// # Errors
+    ///
+    /// Refuses `write` when the acting role reads `table`, and propagates a
+    /// lookup failure.
+    fn reach<'a>(
+        &self,
+        write: &Write<'_>,
+        reached: &mut Vec<Reached<'a>>,
+        table: &'a Table,
+        from: (usize, Step<'a>),
+        schema: &ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<(), Error> {
+        if reached.iter().any(|entry| entry.any_write && core::ptr::eq(entry.table, table)) {
+            return Ok(());
+        }
+        reached.push(Reached { table, any_write: true, from: Some(from) });
+        if RoleTable::in_batch(table, Some(self.role), schema, options)?.reads_any() {
+            let steps = path(reached, reached.len() - 1).join(", then ");
+            return Err(self.refusal(
+                write,
+                &format!("{steps}, and {} reads {}", self.role.name(), table.table_name()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The refusal of `write`, which PostgreSQL follows as `reach` says.
+    fn refusal(&self, write: &Write<'_>, reach: &str) -> Error {
+        let table = self.table.table_name();
+        let role = self.role.name();
+        Error::forward_refusal(format!(
+            "{verb} on {table} would be left off the replica with {table}, which the acting role \
+             {role} holds no privilege on, but {reach}. Grant {role} a privilege on {table}, or \
+             leave the write out of the translated statements.",
+            verb = write.verb(),
+        ))
+    }
+}
+
+/// A table a write left off the replica reaches.
+#[derive(Clone, Copy)]
+struct Reached<'a> {
+    table: &'a Table,
+    /// Whether a trigger or a key writes it, so that every trigger and key
+    /// action on it may fire, rather than the statement.
+    any_write: bool,
+    /// The entry whose table's write reaches this one, and how.
+    from: Option<(usize, Step<'a>)>,
+}
+
+/// How the write to one table writes another.
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    /// The named trigger fires on the write and its function writes the
+    /// other table.
+    Trigger(&'a str),
+    /// A foreign key of the other table changes its referencing rows.
+    Key { clause: &'static str, action: ReferentialAction },
+}
+
+/// The steps from the written table to the entry `index` of `reached`.
+fn path(reached: &[Reached<'_>], mut index: usize) -> Vec<String> {
+    let mut steps = Vec::new();
+    while let Some((from, step)) = reached[index].from {
+        let (source, target) =
+            (reached[from].table.table_name(), reached[index].table.table_name());
+        steps.push(match step {
+            Step::Trigger(trigger) => {
+                format!(
+                    "PostgreSQL fires trigger {trigger} on {source}, whose function writes {target}"
+                )
+            }
+            Step::Key { clause, action } => {
+                format!(
+                    "a foreign key of {target} references {source} {clause} {action}, so \
+                     PostgreSQL changes the rows of {target}"
+                )
+            }
+        });
+        index = from;
+    }
+    steps.reverse();
+    steps
+}
+
+/// The clause and action by which `key` changes its referencing rows when a
+/// write of any kind deletes or updates the rows it references.
+fn any_write_referential_action(
+    key: &<ParserDB as DatabaseLike>::ForeignKey,
+    schema: &ParserDB,
+) -> Option<(&'static str, ReferentialAction)> {
+    [("ON DELETE", key.on_delete(schema)), ("ON UPDATE", key.on_update(schema))]
+        .into_iter()
+        .find(|&(_, action)| changes_rows(action))
+}
+
+const fn changes_rows(action: ReferentialAction) -> bool {
+    !matches!(action, ReferentialAction::NoAction | ReferentialAction::Restrict)
 }
 
 /// What a statement does to the table it writes.
@@ -276,8 +413,7 @@ impl Write<'_> {
             }
             Self::Insert { upsert: None } | Self::Truncate => return Ok(None),
         };
-        Ok((!matches!(action, ReferentialAction::NoAction | ReferentialAction::Restrict))
-            .then_some((clause, action)))
+        Ok(changes_rows(action).then_some((clause, action)))
     }
 }
 

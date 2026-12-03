@@ -1408,22 +1408,18 @@ impl<'a> TranslationContext<'a> {
         self.live_table_triggers().iter().filter(move |trigger| trigger.table == key)
     }
 
-    /// The name of a trigger `table` carries that fires on an event `fires`
-    /// accepts, among those the replica does not leave to the server.
-    pub(crate) fn trigger_firing(
+    /// The triggers `table` carries that fire on an event `fires` accepts,
+    /// among those the replica does not leave to the server.
+    pub(crate) fn triggers_firing(
         &self,
-        table: &TableKey,
+        table: TableKey,
         fires: impl Fn(&sqlparser::ast::TriggerEvent) -> bool,
-    ) -> Option<&str> {
-        self.catalogs
-            .table_triggers
-            .iter()
-            .find(|trigger| {
-                trigger.table == *table
-                    && trigger.events.iter().any(&fires)
-                    && !self.is_left_out_trigger_name(&trigger.name)
-            })
-            .map(|trigger| trigger.name.as_str())
+    ) -> impl Iterator<Item = &TableTrigger> {
+        self.catalogs.table_triggers.iter().filter(move |trigger| {
+            trigger.table == table
+                && trigger.events.iter().any(&fires)
+                && !self.is_left_out_trigger_name(&trigger.name)
+        })
     }
 
     /// Whether an `INSTEAD OF` trigger on the view stored as `view` takes a
