@@ -211,6 +211,29 @@ fn route_trigger_write_name(
     Ok(())
 }
 
+/// Whether a trigger body's write naming `name` lands on a table SQLite keeps
+/// the rows in. A table guarded by a view is written through the view unless
+/// the body runs as an owner, which [`super::definer::run_as`] sends to the
+/// backing table, or an exemption function routes every write there.
+///
+/// # Errors
+///
+/// Fails as [`resolve_translation_table`] and
+/// [`crate::impls::privileges::has_backing_table`] do.
+pub(crate) fn body_write_lands_on_table(
+    name: &ObjectName,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<bool, crate::errors::Error> {
+    let Some(table) = resolve_translation_table(schema, name)? else { return Ok(false) };
+    if super::overlay::is_overlaid(table, options) {
+        return Ok(false);
+    }
+    Ok(options.running_as().is_some()
+        || options.get_rls_exemption_function().is_some()
+        || !crate::impls::privileges::has_backing_table(table, schema, options)?)
+}
+
 fn route_trigger_table_factor(
     factor: &mut TableFactor,
     schema: &ParserDB,

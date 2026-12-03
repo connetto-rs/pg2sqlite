@@ -1,4 +1,5 @@
-//! Parity for `PERFORM` and locking `SELECT ... INTO` in trigger bodies.
+//! Parity for `FOUND`, `PERFORM` and locking `SELECT ... INTO` in trigger
+//! bodies.
 //!
 //! Each fixture runs the same writes on both engines and compares what the
 //! trigger left in storage, which is where `FOUND` and the locked read show.
@@ -98,6 +99,7 @@ enum FoundStep {
     InsertChild { id: i32, parent: i32 },
     ReadAudit,
     ReadChildren,
+    ReadParents,
 }
 
 macro_rules! found_runner {
@@ -143,6 +145,14 @@ macro_rules! found_runner {
                             .expect("read children");
                         Outcome::Rows(rows.into_iter().map(|id| id.to_string()).collect())
                     }
+                    FoundStep::ReadParents => {
+                        let rows: Vec<i32> = parents::table
+                            .select(parents::id)
+                            .order(parents::id.asc())
+                            .load(&mut self.connection)
+                            .expect("read parents");
+                        Outcome::Rows(rows.into_iter().map(|id| id.to_string()).collect())
+                    }
                 }
             }
         }
@@ -157,8 +167,10 @@ fn found_scenario() -> Vec<FoundStep> {
         FoundStep::InsertParent(1),
         FoundStep::InsertChild { id: 10, parent: 1 },
         FoundStep::InsertChild { id: 11, parent: 2 },
+        FoundStep::InsertChild { id: 12, parent: 1 },
         FoundStep::ReadAudit,
         FoundStep::ReadChildren,
+        FoundStep::ReadParents,
     ]
 }
 
@@ -185,6 +197,60 @@ fn found_after_perform_picks_the_same_branch() {
 #[test]
 fn found_after_perform_guards_the_same_writes() {
     run_found(FOUND_GUARD);
+}
+
+const FOUND_CLAIM: &str = "
+CREATE FUNCTION claim_parent() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE parents SET id = -id WHERE id = NEW.parent;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'parent already claimed';
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER children_claim AFTER INSERT ON children
+    FOR EACH ROW WHEN (NEW.parent > 0) EXECUTE FUNCTION claim_parent();
+";
+
+/// The first child claims its parent, and a child naming a parent already
+/// claimed or never inserted is refused on both engines.
+#[test]
+fn found_after_update_claims_a_row_once() {
+    run_found(FOUND_CLAIM);
+}
+
+const FOUND_WRITES: &str = "
+CREATE FUNCTION note_writes() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    deleted BOOLEAN;
+    kept BOOLEAN;
+BEGIN
+    DELETE FROM parents WHERE id = NEW.parent;
+    deleted := FOUND;
+    IF NEW.id = 11 THEN
+        INSERT INTO parents (id) VALUES (NEW.parent);
+    END IF;
+    kept := FOUND;
+    INSERT INTO audit (child, outcome) VALUES (NEW.id, 'pending') ON CONFLICT DO NOTHING;
+    INSERT INTO audit (child, outcome) VALUES (NEW.id, 'again') ON CONFLICT DO NOTHING;
+    IF NOT FOUND THEN
+        UPDATE audit
+            SET outcome = CASE WHEN deleted THEN 'deleted' ELSE 'missing' END
+                || CASE WHEN kept THEN ' kept' ELSE ' lost' END
+            WHERE child = NEW.id;
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER children_note_writes AFTER INSERT ON children
+    FOR EACH ROW EXECUTE FUNCTION note_writes();
+";
+
+/// `FOUND` after a `DELETE`, after an `INSERT` an `IF` skips, and after an
+/// `INSERT` its conflict turns into nothing, notes each child as PostgreSQL
+/// notes it.
+#[test]
+fn found_after_writes_notes_the_same_rows() {
+    run_found(FOUND_WRITES);
 }
 
 /// A value the body checks where it is assigned reads a declared variable no
