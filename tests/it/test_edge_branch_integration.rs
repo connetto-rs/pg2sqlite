@@ -377,6 +377,7 @@ fn reverse_translation_covers_uncommon_query_variants() {
             nulls_first: Some(false),
         }),
         interpolate: None,
+        siblings: false,
     });
     let translated_query = all_query
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))

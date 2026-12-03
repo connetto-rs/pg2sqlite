@@ -1086,6 +1086,7 @@ fn canonical_key_order() -> sqlparser::ast::OrderBy {
     sqlparser::ast::OrderBy {
         kind: sqlparser::ast::OrderByKind::Expressions(vec![by_byte_length, by_bytes]),
         interpolate: None,
+        siblings: false,
     }
 }
 

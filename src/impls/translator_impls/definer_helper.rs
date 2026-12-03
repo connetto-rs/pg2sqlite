@@ -389,6 +389,7 @@ fn helper_query(
                     ArmCondition::EdgeCondition,
                     ArmCondition::ParentCondition,
                     ArmCondition::Cap,
+                    ArmCondition::RequestCondition,
                 ],
             )
         })
@@ -1204,6 +1205,7 @@ impl<'db> Lowering<'_, 'db> {
         }
         conditions.extend(grant.unset_settings().iter().map(unset));
         conditions.extend(grant.set_settings().iter().map(carried));
+        conditions.extend(grant.request_conditions().iter().map(|held| held.condition().clone()));
         conditions.extend(restrictions(ARM, grant.restrictions()));
         conditions.extend(time_bounds(ARM, grant.time_bounds()));
         for cap in grant.caps() {
@@ -1375,6 +1377,7 @@ impl<'a, 'db> Membership<'a, 'db> {
                     && grant.gate().is_none()
                     && grant.unset_settings().is_empty()
                     && grant.set_settings().is_empty()
+                    && grant.request_conditions().is_empty()
                     && grant.restrictions().is_empty()
                     && grant.time_bounds().is_empty()
                     && grant.anti_joins().is_empty()
