@@ -41,13 +41,17 @@ use crate::{
     impls::{
         expression_type::type_name,
         function_helpers::simple_function_expr,
+        object_name::last_ident_value_or_display,
         privileges::{Checked, unheld_table},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         shared_helpers::{minor_unit_scale, scale_decimal_literal, scale_of},
         translator_impls::{
-            condition_injection::inject_condition_into_dml_statement, definer, statement,
+            condition_injection::inject_condition_into_dml_statement,
+            definer,
+            off_replica::{self, OffReplica},
+            statement,
         },
     },
     options::BoundVariable,
@@ -748,13 +752,25 @@ impl PlPgSqlTranslator {
     /// `changes()` counts the rows the last `INSERT`, `UPDATE` or `DELETE`
     /// of the trigger changed itself, so it answers for a write emitted as
     /// one statement on a table. A view's `INSTEAD OF` trigger changes no row
-    /// of the view, so a write landing on one counts none.
+    /// of the view, so a write landing on one counts none, and a write to a
+    /// table left off the replica emits nothing.
     fn uncounted_write(
         stmt: &Statement,
         translated: &[Statement],
         schema: &ParserDB,
         options: &crate::options::TranslationContext<'_>,
     ) -> Result<Option<String>, Error> {
+        if translated.is_empty()
+            && let Some((table, _)) = off_replica::row_write(stmt)
+            && OffReplica::of(table, schema, options)?.is_some()
+        {
+            return Ok(Some(format!(
+                "FOUND after `{stmt}` reports whether it touched a row of {}, which the replica \
+                 leaves off with the write, since the acting role reads no row of it. A SECURITY \
+                 DEFINER body deciding on the write leaves its trigger to the server.",
+                last_ident_value_or_display(table)
+            )));
+        }
         let target = match (stmt, translated) {
             (Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_), [write]) => {
                 write_target(write)
@@ -762,12 +778,11 @@ impl PlPgSqlTranslator {
             _ => None,
         };
         let Some(target) = target else {
-            return Ok(Some(
-                "FOUND after this statement reports whether it touched a row, which the emitted \
-                 trigger reads only after an INSERT, UPDATE or DELETE it emits as one statement. \
-                 Test for the row with EXISTS instead."
-                    .to_string(),
-            ));
+            return Ok(Some(format!(
+                "FOUND after `{stmt}` reports whether it touched a row, which the emitted trigger \
+                 reads only after an INSERT, UPDATE or DELETE it emits as one statement. Test for \
+                 the row with EXISTS instead."
+            )));
         };
         if crate::impls::translator_impls::create_trigger::body_write_lands_on_table(
             target, schema, options,
