@@ -534,3 +534,72 @@ fn a_foreign_key_into_a_table_left_off_the_replica_is_not_reported_as_left_to_th
         .collect();
     assert!(reported.is_empty(), "{reported:?}");
 }
+
+/// `kinds_claim`, which claims a grantee for each kind written, run by
+/// `claim_grantee()` declared with `security`.
+fn claim(security: &str) -> String {
+    script(&format!(
+        "CREATE ROLE claimer;
+         GRANT ALL ON grantees TO claimer;
+         CREATE FUNCTION claim_grantee() RETURNS trigger LANGUAGE plpgsql {security} AS $$
+         BEGIN
+             UPDATE grantees SET kind = NEW.label WHERE kind = 'unclaimed';
+             IF NOT FOUND THEN
+                 RAISE EXCEPTION 'no grantee is left to claim';
+             END IF;
+             RETURN NULL;
+         END
+         $$;
+         ALTER FUNCTION claim_grantee() OWNER TO claimer;
+         CREATE TRIGGER kinds_claim AFTER INSERT ON kinds
+             FOR EACH ROW EXECUTE FUNCTION claim_grantee();"
+    ))
+}
+
+#[test]
+fn a_definer_claim_on_a_table_left_off_the_replica_is_left_to_the_server() {
+    let pg = claim("SECURITY DEFINER");
+    let report = Pg2Sqlite::default()
+        .sql(&pg)
+        .expect("the fixture parses")
+        .translate_with_report(&options())
+        .expect("the fixture translates");
+    let reported: Vec<_> = report
+        .warnings
+        .into_iter()
+        .filter(|warning| matches!(warning, TranslationWarning::LeftToServer { .. }))
+        .collect();
+    assert_eq!(
+        reported,
+        [TranslationWarning::LeftToServer {
+            construct: "TRIGGER".to_owned(),
+            name: "kinds_claim".to_owned(),
+            table: "kinds".to_owned(),
+            reason: "claim_grantee() decides on what it reads of grantees as the owner of \
+                     SECURITY DEFINER claim_grantee(), while the acting role reads no row of \
+                     grantees, which the replica leaves off"
+                .to_owned(),
+        }]
+    );
+
+    let mut connection =
+        helpers::apply_with_options(&pg, &options()).expect("the script runs on SQLite");
+    diesel::insert_into(kinds::table)
+        .values((kinds::id.eq(1), kinds::label.eq("everyone")))
+        .execute(&mut connection)
+        .expect("the server alone claims the grantee");
+}
+
+#[test]
+fn found_after_an_invoker_write_to_a_table_left_off_the_replica_is_refused() {
+    let message = helpers::translate_pg(&claim(""), &options())
+        .expect_err("the claim should be refused")
+        .to_string();
+    assert!(
+        message.contains(
+            "FOUND after `UPDATE grantees SET kind = NEW.label WHERE kind = 'unclaimed'` reports \
+             whether it touched a row of grantees"
+        ),
+        "{message}"
+    );
+}

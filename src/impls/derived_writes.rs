@@ -191,13 +191,13 @@ pub(crate) fn trigger_writes(
 /// it: what a statement its function chain runs finds decides a branch, a
 /// raise, an assigned or returned value, or `FOUND`, and the statement
 /// reads, as the owner of a `SECURITY DEFINER` function in the chain, a
-/// table the replica holds whose policies may hide rows from the acting
-/// role, reaching rows those policies may hide. The owner reads past those
-/// policies on the server, while the replica holds only the rows the acting
-/// role reads, so the trigger would judge the write on a partial copy. A
-/// read that only picks the rows a write changes or inserts runs on the rows
-/// the replica holds, and the rows the server writes besides arrive with the
-/// sync.
+/// table the replica leaves off, or a table the replica holds whose policies
+/// may hide rows from the acting role, reaching rows those policies may
+/// hide. The owner reads past those policies on the server, while the
+/// replica holds only the rows the acting role reads, so the trigger would
+/// judge the write on a partial copy. A read that only picks the rows a
+/// write changes or inserts runs on the rows the replica holds, and the rows
+/// the server writes besides arrive with the sync.
 ///
 /// Whether such a read reaches only rows the acting role reads is
 /// [`TriggerLike::unconfined_definer_read`]'s answer for the whole chain
@@ -220,8 +220,8 @@ pub(crate) fn trigger_writes(
 ///
 /// # Errors
 ///
-/// Fails as [`chain::Walker::read`], [`hiding_policies`] and
-/// [`TriggerLike::unconfined_definer_read`] do.
+/// Fails as [`chain::Walker::read`], [`OffReplica::of`], [`hiding_policies`]
+/// and [`TriggerLike::unconfined_definer_read`] do.
 pub(crate) fn definer_hidden_read(
     trigger: &CreateTrigger,
     schema: &ParserDB,
@@ -236,6 +236,9 @@ pub(crate) fn definer_hidden_read(
         return Ok(None);
     };
     let Some((_, chain)) = trigger_chain(trigger, schema, options)? else { return Ok(None) };
+    if let Some(reason) = decides_off_replica(&chain, schema, options)? {
+        return Ok(Some(reason));
+    }
     if !decides_on_hidden_rows(&chain, schema, options)? {
         return Ok(None);
     }
@@ -258,6 +261,53 @@ pub(crate) fn definer_hidden_read(
         cache.unconfined_definer_reads.keep(address, trigger, unconfined.clone());
     }
     Ok(unconfined)
+}
+
+/// Why the replica leaves a trigger running `chain` to the server when a
+/// deciding read of it, made as the owner of a `SECURITY DEFINER` function,
+/// reads a table left off the replica, which holds none of its rows.
+///
+/// # Errors
+///
+/// Fails as [`OffReplica::of`] does.
+fn decides_off_replica(
+    chain: &chain::Chain,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Option<String>, Error> {
+    for read in chain.reads.iter().filter(|read| read.decides) {
+        let Some(definer) = read.definer.and_then(|position| read.through.get(position)) else {
+            continue;
+        };
+        let Some(table) = schema.tables().find(|table| table.stored_table_name() == read.relation)
+        else {
+            continue;
+        };
+        if OffReplica::of(&table.name, schema, options)?.is_none() {
+            continue;
+        }
+        let through: Vec<&str> = read.through.iter().map(String::as_str).collect();
+        let table = table.table_name();
+        return Ok(Some(format!(
+            "{} decides on what it reads of {table} as the owner of SECURITY DEFINER {definer}(), \
+             while the acting role reads no row of {table}, which the replica leaves off",
+            called_through(&through)
+        )));
+    }
+    Ok(None)
+}
+
+/// The innermost of the functions `through`, the trigger's own first, named
+/// with the functions calling it.
+fn called_through(through: &[&str]) -> String {
+    let reader = through.last().copied().unwrap_or_default();
+    let callers: Vec<String> =
+        through.iter().rev().skip(1).map(|name| format!("{name}()")).collect();
+    if callers.is_empty() {
+        format!("{reader}()")
+    } else {
+        format!("{reader}(), called through {},", callers.join(", "))
+    }
 }
 
 /// Whether a deciding read of `chain`, made as the owner of a `SECURITY
@@ -292,19 +342,13 @@ fn decides_on_hidden_rows(
 /// cannot follow.
 fn unconfined_reason(read: &UnconfinedRead<'_, ParserDB>) -> String {
     let through = read.through();
-    let reader = through.last().map_or("", |function| function.name());
+    let names: Vec<&str> = through.iter().map(|function| function.name()).collect();
+    let reader = names.last().copied().unwrap_or_default();
     let definer = through
         .iter()
         .rev()
         .find(|function| function.security_mode() == FunctionSecurity::Definer)
         .map_or(reader, |function| function.name());
-    let callers: Vec<String> =
-        through.iter().rev().skip(1).map(|function| format!("{}()", function.name())).collect();
-    let via = if callers.is_empty() {
-        String::new()
-    } else {
-        format!(", called through {},", callers.join(", "))
-    };
     let table = read.table().map_or("a table", TableLike::table_name);
     let statement =
         read.statement().map_or_else(String::new, |statement| format!(" in `{statement}`,"));
@@ -327,9 +371,10 @@ fn unconfined_reason(read: &UnconfinedRead<'_, ParserDB>) -> String {
         }
     };
     format!(
-        "{reader}(){via} reads {table} as the owner of SECURITY DEFINER {definer}(), past \
+        "{} reads {table} as the owner of SECURITY DEFINER {definer}(), past \
          row-level security,{statement} and {unconfined}, while the replica holds only the rows \
-         the acting role reads"
+         the acting role reads",
+        called_through(&names)
     )
 }
 

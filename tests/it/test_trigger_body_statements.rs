@@ -1,6 +1,7 @@
 //! `PERFORM` and locking `SELECT ... INTO` in a trigger body, read from the
 //! body's statement tree.
 
+use diesel::connection::SimpleConnection;
 use pg2sqlite::{
     errors::Error,
     prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation},
@@ -91,18 +92,53 @@ fn a_locking_select_into_reads_without_the_lock_and_says_why() {
     }
 }
 
-/// `FOUND` after a write reports whether it touched a row, which the emitted
-/// trigger does not track.
-#[test]
-fn found_after_a_write_is_refused() {
-    let error = translate_body(
-        "",
-        "PERFORM 1 FROM r WHERE id = NEW.parent; \
-         UPDATE r SET parent = NULL WHERE id = NEW.id; \
-         IF NOT FOUND THEN RAISE EXCEPTION 'gone'; END IF;",
+fn claim_script(security: &str) -> String {
+    format!(
+        "CREATE ROLE claimer BYPASSRLS;
+         CREATE TABLE invitations (id INTEGER PRIMARY KEY, accepted_by INTEGER);
+         ALTER TABLE invitations ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY invitations_all ON invitations USING (true) WITH CHECK (true);
+         CREATE TABLE memberships (member INTEGER PRIMARY KEY, invitation INTEGER);
+         CREATE FUNCTION accept_invitation() RETURNS trigger LANGUAGE plpgsql {security} AS $$
+         BEGIN
+           UPDATE public.invitations SET accepted_by = NEW.member
+             WHERE id = NEW.invitation AND accepted_by IS NULL;
+           IF NOT FOUND THEN
+             RAISE EXCEPTION 'invitation is no longer available';
+           END IF;
+           RETURN NULL;
+         END $$;
+         ALTER FUNCTION accept_invitation() OWNER TO claimer;
+         CREATE TRIGGER memberships_accept AFTER INSERT ON memberships
+           FOR EACH ROW WHEN (NEW.invitation IS NOT NULL) EXECUTE FUNCTION accept_invitation();"
     )
-    .expect_err("FOUND after UPDATE is refused");
-    assert!(error.to_string().contains("FOUND after INSERT, UPDATE or DELETE"), "{error}");
+}
+
+/// A definer whose owner bypasses row-level security writes the table's
+/// backing storage, so the first membership claims the invitation and every
+/// later one is refused.
+#[test]
+fn found_after_a_definer_update_past_row_level_security_claims_once() {
+    let mut connection =
+        crate::helpers::apply_rls_sql(&claim_script("SECURITY DEFINER")).expect("applies");
+    connection.batch_execute("INSERT INTO invitations (id) VALUES (1)").expect("seed");
+
+    connection.batch_execute("INSERT INTO memberships VALUES (10, 1)").expect("first claim");
+    for second in
+        ["INSERT INTO memberships VALUES (11, 1)", "INSERT INTO memberships VALUES (12, 2)"]
+    {
+        let error = connection.batch_execute(second).expect_err(second);
+        assert!(error.to_string().contains("no longer available"), "{second}: {error}");
+    }
+}
+
+/// An invoker body writes the view guarding the table, where SQLite counts
+/// no changed row.
+#[test]
+fn found_after_a_write_through_a_view_is_refused() {
+    let error = crate::helpers::translate_rls_sql(&claim_script("SECURITY INVOKER"))
+        .expect_err("the UPDATE lands on a view");
+    assert!(error.to_string().contains("lands on a view"), "{error}");
 }
 
 /// The emitted trigger tests an `IF` condition again on each statement it

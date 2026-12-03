@@ -41,13 +41,17 @@ use crate::{
     impls::{
         expression_type::type_name,
         function_helpers::simple_function_expr,
+        object_name::last_ident_value_or_display,
         privileges::{Checked, unheld_table},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         shared_helpers::{minor_unit_scale, scale_decimal_literal, scale_of},
         translator_impls::{
-            condition_injection::inject_condition_into_dml_statement, definer, statement,
+            condition_injection::inject_condition_into_dml_statement,
+            definer,
+            off_replica::{self, OffReplica},
+            statement,
         },
     },
     options::BoundVariable,
@@ -172,12 +176,18 @@ pub(super) fn procedural(construct: &str) -> Error {
 /// Refuses a statement guarded by a condition that reads `relation`, which
 /// a statement under the same guard already wrote.
 fn rewritten_guard(relation: &str) -> Error {
-    Error::forward_refusal(format!(
+    Error::forward_refusal(rewritten_guard_reason(relation))
+}
+
+/// Why a statement guarded by a condition that reads `relation`, which a
+/// statement under the same guard already wrote, cannot run.
+fn rewritten_guard_reason(relation: &str) -> String {
+    format!(
         "an IF condition reads `{relation}`, which a statement under the IF writes before this \
          one, and the emitted trigger tests the condition again on every guarded statement, so \
          it would see the write. Move the write after the last statement the condition guards, \
          or test a value read before the IF."
-    ))
+    )
 }
 
 impl PlPgSqlTranslator {
@@ -680,39 +690,110 @@ impl PlPgSqlTranslator {
                 translated
             }
         };
+        if let Some(found) = Self::after_write(stmt, &translated, scope, schema, options)? {
+            translated.push(found);
+        }
         if !checks.is_empty() {
             translated.insert(0, definer::push_body_statement(condition));
             translated.extend(checks);
             translated.push(definer::pop_body_statement());
         }
-        Self::after_write(stmt, scope, schema);
         Ok(translated)
     }
 
-    /// Records what a data change does to the bindings read after it. A
-    /// write to a view counts as a write to what the view reads.
-    fn after_write(stmt: &Statement, scope: &mut BodyScope, schema: &ParserDB) {
+    /// Records what a data change does to the bindings read after it, and
+    /// returns the statement keeping `FOUND`, which must run right after
+    /// `translated`, the translation of `stmt`. A write to a view counts as a
+    /// write to what the view reads.
+    fn after_write(
+        stmt: &Statement,
+        translated: &[Statement],
+        scope: &mut BodyScope,
+        schema: &ParserDB,
+        options: &crate::options::TranslationContext<'_>,
+    ) -> Result<Option<Statement>, Error> {
         let mut written = BTreeSet::new();
         for relation in written_relations(stmt) {
             expand_relation(relation, schema, &mut written);
         }
         if written.is_empty() {
-            return;
+            return Ok(None);
         }
         for relation in &written {
             scope.invalidate_readers(relation, schema);
         }
-        if scope.tracks_found {
-            scope.bind(Binding {
-                name: FOUND.to_string(),
-                value: BoundValue::Unreadable(
-                    "FOUND after INSERT, UPDATE or DELETE reports whether the statement touched a \
-                     row, which the emitted trigger does not track. Test for the row with EXISTS \
-                     instead."
-                        .to_string(),
-                ),
-            });
+        if !scope.tracks_found {
+            return Ok(None);
         }
+        // The statement keeping `FOUND` runs under the guards in force, which
+        // must still answer as they did for the write.
+        let refusal = match Self::uncounted_write(stmt, translated, schema, options)? {
+            Some(reason) => Some(reason),
+            None => scope.rewritten_guard_relation(schema).map(rewritten_guard_reason),
+        };
+        if let Some(reason) = refusal {
+            scope.bind(Binding { name: FOUND.to_string(), value: BoundValue::Unreadable(reason) });
+            return Ok(None);
+        }
+        let touched = Expr::BinaryOp {
+            left: Box::new(simple_function_expr("changes", Vec::new(), None)),
+            op: BinaryOperator::Gt,
+            right: Box::new(Expr::Value(Value::Number("0".into(), false).with_empty_span())),
+        };
+        let (reference, statement) = Self::store_value(touched, Some(DataType::Boolean), scope);
+        scope.bind(Binding { name: FOUND.to_string(), value: BoundValue::Expr(reference) });
+        Ok(Some(statement))
+    }
+
+    /// Why SQLite's `changes()` right after `translated`, the translation of
+    /// the write `stmt`, does not tell whether `stmt` touched a row, `None`
+    /// when it does.
+    ///
+    /// `changes()` counts the rows the last `INSERT`, `UPDATE` or `DELETE`
+    /// of the trigger changed itself, so it answers for a write emitted as
+    /// one statement on a table. A view's `INSTEAD OF` trigger changes no row
+    /// of the view, so a write landing on one counts none, and a write to a
+    /// table left off the replica emits nothing.
+    fn uncounted_write(
+        stmt: &Statement,
+        translated: &[Statement],
+        schema: &ParserDB,
+        options: &crate::options::TranslationContext<'_>,
+    ) -> Result<Option<String>, Error> {
+        if translated.is_empty()
+            && let Some((table, _)) = off_replica::row_write(stmt)
+            && OffReplica::of(table, schema, options)?.is_some()
+        {
+            return Ok(Some(format!(
+                "FOUND after `{stmt}` reports whether it touched a row of {}, which the replica \
+                 leaves off with the write, since the acting role reads no row of it. A SECURITY \
+                 DEFINER body deciding on the write leaves its trigger to the server.",
+                last_ident_value_or_display(table)
+            )));
+        }
+        let target = match (stmt, translated) {
+            (Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_), [write]) => {
+                write_target(write)
+            }
+            _ => None,
+        };
+        let Some(target) = target else {
+            return Ok(Some(format!(
+                "FOUND after `{stmt}` reports whether it touched a row, which the emitted trigger \
+                 reads only after an INSERT, UPDATE or DELETE it emits as one statement. Test for \
+                 the row with EXISTS instead."
+            )));
+        };
+        if crate::impls::translator_impls::create_trigger::body_write_lands_on_table(
+            target, schema, options,
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "FOUND after a write to `{target}` reports whether it touched a row, and the emitted \
+             write lands on a view, where SQLite's changes() counts no row its INSTEAD OF \
+             triggers change. Test for the row with EXISTS instead."
+        )))
     }
 
     /// The variable an assignment writes, folded, refusing an assignment to a
@@ -3174,6 +3255,31 @@ pub(crate) fn written_relations<N: Visit>(node: &N) -> Vec<String> {
 /// Whether `stmt` changes data.
 fn writes(stmt: &Statement) -> bool {
     !written_relations(stmt).is_empty()
+}
+
+/// The relation `statement`, a translated write, changes rows of.
+fn write_target(statement: &Statement) -> Option<&ObjectName> {
+    let relation = match statement {
+        Statement::Insert(insert) => {
+            return match &insert.table {
+                sqlparser::ast::TableObject::TableName(name) => Some(name),
+                sqlparser::ast::TableObject::TableFunction(_)
+                | sqlparser::ast::TableObject::TableQuery(_) => None,
+            };
+        }
+        Statement::Update(update) => &update.table,
+        Statement::Delete(delete) => {
+            let (sqlparser::ast::FromTable::WithFromKeyword(tables)
+            | sqlparser::ast::FromTable::WithoutKeyword(tables)) = &delete.from;
+            let [table] = tables.as_slice() else { return None };
+            table
+        }
+        _ => return None,
+    };
+    match &relation.relation {
+        TableFactor::Table { name, .. } if relation.joins.is_empty() => Some(name),
+        _ => None,
+    }
 }
 
 /// PostgreSQL's built-in set-returning functions, which can answer no row from

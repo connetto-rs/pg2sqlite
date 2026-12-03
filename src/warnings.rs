@@ -130,9 +130,10 @@ pub enum TranslationWarning {
     /// [`Pg2SqliteOptions::with_foreign_keys_omitted`](crate::options::Pg2SqliteOptions::with_foreign_keys_omitted),
     /// and, under an acting role, a foreign key referencing a column that role
     /// cannot read, which the replica holds as NULL, and a trigger running a
-    /// `SECURITY DEFINER` body that reads a table whose policies may hide rows
-    /// from that role. The owner reads every row on the server, and the
-    /// replica holds only those the acting role reads.
+    /// `SECURITY DEFINER` body that decides on a table the replica leaves off,
+    /// or reads one whose policies may hide rows from that role. The owner
+    /// reads every row on the server, and the replica holds only those the
+    /// acting role reads.
     ///
     /// The construct runs only on the server, so a write the application
     /// makes on the replica sees what it writes, and is refused by it, only
