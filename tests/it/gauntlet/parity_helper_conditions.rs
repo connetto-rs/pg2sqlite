@@ -15,8 +15,10 @@
 //! helper's set keep to, a parent arm kept outside another helper's pairs,
 //! that helper keeping rows or none, an arm reading another helper's rows,
 //! for a helper read in `FROM`, as its rows, its columns under an alias, and
-//! its rows correlated with the row a policy reads, and for a helper's one
-//! value read as a scalar subquery.
+//! its rows correlated with the row a policy reads, for a helper's one value
+//! read as a scalar subquery, and for a test of whether another table holds a
+//! row the request matches, written in an arm beside an arm reading the same
+//! set through another column, or in a helper the arm inlines.
 //! Each helper guards the same table under a policy of its own, which both
 //! engines read before any request and then under every request state. An
 //! insert checked against a helper's one value is accepted, refused, or
@@ -395,6 +397,34 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   WHERE permission.installation_id = authz.installation_id() AND authz.caller_id() IS NULL
 $$;
 
+CREATE FUNCTION authz.unblocked_granted_docs() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT doc.id FROM public.docs doc
+  WHERE doc.id IN (SELECT authz.granted_docs())
+    AND NOT EXISTS (
+      SELECT 1 FROM public.blocks block
+      WHERE block.user_id = authz.caller_id() AND block.state = 'active'
+        AND (block.until_at IS NULL OR block.until_at > now())
+    )
+  UNION
+  SELECT doc.id FROM public.docs doc WHERE doc.org_id IN (SELECT authz.granted_docs())
+$$;
+
+CREATE FUNCTION authz.listed_active_org() RETURNS BOOLEAN
+LANGUAGE sql STABLE SET search_path = '' AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.orgs org
+    WHERE org.id IN (
+        SELECT jsonb_array_elements_text(NULLIF(current_setting('app.org_ids', true), '')::jsonb))
+      AND org.state = 'active' AND (org.closed_at IS NULL OR org.closed_at > now())
+  )
+$$;
+
+CREATE FUNCTION authz.listed_active_org_files() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT doc.id FROM public.docs doc WHERE doc.kind = 'file' AND (SELECT authz.listed_active_org())
+$$;
+
 ALTER FUNCTION authz.caller_id() OWNER TO conditions_owner;
 ALTER FUNCTION authz.installation_id() OWNER TO conditions_owner;
 ALTER FUNCTION authz.link_ids() OWNER TO conditions_owner;
@@ -434,6 +464,9 @@ ALTER FUNCTION authz.kept_member_files() OWNER TO conditions_owner;
 ALTER FUNCTION authz.uncapped_member_docs() OWNER TO conditions_owner;
 ALTER FUNCTION authz.unfiled_member_docs() OWNER TO conditions_owner;
 ALTER FUNCTION authz.acting_org() OWNER TO conditions_owner;
+ALTER FUNCTION authz.unblocked_granted_docs() OWNER TO conditions_owner;
+ALTER FUNCTION authz.listed_active_org() OWNER TO conditions_owner;
+ALTER FUNCTION authz.listed_active_org_files() OWNER TO conditions_owner;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
 GRANT USAGE ON SCHEMA authz TO conditions_owner;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO conditions_owner;
@@ -451,7 +484,7 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app;
 
 /// Each helper's policy over `docs`, one case per condition it carries or
 /// place its rows are read in.
-const CASES: [(&str, &str); 41] = [
+const CASES: [(&str, &str); 43] = [
     ("a joined row", "org_id IN (SELECT authz.member_orgs())"),
     ("a row cap over a joined row", "org_id IN (SELECT authz.administered_orgs())"),
     ("an anti-join, time bounds and a principal", "id IN (SELECT authz.granted_docs())"),
@@ -518,6 +551,8 @@ const CASES: [(&str, &str); 41] = [
          WHERE capped.org_id = docs.org_id AND capped.kind = docs.kind)",
     ),
     ("a helper's one value", "org_id = (SELECT authz.acting_org())"),
+    ("a table test in the arm", "id IN (SELECT authz.unblocked_granted_docs())"),
+    ("a table test in an inlined helper", "id IN (SELECT authz.listed_active_org_files())"),
 ];
 
 /// What a request carries, `''` standing for a setting it sends empty and
@@ -566,7 +601,7 @@ const fn emailed(email: &'static str) -> Request {
     Request { email: Some(email), ..request("", "", "") }
 }
 
-const REQUESTS: [Request; 15] = [
+const REQUESTS: [Request; 16] = [
     request("", "", ""),
     request("u1", "", ""),
     request("u2", "", ""),
@@ -577,6 +612,7 @@ const REQUESTS: [Request; 15] = [
     request("u2", "", "l1"),
     Request { orgs: Some("[\"o2\"]"), ..request("", "", "") },
     Request { orgs: Some("[\"o1\", \"o9\"]"), ..request("u1", "", "") },
+    Request { orgs: Some("[\"o3\"]"), ..request("", "", "") },
     leveled("07"),
     leveled("8"),
     emailed("eve@example.com"),

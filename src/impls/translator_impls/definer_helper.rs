@@ -26,7 +26,7 @@ use sql_traits::{
         ExcludedSet, GrantArm, GrantedTo, HelperArm, HelperSet, ParentArm, ParserDB,
         RequestNormalization, Restriction, Returned, RowCap, RowField, SetPacking, SetSetting,
         SetSource, SettingArm, SettingComparison, SettingContent, SettingRows, SettingValue,
-        TimeBound, TimeComparison, UnsetSetting, WalkArm, WalkDirection,
+        TableTest, TimeBound, TimeComparison, UnsetSetting, WalkArm, WalkDirection,
     },
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
     utils::{
@@ -390,6 +390,7 @@ fn helper_query(
                     ArmCondition::ParentCondition,
                     ArmCondition::Cap,
                     ArmCondition::RequestCondition,
+                    ArmCondition::TableTest,
                 ],
             )
         })
@@ -663,6 +664,8 @@ fn unsupported_argument(name: &ObjectName, argument: &dyn ToString) -> HelperSet
 const ARM: &str = "arm";
 /// The alias of the table an anti-join reads.
 const BLOCKING: &str = "blocking";
+/// The alias of the table a table test reads.
+const TESTED: &str = "tested";
 /// The walk's columns, one per column of the key it walks, numbered from 0.
 const NODE: &str = "node";
 /// The alias of the edges a walk follows, and their columns, a next and a
@@ -1194,7 +1197,9 @@ impl<'db> Lowering<'_, 'db> {
             conditions.extend(time_bounds(&name, joined.time_bounds()));
         }
         match grant.granted_to() {
-            GrantedTo::Request(comparisons) => conditions.extend(comparisons.iter().map(request)),
+            GrantedTo::Request(comparisons) => {
+                conditions.extend(comparisons.iter().map(|comparison| request(ARM, comparison)));
+            }
             GrantedTo::Set(grantees) => {
                 let set = self.source_set(grantees.source(), grantees.set())?;
                 conditions
@@ -1208,6 +1213,9 @@ impl<'db> Lowering<'_, 'db> {
         conditions.extend(grant.unset_settings().iter().map(unset));
         conditions.extend(grant.set_settings().iter().map(carried));
         conditions.extend(grant.request_conditions().iter().map(|held| held.condition().clone()));
+        for test in grant.table_tests() {
+            conditions.push(self.table_test(test));
+        }
         conditions.extend(restrictions(ARM, grant.restrictions()));
         conditions.extend(time_bounds(ARM, grant.time_bounds()));
         for cap in grant.caps() {
@@ -1318,6 +1326,25 @@ impl<'db> Lowering<'_, 'db> {
         }
     }
 
+    /// `[NOT] EXISTS (SELECT 1 FROM <table> [WHERE <conditions>])`.
+    fn table_test(&mut self, test: &TableTest<'db, ParserDB>) -> Expr {
+        self.read.push(test.table());
+        let conditions = test
+            .comparisons()
+            .iter()
+            .map(|comparison| request(TESTED, comparison))
+            .chain(restrictions(TESTED, test.restrictions()))
+            .chain(time_bounds(TESTED, test.time_bounds()));
+        Expr::Exists {
+            subquery: Box::new(single_expr_query(
+                Expr::Value(Value::Number("1".into(), false).into()),
+                from_relation(aliased_table(test.table(), TESTED)),
+                conjunction(conditions),
+            )),
+            negated: !test.exists(),
+        }
+    }
+
     /// `<columns> NOT IN (<set>)`, which is `NULL`, dropping the row, where a
     /// column holds `NULL` and the set a row matching the others, or the set
     /// holds a row with `NULL` matching the row's other values but no row
@@ -1383,6 +1410,7 @@ impl<'a, 'db> Membership<'a, 'db> {
                     && grant.restrictions().is_empty()
                     && grant.time_bounds().is_empty()
                     && grant.anti_joins().is_empty()
+                    && grant.table_tests().is_empty()
                     && grant.exclusions().is_empty();
                 if !unconditioned {
                     return None;
@@ -1643,12 +1671,12 @@ fn time_bounds<'r>(
     })
 }
 
-/// The arm's columns compared with the value, the set or the set of rows the
-/// request carries, read as the body reads it.
-fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
+/// The columns of the row `relation` names compared with the value, the set
+/// or the set of rows the request carries, read as the body reads it.
+fn request(relation: &str, comparison: &SettingComparison<'_, ParserDB>) -> Expr {
     let name = comparison.setting().name();
     let read = |empty_is_null| setting_read(name, comparison.raises_when_unset(), empty_is_null);
-    let arm_column = |column| qualified(ARM, declared_column_ident(column));
+    let row_column = |column| qualified(relation, declared_column_ident(column));
     match comparison.operands() {
         ComparisonOperands::Caller { column, identity: declared }
         | ComparisonOperands::Principal { column, identity: declared, .. }
@@ -1660,13 +1688,13 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
                 };
                 value = simple_function_expr(function, vec![value], None);
             }
-            equals(arm_column(column), cast(value, (*declared).clone()))
+            equals(row_column(column), cast(value, (*declared).clone()))
         }
         ComparisonOperands::Set { column, element, packing: SetPacking::Delimited(delimiter) } => {
             // `string_to_array` unpacks `''` to no element, so the read needs
             // no `NULLIF`.
             Expr::AnyOp {
-                left: Box::new(arm_column(column)),
+                left: Box::new(row_column(column)),
                 compare_op: BinaryOperator::Eq,
                 right: Box::new(cast(split(read(false), delimiter), array_of(element))),
                 is_some: false,
@@ -1679,7 +1707,7 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
                 None,
             );
             in_query(
-                arm_column(column),
+                row_column(column),
                 single_expr_query(cast(elements, (*element).clone()), Vec::new(), None),
             )
         }
@@ -1696,7 +1724,7 @@ fn request(comparison: &SettingComparison<'_, ParserDB>) -> Expr {
                 .collect();
             let select = make_simple_select(projection, from_relation(rows), None);
             in_query(
-                row(columns.iter().map(|(column, _)| arm_column(column)).collect()),
+                row(columns.iter().map(|(column, _)| row_column(column)).collect()),
                 make_query(None, SetExpr::Select(Box::new(select))),
             )
         }
