@@ -48,7 +48,9 @@ use crate::{
     impls::{
         ast_builder,
         expr_helpers::{concat, for_each_child_expr, is_not_null, is_null, map_expr_children},
-        function_helpers::{integer_literal, simple_function_expr, string_literal},
+        function_helpers::{
+            integer_literal, scalar_subquery_projection, simple_function_expr, string_literal,
+        },
         object_name::{append_suffix, last_ident, quote_identifier, quoted_ident},
         privileges::{RoleTable, has_backing_table},
         query_builder::{
@@ -373,14 +375,27 @@ fn refuse_computed_write_statements(
         .collect()
 }
 
-/// True when `expr` is the boolean literal `true`, possibly wrapped in
-/// redundant parentheses. Such a predicate constrains nothing.
+/// The value `expr` has on every row, when it is built of boolean literals,
+/// `NOT`, `AND`, `OR` and subqueries selecting one from nothing.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn is_true_literal(expr: &Expr) -> bool {
+fn constant_truth(expr: &Expr) -> Option<bool> {
     match expr {
-        Expr::Value(value) => matches!(value.value, Value::Boolean(true)),
-        Expr::Nested(inner) => is_true_literal(inner),
-        _ => false,
+        Expr::Value(value) => {
+            match value.value {
+                Value::Boolean(value) => Some(value),
+                _ => None,
+            }
+        }
+        Expr::Nested(inner) => constant_truth(inner),
+        Expr::Subquery(_) => constant_truth(scalar_subquery_projection(expr)?),
+        Expr::UnaryOp { op: UnaryOperator::Not, expr } => constant_truth(expr).map(|value| !value),
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+            Some(constant_truth(left)? && constant_truth(right)?)
+        }
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
+            Some(constant_truth(left)? || constant_truth(right)?)
+        }
+        _ => None,
     }
 }
 
@@ -427,9 +442,8 @@ fn combine_policy_predicates(
 
     let mut permissive = Vec::new();
     let mut restrictive = Vec::new();
-    let has_permissive = !gate.permissive().is_empty();
-    // One literally-true permissive term makes the whole permissive OR true.
     let mut permissive_always_true = false;
+    let mut restrictive_never_true = false;
 
     let terms = gate
         .permissive()
@@ -478,24 +492,16 @@ fn combine_policy_predicates(
         if let Some(prefix) = prefix {
             fold_guard(&mut transformed, prefix, stored);
         }
-        // A literally-true predicate constrains nothing. For a permissive
-        // policy this means the permissive OR is satisfied for every row, so
-        // we record that and skip adding any conjunct for it. For a restrictive
-        // policy a true predicate constrains nothing and can also be dropped.
-        if is_true_literal(&transformed) {
-            if !is_restrictive {
-                permissive_always_true = true;
-            }
-            continue;
-        }
-        if is_restrictive {
-            restrictive.push(Expr::Nested(Box::new(transformed)));
-        } else {
-            permissive.push(Expr::Nested(Box::new(transformed)));
+        // A constant condition would leave the exemption beside it redundant.
+        match constant_truth(&transformed) {
+            Some(true) => permissive_always_true |= !is_restrictive,
+            Some(false) => restrictive_never_true |= is_restrictive,
+            None if is_restrictive => restrictive.push(Expr::Nested(Box::new(transformed))),
+            None => permissive.push(Expr::Nested(Box::new(transformed))),
         }
     }
 
-    if !has_permissive {
+    if restrictive_never_true || (!permissive_always_true && permissive.is_empty()) {
         return Ok(PolicyPredicate::DenyAll);
     }
 
@@ -504,7 +510,7 @@ fn combine_policy_predicates(
     // restrictive conjunct follows. Adding it unconditionally would churn every
     // snapshot with semantically identical output.
     let mut conjuncts = Vec::new();
-    // When any permissive policy is literally true, the OR of all permissive
+    // When any permissive policy is constantly true, the OR of all permissive
     // conditions is true. No permissive conjunct is needed and the collected
     // non-true permissive predicates are vacuous (true OR anything = true).
     if !permissive_always_true && !permissive.is_empty() {

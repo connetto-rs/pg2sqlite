@@ -8,6 +8,8 @@ use std::sync::{
 
 use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use sqlippy::prelude::{Constrainer, DefaultConstrainer, ParseOptions, ParserDB};
+use sqlparser::dialect::SQLiteDialect;
 
 use crate::{helpers, helpers::deployment::deployment};
 
@@ -245,6 +247,23 @@ CREATE POLICY sealed_notes_write ON sealed_notes FOR INSERT TO app WITH CHECK (t
 GRANT SELECT, INSERT ON sealed_notes TO app;
 ";
 
+const CONSTANT_POLICY_SCHEMA: &str = "
+CREATE ROLE app NOLOGIN;
+CREATE FUNCTION kind_allows(kind TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
+    AS $$ SELECT kind = 'sample' $$;
+CREATE TABLE open_kinds (id TEXT PRIMARY KEY);
+ALTER TABLE open_kinds ENABLE ROW LEVEL SECURITY;
+CREATE POLICY open_kinds_read ON open_kinds FOR SELECT TO app
+    USING ((SELECT kind_allows('sample') AND kind_allows('sample')));
+INSERT INTO open_kinds (id) VALUES ('sample');
+CREATE TABLE closed_kinds (id TEXT PRIMARY KEY);
+ALTER TABLE closed_kinds ENABLE ROW LEVEL SECURITY;
+CREATE POLICY closed_kinds_read ON closed_kinds FOR SELECT TO app
+    USING ((SELECT NOT kind_allows('sample')));
+INSERT INTO closed_kinds (id) VALUES ('sample');
+GRANT SELECT ON open_kinds, closed_kinds TO app;
+";
+
 mod schema {
     diesel::table! {
         shared_items (id) {
@@ -373,6 +392,16 @@ mod schema {
     }
     diesel::table! {
         sealed_notes (id) {
+            id -> Text,
+        }
+    }
+    diesel::table! {
+        open_kinds (id) {
+            id -> Text,
+        }
+    }
+    diesel::table! {
+        closed_kinds (id) {
             id -> Text,
         }
     }
@@ -1183,6 +1212,45 @@ fn exempt_reads_see_every_row_through_the_view() {
     assert_eq!(reads(&mut connection), (vec!["n1".into()], vec!["s1".into()], vec!["n1".into()]));
     exempt.store(false, Ordering::Relaxed);
     assert_eq!(reads(&mut connection), (Vec::new(), Vec::new(), Vec::new()));
+}
+
+/// A policy the acting role folds to a constant decides every row alone, so
+/// SQLippy finds no redundant exemption test beside it.
+#[test]
+fn a_constant_policy_leaves_the_exemption_nothing_to_decide() {
+    let script = Pg2Sqlite::default()
+        .sql(CONSTANT_POLICY_SCHEMA)
+        .expect("parse PostgreSQL")
+        .translate(&role_options())
+        .expect("translate SQLite");
+    let statements: Vec<String> = script.iter().map(ToString::to_string).collect();
+    let script = format!("{};", statements.join(";\n"));
+    let database = ParseOptions::default()
+        .parse::<SQLiteDialect>(&script)
+        .expect("the translation parses as SQLite");
+    let redundant: Vec<String> = DefaultConstrainer::<ParserDB>::default()
+        .diagnostics(&database)
+        .into_iter()
+        .map(|diagnostic| diagnostic.to_string())
+        .filter(|finding| finding.contains("redundant_term"))
+        .collect();
+    assert!(redundant.is_empty(), "{}", redundant.join("\n"));
+
+    let (mut connection, exempt) = load_exempt(CONSTANT_POLICY_SCHEMA);
+    let reads = |connection: &mut SqliteConnection| {
+        let open = schema::open_kinds::table
+            .select(schema::open_kinds::id)
+            .load::<String>(connection)
+            .expect("read open kinds through the view");
+        let closed = schema::closed_kinds::table
+            .select(schema::closed_kinds::id)
+            .load::<String>(connection)
+            .expect("read closed kinds through the view");
+        (open, closed)
+    };
+    assert_eq!(reads(&mut connection), (vec!["sample".into()], vec!["sample".into()]));
+    exempt.store(false, Ordering::Relaxed);
+    assert_eq!(reads(&mut connection), (vec!["sample".into()], Vec::new()));
 }
 
 /// A connection is refused when it would retranslate on its own a unit a
