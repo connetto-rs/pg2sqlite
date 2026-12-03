@@ -31,7 +31,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        expr_helpers::case_when,
+        expr_helpers::{case_when, is_not_null},
         function_helpers::{
             number_literal, simple_function_expr, single_quoted_literal, string_literal,
         },
@@ -609,16 +609,7 @@ fn document_spine(expr: &Expr) -> Option<(DocumentRoot, Vec<Step<'_>>)> {
                 current = root;
             }
             Expr::Cast { expr: inner, data_type: DataType::JSON | DataType::JSONB, .. } => {
-                let Expr::Function(func) = setting_operand(inner) else { return None };
-                let (read, empty_is_null) =
-                    match crate::impls::idioms::extract_nullif_wrapped(func, "current_setting", "")
-                    {
-                        Some(read) => (read, true),
-                        None => (func, false),
-                    };
-                let Some(SessionRead::Setting(name)) = session_read_of_function(read) else {
-                    return None;
-                };
+                let (name, empty_is_null) = setting_text(inner)?;
                 break DocumentRoot { name, empty_is_null };
             }
             _ => return None,
@@ -626,6 +617,20 @@ fn document_spine(expr: &Expr) -> Option<(DocumentRoot, Vec<Step<'_>>)> {
     };
     steps.reverse();
     Some((root, steps))
+}
+
+/// The setting `text` reads, written `current_setting(...)` or
+/// `NULLIF(current_setting(...), '')`, with whether the read takes an empty
+/// setting as NULL, or `None` when `text` reads no custom setting.
+pub(crate) fn setting_text(text: &Expr) -> Option<(String, bool)> {
+    let Expr::Function(function) = setting_operand(text) else { return None };
+    let (read, empty_is_null) =
+        match crate::impls::idioms::extract_nullif_wrapped(function, "current_setting", "") {
+            Some(read) => (read, true),
+            None => (function, false),
+        };
+    let Some(SessionRead::Setting(name)) = session_read_of_function(read) else { return None };
+    Some((name, empty_is_null))
 }
 
 /// The keys `steps` read and whether the last answers text.
@@ -1139,12 +1144,6 @@ pub(crate) fn json_set_membership(
 /// `(x, ...) IN (SELECT <stored field>, ... FROM json_each(<array>))` for a
 /// membership test over a set of rows packed as a JSON array of objects, or
 /// `None` when `query` expands no setting into rows.
-///
-/// PostgreSQL raises where the document is no array or an element is no
-/// object, while SQLite's `json_each` walks an object's values and answers a
-/// scalar as one row, so the replica raises PostgreSQL's message for both. A
-/// key an object lacks or holds `null` under reads as `NULL`, which matches
-/// no row on either engine.
 fn json_rows_membership(
     translated_left: impl FnOnce() -> Result<Expr, Error>,
     query: &Query,
@@ -1153,10 +1152,76 @@ fn json_rows_membership(
 ) -> Result<Option<Expr>, Error> {
     let Some(rows) = rows_subquery(query) else { return Ok(None) };
     let Some((root, steps)) = document_spine(rows.document) else { return Ok(None) };
-    let (value, array, pattern) = json_document(&root, &steps, options)?;
+    let projected = rows.projected.iter().map(|&position| (position, None));
+    let rows = json_rows(&root, &steps, &rows.definitions, projected, options)?;
+    Ok(Some(Expr::In {
+        expr: Box::new(translated_left()?),
+        target: InTarget::Subquery(Box::new(rows)),
+        negated,
+        global: false,
+    }))
+}
+
+/// The rows `FROM jsonb_to_recordset(<document>) [AS] r (<key> <type>, ...)`
+/// reads where a table goes, each column the alias defines under its name,
+/// or `None` when `arguments` pass no setting's document.
+///
+/// # Errors
+///
+/// Refuses a call defining no column or a column without its type, since
+/// PostgreSQL returns a record's fields only through a column definition
+/// list, and the rows [`json_rows`] refuses.
+pub(crate) fn json_rows_relation(
+    arguments: &[FunctionArg],
+    alias: Option<&TableAlias>,
+    options: &Pg2SqliteOptions,
+) -> Option<Result<Query, Error>> {
+    let (root, steps) = document_spine(sole_argument(arguments)?)?;
+    let columns = alias.map_or(&[][..], |alias| alias.columns.as_slice());
+    let definitions = columns
+        .iter()
+        .map(|column| Some((folded(&column.name), column.data_type.as_ref()?)))
+        .collect::<Option<Vec<_>>>()
+        .filter(|definitions| !definitions.is_empty());
+    let Some(definitions) = definitions else {
+        return Some(Err(Error::forward_refusal(format!(
+            "jsonb_to_recordset() reads the rows of current_setting('{}') where a table goes, and \
+             PostgreSQL returns them only through a column definition list giving each field its \
+             type, as AS r (<field> <type>, ...).",
+            root.name
+        ))));
+    };
+    let projected = columns.iter().map(|column| &column.name).enumerate();
+    Some(json_rows(
+        &root,
+        &steps,
+        &definitions,
+        projected.map(|(at, name)| (at, Some(name))),
+        options,
+    ))
+}
+
+/// `SELECT <stored field> [AS <name>], ... FROM json_each(<array>)`, the
+/// rows a set of rows packed as a JSON array of objects holds, answering for
+/// each `(position, name)` of `projected` the field `definitions` holds at
+/// `position`.
+///
+/// PostgreSQL raises where the document is no array or an element is no
+/// object, while SQLite's `json_each` walks an object's values and answers a
+/// scalar as one row, so the replica raises PostgreSQL's message for both. A
+/// key an object lacks or holds `null` under reads as `NULL`, which matches
+/// no row on either engine.
+fn json_rows<'n>(
+    root: &DocumentRoot,
+    steps: &[Step<'_>],
+    definitions: &[(String, &DataType)],
+    projected: impl IntoIterator<Item = (usize, Option<&'n Ident>)>,
+    options: &Pg2SqliteOptions,
+) -> Result<Query, Error> {
+    let (value, array, pattern) = json_document(root, steps, options)?;
     let fields = row_fields(&pattern, value)?;
     let field_pattern = |key: &str| format!("the field {key} of the rows of {pattern}");
-    for (key, written) in &rows.definitions {
+    for (key, written) in definitions {
         let field = fields.iter().find(|field| field.name == *key).ok_or_else(|| {
             Error::SessionJsonFieldNotDeclared {
                 pattern: pattern.clone(),
@@ -1176,17 +1241,20 @@ fn json_rows_membership(
             });
         }
     }
-    let values = rows
-        .projected
-        .iter()
-        .map(|&position| {
-            let (key, data_type) = &rows.definitions[position];
+    let values = projected
+        .into_iter()
+        .map(|(position, name)| {
+            let (key, data_type) = &definitions[position];
             let text = json_operator(
                 Expr::Identifier(Ident::new("value")),
                 BinaryOperator::LongArrow,
                 &sqlite_json_path(&pattern, core::slice::from_ref(key))?,
             );
-            stored_value(&field_pattern(key), data_type, text, options).map(SelectItem::UnnamedExpr)
+            let value = stored_value(&field_pattern(key), data_type, text, options)?;
+            Ok(match name {
+                Some(alias) => SelectItem::ExprWithAlias { expr: value, alias: alias.clone() },
+                None => SelectItem::UnnamedExpr(value),
+            })
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let raised = crate::impls::translator_impls::expr::raised_error;
@@ -1210,12 +1278,7 @@ fn json_rows_membership(
     );
     let each = table_function_factor("json_each", vec![document], None, false);
     let select = make_simple_select(values, from_relation(each), Some(objects));
-    Ok(Some(Expr::In {
-        expr: Box::new(translated_left()?),
-        target: InTarget::Subquery(Box::new(make_query(None, SetExpr::Select(Box::new(select))))),
-        negated,
-        global: false,
-    }))
+    Ok(make_query(None, SetExpr::Select(Box::new(select))))
 }
 
 /// What `x = ANY(string_to_array(<setting>, written)[::T[]])` becomes, `cast`
@@ -1264,19 +1327,72 @@ pub(crate) fn delimited_set_membership(
     Ok(split_membership(translated_left, text, written, value, negated))
 }
 
-/// The column the rows of [`split_membership`] answer each element in.
+/// The rows `unnest(string_to_array(<setting>, written)[::T[]])` reads where
+/// a table goes, each element in the column `column`, `cast` being the
+/// element type of the written array cast.
+///
+/// A NULL setting and an empty one split into no element, so the rows need
+/// no read of an empty setting as NULL.
+///
+/// # Errors
+///
+/// Refuses a setting the deployment declares as no set joined by `written`
+/// and a cast to another type than its elements'.
+pub(crate) fn delimited_set_rows(
+    name: &str,
+    written: &str,
+    cast: Option<&DataType>,
+    column: Ident,
+    options: &Pg2SqliteOptions,
+) -> Result<Query, Error> {
+    let setting = setting(name, options)?;
+    let element = setting.delimited_set(written)?;
+    let value = typed_reading(
+        &format!("the elements of {}", setting.pattern()),
+        element,
+        cast,
+        Expr::Identifier(Ident::new(SPLIT_ELEMENT)),
+        options,
+    )?;
+    Ok(split_rows(
+        setting.call(),
+        written,
+        SelectItem::ExprWithAlias { expr: value, alias: column },
+    ))
+}
+
+/// The column the rows of [`split_rows`] answer each element in.
 const SPLIT_ELEMENT: &str = "pg2sqlite_element";
 
 /// `x = ANY(string_to_array(text, delimiter)::T[])` as a membership test over
-/// the elements split into rows, each read through `value`.
+/// the elements [`split_rows`] answers, each read through `value`. A NULL
+/// text answers NULL, hence the `IS NOT NULL` guard.
+fn split_membership(left: Expr, text: Expr, delimiter: &str, value: Expr, negated: bool) -> Expr {
+    let guard = is_not_null(text.clone());
+    let elements = split_rows(text, delimiter, SelectItem::UnnamedExpr(value));
+    let expr = case_when(
+        guard,
+        Expr::In {
+            expr: Box::new(left),
+            target: InTarget::Subquery(Box::new(elements)),
+            negated: false,
+            global: false,
+        },
+        None,
+    );
+    if negated { crate::impls::expr_helpers::not_predicate(expr) } else { expr }
+}
+
+/// The elements `string_to_array(text, delimiter)` splits `text` into, one
+/// row each answering `element`, which reads the element as
+/// [`SPLIT_ELEMENT`].
 ///
 /// The recursive query splits left to right as `string_to_array` does, so a
-/// longer delimiter splits where the server does. A NULL text answers NULL,
-/// hence the `IS NOT NULL` guard, and no element is NULL, which is what tells
-/// the anchor row apart.
-fn split_membership(left: Expr, text: Expr, delimiter: &str, value: Expr, negated: bool) -> Expr {
-    const TEMPLATE: &str = "CASE WHEN pg2sqlite_text IS NOT NULL THEN pg2sqlite_left IN (\
-        WITH RECURSIVE pg2sqlite_split(pg2sqlite_element, pg2sqlite_rest) AS (\
+/// longer delimiter splits where the server does. A NULL or empty text splits
+/// into no row, and no element is NULL, which is what tells the anchor row
+/// apart.
+fn split_rows(text: Expr, delimiter: &str, element: SelectItem) -> Query {
+    const TEMPLATE: &str = "WITH RECURSIVE pg2sqlite_split(pg2sqlite_element, pg2sqlite_rest) AS (\
         SELECT NULL, pg2sqlite_text WHERE pg2sqlite_text <> '' \
         UNION ALL SELECT \
         CASE WHEN instr(pg2sqlite_rest, pg2sqlite_delimiter) > 0 \
@@ -1286,31 +1402,31 @@ fn split_membership(left: Expr, text: Expr, delimiter: &str, value: Expr, negate
         THEN substr(pg2sqlite_rest, instr(pg2sqlite_rest, pg2sqlite_delimiter) + pg2sqlite_length) \
         END \
         FROM pg2sqlite_split WHERE pg2sqlite_rest IS NOT NULL) \
-        SELECT pg2sqlite_value FROM pg2sqlite_split WHERE pg2sqlite_element IS NOT NULL) END";
-    let mut expr = sqlparser::parser::Parser::new(&sqlparser::dialect::SQLiteDialect {})
+        SELECT pg2sqlite_element FROM pg2sqlite_split WHERE pg2sqlite_element IS NOT NULL";
+    let mut query = sqlparser::parser::Parser::new(&sqlparser::dialect::SQLiteDialect {})
         .try_with_sql(TEMPLATE)
-        .and_then(|mut parser| parser.parse_expr())
-        .expect("the split template is a constant SQLite expression");
+        .and_then(|mut parser| parser.parse_query())
+        .expect("the split template is a constant SQLite query");
     let mut placeholders = Placeholders {
         text,
-        left,
         delimiter: string_literal(delimiter),
         length: crate::impls::function_helpers::number_literal(
             &delimiter.chars().count().to_string(),
         ),
-        value,
     };
-    let _: core::ops::ControlFlow<()> = walk_mut(&mut expr, &mut placeholders);
-    if negated { crate::impls::expr_helpers::not_predicate(expr) } else { expr }
+    let _: core::ops::ControlFlow<()> = walk_mut(&mut *query, &mut placeholders);
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        unreachable!("the split template answers one SELECT")
+    };
+    select.projection = vec![element];
+    *query
 }
 
-/// The expressions [`split_membership`]'s template names by placeholder.
+/// The expressions [`split_rows`]'s template names by placeholder.
 struct Placeholders {
     text: Expr,
-    left: Expr,
     delimiter: Expr,
     length: Expr,
-    value: Expr,
 }
 
 impl sqlparser::ast::VisitorMut for Placeholders {
@@ -1320,10 +1436,8 @@ impl sqlparser::ast::VisitorMut for Placeholders {
         if let Expr::Identifier(ident) = expr {
             let replacement = match ident.value.as_str() {
                 "pg2sqlite_text" => Some(&self.text),
-                "pg2sqlite_left" => Some(&self.left),
                 "pg2sqlite_delimiter" => Some(&self.delimiter),
                 "pg2sqlite_length" => Some(&self.length),
-                "pg2sqlite_value" => Some(&self.value),
                 _ => None,
             };
             if let Some(replacement) = replacement {

@@ -60,6 +60,9 @@ mod parity_request_conditions;
 #[path = "gauntlet/parity_row_set_setting.rs"]
 mod parity_row_set_setting;
 
+#[path = "gauntlet/parity_setting_set_helpers.rs"]
+mod parity_setting_set_helpers;
+
 #[path = "gauntlet/parity_set_returning_helpers.rs"]
 mod parity_set_returning_helpers;
 
