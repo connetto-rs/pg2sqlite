@@ -24,7 +24,7 @@ use sql_traits::{
         ActingRole, GatedCommand, IdentifierCase, ParserDB, RowGate, RowSecurity, RowStatement,
         RowVersion, TargetName,
     },
-    traits::{ColumnLike, DatabaseLike, PolicyLike, TableLike, TriggerLike},
+    traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike, TriggerLike},
     utils::walk::{walk, walk_mut},
 };
 use sqlparser::{
@@ -915,7 +915,17 @@ fn row_security<'s>(
     statement: RowStatement,
     options: &Pg2SqliteOptions,
 ) -> Result<Rows<'s>, Error> {
-    let answer = table.row_security(statement, acting_role(schema, options)?, schema);
+    settled_rows(table, schema, statement, acting_role(schema, options)?)
+}
+
+/// What row-level security applies to `statement` on `table` for `role`.
+fn settled_rows<'s>(
+    table: &'s CreateTable,
+    schema: &'s ParserDB,
+    statement: RowStatement,
+    role: ActingRole<'s, <ParserDB as DatabaseLike>::Role>,
+) -> Result<Rows<'s>, Error> {
+    let answer = table.row_security(statement, role, schema);
     let refusal = |reason: String| Err(Error::forward_refusal(reason));
     match answer {
         Ok(RowSecurity::Exempt(_)) => Ok(Rows::Exempt),
@@ -2104,6 +2114,16 @@ fn backing_rows(
     grants: &RoleTable,
     selection: Option<Expr>,
 ) -> sqlparser::ast::Query {
+    rows_of(generated_object_name(&ctx.inner_table_name), grants, selection)
+}
+
+/// The columns `grants` lets the role read from `relation`, filtered by
+/// `selection`.
+fn rows_of(
+    relation: ObjectName,
+    grants: &RoleTable,
+    selection: Option<Expr>,
+) -> sqlparser::ast::Query {
     let projection = grants
         .readable()
         .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(quoted_ident(column))))
@@ -2112,10 +2132,293 @@ fn backing_rows(
         None,
         SetExpr::Select(Box::new(make_simple_select(
             projection,
-            from_relation(plain_table_factor(generated_object_name(&ctx.inner_table_name))),
+            from_relation(plain_table_factor(relation)),
             selection,
         ))),
     )
+}
+
+/// The rows of `table` a view owned by `owner` reads, as the body of a
+/// derived table standing for the table, every column of `backing`, the
+/// backing table, read through `owner`'s `SELECT` policies. `None` where the
+/// policies exempt `owner`, who reads `backing` itself.
+///
+/// The view runs in the caller's session, so a `current_user` in the policies
+/// is the caller, as PostgreSQL evaluates it.
+///
+/// # Errors
+///
+/// Fails as [`rls_read_predicate`] does.
+pub(crate) fn owner_read_rows(
+    table: &CreateTable,
+    owner: &<ParserDB as DatabaseLike>::Role,
+    backing: &ObjectName,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Option<sqlparser::ast::Query>, Error> {
+    let rows = settled_rows(table, schema, RowStatement::Select, ActingRole::Declared(owner))?;
+    if matches!(rows, Rows::Exempt) {
+        return Ok(None);
+    }
+    let predicate = combine_policy_predicates(
+        rows.gate(GatedCommand::Select, RowVersion::Existing),
+        PolicyBindings { prefix: None, substitutions: &[], stored: &[] },
+        options,
+        table,
+        schema,
+        emit,
+    )?;
+    let grants = RoleTable::of(table, None, schema)?;
+    Ok(Some(rows_of(backing.clone(), &grants, read_filter(predicate, options))))
+}
+
+/// A write through a view running as `owner`, whom `table`'s policies bind.
+pub(crate) struct OwnerWrite<'a> {
+    /// The table the write lands on.
+    pub(crate) table: &'a CreateTable,
+    /// The view's owner.
+    pub(crate) owner: &'a <ParserDB as DatabaseLike>::Role,
+    /// The command written.
+    pub(crate) event: crate::impls::derived_writes::Event,
+    /// The condition picking the backing row the trigger's `OLD` stands for,
+    /// `None` for an insert.
+    pub(crate) existing: Option<Expr>,
+    /// The condition picking the backing row the write leaves, `None` where
+    /// the write cannot name it.
+    pub(crate) written: Option<Expr>,
+}
+
+impl OwnerWrite<'_> {
+    /// The statements holding the write to `owner`'s policies, the first to
+    /// run before the write and the second after it.
+    ///
+    /// Before an `UPDATE` or `DELETE`, the trigger leaves alone the backing
+    /// row `existing` picks where the command's `USING` clauses hide it, as
+    /// PostgreSQL skips such a row. The rows reach the trigger through the
+    /// view, which has already read them through `owner`'s `SELECT` policies.
+    /// After an `INSERT` or `UPDATE`, it refuses the stored row `written`
+    /// picks where it fails `WITH CHECK` or, read back, the `SELECT` policies.
+    /// A refusal after the write backs it out, and it judges the row a
+    /// `BEFORE` trigger returned, as PostgreSQL does.
+    ///
+    /// The policies run in the caller's session, so a `current_user` in them
+    /// is the caller, as PostgreSQL evaluates it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`row_security`] and translating the policies do.
+    pub(crate) fn guards(
+        mut self,
+        schema: &ParserDB,
+        options: &crate::options::TranslationContext<'_>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<(Vec<Statement>, Vec<Statement>), Error> {
+        use crate::impls::derived_writes::Event;
+        let statement = match self.event {
+            Event::Insert => RowStatement::Insert { returning: false },
+            Event::Update => RowStatement::Update { reads: true },
+            Event::Delete | Event::Truncate => RowStatement::Delete { reads: true },
+        };
+        let rows = settled_rows(self.table, schema, statement, ActingRole::Declared(self.owner))?;
+        let mut combine = |command, row| {
+            combine_policy_predicates(
+                rows.gate(command, row),
+                PolicyBindings { prefix: None, substitutions: &[], stored: &[] },
+                options,
+                self.table,
+                schema,
+                &mut *emit,
+            )
+        };
+        let (skipped, check, read_back, command) = match self.event {
+            Event::Insert => {
+                (
+                    None,
+                    combine(GatedCommand::Insert, RowVersion::Inserted)?,
+                    combine(GatedCommand::Select, RowVersion::Inserted)?,
+                    WriteCommand::Insert,
+                )
+            }
+            Event::Update => {
+                (
+                    Some((
+                        GatedCommand::Update,
+                        combine(GatedCommand::Update, RowVersion::Existing)?,
+                    )),
+                    combine(GatedCommand::Update, RowVersion::Updated)?,
+                    combine(GatedCommand::Select, RowVersion::Updated)?,
+                    WriteCommand::Update,
+                )
+            }
+            Event::Delete | Event::Truncate => {
+                (
+                    Some((
+                        GatedCommand::Delete,
+                        combine(GatedCommand::Delete, RowVersion::Existing)?,
+                    )),
+                    PolicyPredicate::AllowAll,
+                    PolicyPredicate::AllowAll,
+                    WriteCommand::Delete,
+                )
+            }
+        };
+        let table_name = self.table.table_name();
+        let before = match (skipped, self.existing.take()) {
+            (Some((gated, using)), Some(existing)) => {
+                let denies = rows.has_no_policy(gated, RowVersion::Existing);
+                self.skip(existing, using, denies, command, options)
+            }
+            _ => None,
+        };
+        let message = if self.event == Event::Insert
+            && rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted)
+        {
+            no_policy(command, table_name)
+        } else {
+            RLS_VIOLATION.to_string()
+        };
+        let written = self.written.take();
+        let after = self.refuse(written, violation([check, read_back]), &message, options);
+        Ok((before.into_iter().collect(), after.into_iter().collect()))
+    }
+
+    /// The statement leaving alone the existing row `existing` picks where
+    /// `using` does not admit it, or, where the command has no policy,
+    /// `denies`, every row, which strict write denial refuses instead.
+    fn skip(
+        &self,
+        existing: Expr,
+        using: PolicyPredicate,
+        denies: bool,
+        command: WriteCommand,
+        options: &Pg2SqliteOptions,
+    ) -> Option<Statement> {
+        let predicate = match using {
+            PolicyPredicate::AllowAll if !denies => return None,
+            PolicyPredicate::Expr(predicate) if !denies => predicate,
+            _ if options.is_strict_rls_write_deny() => {
+                return Some(ast_builder::raise_statement(
+                    "ABORT",
+                    Some(&no_policy(command, self.table.table_name())),
+                    write_guard_condition_expr(None, options),
+                ));
+            }
+            _ => {
+                return Some(ast_builder::raise_statement(
+                    "IGNORE",
+                    None,
+                    write_guard_condition_expr(None, options),
+                ));
+            }
+        };
+        let admitted = Expr::BinaryOp {
+            left: Box::new(Expr::Nested(Box::new(existing))),
+            op: BinaryOperator::And,
+            right: Box::new(Expr::Nested(Box::new(policy_or_exemption_expr(*predicate, options)))),
+        };
+        Some(ast_builder::raise_statement(
+            "IGNORE",
+            None,
+            Some(self.stored(admitted, true, options)),
+        ))
+    }
+
+    /// The statement refusing with `message` the row `written` picks where
+    /// `failing` describes it, `None` where no row fails.
+    fn refuse(
+        &self,
+        written: Option<Expr>,
+        failing: Violation,
+        message: &str,
+        options: &Pg2SqliteOptions,
+    ) -> Option<Statement> {
+        let failing = match failing {
+            Violation::Rows(None) => return None,
+            Violation::Every => None,
+            Violation::Rows(Some(failing)) => Some(failing),
+        };
+        let condition = match (failing, written) {
+            (None, _) => write_guard_condition_expr(None, options),
+            (Some(failing), Some(written)) => {
+                let failing = Expr::BinaryOp {
+                    left: Box::new(Expr::Nested(Box::new(written))),
+                    op: BinaryOperator::And,
+                    right: Box::new(Expr::Nested(failing)),
+                };
+                write_guard_condition_expr(Some(self.stored(failing, false, options)), options)
+            }
+            (Some(_), None) => {
+                let refusal = format!(
+                    "{}cannot hold the new row of table \"{}\" to the row-level security \
+                     policies of '{}', because the write does not pass every column of the \
+                     table's primary key through, so the replica cannot read the row back",
+                    crate::sqlstate::message_prefix(sqlstate::pg::FEATURE_NOT_SUPPORTED),
+                    self.table.table_name(),
+                    self.owner.name()
+                );
+                return Some(ast_builder::raise_statement("ABORT", Some(&refusal), None));
+            }
+        };
+        Some(ast_builder::raise_statement("ABORT", Some(message), condition))
+    }
+
+    /// Whether some backing row matches `selection`, or, `negated`, none does.
+    fn stored(&self, selection: Expr, negated: bool, options: &Pg2SqliteOptions) -> Expr {
+        let ctx = RlsTriggerContext::new(self.table, options);
+        Expr::Exists {
+            subquery: Box::new(single_expr_query(
+                integer_literal(1),
+                from_relation(plain_table_factor(generated_object_name(&ctx.inner_table_name))),
+                Some(selection),
+            )),
+            negated,
+        }
+    }
+}
+
+/// Whether `table`'s policies bind `owner` when it reads the table.
+///
+/// # Errors
+///
+/// Refuses policies PostgreSQL cannot settle for `owner`, and returns the
+/// lookup errors settling them meets.
+pub(crate) fn binds_owner(
+    table: &CreateTable,
+    owner: &<ParserDB as DatabaseLike>::Role,
+    schema: &ParserDB,
+) -> Result<bool, Error> {
+    let rows = settled_rows(table, schema, RowStatement::Select, ActingRole::Declared(owner))?;
+    Ok(!matches!(rows, Rows::Exempt))
+}
+
+/// Whether a locking read of `table` as `owner` reads fewer rows than a plain
+/// read as `owner`, which is where the `USING` clauses of the `UPDATE` policies
+/// binding `owner` hide a row.
+///
+/// # Errors
+///
+/// Fails as [`rls_read_predicate`] does.
+pub(crate) fn owner_lock_narrows(
+    table: &CreateTable,
+    owner: &<ParserDB as DatabaseLike>::Role,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<bool, Error> {
+    let rows =
+        settled_rows(table, schema, RowStatement::SelectLocking, ActingRole::Declared(owner))?;
+    if matches!(rows, Rows::Exempt) {
+        return Ok(false);
+    }
+    let update = combine_policy_predicates(
+        rows.gate(GatedCommand::Update, RowVersion::Existing),
+        PolicyBindings { prefix: None, substitutions: &[], stored: &[] },
+        options,
+        table,
+        schema,
+        &mut |_| {},
+    )?;
+    Ok(!matches!(update, PolicyPredicate::AllowAll))
 }
 
 /// The rows of `table` a locking read of the acting role reads, as the body

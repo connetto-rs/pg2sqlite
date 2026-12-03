@@ -5,17 +5,20 @@ use alloc::collections::BTreeMap;
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    errors::{LookupError, RowSecurityError},
+    errors::LookupError,
     prelude::SqlparserDialect,
-    structs::{IdentifierCase, ParserDB, RowSecurity, RowStatement, TargetName, View},
-    traits::{DatabaseLike, Relation, RoleLike, TableLike, ViewLike},
+    structs::{IdentifierCase, ParserDB, TargetName, View, WrittenRelation},
+    traits::{DatabaseLike, Relation, TableLike, ViewLike},
     utils::walk::walk_mut,
 };
 use sqlparser::ast::{
-    CreateTable, CreateTableOptions, CreateView, Expr, Ident, ObjectName, ObjectNamePart, Query,
-    SqlOption, TableFactor, Value, VisitorMut,
+    CreateTable, CreateTableOptions, CreateView, Cte, Expr, Ident, ObjectName, ObjectNamePart,
+    Query, SelectItem, SetExpr, SqlOption, TableAlias, TableAliasColumnDef, TableFactor,
+    TableWithJoins, Value, VisitorMut, WildcardAdditionalOptions, With,
+    helpers::attached_token::AttachedToken,
 };
 
+use super::{cte::unused_cte_name, view_table::ViewForm, view_writes::output_names};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -27,12 +30,14 @@ use crate::{
             sqlite_unqualified_object_name,
         },
         privileges::has_backing_table,
+        query_builder::{make_query, make_simple_select, plain_table_with_joins},
         relation_scope::RelationScopes,
         scoped_relations::relation_occurrences,
     },
+    traits::translator::TranslatorWithContext,
 };
 
-impl crate::traits::translator::TranslatorWithContext for CreateView {
+impl TranslatorWithContext for CreateView {
     type SQLiteEntry = CreateView;
 
     fn translate_with_warnings(
@@ -55,7 +60,6 @@ impl crate::traits::translator::TranslatorWithContext for CreateView {
 
         // SQLite views carry no options, so each one shapes the translation
         // instead.
-        let security_invoker = reads_as_the_invoker(&self.options);
         if let Some(option) = unsupported_option(&self.options) {
             return Err(Error::forward_refusal(format!(
                 "VIEW options are not supported in SQLite: {option}"
@@ -76,21 +80,9 @@ impl crate::traits::translator::TranslatorWithContext for CreateView {
             ));
         }
 
-        let written = options.written_schema().unwrap_or(schema);
-        let stored = declared_view(written, self)?;
-        let temporary = self.temporary || stored.is_some_and(ViewLike::is_temporary);
-        let security_barrier = match stored {
-            Some(view) => view.is_security_barrier(),
-            None => {
-                View::from_node(self.clone(), SqlparserDialect::PostgreSql)?.is_security_barrier()
-            }
-        };
-        let pinned = super::view_outputs::pin_outputs(&self.query, written)?;
-        let mut query = pinned.translate_with_warnings(schema, options, emit)?;
-        retarget_reads(&mut query, self, schema, options, temporary, security_invoker)?;
-        if security_barrier {
-            query = super::cte::fenced(query);
-        }
+        let source = Source::declared(self, options.written_schema().unwrap_or(schema))?;
+        let temporary = source.temporary;
+        let query = body(&source, schema, options, false, emit)?.query;
         let name = if temporary {
             sqlite_unqualified_object_name(&self.name)
         } else {
@@ -117,6 +109,154 @@ impl crate::traits::translator::TranslatorWithContext for CreateView {
             with_no_schema_binding: false,
         })
     }
+}
+
+/// A view's definition as its body is translated.
+struct Source<'a> {
+    /// The view's name, for a refusal.
+    name: &'a dyn core::fmt::Display,
+    query: &'a Query,
+    /// The view the schema records, which names its owner.
+    stored: Option<&'a View>,
+    /// Whether the view lives in the temporary schema.
+    temporary: bool,
+    /// Whether the view reads with its caller's rights.
+    security_invoker: bool,
+    /// Whether the view's body is fenced from its readers' conditions.
+    security_barrier: bool,
+}
+
+impl<'a> Source<'a> {
+    /// The definition `view` writes, as `written` records it.
+    fn declared(view: &'a CreateView, written: &'a ParserDB) -> Result<Self, Error> {
+        let stored = declared_view(written, view)?;
+        let security_barrier = match stored {
+            Some(view) => view.is_security_barrier(),
+            None => {
+                View::from_node(view.clone(), SqlparserDialect::PostgreSql)?.is_security_barrier()
+            }
+        };
+        Ok(Self {
+            name: &view.name,
+            query: &view.query,
+            stored,
+            temporary: view.temporary || stored.is_some_and(ViewLike::is_temporary),
+            security_invoker: reads_as_the_invoker(&view.options),
+            security_barrier,
+        })
+    }
+}
+
+/// A view's body as SQLite reads it.
+struct Body {
+    query: Query,
+    /// Whether the relation the view writes is read past the policies binding
+    /// the owner of the view or of a view underneath.
+    unfiltered: bool,
+}
+
+/// The body of `source`, reading each table whose policies bind the view's
+/// owner through them. Where `checked` says so, the relation the view writes
+/// is read past the policies binding its owner, and past those binding the
+/// owner of each view underneath that it writes through.
+///
+/// # Errors
+///
+/// Fails as translating the query and the owner's policies does.
+fn body(
+    source: &Source<'_>,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+    checked: bool,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Body, Error> {
+    let written = options.written_schema().unwrap_or(schema);
+    let pinned = super::view_outputs::pin_outputs(source.query, written)?;
+    let mut query = pinned.translate_with_warnings(schema, options, emit)?;
+    let unfiltered = retarget_reads(&mut query, source, schema, options, checked, emit)?;
+    if source.security_barrier {
+        query = super::cte::fenced(query);
+    }
+    Ok(Body { query, unfiltered })
+}
+
+/// The body of `view` its check option reads a new row back through, where
+/// the policies binding its owner, or the owner of a view underneath it
+/// writes through, hide rows of the relation it writes. That relation is
+/// read in full there, since PostgreSQL checks a new row against a view's
+/// conditions apart from row-level security, while a subquery of those
+/// conditions reads through the owner's policies as it does. `None` where
+/// the view itself serves.
+///
+/// The view's own translation reports the warnings the body raises.
+///
+/// # Errors
+///
+/// Fails as translating the view does.
+pub(super) fn checked_body(
+    view: &CreateView,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<Option<Query>, Error> {
+    let source = Source::declared(view, options.written_schema().unwrap_or(schema))?;
+    let body = body(&source, schema, options, true, &mut |_| {})?;
+    Ok(body.unfiltered.then_some(body.query))
+}
+
+/// [`checked_body`] for `view`, a view another view writes through, as a
+/// relation that view's body reads in its place under the names of its
+/// outputs. `None` where the view itself serves, or where the replica holds
+/// it in another form.
+///
+/// # Errors
+///
+/// Fails as translating the view does.
+fn checked_rows(
+    view: &View,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<Option<Query>, Error> {
+    if view.is_security_invoker() || ViewForm::of(view, schema, options)? != ViewForm::View {
+        return Ok(None);
+    }
+    let name = view.view_name();
+    let source = Source {
+        name: &name,
+        query: view.definition(),
+        stored: Some(view),
+        temporary: view.is_temporary(),
+        security_invoker: false,
+        security_barrier: view.is_security_barrier(),
+    };
+    let body = body(&source, schema, options, true, &mut |_| {})?;
+    if !body.unfiltered {
+        return Ok(None);
+    }
+    let Some(columns) = output_names(view, schema)?.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let name = Ident::new(unused_cte_name(&body.query));
+    let columns = columns
+        .into_iter()
+        .map(|column| TableAliasColumnDef { name: Ident::with_quote('"', column), data_type: None })
+        .collect();
+    let with = With {
+        with_token: AttachedToken::empty(),
+        recursive: false,
+        cte_tables: vec![Cte {
+            alias: TableAlias { explicit: false, name: name.clone(), columns, at: None },
+            query: Box::new(body.query),
+            from: None,
+            materialized: None,
+            closing_paren_token: AttachedToken::empty(),
+        }],
+    };
+    let rows = make_simple_select(
+        vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())],
+        vec![plain_table_with_joins(ObjectName::from(vec![name]))],
+        None,
+    );
+    Ok(Some(make_query(Some(with), SetExpr::Select(Box::new(rows)))))
 }
 
 /// True when the view declares `security_invoker = true`.
@@ -170,19 +310,25 @@ fn option_named(key: &ObjectName, name: &str) -> bool {
 /// retarget a foreign key referencing such a table already gets, so a declared
 /// view and a declared reference agree about which relation holds the rows. A
 /// plain view reads as its owner, named by `OWNER TO` or else the schema owner.
-/// An owner the policies bind is refused, since the view would show that
-/// owner's rows rather than the table's or the caller's.
+/// An owner the policies bind reads the backing table through its own `SELECT`
+/// policies, as PostgreSQL shows that owner's rows.
+///
+/// Where `checked` says so, the relation the view writes, the single item of
+/// its `FROM`, is read past the policies binding the owner, its backing table
+/// for a table and [`checked_rows`] for a view. Answers whether it is.
 fn retarget_reads(
     query: &mut Query,
-    view: &CreateView,
+    source: &Source<'_>,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
-    temporary: bool,
-    security_invoker: bool,
-) -> Result<(), Error> {
+    checked: bool,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<bool, Error> {
     let written = options.written_schema().unwrap_or(schema);
     let mut replacements = BTreeMap::new();
-    for name in relation_occurrences(view.query.as_ref()) {
+    let mut owned_rows = BTreeMap::new();
+    let mut backings = BTreeMap::new();
+    for name in relation_occurrences(source.query) {
         let Some(identifier) = last_ident(&name) else { continue };
         let Some(target) = crate::traits::schema::lookup_target(&name) else { continue };
         let (is_temporary, namespace, quoted) =
@@ -202,36 +348,100 @@ fn retarget_reads(
         } else {
             Ident::new(namespace.unwrap_or("public"))
         };
-        let bound = ObjectName::from(vec![namespace, identifier.clone()]);
+        let qualified = ObjectName::from(vec![namespace, identifier.clone()]);
         let translated = normalize_schema_qualified_object_name_for_sqlite(schema, &name)?;
-        let mut replacement = if temporary {
+        let mut replacement = if source.temporary {
             ObjectName::from(vec![
                 Ident::new(if is_temporary { "temp" } else { "main" }),
                 identifier.clone(),
             ])
         } else {
-            normalize_schema_qualified_object_name_for_sqlite(schema, &bound)?
+            normalize_schema_qualified_object_name_for_sqlite(schema, &qualified)?
         };
-        if !security_invoker
-            && let Some(table) = resolve_translation_table(schema, &bound)?
-            && owner_bypasses(view, table, schema, options)?
+        if !source.security_invoker
+            && let Some(table) = resolve_translation_table(schema, &qualified)?
         {
-            replacement = append_suffix(&replacement, options.get_rls_table_suffix());
+            let backing = append_suffix(&replacement, options.get_rls_table_suffix());
+            match owner_reads(source, table, backing, schema, options, &mut *emit)? {
+                OwnerReads::Relation => {}
+                OwnerReads::Backing(backing) => replacement = backing,
+                OwnerReads::Rows { rows, backing } => {
+                    if checked {
+                        backings.insert(translated.clone(), backing);
+                    }
+                    owned_rows.insert(translated, rows);
+                    continue;
+                }
+            }
         }
         if translated != replacement {
             replacements.insert(translated, replacement);
         }
     }
-    if !replacements.is_empty() {
-        let _: ControlFlow<()> =
-            walk_mut(query, &mut BoundReads { replacements, scopes: RelationScopes::default() });
+    let mut unfiltered = false;
+    if let Some(TableFactor::Table { name, alias, args: None, .. }) = written_factor(query)
+        && let Some(backing) = backings.remove(name)
+    {
+        if alias.is_none() {
+            *alias = own_alias(name);
+        }
+        *name = backing;
+        unfiltered = true;
     }
-    Ok(())
+    if !replacements.is_empty() || !owned_rows.is_empty() {
+        let _: ControlFlow<()> = walk_mut(
+            query,
+            &mut BoundReads { replacements, owned_rows, scopes: RelationScopes::default() },
+        );
+    }
+    if checked
+        && !unfiltered
+        && let Some(stored) = source.stored
+        && let Some(base) = stored.updatable_base(schema)?
+        && let WrittenRelation::View { view: inner, .. } = base.relation
+        && let Some(rows) = checked_rows(inner, schema, options)?
+        && let Some(factor) = written_factor(query)
+        && let TableFactor::Table { name, alias, .. } = factor
+    {
+        let alias = alias.take().or_else(|| own_alias(name));
+        *factor =
+            TableFactor::Derived { lateral: false, subquery: Box::new(rows), alias, sample: None };
+        unfiltered = true;
+    }
+    Ok(unfiltered)
+}
+
+/// The single item of the `FROM` of `query`'s own select, which an updatable
+/// view writes.
+fn written_factor(query: &mut Query) -> Option<&mut TableFactor> {
+    let SetExpr::Select(select) = query.body.as_mut() else { return None };
+    match select.from.as_mut_slice() {
+        [TableWithJoins { relation, joins }] if joins.is_empty() => Some(relation),
+        _ => None,
+    }
+}
+
+/// The alias naming a relation read in place of `name` as `name` itself.
+fn own_alias(name: &ObjectName) -> Option<TableAlias> {
+    last_ident(name).map(|identifier| {
+        TableAlias { explicit: true, name: identifier.clone(), columns: Vec::new(), at: None }
+    })
 }
 
 struct BoundReads {
     replacements: BTreeMap<ObjectName, ObjectName>,
+    /// The rows the view's owner reads of a table whose policies bind it,
+    /// each standing for the table as a derived table.
+    owned_rows: BTreeMap<ObjectName, Box<Query>>,
     scopes: RelationScopes,
+}
+
+impl BoundReads {
+    /// Whether `name` is a name a common table expression in scope binds.
+    fn shadowed(&self, name: &ObjectName) -> bool {
+        name.0.len() == 1
+            && last_ident(name).is_some_and(|identifier| self.scopes.binding(identifier).is_some())
+    }
 }
 
 impl VisitorMut for BoundReads {
@@ -248,39 +458,71 @@ impl VisitorMut for BoundReads {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Self::Break> {
-        if let TableFactor::Table { name, args: None, .. } = factor {
-            if name.0.len() == 1
-                && let Some(identifier) = last_ident(name)
-                && self.scopes.binding(identifier).is_some()
-            {
-                return ControlFlow::Continue(());
-            }
-            if let Some(replacement) = self.replacements.get(name) {
-                name.clone_from(replacement);
-            }
+        if let TableFactor::Table { name, args: None, .. } = factor
+            && !self.shadowed(name)
+            && let Some(replacement) = self.replacements.get(name)
+        {
+            name.clone_from(replacement);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Replaced once its own name is visited, so the walk does not descend
+    /// into the policies' reads, which stay the caller's.
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Self::Break> {
+        if let TableFactor::Table { name, alias, args: None, .. } = factor
+            && !self.shadowed(name)
+            && let Some(rows) = self.owned_rows.get(name)
+        {
+            let alias = alias.take().or_else(|| own_alias(name));
+            *factor = TableFactor::Derived {
+                lateral: false,
+                subquery: rows.clone(),
+                alias,
+                sample: None,
+            };
         }
         ControlFlow::Continue(())
     }
 }
 
-/// Whether `view`'s owner reads `table` through its backing table, `false`
-/// meaning the table has none. The owner reads past the acting role's grants,
-/// and past row-level security where the policies exempt it.
+/// What the view body reads in place of a table it names.
+enum OwnerReads {
+    /// The relation the name translates to.
+    Relation,
+    /// The backing table, which the owner reads in full.
+    Backing(ObjectName),
+    /// The backing table's rows the owner's `SELECT` policies admit, and the
+    /// backing table holding them.
+    Rows { rows: Box<Query>, backing: ObjectName },
+}
+
+/// What the owner of the view `source` defines reads of `table`, whose
+/// backing table is `backing` where it has one. The owner reads past the
+/// acting role's grants, past row-level security where the policies exempt
+/// it, and through its own `SELECT` policies where they bind it.
 ///
 /// # Errors
 ///
-/// Refuses an owner the schema never names, and an owner the table's policies
-/// bind.
-fn owner_bypasses(
-    view: &CreateView,
+/// Refuses an owner the schema never names, and fails as translating the
+/// owner's policies does.
+fn owner_reads(
+    source: &Source<'_>,
     table: &CreateTable,
+    backing: ObjectName,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
-) -> Result<bool, Error> {
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<OwnerReads, Error> {
     if !table.has_row_level_security(schema)? {
-        return has_backing_table(table, schema, options);
+        return Ok(if has_backing_table(table, schema, options)? {
+            OwnerReads::Backing(backing)
+        } else {
+            OwnerReads::Relation
+        });
     }
-    let owner = declared_view(options.written_schema().unwrap_or(schema), view)?
+    let owner = source
+        .stored
         .map(|stored| stored.owner(schema))
         .transpose()?
         .flatten()
@@ -291,27 +533,15 @@ fn owner_bypasses(
              the schema never names that owner. Name it with ALTER VIEW {} OWNER TO, call \
              with_schema_owner_role with the role that runs the schema, or declare the view \
              WITH (security_invoker = true).",
-            view.name,
+            source.name,
             table.table_name(),
-            view.name
+            source.name
         )));
     };
-    match table.row_security(RowStatement::Select, owner, schema) {
-        Ok(RowSecurity::Exempt(_)) => Ok(true),
-        Ok(RowSecurity::Gated(_) | RowSecurity::InfiniteRecursion { .. }) => {
-            Err(Error::forward_refusal(format!(
-                "view '{}' reads table '{}' as its owner '{}', whom the table's row-level \
-                 security policies bind, so PostgreSQL shows the owner's rows through it. The \
-                 translation has no view reading as another role. Make the owner the table's \
-                 owner, or declare the view WITH (security_invoker = true).",
-                view.name,
-                table.table_name(),
-                owner.name()
-            )))
-        }
-        Err(RowSecurityError::Lookup(error)) => Err(error.into()),
-        Err(error) => Err(Error::forward_refusal(error.to_string())),
-    }
+    Ok(match super::rls::owner_read_rows(table, owner, &backing, schema, options, emit)? {
+        Some(rows) => OwnerReads::Rows { rows: Box::new(rows), backing },
+        None => OwnerReads::Backing(backing),
+    })
 }
 
 /// The stored view `view` declares.

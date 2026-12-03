@@ -290,25 +290,6 @@ fn a_qualified_view_reads_as_the_owner_its_alter_view_names() {
     assert!(emitted.contains("AS SELECT id AS id, owner_id AS owner_id FROM oo_rls"), "{emitted}");
 }
 
-/// A view owned by a role the table's policies bind would show that role's
-/// rows, which no SQLite view can, so it is refused.
-#[test]
-fn a_view_whose_owner_the_policies_bind_is_refused() {
-    let error = Pg2Sqlite::default()
-        .sql(&format!(
-            "CREATE ROLE migrator;
-             CREATE ROLE reader;
-             {TABLE}
-             CREATE POLICY p ON oo FOR SELECT USING (owner_id > 0);
-             CREATE VIEW oo_all AS SELECT id, owner_id FROM oo;
-             ALTER VIEW oo_all OWNER TO reader;"
-        ))
-        .expect("parse")
-        .translate_to_sql(&options().with_schema_owner_role("migrator"))
-        .expect_err("reader does not own oo");
-    assert!(error.to_string().contains("as its owner 'reader'"), "{error}");
-}
-
 /// The view's owner meets the table's policies like any role, so a `TO` entry
 /// that cannot be settled for it refuses the view, here `CURRENT_USER`, which
 /// names whoever ran `CREATE POLICY`. The session role owns the table, so only

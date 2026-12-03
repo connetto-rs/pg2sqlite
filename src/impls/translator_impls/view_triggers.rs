@@ -13,11 +13,13 @@ use sql_traits::{
     utils::walk::walk_mut,
 };
 use sqlparser::ast::{
-    BinaryOperator, ColumnOption, Expr, Ident, ObjectName, Statement, TriggerEvent, TriggerPeriod,
+    BinaryOperator, ColumnOption, Cte, Expr, Ident, ObjectName, Query, Statement, TableAlias,
+    TableAliasColumnDef, TriggerEvent, TriggerPeriod, With, helpers::attached_token::AttachedToken,
 };
 use sqlstate::pg;
 
 use super::{
+    cte::unused_cte_name,
     definer,
     plpgsql::{PlPgSqlTranslator, TriggerFacts},
     view_writes::{instead_of_takes, output_names, rewritten_base, written_relation},
@@ -108,6 +110,9 @@ struct Written<'s> {
     view: &'s View,
     /// The view on the replica, or the table holding it there.
     sqlite_name: &'s ObjectName,
+    /// The view's body its check option reads a new row back through, `None`
+    /// where the view itself serves.
+    checked: Option<&'s Query>,
     outputs: Vec<Output>,
     base: WrittenRelation<'s, ParserDB>,
     /// The relation written, as a PostgreSQL statement names it.
@@ -120,17 +125,20 @@ struct Written<'s> {
 /// The `INSTEAD OF` triggers making the view `sqlite_name` writable on the
 /// replica as PostgreSQL makes `view` writable, one set per command
 /// PostgreSQL rewrites onto the relation the view reads, or refusing each
-/// command on a view that is not automatically updatable.
+/// command on a view that is not automatically updatable. The check option
+/// reads a new row back through `checked` where it is given.
 ///
 /// # Errors
 ///
 /// Refuses a `LOCAL` check option the replica cannot hold apart from the
-/// conditions of the views underneath, a view owner a table's policies bind,
-/// and a write that cannot be translated as a trigger body, and returns the
-/// lookup errors resolving the view runs into.
+/// conditions of the views underneath, a view owner bound by the policies of
+/// a table other than the one the view writes, and a write that cannot be
+/// translated as a trigger body, and returns the lookup errors resolving the
+/// view runs into.
 pub(crate) fn view_triggers(
     view: &View,
     sqlite_name: &ObjectName,
+    checked: Option<&Query>,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
     emit: crate::warnings::WarningSink<'_>,
@@ -162,6 +170,7 @@ pub(crate) fn view_triggers(
         let written = Written {
             view,
             sqlite_name,
+            checked,
             outputs,
             base,
             relation,
@@ -257,6 +266,7 @@ pub(super) fn table_guards(
         let written = Written {
             view,
             sqlite_name,
+            checked: None,
             outputs,
             base,
             relation,
@@ -1008,7 +1018,7 @@ impl Written<'_> {
             }
         };
         let Some(write) = write else { return Ok(None) };
-        let mut statements = self.run(&write, runner, schema, options, emit)?;
+        let mut statements = self.run(&write, key.as_deref(), runner, schema, options, emit)?;
         if self.view.check_option().is_some() && self.event != Event::Delete {
             statements.push(self.check(key.as_deref()));
         }
@@ -1016,10 +1026,12 @@ impl Written<'_> {
     }
 
     /// `write`, a PL/pgSQL statement, translated as a trigger body on the view
-    /// running as `runner`.
+    /// running as `runner`. Where the policies of the table it lands on bind
+    /// the view's owner, the body holds the row `key` picks to them.
     fn run(
         &self,
         write: &str,
+        key: Option<&[(usize, Ident)]>,
         runner: &Runner<'_>,
         schema: &ParserDB,
         options: &TranslationContext<'_>,
@@ -1060,26 +1072,88 @@ impl Written<'_> {
             Runner::Superuser => &superuser,
         };
         let running_as = options.with_running_as(owner);
-        let translated = PlPgSqlTranslator::translate_body(
+        let mut translated = PlPgSqlTranslator::translate_body(
             &function,
             block,
             facts,
             None,
             schema,
             &running_as.with_trigger_events(&events),
-            emit,
+            &mut *emit,
         )?;
+        let bound = self.bound_table(owner, schema)?;
+        if let Some(table) = bound {
+            let write = super::rls::OwnerWrite {
+                table,
+                owner,
+                event: self.event,
+                existing: key.and_then(|key| self.keyed(key, "OLD", |(_, column)| column.clone())),
+                written: key.and_then(|key| self.keyed(key, "NEW", |(_, column)| column.clone())),
+            };
+            let (before, after) = write.guards(schema, options, emit)?;
+            translated = before.into_iter().chain(translated).chain(after).collect();
+        }
         let refusal = |table: &sqlparser::ast::CreateTable| {
-            format!(
-                "view '{view_name}' writes table '{}' as its owner '{}', whom the table's \
-                 row-level security policies bind. The translation cannot apply another role's \
-                 policies, only the caller's or none. Make the owner the table's owner or a \
-                 BYPASSRLS role, or declare the view WITH (security_invoker = true).",
-                table.table_name(),
-                owner.name()
-            )
+            (!bound.is_some_and(|bound| core::ptr::eq(bound, table))).then(|| {
+                format!(
+                    "view '{view_name}' reaches table '{}' as its owner '{}', whom that table's \
+                     row-level security policies bind. The translation applies the owner's \
+                     policies only to the table the view writes. Make the owner the table's \
+                     owner or a BYPASSRLS role, or declare the view WITH (security_invoker = \
+                     true).",
+                    table.table_name(),
+                    owner.name()
+                )
+            })
         };
         definer::run_as(owner, translated, &refusal, schema, options)
+    }
+
+    /// The table the write lands on when its row-level security policies bind
+    /// `owner`, the view's owner, whose policies the trigger applies itself.
+    fn bound_table(
+        &self,
+        owner: &Role,
+        schema: &ParserDB,
+    ) -> Result<Option<&sqlparser::ast::CreateTable>, Error> {
+        let WrittenRelation::Table { table, .. } = &self.base else { return Ok(None) };
+        Ok((table.has_row_level_security(schema)? && !definer::exempts(table, owner, schema))
+            .then_some(*table))
+    }
+
+    /// The condition picking by `key` the row of the relation `row`, `OLD`
+    /// or `NEW`, stands for, naming each key column as `column` does. An
+    /// insert omitting its single key column picks the key it drew. `None` for
+    /// an empty key.
+    fn keyed(
+        &self,
+        key: &[(usize, Ident)],
+        row: &str,
+        column: impl Fn(&(usize, Ident)) -> Ident,
+    ) -> Option<Expr> {
+        let drawn = row == "NEW" && self.event == Event::Insert && key.len() == 1;
+        key.iter()
+            .map(|entry| {
+                let mut written = new_column(row, &self.outputs[entry.0].name);
+                if drawn {
+                    written = simple_function_expr(
+                        "COALESCE",
+                        vec![written, simple_function_expr("last_insert_rowid", Vec::new(), None)],
+                        None,
+                    );
+                }
+                Expr::IsNotDistinctFrom(
+                    Box::new(Expr::Identifier(column(entry))),
+                    Box::new(written),
+                )
+            })
+            .reduce(|left, right| {
+                Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: BinaryOperator::And,
+                    right: Box::new(right),
+                }
+            })
     }
 
     /// The condition picking the row `OLD` stands for by `key`.
@@ -1188,7 +1262,8 @@ impl Written<'_> {
 
     /// Refuses a row the view does not show, read back through the view by
     /// the key it was written with, an omitted single key column by the rowid
-    /// the insert drew.
+    /// the insert drew. Where the policies of a table the view reads bind its
+    /// owner, the row is read back through the view's conditions alone.
     fn check(&self, key: Option<&[(usize, Ident)]>) -> Statement {
         let message = format!(
             "{}new row violates check option for view \"{}\"",
@@ -1205,36 +1280,44 @@ impl Written<'_> {
             );
             return ast_builder::raise_statement("ABORT", Some(&refusal), None);
         };
-        let drawn = self.event == Event::Insert && key.len() == 1;
-        let matched = key
-            .iter()
-            .map(|(position, _)| {
-                let name = &self.outputs[*position].name;
-                let mut written = new_column("NEW", name);
-                if drawn {
-                    written = simple_function_expr(
-                        "COALESCE",
-                        vec![written, simple_function_expr("last_insert_rowid", Vec::new(), None)],
-                        None,
-                    );
-                }
-                Expr::IsNotDistinctFrom(Box::new(Expr::Identifier(quoted(name))), Box::new(written))
-            })
-            .reduce(|left, right| {
-                Expr::BinaryOp {
-                    left: Box::new(left),
-                    op: BinaryOperator::And,
-                    right: Box::new(right),
-                }
-            });
-        let shown = Expr::Exists {
-            subquery: Box::new(single_expr_query(
-                Expr::Value(sqlparser::ast::Value::Number("1".to_owned(), false).into()),
-                from_relation(plain_table_factor(self.sqlite_name.clone())),
-                matched,
-            )),
-            negated: true,
+        let matched = self.keyed(key, "NEW", |(position, _)| quoted(&self.outputs[*position].name));
+        let (relation, with) = match self.checked {
+            None => (self.sqlite_name.clone(), None),
+            Some(checked) => {
+                let name = Ident::new(unused_cte_name(checked));
+                let columns = self
+                    .outputs
+                    .iter()
+                    .map(|output| {
+                        TableAliasColumnDef { name: quoted(&output.name), data_type: None }
+                    })
+                    .collect();
+                let with = With {
+                    with_token: AttachedToken::empty(),
+                    recursive: false,
+                    cte_tables: vec![Cte {
+                        alias: TableAlias {
+                            explicit: false,
+                            name: name.clone(),
+                            columns,
+                            at: None,
+                        },
+                        query: Box::new(checked.clone()),
+                        from: None,
+                        materialized: None,
+                        closing_paren_token: AttachedToken::empty(),
+                    }],
+                };
+                (ObjectName::from(vec![name]), Some(with))
+            }
         };
+        let mut read_back = single_expr_query(
+            Expr::Value(sqlparser::ast::Value::Number("1".to_owned(), false).into()),
+            from_relation(plain_table_factor(relation)),
+            matched,
+        );
+        read_back.with = with;
+        let shown = Expr::Exists { subquery: Box::new(read_back), negated: true };
         ast_builder::raise_statement("ABORT", Some(&message), Some(shown))
     }
 }

@@ -9,7 +9,7 @@
 
 use sql_traits::{
     structs::{IdentifierCase, ParserDB, TargetName},
-    traits::{DatabaseLike, TableLike, ViewLike},
+    traits::{DatabaseLike, RoleLike, TableLike, ViewLike},
 };
 use sqlparser::ast::{
     CteAsMaterialized, Ident, ObjectName, ObjectNamePart, Query, SetExpr, TableAlias,
@@ -26,7 +26,12 @@ use crate::{
         privileges::RoleTable,
         session_variable,
         shared_helpers::{renamed_derived_factor, renamed_relation_factor},
-        translator_impls::{Forward, cte::fenced, rls::locking_read_rows},
+        translator_impls::{
+            Forward,
+            cte::fenced,
+            rls::{locking_read_rows, owner_lock_narrows},
+            view_table::ViewForm,
+        },
     },
     options::TranslationContext,
     traits::translator::TranslatorWithContext,
@@ -126,10 +131,18 @@ impl<'q> Cover<'q> {
 
 /// The tables a lock on the `FROM` items `locked` reaches, through the
 /// subqueries among them and the views reading as their invoker, which hand
-/// the lock to every relation they read.
+/// the lock to every relation they read. A view reading as its owner hands
+/// the lock to the relations it reads as that owner, which
+/// [`refuse_narrowed_owner_lock`] checks.
+///
+/// # Errors
+///
+/// Refuses a lock reaching such a view as [`refuse_narrowed_owner_lock`]
+/// does, and returns the lookup errors resolution meets.
 fn reached<'s>(
     locked: Vec<&'s TableFactor>,
     schema: &'s ParserDB,
+    options: &TranslationContext<'_>,
 ) -> Result<Vec<&'s Table>, Error> {
     let mut tables = Vec::new();
     let mut pending = locked;
@@ -138,8 +151,12 @@ fn reached<'s>(
             TableFactor::Table { name, .. } => {
                 if let Some(table) = resolve_translation_table(schema, name)? {
                     tables.push(table);
-                } else if let Some(view) = invoker_view(name, schema)? {
-                    pending.extend(locked_relations(view.definition(), None, true));
+                } else if let Some(view) = named_view(name, schema)? {
+                    if view.is_security_invoker() {
+                        pending.extend(locked_relations(view.definition(), None, true));
+                    } else {
+                        refuse_narrowed_owner_lock(view, schema, options)?;
+                    }
                 }
             }
             TableFactor::Derived { subquery, .. } => {
@@ -172,7 +189,7 @@ pub(crate) fn check_update_privilege(
     }
     let role = session_variable::acting_role(schema, options)?;
     let tables = locked.iter().filter(|factor| matches!(factor, TableFactor::Table { .. }));
-    for table in reached(tables.copied().collect(), schema)? {
+    for table in reached(tables.copied().collect(), schema, options)? {
         if !RoleTable::of(table, role, schema)?.updates_any() {
             return Err(denied(table));
         }
@@ -180,9 +197,8 @@ pub(crate) fn check_update_privilege(
     Ok(())
 }
 
-/// The view `name` resolves to on the search path when it reads its tables
-/// as its invoker.
-fn invoker_view<'s>(name: &ObjectName, schema: &'s ParserDB) -> Result<Option<&'s View>, Error> {
+/// The view `name` resolves to on the search path.
+fn named_view<'s>(name: &ObjectName, schema: &'s ParserDB) -> Result<Option<&'s View>, Error> {
     let idents: Vec<&Ident> = name.0.iter().filter_map(ObjectNamePart::as_ident).collect();
     let target = match idents.as_slice() {
         [view] => TargetName::new(&view.value, view.quote_style.is_some()),
@@ -192,8 +208,46 @@ fn invoker_view<'s>(name: &ObjectName, schema: &'s ParserDB) -> Result<Option<&'
         }
         _ => return Ok(None),
     };
-    let view = schema.resolve_target_view(target, IdentifierCase::AsWritten)?;
-    Ok(view.filter(|view| view.is_security_invoker()))
+    Ok(schema.resolve_target_view(target, IdentifierCase::AsWritten)?)
+}
+
+/// Refuses a lock on `view`, which reads as its owner, where the `UPDATE`
+/// policies binding the owner on a table it reads hide a row its `SELECT`
+/// policies show, since PostgreSQL then locks fewer rows than the view shows
+/// and the replica's view reads through the `SELECT` policies alone. A view
+/// it reads is checked the same way.
+///
+/// # Errors
+///
+/// Returns that refusal, and fails as translating the policies does.
+fn refuse_narrowed_owner_lock(
+    view: &View,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<(), Error> {
+    let Some(owner) = view.owner(schema)?.and_then(|name| schema.role(name)) else {
+        return Ok(());
+    };
+    if ViewForm::of(view, schema, options)? != ViewForm::View {
+        return Ok(());
+    }
+    for table in reached(locked_relations(view.definition(), None, true), schema, options)? {
+        if table.has_row_level_security(schema)?
+            && owner_lock_narrows(table, owner, schema, options)?
+        {
+            return Err(Error::forward_refusal(format!(
+                "a row lock on view '{}' reads table '{}' as the view's owner '{}', whose UPDATE \
+                 policies on the table hide rows its SELECT policies show, so PostgreSQL locks \
+                 fewer rows than the view shows. The replica's view reads through the owner's \
+                 SELECT policies alone. Read the view without the lock, or declare it WITH \
+                 (security_invoker = true).",
+                view.view_name(),
+                table.table_name(),
+                owner.name()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a lock on `view` reads fewer rows than a plain read of it, which
@@ -204,7 +258,7 @@ fn narrows(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    for table in reached(locked_relations(view.definition(), None, true), schema)? {
+    for table in reached(locked_relations(view.definition(), None, true), schema, options)? {
         if table.has_row_level_security(schema)?
             && locking_read_rows(table, schema, options, &mut |_| {})?.is_some()
         {
@@ -254,7 +308,11 @@ pub(crate) fn locked_factor(
             None => derived(rows, own_name()),
         }));
     }
-    let Some(view) = invoker_view(name, schema)? else { return Ok(None) };
+    let Some(view) = named_view(name, schema)? else { return Ok(None) };
+    if !view.is_security_invoker() {
+        refuse_narrowed_owner_lock(view, schema, options)?;
+        return Ok(None);
+    }
     if !narrows(view, schema, options)? {
         return Ok(None);
     }
