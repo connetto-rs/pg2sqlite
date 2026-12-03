@@ -6,10 +6,11 @@
 //! `current_user`, `current_role`, `user` and `current_setting('role')`, the
 //! last also inside `SECURITY DEFINER` helpers and passed by one to the set
 //! helper it calls or to a helper whose branches it decides, and the login
-//! role for `session_user`. The settings cross through the functions the
-//! replica registers, read as the deployment declares them: a set of integers
-//! joined by a comma, the same set packed as a JSON array, and the fields of a
-//! JSON document.
+//! role for `session_user`. A test of whether a table holds a row matching a
+//! setting reaches only the acting role whose branch reads it. The settings
+//! cross through the functions the replica registers, read as the deployment
+//! declares them: a scalar, a set of integers joined by a comma, the same set
+//! packed as a JSON array, and the fields of a JSON document.
 
 use std::cell::RefCell;
 
@@ -89,6 +90,26 @@ CREATE FUNCTION picks(caller_kind TEXT, doc_owner TEXT) RETURNS BOOLEAN
     AND CASE WHEN doc_owner = 'nobody' THEN FALSE WHEN caller_kind = 'bob' THEN doc_owner = 'bob'
       WHEN caller_kind = 'carol' THEN FALSE ELSE doc_owner = 'alice' END
 $$;
+CREATE TABLE app_blocks (app_id TEXT PRIMARY KEY);
+GRANT SELECT ON app_blocks TO alice, bob, deployment_helper_owner;
+CREATE FUNCTION app_unblocked() RETURNS BOOLEAN
+  LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+  SELECT NOT EXISTS (
+    SELECT 1 FROM public.app_blocks block WHERE block.app_id = current_setting('app.app_id', true))
+$$;
+REVOKE EXECUTE ON FUNCTION app_unblocked() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app_unblocked() TO deployment_helper_owner;
+CREATE FUNCTION private.kind_allows(caller_kind TEXT) RETURNS BOOLEAN
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT CASE WHEN caller_kind = 'bob' THEN public.app_unblocked() ELSE TRUE END $$;
+ALTER FUNCTION private.kind_allows(TEXT) OWNER TO deployment_helper_owner;
+REVOKE EXECUTE ON FUNCTION private.kind_allows(TEXT) FROM PUBLIC;
+CREATE FUNCTION unblocked_docs() RETURNS SETOF TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT doc.id FROM public.docs doc WHERE (SELECT private.kind_allows(current_setting('role'))) $$;
+ALTER FUNCTION unblocked_docs() OWNER TO deployment_helper_owner;
+REVOKE EXECUTE ON FUNCTION unblocked_docs() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION unblocked_docs() TO alice, bob;
 ";
 
 const PG_OWNER: &str = "DO $$ BEGIN CREATE ROLE deployment_helper_owner NOLOGIN BYPASSRLS; \
@@ -119,10 +140,23 @@ mod schema {
             team -> Integer,
         }
     }
+    diesel::table! {
+        app_blocks (app_id) {
+            app_id -> Text,
+        }
+    }
 }
 
 #[declare_sql_function]
 extern "SQL" {
+    /// PostgreSQL's `set_config`, which sets `name` to `value` for the session.
+    fn set_config(
+        name: diesel::sql_types::Text,
+        value: diesel::sql_types::Text,
+        is_local: diesel::sql_types::Bool,
+    ) -> diesel::sql_types::Text;
+    /// The replica's stand-in for `current_setting('app.app_id', true)`.
+    fn app_app_id() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
     /// The replica's stand-in for `current_setting('app.teams', true)`.
     fn app_teams() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
     /// The replica's stand-in for `current_setting('app.owners', true)`.
@@ -150,6 +184,9 @@ fn deployment() -> Deployment {
         "postgres",
         ["alice", "bob"],
         [
+            SessionSetting::value("app.app_id", SettingValue::Scalar(DataType::Text))
+                .expect("a custom setting name")
+                .may_be_unset(),
             SessionSetting::value("app.teams", integers(SetPacking::Delimited(",".into())))
                 .expect("a custom setting name")
                 .may_be_unset(),
@@ -194,6 +231,10 @@ macro_rules! seed {
                 .execute($connection)
                 .expect("seed doc");
         }
+        diesel::insert_into(schema::app_blocks::table)
+            .values(schema::app_blocks::app_id.eq("a1"))
+            .execute($connection)
+            .expect("seed app block");
     }};
 }
 
@@ -235,6 +276,7 @@ fn options(acting: &str) -> Pg2SqliteOptions {
         .with_session_variable(SessionVariableMapping::new("app.teams", "app_teams"))
         .with_session_variable(SessionVariableMapping::new("app.owners", "app_owners"))
         .with_session_variable(SessionVariableMapping::new("app.team_ids", "app_team_ids"))
+        .with_session_variable(SessionVariableMapping::new("app.app_id", "app_app_id"))
         .with_session_variable(SessionVariableMapping::new("request.jwt.claims", "jwt_claims"))
 }
 
@@ -246,6 +288,7 @@ fn sqlite(predicate: &str, acting: &str) -> SqliteConnection {
         .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"));
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
+    app_app_id_utils::register_impl(&mut connection, current_value).expect("register app_app_id");
     app_teams_utils::register_impl(&mut connection, current_value).expect("register app_teams");
     app_owners_utils::register_impl(&mut connection, current_value).expect("register app_owners");
     app_team_ids_utils::register_impl(&mut connection, current_value)
@@ -273,31 +316,34 @@ fn assert_role_parity(predicate: &str, acting: &str, expected: &[&str]) {
     );
 }
 
-/// Reads `docs` as `alice` once per value of `setting`, unset first, since
+/// Reads `docs` as `acting` once per value of `setting`, unset first, since
 /// PostgreSQL has no way back to an unset placeholder once a session has set
 /// it.
 fn assert_setting_parity(
+    acting: &str,
     predicate: &str,
     setting: &str,
     values: &[Option<&str>],
     expected: &[&[&str]],
 ) {
-    let mut source = postgres(predicate, "alice");
-    let mut replica = sqlite(predicate, "alice");
+    let mut source = postgres(predicate, acting);
+    let mut replica = sqlite(predicate, acting);
     for (value, expected) in values.iter().zip(expected) {
         if let Some(value) = value {
-            // A session setting has no typed DSL form.
-            diesel::sql_query(format!("SET {setting} = '{value}'"))
+            diesel::select(set_config(setting, value, false))
                 .execute(&mut source)
                 .expect("set the setting");
         }
         SETTING.with(|current| *current.borrow_mut() = value.map(str::to_owned));
         let source_rows = visible_docs(&mut source);
-        assert_eq!(&source_rows, expected, "PostgreSQL, {setting} = {value:?} under {predicate}");
+        assert_eq!(
+            &source_rows, expected,
+            "PostgreSQL, {acting} with {setting} = {value:?} under {predicate}"
+        );
         assert_eq!(
             visible_docs(&mut replica),
             source_rows,
-            "SQLite against PostgreSQL, {setting} = {value:?} under {predicate}"
+            "SQLite against PostgreSQL, {acting} with {setting} = {value:?} under {predicate}"
         );
     }
 }
@@ -366,15 +412,28 @@ fn a_definer_branch_the_selected_role_rules_out_is_never_read() {
     assert_role_parity("(SELECT scope_allows())", "bob", &[]);
 }
 
+/// `bob`'s branch tests whether `app_blocks` holds the request's app, which
+/// `alice`'s rules out.
+#[test]
+fn a_table_test_one_acting_role_reaches_shows_the_same_rows() {
+    let predicate = "id IN (SELECT unblocked_docs())";
+    let values = [None, Some("a1"), Some("a2"), Some("")];
+    let every = ["d1", "d2", "d3", "d4"].as_slice();
+    assert_setting_parity("alice", predicate, "app.app_id", &values, &[every; 4]);
+    assert_setting_parity("bob", predicate, "app.app_id", &values, &[every, &[], every, every]);
+}
+
 #[test]
 fn a_delimited_set_of_integers_shows_the_same_rows() {
     assert_setting_parity(
+        "alice",
         "team = ANY (string_to_array(current_setting('app.teams', true), ',')::int[])",
         "app.teams",
         &[None, Some("1"), Some("1,2"), Some(""), Some("3")],
         &[&[], &["d1", "d4"], &["d1", "d2", "d4"], &[], &["d3"]],
     );
     assert_setting_parity(
+        "alice",
         "team <> ALL (string_to_array(current_setting('app.teams', true), ',')::int[])",
         "app.teams",
         &[None, Some("1"), Some("")],
@@ -389,12 +448,14 @@ fn a_delimited_set_of_integers_shows_the_same_rows() {
 fn a_delimited_set_read_through_nullif_shows_the_same_rows() {
     let split = "string_to_array(NULLIF(current_setting('app.teams', true), ''), ',')::int[]";
     assert_setting_parity(
+        "alice",
         &format!("team = ANY ({split})"),
         "app.teams",
         &[None, Some("1"), Some("1,2"), Some("")],
         &[&[], &["d1", "d4"], &["d1", "d2", "d4"], &[]],
     );
     assert_setting_parity(
+        "alice",
         &format!("NOT (team = ANY ({split}))"),
         "app.teams",
         &[None, Some("1"), Some("")],
@@ -407,6 +468,7 @@ fn a_delimited_set_read_through_nullif_shows_the_same_rows() {
 #[test]
 fn a_set_split_on_a_longer_delimiter_shows_the_same_rows() {
     assert_setting_parity(
+        "alice",
         "owner = ANY (string_to_array(current_setting('app.owners', true), '~~'))",
         "app.owners",
         &[None, Some("alice~~bob"), Some("~"), Some("alice~~"), Some("carol~~~alice"), Some("")],
@@ -422,6 +484,7 @@ fn a_set_split_on_a_longer_delimiter_shows_the_same_rows() {
 fn a_delimited_set_read_as_its_joined_text_shows_the_same_rows() {
     let setting = "current_setting('app.owners', true)";
     assert_setting_parity(
+        "alice",
         &format!(
             "{setting} ~ '^[a-z]+(~~[a-z]+)*$' AND owner = ANY (string_to_array({setting}, '~~'))"
         ),
@@ -430,6 +493,7 @@ fn a_delimited_set_read_as_its_joined_text_shows_the_same_rows() {
         &[&[], &["d1"], &["d1", "d2"], &[], &[]],
     );
     assert_setting_parity(
+        "alice",
         &format!("owner = {setting}::text"),
         "app.owners",
         &[None, Some("alice"), Some("alice~~bob")],
@@ -441,12 +505,14 @@ fn a_delimited_set_read_as_its_joined_text_shows_the_same_rows() {
 fn a_json_array_set_of_integers_shows_the_same_rows() {
     let setting = "current_setting('app.team_ids', true)::jsonb";
     assert_setting_parity(
+        "alice",
         &format!("team = ANY (ARRAY(SELECT jsonb_array_elements_text({setting})::int))"),
         "app.team_ids",
         &[None, Some("[1]"), Some("[1, 2]"), Some("[]")],
         &[&[], &["d1", "d4"], &["d1", "d2", "d4"], &[]],
     );
     assert_setting_parity(
+        "alice",
         &format!("team NOT IN (SELECT e::int FROM jsonb_array_elements_text({setting}) AS e)"),
         "app.team_ids",
         &[None, Some("[1]")],
@@ -459,6 +525,7 @@ fn a_json_array_set_of_integers_shows_the_same_rows() {
     ] {
         let left = if spelling.starts_with("SELECT *") { "team::text" } else { "team" };
         assert_setting_parity(
+            "alice",
             &format!("{left} IN ({spelling})"),
             "app.team_ids",
             &[None, Some("[2]")],
@@ -471,18 +538,21 @@ fn a_json_array_set_of_integers_shows_the_same_rows() {
 fn the_fields_of_a_json_setting_show_the_same_rows() {
     let claims = "current_setting('request.jwt.claims', true)::jsonb";
     assert_setting_parity(
+        "alice",
         &format!("owner = {claims} ->> 'sub'"),
         "request.jwt.claims",
         &[None, Some(r#"{"sub": "alice"}"#), Some(r#"{"sub": "bob"}"#)],
         &[&[], &["d1"], &["d2"]],
     );
     assert_setting_parity(
+        "alice",
         &format!("team IN (SELECT jsonb_array_elements_text({claims} -> 'teams')::int)"),
         "request.jwt.claims",
         &[None, Some(r#"{"teams": [2, 3]}"#)],
         &[&[], &["d2", "d3"]],
     );
     assert_setting_parity(
+        "alice",
         &format!("({claims} ->> 'admin')::boolean"),
         "request.jwt.claims",
         &[None, Some(r#"{"admin": false}"#), Some(r#"{"admin": true}"#)],
@@ -497,6 +567,7 @@ fn the_fields_of_a_json_setting_show_the_same_rows() {
 fn a_json_setting_field_reads_as_text_for_every_value_kind() {
     let claims = "current_setting('request.jwt.claims', true)::jsonb";
     assert_setting_parity(
+        "alice",
         &format!("{claims} ->> 'sub' IN ('true', '7', '1.50', '100')"),
         "request.jwt.claims",
         &[
@@ -521,6 +592,7 @@ fn a_json_setting_field_reads_as_text_for_every_value_kind() {
         ],
     );
     assert_setting_parity(
+        "alice",
         &format!("jsonb_build_object('team', team) ->> 'team' = {claims} ->> 'sub'"),
         "request.jwt.claims",
         &[None, Some(r#"{"sub": "1"}"#), Some(r#"{"sub": 2}"#)],
