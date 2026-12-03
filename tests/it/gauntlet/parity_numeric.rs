@@ -537,6 +537,104 @@ fn numeric_division_finding() {
     );
 }
 
+/// Quotients whose operands PostgreSQL types `numeric` or `double precision`
+/// while the SQLite value of a branch, or of a `NUMERIC(p,0)` column, is an
+/// integer.
+const QUOTIENTS: &str = "
+CREATE TABLE readings (
+    id    INTEGER PRIMARY KEY,
+    flag  BOOLEAN NOT NULL,
+    d     DOUBLE PRECISION,
+    u     NUMERIC(8,0)
+);
+CREATE VIEW quotients AS SELECT id,
+    CAST((CASE WHEN flag THEN 1.5 ELSE 1 END) / 2 AS double precision) AS mixed_case,
+    CAST(3 / (CASE WHEN flag THEN 1.5 ELSE 2 END) AS double precision) AS mixed_divisor,
+    CAST(greatest(1, 0.5) / 2 AS double precision) AS mixed_greatest,
+    CAST(coalesce(d, 1) / 2 AS double precision) AS float_coalesce,
+    CAST(u / 2 AS double precision) AS whole_numeric,
+    CAST((CASE WHEN flag THEN 1.5 ELSE 1 END + 2) / 2 AS double precision) AS mixed_sum
+FROM readings;
+";
+
+mod quotient_schema {
+    diesel::table! {
+        use diesel::sql_types::*;
+        readings (id) {
+            id   -> Integer,
+            flag -> Bool,
+            d    -> Nullable<Double>,
+            u    -> Nullable<BigInt>,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        quotients (id) {
+            id             -> Integer,
+            mixed_case     -> Nullable<Double>,
+            mixed_divisor  -> Nullable<Double>,
+            mixed_greatest -> Nullable<Double>,
+            float_coalesce -> Nullable<Double>,
+            whole_numeric  -> Nullable<Double>,
+            mixed_sum      -> Nullable<Double>,
+        }
+    }
+}
+
+/// A division PostgreSQL computes in `numeric` or `double precision` answers
+/// the same quotient in SQLite when a branch it selects holds an integer.
+#[test]
+fn numeric_typed_division_keeps_the_fraction() {
+    use quotient_schema::{quotients, readings};
+
+    let base = Pg2Sqlite::default().sql(QUOTIENTS).expect("parse quotients DDL");
+    let mut pg_conn = postgres_harness::fresh_database();
+    postgres_harness::apply(&mut pg_conn, QUOTIENTS).expect("apply quotients DDL to PG");
+    let mut sqlite_conn = sqlite_setup(&base);
+
+    let rows = [
+        (
+            readings::id.eq(1),
+            readings::flag.eq(true),
+            readings::d.eq(None),
+            readings::u.eq(Some(3)),
+        ),
+        (
+            readings::id.eq(2),
+            readings::flag.eq(false),
+            readings::d.eq(Some(3.0)),
+            readings::u.eq(Some(5)),
+        ),
+    ];
+    diesel::insert_into(readings::table).values(&rows).execute(&mut pg_conn).expect("PG insert");
+    diesel::insert_into(readings::table)
+        .values(&rows)
+        .execute(&mut sqlite_conn)
+        .expect("SQLite insert");
+
+    let read = || quotients::table.order(quotients::id).select(quotients::all_columns);
+    let expected: Vec<QuotientRow> = read().load(&mut pg_conn).expect("PG read");
+    let answered: Vec<QuotientRow> = read().load(&mut sqlite_conn).expect("SQLite read");
+    assert_eq!(answered, expected);
+}
+
+/// A quotient row: the id and each column of `quotients`.
+type QuotientRow =
+    (i32, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+
+/// A `NUMERIC(p,s)` column a branch selects is held as minor units, so the
+/// division is refused as dividing the column itself is.
+#[test]
+fn numeric_column_in_a_branch_refuses_division() {
+    let error = base_translator()
+        .sql("SELECT (CASE WHEN id = 1 THEN price ELSE 1 END) / 2 AS val FROM amounts")
+        .expect("parse")
+        .translate_to_sql(&options())
+        .expect_err("dividing a branch holding minor units must be refused");
+    assert!(error.to_string().contains("dividing NUMERIC values"), "{error}");
+}
+
 /// A ledger whose columns hold a number at three scales, as an integer and as
 /// text.
 const LEDGER: &str = "

@@ -49,9 +49,9 @@ use crate::{
             DeclaredCollation, declared_in_scope, declared_numeric_precision,
             declared_type_matches, extract_column_references_from_function, function_arg_expr,
             function_argument_exprs, inspect_declared_in_scope, is_bound_parameter,
-            is_integral_expression, numeric_scale, query_output_find, referenced_column_name,
-            rescale_minor_units, scale_decimal_literal, scale_of, scale_parameter,
-            scope_declines_column, translate_expr_recursive,
+            is_integral_expression, is_scale_preserving_call, numeric_scale, query_output_find,
+            referenced_column_name, rescale_minor_units, scale_decimal_literal, scale_of,
+            scale_parameter, scope_declines_column, translate_expr_recursive,
         },
         temporal_arithmetic::{
             TemporalKind, epoch_of_temporal_difference, from_year_one, temporal_kind_of,
@@ -2826,6 +2826,132 @@ fn numeric_division_refusal(left: &Expr, right: &Expr) -> crate::errors::Error {
     ))
 }
 
+/// The values a division operand can take in SQLite, across every branch a
+/// `CASE` or a call answering one of its arguments can select.
+#[derive(Clone, Copy, Default)]
+struct DivisionOperand {
+    /// A value it can take is an integer.
+    integer: bool,
+    /// A value it can take is a `NUMERIC(p,s)` with `s` above 0, held as
+    /// minor units.
+    minor_units: bool,
+}
+
+impl DivisionOperand {
+    /// The operand taking a value of either `self` or `other`.
+    fn or(self, other: Self) -> Self {
+        Self {
+            integer: self.integer || other.integer,
+            minor_units: self.minor_units || other.minor_units,
+        }
+    }
+}
+
+/// Reads `expr` as a division operand.
+///
+/// `avg` reads as a whole because SQLite answers it as a `REAL` whatever its
+/// argument holds.
+#[cfg_attr(feature = "std", recursive::recursive)]
+fn division_operand(
+    expr: &Expr,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> DivisionOperand {
+    let branches = |selected: Vec<&Expr>| {
+        selected.into_iter().fold(DivisionOperand::default(), |found, branch| {
+            found.or(division_operand(branch, schema, options))
+        })
+    };
+    match expr {
+        Expr::Nested(inner)
+        | Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr: inner } => {
+            division_operand(inner, schema, options)
+        }
+        Expr::Case { conditions, else_result, .. } => {
+            branches(
+                conditions.iter().map(|when| &when.result).chain(else_result.as_deref()).collect(),
+            )
+        }
+        Expr::Function(function)
+            if is_scale_preserving_call(function)
+                && !crate::impls::object_name::last_ident(&function.name)
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("avg")) =>
+        {
+            branches(function_argument_exprs(&function.args))
+        }
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Modulo,
+            right,
+        } => {
+            let (left, right) =
+                (division_operand(left, schema, options), division_operand(right, schema, options));
+            DivisionOperand {
+                integer: left.integer && right.integer,
+                minor_units: left.minor_units || right.minor_units,
+            }
+        }
+        _ => {
+            match scale_of(expr, schema, options) {
+                Some(0) => DivisionOperand { integer: true, minor_units: false },
+                Some(_) => DivisionOperand { integer: false, minor_units: true },
+                None => {
+                    DivisionOperand {
+                        integer: matches!(is_integral_expression(expr, schema, options), Ok(true)),
+                        minor_units: false,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether PostgreSQL types `expr` as `numeric` or as a floating type, which
+/// a division keeps the fraction of.
+///
+/// Arithmetic takes the fractional type of either operand. A reference this
+/// cannot resolve answers false, as [`scale_of`] answers no scale, its
+/// refusal raised where it is translated.
+#[cfg_attr(feature = "std", recursive::recursive)]
+fn keeps_the_fraction(
+    expr: &Expr,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> bool {
+    match expr {
+        Expr::Nested(inner)
+        | Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr: inner } => {
+            keeps_the_fraction(inner, schema, options)
+        }
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Modulo,
+            right,
+        } => {
+            keeps_the_fraction(left, schema, options) || keeps_the_fraction(right, schema, options)
+        }
+        _ => {
+            crate::impls::expression_type::type_name(expr, schema, options)
+                .ok()
+                .flatten()
+                .is_some_and(|name| {
+                    let lowered = name.to_ascii_lowercase();
+                    ["numeric", "decimal", "real", "double", "float"]
+                        .iter()
+                        .any(|fractional| lowered.starts_with(fractional))
+                })
+        }
+    }
+}
+
 /// The declared precision of a NUMERIC expression, when it has one.
 fn numeric_precision(
     expr: &Expr,
@@ -3653,12 +3779,43 @@ fn translate_binary_op(
     if numeric_rules_may_apply(op, left, right) {
         let scales = (scale_of(left, schema, options), scale_of(right, schema, options));
 
-        // Refuse as soon as either operand carries a NUMERIC scale: the
-        // stored integers are minor units, and integer division truncates.
-        if *op == BinaryOperator::Divide
-            && (scales.0.is_some_and(|s| s > 0) || scales.1.is_some_and(|s| s > 0))
-        {
-            return Err(numeric_division_refusal(left, right));
+        if *op == BinaryOperator::Divide {
+            let operands =
+                (division_operand(left, schema, options), division_operand(right, schema, options));
+            // The stored integers are minor units, and integer division
+            // truncates.
+            if operands.0.minor_units || operands.1.minor_units {
+                return Err(numeric_division_refusal(left, right));
+            }
+            let to_real = (
+                operands.0.integer && keeps_the_fraction(left, schema, options),
+                operands.1.integer && keeps_the_fraction(right, schema, options),
+            );
+            if to_real.0 || to_real.1 {
+                let operand = |translated: Expr, to_real: bool| {
+                    if to_real {
+                        Expr::Cast {
+                            kind: CastKind::Cast,
+                            expr: Box::new(translated),
+                            data_type: DataType::Real,
+                            format: None,
+                        }
+                    } else {
+                        translated
+                    }
+                };
+                return Ok(Expr::BinaryOp {
+                    left: Box::new(operand(
+                        left.translate_with_warnings(schema, options, emit)?,
+                        to_real.0,
+                    )),
+                    op: BinaryOperator::Divide,
+                    right: Box::new(operand(
+                        right.translate_with_warnings(schema, options, emit)?,
+                        to_real.1,
+                    )),
+                });
+            }
         }
 
         // Multiplication is excluded: PostgreSQL gives a product the sum of
