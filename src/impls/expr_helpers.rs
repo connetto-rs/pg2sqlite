@@ -1071,6 +1071,21 @@ pub(crate) fn null_safe_eq(left: Expr, right: Expr) -> Expr {
     Expr::IsNotDistinctFrom(Box::new(left), Box::new(right))
 }
 
+/// `expr` in parentheses unless it is atomic, so it keeps its grouping where
+/// it lands.
+#[must_use]
+pub(crate) fn nested(expr: Expr) -> Expr {
+    match expr {
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::Nested(_)
+        | Expr::Function(_)
+        | Expr::Subquery(_) => expr,
+        other => Expr::Nested(Box::new(other)),
+    }
+}
+
 /// `NOT (<expr>)`, parenthesized so the negation binds the whole predicate
 /// rather than its leftmost operand.
 #[must_use]

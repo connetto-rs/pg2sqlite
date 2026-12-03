@@ -25,8 +25,8 @@ use crate::{
             is_offset_less_timestamp_call, local_timestamp_text,
         },
         expr_helpers::{
-            case_when, for_each_child_expr, is_not_null, is_null, not_predicate, null_safe_eq,
-            null_safe_neq, rebuild,
+            case_when, for_each_child_expr, is_not_null, is_null, nested, not_predicate,
+            null_safe_eq, null_safe_neq, rebuild,
         },
         function_helpers::{
             array_constructor_subquery, integer_literal, integer_literal_value, number_literal,
@@ -387,6 +387,7 @@ const FALSE_SPELLINGS: [&str; 10] =
 /// The boolean PostgreSQL reads from the translated `value`, as 1 or 0, and
 /// an error for any other text, as `boolin` raises.
 pub(crate) fn boolean_from_text(value: Expr) -> Expr {
+    let value = nested(value);
     let normalized = simple_function_expr(
         "lower",
         vec![simple_function_expr("trim", vec![value.clone()], None)],
@@ -511,7 +512,8 @@ pub(crate) fn is_boolean_by_construction(expr: &Expr) -> bool {
         | Expr::RLike { .. }
         | Expr::AnyOp { .. }
         | Expr::AllOp { .. }
-        | Expr::Exists { .. } => true,
+        | Expr::Exists { .. }
+        | Expr::Cast { data_type: DataType::Boolean | DataType::Bool, .. } => true,
         Expr::BinaryOp { op, .. } => {
             matches!(
                 op,

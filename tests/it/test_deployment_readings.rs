@@ -506,6 +506,15 @@ fn a_condition_on_a_request_setting_keeps_its_branch() {
     assert!(error.to_string().contains("work_mem"), "{error}");
 }
 
+/// The decided body of `kind` answers a boolean, so the boolean `wrapped`
+/// returns is that value, with nothing read from text.
+#[test]
+fn a_decided_boolean_returned_through_a_wrapper_is_not_read_from_text() {
+    let translated =
+        translate(&wrapped("SELECT caller_kind = 'alice'"), &options()).expect("translates");
+    assert!(translated.ends_with("WHERE true"), "{translated}");
+}
+
 #[test]
 fn a_declared_setting_no_mapping_pairs_is_refused() {
     let options = base().with_deployment(deployment());

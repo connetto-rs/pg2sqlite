@@ -13,6 +13,8 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
+use sqlippy::prelude::{Constrainer, DefaultConstrainer, ParseOptions, ParserDB};
+use sqlparser::dialect::SQLiteDialect;
 
 use crate::helpers::run_translated as run_translated_helper;
 
@@ -119,4 +121,47 @@ fn a_parenthesized_comparison_casts_as_itself() {
         evaluate_over_column("on", "CAST((s = 'on') AS BOOLEAN)"),
         vec![Some("1".to_string())]
     );
+}
+
+/// The inner cast answers 1, 0 or `NULL` already, so the outer one keeps it.
+#[test]
+fn a_cast_to_boolean_casts_as_itself() {
+    let statements = Pg2Sqlite::default()
+        .sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
+             SELECT CAST(CAST(s AS BOOLEAN) AS BOOLEAN) FROM t;",
+        )
+        .expect("parse")
+        .translate(&Pg2SqliteOptions::default())
+        .expect("translate")
+        .into_vec();
+    let select = statements.last().expect("the select").to_string();
+    assert_eq!(select.matches("typeof(").count(), 1, "{select}");
+    assert_eq!(
+        evaluate_over_column("yes", "CAST(CAST(s AS BOOLEAN) AS BOOLEAN)"),
+        vec![Some("1".to_string())]
+    );
+}
+
+/// The operand of the text reading keeps its grouping beside the operators
+/// the reading writes around it.
+#[test]
+fn an_operator_read_as_a_boolean_keeps_its_grouping() {
+    let statements = crate::helpers::translate_pg(
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+         CREATE VIEW v AS SELECT CAST(n % 2 AS BOOLEAN) AS odd FROM t;",
+        &Pg2SqliteOptions::default(),
+    )
+    .expect("translate");
+    let script = format!("{};", statements.join(";\n"));
+    let database = ParseOptions::default()
+        .parse::<SQLiteDialect>(&script)
+        .expect("the translation parses as SQLite");
+    let findings: Vec<String> = DefaultConstrainer::<ParserDB>::default()
+        .diagnostics(&database)
+        .into_iter()
+        .map(|diagnostic| diagnostic.to_string())
+        .filter(|finding| finding.contains("implicit_precedence"))
+        .collect();
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
