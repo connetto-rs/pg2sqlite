@@ -89,6 +89,7 @@ fn options() -> Pg2SqliteOptions {
         .with_deployment(helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("member_write_exempt")
+        .with_delivery_function("member_write_exempt")
         .with_acting_role("app")
 }
 
@@ -412,6 +413,7 @@ fn acting_options(deployment: Deployment, mapping: SessionVariableMapping) -> Pg
         .with_session_variable(mapping)
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("member_write_exempt")
+        .with_delivery_function("member_write_exempt")
         .with_acting_role("app")
 }
 

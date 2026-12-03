@@ -555,7 +555,7 @@ diesel::table! {
 
 #[declare_sql_function]
 extern "SQL" {
-    /// The RLS exemption the translated guards consult.
+    /// The function marking a statement as one applying the server's rows.
     fn write_exempt() -> Bool;
 }
 
@@ -592,7 +592,7 @@ CREATE TRIGGER moves_stamp BEFORE UPDATE ON moves
 /// A `timestamptz` the clock has not reached.
 const AHEAD: &str = "2999-01-01 00:00:00.000000+00:00";
 
-/// Whether the exemption the translated guards consult holds.
+/// Whether the statement applies the server's rows.
 static EXEMPT: AtomicBool = AtomicBool::new(true);
 
 /// Asserts that `result` is a write `constraint` on `moves` refused.
@@ -610,7 +610,7 @@ fn a_filled_check_reading_the_clock_is_judged_on_every_update_its_trigger_skips(
     let enforced = "on INSERT and on UPDATE unless TRIGGER moves_stamp fires";
     let moved =
         filling("moves", "moves_stamp", "moved_at", "UPDATE where its WHEN holds", enforced);
-    let options = options().with_rls_exemption_function("write_exempt");
+    let options = options().with_delivery_function("write_exempt");
     assert_eq!(
         left(MOVES, "moves", &options),
         reports(&[("CHECK", "moves_moved_at_check", &moved)])
@@ -619,7 +619,7 @@ fn a_filled_check_reading_the_clock_is_judged_on_every_update_its_trigger_skips(
     write_exempt_utils::register_nondeterministic_impl(&mut connection, || {
         EXEMPT.load(Ordering::Relaxed)
     })
-    .expect("register the exemption");
+    .expect("register the delivery function");
     diesel::insert_into(moves::table)
         .values((moves::id.eq(1), moves::parent_id.eq(7), moves::moved_at.eq(AHEAD)))
         .execute(&mut connection)

@@ -186,7 +186,8 @@ fn translated(tables: &str) -> (SqliteConnection, Arc<AtomicBool>, Vec<Translati
     let options = Pg2SqliteOptions::default()
         .with_deployment(deployment(["alice"], []))
         .with_acting_role("alice")
-        .with_rls_exemption_function("write_exempt");
+        .with_rls_exemption_function("write_exempt")
+        .with_delivery_function("write_exempt");
     let report = Pg2Sqlite::default()
         .sql(&format!("CREATE ROLE alice;{tables}"))
         .expect("parse")

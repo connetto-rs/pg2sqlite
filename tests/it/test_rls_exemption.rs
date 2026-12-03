@@ -775,7 +775,10 @@ fn read_only_rls_backing_guards_honour_exemption() {
 /// monitor records nothing. The view hides it again once the exemption is off.
 #[test]
 fn a_delivered_row_fires_no_translated_trigger() {
-    let (mut connection, exempt) = apply_with_exemption(TRIGGER_CHAIN_SCHEMA, &options());
+    let (mut connection, exempt) = apply_with_exemption(
+        TRIGGER_CHAIN_SCHEMA,
+        &options().with_delivery_function(EXEMPTION_FUNCTION),
+    );
     exempt.store(true, Ordering::Relaxed);
     diesel::insert_into(schema::child_items_rls::table)
         .values((

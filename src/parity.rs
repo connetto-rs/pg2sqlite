@@ -161,9 +161,10 @@ pub enum UntracedKey {
 
 /// The options a case translates its replica under before choosing its acting
 /// role: the case's deployment, UUIDs stored as blobs and minted by `uuidv4`,
-/// the `rls_audit` table, `connetto_write_exempt` exempting the seed, the
-/// `jsonb` functions, and every setting the deployment declares answered by
-/// `case_setting_N`, `N` counting the declarations from zero.
+/// the `rls_audit` table, `connetto_write_exempt` and `connetto_delivering`
+/// marking the seed as the server's rows, the `jsonb` functions, and every
+/// setting the deployment declares answered by `case_setting_N`, `N` counting
+/// the declarations from zero.
 ///
 /// # Errors
 ///
@@ -176,6 +177,7 @@ pub fn case_options(case: &Case) -> Result<Pg2SqliteOptions, ParityError> {
             .with_uuid_function_name("uuidv4")
             .with_rls_audit_table_name("rls_audit".to_owned())
             .with_rls_exemption_function("connetto_write_exempt")
+            .with_delivery_function("connetto_delivering")
             .with_jsonb_functions(JsonbFunctions::new(
                 "jsonb_canonical",
                 "jsonb_text",
@@ -299,13 +301,14 @@ impl Measured {
     }
 }
 
-/// The caller each replica function answers for, whether writes are exempt, and
-/// how many UUIDs the replica has minted.
+/// The caller each replica function answers for, whether the replica is
+/// applying the seed as the server's rows, and how many UUIDs the replica has
+/// minted.
 struct Session {
     /// Each caller's settings, as the replica stores them.
     callers: Vec<BTreeMap<String, Stored>>,
     caller: AtomicUsize,
-    exempt: AtomicBool,
+    delivering: AtomicBool,
     minted: AtomicU64,
 }
 
@@ -474,7 +477,7 @@ impl Replica {
         let session = Arc::new(Session {
             callers,
             caller: AtomicUsize::new(0),
-            exempt: AtomicBool::new(false),
+            delivering: AtomicBool::new(false),
             minted: AtomicU64::new(0),
         });
         let database = |action: String| {
@@ -490,7 +493,7 @@ impl Replica {
                 .batch_execute(&format!("{statement};"))
                 .map_err(database(format!("Applying {statement}")))?;
         }
-        session.exempt.store(true, Ordering::Relaxed);
+        session.delivering.store(true, Ordering::Relaxed);
         for mut statement in seed.into_vec() {
             if let Statement::Insert(insert) = &mut statement {
                 let TableObject::TableName(name) = &insert.table else {
@@ -513,7 +516,7 @@ impl Replica {
                 .batch_execute(&format!("{statement};"))
                 .map_err(database(format!("Seeding {statement}")))?;
         }
-        session.exempt.store(false, Ordering::Relaxed);
+        session.delivering.store(false, Ordering::Relaxed);
         let untraced = track_changes(&mut connection, &case.config.tables, &schema, &manifest)
             .map_err(database("Tracking the changed rows".to_owned()))?;
         let authorizer = Authorizer::load(&mut connection)
@@ -642,8 +645,8 @@ impl Replica {
 
 /// Register on `connection` the functions `options` name: each session
 /// variable's function answering the current caller's setting as the replica
-/// stores it, the RLS exemption, the UUID minter, and the `jsonb` functions
-/// and collation.
+/// stores it, the RLS exemption and the delivery function, the UUID minter,
+/// and the `jsonb` functions and collation.
 fn register_functions(
     connection: &mut SqliteConnection,
     options: &Pg2SqliteOptions,
@@ -659,10 +662,13 @@ fn register_functions(
             move || session.setting(&setting),
         )?;
     }
-    if let Some(function) = options.get_rls_exemption_function() {
+    for function in [options.get_rls_exemption_function(), options.get_delivery_function()]
+        .into_iter()
+        .flatten()
+    {
         let session = Arc::clone(session);
         connection.register_noarg_sql_function::<Bool, _, _>(function, volatile, move || {
-            session.exempt.load(Ordering::Relaxed)
+            session.delivering.load(Ordering::Relaxed)
         })?;
     }
     let minted = Arc::clone(session);
@@ -866,6 +872,7 @@ mod tests {
         fn case_setting_0() -> Nullable<Text>;
         fn case_setting_1() -> Nullable<Text>;
         fn connetto_write_exempt() -> Bool;
+        fn connetto_delivering() -> Bool;
         fn uuidv4() -> Binary;
     }
 
@@ -878,8 +885,8 @@ mod tests {
     }
 
     /// Registered session functions follow the caller, read a setting the
-    /// caller leaves unset as `NULL`, leave writes unexempted, and mint version
-    /// 4 UUIDs numbered from one.
+    /// caller leaves unset as `NULL`, leave writes unexempted and undelivered,
+    /// and mint version 4 UUIDs numbered from one.
     #[test]
     fn caller_session_functions() {
         let mut case = case("grant_without_update");
@@ -897,15 +904,20 @@ mod tests {
                 replica.run(table, index, &select),
                 Ok(Measured::Read(keys)) if !keys.is_empty()
             ));
-            let actual =
-                diesel::select((case_setting_0(), case_setting_1(), connetto_write_exempt()))
-                    .get_result::<(Option<String>, Option<String>, bool)>(&mut replica.connection)
-                    .expect("the session functions answer");
+            let actual = diesel::select((
+                case_setting_0(),
+                case_setting_1(),
+                connetto_write_exempt(),
+                connetto_delivering(),
+            ))
+            .get_result::<(Option<String>, Option<String>, bool, bool)>(&mut replica.connection)
+            .expect("the session functions answer");
             assert_eq!(
                 actual,
                 (
                     caller.settings.get("app.user_id").cloned(),
                     caller.settings.get("app.subjects").cloned(),
+                    false,
                     false
                 )
             );

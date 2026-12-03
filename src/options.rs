@@ -135,8 +135,11 @@ pub struct Pg2SqliteOptions {
     /// The name of the audit table for RLS validation monitoring.
     rls_audit_table_name: Option<String>,
     /// The caller-registered function that lifts row-level security and the
-    /// generated write guards.
+    /// generated privilege gates.
     rls_exemption_function: Option<String>,
+    /// The caller-registered function marking the server's rows, which fire
+    /// no translated trigger and skip the checks the server already ran.
+    delivery_function: Option<String>,
     /// Whether to enable strict RLS validation (abort on violations).
     strict_rls_validation: bool,
     /// Whether a write denied by a policy `USING` clause raises instead of
@@ -190,6 +193,7 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             deployment: None,
             rls_audit_table_name: Option::<String>::arbitrary(u)?,
             rls_exemption_function: Option::<String>::arbitrary(u)?,
+            delivery_function: Option::<String>::arbitrary(u)?,
             strict_rls_validation: bool::arbitrary(u)?,
             strict_rls_write_deny: bool::arbitrary(u)?,
             sqlitegis_enabled: bool::arbitrary(u)?,
@@ -225,6 +229,7 @@ impl Default for Pg2SqliteOptions {
             deployment: None,
             rls_audit_table_name: None,
             rls_exemption_function: None,
+            delivery_function: None,
             strict_rls_validation: false,
             strict_rls_write_deny: false,
             sqlitegis_enabled: false,
@@ -1944,18 +1949,16 @@ impl Pg2SqliteOptions {
     }
 
     #[must_use]
-    /// Sets the boolean function marking a statement as one applying the
-    /// server's rows.
+    /// Sets the boolean function marking a statement as one row-level
+    /// security does not bind.
     ///
     /// While it answers true, row-level security binds neither the
     /// statement's writes nor its reads, as it binds neither for PostgreSQL's
     /// table owner. The generated write guards and grant gates let the write
     /// through, and a row-secured view shows every row of its backing table,
-    /// still projecting only the columns the acting role may read. No `BEFORE`
-    /// or `AFTER` trigger translated from a `CREATE TRIGGER` fires, constraint
-    /// triggers and deferred ones included, as none fires where a PostgreSQL
-    /// subscriber applies replicated rows with `session_replication_role =
-    /// replica`, so a delivered row is stored as the server sent it.
+    /// still projecting only the columns the acting role may read. Triggers
+    /// still fire and constraints still hold, which
+    /// [`with_delivery_function`](Self::with_delivery_function) lifts.
     ///
     /// A translated write the acting role lacks a privilege for then
     /// translates, since the exemption lifts its refusal for a schema's seed
@@ -1972,6 +1975,36 @@ impl Pg2SqliteOptions {
     /// Returns the configured RLS exemption function name.
     pub fn get_rls_exemption_function(&self) -> Option<&str> {
         self.rls_exemption_function.as_deref()
+    }
+
+    #[must_use]
+    /// Sets the boolean function marking a statement as one applying the
+    /// server's rows.
+    ///
+    /// While it answers true, no `BEFORE` or `AFTER` trigger translated from a
+    /// `CREATE TRIGGER` fires, constraint triggers and deferred ones included,
+    /// as none fires where a PostgreSQL subscriber applies replicated rows
+    /// with `session_replication_role = replica`, so a delivered row is stored
+    /// as the server sent it. The checks the replica holds as triggers in
+    /// place of the table's own let the row through too, as the server already
+    /// judged it. Those are a `CHECK` reading the clock or a column the server
+    /// fills, a `NOT NULL` or `CHECK` on a column the acting role cannot read,
+    /// a view's `WITH CHECK OPTION`, and the refusals of a foreign key into
+    /// rows a policy hides.
+    ///
+    /// Row-level security still binds the statement, so a deployment applying
+    /// the server's rows answers true from
+    /// [`with_rls_exemption_function`](Self::with_rls_exemption_function) as
+    /// well, and both options may name the same function.
+    pub fn with_delivery_function(mut self, name: impl Into<String>) -> Self {
+        self.delivery_function = Some(name.into());
+        self
+    }
+
+    #[must_use]
+    /// Returns the configured delivery function name.
+    pub fn get_delivery_function(&self) -> Option<&str> {
+        self.delivery_function.as_deref()
     }
 
     #[must_use]
