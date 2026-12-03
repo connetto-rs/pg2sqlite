@@ -5,10 +5,11 @@
 //! The roles cross as the names PostgreSQL answers, the acting role for
 //! `current_user`, `current_role`, `user` and `current_setting('role')`, the
 //! last also inside `SECURITY DEFINER` helpers and passed by one to the set
-//! helper it calls, and the login role for `session_user`. The settings cross
-//! through the functions the replica registers, read as the deployment
-//! declares them: a set of integers joined by a comma, the same set packed as
-//! a JSON array, and the fields of a JSON document.
+//! helper it calls or to a helper whose branches it decides, and the login
+//! role for `session_user`. The settings cross through the functions the
+//! replica registers, read as the deployment declares them: a set of integers
+//! joined by a comma, the same set packed as a JSON array, and the fields of a
+//! JSON document.
 
 use std::cell::RefCell;
 
@@ -51,6 +52,43 @@ CREATE FUNCTION owned_docs() RETURNS TABLE (id TEXT)
   AS $$ SELECT * FROM private.owned_docs(pg_catalog.current_setting('role', true)) $$;
 ALTER FUNCTION gated_docs() OWNER TO deployment_helper_owner;
 ALTER FUNCTION owned_docs() OWNER TO deployment_helper_owner;
+CREATE TABLE consents (owner TEXT NOT NULL);
+CREATE TABLE blocks (owner TEXT NOT NULL);
+GRANT SELECT ON consents TO bob, deployment_helper_owner;
+GRANT SELECT ON blocks TO alice, deployment_helper_owner;
+CREATE FUNCTION consented() RETURNS BOOLEAN
+  LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT EXISTS (SELECT 1 FROM public.consents) $$;
+CREATE FUNCTION unblocked() RETURNS BOOLEAN
+  LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT NOT EXISTS (SELECT 1 FROM public.blocks) $$;
+REVOKE EXECUTE ON FUNCTION consented(), unblocked() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION consented() TO bob, deployment_helper_owner;
+GRANT EXECUTE ON FUNCTION unblocked() TO deployment_helper_owner;
+CREATE FUNCTION private.scope_allows(caller_kind TEXT) RETURNS BOOLEAN
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT CASE WHEN caller_kind = 'bob' THEN public.consented() ELSE public.unblocked() END $$;
+ALTER FUNCTION private.scope_allows(TEXT) OWNER TO deployment_helper_owner;
+REVOKE EXECUTE ON FUNCTION private.scope_allows(TEXT) FROM PUBLIC;
+CREATE FUNCTION scope_allows() RETURNS BOOLEAN
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT private.scope_allows(public.caller_kind()) $$;
+ALTER FUNCTION scope_allows() OWNER TO deployment_helper_owner;
+REVOKE EXECUTE ON FUNCTION scope_allows() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION scope_allows() TO alice, bob;
+CREATE FUNCTION picks(caller_kind TEXT, doc_owner TEXT) RETURNS BOOLEAN
+  LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+  SELECT CASE WHEN caller_kind = 'bob' THEN doc_owner = 'bob' ELSE doc_owner = 'alice' END
+    AND CASE caller_kind WHEN 'bob' THEN doc_owner = 'bob' ELSE doc_owner = 'alice' END
+    AND CASE WHEN caller_kind IN ('bob', 'carol') THEN doc_owner = 'bob'
+      ELSE doc_owner = 'alice' END
+    AND ((caller_kind = 'bob' AND doc_owner = 'bob')
+      OR (caller_kind <> 'bob' AND doc_owner = 'alice'))
+    AND CASE WHEN NOT (caller_kind <> 'bob' OR caller_kind = 'carol') THEN doc_owner = 'bob'
+      ELSE doc_owner = 'alice' END
+    AND CASE WHEN doc_owner = 'nobody' THEN FALSE WHEN caller_kind = 'bob' THEN doc_owner = 'bob'
+      WHEN caller_kind = 'carol' THEN FALSE ELSE doc_owner = 'alice' END
+$$;
 ";
 
 const PG_OWNER: &str = "DO $$ BEGIN CREATE ROLE deployment_helper_owner NOLOGIN BYPASSRLS; \
@@ -308,6 +346,24 @@ fn the_selected_role_flows_through_a_set_returning_wrapper() {
     assert_role_parity("id IN (SELECT * FROM gated_docs())", "bob", &[]);
     assert_role_parity("id IN (SELECT * FROM owned_docs())", "alice", &["d1"]);
     assert_role_parity("id IN (SELECT * FROM owned_docs())", "bob", &["d2"]);
+}
+
+/// A condition the selected role decides in a helper's body picks the same
+/// branch on both engines.
+#[test]
+fn a_helper_condition_the_selected_role_decides_shows_the_same_rows() {
+    let predicate = "picks(current_setting('role'), owner)";
+    assert_role_parity(predicate, "alice", &["d1"]);
+    assert_role_parity(predicate, "bob", &["d2"]);
+}
+
+/// The private helper runs as its owner, which reads `blocks` in the branch
+/// `alice` reaches and `consents`, out of `alice`'s replica, in the one `bob`
+/// reaches.
+#[test]
+fn a_definer_branch_the_selected_role_rules_out_is_never_read() {
+    assert_role_parity("(SELECT scope_allows())", "alice", &["d1", "d2", "d3", "d4"]);
+    assert_role_parity("(SELECT scope_allows())", "bob", &[]);
 }
 
 #[test]
