@@ -184,10 +184,12 @@ impl<'s> OffReplica<'s> {
             for trigger in
                 options.triggers_firing(owner, move |event| any_write || write.fires(event))
             {
-                let written = match &trigger.function {
-                    Some(function) => trigger_writes(function, schema, options)?,
-                    None => None,
-                };
+                let written = trigger
+                    .function
+                    .as_ref()
+                    .map(|function| trigger_writes(function, schema, options))
+                    .transpose()?
+                    .flatten();
                 let fired = || {
                     format!("PostgreSQL fires trigger {} on {}", trigger.name, table.table_name())
                 };

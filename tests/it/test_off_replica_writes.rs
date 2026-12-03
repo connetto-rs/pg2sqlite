@@ -290,6 +290,26 @@ fn a_trigger_reaching_a_read_table_through_a_foreign_key_is_refused() {
 }
 
 #[test]
+fn a_trigger_writing_through_a_view_is_refused() {
+    let message = refusal(
+        "CREATE VIEW kind_labels AS SELECT id, label FROM kinds;
+         GRANT ALL ON kind_labels TO app;
+         CREATE FUNCTION label_grantee() RETURNS trigger AS $$
+         BEGIN
+             INSERT INTO kind_labels VALUES (3, NEW.kind);
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER grantees_labelled AFTER INSERT ON grantees
+             FOR EACH ROW EXECUTE FUNCTION label_grantee();
+         INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');",
+    );
+    for named in ["grantees_labelled", "kind_labels"] {
+        assert!(message.contains(named), "{message}");
+    }
+}
+
+#[test]
 fn a_trigger_whose_writes_cannot_be_read_is_refused() {
     let message = refusal(
         "CREATE FUNCTION run_hook() RETURNS trigger AS $$
