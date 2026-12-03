@@ -235,6 +235,7 @@ fn replica(view_options: &str, grants: &str) -> SqliteConnection {
     let options = Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("server_delivery")
+        .with_delivery_function("server_delivery")
         .with_deployment(deployment(["app"], []))
         .with_acting_role("app");
     let mut connection = helpers::apply_with_options(&script(view_options, grants), &options)
@@ -414,6 +415,7 @@ fn acting() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("server_delivery")
+        .with_delivery_function("server_delivery")
         .with_deployment(deployment(["app"], []))
         .with_acting_role("app")
 }
@@ -850,7 +852,8 @@ fn without_an_acting_role_the_check_option_still_holds() {
            SELECT id AS item, parent_id FROM items WHERE parent_id > 0;",
         &Pg2SqliteOptions::default()
             .with_rls_audit_table_name("rls_audit")
-            .with_rls_exemption_function("server_delivery"),
+            .with_rls_exemption_function("server_delivery")
+            .with_delivery_function("server_delivery"),
     );
     let mut move_to = |parent: i32| {
         diesel::update(item_moves::table.filter(item_moves::item.eq(1)))

@@ -1,6 +1,6 @@
-//! Rows the server delivers under the exemption are stored as it sent them, as
-//! a PostgreSQL subscriber applying with `session_replication_role = replica`
-//! fires none of the table's triggers.
+//! Rows the server delivers under the delivery function are stored as it sent
+//! them, as a PostgreSQL subscriber applying with `session_replication_role =
+//! replica` fires none of the table's triggers.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
@@ -102,7 +102,7 @@ CREATE TRIGGER edges_copy_archive BEFORE INSERT OR UPDATE ON edges
 ";
 
 fn replica() -> SqliteConnection {
-    let options = Pg2SqliteOptions::default().with_rls_exemption_function("delivery_exempt");
+    let options = Pg2SqliteOptions::default().with_delivery_function("delivery_exempt");
     let script = Pg2Sqlite::default()
         .sql(SCHEMA)
         .expect("parse")
@@ -110,7 +110,7 @@ fn replica() -> SqliteConnection {
         .expect("translate");
     let mut connection = SqliteConnection::establish(":memory:").expect("open an in-memory SQLite");
     delivery_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
-        .expect("register the exemption");
+        .expect("register the delivery function");
     for statement in script.into_vec() {
         connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
@@ -120,10 +120,10 @@ fn replica() -> SqliteConnection {
 /// Runs `sql` as the server applies its rows.
 fn deliver(connection: &mut SqliteConnection, sql: &str) {
     delivery_exempt_utils::register_nondeterministic_impl(connection, || true)
-        .expect("exempt the delivery");
+        .expect("mark the delivery");
     connection.batch_execute(sql).unwrap_or_else(|error| panic!("{error}\n{sql}"));
     delivery_exempt_utils::register_nondeterministic_impl(connection, || false)
-        .expect("end the exemption");
+        .expect("end the delivery");
 }
 
 fn folders(connection: &mut SqliteConnection) -> Vec<(i32, bool, Option<String>, i32)> {

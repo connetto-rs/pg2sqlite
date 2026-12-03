@@ -109,6 +109,7 @@ fn options() -> Pg2SqliteOptions {
         .with_acting_role("app")
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("write_is_exempt")
+        .with_delivery_function("write_is_exempt")
 }
 
 /// A connection whose exemption the returned switch turns on and off.

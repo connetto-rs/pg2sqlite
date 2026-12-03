@@ -34,7 +34,7 @@ use crate::{
         privileges::RoleTable,
         query_builder::{from_relation, plain_table_factor, single_expr_query},
         session_variable,
-        translator_impls::rls::write_guard_condition_expr,
+        translator_impls::rls::{delivery_condition_expr, write_guard_condition_expr},
     },
     options::TranslationContext,
     sqlstate::message_prefix,
@@ -209,8 +209,9 @@ fn not_updatable(
 /// The `BEFORE` triggers refusing on `sqlite_name`, the table holding `view`
 /// on the replica, the client's writes PostgreSQL refuses through the view,
 /// each command's in the reverse of the order PostgreSQL refuses them. The
-/// rows the server delivers pass every one. `names` are the view's output
-/// columns.
+/// rows the server delivers pass the check option and the refusals of what
+/// the view cannot write, and a write the RLS exemption function exempts
+/// passes the privilege refusals. `names` are the view's output columns.
 ///
 /// # Errors
 ///
@@ -226,7 +227,7 @@ pub(super) fn table_guards(
 ) -> Result<Vec<Statement>, Error> {
     let runner = runner(view, schema, options)?;
     let caller = caller_privileges(view, names.len(), schema, options)?;
-    let delivered = write_guard_condition_expr(None, options);
+    let delivered = delivery_condition_expr(None, options);
     let mut triggers = Vec::new();
     for event in [Event::Insert, Event::Update, Event::Delete] {
         let Some(base) = view.updatable_base(schema)?.map(|base| base.relation) else {
@@ -594,7 +595,7 @@ impl Written<'_> {
         if self.event != Event::Insert {
             return Ok(None);
         }
-        let delivered = write_guard_condition_expr(None, options);
+        let enforced = write_guard_condition_expr(None, options);
         let raises: Vec<Statement> = undrawn_outputs(self.view, schema, options)?
             .into_iter()
             .map(|(position, sequence)| {
@@ -603,7 +604,7 @@ impl Written<'_> {
                 ast_builder::raise_statement(
                     "ABORT",
                     Some(&sequence_permission_denied(&sequence)),
-                    and(delivered.clone(), drawn),
+                    and(enforced.clone(), drawn),
                 )
             })
             .collect();

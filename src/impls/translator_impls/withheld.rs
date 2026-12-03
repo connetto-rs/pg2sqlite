@@ -9,8 +9,8 @@
 //! default a withheld column takes. A `BEFORE UPDATE` trigger judges an
 //! updated row against each such check only when the row holds every
 //! withheld column the check reads, since a delivered row holds NULL there.
-//! Both yield to the RLS exemption, which a replica storing the server's rows
-//! raises.
+//! Both yield to the delivery function, which a replica storing the server's
+//! rows raises, since the server already judged those rows.
 //!
 //! A key column stays as declared, since the replica finds a row by its key.
 //! A foreign key referencing a withheld column is left to the server, since
@@ -42,7 +42,7 @@ use crate::{
         privileges::{RoleTable, has_backing_table},
         session_variable,
         translator_impls::{
-            clock_check::read_through_new, rls::write_guard_condition_expr, statement::negate,
+            clock_check::read_through_new, rls::delivery_condition_expr, statement::negate,
         },
     },
     options::TranslationContext,
@@ -294,7 +294,7 @@ impl Withheld {
                     TriggerPeriod::Before,
                     event,
                     true,
-                    write_guard_condition_expr(None, options),
+                    delivery_condition_expr(None, options),
                     body,
                 )
             })

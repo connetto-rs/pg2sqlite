@@ -109,6 +109,7 @@ fn acting() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("server_delivery")
+        .with_delivery_function("server_delivery")
         .with_deployment(deployment(["app"], []))
         .with_acting_role("app")
         .with_array_representation(ArrayRepresentation::Json)

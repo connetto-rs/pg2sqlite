@@ -6,7 +6,7 @@
 //! replica can judge it on some writes only, as a constraint reading a column
 //! that a trigger left to the server fills on others ([`server_filled`]). Each
 //! kind of write the constraint is enforced on gets a trigger aborting with
-//! PostgreSQL's message, which yields to the RLS exemption when one is
+//! PostgreSQL's message, which yields to the delivery function when one is
 //! configured, since PostgreSQL already judged a row the server wrote. SQLite
 //! fires the most recently created trigger first, as
 //! [`trigger_slots`](super::trigger_slots) measured, so triggers created with
@@ -32,7 +32,7 @@ use crate::{
             resolve_translation_table,
         },
         translator_impls::{
-            clock_check::split_clock_checks, rls::write_guard_condition_expr, server_filled,
+            clock_check::split_clock_checks, rls::delivery_condition_expr, server_filled,
         },
     },
     options::TranslationContext,
@@ -225,7 +225,7 @@ impl TriggerConstraints {
                         TriggerPeriod::Before,
                         event,
                         true,
-                        write_guard_condition_expr(Some(broken), options),
+                        delivery_condition_expr(Some(broken), options),
                         vec![ast_builder::raise_statement(
                             "ABORT",
                             Some(&constraint.message),

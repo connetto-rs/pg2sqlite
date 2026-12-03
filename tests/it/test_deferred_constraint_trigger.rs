@@ -25,7 +25,7 @@ CREATE CONSTRAINT TRIGGER resource_parents_required AFTER DELETE OR UPDATE ON re
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_resource_edge();
 ";
 
-const EXEMPTION_FUNCTION: &str = "constraint_write_exempt";
+const DELIVERY_FUNCTION: &str = "constraint_write_exempt";
 
 diesel::table! {
     resources (id) {
@@ -35,7 +35,7 @@ diesel::table! {
 }
 
 diesel::define_sql_function! {
-    /// Whether the connection writes past the generated guards.
+    /// Whether the connection applies the server's rows.
     fn constraint_write_exempt() -> diesel::sql_types::Bool;
 }
 
@@ -50,9 +50,9 @@ fn replica(source: &str, options: &Pg2SqliteOptions) -> (SqliteConnection, Vec<S
     let before_commit = script.before_commit.clone();
     let mut connection =
         diesel::Connection::establish(":memory:").expect("open an in-memory SQLite");
-    if options.get_rls_exemption_function().is_some() {
+    if options.get_delivery_function().is_some() {
         constraint_write_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
-            .expect("register the exemption");
+            .expect("register the delivery function");
     }
     for statement in script.into_vec() {
         connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
@@ -141,13 +141,13 @@ fn the_script_commit_runs_the_checks() {
 }
 
 #[test]
-fn an_exempt_write_queues_no_check() {
+fn a_delivered_write_queues_no_check() {
     let (mut connection, before_commit) =
-        replica("", &Pg2SqliteOptions::default().with_rls_exemption_function(EXEMPTION_FUNCTION));
+        replica("", &Pg2SqliteOptions::default().with_delivery_function(DELIVERY_FUNCTION));
     constraint_write_exempt_utils::register_nondeterministic_impl(&mut connection, || true)
-        .expect("exempt the write");
+        .expect("mark the delivery");
     transaction(&mut connection, &before_commit, "INSERT INTO resources VALUES ('f1', 'folder');")
-        .expect("an exempt write skips the check");
+        .expect("a delivered write skips the check");
     assert_eq!(resource_ids(&mut connection), ["f1"]);
 }
 

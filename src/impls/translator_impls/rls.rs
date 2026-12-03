@@ -2403,23 +2403,41 @@ fn generate_insert_trigger_sql(
     ])
 }
 
-fn rls_exemption_expr(options: &Pg2SqliteOptions) -> Option<Expr> {
-    options.get_rls_exemption_function().map(|name| {
-        let mut expression = simple_function_expr(name, Vec::new(), None);
-        let Expr::Function(function) = &mut expression else {
-            unreachable!("a function constructor must return a function")
-        };
-        function.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote('"', name))]);
-        expression
-    })
+/// A call of the caller-registered boolean function `name`, quoted as given.
+fn registered_call(name: &str) -> Expr {
+    let mut expression = simple_function_expr(name, Vec::new(), None);
+    let Expr::Function(function) = &mut expression else {
+        unreachable!("a function constructor must return a function")
+    };
+    function.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote('"', name))]);
+    expression
 }
 
+fn rls_exemption_expr(options: &Pg2SqliteOptions) -> Option<Expr> {
+    options.get_rls_exemption_function().map(registered_call)
+}
+
+/// `violation`, everywhere when it is `None`, unless the RLS exemption
+/// function answers true.
 pub(crate) fn write_guard_condition_expr(
     violation: Option<Expr>,
     options: &Pg2SqliteOptions,
 ) -> Option<Expr> {
-    let enforcement = rls_exemption_expr(options)
-        .map(|call| Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(call)))));
+    unless_answering(rls_exemption_expr(options), violation)
+}
+
+/// `violation`, everywhere when it is `None`, unless the delivery function
+/// answers true.
+pub(crate) fn delivery_condition_expr(
+    violation: Option<Expr>,
+    options: &Pg2SqliteOptions,
+) -> Option<Expr> {
+    unless_answering(options.get_delivery_function().map(registered_call), violation)
+}
+
+/// `violation`, everywhere when it is `None`, unless `call` answers true.
+fn unless_answering(call: Option<Expr>, violation: Option<Expr>) -> Option<Expr> {
+    let enforcement = call.map(|call| Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(call)))));
     match (enforcement, violation) {
         (None, None) => None,
         (Some(enforcement), None) => Some(enforcement),

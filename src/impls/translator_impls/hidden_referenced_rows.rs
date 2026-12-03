@@ -9,9 +9,9 @@
 //! the key, what deleting or rekeying a referenced row does to the referencing
 //! rows, as triggers on the referenced table's backing table. The rows they
 //! read and write are the ones the replica holds, and PostgreSQL's own checks
-//! and actions bypass row security as these triggers do. A write the write
-//! exemption function exempts fires none of them, as it fires no constraint
-//! trigger.
+//! and actions bypass row security as these triggers do. A row the server
+//! delivers fires none of them while the delivery function answers true, as
+//! the server already checked the key and delivers the rows its actions wrote.
 //!
 //! The triggers fire once per row. `RESTRICT` refuses while a referencing row
 //! remains, and `NO ACTION` while one remains and no row holds the key again,
@@ -48,8 +48,8 @@
 //! actions writing rows as the same triggers. PostgreSQL runs those actions as
 //! the referencing table's owner without row security, so each runs under a
 //! key action frame on the definer stack, which the referencing table's guards
-//! let through. A write the exemption function exempts fires them too, as it
-//! fires SQLite's own actions.
+//! let through. A row the server delivers fires them too, as it fires SQLite's
+//! own actions.
 
 use alloc::borrow::Cow;
 
@@ -86,7 +86,7 @@ use crate::{
             definer,
             off_replica::OffReplica,
             overlay,
-            rls::{hiding_policies, write_guard_condition_expr},
+            rls::{delivery_condition_expr, hiding_policies},
             withheld::Withheld,
         },
     },
@@ -1191,17 +1191,17 @@ impl Parts {
     }
 
     /// The firing of `event` on the referenced table running `body`, for an
-    /// update only when it moves the key, and, `exempt_skips`, only for a
-    /// write the exemption function does not exempt.
+    /// update only when it moves the key, and, `delivered_skips`, only for a
+    /// write the delivery function does not mark as the server's.
     fn event(
         &self,
         event: Event,
         body: &str,
-        exempt_skips: bool,
+        delivered_skips: bool,
         options: &TranslationContext<'_>,
     ) -> Result<QueuedEvent, Error> {
-        let mut conditions: Vec<String> = write_guard_condition_expr(None, options)
-            .filter(|_| exempt_skips)
+        let mut conditions: Vec<String> = delivery_condition_expr(None, options)
+            .filter(|_| delivered_skips)
             .map(|guard| guard.to_string())
             .into_iter()
             .collect();

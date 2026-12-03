@@ -506,15 +506,15 @@ pub(crate) fn translate_when(
 }
 
 /// The condition a `BEFORE` or `AFTER` trigger translated from PostgreSQL
-/// fires under, false while the exemption function answers true.
+/// fires under, false while the delivery function answers true.
 ///
-/// The exemption marks the rows the server delivers, which a PostgreSQL
-/// subscriber applies with `session_replication_role = replica`, so none of
-/// the table's triggers fires on them. Firing them on the replica would
-/// compute again, from the partial rows it holds mid-delivery, the columns and
-/// rows the server already computed and delivers too.
+/// The delivery function marks the rows the server delivers, which a
+/// PostgreSQL subscriber applies with `session_replication_role = replica`,
+/// so none of the table's triggers fires on them. Firing them on the replica
+/// would compute again, from the partial rows it holds mid-delivery, the
+/// columns and rows the server already computed and delivers too.
 pub(crate) fn delivery_guard(options: &crate::options::TranslationContext<'_>) -> Option<Expr> {
-    super::rls::write_guard_condition_expr(None, options)
+    super::rls::delivery_condition_expr(None, options)
 }
 
 /// `condition`, the `WHEN` of a translated row trigger, without the leading
