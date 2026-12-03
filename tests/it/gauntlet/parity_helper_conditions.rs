@@ -38,7 +38,7 @@ const OWNER: &str = "CREATE ROLE conditions_owner NOLOGIN BYPASSRLS;";
 
 /// [`OWNER`] for PostgreSQL, where roles outlive the database a case makes.
 const PG_OWNER: &str = "DO $$ BEGIN CREATE ROLE conditions_owner NOLOGIN BYPASSRLS; \
-                        EXCEPTION WHEN duplicate_object THEN NULL; END $$;";
+                        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;";
 
 const SCHEMA: &str = "
 CREATE TABLE orgs (id TEXT PRIMARY KEY, state TEXT NOT NULL, closed_at TIMESTAMPTZ);
