@@ -170,6 +170,23 @@ pub(crate) fn derived_targets<'t>(
     Ok(Some(written))
 }
 
+/// The tables the trigger function `function` writes, folded, read through
+/// every helper it calls, or `None` when the schema does not hold it or a
+/// chain cannot be read and so may write any table.
+///
+/// # Errors
+///
+/// Fails as [`chain::Walker::read`] does.
+pub(crate) fn trigger_writes(
+    function: &ObjectName,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Option<BTreeSet<String>>, Error> {
+    let Some(function) = trigger_function(schema, function)? else { return Ok(None) };
+    let chain = chain::Walker::read(function, schema, options)?;
+    Ok(chain.unreadable.is_none().then_some(chain.written))
+}
+
 /// Why the replica leaves `trigger` to the server, or `None` when it keeps
 /// it: what a statement its function chain runs finds decides a branch, a
 /// raise, an assigned or returned value, or `FOUND`, and the statement
