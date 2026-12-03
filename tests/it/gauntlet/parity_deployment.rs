@@ -7,10 +7,13 @@
 //! last also inside `SECURITY DEFINER` helpers and passed by one to the set
 //! helper it calls or to a helper whose branches it decides, and the login
 //! role for `session_user`. A test of whether a table holds a row matching a
-//! setting reaches only the acting role whose branch reads it. The settings
-//! cross through the functions the replica registers, read as the deployment
-//! declares them: a scalar, a set of integers joined by a comma, the same set
-//! packed as a JSON array, and the fields of a JSON document.
+//! setting reaches only the acting role whose branch reads it, and so does a
+//! condition on a setting alone, written in a grant arm, in a walk's step or
+//! in a parent arm. A step condition the acting role rules out follows no
+//! edge. The settings cross through the functions the replica registers, read
+//! as the deployment declares them: a scalar, a set of integers joined by a
+//! comma, a set of texts joined by a comma, the same set of integers packed as
+//! a JSON array, and the fields of a JSON document.
 
 use std::cell::RefCell;
 
@@ -110,6 +113,76 @@ CREATE FUNCTION unblocked_docs() RETURNS SETOF TEXT
 ALTER FUNCTION unblocked_docs() OWNER TO deployment_helper_owner;
 REVOKE EXECUTE ON FUNCTION unblocked_docs() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION unblocked_docs() TO alice, bob;
+CREATE TABLE doc_parents (
+  id TEXT PRIMARY KEY REFERENCES docs (id),
+  parent_id TEXT NOT NULL REFERENCES docs (id),
+  source_id TEXT REFERENCES docs (id)
+);
+GRANT SELECT ON doc_parents TO alice, bob, deployment_helper_owner;
+CREATE FUNCTION private.list_allows(caller_kind TEXT, table_name TEXT) RETURNS BOOLEAN
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT caller_kind NOT IN ('bob')
+    OR coalesce(
+      (table_name || ':read') = ANY(string_to_array(current_setting('app.bot_list', true), ',')),
+      FALSE)
+$$;
+ALTER FUNCTION private.list_allows(TEXT, TEXT) OWNER TO deployment_helper_owner;
+REVOKE EXECUTE ON FUNCTION private.list_allows(TEXT, TEXT) FROM PUBLIC;
+CREATE FUNCTION alice_docs() RETURNS SETOF TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+  AS $$ SELECT doc.id FROM public.docs doc WHERE doc.owner = 'alice' $$;
+ALTER FUNCTION alice_docs() OWNER TO deployment_helper_owner;
+CREATE FUNCTION listed_descendants() RETURNS SETOF TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  WITH RECURSIVE reached (id) AS (
+    SELECT doc.id FROM public.docs doc WHERE doc.owner = 'alice'
+    UNION
+    SELECT edge.id FROM public.doc_parents edge JOIN reached ON reached.id = edge.parent_id
+    WHERE (SELECT private.list_allows(current_setting('role'), 'doc_parents'))
+  )
+  SELECT reached.id FROM reached
+$$;
+CREATE FUNCTION unblocked_descendants() RETURNS SETOF TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  WITH RECURSIVE reached (id) AS (
+    SELECT doc.id FROM public.docs doc WHERE doc.owner = 'alice'
+    UNION
+    SELECT edge.id FROM public.doc_parents edge JOIN reached ON reached.id = edge.parent_id
+    WHERE (SELECT private.kind_allows(current_setting('role')))
+  )
+  SELECT reached.id FROM reached
+$$;
+CREATE FUNCTION gated_descendants() RETURNS SETOF TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  WITH RECURSIVE reached (id) AS (
+    SELECT doc.id FROM public.docs doc WHERE doc.owner = 'alice'
+    UNION
+    SELECT edge.id FROM public.doc_parents edge JOIN reached ON reached.id = edge.parent_id
+    WHERE current_setting('role') = 'alice'
+  )
+  SELECT reached.id FROM reached
+$$;
+CREATE FUNCTION listed_children() RETURNS SETOF TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT edge.id FROM public.doc_parents edge
+  WHERE edge.parent_id IN (SELECT public.alice_docs())
+    AND (SELECT private.list_allows(current_setting('role'), 'doc_parents'))
+  UNION
+  SELECT edge.id FROM public.doc_parents edge
+  WHERE edge.source_id IN (SELECT public.alice_docs())
+    AND (SELECT private.list_allows(current_setting('role'), 'doc_parents'))
+$$;
+CREATE FUNCTION unblocked_children() RETURNS SETOF TEXT
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT edge.id FROM public.doc_parents edge
+  WHERE edge.parent_id IN (SELECT public.alice_docs())
+    AND (SELECT private.kind_allows(current_setting('role')))
+$$;
+ALTER FUNCTION listed_descendants() OWNER TO deployment_helper_owner;
+ALTER FUNCTION unblocked_descendants() OWNER TO deployment_helper_owner;
+ALTER FUNCTION gated_descendants() OWNER TO deployment_helper_owner;
+ALTER FUNCTION listed_children() OWNER TO deployment_helper_owner;
+ALTER FUNCTION unblocked_children() OWNER TO deployment_helper_owner;
 ";
 
 const PG_OWNER: &str = "DO $$ BEGIN CREATE ROLE deployment_helper_owner NOLOGIN BYPASSRLS; \
@@ -123,6 +196,9 @@ const ROLES: &str = "CREATE ROLE postgres; CREATE ROLE alice; CREATE ROLE bob; \
 /// Document, owner and team.
 const SEED: [(&str, &str, i32); 4] =
     [("d1", "alice", 1), ("d2", "bob", 2), ("d3", "postgres", 3), ("d4", "carol", 1)];
+
+/// Document, parent and source.
+const DOC_PARENTS: [(&str, &str, Option<&str>); 2] = [("d2", "d1", None), ("d4", "d2", Some("d1"))];
 
 mod schema {
     diesel::table! {
@@ -145,6 +221,13 @@ mod schema {
             app_id -> Text,
         }
     }
+    diesel::table! {
+        doc_parents (id) {
+            id -> Text,
+            parent_id -> Text,
+            source_id -> Nullable<Text>,
+        }
+    }
 }
 
 #[declare_sql_function]
@@ -157,6 +240,8 @@ extern "SQL" {
     ) -> diesel::sql_types::Text;
     /// The replica's stand-in for `current_setting('app.app_id', true)`.
     fn app_app_id() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+    /// The replica's stand-in for `current_setting('app.bot_list', true)`.
+    fn app_bot_list() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
     /// The replica's stand-in for `current_setting('app.teams', true)`.
     fn app_teams() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
     /// The replica's stand-in for `current_setting('app.owners', true)`.
@@ -187,6 +272,15 @@ fn deployment() -> Deployment {
             SessionSetting::value("app.app_id", SettingValue::Scalar(DataType::Text))
                 .expect("a custom setting name")
                 .may_be_unset(),
+            SessionSetting::value(
+                "app.bot_list",
+                SettingValue::Set {
+                    element: DataType::Text,
+                    packing: SetPacking::Delimited(",".into()),
+                },
+            )
+            .expect("a custom setting name")
+            .may_be_unset(),
             SessionSetting::value("app.teams", integers(SetPacking::Delimited(",".into())))
                 .expect("a custom setting name")
                 .may_be_unset(),
@@ -235,6 +329,17 @@ macro_rules! seed {
             .values(schema::app_blocks::app_id.eq("a1"))
             .execute($connection)
             .expect("seed app block");
+        for (id, parent_id, source_id) in DOC_PARENTS {
+            use schema::doc_parents;
+            diesel::insert_into(doc_parents::table)
+                .values((
+                    doc_parents::id.eq(id),
+                    doc_parents::parent_id.eq(parent_id),
+                    doc_parents::source_id.eq(source_id),
+                ))
+                .execute($connection)
+                .expect("seed doc parent");
+        }
     }};
 }
 
@@ -277,6 +382,7 @@ fn options(acting: &str) -> Pg2SqliteOptions {
         .with_session_variable(SessionVariableMapping::new("app.owners", "app_owners"))
         .with_session_variable(SessionVariableMapping::new("app.team_ids", "app_team_ids"))
         .with_session_variable(SessionVariableMapping::new("app.app_id", "app_app_id"))
+        .with_session_variable(SessionVariableMapping::new("app.bot_list", "app_bot_list"))
         .with_session_variable(SessionVariableMapping::new("request.jwt.claims", "jwt_claims"))
 }
 
@@ -289,6 +395,8 @@ fn sqlite(predicate: &str, acting: &str) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
     app_app_id_utils::register_impl(&mut connection, current_value).expect("register app_app_id");
+    app_bot_list_utils::register_impl(&mut connection, current_value)
+        .expect("register app_bot_list");
     app_teams_utils::register_impl(&mut connection, current_value).expect("register app_teams");
     app_owners_utils::register_impl(&mut connection, current_value).expect("register app_owners");
     app_team_ids_utils::register_impl(&mut connection, current_value)
@@ -421,6 +529,73 @@ fn a_table_test_one_acting_role_reaches_shows_the_same_rows() {
     let every = ["d1", "d2", "d3", "d4"].as_slice();
     assert_setting_parity("alice", predicate, "app.app_id", &values, &[every; 4]);
     assert_setting_parity("bob", predicate, "app.app_id", &values, &[every, &[], every, every]);
+}
+
+/// `bob`'s walk follows an edge only for a request listing `doc_parents`, and
+/// `alice`'s for every request.
+#[test]
+fn a_walk_step_condition_on_a_setting_shows_the_same_rows() {
+    let predicate = "id IN (SELECT listed_descendants())";
+    let values = [
+        None,
+        Some("doc_parents:read"),
+        Some("docs:read,doc_parents:read"),
+        Some("docs:read"),
+        Some(""),
+    ];
+    let walked = ["d1", "d2", "d4"].as_slice();
+    let seeded = ["d1"].as_slice();
+    assert_setting_parity("alice", predicate, "app.bot_list", &values, &[walked; 5]);
+    assert_setting_parity(
+        "bob",
+        predicate,
+        "app.bot_list",
+        &values,
+        &[seeded, walked, walked, seeded, seeded],
+    );
+}
+
+/// `bob`'s walk follows an edge only while `app_blocks` holds no row for the
+/// request's app, and `alice`'s whatever it holds.
+#[test]
+fn a_walk_step_testing_a_table_shows_the_same_rows() {
+    let predicate = "id IN (SELECT unblocked_descendants())";
+    let values = [None, Some("a1"), Some("a2"), Some("")];
+    let walked = ["d1", "d2", "d4"].as_slice();
+    assert_setting_parity("alice", predicate, "app.app_id", &values, &[walked; 4]);
+    assert_setting_parity(
+        "bob",
+        predicate,
+        "app.app_id",
+        &values,
+        &[walked, &["d1"], walked, walked],
+    );
+}
+
+#[test]
+fn a_walk_step_the_acting_role_rules_out_follows_no_edge() {
+    assert_role_parity("id IN (SELECT gated_descendants())", "alice", &["d1", "d2", "d4"]);
+    assert_role_parity("id IN (SELECT gated_descendants())", "bob", &["d1"]);
+}
+
+/// The two arms read the same set through two columns, so `bob` keeps their
+/// rows only for a request listing `doc_parents`.
+#[test]
+fn a_parent_arm_condition_on_a_setting_shows_the_same_rows() {
+    let predicate = "id IN (SELECT listed_children())";
+    let values = [None, Some("doc_parents:read"), Some("docs:read"), Some("")];
+    let children = ["d2", "d4"].as_slice();
+    assert_setting_parity("alice", predicate, "app.bot_list", &values, &[children; 4]);
+    assert_setting_parity("bob", predicate, "app.bot_list", &values, &[&[], children, &[], &[]]);
+}
+
+#[test]
+fn a_parent_arm_testing_a_table_shows_the_same_rows() {
+    let predicate = "id IN (SELECT unblocked_children())";
+    let values = [None, Some("a1"), Some("a2")];
+    let children = ["d2"].as_slice();
+    assert_setting_parity("alice", predicate, "app.app_id", &values, &[children; 3]);
+    assert_setting_parity("bob", predicate, "app.app_id", &values, &[children, &[], children]);
 }
 
 #[test]
