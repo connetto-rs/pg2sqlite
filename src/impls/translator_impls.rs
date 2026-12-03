@@ -20,6 +20,7 @@ mod cte;
 pub(crate) mod drop_column_rebuild;
 pub(crate) use cte::unused_cte_name;
 pub(crate) mod data_type;
+mod decided;
 pub(crate) mod deferred_constraint;
 pub(crate) mod definer;
 mod definer_helper;

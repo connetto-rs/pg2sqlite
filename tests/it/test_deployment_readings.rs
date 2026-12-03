@@ -377,6 +377,55 @@ fn the_selected_role_passed_through_a_set_wrapper_as_the_login_role_is_refused()
     );
 }
 
+/// A schema whose `wrapped()`, owned by `bob`, passes the selected role to a
+/// helper only `bob` may call, whose body is `body`.
+fn wrapped(body: &str) -> String {
+    format!(
+        "CREATE FUNCTION locked() RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT TRUE $$; \
+         REVOKE EXECUTE ON FUNCTION locked() FROM PUBLIC; \
+         CREATE FUNCTION kind(caller_kind TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE \
+           AS $$ {body} $$; \
+         REVOKE EXECUTE ON FUNCTION kind(TEXT) FROM PUBLIC; \
+         GRANT EXECUTE ON FUNCTION kind(TEXT) TO bob; \
+         CREATE FUNCTION wrapped() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER \
+           AS $$ SELECT public.kind(current_setting('role')) $$; \
+         ALTER FUNCTION wrapped() OWNER TO bob; \
+         SELECT owner FROM t WHERE wrapped();"
+    )
+}
+
+#[test]
+fn a_branch_the_selected_role_rules_out_is_never_translated() {
+    translate(
+        &wrapped("SELECT caller_kind = 'bob' AND current_setting('work_mem') = '4MB'"),
+        &options(),
+    )
+    .expect("alice never reads work_mem");
+}
+
+/// `AND` runs its operands left to right, so the one before the operand
+/// deciding it still runs.
+#[test]
+fn an_operand_before_the_deciding_one_is_still_translated() {
+    let error = refusal(
+        &wrapped("SELECT current_setting('work_mem') = '4MB' AND caller_kind = 'bob'"),
+        &options(),
+    );
+    assert!(error.to_string().contains("work_mem"), "{error}");
+}
+
+/// PostgreSQL checks `EXECUTE` on every function a statement calls before
+/// running any branch of it, and plans a helper's statement for any argument
+/// once it has run a few times.
+#[test]
+fn a_branch_the_selected_role_rules_out_keeps_its_execute_check() {
+    let error = refusal(
+        &wrapped("SELECT CASE WHEN caller_kind = 'bob' THEN public.locked() ELSE TRUE END"),
+        &options(),
+    );
+    assert!(error.to_string().contains("lacks EXECUTE"), "{error}");
+}
+
 #[test]
 fn a_declared_setting_no_mapping_pairs_is_refused() {
     let options = base().with_deployment(deployment());
