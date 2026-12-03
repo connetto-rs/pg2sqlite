@@ -107,11 +107,15 @@ pub(crate) fn scalar_subquery_projection(expr: &Expr) -> Option<&Expr> {
 /// and answers exactly that.
 #[must_use]
 pub(crate) fn query_projection(query: &sqlparser::ast::Query) -> Option<&Expr> {
-    if query.with.is_some() || query.order_by.is_some() || query.limit_clause.is_some() {
+    if query.with.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+    {
         return None;
     }
     let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else { return None };
-    if !select.from.is_empty() || select.selection.is_some() {
+    if !select.from.is_empty() || select.selection.is_some() || select.having.is_some() {
         return None;
     }
     match select.projection.as_slice() {
@@ -298,5 +302,20 @@ mod tests {
     fn function_arg_expr_or_err_rejects_wildcard() {
         let wildcard = FunctionArg::Unnamed(FunctionArgExpr::Wildcard);
         assert!(function_arg_expr_or_err(&wildcard).is_err());
+    }
+
+    /// `HAVING` and `FETCH` may leave the one row out, answering `NULL`.
+    #[test]
+    fn a_query_that_may_answer_no_row_projects_nothing() {
+        let projection = |sql: &str| {
+            let expr = sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut parser| parser.parse_expr())
+                .expect("an expression");
+            scalar_subquery_projection(&expr).map(ToString::to_string)
+        };
+        assert_eq!(projection("(SELECT true)").as_deref(), Some("true"));
+        assert_eq!(projection("(SELECT true HAVING false)"), None);
+        assert_eq!(projection("(SELECT true FETCH FIRST 0 ROWS ONLY)"), None);
     }
 }
