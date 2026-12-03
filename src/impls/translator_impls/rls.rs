@@ -2009,6 +2009,9 @@ fn rls_read_predicate(
 /// permissive ones first, or `None` when the role reads every row, as the
 /// view [`rls_read_predicate`] builds reads them.
 ///
+/// The answer belongs to the table, so the policies are read in the context
+/// declaring it, whatever position the caller asks from.
+///
 /// # Errors
 ///
 /// Fails as [`rls_read_predicate`] does.
@@ -2020,6 +2023,7 @@ pub(crate) fn hiding_policies(
     if !table.has_row_level_security(schema)? {
         return Ok(None);
     }
+    let options = &options.declaring();
     // The view reports what its predicate loses, so this second reading of
     // the same policies reports nothing.
     if matches!(rls_read_predicate(table, schema, options, &mut |_| {})?, PolicyPredicate::AllowAll)

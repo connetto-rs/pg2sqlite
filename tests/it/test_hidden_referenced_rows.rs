@@ -106,6 +106,7 @@ fn replica_with(pg: &str, options: &Pg2SqliteOptions) -> (SqliteConnection, Vec<
     let mut connection = SqliteConnection::establish(":memory:").expect("open an in-memory SQLite");
     key_write_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
         .expect("register the exemption");
+    script.register_functions(&mut connection).expect("register the helper functions");
     for statement in script.into_vec() {
         connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
@@ -302,6 +303,30 @@ fn a_key_into_rows_the_role_reads_in_full_stays_a_sqlite_key() {
         .batch_execute("INSERT INTO memberships VALUES (1, 2)")
         .expect_err("user 2 is not on the replica");
     assert!(error.to_string().contains("FOREIGN KEY constraint failed"), "{error}");
+}
+
+#[test]
+fn a_column_key_into_rows_a_relation_reading_helper_may_hide_is_left_to_the_server() {
+    let pg = "CREATE ROLE app;
+         CREATE TABLE blocks (id INT PRIMARY KEY);
+         GRANT SELECT ON blocks TO app;
+         CREATE FUNCTION unblocked() RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+           SELECT NOT EXISTS (SELECT 1 FROM blocks)
+         $$;
+         CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL);
+         ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON users TO app;
+         CREATE POLICY users_select ON users FOR SELECT TO app USING (true);
+         CREATE POLICY users_unblocked ON users AS RESTRICTIVE FOR ALL TO app
+           USING ((SELECT unblocked()));
+         CREATE TABLE memberships (id INT PRIMARY KEY, user_id INT REFERENCES users (id));
+         GRANT SELECT, INSERT ON memberships TO app;";
+    let (mut connection, _) = replica_with(pg, &options());
+    diesel::insert_into(memberships::table)
+        .values((memberships::id.eq(1), memberships::user_id.eq(2)))
+        .execute(&mut connection)
+        .expect("user 2 exists on the server");
+    assert_eq!(memberships(&mut connection), [(1, Some(2))]);
 }
 
 #[test]
