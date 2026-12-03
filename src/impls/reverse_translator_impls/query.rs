@@ -81,7 +81,11 @@ fn distinct_on_window_parts(outer: &Select) -> Option<(Select, Vec<Expr>, Vec<Or
 fn plain_order_by(query: &Query) -> Option<&[OrderByExpr]> {
     match query.order_by.as_ref() {
         None => Some(&[]),
-        Some(OrderBy { kind: OrderByKind::Expressions(exprs), interpolate: None }) => Some(exprs),
+        Some(OrderBy {
+            kind: OrderByKind::Expressions(exprs),
+            interpolate: None,
+            siblings: false,
+        }) => Some(exprs),
         Some(_) => None,
     }
 }
@@ -141,8 +145,11 @@ fn restore_distinct_on(query: &Query) -> Option<Query> {
     select.projection = select.projection.into_iter().map(strip_redundant_alias).collect();
     select.distinct = Some(Distinct::On(partition_by));
 
-    let restored_order = (!window_order.is_empty())
-        .then_some(OrderBy { kind: OrderByKind::Expressions(window_order), interpolate: None });
+    let restored_order = (!window_order.is_empty()).then_some(OrderBy {
+        kind: OrderByKind::Expressions(window_order),
+        interpolate: None,
+        siblings: false,
+    });
     Some(Query {
         body: Box::new(SetExpr::Select(Box::new(select))),
         order_by: restored_order,

@@ -1515,6 +1515,7 @@ mod tests {
                 nulls_first: None,
             }),
             interpolate: None,
+            siblings: false,
         });
         let err = distinct_on_order_all.translate(&schema, &options).unwrap_err();
         assert!(err.to_string().contains("ORDER BY ALL"), "unexpected error: {err}");
@@ -1585,6 +1586,7 @@ mod tests {
                 nulls_first: Some(false),
             }),
             interpolate: None,
+            siblings: false,
         });
         let b = parse_query("SELECT a FROM t").body;
         let _ = translate_order_by(ob.as_ref(), b.as_ref(), &s, &o, &mut |_| {}).unwrap();

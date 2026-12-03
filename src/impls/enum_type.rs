@@ -586,7 +586,8 @@ pub(crate) fn ordered_compound(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Option<Query>, Error> {
-    let Some(OrderBy { kind: OrderByKind::Expressions(items), interpolate }) = &query.order_by
+    let Some(OrderBy { kind: OrderByKind::Expressions(items), interpolate, siblings }) =
+        &query.order_by
     else {
         return Ok(None);
     };
@@ -667,6 +668,7 @@ pub(crate) fn ordered_compound(
         order_by: Some(OrderBy {
             kind: OrderByKind::Expressions(ordered),
             interpolate: interpolate.clone(),
+            siblings: *siblings,
         }),
         limit_clause: query.limit_clause.clone(),
         fetch: query.fetch.clone(),

@@ -4218,7 +4218,7 @@ pub(crate) fn translate_order_by_clause<D: TranslationDirection>(
                 }
                 OrderByKind::All(all) => OrderByKind::All(all.clone()),
             };
-            Ok(OrderBy { kind, interpolate: ob.interpolate.clone() })
+            Ok(OrderBy { kind, interpolate: ob.interpolate.clone(), siblings: ob.siblings })
         })
         .transpose()
 }
