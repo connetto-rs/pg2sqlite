@@ -4141,16 +4141,57 @@ fn translate_binary_op(
         ));
     }
 
-    // POSIX regex operators: SQLite's REGEXP needs an application-supplied
-    // function and cannot honor POSIX semantics. Match the wording used by
-    // regexp_match/regexp_matches.
     match op {
         BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexNotMatch => {
-            return Err(crate::errors::Error::forward_refusal(
-                "~ / !~ (PostgreSQL POSIX regex) are not supported in SQLite without a REGEXP \
-                     extension. For basic pattern matching use LIKE or GLOB."
-                    .to_string(),
-            ));
+            let functions = options.get_regex_functions().ok_or_else(|| {
+                crate::errors::Error::forward_refusal(
+                    "~ / !~ (POSIX regex) requires with_regex_functions(RegexFunctions::new(\"pg_regex_match\"))"
+                        .to_string(),
+                )
+            })?;
+            let mut literal = right;
+            loop {
+                match literal {
+                    Expr::Nested(inner) => literal = inner,
+                    Expr::Cast {
+                        expr,
+                        data_type:
+                            sqlparser::ast::DataType::Text | sqlparser::ast::DataType::Varchar(None),
+                        ..
+                    } => literal = expr,
+                    _ => break,
+                }
+            }
+            let pattern = match literal {
+                Expr::Value(ValueWithSpan {
+                    value:
+                        Value::SingleQuotedString(pattern)
+                        | Value::EscapedStringLiteral(pattern)
+                        | Value::UnicodeStringLiteral(pattern)
+                        | Value::NationalStringLiteral(pattern),
+                    ..
+                }) => pattern.as_str(),
+                Expr::Value(ValueWithSpan {
+                    value: Value::DollarQuotedString(pattern), ..
+                }) => pattern.value.as_str(),
+                _ => {
+                    return Err(crate::errors::Error::forward_refusal(
+                        "~ / !~ requires a constant string literal pattern".to_string(),
+                    ));
+                }
+            };
+            sql_values::postgres::PgRegex::new(pattern)
+                .map_err(|error| crate::errors::Error::forward_refusal(error.to_string()))?;
+            let matched = simple_function_expr(
+                &functions.matches,
+                vec![left.translate_with_warnings(schema, options, emit)?, string_literal(pattern)],
+                None,
+            );
+            return Ok(if *op == BinaryOperator::PGRegexNotMatch {
+                Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(matched) }
+            } else {
+                matched
+            });
         }
         BinaryOperator::PGRegexIMatch | BinaryOperator::PGRegexNotIMatch => {
             return Err(crate::errors::Error::forward_refusal("~* / !~* (case-insensitive POSIX regex) are not supported in SQLite without a \
