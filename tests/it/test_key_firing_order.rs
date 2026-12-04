@@ -5,7 +5,9 @@
 //! measured on PostgreSQL 18.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+
+use crate::support::refusal::refusal;
 
 diesel::table! {
     /// What the logging triggers saw.
@@ -42,13 +44,6 @@ fn replica(pg: &str) -> SqliteConnection {
     script.register_functions(&mut connection).expect("register the helper functions");
     apply(&mut connection, script.into_vec());
     connection
-}
-
-/// The PostgreSQL error `sql` is refused with, as `sqlstate: message`.
-fn refusal(connection: &mut SqliteConnection, sql: &str) -> String {
-    let error = connection.batch_execute(sql).expect_err("the write is refused").to_string();
-    let refused = postgres_error(&error).unwrap_or_else(|| panic!("no PostgreSQL error: {error}"));
-    format!("{}: {}", refused.sqlstate(), refused.message())
 }
 
 fn seen(connection: &mut SqliteConnection) -> Vec<i32> {
