@@ -186,6 +186,7 @@ pub(crate) fn simple_function_expr(name: &str, args: Vec<Expr>, over: Option<Win
     Expr::Function(Function {
         name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
         uses_odbc_syntax: false,
+        keep: None,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,

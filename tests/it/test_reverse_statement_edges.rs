@@ -70,6 +70,7 @@ fn table_function(name: &str) -> Function {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     }
 }
 
@@ -197,6 +198,7 @@ fn reverse_statement_covers_expression_and_limit_checker_variants() {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
 
     for expr in [trim_expr, substring_expr, overlay_expr, compound_access, function_expr] {

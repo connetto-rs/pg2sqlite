@@ -504,6 +504,7 @@ fn keyed_call(
     Expr::Function(sqlparser::ast::Function {
         name: call.name.clone(),
         uses_odbc_syntax: call.uses_odbc_syntax,
+        keep: call.keep.clone(),
         parameters: call.parameters.clone(),
         args: FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
             duplicate_treatment: list.duplicate_treatment,

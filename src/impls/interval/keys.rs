@@ -830,6 +830,7 @@ fn count(
     Ok(Some(Expr::Function(Function {
         name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("count"))]),
         uses_odbc_syntax: false,
+        keep: None,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: Some(DuplicateTreatment::Distinct),

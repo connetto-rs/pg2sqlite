@@ -823,6 +823,7 @@ impl<'db> Lowering<'_, 'db> {
         let call = Expr::Function(Function {
             name,
             uses_odbc_syntax: false,
+            keep: None,
             parameters: FunctionArguments::None,
             args: FunctionArguments::List(FunctionArgumentList {
                 duplicate_treatment: None,

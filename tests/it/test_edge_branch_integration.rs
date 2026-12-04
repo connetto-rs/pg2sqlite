@@ -442,6 +442,7 @@ fn reverse_translation_covers_uncommon_function_variants() {
             within_group: vec![],
             parameters: FunctionArguments::None,
             uses_odbc_syntax: false,
+            keep: None,
         })
     };
 
@@ -619,6 +620,7 @@ fn forward_function_translation_covers_named_filter_and_none_argument_paths() {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
     let translated =
         named_concat.translate(&schema, &options).expect("named concat should translate");
@@ -637,6 +639,7 @@ fn forward_function_translation_covers_named_filter_and_none_argument_paths() {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
     let err = wildcard_concat.translate(&schema, &options).unwrap_err();
     assert!(unsupported_message(err).contains("CONCAT requires at least one argument"));
@@ -658,6 +661,7 @@ fn forward_function_translation_covers_named_filter_and_none_argument_paths() {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
     let _ = &filtered_named;
     let filtered_sql = translate_script(
@@ -679,6 +683,7 @@ fn forward_function_translation_covers_named_filter_and_none_argument_paths() {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
     let passthrough = filtered_no_args
         .translate(&schema, &options)
@@ -710,6 +715,7 @@ fn reverse_function_translation_covers_argument_error_and_passthrough_shapes() {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
     let err = instr_bad_arg
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
@@ -725,6 +731,7 @@ fn reverse_function_translation_covers_argument_error_and_passthrough_shapes() {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
     let translated = passthrough_none
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
@@ -751,6 +758,7 @@ fn reverse_function_translation_covers_argument_error_and_passthrough_shapes() {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
     let translated = passthrough_named
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
@@ -780,6 +788,7 @@ fn reverse_insert_translation_covers_replace_table_function_and_partitioned_path
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     });
     let err = replace_with_table_fn
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
