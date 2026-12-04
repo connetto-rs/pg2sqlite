@@ -707,6 +707,38 @@ fn a_trigger_special_is_folded_in_a_statement_body() {
     assert_eq!(logged, ("INSERT".to_string(), "t".to_string()));
 }
 
+/// `TG_WHEN` is folded to the timing of each trigger the body is inlined
+/// into, so one function shared by a `BEFORE`, an `AFTER` and an `INSTEAD OF`
+/// trigger takes its own branch in each.
+#[test]
+fn tg_when_is_folded_per_trigger() {
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY);
+CREATE VIEW v AS SELECT id FROM t;
+CREATE TABLE log (timing TEXT, branch TEXT);
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+IF TG_WHEN = 'BEFORE' THEN
+  INSERT INTO log VALUES (TG_WHEN, 'first');
+ELSE
+  INSERT INTO log VALUES (TG_WHEN, 'second');
+END IF;
+RETURN NEW;
+END $$;
+CREATE TRIGGER early BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+CREATE TRIGGER late AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+CREATE TRIGGER rerouted INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION f();
+INSERT INTO t (id) VALUES (1);
+INSERT INTO v (id) VALUES (2);
+SELECT timing || ' ' || branch FROM log ORDER BY timing;";
+    assert_eq!(
+        helpers::run_translated::run_translated_default(sql),
+        vec![
+            Some("AFTER second".to_owned()),
+            Some("BEFORE first".to_owned()),
+            Some("INSTEAD OF second".to_owned()),
+        ]
+    );
+}
+
 /// SQLite's trigger body grammar takes no `WITH` before an `UPDATE`, so the
 /// CTE has to become a derived table where it is read. Emitted as written,
 /// `CREATE TRIGGER` failed with a syntax error at `UPDATE`.

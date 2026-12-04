@@ -1160,7 +1160,7 @@ impl PlPgSqlTranslator {
         options: &crate::options::TranslationContext<'_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
-        if scope.facts.after {
+        if scope.facts.after() {
             return Ok(Vec::new());
         }
         let Some(value) = value else { return Ok(Vec::new()) };
@@ -1905,9 +1905,9 @@ impl PlPgSqlTranslator {
         failure.map_or(Ok(node), Err)
     }
 
-    /// Constant-folds `TG_OP` for a single-event trigger and `TG_TABLE_NAME`,
-    /// refuses every other `TG_*` name, and reads a field of the row an
-    /// INSERT-only or DELETE-only trigger has none of as `NULL`, as
+    /// Constant-folds `TG_OP` for a single-event trigger, `TG_WHEN` and
+    /// `TG_TABLE_NAME`, refuses every other `TG_*` name, and reads a field of
+    /// the row an INSERT-only or DELETE-only trigger has none of as `NULL`, as
     /// PostgreSQL does.
     fn fold_trigger_specials(expr: &mut Expr, facts: &TriggerFacts) -> Result<(), Error> {
         if let Expr::CompoundIdentifier(parts) = expr
@@ -1933,6 +1933,12 @@ impl PlPgSqlTranslator {
                         Expr::Value(Value::SingleQuotedString(event.to_string()).with_empty_span());
                 }
             }
+            "TG_WHEN" => {
+                if let Some(when) = facts.when() {
+                    *expr =
+                        Expr::Value(Value::SingleQuotedString(when.to_string()).with_empty_span());
+                }
+            }
             "TG_TABLE_NAME" => {
                 if let Some(table) = &facts.table {
                     *expr = Expr::Value(Value::SingleQuotedString(table.clone()).with_empty_span());
@@ -1940,8 +1946,8 @@ impl PlPgSqlTranslator {
             }
             other if other.starts_with("TG_") => {
                 return Err(Error::forward_refusal(format!(
-                    "the trigger special variable {other} has no SQLite equivalent; only TG_OP \
-                     (single-event) and TG_TABLE_NAME are constant-folded"
+                    "the trigger special variable {other} has no SQLite equivalent. Only TG_OP \
+                     (single-event), TG_WHEN and TG_TABLE_NAME are constant-folded"
                 )));
             }
             _ => {}

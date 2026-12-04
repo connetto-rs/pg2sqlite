@@ -1051,7 +1051,7 @@ impl Written<'_> {
             events: events.to_vec(),
             table: Some(view_name.clone()),
             maintenance_refusal: None,
-            after: false,
+            period: None,
             skip_clears: None,
         };
         let function = format!("{view_name} view write");
