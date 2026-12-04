@@ -858,6 +858,11 @@ impl Trackers {
                 emit,
             )?
         };
+        self.trigger_slots.follow_emitted(
+            &mut reshaped,
+            shape,
+            &at.context.with_written_schema(binding),
+        )?;
         self.overlay_mirrors.follow(&mut reshaped, shape, at.context)?;
         self.marker_tables.create_named(&mut reshaped);
         self.attachments.follow_emitted(&reshaped);
@@ -2014,7 +2019,13 @@ impl Pg2Sqlite {
         mut should_translate: impl FnMut(&Statement) -> bool,
     ) -> Result<TranslatedUnits, crate::errors::Error> {
         let mut trackers = Trackers {
-            trigger_slots: TriggerSlots::seeded(initial_schema)?,
+            trigger_slots: {
+                let mut slots = TriggerSlots::seeded(initial_schema)?;
+                if let Some(initial) = initial_schema {
+                    slots.seed_keys(initial, context)?;
+                }
+                slots
+            },
             marker_tables: MarkerTables::seeded(
                 initial_schema,
                 context.is_strict_rls_validation(),

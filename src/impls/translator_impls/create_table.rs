@@ -291,7 +291,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
                 _ => {
                     let native = match constraint {
                         TableConstraint::ForeignKey(key) => {
-                            sqlite_actions(key, &self.name, schema, options)?
+                            sqlite_actions(key, &key.columns, &self.name, schema, options)?
                                 .map(TableConstraint::ForeignKey)
                         }
                         _ => None,

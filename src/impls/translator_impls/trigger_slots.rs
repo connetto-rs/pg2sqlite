@@ -27,8 +27,8 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     AlterTableOperation, BeginEndStatements, ConditionalStatements, CreateTable, CreateTrigger,
-    DropTrigger, Ident, ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind, Statement,
-    TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
+    DropTrigger, Expr, Ident, ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind,
+    Statement, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator,
 };
 
 #[cfg(not(feature = "std"))]
@@ -37,7 +37,11 @@ use crate::{
     errors::Error,
     impls::{
         object_name::{append_suffix, last_ident, quoted_ident, resolve_translation_table},
-        translator_impls::trigger_frame::{Frame, FrameMember},
+        translator_impls::{
+            create_trigger::{delivery_guard, without_delivery_guard},
+            hidden_referenced_rows::{is_key_trigger, key_member},
+            trigger_frame::{Frame, FrameMember, guarded},
+        },
     },
     options::TranslationContext,
     traits::translator::TranslatorWithContext,
@@ -539,6 +543,10 @@ fn pair_dependence(
 /// accepts. The rest keep the form their own translation gives them, and
 /// those assigning `NEW` are followed beside the slots they share, so that
 /// their order with the slots' members is checked.
+///
+/// The triggers keeping the referenced side of a foreign key
+/// ([`super::hidden_referenced_rows`]) join their referenced table's `AFTER`
+/// slots under the name PostgreSQL's trigger for the key sorts under.
 #[derive(Default)]
 pub(crate) struct TriggerSlots {
     roster: Roster,
@@ -546,10 +554,63 @@ pub(crate) struct TriggerSlots {
     assigning: Roster,
     /// The constraint row triggers in force, which join a framed slot.
     constraints: Roster,
+    /// The key triggers in force, by folded name.
+    keys: BTreeMap<String, KeyPart>,
     /// The SQLite name each occupied slot is emitted under.
     names: BTreeMap<SlotKey, ObjectName>,
     /// The `BEFORE UPDATE OF` twins of each framed slot.
     frames: BTreeMap<SlotKey, Vec<ObjectName>>,
+    /// The trigger running a slot's key parts on the rows the server
+    /// delivers, where the slot's own trigger skips them.
+    delivered: BTreeMap<SlotKey, ObjectName>,
+}
+
+/// A key trigger as the translation emitted it, with its slot and the name
+/// it sorts under there.
+struct KeyPart {
+    slot: SlotKey,
+    sort: String,
+    part: CreateTrigger,
+}
+
+/// Whether the key trigger `part` skips the rows the server delivers.
+fn skips_deliveries(part: &CreateTrigger, delivery: &Expr) -> bool {
+    without_delivery_guard(part.condition.clone(), delivery) != part.condition
+}
+
+/// `part` run inside another trigger firing under `when`, its `WHEN` past the
+/// leading `delivery` guard moved into its statements.
+fn inlined_part(
+    part: &CreateTrigger,
+    delivery: Option<&Expr>,
+    when: Option<Expr>,
+) -> Result<CreateTrigger, Error> {
+    let rest = match delivery {
+        Some(delivery) => without_delivery_guard(part.condition.clone(), delivery),
+        None => part.condition.clone(),
+    };
+    let mut inlined = part.clone();
+    inlined.condition = when;
+    if let (Some(rest), Some(ConditionalStatements::BeginEnd(body))) =
+        (rest, &mut inlined.statements)
+    {
+        let mut statements = Vec::with_capacity(body.statements.len());
+        for statement in core::mem::take(&mut body.statements) {
+            statements.extend(guarded(statement, &rest)?);
+        }
+        body.statements = statements;
+    }
+    Ok(inlined)
+}
+
+/// Drops the `UPDATE OF` columns of `part`, a key trigger, whose `WHEN`
+/// already tests the key it keeps.
+fn without_update_columns(part: &mut CreateTrigger) {
+    for event in &mut part.events {
+        if let TriggerEvent::Update(columns) = event {
+            columns.clear();
+        }
+    }
 }
 
 impl TriggerSlots {
@@ -579,32 +640,162 @@ impl TriggerSlots {
             .chain(slots.constraints.triggers.values().flat_map(frame_slots))
             .collect();
         for slot in occupied {
-            if slots.is_framed(&slot) {
-                let members = slots.frame_members(&slot);
-                let name = owned_name(&merged_name(&slot), &members[0].table_name, schema)?;
-                let twins = members
-                    .into_iter()
-                    .filter(|member| !update_columns(member).is_empty())
-                    .map(|member| owned_name(&twin_name(member), &member.table_name, schema))
-                    .collect::<Result<Vec<_>, _>>()?;
-                slots.frames.insert(slot.clone(), twins);
-                slots.names.insert(slot, name);
-                continue;
-            }
-            let members = slots.roster.members(&slot);
-            let name = match members.as_slice() {
-                [] => continue,
-                [member] => {
-                    let event =
-                        member.events.iter().find(|event| Event::of(event) == Some(slot.event));
-                    event.map_or_else(|| member.name.clone(), |event| part_name(member, event))
-                }
-                _ => merged_name(&slot),
-            };
-            let name = owned_name(&name, &members[0].table_name, schema)?;
-            slots.names.insert(slot, name);
+            slots.name_slot(slot, schema)?;
         }
         Ok(slots)
+    }
+
+    /// Adds the key triggers the translation of `initial` emitted, under
+    /// `context` as it stood for that translation, naming the slots they join.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a key's referenced side does not translate.
+    pub(crate) fn seed_keys(
+        &mut self,
+        initial: &ParserDB,
+        context: &TranslationContext<'_>,
+    ) -> Result<(), Error> {
+        let mut slots = BTreeSet::new();
+        for statement in super::hidden_referenced_rows::triggers_on(None, initial, context)? {
+            let Statement::CreateTrigger(part) = statement else { continue };
+            if let Some(slot) = self.record_key(part, initial)? {
+                slots.insert(slot);
+            }
+        }
+        let delivery = delivery_guard(context);
+        for slot in slots {
+            self.frames.remove(&slot);
+            self.name_slot(slot.clone(), initial)?;
+            if let Some(delivery) = &delivery
+                && let Some(twin) = self.delivered_twin(&slot, delivery, initial)?
+            {
+                self.delivered.insert(slot, twin.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the SQLite names `slot` is emitted under, with the twins of a
+    /// framed one.
+    fn name_slot(&mut self, slot: SlotKey, schema: &ParserDB) -> Result<(), Error> {
+        let keys = self.key_parts(&slot);
+        if self.is_framed(&slot) {
+            let members = self.frame_members(&slot);
+            let Some(table) = members
+                .first()
+                .map(|member| &member.table_name)
+                .or_else(|| keys.first().map(|key| &key.part.table_name))
+            else {
+                return Ok(());
+            };
+            let name = owned_name(&merged_name(&slot), table, schema)?;
+            let twins = members
+                .into_iter()
+                .filter(|member| !update_columns(member).is_empty())
+                .map(|member| owned_name(&twin_name(member), &member.table_name, schema))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.frames.insert(slot.clone(), twins);
+            self.names.insert(slot, name);
+            return Ok(());
+        }
+        let members = self.roster.members(&slot);
+        let name = match (members.as_slice(), keys.as_slice()) {
+            ([], []) => return Ok(()),
+            ([], [key]) => key.part.name.clone(),
+            ([member], []) => {
+                let event = member.events.iter().find(|event| Event::of(event) == Some(slot.event));
+                let name =
+                    event.map_or_else(|| member.name.clone(), |event| part_name(member, event));
+                owned_name(&name, &member.table_name, schema)?
+            }
+            _ => {
+                let table = members
+                    .first()
+                    .map_or_else(|| &keys[0].part.table_name, |member| &member.table_name);
+                owned_name(&merged_name(&slot), table, schema)?
+            }
+        };
+        self.names.insert(slot, name);
+        Ok(())
+    }
+
+    /// Records `part`, a key trigger, in the slot of its referenced table its
+    /// key gives it in `schema`, answering that slot, `None` when `schema`
+    /// holds no key for it.
+    fn record_key(
+        &mut self,
+        part: CreateTrigger,
+        schema: &ParserDB,
+    ) -> Result<Option<SlotKey>, Error> {
+        let Some((parent, update, sort)) = key_member(&part.name, schema)? else {
+            return Ok(None);
+        };
+        let event = if update { Event::Update } else { Event::Delete };
+        let slot = SlotKey { table: table_key(&parent), timing: Timing::After, event };
+        self.keys.insert(folded(&part.name), KeyPart { slot: slot.clone(), sort, part });
+        Ok(Some(slot))
+    }
+
+    /// The key triggers of `slot`, in the order PostgreSQL runs their keys.
+    fn key_parts(&self, slot: &SlotKey) -> Vec<&KeyPart> {
+        let mut keys: Vec<&KeyPart> = self.keys.values().filter(|key| key.slot == *slot).collect();
+        keys.sort_by(|first, second| first.sort.cmp(&second.sort));
+        keys
+    }
+
+    /// How many plain and key triggers `slot` runs.
+    fn member_count(&self, slot: &SlotKey) -> usize {
+        self.roster.members(slot).len() + self.key_parts(slot).len()
+    }
+
+    /// The trigger running the key triggers of `slot` that fire on the rows
+    /// the server delivers, which `delivery` keeps the slot's merged trigger
+    /// from.
+    fn delivered_twin(
+        &self,
+        slot: &SlotKey,
+        delivery: &Expr,
+        schema: &ParserDB,
+    ) -> Result<Option<CreateTrigger>, Error> {
+        let merged = self.is_framed(slot)
+            || (self.member_count(slot) >= 2 && self.merged_when(slot, Some(delivery)).is_some());
+        if !merged {
+            return Ok(None);
+        }
+        let delivered = Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(Expr::Nested(Box::new(delivery.clone()))),
+        };
+        let mut parts = Vec::new();
+        for key in self.key_parts(slot) {
+            if !skips_deliveries(&key.part, delivery) {
+                let mut inlined = inlined_part(&key.part, Some(delivery), Some(delivered.clone()))?;
+                without_update_columns(&mut inlined);
+                parts.push((&key.part, inlined));
+            }
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let mut twin = merge(slot, parts, schema)?;
+        twin.name = append_suffix(&twin.name, "_delivered");
+        Ok(Some(twin))
+    }
+
+    /// Whether the key trigger folded as `name` runs inside a merged trigger
+    /// rather than under its own name.
+    pub(crate) fn merges_key(&self, name: &str) -> bool {
+        self.keys.get(name).is_some_and(|key| self.is_merged(&key.slot))
+    }
+
+    /// The SQLite names of the merged triggers running a key trigger.
+    pub(crate) fn keyed_names(&self) -> impl Iterator<Item = &ObjectName> + '_ {
+        let slots: BTreeSet<&SlotKey> =
+            self.keys.values().map(|key| &key.slot).filter(|slot| self.is_merged(slot)).collect();
+        slots
+            .into_iter()
+            .flat_map(|slot| self.names.get(slot).into_iter().chain(self.delivered.get(slot)))
     }
 
     /// Whether `trigger` is one of the plain row triggers these slots hold.
@@ -669,14 +860,17 @@ impl TriggerSlots {
 
     /// Whether `slot` runs from one trigger after the writes of its
     /// maintainers, or because its members name different `UPDATE OF`
-    /// columns.
+    /// columns, a key trigger naming none once it shares the slot.
     fn is_framed(&self, slot: &SlotKey) -> bool {
         if !is_frame_slot(slot) {
             return false;
         }
-        let plain = self.roster.members(slot);
-        let differ =
-            plain.windows(2).any(|pair| update_columns(pair[0]) != update_columns(pair[1]));
+        let mut columns: Vec<Vec<String>> =
+            self.roster.members(slot).into_iter().map(update_columns).collect();
+        if !self.key_parts(slot).is_empty() {
+            columns.push(Vec::new());
+        }
+        let differ = columns.windows(2).any(|pair| pair[0] != pair[1]);
         differ || (!self.maintainers(slot).is_empty() && !self.after_members(slot).is_empty())
     }
 
@@ -702,35 +896,155 @@ impl TriggerSlots {
         }
         self.assigning.follow_tables(source);
         self.constraints.follow_tables(source);
+        let mut renamed = BTreeSet::new();
         if let Some((from, to)) = self.roster.follow_tables(source) {
-            let renamed = |slot: SlotKey| {
+            let renamed_slot = |slot: SlotKey| {
                 if slot.table == from { SlotKey { table: to.clone(), ..slot } } else { slot }
             };
             self.frames = core::mem::take(&mut self.frames)
                 .into_iter()
-                .map(|(slot, twins)| (renamed(slot), twins))
+                .map(|(slot, twins)| (renamed_slot(slot), twins))
                 .collect();
-            let mut merged = BTreeSet::new();
+            self.delivered = core::mem::take(&mut self.delivered)
+                .into_iter()
+                .map(|(slot, twin)| (renamed_slot(slot), twin))
+                .collect();
+            for key in self.keys.values_mut() {
+                key.slot = renamed_slot(key.slot.clone());
+            }
             for (slot, name) in core::mem::take(&mut self.names) {
-                let slot = renamed(slot);
-                if slot.table == to
-                    && (self.roster.members(&slot).len() >= 2 || self.frames.contains_key(&slot))
-                {
-                    merged.insert(slot.clone());
+                let slot = renamed_slot(slot);
+                if slot.table == to && self.is_merged(&slot) {
+                    renamed.insert(slot.clone());
                 }
                 self.names.insert(slot, name);
-            }
-            // A merged trigger's name carries its table's.
-            if !merged.is_empty() {
-                emitted.extend(self.rebuild(merged, None, &mut Vec::new(), schema, context)?);
-                return Ok(true);
             }
         }
         if let Statement::Drop { object_type: ObjectType::Table, names, .. } = source {
             let dropped: BTreeSet<TableKey> = names.iter().map(table_key).collect();
             self.names.retain(|slot, _| !dropped.contains(&slot.table));
             self.frames.retain(|slot, _| !dropped.contains(&slot.table));
+            self.delivered.retain(|slot, _| !dropped.contains(&slot.table));
+            self.keys.retain(|_, key| !dropped.contains(&key.slot.table));
         }
+        let keyed = self.follow_keys(emitted, schema)?;
+        // A merged trigger's name carries its table's.
+        if !renamed.is_empty() {
+            renamed.extend(keyed);
+            emitted.extend(self.rebuild(renamed, None, &mut Vec::new(), schema, context)?);
+            return Ok(true);
+        }
+        let rebuilt = self.apply_triggers(source, emitted, schema, context)?;
+        if keyed.is_empty() {
+            return Ok(rebuilt);
+        }
+        emitted.extend(self.rebuild(keyed, None, &mut Vec::new(), schema, context)?);
+        Ok(true)
+    }
+
+    /// Follows the key triggers `emitted`, statements no one PostgreSQL
+    /// statement emitted, creates and drops, merging those sharing a slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a slot's member does not translate.
+    pub(crate) fn follow_emitted(
+        &mut self,
+        emitted: &mut Vec<Statement>,
+        schema: &ParserDB,
+        context: &TranslationContext<'_>,
+    ) -> Result<(), Error> {
+        let keyed = self.follow_keys(emitted, schema)?;
+        if !keyed.is_empty() {
+            emitted.extend(self.rebuild(keyed, None, &mut Vec::new(), schema, context)?);
+        }
+        Ok(())
+    }
+
+    /// Whether `slot` runs from a trigger merging several members.
+    fn is_merged(&self, slot: &SlotKey) -> bool {
+        self.member_count(slot) >= 2
+            || self.frames.contains_key(slot)
+            || self.delivered.contains_key(slot)
+            || self.is_framed(slot)
+    }
+
+    /// Follows the key triggers `emitted` creates and drops, taking out of
+    /// `emitted` those of a slot they share with another member, and answers
+    /// the slots to rebuild.
+    fn follow_keys(
+        &mut self,
+        emitted: &mut Vec<Statement>,
+        schema: &ParserDB,
+    ) -> Result<BTreeSet<SlotKey>, Error> {
+        let mut merged_before = BTreeMap::new();
+        let mut followed = Vec::new();
+        for (index, statement) in emitted.iter().enumerate() {
+            let slot = match statement {
+                Statement::CreateTrigger(part)
+                    if part.period == Some(TriggerPeriod::After) && is_key_trigger(&part.name) =>
+                {
+                    let Some((parent, update, sort)) = key_member(&part.name, schema)? else {
+                        continue;
+                    };
+                    let event = if update { Event::Update } else { Event::Delete };
+                    let slot = SlotKey { table: table_key(&parent), timing: Timing::After, event };
+                    merged_before.entry(slot.clone()).or_insert_with(|| self.is_merged(&slot));
+                    self.keys.insert(
+                        folded(&part.name),
+                        KeyPart { slot: slot.clone(), sort, part: part.clone() },
+                    );
+                    slot
+                }
+                Statement::DropTrigger(drop) if is_key_trigger(&drop.trigger_name) => {
+                    let name = folded(&drop.trigger_name);
+                    let Some(slot) = self.keys.get(&name).map(|key| key.slot.clone()) else {
+                        continue;
+                    };
+                    merged_before.entry(slot.clone()).or_insert_with(|| self.is_merged(&slot));
+                    self.keys.remove(&name);
+                    slot
+                }
+                _ => continue,
+            };
+            followed.push((index, slot));
+        }
+        let rebuilt: BTreeSet<SlotKey> = merged_before
+            .into_iter()
+            .filter(|(slot, before)| *before || self.is_merged(slot))
+            .map(|(slot, _)| slot)
+            .collect();
+        for (_, slot) in &followed {
+            if rebuilt.contains(slot) || !self.roster.members(slot).is_empty() {
+                continue;
+            }
+            match self.key_parts(slot).first().map(|key| key.part.name.clone()) {
+                Some(name) => self.names.insert(slot.clone(), name),
+                None => self.names.remove(slot),
+            };
+        }
+        let taken: BTreeSet<usize> = followed
+            .into_iter()
+            .filter(|(_, slot)| rebuilt.contains(slot))
+            .map(|(index, _)| index)
+            .collect();
+        if !taken.is_empty() {
+            let mut index = 0;
+            emitted.retain(|_| {
+                index += 1;
+                !taken.contains(&(index - 1))
+            });
+        }
+        Ok(rebuilt)
+    }
+
+    fn apply_triggers(
+        &mut self,
+        source: &Statement,
+        emitted: &mut Vec<Statement>,
+        schema: &ParserDB,
+        context: &TranslationContext<'_>,
+    ) -> Result<bool, Error> {
         match source {
             Statement::CreateTrigger(trigger) => self.create(trigger, emitted, schema, context),
             Statement::DropTrigger(drop) => {
@@ -838,11 +1152,7 @@ impl TriggerSlots {
             affected.extend(slots_of(trigger));
             self.roster.triggers.insert(key.clone(), trigger.clone());
         }
-        let reshaped = affected.iter().any(|slot| {
-            self.roster.members(slot).len() >= 2
-                || self.is_framed(slot)
-                || self.frames.contains_key(slot)
-        });
+        let reshaped = affected.iter().any(|slot| self.is_merged(slot));
         if previous.is_none() && !reshaped {
             for statement in emitted.iter_mut() {
                 if let Statement::CreateTrigger(part) = statement {
@@ -957,11 +1267,13 @@ impl TriggerSlots {
         let mut unframed = BTreeSet::new();
         for slot in &affected {
             statements.extend(self.names.remove(slot).map(drop_trigger));
+            statements.extend(self.delivered.remove(slot).map(drop_trigger));
             if let Some(twins) = self.frames.remove(slot) {
                 statements.extend(twins.into_iter().map(drop_trigger));
                 unframed.insert(slot.clone());
             }
         }
+        let delivery = delivery_guard(context);
         for slot in affected {
             if self.is_framed(&slot) {
                 let (created, twins) = self.frame(&slot, own, own_parts, schema, context)?;
@@ -969,56 +1281,115 @@ impl TriggerSlots {
                     self.names.insert(slot.clone(), trigger.name.clone());
                 }
                 statements.extend(created);
-                self.frames.insert(slot, twins);
-                continue;
-            }
-            if unframed.contains(&slot) {
-                // What the frame ran of the maintainers and constraint triggers
-                // stands alone again.
-                let standalone: Vec<&CreateTrigger> = self
-                    .maintainers(&slot)
-                    .into_iter()
-                    .chain(self.constraints.members(&slot))
-                    .collect();
-                for member in standalone {
-                    if own != Some(&trigger_key(member))
-                        && let Some(part) =
-                            after_part(member, slot.event, None, own_parts, schema, context)?
-                    {
-                        statements.push(drop_trigger(part.name.clone()));
-                        statements.push(Statement::CreateTrigger(part));
+                self.frames.insert(slot.clone(), twins);
+            } else {
+                if unframed.contains(&slot) {
+                    // What the frame ran of the maintainers and constraint
+                    // triggers stands alone again.
+                    let standalone: Vec<&CreateTrigger> = self
+                        .maintainers(&slot)
+                        .into_iter()
+                        .chain(self.constraints.members(&slot))
+                        .collect();
+                    for member in standalone {
+                        if own != Some(&trigger_key(member))
+                            && let Some(part) =
+                                after_part(member, slot.event, None, own_parts, schema, context)?
+                        {
+                            statements.push(drop_trigger(part.name.clone()));
+                            statements.push(Statement::CreateTrigger(part));
+                        }
                     }
                 }
-            }
-            let members = self.roster.members(&slot);
-            let mut parts = Vec::with_capacity(members.len());
-            for member in members {
-                let part = if own == Some(&trigger_key(member)) {
-                    take_part(own_parts, slot.event)
-                } else {
-                    let mut translated: Vec<CreateTrigger> = member
-                        .translate_with_warnings(schema, context, &mut |_| {})?
-                        .into_iter()
-                        .map(|(_, part)| part)
-                        .collect();
-                    take_part(&mut translated, slot.event)
-                };
-                parts.extend(part.map(|part| (member, part)));
-            }
-            let mut created = match parts.len() {
-                0 => continue,
-                1 => {
-                    let (member, mut part) = parts.remove(0);
-                    part.name = owned_name(&part.name, &member.table_name, schema)?;
-                    part
+                if let Some(created) = self.unframed_trigger(
+                    &slot,
+                    own,
+                    own_parts,
+                    delivery.as_ref(),
+                    schema,
+                    context,
+                )? {
+                    self.names.insert(slot.clone(), created.name.clone());
+                    statements.push(Statement::CreateTrigger(created));
                 }
-                _ => merge(&slot, parts, schema)?,
-            };
-            capture_keys(&mut created, schema, context)?;
-            self.names.insert(slot, created.name.clone());
-            statements.push(Statement::CreateTrigger(created));
+            }
+            if let Some(delivery) = &delivery
+                && let Some(twin) = self.delivered_twin(&slot, delivery, schema)?
+            {
+                self.delivered.insert(slot, twin.name.clone());
+                statements.push(Statement::CreateTrigger(twin));
+            }
         }
         Ok(statements)
+    }
+
+    /// The one SQLite trigger running the plain and key triggers of `slot`,
+    /// an unframed slot, in PostgreSQL's order.
+    fn unframed_trigger(
+        &self,
+        slot: &SlotKey,
+        own: Option<&(TableKey, String)>,
+        own_parts: &mut Vec<CreateTrigger>,
+        delivery: Option<&Expr>,
+        schema: &ParserDB,
+        context: &TranslationContext<'_>,
+    ) -> Result<Option<CreateTrigger>, Error> {
+        let mut parts = Vec::new();
+        for member in self.roster.members(slot) {
+            let part = if own == Some(&trigger_key(member)) {
+                take_part(own_parts, slot.event)
+            } else {
+                let mut translated: Vec<CreateTrigger> = member
+                    .translate_with_warnings(schema, context, &mut |_| {})?
+                    .into_iter()
+                    .map(|(_, part)| part)
+                    .collect();
+                take_part(&mut translated, slot.event)
+            };
+            parts.extend(part.map(|part| (trigger_key(member).1, member, part)));
+        }
+        let keys = self.key_parts(slot);
+        match (parts.len(), keys.as_slice()) {
+            (0, []) => return Ok(None),
+            (0, [key]) => return Ok(Some(key.part.clone())),
+            (1, []) => {
+                let (_, member, mut part) = parts.remove(0);
+                part.name = owned_name(&part.name, &member.table_name, schema)?;
+                capture_keys(&mut part, schema, context)?;
+                return Ok(Some(part));
+            }
+            _ => {}
+        }
+        let when = self.merged_when(slot, delivery);
+        for (_, _, part) in &mut parts {
+            if part.condition != when {
+                *part = inlined_part(part, delivery, when.clone())?;
+            }
+        }
+        for key in keys {
+            let mut inlined = inlined_part(&key.part, delivery, when.clone())?;
+            without_update_columns(&mut inlined);
+            parts.push((key.sort.clone(), &key.part, inlined));
+        }
+        parts.sort_by(|first, second| first.0.cmp(&second.0));
+        let mut created = merge(
+            slot,
+            parts.into_iter().map(|(_, member, part)| (member, part)).collect(),
+            schema,
+        )?;
+        capture_keys(&mut created, schema, context)?;
+        Ok(Some(created))
+    }
+
+    /// The `WHEN` the merged trigger of `slot`, unframed, fires under, the
+    /// `delivery` guard when a member skips the rows the server delivers.
+    fn merged_when(&self, slot: &SlotKey, delivery: Option<&Expr>) -> Option<Expr> {
+        delivery
+            .filter(|delivery| {
+                !self.roster.members(slot).is_empty()
+                    || self.key_parts(slot).iter().any(|key| skips_deliveries(&key.part, delivery))
+            })
+            .cloned()
     }
 
     /// The twins and the framed trigger of `slot`, after dropping what its
@@ -1061,11 +1432,22 @@ impl TriggerSlots {
             if !self.holds(member) {
                 statements.push(drop_trigger(part.name.clone()));
             }
-            members.push(FrameMember {
-                twin: owned_name(&twin_name(member), &member.table_name, schema)?,
-                part,
-            });
+            members.push((
+                trigger_key(member).1,
+                FrameMember {
+                    twin: owned_name(&twin_name(member), &member.table_name, schema)?,
+                    part,
+                },
+            ));
         }
+        for key in self.key_parts(slot) {
+            let mut part = key.part.clone();
+            without_update_columns(&mut part);
+            let twin = twin_name(&part);
+            members.push((key.sort.clone(), FrameMember { twin, part }));
+        }
+        members.sort_by(|first, second| first.0.cmp(&second.0));
+        let members = members.into_iter().map(|(_, member)| member).collect();
         let Some(table) = self.frame_members(slot).first().map(|member| member.table_name.clone())
         else {
             return Ok((statements, Vec::new()));

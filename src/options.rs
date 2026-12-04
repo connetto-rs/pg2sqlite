@@ -301,6 +301,8 @@ pub(crate) struct PrewalkCatalogs {
 pub(crate) struct TableTrigger {
     /// The trigger's name as written.
     pub(crate) name: String,
+    /// The name PostgreSQL stores, by which it orders a table's triggers.
+    pub(crate) folded_name: String,
     /// The table's or view's identity.
     pub(crate) table: TableKey,
     /// The events the trigger fires on.
@@ -1608,6 +1610,7 @@ fn register_table_trigger(
     let table = table_key(&trigger.table_name);
     triggers.retain(|kept| kept.table != table || !kept.name.eq_ignore_ascii_case(&name));
     triggers.push(TableTrigger {
+        folded_name: crate::impls::translator_impls::trigger_slots::folded(&trigger.name),
         name,
         table,
         events: trigger.events.clone(),
