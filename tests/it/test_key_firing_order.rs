@@ -27,6 +27,21 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    /// The table referencing `users` in the trigger fixtures.
+    sessions (id) {
+        /// Primary key.
+        id -> Integer,
+        /// The referenced user.
+        user_id -> Integer,
+    }
+}
+
+diesel::define_sql_function! {
+    /// Whether the connection applies rows the server delivers.
+    fn delivery_exempt() -> diesel::sql_types::Bool;
+}
+
 fn apply(connection: &mut SqliteConnection, script: Vec<String>) {
     for statement in script {
         connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
@@ -35,15 +50,60 @@ fn apply(connection: &mut SqliteConnection, script: Vec<String>) {
 
 /// A replica of `pg`, translated without options.
 fn replica(pg: &str) -> SqliteConnection {
-    let script = Pg2Sqlite::default()
-        .sql(pg)
-        .expect("parse")
-        .translate_to_sql(&Pg2SqliteOptions::default())
-        .expect("translate");
+    replica_with(pg, &Pg2SqliteOptions::default())
+}
+
+/// A replica of `pg`, translated under `options`, applying none of the rows
+/// the server delivers.
+fn replica_with(pg: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
+    let script =
+        Pg2Sqlite::default().sql(pg).expect("parse").translate_to_sql(options).expect("translate");
     let mut connection = SqliteConnection::establish(":memory:").expect("open an in-memory SQLite");
+    delivery_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
+        .expect("register the delivery function");
     script.register_functions(&mut connection).expect("register the helper functions");
     apply(&mut connection, script.into_vec());
     connection
+}
+
+/// Applies `migration`, translated under `options` onto the schema `source`
+/// declares, to `connection`.
+fn migrate(
+    connection: &mut SqliteConnection,
+    source: &str,
+    migration: &str,
+    options: &Pg2SqliteOptions,
+) {
+    let schema = Pg2Sqlite::default().sql(source).expect("parse").build_schema().expect("schema");
+    let script = Pg2Sqlite::default()
+        .sql(migration)
+        .expect("parse")
+        .translate_to_sql_with_schema(&schema, options)
+        .expect("translate the migration");
+    script.register_functions(connection).expect("register the helper functions");
+    apply(connection, script.into_vec());
+}
+
+fn delivering() -> Pg2SqliteOptions {
+    Pg2SqliteOptions::default().with_delivery_function("delivery_exempt")
+}
+
+/// Runs `sql` as the server applies the rows it delivers.
+fn deliver(connection: &mut SqliteConnection, sql: &str) {
+    delivery_exempt_utils::register_nondeterministic_impl(connection, || true)
+        .expect("start the delivery");
+    connection.batch_execute(sql).unwrap_or_else(|error| panic!("{error}\n{sql}"));
+    delivery_exempt_utils::register_nondeterministic_impl(connection, || false)
+        .expect("end the delivery");
+}
+
+/// Every session as `(id, user_id)`, in key order.
+fn sessions(connection: &mut SqliteConnection) -> Vec<(i32, i32)> {
+    sessions::table
+        .select((sessions::id, sessions::user_id))
+        .order(sessions::id)
+        .load(connection)
+        .expect("read the sessions")
 }
 
 fn seen(connection: &mut SqliteConnection) -> Vec<i32> {
@@ -108,7 +168,7 @@ fn with_trigger(key: &str, trigger: &str, body: &str) -> String {
     )
 }
 
-const SESSIONS: &str = "INSERT INTO users VALUES (1); INSERT INTO sessions VALUES (1, 1);";
+const SESSIONS: &str = "INSERT INTO users (id) VALUES (1); INSERT INTO sessions VALUES (1, 1);";
 
 #[test]
 fn a_check_runs_before_a_trigger_named_after_the_keys() {
@@ -147,12 +207,7 @@ fn dropping_the_trigger_beside_a_cascade_keeps_the_cascade() {
     connection.batch_execute(SESSIONS).expect("seed");
     connection.batch_execute("DELETE FROM users").expect("delete");
     assert_eq!(seen(&mut connection), Vec::<i32>::new());
-    let left: i64 = diesel::dsl::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-        "(SELECT count(*) FROM sessions)",
-    ))
-    .get_result(&mut connection)
-    .expect("count the sessions");
-    assert_eq!(left, 0);
+    assert_eq!(sessions(&mut connection), []);
 }
 
 #[test]
@@ -208,14 +263,7 @@ fn a_later_migration_moves_an_earlier_cascade_after_its_trigger() {
          CREATE TRIGGER \"Audit\" AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION audit();";
     let mut connection = replica(source);
     connection.batch_execute(SESSIONS).expect("seed");
-    let schema = Pg2Sqlite::default().sql(source).expect("parse").build_schema().expect("schema");
-    let script = Pg2Sqlite::default()
-        .sql(migration)
-        .expect("parse")
-        .translate_to_sql_with_schema(&schema, &Pg2SqliteOptions::default())
-        .expect("translate the migration");
-    script.register_functions(&mut connection).expect("register the helper functions");
-    apply(&mut connection, script.into_vec());
+    migrate(&mut connection, source, migration, &Pg2SqliteOptions::default());
     connection.batch_execute("DELETE FROM users").expect("delete");
     assert_eq!(seen(&mut connection), [1]);
 }
@@ -232,4 +280,62 @@ fn a_tree_deleting_its_descendants_still_translates() {
              DELETE FROM nodes WHERE id = 1;",
         )
         .expect("delete the tree");
+}
+
+#[test]
+fn a_delivered_delete_runs_the_cascade_beside_its_trigger_alone() {
+    let count = "INSERT INTO log SELECT count(*) FROM sessions WHERE user_id = OLD.id;";
+    let pg = with_trigger("ON DELETE CASCADE", "\"Audit\"", count);
+    let mut connection = replica_with(&pg, &delivering());
+    deliver(&mut connection, SESSIONS);
+    deliver(&mut connection, "DELETE FROM users");
+    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![], vec![]));
+    deliver(&mut connection, SESSIONS);
+    connection.batch_execute("DELETE FROM users").expect("delete");
+    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
+}
+
+#[test]
+fn renaming_the_referenced_table_keeps_its_cascade_after_its_trigger() {
+    let count = "INSERT INTO log SELECT count(*) FROM sessions WHERE user_id = OLD.id;";
+    let source = with_trigger("ON DELETE CASCADE", "\"Audit\"", count);
+    let rename = "ALTER TABLE users RENAME TO people;";
+    let mut connection = replica_with(&format!("{source}{rename}"), &delivering());
+    deliver(
+        &mut connection,
+        "INSERT INTO people (id) VALUES (1); INSERT INTO sessions VALUES (1, 1);",
+    );
+    connection.batch_execute("DELETE FROM people").expect("delete");
+    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
+    let mut connection = replica_with(&source, &delivering());
+    deliver(&mut connection, SESSIONS);
+    migrate(&mut connection, &source, rename, &delivering());
+    connection.batch_execute("DELETE FROM people").expect("delete");
+    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
+    deliver(
+        &mut connection,
+        "INSERT INTO people (id) VALUES (2); INSERT INTO sessions VALUES (2, 2);",
+    );
+    deliver(&mut connection, "DELETE FROM people");
+    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
+}
+
+#[test]
+fn a_cascading_rekey_runs_after_a_trigger_on_another_column() {
+    let mut connection = replica(
+        "CREATE TABLE log (seen INT);
+         CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         CREATE TABLE sessions (id INT PRIMARY KEY,
+           user_id INT REFERENCES users ON UPDATE CASCADE);
+         CREATE FUNCTION renamed() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log SELECT user_id FROM sessions WHERE user_id = OLD.id;
+         RETURN NULL; END $$;
+         CREATE TRIGGER \"Named\" AFTER UPDATE OF name ON users
+           FOR EACH ROW EXECUTE FUNCTION renamed();",
+    );
+    connection.batch_execute(SESSIONS).expect("seed");
+    connection.batch_execute("UPDATE users SET id = 2, name = 'b'").expect("rekey and rename");
+    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![(1, 2)]));
+    connection.batch_execute("UPDATE users SET id = 3").expect("rekey");
+    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![(1, 3)]));
 }

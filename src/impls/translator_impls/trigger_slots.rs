@@ -909,8 +909,12 @@ impl TriggerSlots {
                 .into_iter()
                 .map(|(slot, twin)| (renamed_slot(slot), twin))
                 .collect();
-            for key in self.keys.values_mut() {
-                key.slot = renamed_slot(key.slot.clone());
+            let renamed_to = renamed_table(source).map(|(_, new)| new);
+            for key in self.keys.values_mut().filter(|key| key.slot.table == from) {
+                key.slot.table.clone_from(&to);
+                if let Some(new) = renamed_to {
+                    key.part.table_name = renamed_owner(&key.part.table_name, new);
+                }
             }
             for (slot, name) in core::mem::take(&mut self.names) {
                 let slot = renamed_slot(slot);

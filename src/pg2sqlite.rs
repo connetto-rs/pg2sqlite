@@ -2019,13 +2019,7 @@ impl Pg2Sqlite {
         mut should_translate: impl FnMut(&Statement) -> bool,
     ) -> Result<TranslatedUnits, crate::errors::Error> {
         let mut trackers = Trackers {
-            trigger_slots: {
-                let mut slots = TriggerSlots::seeded(initial_schema)?;
-                if let Some(initial) = initial_schema {
-                    slots.seed_keys(initial, context)?;
-                }
-                slots
-            },
+            trigger_slots: TriggerSlots::seeded(initial_schema)?,
             marker_tables: MarkerTables::seeded(
                 initial_schema,
                 context.is_strict_rls_validation(),
@@ -2036,6 +2030,14 @@ impl Pg2Sqlite {
         };
         let mut follower = TriggerFollower::seeded(initial_schema);
         let initial_triggers = context.seed_table_triggers(initial_schema);
+        if let Some(initial) = initial_schema {
+            // The initial schema's keys joined slots as its own triggers placed
+            // them.
+            let seeded = context.with_table_triggers(&initial_triggers);
+            trackers
+                .trigger_slots
+                .seed_keys(initial, &seeded.with_batch_triggers(&initial_triggers))?;
+        }
         trackers.shape_triggers.clone_from(&initial_triggers);
         context.settle_batch_triggers(statements, &initial_triggers);
         let outline = crate::history::transactions::Outline::new(statements, dispositions);
