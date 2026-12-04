@@ -565,6 +565,37 @@ ALTER TABLE documents ADD CONSTRAINT documents_folder
     Replica::new(pg, &replica_options());
 }
 
+#[test]
+fn a_deferred_key_beside_a_cascade_of_the_same_row_is_left_out() {
+    let pg = "
+CREATE TABLE folders (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL,
+  archived BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (owner_id, id), UNIQUE (id, archived));
+CREATE TABLE documents (id INTEGER PRIMARY KEY, folder_id INTEGER, origin_id INTEGER NOT NULL,
+  owner_id INTEGER, folder_archived BOOLEAN NOT NULL DEFAULT FALSE,
+  CONSTRAINT documents_folder_archive FOREIGN KEY (folder_id, folder_archived)
+    REFERENCES folders (id, archived) DEFERRABLE INITIALLY DEFERRED,
+  CONSTRAINT documents_folder FOREIGN KEY (owner_id, folder_id)
+    REFERENCES folders (owner_id, id) ON DELETE CASCADE);
+";
+    assert_eq!(
+        left_to_server(pg),
+        owned(&[
+            ("FOREIGN KEY", "documents_folder_archive", "documents"),
+            ("FOREIGN KEY", "documents_folder", "documents"),
+        ]),
+    );
+    let mut replica = Replica::new(pg, &replica_options());
+    replica
+        .transaction(
+            "INSERT INTO folders (id, owner_id) VALUES (1, 7);
+             INSERT INTO documents (id, folder_id, origin_id, owner_id) VALUES (1, 1, 1, 7);",
+        )
+        .expect("seed");
+    replica
+        .transaction("DELETE FROM folders WHERE id = 1;")
+        .expect("the server's cascade removes the document before the deferred check");
+}
+
 /// Parents whose deferred check refuses a parent marked done with an empty
 /// child, children whose key into the parent cascades the parent's state,
 /// and an acting role writing both.
