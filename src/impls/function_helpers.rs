@@ -66,7 +66,8 @@ pub(crate) fn is_function_named(function: &sqlparser::ast::Function, name: &str)
 
 /// The argument list of a call to the plain catalogue function `name`, or
 /// `None` when the call is not that function or carries ODBC syntax,
-/// parameters, a filter, a null treatment, a window or an argument clause.
+/// parameters, a filter, a null treatment, a `KEEP`, a window or an argument
+/// clause.
 #[must_use]
 pub(crate) fn plain_catalog_function_args<'a>(
     function: &'a Function,
@@ -78,6 +79,7 @@ pub(crate) fn plain_catalog_function_args<'a>(
         || !matches!(function.parameters, FunctionArguments::None)
         || function.filter.is_some()
         || function.null_treatment.is_some()
+        || function.keep.is_some()
         || function.over.is_some()
         || !function.within_group.is_empty()
     {

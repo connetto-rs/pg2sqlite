@@ -377,6 +377,7 @@ impl PlPgSqlTranslator {
         if call.over.is_some()
             || call.filter.is_some()
             || call.null_treatment.is_some()
+            || call.keep.is_some()
             || !call.within_group.is_empty()
             || !matches!(call.parameters, FunctionArguments::None)
         {

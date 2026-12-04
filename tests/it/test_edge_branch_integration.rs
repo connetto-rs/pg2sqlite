@@ -817,3 +817,55 @@ fn reverse_insert_translation_covers_replace_table_function_and_partitioned_path
         .expect("or fail should reverse");
     assert!(reversed.on.is_none());
 }
+
+/// Parses `sql` with `GenericDialect`, the one dialect beside Oracle that reads
+/// `KEEP (DENSE_RANK FIRST | LAST ORDER BY ...)`.
+fn parse_generic_expr(sql: &str) -> Expr {
+    Parser::new(&sqlparser::dialect::GenericDialect {})
+        .try_with_sql(sql)
+        .and_then(|mut parser| parser.parse_expr())
+        .expect("GenericDialect parses KEEP")
+}
+
+/// `KEEP` is Oracle's aggregate clause, which neither PostgreSQL nor SQLite
+/// accepts. Only a dialect pg2sqlite does not parse with produces it, so it
+/// can reach either direction only through a caller-built tree, and both
+/// refuse it there.
+#[test]
+fn a_call_carrying_keep_is_refused_in_both_directions() {
+    let schema = empty_schema();
+    let options = Pg2SqliteOptions::default();
+    let call = parse_generic_expr("max(1) KEEP (DENSE_RANK LAST ORDER BY 2)");
+
+    let err = call.translate(&schema, &options).unwrap_err();
+    assert!(unsupported_message(err).contains("KEEP"));
+
+    let err = call
+        .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
+        .unwrap_err();
+    assert!(unsupported_message(err).contains("KEEP"));
+}
+
+/// An aggregate over an interval is rebuilt over the interval's comparison
+/// key, which carries none of the call's clauses, so `KEEP` there is refused
+/// rather than dropped from the rebuilt call.
+#[test]
+fn an_interval_aggregate_carrying_keep_is_refused() {
+    let schema = schema_from_sql("CREATE TABLE t (iv INTERVAL, n INTEGER);");
+    let options = Pg2SqliteOptions::default();
+    for call in [
+        "max(iv) KEEP (DENSE_RANK LAST ORDER BY n)",
+        "count(DISTINCT iv) KEEP (DENSE_RANK LAST ORDER BY n)",
+        "sum(iv) KEEP (DENSE_RANK LAST ORDER BY n)",
+    ] {
+        let select = Parser::parse_sql(
+            &sqlparser::dialect::GenericDialect {},
+            &format!("SELECT {call} FROM t"),
+        )
+        .expect("GenericDialect parses KEEP")
+        .remove(0);
+        let err = select.translate(&schema, &options).unwrap_err();
+        let message = unsupported_message(err);
+        assert!(message.contains("KEEP"), "{call} should be refused for KEEP, got: {message}");
+    }
+}

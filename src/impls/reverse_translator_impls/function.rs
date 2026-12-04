@@ -948,6 +948,21 @@ fn json_path_extraction(
     })
 }
 
+/// Refuses a call carrying Oracle's `KEEP (DENSE_RANK ...)`, which
+/// `SQLiteDialect` does not parse and PostgreSQL does not accept.
+fn reject_keep(func: &Function) -> Result<(), Error> {
+    match func.keep {
+        Some(_) => {
+            Err(Error::reverse_refusal(format!(
+                "{} with KEEP (DENSE_RANK ...) is not supported by reverse translation, since \
+             neither SQLite nor PostgreSQL accepts it",
+                func.name
+            )))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Build a reverse-translated function: translate `args`, params, window,
 /// filter and within_group, then wrap in `Expr::Function` with the given name.
 fn build_reverse_function(
@@ -957,6 +972,7 @@ fn build_reverse_function(
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Expr, Error> {
+    reject_keep(func)?;
     Ok(Expr::Function(Function {
         name,
         uses_odbc_syntax: func.uses_odbc_syntax,
@@ -1036,6 +1052,7 @@ pub fn reverse_translate_function(
             func.name
         )));
     }
+    reject_keep(func)?;
 
     // Recognize NULLIF(json_group_array(x), '[]') and restore json_agg(x).
     // The forward translator emits this shape for both json_agg and array_agg

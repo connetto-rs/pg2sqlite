@@ -93,6 +93,7 @@ fn held_by_the_writer(
         || call.filter.is_some()
         || call.over.is_some()
         || !call.within_group.is_empty()
+        || call.keep.is_some()
         || schema_helper(&call.name, schema)?.is_some()
     {
         return Ok(false);

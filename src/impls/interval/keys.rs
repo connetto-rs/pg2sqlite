@@ -708,7 +708,9 @@ fn extremum_argument_key(
 }
 
 /// The interval translation of a call, or `None` when the call is not over
-/// an interval this position owns.
+/// an interval this position owns. A call carrying `KEEP` is left to the
+/// call's own translation, which refuses it, since the call rebuilt over a
+/// comparison key would drop the clause.
 ///
 /// # Errors
 ///
@@ -719,6 +721,9 @@ pub(crate) fn function(
     options: &TranslationContext<'_>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
+    if func.keep.is_some() {
+        return Ok(None);
+    }
     let name =
         last_ident(&func.name).map(|ident| ident.value.to_ascii_lowercase()).unwrap_or_default();
     let FunctionArguments::List(list) = &func.args else {
