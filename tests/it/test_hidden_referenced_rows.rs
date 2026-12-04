@@ -53,6 +53,11 @@ diesel::define_sql_function! {
     fn key_write_exempt() -> diesel::sql_types::Bool;
 }
 
+diesel::define_sql_function! {
+    /// Opens a marked write for `1` and closes one for `-1`.
+    fn derived(step: diesel::sql_types::Integer) -> diesel::sql_types::Integer;
+}
+
 const REFUSAL: &str = "23503: update or delete on table \"users\" violates foreign key \
                        constraint \"memberships_user_id_fkey\" on table \"memberships\"";
 
@@ -109,6 +114,8 @@ fn replica_with(pg: &str, options: &Pg2SqliteOptions) -> (SqliteConnection, Vec<
     let mut connection = SqliteConnection::establish(":memory:").expect("open an in-memory SQLite");
     key_write_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
         .expect("register the exemption");
+    derived_utils::register_nondeterministic_impl(&mut connection, |step: i32| step)
+        .expect("register derived");
     script.register_functions(&mut connection).expect("register the helper functions");
     for statement in script.into_vec() {
         connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
@@ -281,7 +288,7 @@ fn an_exempt_write_fires_no_check() {
 }
 
 #[test]
-fn a_replica_leaving_key_actions_to_the_server_keeps_only_the_refusals() {
+fn a_replica_marking_key_actions_runs_them_beside_the_refusals() {
     let options = options().with_server_derived_write_function("derived").with_postgres_major(18);
     let (mut connection, _) = replica_with(
         &script("REFERENCES users (id) ON DELETE CASCADE ON UPDATE RESTRICT"),
@@ -289,8 +296,8 @@ fn a_replica_leaving_key_actions_to_the_server_keeps_only_the_refusals() {
     );
     connection.batch_execute("INSERT INTO memberships VALUES (1, 1)").expect("membership");
     assert_eq!(refusal(&mut connection, "UPDATE users SET id = 3 WHERE id = 1"), RESTRICT_REFUSAL);
-    connection.batch_execute("DELETE FROM users WHERE id = 1").expect("the server cascades");
-    assert_eq!(memberships(&mut connection), [(1, Some(1))]);
+    connection.batch_execute("DELETE FROM users WHERE id = 1").expect("the replica cascades");
+    assert_eq!(memberships(&mut connection), []);
 }
 
 /// `users`, hidden as in [`script_with`], and `memberships`, whose
@@ -329,7 +336,7 @@ fn membership_count(connection: &mut SqliteConnection) -> i64 {
 }
 
 #[test]
-fn a_deferred_check_beside_a_server_cascade_of_the_same_row_refuses_no_delete() {
+fn a_deferred_check_beside_a_cascade_of_the_same_row_refuses_no_delete() {
     let options = options().with_server_derived_write_function("derived");
     let (mut connection, before_commit) =
         replica_with(&archive_script(DEFERRED_ARCHIVE, "NOT NULL"), &options);
@@ -337,8 +344,8 @@ fn a_deferred_check_beside_a_server_cascade_of_the_same_row_refuses_no_delete() 
         .batch_execute("INSERT INTO memberships (id, organization_id, user_id) VALUES (1, 1, 1)")
         .expect("membership");
     transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 1")
-        .expect("the server's cascade removes the membership before the deferred check");
-    assert_eq!(membership_count(&mut connection), 1, "the server's rows remove it later");
+        .expect("the cascade removes the membership before the deferred check");
+    assert_eq!(membership_count(&mut connection), 0);
 }
 
 #[test]
@@ -353,14 +360,14 @@ fn a_deferred_check_still_refuses_rows_a_null_column_keeps_out_of_the_cascade() 
         )
         .expect("memberships");
     transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 1")
-        .expect("the server's cascade removes the membership of user 1");
+        .expect("the cascade removes the membership of user 1");
     let error = transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 2")
         .expect_err("the NULL organization keeps membership 2 out of the cascade");
     assert!(error.to_string().contains(ARCHIVE_REFUSAL), "{error}");
 }
 
 #[test]
-fn a_deferred_update_check_beside_a_server_cascade_still_refuses() {
+fn a_deferred_update_check_beside_a_cascade_still_refuses() {
     let options = options().with_server_derived_write_function("derived");
     let (mut connection, before_commit) =
         replica_with(&archive_script("DEFERRABLE INITIALLY DEFERRED", "NOT NULL"), &options);
@@ -375,11 +382,11 @@ fn a_deferred_update_check_beside_a_server_cascade_still_refuses() {
     .expect_err("no user holds the membership's archive key at commit");
     assert!(error.to_string().contains(ARCHIVE_REFUSAL), "{error}");
     transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 1")
-        .expect("the server's cascade removes the membership before the deferred check");
+        .expect("the cascade removes the membership before the deferred check");
 }
 
 #[test]
-fn an_immediate_check_declared_before_a_server_cascade_keeps_its_refusal() {
+fn an_immediate_check_declared_before_a_cascade_keeps_its_refusal() {
     let options = options().with_server_derived_write_function("derived");
     let (mut connection, _) =
         replica_with(&archive_script("ON UPDATE CASCADE", "NOT NULL"), &options);
@@ -758,4 +765,75 @@ fn dropping_a_key_column_before_the_policy_arrives_drops_the_referenced_side() {
     connection
         .batch_execute("DELETE FROM users WHERE id = 1")
         .expect("nothing references the user");
+}
+
+#[test]
+fn a_deferred_check_reads_the_rows_another_key_action_wrote() {
+    let users = "CREATE ROLE app;
+         CREATE TABLE users (id INT PRIMARY KEY, revision INT NOT NULL DEFAULT 5,
+           name TEXT NOT NULL, UNIQUE (id, revision));
+         ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, UPDATE, DELETE ON users TO app;
+         CREATE POLICY users_select ON users FOR SELECT TO app USING (name = 'visible');
+         CREATE POLICY users_update ON users FOR UPDATE TO app USING (true);
+         CREATE POLICY users_delete ON users FOR DELETE TO app USING (true);";
+    for (action, memberships_table, seed, write, rows) in [
+        (
+            "a sibling ON UPDATE CASCADE",
+            "CREATE TABLE memberships (id INT PRIMARY KEY, user_id INT NOT NULL,
+               revision INT NOT NULL,
+               FOREIGN KEY (user_id) REFERENCES users (id) ON UPDATE CASCADE,
+               FOREIGN KEY (user_id, revision) REFERENCES users (id, revision)
+                 DEFERRABLE INITIALLY DEFERRED);",
+            "INSERT INTO memberships VALUES (1, 1, 5)",
+            "UPDATE users SET id = 3 WHERE id = 1",
+            vec![(1, Some(3))],
+        ),
+        (
+            "a sibling ON DELETE SET NULL",
+            "CREATE TABLE memberships (id INT PRIMARY KEY, user_id INT, revision INT NOT NULL,
+               FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE SET NULL,
+               FOREIGN KEY (user_id, revision) REFERENCES users (id, revision)
+                 DEFERRABLE INITIALLY DEFERRED);",
+            "INSERT INTO memberships VALUES (1, 1, 5)",
+            "DELETE FROM users WHERE id = 1",
+            vec![(1, None)],
+        ),
+        (
+            "an ON DELETE CASCADE through another table",
+            "CREATE TABLE teams (id INT PRIMARY KEY,
+               user_id INT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+               UNIQUE (id, user_id));
+             GRANT SELECT, INSERT, UPDATE, DELETE ON teams TO app;
+             CREATE TABLE memberships (id INT PRIMARY KEY, team_id INT NOT NULL,
+               user_id INT NOT NULL,
+               FOREIGN KEY (team_id, user_id) REFERENCES teams (id, user_id) ON DELETE CASCADE,
+               FOREIGN KEY (user_id) REFERENCES users (id) DEFERRABLE INITIALLY DEFERRED);",
+            "INSERT INTO teams VALUES (1, 1); INSERT INTO memberships VALUES (1, 1, 1)",
+            "DELETE FROM users WHERE id = 1",
+            vec![],
+        ),
+        (
+            "a sibling ON DELETE SET DEFAULT",
+            "CREATE TABLE memberships (id INT PRIMARY KEY, user_id INT NOT NULL DEFAULT 0,
+               FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE SET DEFAULT,
+               FOREIGN KEY (user_id) REFERENCES users (id) DEFERRABLE INITIALLY DEFERRED);",
+            "INSERT INTO memberships VALUES (1, 1)",
+            "DELETE FROM users WHERE id = 1",
+            vec![(1, Some(0))],
+        ),
+    ] {
+        let pg = format!(
+            "{users}
+             {memberships_table}
+             GRANT SELECT, INSERT, UPDATE, DELETE ON memberships TO app;"
+        );
+        let (mut connection, before_commit) =
+            replica_with(&pg, &options().with_server_derived_write_function("derived"));
+        deliver(&mut connection, "INSERT INTO users_rls (id, name) VALUES (0, 'visible')");
+        connection.batch_execute(seed).expect("seed");
+        transaction(&mut connection, &before_commit, write)
+            .unwrap_or_else(|error| panic!("{action}: {error}"));
+        assert_eq!(memberships(&mut connection), rows, "{action}");
+    }
 }

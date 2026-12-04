@@ -1,5 +1,6 @@
 //! A replica leaving foreign key actions to the server names every construct it
-//! keeps that reads what such an action changes.
+//! keeps that reads what such an action changes. One marking the writes the
+//! server derives runs those actions itself and names none.
 
 use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
@@ -33,7 +34,7 @@ GRANT SELECT, INSERT ON memberships TO app;
 fn options() -> Pg2SqliteOptions {
     let deployment = Deployment::new("postgres", ["app"], []).expect("a valid deployment");
     Pg2SqliteOptions::default()
-        .with_server_derived_write_function("derived")
+        .with_foreign_keys_omitted()
         .with_deployment(deployment)
         .with_acting_role("app")
         .with_rls_audit_table_name("rls_audit")
@@ -240,9 +241,7 @@ CREATE TRIGGER invitation_emails_readdress INSTEAD OF UPDATE ON invitation_email
     let warnings = Pg2Sqlite::default()
         .sql(pg)
         .expect("fixture parses")
-        .translate_with_report(
-            &Pg2SqliteOptions::default().with_server_derived_write_function("derived"),
-        )
+        .translate_with_report(&Pg2SqliteOptions::default().with_foreign_keys_omitted())
         .expect("fixture translates")
         .warnings;
     let triggers: Vec<(String, String, String, String)> =
@@ -310,9 +309,7 @@ CREATE TRIGGER invitation_view_readdress INSTEAD OF UPDATE ON invitation_view
     let warnings = Pg2Sqlite::default()
         .sql(pg)
         .expect("fixture parses")
-        .translate_with_report(
-            &Pg2SqliteOptions::default().with_server_derived_write_function("derived"),
-        )
+        .translate_with_report(&Pg2SqliteOptions::default().with_foreign_keys_omitted())
         .expect("fixture translates")
         .warnings;
     let triggers: Vec<(String, String, String, String)> =
@@ -446,26 +443,30 @@ CREATE TABLE team_members (team_id INT NOT NULL, organization_id INT NOT NULL,
   FOREIGN KEY (organization_id, user_id) REFERENCES memberships (organization_id, user_id)
     ON DELETE CASCADE);
 ";
-    for options in [
-        Pg2SqliteOptions::default().with_server_derived_write_function("derived"),
-        Pg2SqliteOptions::default().with_foreign_keys_omitted(),
-    ] {
-        let warnings = Pg2Sqlite::default()
-            .sql(pg)
-            .expect("fixture parses")
-            .translate_with_report(&options)
-            .expect("fixture translates")
-            .warnings;
-        assert_eq!(
-            readers_in(warnings),
-            owned(&[(
-                "PRIMARY KEY",
-                "team_members_pkey",
-                "team_id, user_id of team_members",
-                "(organization_id, user_id) REFERENCES memberships"
-            )]),
-        );
-    }
+    let named = |options: &Pg2SqliteOptions| {
+        readers_in(
+            Pg2Sqlite::default()
+                .sql(pg)
+                .expect("fixture parses")
+                .translate_with_report(options)
+                .expect("fixture translates")
+                .warnings,
+        )
+    };
+    assert_eq!(
+        named(&Pg2SqliteOptions::default().with_foreign_keys_omitted()),
+        owned(&[(
+            "PRIMARY KEY",
+            "team_members_pkey",
+            "team_id, user_id of team_members",
+            "(organization_id, user_id) REFERENCES memberships"
+        )]),
+    );
+    assert_eq!(
+        named(&Pg2SqliteOptions::default().with_server_derived_write_function("derived")),
+        [],
+        "the replica runs the cascade itself",
+    );
 }
 
 #[test]
@@ -564,14 +565,36 @@ CREATE TRIGGER invitations_once BEFORE UPDATE ON invitations
 
 #[test]
 fn a_key_declared_twice_is_named_once() {
-    let pg = INVITATIONS.replace(
-        "accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL);",
-        "accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL,
+    let pg = INVITATIONS
+        .replace(
+            "CREATE TABLE users (id INT PRIMARY KEY);",
+            "CREATE TABLE users (id INT PRIMARY KEY, handle INT UNIQUE);",
+        )
+        .replace(
+            "accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL);",
+            "accepted_by_id INT REFERENCES users (handle) ON DELETE SET NULL,
   FOREIGN KEY (accepted_by_id) REFERENCES users (id),
   FOREIGN KEY (accepted_by_id) REFERENCES users (id));",
-    );
+        )
+        .replace(
+            "GRANT SELECT ON users, invitations TO app;",
+            "GRANT SELECT (id) ON users TO app;
+GRANT SELECT ON invitations TO app;",
+        );
+    let deployment = Deployment::new("postgres", ["app"], []).expect("a valid deployment");
+    let marking = Pg2SqliteOptions::default()
+        .with_server_derived_write_function("derived")
+        .with_deployment(deployment)
+        .with_acting_role("app")
+        .with_rls_audit_table_name("rls_audit");
+    let warnings = Pg2Sqlite::default()
+        .sql(&pg)
+        .expect("fixture parses")
+        .translate_with_report(&marking)
+        .expect("fixture translates")
+        .warnings;
     assert_eq!(
-        readers(&pg),
+        readers_in(warnings),
         owned(&[
             (
                 "FOREIGN KEY",

@@ -18,7 +18,7 @@ use alloc::collections::BTreeSet;
 use sql_traits::{structs::ParserDB, traits::DatabaseLike};
 use sqlparser::ast::{CreateTable, ObjectName, ReferentialAction, TriggerEvent, TriggerPeriod};
 
-use super::{Event, Firing, Key, actions_write_rows, writes_rows, written_by};
+use super::{Event, Firing, Key, writes_rows, written_by};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -188,7 +188,7 @@ fn members(
                     Touches::Tables { reads: tables, writes: BTreeSet::new() },
                 )
             }
-            written if writes_rows(written) && actions_write_rows(key.constraint, options) => {
+            written if writes_rows(written) => {
                 (Role::Action, spread(vec![written_by(key, event, written)], held, options))
             }
             _ => continue,
@@ -285,7 +285,7 @@ fn spread<'s>(
                 Event::Update => key.constraint.on_update,
             }
             .unwrap_or(ReferentialAction::NoAction);
-            if writes_rows(action) && actions_write_rows(key.constraint, options) {
+            if writes_rows(action) {
                 pending.push(written_by(key, firing.event, action));
             }
         }

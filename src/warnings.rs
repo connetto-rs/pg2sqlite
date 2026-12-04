@@ -122,12 +122,13 @@ pub enum TranslationWarning {
         /// the acting role, empty when none lets it read a row.
         policies: Vec<String>,
     },
-    /// A construct left out of the replica for the server alone to run: a
-    /// foreign key whose `ON DELETE` or `ON UPDATE` action writes rows the
-    /// server derives, under
-    /// [`Pg2SqliteOptions::with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function),
-    /// any foreign key under
+    /// A construct left out of the replica for the server alone to run: any
+    /// foreign key under
     /// [`Pg2SqliteOptions::with_foreign_keys_omitted`](crate::options::Pg2SqliteOptions::with_foreign_keys_omitted),
+    /// under
+    /// [`Pg2SqliteOptions::with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function)
+    /// a foreign key joining a table that keeps an overlay and the
+    /// referencing check of one `ALTER TABLE` adds with actions writing rows,
     /// and, under an acting role, a foreign key referencing a column that role
     /// cannot read, which the replica holds as NULL, and a trigger running a
     /// `SECURITY DEFINER` body that decides on a table the replica leaves off,
@@ -151,11 +152,8 @@ pub enum TranslationWarning {
         reason: String,
     },
     /// A construct the replica keeps reads what a construct it leaves to the
-    /// server writes: a foreign key action, under
-    /// [`Pg2SqliteOptions::with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function)
-    /// or
-    /// [`Pg2SqliteOptions::with_foreign_keys_omitted`](crate::options::Pg2SqliteOptions::with_foreign_keys_omitted),
-    /// or a trigger [`TranslationWarning::LeftToServer`] names.
+    /// server writes: the actions of a foreign key it leaves out whole, or a
+    /// trigger [`TranslationWarning::LeftToServer`] names.
     ///
     /// Until the server's rows arrive, the replica holds the rows the writer
     /// changes as they were before it, so the construct may admit or refuse a

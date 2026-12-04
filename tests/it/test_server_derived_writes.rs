@@ -2,12 +2,11 @@
 //! derives, under `with_server_derived_write_function`.
 //!
 //! The replica uploads the rows its transaction changed, and the server runs
-//! its own triggers while applying the upload. Every trigger runs whole on the
-//! replica, so the checks reading what a trigger writes judge the rows the
-//! server will hold, and each statement a trigger writes with runs between
-//! calls of the named function, so the consumer keeps those rows out of the
-//! upload. A foreign key whose action writes rows is left to the server
-//! whole, since SQLite runs the action where no call can mark it.
+//! its own triggers and foreign key actions while applying the upload. Every
+//! trigger and every foreign key action writing rows runs whole on the
+//! replica, so the checks reading what they write judge the rows the server
+//! will hold, and each statement they write with runs between calls of the
+//! named function, so the consumer keeps those rows out of the upload.
 
 extern crate alloc;
 
@@ -361,10 +360,11 @@ fn the_founding_check_still_refuses_an_organization_nobody_founds() {
 }
 
 #[test]
-fn every_trigger_runs_its_writes_between_the_marks_through_its_helpers() {
+fn every_trigger_and_key_action_runs_its_writes_between_the_marks() {
     let mut replica = Replica::new(MEMBERSHIPS, &replica_options());
     replica.observe("grants", "INSERT");
     replica.observe("grants", "DELETE");
+    replica.observe("team_members", "DELETE");
     replica
         .transaction(
             "INSERT INTO organizations (id) VALUES (1);
@@ -380,21 +380,23 @@ fn every_trigger_runs_its_writes_between_the_marks_through_its_helpers() {
     assert_eq!(granted(&mut replica.connection), Vec::new());
     let teamed: i64 =
         team_members::table.count().get_result(&mut replica.connection).expect("count");
-    assert_eq!(teamed, 1, "the server cascades the team membership");
-    assert_eq!(replica.observed(), [("grants".to_owned(), 7, 1), ("grants".to_owned(), 7, 1)]);
+    assert_eq!(teamed, 0, "the replica cascades the team membership");
+    let mut observed = replica.observed();
+    observed.sort();
+    assert_eq!(
+        observed,
+        [
+            ("grants".to_owned(), 7, 1),
+            ("grants".to_owned(), 7, 1),
+            ("team_members".to_owned(), 7, 1)
+        ]
+    );
     assert_eq!(replica.depth.load(Ordering::Relaxed), 0);
 }
 
 #[test]
-fn only_the_key_whose_action_writes_rows_is_left_to_the_server() {
-    assert_eq!(
-        left_to_server(MEMBERSHIPS),
-        owned(&[(
-            "FOREIGN KEY",
-            "(organization_id, user_id) REFERENCES memberships",
-            "team_members"
-        )]),
-    );
+fn no_key_is_left_to_the_server_for_the_rows_its_action_writes() {
+    assert_eq!(left_to_server(MEMBERSHIPS), owned(&[]));
 }
 
 #[test]
@@ -497,34 +499,35 @@ CREATE TRIGGER notes_missing AFTER INSERT ON notes
 }
 
 #[test]
-fn a_key_that_changes_child_rows_is_left_out_and_a_plain_key_kept() {
+fn a_key_that_changes_child_rows_runs_marked_and_a_plain_key_still_refuses() {
     let pg = "
 CREATE TABLE folders (id INTEGER PRIMARY KEY);
 CREATE TABLE documents (id INTEGER PRIMARY KEY,
   folder_id INTEGER REFERENCES folders (id) ON DELETE SET NULL,
   origin_id INTEGER NOT NULL CONSTRAINT documents_origin REFERENCES folders (id) ON UPDATE RESTRICT);
 ";
-    assert_eq!(
-        left_to_server(pg),
-        owned(&[("FOREIGN KEY", "(folder_id) REFERENCES folders", "documents")]),
-    );
+    assert_eq!(left_to_server(pg), owned(&[]));
 
-    let mut connection = Replica::new(pg, &replica_options()).connection;
+    let mut replica = Replica::new(pg, &replica_options());
     diesel::insert_into(folders::table)
         .values(&vec![folders::id.eq(1), folders::id.eq(2)])
-        .execute(&mut connection)
+        .execute(&mut replica.connection)
         .expect("folders");
     diesel::insert_into(documents::table)
         .values((documents::id.eq(1), documents::folder_id.eq(1), documents::origin_id.eq(2)))
-        .execute(&mut connection)
+        .execute(&mut replica.connection)
         .expect("document");
-    diesel::delete(folders::table.find(1)).execute(&mut connection).expect("folder delete");
-    let folder: Option<i32> =
-        documents::table.find(1).select(documents::folder_id).first(&mut connection).expect("doc");
-    assert_eq!(folder, Some(1));
+    diesel::delete(folders::table.find(1)).execute(&mut replica.connection).expect("folder delete");
+    let folder: Option<i32> = documents::table
+        .find(1)
+        .select(documents::folder_id)
+        .first(&mut replica.connection)
+        .expect("doc");
+    assert_eq!(folder, None);
+    assert_eq!(replica.depth.load(Ordering::Relaxed), 0);
 
     let refused = diesel::delete(folders::table.find(2))
-        .execute(&mut connection)
+        .execute(&mut replica.connection)
         .expect_err("documents_origin stays");
     assert!(refused.to_string().contains("FOREIGN KEY constraint failed"), "{refused}");
 }
@@ -537,11 +540,12 @@ CREATE TABLE documents (id INTEGER PRIMARY KEY,
   folder_id INTEGER REFERENCES folders (id) ON DELETE CASCADE NOT NULL,
   origin_id INTEGER NOT NULL);
 ";
+    let options = replica_options().with_foreign_keys_omitted();
     assert_eq!(
-        left_to_server(pg),
+        left_to_server_with(pg, &options),
         owned(&[("FOREIGN KEY", "(folder_id) REFERENCES folders", "documents")]),
     );
-    let mut connection = Replica::new(pg, &replica_options()).connection;
+    let mut connection = Replica::new(pg, &options).connection;
     let refused = diesel::insert_into(documents::table)
         .values((
             documents::id.eq(1),
@@ -554,7 +558,7 @@ CREATE TABLE documents (id INTEGER PRIMARY KEY,
 }
 
 #[test]
-fn an_added_key_that_cascades_is_left_out() {
+fn an_added_key_that_cascades_leaves_its_check_and_runs_its_cascade() {
     let pg = "
 CREATE TABLE folders (id INTEGER PRIMARY KEY);
 CREATE TABLE documents (id INTEGER PRIMARY KEY, folder_id INTEGER, origin_id INTEGER NOT NULL);
@@ -562,41 +566,39 @@ ALTER TABLE documents ADD CONSTRAINT documents_folder
   FOREIGN KEY (folder_id) REFERENCES folders (id) ON DELETE CASCADE;
 ";
     assert_eq!(left_to_server(pg), owned(&[("FOREIGN KEY", "documents_folder", "documents")]));
-    Replica::new(pg, &replica_options());
+    let mut replica = Replica::new(pg, &replica_options());
+    replica
+        .transaction(
+            "INSERT INTO documents (id, folder_id, origin_id) VALUES (2, 9, 1);
+             INSERT INTO folders (id) VALUES (1);
+             INSERT INTO documents (id, folder_id, origin_id) VALUES (1, 1, 1);
+             DELETE FROM folders WHERE id = 1;",
+        )
+        .expect("the server checks the key, and the replica cascades the delete");
+    let documents: Vec<i32> =
+        documents::table.select(documents::id).load(&mut replica.connection).expect("documents");
+    assert_eq!(documents, [2]);
 }
 
 #[test]
-fn a_deferred_key_beside_a_cascade_of_the_same_row_is_left_out() {
-    for (column, constraint, name) in [
-        (
-            "folder_id INTEGER",
-            "CONSTRAINT documents_folder_archive FOREIGN KEY (folder_id, folder_archived)
-               REFERENCES folders (id, archived) DEFERRABLE INITIALLY DEFERRED,",
-            "documents_folder_archive",
-        ),
-        (
-            "folder_id INTEGER REFERENCES folders DEFERRABLE INITIALLY DEFERRED",
-            "",
-            "(folder_id) REFERENCES folders",
-        ),
+fn a_deferred_key_beside_a_cascade_of_the_same_row_reads_the_cascaded_rows() {
+    for constraint in [
+        "CONSTRAINT documents_folder_archive FOREIGN KEY (folder_id, folder_archived)
+           REFERENCES folders (id, archived) DEFERRABLE INITIALLY DEFERRED,",
+        "CONSTRAINT documents_folder_deferred FOREIGN KEY (folder_id) REFERENCES folders
+           DEFERRABLE INITIALLY DEFERRED,",
     ] {
         let pg = format!(
             "CREATE TABLE folders (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL,
                archived BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (owner_id, id),
                UNIQUE (id, archived));
-             CREATE TABLE documents (id INTEGER PRIMARY KEY, {column},
+             CREATE TABLE documents (id INTEGER PRIMARY KEY, folder_id INTEGER,
                origin_id INTEGER NOT NULL, owner_id INTEGER,
                folder_archived BOOLEAN NOT NULL DEFAULT FALSE, {constraint}
                CONSTRAINT documents_folder FOREIGN KEY (owner_id, folder_id)
                  REFERENCES folders (owner_id, id) ON DELETE CASCADE);"
         );
-        assert_eq!(
-            left_to_server(&pg),
-            owned(&[
-                ("FOREIGN KEY", name, "documents"),
-                ("FOREIGN KEY", "documents_folder", "documents"),
-            ]),
-        );
+        assert_eq!(left_to_server(&pg), owned(&[]));
         let mut replica = Replica::new(&pg, &replica_options());
         replica
             .transaction(
@@ -606,7 +608,10 @@ fn a_deferred_key_beside_a_cascade_of_the_same_row_is_left_out() {
             .expect("seed");
         replica
             .transaction("DELETE FROM folders WHERE id = 1;")
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            .unwrap_or_else(|error| panic!("{constraint}: {error}"));
+        let left: i64 =
+            documents::table.count().get_result(&mut replica.connection).expect("count");
+        assert_eq!(left, 0, "{constraint}");
     }
 }
 
@@ -619,10 +624,7 @@ CREATE TABLE documents (id INTEGER PRIMARY KEY, folder_id INTEGER,
   CONSTRAINT documents_folder FOREIGN KEY (folder_id) REFERENCES folders (id)
     DEFERRABLE INITIALLY DEFERRED);
 ";
-    assert_eq!(
-        left_to_server(pg),
-        owned(&[("FOREIGN KEY", "(origin_id) REFERENCES folders", "documents")]),
-    );
+    assert_eq!(left_to_server(pg), owned(&[]));
     let mut replica = Replica::new(pg, &replica_options());
     replica
         .transaction(
@@ -667,16 +669,13 @@ GRANT SELECT, INSERT, UPDATE (item) ON children TO app;
 ";
 
 #[test]
-fn a_check_beside_a_cascade_left_to_the_server_keeps_its_refusal() {
+fn a_check_beside_a_marked_cascade_keeps_its_refusal() {
     let deployment = Deployment::new("postgres", ["app"], []).expect("a valid deployment");
     let options = replica_options()
         .with_deployment(deployment)
         .with_acting_role("app")
         .with_rls_audit_table_name("rls_audit");
-    assert_eq!(
-        left_to_server_with(CASCADED_STATES, &options),
-        owned(&[("FOREIGN KEY", "(parent_id, parent_state) REFERENCES parents", "children")]),
-    );
+    assert_eq!(left_to_server_with(CASCADED_STATES, &options), owned(&[]));
     let mut replica = Replica::new(CASCADED_STATES, &options);
     replica
         .transaction(
@@ -693,4 +692,96 @@ fn a_check_beside_a_cascade_left_to_the_server_keeps_its_refusal() {
         (refused.sqlstate(), refused.message()),
         (pg::CHECK_VIOLATION, "parent 1 is done with an empty child"),
     );
+}
+
+/// The `parent_id` of every child, `NULL` spelled out, in `id` order.
+fn child_parents(connection: &mut SqliteConnection) -> Option<String> {
+    diesel::select(diesel::dsl::sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(
+        "(SELECT group_concat(coalesce(parent_id, 'NULL'), ',') FROM (SELECT parent_id FROM \
+         children ORDER BY id))",
+    ))
+    .get_result(connection)
+    .expect("children")
+}
+
+#[test]
+fn a_deferred_key_reads_the_rows_another_key_action_wrote() {
+    for (action, pg, seed, write, parents) in [
+        (
+            "a sibling ON UPDATE CASCADE",
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL,
+               UNIQUE (id, revision));
+             CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL,
+               revision INTEGER NOT NULL,
+               FOREIGN KEY (parent_id) REFERENCES parents (id) ON UPDATE CASCADE,
+               FOREIGN KEY (parent_id, revision) REFERENCES parents (id, revision)
+                 DEFERRABLE INITIALLY DEFERRED);",
+            "INSERT INTO parents VALUES (1, 5); INSERT INTO children VALUES (1, 1, 5);",
+            "UPDATE parents SET id = 3 WHERE id = 1;",
+            Some("3"),
+        ),
+        (
+            "a sibling ON DELETE SET NULL",
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL,
+               UNIQUE (id, revision));
+             CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER,
+               revision INTEGER NOT NULL,
+               FOREIGN KEY (parent_id) REFERENCES parents (id) ON DELETE SET NULL,
+               FOREIGN KEY (parent_id, revision) REFERENCES parents (id, revision)
+                 DEFERRABLE INITIALLY DEFERRED);",
+            "INSERT INTO parents VALUES (1, 5); INSERT INTO children VALUES (1, 1, 5);",
+            "DELETE FROM parents WHERE id = 1;",
+            Some("NULL"),
+        ),
+        (
+            "an ON DELETE CASCADE through another table",
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+             CREATE TABLE links (id INTEGER PRIMARY KEY,
+               parent_id INTEGER NOT NULL REFERENCES parents (id) ON DELETE CASCADE,
+               UNIQUE (id, parent_id));
+             CREATE TABLE children (id INTEGER PRIMARY KEY, link_id INTEGER NOT NULL,
+               parent_id INTEGER NOT NULL,
+               FOREIGN KEY (link_id, parent_id) REFERENCES links (id, parent_id)
+                 ON DELETE CASCADE,
+               FOREIGN KEY (parent_id) REFERENCES parents (id) DEFERRABLE INITIALLY DEFERRED);",
+            "INSERT INTO parents VALUES (1); INSERT INTO links VALUES (1, 1);
+             INSERT INTO children VALUES (1, 1, 1);",
+            "DELETE FROM parents WHERE id = 1;",
+            None,
+        ),
+        (
+            "a sibling ON DELETE SET DEFAULT",
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+             CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL DEFAULT 0,
+               FOREIGN KEY (parent_id) REFERENCES parents (id) ON DELETE SET DEFAULT,
+               FOREIGN KEY (parent_id) REFERENCES parents (id) DEFERRABLE INITIALLY DEFERRED);",
+            "INSERT INTO parents VALUES (0), (1); INSERT INTO children VALUES (1, 1);",
+            "DELETE FROM parents WHERE id = 1;",
+            Some("0"),
+        ),
+    ] {
+        assert_eq!(left_to_server(pg), owned(&[]), "{action}");
+        let mut replica = Replica::new(pg, &replica_options());
+        replica.transaction(seed).expect("seed");
+        replica.transaction(write).unwrap_or_else(|error| panic!("{action}: {error}"));
+        assert_eq!(child_parents(&mut replica.connection).as_deref(), parents, "{action}");
+        assert_eq!(replica.depth.load(Ordering::Relaxed), 0, "{action}");
+    }
+}
+
+#[test]
+fn a_cycle_of_key_actions_is_refused() {
+    let refusal = Pg2Sqlite::default()
+        .sql(
+            "CREATE TABLE left_nodes (id INTEGER PRIMARY KEY, right_id INTEGER);
+             CREATE TABLE right_nodes (id INTEGER PRIMARY KEY,
+               left_id INTEGER REFERENCES left_nodes (id) ON DELETE CASCADE);
+             ALTER TABLE left_nodes ADD FOREIGN KEY (right_id) REFERENCES right_nodes (id)
+               ON DELETE CASCADE;",
+        )
+        .expect("fixture parses")
+        .translate_to_sql(&replica_options())
+        .expect_err("SQLite fires a trigger once in a chain")
+        .to_string();
+    assert!(refusal.contains("leads back to its own trigger"), "{refusal}");
 }

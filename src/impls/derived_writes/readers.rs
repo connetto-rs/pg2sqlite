@@ -37,7 +37,7 @@ use crate::{
     impls::{
         object_name::{last_ident, last_ident_value_or_display},
         translator_impls::{
-            hidden_referenced_rows::no_sqlite_key,
+            hidden_referenced_rows::{no_sqlite_key, runs_actions},
             off_replica::OffReplica,
             plpgsql::{expand_relation, fold},
             rls::enforced_policy_clauses,
@@ -208,7 +208,8 @@ fn add(omitted: &mut Vec<Omitted>, writer: &Writer, relation: String, changes: C
 /// The writes of each foreign key action that writes rows, where the replica
 /// leaves those to the server, then those of each trigger it leaves to the
 /// server whole, every row of each table it writes. A table left off the
-/// replica takes its keys with it.
+/// replica takes its keys with it, and a key whose actions the replica runs
+/// as triggers leaves no write.
 fn omitted_writes(
     schema: &ParserDB,
     triggers: &[ReadTrigger<'_>],
@@ -224,6 +225,8 @@ fn omitted_writes(
             let on_delete = action_writes_rows(constraint.on_delete);
             if (on_delete.is_none() && action_writes_rows(constraint.on_update).is_none())
                 || OffReplica::of(&constraint.foreign_table, schema, options)?.is_some()
+                || (!options.is_foreign_keys_omitted()
+                    && runs_actions(table, constraint, schema, options)?)
             {
                 continue;
             }
