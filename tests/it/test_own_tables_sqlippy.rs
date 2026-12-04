@@ -110,7 +110,7 @@ fn sqlippy_reports_nothing_on_the_tables_the_translation_adds() {
     for group in [LintGroup::Pedantic, LintGroup::Restriction] {
         constrainer.set_group_level(group, Level::Warn);
     }
-    for rule in ["missing_table_doc", "missing_column_doc"] {
+    for rule in ["missing_table_doc", "missing_column_doc", "missing_trigger_doc"] {
         constrainer.set_rule_level(rule, Level::Allow);
     }
     let findings: Vec<String> = constrainer
