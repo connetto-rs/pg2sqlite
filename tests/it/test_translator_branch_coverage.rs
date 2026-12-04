@@ -66,6 +66,7 @@ fn simple_function(name: &str) -> Expr {
         within_group: vec![],
         parameters: FunctionArguments::None,
         uses_odbc_syntax: false,
+        keep: None,
     })
 }
 

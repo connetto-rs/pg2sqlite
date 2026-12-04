@@ -6761,6 +6761,7 @@ mod tests {
         let named_func = Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("f"))]),
             uses_odbc_syntax: false,
+            keep: None,
             args: FunctionArguments::List(FunctionArgumentList {
                 duplicate_treatment: None,
                 args: vec![

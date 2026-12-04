@@ -1509,6 +1509,7 @@ fn transform_expr_generic(
             Expr::Function(Function {
                 name: func.name.clone(),
                 uses_odbc_syntax: func.uses_odbc_syntax,
+                keep: func.keep.clone(),
                 parameters: transformed_parameters,
                 args: transformed_args,
                 filter: transformed_filter,
@@ -4162,6 +4163,7 @@ mod tests {
         let not_setting = Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("other"))]),
             uses_odbc_syntax: false,
+            keep: None,
             args: FunctionArguments::None,
             filter: None,
             null_treatment: None,
@@ -4174,6 +4176,7 @@ mod tests {
         let invalid_arg = Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("current_setting"))]),
             uses_odbc_syntax: false,
+            keep: None,
             args: FunctionArguments::List(FunctionArgumentList {
                 duplicate_treatment: None,
                 args: vec![FunctionArg::Named {
@@ -4213,6 +4216,7 @@ mod tests {
         let current_setting_no_args = Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("current_setting"))]),
             uses_odbc_syntax: false,
+            keep: None,
             args: FunctionArguments::None,
             filter: None,
             null_treatment: None,
@@ -4313,6 +4317,7 @@ mod tests {
         let call = Expr::Function(Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("quantile"))]),
             uses_odbc_syntax: false,
+            keep: None,
             parameters: FunctionArguments::List(FunctionArgumentList {
                 duplicate_treatment: None,
                 args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(

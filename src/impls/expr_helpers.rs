@@ -495,6 +495,7 @@ fn try_map_function_children<E>(
         filter,
         null_treatment,
         over,
+        keep,
     } = function;
 
     Ok(sqlparser::ast::Function {
@@ -503,6 +504,15 @@ fn try_map_function_children<E>(
         parameters: try_map_function_arguments(parameters, f, f_query)?,
         args: try_map_function_arguments(args, f, f_query)?,
         within_group: try_map_order_by_exprs(within_group, f)?,
+        keep: match keep {
+            Some(clause) => {
+                Some(Box::new(sqlparser::ast::KeepClause {
+                    rank: clause.rank,
+                    order_by: try_map_order_by_exprs(&clause.order_by, f)?,
+                }))
+            }
+            None => None,
+        },
         filter: match filter {
             Some(predicate) => Some(Box::new(f(predicate)?)),
             None => None,
@@ -956,6 +966,7 @@ fn for_each_function_child_expr(function: &sqlparser::ast::Function, f: &mut imp
         filter,
         null_treatment: _,
         over,
+        keep,
     } = function;
 
     for arguments in [parameters, args] {
@@ -970,6 +981,9 @@ fn for_each_function_child_expr(function: &sqlparser::ast::Function, f: &mut imp
     }
 
     for key in within_group {
+        f(&key.expr);
+    }
+    for key in keep.iter().flat_map(|clause| &clause.order_by) {
         f(&key.expr);
     }
     if let Some(predicate) = filter {
@@ -1204,6 +1218,26 @@ mod tests {
             }
         });
         assert_eq!(expr.to_string(), "(A, B)");
+    }
+
+    #[test]
+    fn function_walkers_reach_keep_ordering_keys() {
+        let expr = sqlparser::parser::Parser::new(&sqlparser::dialect::GenericDialect {})
+            .try_with_sql("min(x) KEEP (DENSE_RANK FIRST ORDER BY y)")
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("GenericDialect parses KEEP");
+
+        let mapped = map_expr_children(&expr, &|child| {
+            match child {
+                Expr::Identifier(ident) => ident_expr(&ident.value.to_uppercase()),
+                other => other.clone(),
+            }
+        });
+        assert_eq!(mapped.to_string(), "min(X) KEEP (DENSE_RANK FIRST ORDER BY Y)");
+
+        let mut visited = Vec::new();
+        for_each_child_expr(&expr, &mut |child| visited.push(child.to_string()));
+        assert_eq!(visited, vec!["x", "y"]);
     }
 
     #[test]

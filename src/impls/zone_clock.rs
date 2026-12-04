@@ -749,6 +749,7 @@ pub(crate) fn local_clock_clock(
                 over: None,
                 within_group: vec![],
                 uses_odbc_syntax: false,
+                keep: None,
             })
         }
         (LocalClock::Timestamp, _) => local,

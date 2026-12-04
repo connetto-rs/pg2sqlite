@@ -960,6 +960,7 @@ fn build_reverse_function(
     Ok(Expr::Function(Function {
         name,
         uses_odbc_syntax: func.uses_odbc_syntax,
+        keep: func.keep.clone(),
         parameters: translate_function_arguments::<Reverse>(
             &func.parameters,
             schema,
@@ -1651,6 +1652,7 @@ pub fn reverse_translate_function(
             Ok(Expr::Function(Function {
                 name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(keyword))]),
                 uses_odbc_syntax: false,
+                keep: None,
                 parameters: FunctionArguments::None,
                 args: FunctionArguments::None,
                 filter: None,
@@ -1830,6 +1832,7 @@ mod tests {
         Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
             uses_odbc_syntax: false,
+            keep: None,
             args: FunctionArguments::List(FunctionArgumentList {
                 duplicate_treatment: None,
                 args,
@@ -1997,6 +2000,7 @@ mod tests {
         let func = Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("custom_fn"))]),
             uses_odbc_syntax: false,
+            keep: None,
             args: FunctionArguments::Subquery(Box::new(parse_query("SELECT datetime('now')"))),
             filter: None,
             null_treatment: None,

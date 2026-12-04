@@ -735,6 +735,7 @@ mod tests {
         let expr = Expr::Function(sqlparser::ast::Function {
             name: sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new("array")]),
             uses_odbc_syntax: false,
+            keep: None,
             parameters: sqlparser::ast::FunctionArguments::None,
             args: sqlparser::ast::FunctionArguments::Subquery(Box::new(parse_query(
                 "SELECT id FROM users_rls LIMIT 1",
