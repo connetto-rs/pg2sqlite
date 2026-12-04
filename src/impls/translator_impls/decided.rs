@@ -8,18 +8,19 @@
 //! operands. A parameter reads the argument bound to it. A branch a decided
 //! condition rules out is dropped before any call in it is expanded or
 //! refused. `AND` and `OR` are decided left to right, the order PostgreSQL
-//! evaluates them in, so an operand left of the deciding one stays. A `CASE`
-//! is decided only where the branch left has the type its branches share.
+//! evaluates them in, so an operand left of the deciding one stays. An `AND`
+//! or `OR` whose decided operand leaves it the value of its other operand, a
+//! boolean, is written as that operand. A `CASE` is decided only where the
+//! branch left has the type its branches share.
 //!
 //! PostgreSQL checks `EXECUTE` on every function a statement calls before
 //! running any branch of it, and runs a helper's statement under a plan kept
 //! for any argument once it has run a few times. Every call a dropped branch
 //! makes is therefore handed to the caller's privilege check.
 
-use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
-use sql_traits::{prelude::DatabaseLike, structs::ParserDB, utils::walk::walk_expressions};
+use sql_traits::{structs::ParserDB, utils::walk::walk_expressions};
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, InTarget, UnaryOperator, Value,
     helpers::attached_token::AttachedToken,
@@ -29,7 +30,11 @@ use sqlparser::ast::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::{expression_type::type_name, function_helpers::string_literal_text, session_variable},
+    impls::{
+        expression_type::{common_type, type_name},
+        function_helpers::string_literal_text,
+        session_variable,
+    },
     options::TranslationContext,
 };
 
@@ -50,27 +55,81 @@ pub(crate) struct Decider<'d, 'o> {
 }
 
 impl Decider<'_, '_> {
-    /// `expr` with the condition it is, or the conditions of the `CASE` it
-    /// is, written as their value, `None` when none of them is decided.
+    /// Writes `expr` as its value when it is a decided condition, as the arms
+    /// its decided conditions leave when it is a `CASE`, and as its boolean
+    /// operand when it is an `AND` or `OR` whose other operand is decided and
+    /// leaves it that operand's value.
     ///
     /// # Errors
     ///
     /// Propagates what `check` answers for a call a dropped branch makes, and
-    /// a failure to type a `CASE`.
+    /// a failure to type a `CASE` or a kept operand.
     pub(crate) fn fold(
         &self,
-        expr: &Expr,
+        expr: &mut Expr,
         check: &mut dyn FnMut(&Function) -> Result<(), Error>,
-    ) -> Result<Option<Expr>, Error> {
-        if let Expr::Case { operand, conditions, else_result, .. } = expr {
-            return self.fold_case(operand.as_deref(), conditions, else_result.as_deref(), check);
+    ) -> Result<(), Error> {
+        if let Expr::Case { operand, conditions, else_result, .. } = &*expr {
+            if let Some(folded) =
+                self.fold_case(operand.as_deref(), conditions, else_result.as_deref(), check)?
+            {
+                *expr = folded;
+            }
+            return Ok(());
         }
         if is_boolean_literal(expr) {
-            return Ok(None);
+            return Ok(());
         }
-        let Some(Known::Bool(value)) = self.known(expr) else { return Ok(None) };
-        check_calls(expr, check)?;
-        Ok(Some(Expr::Value(Value::Boolean(value).into())))
+        match self.known(expr) {
+            Some(Known::Bool(value)) => {
+                check_calls(expr, check)?;
+                *expr = Expr::Value(Value::Boolean(value).into());
+                Ok(())
+            }
+            Some(Known::Text(_)) => Ok(()),
+            None => self.fold_neutral(expr, check),
+        }
+    }
+
+    /// [`Decider::fold`] for an `AND` with a decided `TRUE` operand or an
+    /// `OR` with a decided `FALSE` operand, which is written as its other
+    /// operand where that operand is a boolean.
+    fn fold_neutral(
+        &self,
+        expr: &mut Expr,
+        check: &mut dyn FnMut(&Function) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Expr::BinaryOp { left, op, right } = expr else { return Ok(()) };
+        let neutral = match op {
+            BinaryOperator::And => Known::Bool(true),
+            BinaryOperator::Or => Known::Bool(false),
+            _ => return Ok(()),
+        };
+        let (dropped, kept) = if self.known(left).as_ref() == Some(&neutral) {
+            (left, right)
+        } else if self.known(right).as_ref() == Some(&neutral) {
+            (right, left)
+        } else {
+            return Ok(());
+        };
+        // An untyped literal is read as a boolean only beside one.
+        if !self.is_boolean(kept)? {
+            return Ok(());
+        }
+        check_calls(dropped, check)?;
+        let kept = core::mem::replace(kept.as_mut(), Expr::Value(Value::Null.into()));
+        *expr = kept;
+        Ok(())
+    }
+
+    /// Whether `expr` answers `boolean`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failure to type `expr`.
+    fn is_boolean(&self, expr: &Expr) -> Result<bool, Error> {
+        Ok(type_name(expr, self.schema, self.options)?
+            .is_some_and(|name| name.eq_ignore_ascii_case("boolean")))
     }
 
     /// [`Decider::fold`] for a `CASE` over `operand`, `conditions` and
@@ -124,9 +183,13 @@ impl Decider<'_, '_> {
         if dropped.is_empty() {
             return Ok(None);
         }
-        let shared =
-            self.common_type(conditions.iter().map(|arm| &arm.result).chain(else_result))?;
-        let left = self.common_type(kept.iter().map(|arm| &arm.result).chain(last))?;
+        let shared = common_type(
+            conditions.iter().map(|arm| &arm.result).chain(else_result),
+            self.schema,
+            self.options,
+        )?;
+        let left =
+            common_type(kept.iter().map(|arm| &arm.result).chain(last), self.schema, self.options)?;
         if !shared.is_some_and(|shared| left.is_some_and(|left| left.eq_ignore_ascii_case(&shared)))
         {
             return Ok(None);
@@ -147,27 +210,6 @@ impl Decider<'_, '_> {
             check_calls(part, check)?;
         }
         Ok(Some(folded))
-    }
-
-    /// The type PostgreSQL settles `results`, the results of a `CASE`, on.
-    ///
-    /// # Errors
-    ///
-    /// Propagates a failure to type a result.
-    fn common_type<'e>(
-        &self,
-        results: impl IntoIterator<Item = &'e Expr>,
-    ) -> Result<Option<String>, Error> {
-        let mut types = Vec::new();
-        for result in results {
-            types.push(if is_condition(result) {
-                Some(Cow::Borrowed("BOOLEAN"))
-            } else {
-                type_name(result, self.schema, self.options)?
-            });
-        }
-        let types: Vec<Option<&str>> = types.iter().map(Option::as_deref).collect();
-        Ok(self.schema.common_type_name(&types).map(Cow::into_owned))
     }
 
     /// The value `expr` has on every request, when the translation knows it.
@@ -248,28 +290,6 @@ impl Decider<'_, '_> {
             }
             _ => None,
         }
-    }
-}
-
-/// Whether `expr` is a comparison, `AND`, `OR`, `NOT` or `IN`, which answer
-/// `boolean`.
-fn is_condition(expr: &Expr) -> bool {
-    match expr {
-        Expr::Nested(inner) => is_condition(inner),
-        Expr::BinaryOp { op, .. } => {
-            matches!(
-                op,
-                BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
-                    | BinaryOperator::And
-                    | BinaryOperator::Or
-            )
-        }
-        other => matches!(other, Expr::UnaryOp { op: UnaryOperator::Not, .. } | Expr::In { .. }),
     }
 }
 

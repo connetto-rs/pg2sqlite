@@ -26,7 +26,7 @@ use crate::{
         shared_helpers::{
             ColumnDeclaration, combined_in_scope, first_query_output, function_arg_expr,
         },
-        translator_impls::postgis,
+        translator_impls::{expr::is_boolean_by_construction, postgis},
     },
 };
 
@@ -62,6 +62,7 @@ pub(crate) fn type_name<'e>(
         Expr::Interval(_) => Some(Cow::Borrowed("interval")),
         Expr::Extract { .. } => Some(Cow::Borrowed("numeric")),
         Expr::Function(call) => call_type_name(call, schema, options)?.map(Cow::Owned),
+        _ if is_boolean_by_construction(expr) => Some(Cow::Borrowed("BOOLEAN")),
         Expr::BinaryOp { left, op, right } => {
             if let Some(document) = json_operator_type(left, op, schema, options)? {
                 return Ok(Some(Cow::Borrowed(document)));
@@ -217,7 +218,7 @@ fn owned_type_name(
 
 /// The type PostgreSQL's `select_common_type` settles on for `values`, as
 /// `ARRAY[...]` and `CASE` resolve their results.
-fn common_type<'v>(
+pub(crate) fn common_type<'v>(
     values: impl IntoIterator<Item = &'v Expr>,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,

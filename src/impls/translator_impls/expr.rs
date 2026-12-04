@@ -358,9 +358,9 @@ fn translate_boolean_cast(
     Ok(boolean_from_text(expr.translate_with_warnings(schema, options, emit)?))
 }
 
-/// Whether `expr` answers a boolean by construction, alone or as the one
-/// column of a scalar subquery, which SQLite answers as 1, 0 or `NULL`
-/// already, so the cast has nothing left to read.
+/// Whether `expr` answers a boolean by construction, alone, as the one column
+/// of a scalar subquery or as a `coalesce` of such values, which SQLite
+/// answers as 1, 0 or `NULL` already, so the cast has nothing left to read.
 fn answers_boolean(expr: &Expr) -> bool {
     match expr {
         Expr::Nested(inner) => answers_boolean(inner),
@@ -372,6 +372,22 @@ fn answers_boolean(expr: &Expr) -> bool {
                     [SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }]
                         if answers_boolean(expr)
                 )
+            )
+        }
+        Expr::Function(call)
+            if matches!(
+                call.name.0.as_slice(),
+                [ObjectNamePart::Identifier(name)]
+                    if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("coalesce")
+            ) =>
+        {
+            matches!(
+                &call.args,
+                sqlparser::ast::FunctionArguments::List(list) if !list.args.is_empty()
+                    && list.args.iter().all(|argument| {
+                        crate::impls::shared_helpers::function_arg_expr(argument)
+                            .is_some_and(answers_boolean)
+                    })
             )
         }
         _ => is_boolean_by_construction(expr),

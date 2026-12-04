@@ -506,6 +506,63 @@ fn a_condition_on_a_request_setting_keeps_its_branch() {
     assert!(error.to_string().contains("work_mem"), "{error}");
 }
 
+/// A decided operand that leaves its `AND` or `OR` the value of the other
+/// operand is dropped, on either side.
+#[test]
+fn a_decided_operand_neutral_to_its_connective_is_dropped() {
+    for request in [
+        "current_setting('app.user_id', true) = 'x'",
+        "coalesce(current_setting('app.user_id', true) = 'x', FALSE)",
+    ] {
+        let alone =
+            translate(&wrapped(&format!("SELECT {request}")), &options()).expect("translates");
+        for body in [
+            format!("SELECT caller_kind = 'bob' OR {request}"),
+            format!("SELECT {request} OR caller_kind = 'bob'"),
+            format!("SELECT caller_kind = 'alice' AND {request}"),
+            format!("SELECT {request} AND caller_kind = 'alice'"),
+            format!("SELECT (caller_kind NOT IN ('alice', 'bob')) OR {request}"),
+        ] {
+            let translated = translate(&wrapped(&body), &options()).expect("translates");
+            assert_eq!(translated, alone, "{body}");
+        }
+    }
+}
+
+/// A `coalesce` of a condition and a boolean answers a boolean, which the
+/// boolean `wrapped` returns with nothing read from text, while an untyped
+/// literal beside the condition is still read as PostgreSQL reads it.
+#[test]
+fn a_coalesced_condition_returned_through_a_wrapper_is_not_read_from_text() {
+    let translated = translate(
+        &wrapped("SELECT coalesce(current_setting('app.user_id', true) = 'x', FALSE)"),
+        &options(),
+    )
+    .expect("translates");
+    assert!(translated.ends_with("WHERE coalesce(app_user_id() = 'x', false)"), "{translated}");
+    let translated = translate(
+        &wrapped("SELECT coalesce(current_setting('app.user_id', true) = 'x', 'yes')"),
+        &options(),
+    )
+    .expect("translates");
+    assert!(translated.contains("'invalid input syntax for type boolean: '"), "{translated}");
+}
+
+/// Of `a OR false OR b`, the decided middle operand leaves `a OR b`.
+#[test]
+fn a_neutral_operand_inside_a_chain_is_dropped() {
+    let first = "current_setting('app.user_id', true) = 'x'";
+    let second = "coalesce(current_setting('app.user_id', true) = 'y', FALSE)";
+    let alone = translate(&wrapped(&format!("SELECT {first} OR {second}")), &options())
+        .expect("translates");
+    let translated = translate(
+        &wrapped(&format!("SELECT {first} OR caller_kind = 'bob' OR {second}")),
+        &options(),
+    )
+    .expect("translates");
+    assert_eq!(translated, alone);
+}
+
 /// The decided body of `kind` answers a boolean, so the boolean `wrapped`
 /// returns is that value, with nothing read from text.
 #[test]
