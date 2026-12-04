@@ -477,14 +477,7 @@ impl<'s> Inliner<'s, '_> {
             }
         };
         let flow = walk_expressions_mut(&mut *body, |expr| {
-            match decider.fold(expr, &mut check) {
-                Ok(Some(folded)) => {
-                    *expr = folded;
-                    ControlFlow::Continue(())
-                }
-                Ok(None) => ControlFlow::Continue(()),
-                Err(error) => ControlFlow::Break(error),
-            }
+            decider.fold(expr, &mut check).map_or_else(ControlFlow::Break, ControlFlow::Continue)
         });
         if let ControlFlow::Break(error) = flow {
             return Err(error);
