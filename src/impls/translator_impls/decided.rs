@@ -183,13 +183,10 @@ impl Decider<'_, '_> {
         if dropped.is_empty() {
             return Ok(None);
         }
-        let shared = common_type(
-            conditions.iter().map(|arm| &arm.result).chain(else_result),
-            self.schema,
-            self.options,
-        )?;
-        let left =
-            common_type(kept.iter().map(|arm| &arm.result).chain(last), self.schema, self.options)?;
+        let results = conditions.iter().map(|arm| &arm.result).chain(else_result);
+        let shared = common_type(results, self.schema, self.options)?;
+        let results = kept.iter().map(|arm| &arm.result).chain(last);
+        let left = common_type(results, self.schema, self.options)?;
         if !shared.is_some_and(|shared| left.is_some_and(|left| left.eq_ignore_ascii_case(&shared)))
         {
             return Ok(None);
