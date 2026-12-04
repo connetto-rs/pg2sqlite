@@ -24,6 +24,7 @@ const FIELD: &str = "interval field value out of range";
 const RANGE: &str = "interval out of range";
 const INFINITE: &str = "infinite";
 const QUALIFIER: &str = "qualifier";
+const NO_TYPE: &str = "has no type interval";
 
 /// A literal written into a column of an interval type.
 const LITERALS: &[(&str, &str, Answer)] = &[
@@ -563,6 +564,8 @@ const LITERALS: &[(&str, &str, Answer)] = &[
     ("interval(6)", "-2562047788:00:54.775808", Refused(SYNTAX)),
     ("interval(6)", "infinity", Refused(INFINITE)),
     ("interval(6)", "1 year 13 months 40 days 25:61", Refused(FIELD)),
+    ("interval(2147483647)", "1.5", Stored("00:00:01.5")),
+    ("interval(2147483648)", "1.5", Refused(NO_TYPE)),
     ("interval", "P0x1.fffffffffffff8p0D", Stored("2 days")),
     ("interval", "P0x123456789abcdef0123D", Refused(FIELD)),
     ("interval", "P0x1p-1080D", Refused(SYNTAX)),
@@ -652,6 +655,7 @@ const ARITHMETIC: &[(&str, Answer)] = &[
     ("timestamp '2000-01-01' + 3 * interval '0.0000005 seconds'", Stored("2000-01-01 00:00:00")),
     ("timestamp '2000-01-01' + interval '1' second(3, 2)", Refused(QUALIFIER)),
     ("timestamp '2000-01-01' + interval '1' day(3)", Refused(QUALIFIER)),
+    ("timestamp '2000-01-01' + interval '1' second(2147483648)", Refused(QUALIFIER)),
     ("timestamp '2000-01-01' + interval '1.5' second(0)", Stored("2000-01-01 00:00:02")),
     ("timestamp '2000-01-01' + interval '90' minute", Stored("2000-01-01 01:30:00")),
     ("timestamp '2000-01-01' + interval '1.5' hour", Stored("2000-01-01 01:00:00")),

@@ -15,8 +15,11 @@ mod fields_templates;
 pub(crate) mod keys;
 mod keys_templates;
 
-use sql_values::postgres::{IntervalError, IntervalTypmod, PgInterval, parse_interval_typmod};
-use sqlparser::ast::{DataType, DateTimeField, Expr, IntervalFields};
+use sql_values::postgres::{
+    BuiltinType, IntervalError, IntervalTypmod, PgInterval, parse_interval_typmod,
+};
+use sqlparser::ast::{DataType, Expr, IntervalFields};
+use sqlparser_expr_eval::{builtin_type, interval_literal_type};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -352,92 +355,25 @@ fn data_type_typmod(
     written: Option<&IntervalFields>,
     precision: Option<u64>,
 ) -> Result<IntervalTypmod, Error> {
-    let fields = written.map(|fields| {
-        match fields {
-            IntervalFields::Year => sql_values::postgres::IntervalFields::Year,
-            IntervalFields::Month => sql_values::postgres::IntervalFields::Month,
-            IntervalFields::Day => sql_values::postgres::IntervalFields::Day,
-            IntervalFields::Hour => sql_values::postgres::IntervalFields::Hour,
-            IntervalFields::Minute => sql_values::postgres::IntervalFields::Minute,
-            IntervalFields::Second => sql_values::postgres::IntervalFields::Second,
-            IntervalFields::YearToMonth => sql_values::postgres::IntervalFields::YearToMonth,
-            IntervalFields::DayToHour => sql_values::postgres::IntervalFields::DayToHour,
-            IntervalFields::DayToMinute => sql_values::postgres::IntervalFields::DayToMinute,
-            IntervalFields::DayToSecond => sql_values::postgres::IntervalFields::DayToSecond,
-            IntervalFields::HourToMinute => sql_values::postgres::IntervalFields::HourToMinute,
-            IntervalFields::HourToSecond => sql_values::postgres::IntervalFields::HourToSecond,
-            IntervalFields::MinuteToSecond => sql_values::postgres::IntervalFields::MinuteToSecond,
-        }
-    });
-    typmod(fields, precision).ok_or_else(|| {
+    let Some(BuiltinType::Interval(typmod)) =
+        builtin_type(&DataType::Interval { fields: written.copied(), precision })
+    else {
         let written = written.map_or_else(String::new, |written| format!(" {written}"));
         let precision = precision.unwrap_or_default();
-        Error::forward_refusal(format!(
+        return Err(Error::forward_refusal(format!(
             "PostgreSQL has no type interval{written}({precision}). Only a field list ending in \
-             SECOND takes a precision."
-        ))
-    })
-}
-
-/// `intervaltypmodin` over `fields` and `precision`, a precision above six
-/// clamped to six, or `None` for a precision after fields not ending in
-/// `SECOND`, which PostgreSQL's grammar refuses before `intervaltypmodin` runs.
-fn typmod(
-    fields: Option<sql_values::postgres::IntervalFields>,
-    precision: Option<u64>,
-) -> Option<IntervalTypmod> {
-    use sql_values::postgres::IntervalFields as Fields;
-    if precision.is_some()
-        && fields.is_some_and(|fields| {
-            !matches!(
-                fields,
-                Fields::Second
-                    | Fields::DayToSecond
-                    | Fields::HourToSecond
-                    | Fields::MinuteToSecond
-            )
-        })
-    {
-        return None;
-    }
-    let precision = precision.map(|precision| u8::try_from(precision).unwrap_or(u8::MAX));
-    IntervalTypmod::new(fields, precision)
+             SECOND takes a precision, and only up to 2147483647."
+        )));
+    };
+    Ok(typmod)
 }
 
 /// The typmod an `INTERVAL '…' <fields>` literal's qualifier sets.
 fn qualifier_typmod(interval: &sqlparser::ast::Interval) -> Result<IntervalTypmod, Error> {
-    use sql_values::postgres::IntervalFields as Fields;
-    let Some(leading) = &interval.leading_field else { return Ok(IntervalTypmod::default()) };
-    let fields = match (leading, &interval.last_field) {
-        (DateTimeField::Year, None) => Fields::Year,
-        (DateTimeField::Month, None) => Fields::Month,
-        (DateTimeField::Day, None) => Fields::Day,
-        (DateTimeField::Hour, None) => Fields::Hour,
-        (DateTimeField::Minute, None) => Fields::Minute,
-        (DateTimeField::Second, None) => Fields::Second,
-        (DateTimeField::Year, Some(DateTimeField::Month)) => Fields::YearToMonth,
-        (DateTimeField::Day, Some(DateTimeField::Hour)) => Fields::DayToHour,
-        (DateTimeField::Day, Some(DateTimeField::Minute)) => Fields::DayToMinute,
-        (DateTimeField::Day, Some(DateTimeField::Second)) => Fields::DayToSecond,
-        (DateTimeField::Hour, Some(DateTimeField::Minute)) => Fields::HourToMinute,
-        (DateTimeField::Hour, Some(DateTimeField::Second)) => Fields::HourToSecond,
-        (DateTimeField::Minute, Some(DateTimeField::Second)) => Fields::MinuteToSecond,
-        _ => return Err(unknown_qualifier(interval)),
+    let Some(BuiltinType::Interval(typmod)) = interval_literal_type(interval) else {
+        return Err(unknown_qualifier(interval));
     };
-    // `SECOND(p)` carries its precision as the leading one, `… TO SECOND(p)`
-    // as the fractional one, and nothing else takes a precision.
-    let precision = if fields == Fields::Second {
-        if interval.fractional_seconds_precision.is_some() {
-            return Err(unknown_qualifier(interval));
-        }
-        interval.leading_precision
-    } else {
-        if interval.leading_precision.is_some() {
-            return Err(unknown_qualifier(interval));
-        }
-        interval.fractional_seconds_precision
-    };
-    typmod(Some(fields), precision).ok_or_else(|| unknown_qualifier(interval))
+    Ok(typmod)
 }
 
 fn unknown_qualifier(interval: &sqlparser::ast::Interval) -> Error {
