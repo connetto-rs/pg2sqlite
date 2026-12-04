@@ -12,6 +12,7 @@
 //! SQLite no way to tell an omitted column from one written NULL, so a default
 //! answers for both.
 
+use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
 use pg2sqlite_runtime::write_guard::{
@@ -21,8 +22,8 @@ use pg2sqlite_runtime::write_guard::{
 use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{
-        ActingRole, GatedCommand, IdentifierCase, ParserDB, RowGate, RowSecurity, RowStatement,
-        RowVersion, TargetName,
+        ActingRole, GateTerm, GatedCommand, IdentifierCase, ParserDB, RowGate, RowSecurity,
+        RowStatement, RowVersion, TargetName,
     },
     traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike, TriggerLike},
     utils::walk::{walk, walk_mut},
@@ -411,6 +412,29 @@ enum PolicyPredicate {
     Expr(Box<Expr>),
 }
 
+/// The condition `term` holds a row of `table` to, with each condition in it
+/// the acting role decides written as its value, as
+/// [`decided_condition`](super::sql_helper::decided_condition) reads it.
+///
+/// # Errors
+///
+/// Fails as `decided_condition` does.
+fn decided_term<'db>(
+    term: &GateTerm<'db, CreatePolicy>,
+    table: &CreateTable,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<Cow<'db, Expr>, Error> {
+    let scope =
+        sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
+    let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
+    super::sql_helper::decided_condition(
+        term.expression().expression(),
+        schema,
+        &declared.with_pseudo_row_scope(&scope),
+    )
+}
+
 /// Combines a gate the way PostgreSQL does:
 /// `(PERMISSIVE_1 OR PERMISSIVE_2 OR ...) AND RESTRICTIVE_1 AND RESTRICTIVE_2`,
 /// so a gate with no permissive term denies every row.
@@ -451,9 +475,9 @@ fn combine_policy_predicates(
         .map(|term| (false, term))
         .chain(gate.restrictive().iter().map(|term| (true, term)));
     for (is_restrictive, term) in terms {
-        let expr = term.expression().expression();
+        let expr = decided_term(term, table, schema, options)?;
         let mut transformed =
-            transform_expr(expr, options, table, schema, prefix, table_rename, facts);
+            transform_expr(&expr, options, table, schema, prefix, table_rename, facts);
         // Folded before translation so a substituted default lands as the same
         // SQL the backing table declares.
         if let Some(prefix) = prefix {
@@ -722,8 +746,8 @@ fn build_write_guard(
     // forwarding WHERE or backing check, two independent draws.
     for gate in [using_gate, visible_gate, check_gate, read_back_gate].into_iter().flatten() {
         for term in gate.permissive().iter().chain(gate.restrictive()) {
-            let expr = term.expression().expression();
-            let inlined = super::sql_helper::inlined_calls(expr, schema, options)?;
+            let expr = decided_term(term, table, schema, options)?;
+            let inlined = super::sql_helper::inlined_calls(&expr, schema, options)?;
             if is_replayable(&scrub_policy_stable_exprs(&inlined, options), options) {
                 continue;
             }
@@ -739,7 +763,7 @@ fn build_write_guard(
                     term.policy().name(),
                     table_name
                 ),
-                expr,
+                &expr,
             ));
         }
     }
@@ -2047,23 +2071,34 @@ pub(crate) fn hiding_policies(
     Ok(Some(names))
 }
 
+/// A clause of a policy the replica enforces.
+pub(crate) struct EnforcedClause<'s> {
+    /// The policy's name.
+    pub(crate) policy: &'s str,
+    /// The clause, each condition in it the acting role decides written as
+    /// its value, as [`decided_term`] writes it.
+    pub(crate) condition: Cow<'s, Expr>,
+    /// Whether the clause judges a row the table stores, its columns read
+    /// from the stored row, rather than the row an `INSERT` proposes.
+    pub(crate) stored: bool,
+}
+
 /// Each clause of a policy the replica enforces on `table` for the acting
-/// role, once, with the policy's name and whether the clause judges a row
-/// the table stores, its columns read from the stored row, rather than the
-/// row an `INSERT` proposes.
+/// role, once.
 ///
 /// # Errors
 ///
-/// Fails as [`row_security`] does.
+/// Fails as [`row_security`] and [`decided_term`] do.
 pub(crate) fn enforced_policy_clauses<'s>(
     table: &'s CreateTable,
     schema: &'s ParserDB,
-    options: &Pg2SqliteOptions,
-) -> Result<Vec<(&'s str, &'s Expr, bool)>, Error> {
-    let mut clauses: Vec<(&'s str, &'s Expr, bool)> = Vec::new();
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<Vec<EnforcedClause<'s>>, Error> {
+    let mut clauses = Vec::new();
     if !table.has_row_level_security(schema)? {
         return Ok(clauses);
     }
+    let mut seen: Vec<(&'s str, &'s Expr, bool)> = Vec::new();
     for statement in [
         RowStatement::Select,
         RowStatement::Insert { returning: false },
@@ -2075,13 +2110,12 @@ pub(crate) fn enforced_policy_clauses<'s>(
         };
         for gate in &gates {
             for term in gate.permissive().iter().chain(gate.restrictive()) {
-                let clause = (
-                    term.policy().name(),
-                    term.expression().expression(),
-                    gate.row() != RowVersion::Inserted,
-                );
-                if !clauses.contains(&clause) {
-                    clauses.push(clause);
+                let (policy, stored) = (term.policy().name(), gate.row() != RowVersion::Inserted);
+                let clause = (policy, term.expression().expression(), stored);
+                if !seen.contains(&clause) {
+                    seen.push(clause);
+                    let condition = decided_term(term, table, schema, options)?;
+                    clauses.push(EnforcedClause { policy, condition, stored });
                 }
             }
         }
