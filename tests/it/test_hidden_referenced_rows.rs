@@ -298,6 +298,83 @@ fn a_replica_leaving_key_actions_to_the_server_keeps_only_the_refusals() {
     assert_eq!(memberships(&mut connection), [(1, Some(1))]);
 }
 
+/// `users`, hidden as in [`script_with`], and `memberships`, whose
+/// `memberships_user_archive_fkey` is `archive` and whose
+/// `memberships_user_fkey` cascades a delete of the same user through
+/// `organization_id`, declared as `organization`.
+fn archive_script(archive: &str, organization: &str) -> String {
+    format!(
+        "CREATE ROLE app;
+         CREATE TABLE users (id INT PRIMARY KEY, organization_id INT NOT NULL DEFAULT 1,
+           archived BOOLEAN NOT NULL DEFAULT FALSE, name TEXT NOT NULL,
+           UNIQUE (organization_id, id), UNIQUE (id, archived));
+         ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, UPDATE, DELETE ON users TO app;
+         CREATE POLICY users_select ON users FOR SELECT TO app USING (name = 'visible');
+         CREATE POLICY users_update ON users FOR UPDATE TO app USING (true);
+         CREATE POLICY users_delete ON users FOR DELETE TO app USING (true);
+         CREATE TABLE memberships (id INT PRIMARY KEY, organization_id INT {organization},
+           user_id INT NOT NULL, user_archived BOOLEAN NOT NULL DEFAULT FALSE,
+           CONSTRAINT memberships_user_archive_fkey FOREIGN KEY (user_id, user_archived)
+             REFERENCES users (id, archived) {archive},
+           CONSTRAINT memberships_user_fkey FOREIGN KEY (organization_id, user_id)
+             REFERENCES users (organization_id, id) ON DELETE CASCADE);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON memberships TO app;"
+    )
+}
+
+const ARCHIVE_REFUSAL: &str = "23503: update or delete on table \"users\" violates foreign key \
+                               constraint \"memberships_user_archive_fkey\" on table \
+                               \"memberships\"";
+
+const DEFERRED_ARCHIVE: &str = "ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED";
+
+fn membership_count(connection: &mut SqliteConnection) -> i64 {
+    memberships::table.count().get_result(connection).expect("count memberships")
+}
+
+#[test]
+fn a_deferred_check_beside_a_server_cascade_of_the_same_row_refuses_no_delete() {
+    let options = options().with_server_derived_write_function("derived");
+    let (mut connection, before_commit) =
+        replica_with(&archive_script(DEFERRED_ARCHIVE, "NOT NULL"), &options);
+    connection
+        .batch_execute("INSERT INTO memberships (id, organization_id, user_id) VALUES (1, 1, 1)")
+        .expect("membership");
+    transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 1")
+        .expect("the server's cascade removes the membership before the deferred check");
+    assert_eq!(membership_count(&mut connection), 1, "the server's rows remove it later");
+}
+
+#[test]
+fn a_deferred_check_still_refuses_rows_a_null_column_keeps_out_of_the_cascade() {
+    let options = options().with_server_derived_write_function("derived");
+    let (mut connection, before_commit) =
+        replica_with(&archive_script(DEFERRED_ARCHIVE, ""), &options);
+    deliver(&mut connection, "INSERT INTO users_rls (id, name) VALUES (2, 'visible')");
+    connection
+        .batch_execute(
+            "INSERT INTO memberships (id, organization_id, user_id) VALUES (1, 1, 1), (2, NULL, 2)",
+        )
+        .expect("memberships");
+    transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 1")
+        .expect("the server's cascade removes the membership of user 1");
+    let error = transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 2")
+        .expect_err("the NULL organization keeps membership 2 out of the cascade");
+    assert!(error.to_string().contains(ARCHIVE_REFUSAL), "{error}");
+}
+
+#[test]
+fn an_immediate_check_declared_before_a_server_cascade_keeps_its_refusal() {
+    let options = options().with_server_derived_write_function("derived");
+    let (mut connection, _) =
+        replica_with(&archive_script("ON UPDATE CASCADE", "NOT NULL"), &options);
+    connection
+        .batch_execute("INSERT INTO memberships (id, organization_id, user_id) VALUES (1, 1, 1)")
+        .expect("membership");
+    assert_eq!(refusal(&mut connection, "DELETE FROM users WHERE id = 1"), ARCHIVE_REFUSAL);
+}
+
 #[test]
 fn a_key_added_later_keeps_its_referenced_side() {
     let pg = script_with(

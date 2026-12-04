@@ -18,13 +18,16 @@ pub(crate) use firing::FiringTrigger;
 pub(crate) use readers::reads_left_to_server;
 use sql_traits::{
     structs::{ActingRole, DefinerReading, ParserDB, UnconfinedRead, Unconfinement},
-    traits::{ColumnLike, DatabaseLike, FunctionLike, PolicyLike, TableLike, TriggerLike},
+    traits::{
+        ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, PolicyLike, TableIndexLike,
+        TableLike, TriggerLike,
+    },
 };
 use sqlparser::{
     ast::{
-        ColumnDef, ColumnOption, CreateFunction, CreateTable, CreateTrigger, Expr,
-        ForeignKeyConstraint, FunctionSecurity, Ident, ObjectName, ReferentialAction, Statement,
-        TriggerEvent, TriggerPeriod,
+        ColumnDef, ColumnOption, CreateFunction, CreateTable, CreateTrigger, DeferrableInitial,
+        Expr, ForeignKeyConstraint, FunctionSecurity, Ident, ObjectName, ReferentialAction,
+        Statement, TriggerEvent, TriggerPeriod,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -37,7 +40,7 @@ use crate::{
     errors::Error,
     impls::{
         batch_cache,
-        object_name::last_ident_value_or_display,
+        object_name::{COLUMN_LOOKUP_CASE, last_ident_value_or_display, resolve_translation_table},
         session_variable::acting_role_and_deployment,
         translator_impls::{
             off_replica::OffReplica, overlay, rls::hiding_policies, trigger_slots::TableKey,
@@ -542,19 +545,21 @@ fn action_writes_rows(action: Option<ReferentialAction>) -> Option<ReferentialAc
 /// `table` over `columns` and named `name`: every key under
 /// [`Pg2SqliteOptions::with_foreign_keys_omitted`](crate::options::Pg2SqliteOptions::with_foreign_keys_omitted),
 /// one whose actions write child rows the server writes itself under
-/// [`Pg2SqliteOptions::with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function),
+/// [`Pg2SqliteOptions::with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function)
+/// and a deferred `NO ACTION` key beside one of [`cascading_siblings`],
 /// and one referencing a column the acting role cannot read, which the
 /// replica holds as NULL in every row the server sends. A key into a table
 /// left off the replica answers `false`, since it leaves with that table
 /// unreported.
 ///
-/// The key goes whole. Kept as `NO ACTION` it would refuse an offline delete
-/// of a parent whose children the server removes, which the replica still
-/// holds until the server's changes reach it.
+/// The key goes whole, since a SQLite key cannot keep its referencing check
+/// alone. Kept as `NO ACTION` it would refuse an offline delete of a parent
+/// whose children the server removes, which the replica still holds until
+/// the server's changes reach it.
 ///
 /// # Errors
 ///
-/// Fails as [`OffReplica::of`] does.
+/// Fails as [`OffReplica::of`] and [`cascading_siblings`] do.
 pub(crate) fn foreign_key_left_to_server(
     key: &ForeignKeyConstraint,
     name: Option<&Ident>,
@@ -564,7 +569,7 @@ pub(crate) fn foreign_key_left_to_server(
     options: &TranslationContext<'_>,
     emit: WarningSink<'_>,
 ) -> Result<bool, Error> {
-    let reason = match reason_left_to_server(key, options) {
+    let reason = match reason_left_to_server(key, columns, table, schema, options)? {
         Some(reason) => reason,
         None if overlay::names_overlaid_table(schema, table, options)?
             || overlay::names_overlaid_table(schema, &key.foreign_table, options)? =>
@@ -617,20 +622,25 @@ fn key_name(key: &ForeignKeyConstraint, name: Option<&Ident>, columns: &[Ident])
     )
 }
 
-/// Why the replica leaves `key` to the server, or `None` when it keeps the
-/// key.
+/// Why the replica leaves `key`, declared on `table` over `columns`, to the
+/// server, or `None` when it keeps the key.
 fn reason_left_to_server(
     key: &ForeignKeyConstraint,
+    columns: &[Ident],
+    table: &ObjectName,
+    schema: &ParserDB,
     options: &TranslationContext<'_>,
-) -> Option<String> {
+) -> Result<Option<String>, Error> {
     if options.is_foreign_keys_omitted() {
-        return Some(
+        return Ok(Some(
             "the replica holds a partial copy of the rows, so the server checks every foreign key \
              and runs its actions when it applies the upload"
                 .to_owned(),
-        );
+        ));
     }
-    options.get_server_derived_write_function()?;
+    if options.get_server_derived_write_function().is_none() {
+        return Ok(None);
+    }
     let actions: Vec<String> = [
         ("ON DELETE", action_writes_rows(key.on_delete)),
         ("ON UPDATE", action_writes_rows(key.on_update)),
@@ -638,13 +648,121 @@ fn reason_left_to_server(
     .into_iter()
     .filter_map(|(clause, action)| action.map(|action| format!("{clause} {action}")))
     .collect();
-    (!actions.is_empty()).then(|| {
+    if !actions.is_empty() {
         let verb = if actions.len() == 1 { "writes" } else { "write" };
-        format!(
+        return Ok(Some(format!(
             "its {} {verb} rows the server writes itself when it applies the upload",
             actions.join(" and ")
+        )));
+    }
+    Ok(cascading_siblings(key, columns, table, schema, options)?.first().map(|sibling| {
+        format!(
+            "its check on deleting a referenced row runs at commit, after the server's ON DELETE \
+             CASCADE of {} removed the rows referencing the same row",
+            sibling.name
         )
-    })
+    }))
+}
+
+/// A key whose `ON DELETE CASCADE` the server runs on the row a deferred
+/// `NO ACTION` key of the same table checks when that row is deleted.
+pub(crate) struct CascadingSibling {
+    /// The key, named as [`TranslationWarning::LeftToServer`] names it.
+    pub(crate) name: String,
+    /// Its referencing columns outside the deferred key that may hold NULL,
+    /// any of which keeps a row out of the cascade.
+    pub(crate) nullable: Vec<String>,
+}
+
+/// The keys of `table` whose `ON DELETE CASCADE` the server runs on the row
+/// `key`, declared there over `columns`, references, none unless the server
+/// derives writes and `key` checks a delete at commit as a deferred
+/// `NO ACTION` key.
+///
+/// PostgreSQL runs the cascade before that check, which then finds only the
+/// rows the cascade left. Both keys reference the same row when a unique key
+/// of the referenced table takes each of its columns from the same
+/// referencing column through both.
+///
+/// # Errors
+///
+/// Fails when a key names a column its table lacks.
+pub(crate) fn cascading_siblings(
+    key: &ForeignKeyConstraint,
+    columns: &[Ident],
+    table: &ObjectName,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Vec<CascadingSibling>, Error> {
+    let deferred = key.characteristics.is_some_and(|characteristics| {
+        characteristics.initially == Some(DeferrableInitial::Deferred)
+    });
+    if options.get_server_derived_write_function().is_none()
+        || !deferred
+        || key.on_delete.is_some_and(|action| action != ReferentialAction::NoAction)
+    {
+        return Ok(Vec::new());
+    }
+    let (Some(child), Some(parent)) = (
+        resolve_translation_table(schema, table)?,
+        resolve_translation_table(schema, &key.foreign_table)?,
+    ) else {
+        return Ok(Vec::new());
+    };
+    let referenced: Vec<&str> = if key.referred_columns.is_empty() {
+        parent.primary_key_columns(schema)?.map(ColumnLike::column_name).collect()
+    } else {
+        key.referred_columns.iter().map(|column| column.value.as_str()).collect()
+    };
+    let own: Vec<(&str, &str)> =
+        columns.iter().map(|column| column.value.as_str()).zip(referenced).collect();
+    let mut unique_keys = Vec::new();
+    for index in parent.unique_indices(schema)? {
+        unique_keys.push(index.columns(schema)?.map(ColumnLike::column_name).collect::<Vec<_>>());
+    }
+    let mut siblings = Vec::new();
+    for held in child.foreign_keys(schema)? {
+        let sibling = held.attribute();
+        if sibling.on_delete != Some(ReferentialAction::Cascade)
+            || !resolve_translation_table(schema, &sibling.foreign_table)?
+                .is_some_and(|referenced| core::ptr::eq(referenced, parent))
+        {
+            continue;
+        }
+        let pairs: Vec<(&str, &str)> = held
+            .host_columns(schema)?
+            .map(ColumnLike::column_name)
+            .zip(held.referenced_columns(schema)?.map(ColumnLike::column_name))
+            .collect();
+        let shared = |column: &str| {
+            own.iter().any(|(host, referenced)| {
+                referenced.eq_ignore_ascii_case(column)
+                    && pairs.iter().any(|(sibling_host, sibling_referenced)| {
+                        sibling_referenced.eq_ignore_ascii_case(column)
+                            && sibling_host.eq_ignore_ascii_case(host)
+                    })
+            })
+        };
+        if !unique_keys
+            .iter()
+            .any(|unique| !unique.is_empty() && unique.iter().all(|column| shared(column)))
+        {
+            continue;
+        }
+        let mut nullable = Vec::new();
+        for (host, _) in &pairs {
+            if own.iter().any(|(own_host, _)| own_host.eq_ignore_ascii_case(host)) {
+                continue;
+            }
+            let column = child.column(host, schema, COLUMN_LOOKUP_CASE)?;
+            if column.map(|column| column.is_nullable(schema)).transpose()?.unwrap_or(true) {
+                nullable.push((*host).to_owned());
+            }
+        }
+        siblings
+            .push(CascadingSibling { name: key_name(sibling, None, &sibling.columns), nullable });
+    }
+    Ok(siblings)
 }
 
 /// `column` without the `REFERENCES` options the replica leaves to the

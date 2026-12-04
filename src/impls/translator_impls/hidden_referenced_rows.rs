@@ -24,7 +24,10 @@
 //! check for the commit, as a deferred constraint trigger does. Under
 //! [`with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function)
 //! the actions writing referencing rows are the server's, and only the
-//! refusals stay.
+//! refusals stay. A queued delete check beside another key whose
+//! `ON DELETE CASCADE` reaches the same referenced row refuses only the rows
+//! a NULL keeps out of that cascade, since PostgreSQL runs the cascade before
+//! the commit.
 //!
 //! SQLite fires a trigger once in a chain of triggers, so a key referencing
 //! its own table cascades a delete through a recursive query, and a key whose
@@ -73,6 +76,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        derived_writes::cascading_siblings,
         object_name::{
             COLUMN_LOOKUP_CASE, append_suffix, last_ident_value_or_display,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
@@ -462,6 +466,42 @@ impl<'s> Key<'s> {
             .collect()
     }
 
+    /// Which referencing rows the key's queued check on deleting a referenced
+    /// row still finds once the server ran the cascades of
+    /// [`cascading_siblings`] on the same row.
+    fn delete_survivors(
+        &self,
+        schema: &ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Survivors, Error> {
+        let siblings = cascading_siblings(
+            self.constraint,
+            &self.constraint.columns,
+            &self.table.name,
+            schema,
+            options,
+        )?;
+        if siblings.is_empty() {
+            return Ok(Survivors::Every);
+        }
+        if siblings.iter().any(|sibling| sibling.nullable.is_empty()) {
+            return Ok(Survivors::Removed);
+        }
+        let condition = siblings
+            .iter()
+            .map(|sibling| {
+                let nulls: Vec<String> = sibling
+                    .nullable
+                    .iter()
+                    .map(|column| format!("{} IS NULL", quoted_ident(column)))
+                    .collect();
+                format!("({})", nulls.join(" OR "))
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        Ok(Survivors::Matching(condition))
+    }
+
     /// The names the key's triggers and refusal carry after `rename`.
     fn names(&self, rename: Option<Rename<'_>>) -> Names {
         let child = last_ident_value_or_display(&renamed(&self.table.name, rename));
@@ -534,6 +574,17 @@ impl<'s> Key<'s> {
             || (actions_write_rows(self.constraint, options)
                 && runs_as_triggers(&self.table.name, self.constraint, schema, options)?))
     }
+}
+
+/// The referencing rows a key's queued delete check still finds once the
+/// server's cascades of the same referenced row ran.
+enum Survivors {
+    /// Every referencing row.
+    Every,
+    /// The rows matching a condition on the referencing table.
+    Matching(String),
+    /// None.
+    Removed,
 }
 
 /// The names a key's triggers and refusal carry.
@@ -664,19 +715,25 @@ fn referenced_side(
     let parent_backed =
         hides || names_table_with_backing(schema, &key.constraint.foreign_table, options)?;
     let parts = Parts::of(key, written, written, parent_backed, options, rename)?;
+    let survivors = key.delete_survivors(written, options)?;
     let mut statements = Vec::new();
     let mut queued = Vec::new();
     for (event, action) in key.actions() {
         if (writes_rows(action) && options.get_server_derived_write_function().is_some())
             || (!hides && !writes_rows(action))
+            || (event == Event::Delete && matches!(survivors, Survivors::Removed))
         {
             continue;
         }
+        let surviving = match (event, &survivors) {
+            (Event::Delete, Survivors::Matching(condition)) => Some(condition.as_str()),
+            _ => None,
+        };
         let (body, refused) = match action {
             ReferentialAction::NoAction | ReferentialAction::Restrict => {
                 (
                     raise(&refusal_message(key, &names, event, action, options)?),
-                    Some(parts.refused(action == ReferentialAction::NoAction)),
+                    Some(parts.refused(action == ReferentialAction::NoAction, surviving)),
                 )
             }
             ReferentialAction::Cascade => (parts.cascade(event), None),
@@ -918,12 +975,18 @@ pub(crate) fn deferred_checks(
 ) -> Result<Vec<DeferredTrigger>, Error> {
     let mut checks = Vec::new();
     for key in Key::of(table, schema)? {
-        let events = key.queued_events();
+        let mut events = key.queued_events();
         if events.is_empty()
             || hidden_rows(&key.constraint.foreign_table, schema, options)?.is_none()
             || key.references_withheld(schema, options)?
         {
             continue;
+        }
+        if matches!(key.delete_survivors(schema, options)?, Survivors::Removed) {
+            events.retain(|event| *event != DeferredEvent::Delete);
+            if events.is_empty() {
+                continue;
+            }
         }
         checks.push(key.names(None).deferred_check(events));
     }
@@ -1098,11 +1161,14 @@ impl Parts {
             .join(" AND ")
     }
 
-    /// Whether a referencing row remains, and, `again`, no referenced row
-    /// holds the key once more.
-    fn refused(&self, again: bool) -> String {
-        let remaining =
-            format!("EXISTS (SELECT 1 FROM {} WHERE {})", self.referencing, self.referencing_old());
+    /// Whether a referencing row remains, among those `surviving` names when
+    /// given, and, `again`, no referenced row holds the key once more.
+    fn refused(&self, again: bool, surviving: Option<&str>) -> String {
+        let mut matched = self.referencing_old();
+        if let Some(surviving) = surviving {
+            matched = format!("{matched} AND {surviving}");
+        }
+        let remaining = format!("EXISTS (SELECT 1 FROM {} WHERE {matched})", self.referencing);
         if again {
             let held = self
                 .referenced_columns
