@@ -567,33 +567,73 @@ ALTER TABLE documents ADD CONSTRAINT documents_folder
 
 #[test]
 fn a_deferred_key_beside_a_cascade_of_the_same_row_is_left_out() {
+    for (column, constraint, name) in [
+        (
+            "folder_id INTEGER",
+            "CONSTRAINT documents_folder_archive FOREIGN KEY (folder_id, folder_archived)
+               REFERENCES folders (id, archived) DEFERRABLE INITIALLY DEFERRED,",
+            "documents_folder_archive",
+        ),
+        (
+            "folder_id INTEGER REFERENCES folders DEFERRABLE INITIALLY DEFERRED",
+            "",
+            "(folder_id) REFERENCES folders",
+        ),
+    ] {
+        let pg = format!(
+            "CREATE TABLE folders (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL,
+               archived BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (owner_id, id),
+               UNIQUE (id, archived));
+             CREATE TABLE documents (id INTEGER PRIMARY KEY, {column},
+               origin_id INTEGER NOT NULL, owner_id INTEGER,
+               folder_archived BOOLEAN NOT NULL DEFAULT FALSE, {constraint}
+               CONSTRAINT documents_folder FOREIGN KEY (owner_id, folder_id)
+                 REFERENCES folders (owner_id, id) ON DELETE CASCADE);"
+        );
+        assert_eq!(
+            left_to_server(&pg),
+            owned(&[
+                ("FOREIGN KEY", name, "documents"),
+                ("FOREIGN KEY", "documents_folder", "documents"),
+            ]),
+        );
+        let mut replica = Replica::new(&pg, &replica_options());
+        replica
+            .transaction(
+                "INSERT INTO folders (id, owner_id) VALUES (1, 7);
+                 INSERT INTO documents (id, folder_id, origin_id, owner_id) VALUES (1, 1, 1, 7);",
+            )
+            .expect("seed");
+        replica
+            .transaction("DELETE FROM folders WHERE id = 1;")
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
+#[test]
+fn a_deferred_key_beside_a_cascade_of_another_row_is_kept() {
     let pg = "
-CREATE TABLE folders (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL,
-  archived BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (owner_id, id), UNIQUE (id, archived));
-CREATE TABLE documents (id INTEGER PRIMARY KEY, folder_id INTEGER, origin_id INTEGER NOT NULL,
-  owner_id INTEGER, folder_archived BOOLEAN NOT NULL DEFAULT FALSE,
-  CONSTRAINT documents_folder_archive FOREIGN KEY (folder_id, folder_archived)
-    REFERENCES folders (id, archived) DEFERRABLE INITIALLY DEFERRED,
-  CONSTRAINT documents_folder FOREIGN KEY (owner_id, folder_id)
-    REFERENCES folders (owner_id, id) ON DELETE CASCADE);
+CREATE TABLE folders (id INTEGER PRIMARY KEY);
+CREATE TABLE documents (id INTEGER PRIMARY KEY, folder_id INTEGER,
+  origin_id INTEGER NOT NULL REFERENCES folders (id) ON DELETE CASCADE,
+  CONSTRAINT documents_folder FOREIGN KEY (folder_id) REFERENCES folders (id)
+    DEFERRABLE INITIALLY DEFERRED);
 ";
     assert_eq!(
         left_to_server(pg),
-        owned(&[
-            ("FOREIGN KEY", "documents_folder_archive", "documents"),
-            ("FOREIGN KEY", "documents_folder", "documents"),
-        ]),
+        owned(&[("FOREIGN KEY", "(origin_id) REFERENCES folders", "documents")]),
     );
     let mut replica = Replica::new(pg, &replica_options());
     replica
         .transaction(
-            "INSERT INTO folders (id, owner_id) VALUES (1, 7);
-             INSERT INTO documents (id, folder_id, origin_id, owner_id) VALUES (1, 1, 1, 7);",
+            "INSERT INTO folders (id) VALUES (1), (2);
+             INSERT INTO documents (id, folder_id, origin_id) VALUES (1, 1, 2);",
         )
         .expect("seed");
-    replica
+    let refused = replica
         .transaction("DELETE FROM folders WHERE id = 1;")
-        .expect("the server's cascade removes the document before the deferred check");
+        .expect_err("the cascade removes documents of folder 2 only");
+    assert!(refused.to_string().contains("FOREIGN KEY constraint failed"), "{refused}");
 }
 
 /// Parents whose deferred check refuses a parent marked done with an empty

@@ -365,6 +365,25 @@ fn a_deferred_check_still_refuses_rows_a_null_column_keeps_out_of_the_cascade() 
 }
 
 #[test]
+fn a_deferred_update_check_beside_a_server_cascade_still_refuses() {
+    let options = options().with_server_derived_write_function("derived");
+    let (mut connection, before_commit) =
+        replica_with(&archive_script("DEFERRABLE INITIALLY DEFERRED", "NOT NULL"), &options);
+    connection
+        .batch_execute("INSERT INTO memberships (id, organization_id, user_id) VALUES (1, 1, 1)")
+        .expect("membership");
+    let error = transaction(
+        &mut connection,
+        &before_commit,
+        "UPDATE users SET archived = TRUE WHERE id = 1",
+    )
+    .expect_err("no user holds the membership's archive key at commit");
+    assert!(error.to_string().contains(ARCHIVE_REFUSAL), "{error}");
+    transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 1")
+        .expect("the server's cascade removes the membership before the deferred check");
+}
+
+#[test]
 fn an_immediate_check_declared_before_a_server_cascade_keeps_its_refusal() {
     let options = options().with_server_derived_write_function("derived");
     let (mut connection, _) =
