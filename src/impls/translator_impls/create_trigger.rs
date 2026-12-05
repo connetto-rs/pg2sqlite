@@ -77,7 +77,7 @@ pub(super) fn maintenance_facts(trigger: &CreateTrigger) -> super::plpgsql::Trig
         table: crate::impls::object_name::last_ident(&trigger.table_name)
             .map(|ident| ident.value.clone()),
         maintenance_refusal: None,
-        after: matches!(trigger.period, Some(TriggerPeriod::After)),
+        period: trigger.period,
         skip_clears: None,
     }
 }
@@ -302,9 +302,8 @@ struct TriggerPart<'a> {
     events: &'a [TriggerEvent],
     /// A `WHEN` condition moved into the body, guarding every statement.
     guard: Option<&'a Expr>,
-    /// Whether the trigger fires after the write, where PostgreSQL ignores
-    /// the row the body returns.
-    after: bool,
+    /// When the trigger fires against the write, as PostgreSQL declares it.
+    period: Option<TriggerPeriod>,
     /// The function each statement writing rows runs between calls of, as
     /// the server derives those rows again. `None` for an `INSTEAD OF`
     /// trigger, which writes the view's own rows.
@@ -338,7 +337,7 @@ fn generate_standard_trigger_body(
         events: part.events.to_vec(),
         table: crate::impls::object_name::last_ident(table_name).map(|ident| ident.value.clone()),
         maintenance_refusal: refusal.map(|refusal| (function_name.to_string(), refusal.clone())),
-        after: part.after,
+        period: part.period,
         skip_clears: part.skip_clears.clone(),
     };
     // A definer body runs as its owner, read from the epoch like row-level
@@ -914,7 +913,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
                 &TriggerPart {
                     events: &part_events,
                     guard: guard.as_ref(),
-                    after: plain && matches!(period, Some(TriggerPeriod::After)),
+                    period,
                     derived_write_function: options
                         .get_server_derived_write_function()
                         .filter(|_| !matches!(period, Some(TriggerPeriod::InsteadOf))),

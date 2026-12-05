@@ -707,6 +707,85 @@ fn a_trigger_special_is_folded_in_a_statement_body() {
     assert_eq!(logged, ("INSERT".to_string(), "t".to_string()));
 }
 
+/// `TG_WHEN` is folded to the timing of each trigger the body is inlined
+/// into, so one function shared by a `BEFORE`, an `AFTER` and an `INSTEAD OF`
+/// trigger takes its own branch in each.
+#[test]
+fn tg_when_is_folded_per_trigger() {
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY);
+CREATE VIEW v AS SELECT id FROM t;
+CREATE TABLE log (timing TEXT, branch TEXT);
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+IF TG_WHEN = 'BEFORE' THEN
+  INSERT INTO log VALUES (TG_WHEN, 'first');
+ELSE
+  INSERT INTO log VALUES (TG_WHEN, 'second');
+END IF;
+RETURN NEW;
+END $$;
+CREATE TRIGGER early BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+CREATE TRIGGER late AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+CREATE TRIGGER rerouted INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION f();
+INSERT INTO t (id) VALUES (1);
+INSERT INTO v (id) VALUES (2);
+SELECT timing || ' ' || branch FROM log ORDER BY timing;";
+    assert_eq!(
+        helpers::run_translated::run_translated_default(sql),
+        vec![
+            Some("AFTER second".to_owned()),
+            Some("BEFORE first".to_owned()),
+            Some("INSTEAD OF second".to_owned()),
+        ]
+    );
+}
+
+/// A helper the trigger calls is no trigger function, so a `tg_when` it reads
+/// is the column of that name and keeps its value.
+#[test]
+fn a_helper_reads_its_tg_when_column() {
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY);
+CREATE TABLE marks (tg_when TEXT);
+CREATE TABLE log (seen TEXT);
+INSERT INTO marks VALUES ('the column');
+CREATE FUNCTION copy_mark() RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+INSERT INTO log SELECT tg_when FROM marks;
+END $$;
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+PERFORM copy_mark();
+RETURN NEW;
+END $$;
+CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+INSERT INTO t (id) VALUES (1);
+SELECT seen FROM log;";
+    assert_eq!(
+        helpers::run_translated::run_translated_default(sql),
+        vec![Some("the column".to_owned())]
+    );
+}
+
+/// A trigger special other than `TG_OP`, `TG_WHEN` and `TG_TABLE_NAME` is
+/// refused at translation, since emitted bare SQLite reads it as a column and
+/// rejects the trigger only when it is created.
+#[test]
+fn an_unfolded_trigger_special_is_refused() {
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY);
+CREATE TABLE log (level TEXT);
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+INSERT INTO log VALUES (TG_LEVEL);
+RETURN NEW;
+END $$;
+CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();";
+    let translated = helpers::translate_pg(sql, &Pg2SqliteOptions::default());
+    assert!(
+        matches!(
+            &translated,
+            Err(pg2sqlite::prelude::Error::TranslationRefusal(refusal))
+                if refusal.detail().contains("TG_LEVEL")
+        ),
+        "{translated:?}"
+    );
+}
+
 /// SQLite's trigger body grammar takes no `WITH` before an `UPDATE`, so the
 /// CTE has to become a derived table where it is read. Emitted as written,
 /// `CREATE TRIGGER` failed with a syntax error at `UPDATE`.

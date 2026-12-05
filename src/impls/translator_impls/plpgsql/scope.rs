@@ -9,8 +9,8 @@ use sql_traits::{
     utils::walk::{walk, walk_expressions, walk_expressions_mut},
 };
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, DataType, Expr, Ident, TableFactor, TriggerEvent, Value, Visit,
-    Visitor, helpers::attached_token::AttachedToken,
+    BinaryOperator, CaseWhen, DataType, Expr, Ident, TableFactor, TriggerEvent, TriggerPeriod,
+    Value, Visit, Visitor, helpers::attached_token::AttachedToken,
 };
 
 use super::translator::bare_identifier;
@@ -28,9 +28,8 @@ pub(crate) struct TriggerFacts {
     /// The trigger function and what keeps its body from the maintenance
     /// shape, named when the body assigns to `NEW`.
     pub(crate) maintenance_refusal: Option<(String, sql_traits::structs::MaintenanceRefusal)>,
-    /// Whether the trigger fires after the write, where PostgreSQL ignores
-    /// the row the body returns.
-    pub(crate) after: bool,
+    /// When the trigger fires against the write, as PostgreSQL declares it.
+    pub(crate) period: Option<TriggerPeriod>,
     /// The record table a `RETURN NULL` clears the row's unclaimed records
     /// from.
     pub(crate) skip_clears: Option<sqlparser::ast::ObjectName>,
@@ -56,6 +55,12 @@ impl TriggerFacts {
     /// single value.
     pub(crate) fn has_multiple_events(&self) -> bool {
         self.events.len() > 1
+    }
+
+    /// Whether the trigger fires after the write, where PostgreSQL ignores
+    /// the row the body returns.
+    pub(crate) fn after(&self) -> bool {
+        matches!(self.period, Some(TriggerPeriod::After))
     }
 
     /// The row an INSERT-only or DELETE-only trigger has none of, `OLD` or
