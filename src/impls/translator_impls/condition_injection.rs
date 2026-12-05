@@ -1,6 +1,6 @@
 //! Shared helpers for injecting IF-conditions into mutable DML statements.
 
-use sqlparser::ast::{BinaryOperator, Expr, Statement};
+use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, Select, SelectItem, Statement};
 
 use crate::errors::Error;
 #[cfg(not(feature = "std"))]
@@ -18,6 +18,25 @@ fn guarded(existing: Option<Expr>, condition: Expr) -> Expr {
         op: BinaryOperator::And,
         right: Box::new(condition),
     }
+}
+
+/// Runs `select` only where `condition` holds. An aggregate without
+/// `GROUP BY` reads one row whatever its `WHERE` keeps, so its `HAVING`
+/// holds the condition too.
+fn gate(select: &mut Select, condition: Expr) {
+    let one_row = matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
+        && (select.having.is_some()
+            || select.projection.iter().any(|item| {
+                matches!(
+                    item,
+                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }
+                        if super::query::is_aggregate_expression(expr)
+                )
+            }));
+    if one_row {
+        select.having = Some(guarded(select.having.take(), condition.clone()));
+    }
+    select.selection = Some(guarded(select.selection.take(), condition));
 }
 
 /// Injects an `AND <condition>` predicate into mutable DML statements.
@@ -45,7 +64,7 @@ pub(crate) fn inject_condition_into_dml_statement(
                     "Cannot inject IF condition into INSERT with non-SELECT source".to_string(),
                 ));
             };
-            select.selection = Some(guarded(select.selection.take(), condition));
+            gate(select, condition);
         }
         Statement::Update(update) => {
             update.selection = Some(guarded(update.selection.take(), condition));
@@ -61,7 +80,7 @@ pub(crate) fn inject_condition_into_dml_statement(
                     "Cannot inject IF condition into a non-SELECT query".to_string(),
                 ));
             };
-            select.selection = Some(guarded(select.selection.take(), condition));
+            gate(select, condition);
         }
         _ => {
             return Err(Error::forward_refusal(

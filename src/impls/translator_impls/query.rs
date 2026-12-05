@@ -1057,12 +1057,29 @@ pub(crate) fn is_aggregate_or_window_expression(expr: &Expr) -> bool {
     contains_call(expr, &|func| func.over.is_some() || is_aggregate_call(func))
 }
 
-/// True when `expr`, through operators, casts, `IS` tests and `CASE` arms,
-/// contains a call `matches` accepts.
+/// True when `expr`, through operators, casts, `IS` tests, `CASE` arms and the
+/// arguments of other calls, contains a call `matches` accepts.
 #[cfg_attr(feature = "std", recursive::recursive)]
 fn contains_call(expr: &Expr, matches: &dyn Fn(&Function) -> bool) -> bool {
     match expr {
-        Expr::Function(func) => matches(func),
+        Expr::Function(func) => {
+            matches(func)
+                || matches!(&func.args, sqlparser::ast::FunctionArguments::List(list)
+                    if list.args.iter().any(|arg| {
+                        matches!(
+                            arg,
+                            sqlparser::ast::FunctionArg::Unnamed(
+                                sqlparser::ast::FunctionArgExpr::Expr(arg)
+                            ) | sqlparser::ast::FunctionArg::Named {
+                                arg: sqlparser::ast::FunctionArgExpr::Expr(arg),
+                                ..
+                            } | sqlparser::ast::FunctionArg::ExprNamed {
+                                arg: sqlparser::ast::FunctionArgExpr::Expr(arg),
+                                ..
+                            } if contains_call(arg, matches)
+                        )
+                    }))
+        }
         Expr::BinaryOp { left, right, .. } => {
             contains_call(left, matches) || contains_call(right, matches)
         }
@@ -1740,6 +1757,8 @@ mod tests {
         assert!(is_aggregate_expression(&parse_expr("max(v) IS NOT TRUE")));
         assert!(is_aggregate_expression(&parse_expr("max(v) IS FALSE")));
         assert!(is_aggregate_expression(&parse_expr("max(v) IS NOT FALSE")));
+        assert!(is_aggregate_expression(&parse_expr("coalesce(max(v), -1)")));
+        assert!(!is_aggregate_expression(&parse_expr("coalesce(v, (SELECT max(v) FROM t))")));
 
         let limit_offset = Some(sqlparser::ast::LimitClause::LimitOffset {
             limit: Some(parse_expr("10")),
