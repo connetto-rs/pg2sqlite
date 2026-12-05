@@ -25,10 +25,7 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, TableLike, TriggerLike},
-    utils::{
-        identifier_resolution::is_temporary_schema,
-        walk::{walk_expressions, walk_relations},
-    },
+    utils::{identifier_resolution::is_temporary_schema, walk::walk_relations},
 };
 use sqlparser::ast::{
     AlterTableOperation, BeginEndStatements, BinaryOperator, ConditionalStatements, CreateTable,
@@ -627,27 +624,34 @@ struct MergedPart<'t> {
 ///
 /// A conjunct reading a table moves only when every part before the last
 /// only raises, since a write of an earlier part may change it for a later
-/// one. A conjunct calling a function other than the `delivery` guard stays,
-/// since the call may answer each part differently.
-fn shared_conjuncts(parts: &mut [MergedPart<'_>], delivery: Option<&Expr>) -> Option<Expr> {
+/// one.
+fn shared_conjuncts(parts: &mut [MergedPart<'_>]) -> Option<Expr> {
     let quiet = parts
         .split_last()
         .is_some_and(|(_, earlier)| earlier.iter().all(|earlier| only_raises(&earlier.part)));
     let (first, others) = parts.split_first_mut()?;
-    let lists: Vec<Vec<&Expr>> = others.iter().map(|part| conjuncts(part.rest.as_ref())).collect();
+    let lists: Vec<Vec<&Expr>> =
+        others.iter().map(|part| part.rest.iter().flat_map(conjuncts).collect()).collect();
     let moves = |conjunct: &Expr| {
-        lists.iter().all(|list| list.contains(&conjunct)) && movable(conjunct, delivery, quiet)
+        lists.iter().all(|list| list.contains(&conjunct))
+            && (quiet || walk_relations(conjunct, |_| ControlFlow::Break(())).is_continue())
     };
-    if !conjuncts(first.rest.as_ref()).into_iter().any(moves) {
+    if !first.rest.iter().flat_map(conjuncts).any(moves) {
         return None;
     }
-    let (shared, kept): (Vec<Expr>, Vec<Expr>) =
-        into_conjuncts(first.rest.take()).into_iter().partition(|conjunct| moves(conjunct));
+    let (shared, kept): (Vec<Expr>, Vec<Expr>) = first
+        .rest
+        .take()
+        .into_iter()
+        .flat_map(into_conjuncts)
+        .partition(|conjunct| moves(conjunct));
     first.rest = all_of(kept);
     for part in others {
         part.rest = all_of(
-            into_conjuncts(part.rest.take())
+            part.rest
+                .take()
                 .into_iter()
+                .flat_map(into_conjuncts)
                 .filter(|conjunct| !shared.contains(conjunct))
                 .collect(),
         );
@@ -655,94 +659,41 @@ fn shared_conjuncts(parts: &mut [MergedPart<'_>], delivery: Option<&Expr>) -> Op
     all_of(shared)
 }
 
-/// The operands of the `AND`s `condition` chains, parenthesised chains
-/// included.
-fn conjuncts(condition: Option<&Expr>) -> Vec<&Expr> {
-    fn collect<'e>(condition: &'e Expr, into: &mut Vec<&'e Expr>) {
-        match condition {
-            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
-                collect(left, into);
-                collect(right, into);
-            }
-            Expr::Nested(inner)
-                if matches!(**inner, Expr::BinaryOp { op: BinaryOperator::And, .. }) =>
-            {
-                collect(inner, into);
-            }
-            conjunct => into.push(conjunct),
+/// The operands of the `AND`s `condition` chains.
+fn conjuncts(condition: &Expr) -> Vec<&Expr> {
+    match condition {
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+            let mut operands = conjuncts(left);
+            operands.extend(conjuncts(right));
+            operands
         }
+        conjunct => vec![conjunct],
     }
-    let mut into = Vec::new();
-    if let Some(condition) = condition {
-        collect(condition, &mut into);
-    }
-    into
 }
 
 /// [`conjuncts`], taking `condition` apart.
-fn into_conjuncts(condition: Option<Expr>) -> Vec<Expr> {
-    fn collect(condition: Expr, into: &mut Vec<Expr>) {
-        match condition {
-            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
-                collect(*left, into);
-                collect(*right, into);
-            }
-            Expr::Nested(inner)
-                if matches!(*inner, Expr::BinaryOp { op: BinaryOperator::And, .. }) =>
-            {
-                collect(*inner, into);
-            }
-            conjunct => into.push(conjunct),
+fn into_conjuncts(condition: Expr) -> Vec<Expr> {
+    match condition {
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+            let mut operands = into_conjuncts(*left);
+            operands.extend(into_conjuncts(*right));
+            operands
         }
+        conjunct => vec![conjunct],
     }
-    let mut into = Vec::new();
-    if let Some(condition) = condition {
-        collect(condition, &mut into);
-    }
-    into
 }
 
 /// `conjuncts` joined by `AND`, none for no conjunct.
 fn all_of(conjuncts: Vec<Expr>) -> Option<Expr> {
-    conjuncts
-        .into_iter()
-        .map(|conjunct| {
-            match conjunct {
-                Expr::BinaryOp { op: BinaryOperator::Or | BinaryOperator::Xor, .. } => {
-                    Expr::Nested(Box::new(conjunct))
-                }
-                conjunct => conjunct,
-            }
-        })
-        .reduce(|left, right| {
-            Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::And, right: Box::new(right) }
-        })
-}
-
-/// Whether a merged trigger may test `conjunct` once in its `WHEN` for all
-/// its parts, `quiet` when no part but the last writes.
-fn movable(conjunct: &Expr, delivery: Option<&Expr>, quiet: bool) -> bool {
-    if delivery == Some(conjunct) {
-        return true;
-    }
-    let calls = walk_expressions(conjunct, |expr| {
-        if matches!(expr, Expr::Function(_)) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+    conjuncts.into_iter().reduce(|left, right| {
+        Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::And, right: Box::new(right) }
     })
-    .is_break();
-    !calls && (quiet || walk_relations(conjunct, |_| ControlFlow::Break(())).is_continue())
 }
 
 /// Whether every statement of `part` is a `SELECT RAISE(...)`, which writes
 /// nothing.
 fn only_raises(part: &CreateTrigger) -> bool {
-    let Some(ConditionalStatements::BeginEnd(body)) = &part.statements else {
-        return false;
-    };
-    body.statements.iter().all(|statement| {
+    part.statements.iter().flat_map(ConditionalStatements::statements).all(|statement| {
         let Statement::Query(query) = statement else { return false };
         let SetExpr::Select(select) = query.body.as_ref() else { return false };
         select.from.is_empty()
@@ -936,7 +887,7 @@ impl TriggerSlots {
         if parts.is_empty() {
             return Ok(None);
         }
-        let mut twin = merge(slot, parts, schema)?;
+        let mut twin = merge(slot, Vec::new(), parts, schema)?;
         twin.name = append_suffix(&twin.name, "_delivered");
         Ok(Some(twin))
     }
@@ -1541,20 +1492,13 @@ impl TriggerSlots {
         // A capture records every write the trigger fires on, so the trigger
         // keeps firing where its parts do nothing.
         let captures = key_captures(&members[0].part, schema, context)?;
-        let shared =
-            if captures.is_empty() { shared_conjuncts(&mut members, delivery) } else { None };
+        let shared = if captures.is_empty() { shared_conjuncts(&mut members) } else { None };
         let when = merge_conditions(when, shared);
-        let parts = members
-            .into_iter()
-            .map(|MergedPart { member, part, rest, .. }| {
-                Ok((member, inlined(part, rest, when.clone())?))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let mut created = merge(slot, parts, schema)?;
-        if let Some(ConditionalStatements::BeginEnd(body)) = &mut created.statements {
-            body.statements.splice(0..0, captures);
+        let mut parts = Vec::with_capacity(members.len());
+        for MergedPart { member, part, rest, .. } in members {
+            parts.push((member, inlined(part, rest, when.clone())?));
         }
-        Ok(Some(created))
+        merge(slot, captures, parts, schema).map(Some)
     }
 
     /// The `WHEN` the merged trigger of `slot`, unframed, fires under, the
@@ -1670,7 +1614,9 @@ fn capture_keys(
     context: &TranslationContext<'_>,
 ) -> Result<(), Error> {
     let captures = key_captures(trigger, schema, context)?;
-    if let Some(ConditionalStatements::BeginEnd(body)) = &mut trigger.statements {
+    if !captures.is_empty()
+        && let Some(ConditionalStatements::BeginEnd(body)) = &mut trigger.statements
+    {
         body.statements.splice(0..0, captures);
     }
     Ok(())
@@ -1811,10 +1757,12 @@ fn update_columns(part: &CreateTrigger) -> Vec<String> {
     columns
 }
 
-/// One SQLite trigger running the parts of a slot's members in name order,
-/// under the delivery guard every part carries as its `WHEN`.
+/// One SQLite trigger running `leading` and then the parts of a slot's
+/// members in name order, under the delivery guard every part carries as its
+/// `WHEN`.
 fn merge(
     slot: &SlotKey,
+    leading: Vec<Statement>,
     parts: Vec<(&CreateTrigger, CreateTrigger)>,
     schema: &ParserDB,
 ) -> Result<CreateTrigger, Error> {
@@ -1832,7 +1780,7 @@ fn merge(
         )));
     }
     let mut first = None;
-    let mut statements = Vec::new();
+    let mut statements = leading;
     for (member, part) in parts {
         debug_assert!(
             first.as_ref().is_none_or(|first: &CreateTrigger| first.condition == part.condition),
