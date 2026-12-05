@@ -8,12 +8,10 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, IndexLike, TableLike, ViewLike},
     utils::{
         identifier_resolution::{identifiers_match, is_temporary_schema},
-        walk::{walk_expressions, walk_expressions_mut},
+        walk::{WalkMut, walk_expressions, walk_expressions_mut},
     },
 };
-use sqlparser::ast::{
-    CreateTable, Expr, Ident, ObjectName, ObjectNamePart, TriggerEvent, VisitMut,
-};
+use sqlparser::ast::{CreateTable, Expr, Ident, ObjectName, ObjectNamePart, TriggerEvent};
 
 use crate::errors::Error;
 #[cfg(not(feature = "std"))]
@@ -116,7 +114,7 @@ pub(crate) fn append_suffix(name: &ObjectName, suffix: &str) -> ObjectName {
 
 /// Strips `table`, the table `node` belongs to, from its column references,
 /// since SQLite places the table under another name or forbids any qualifier.
-pub(crate) fn unqualify_own_columns<V: VisitMut>(node: &mut V, table: &ObjectName) {
+pub(crate) fn unqualify_own_columns<V: WalkMut>(node: &mut V, table: &ObjectName) {
     let Some(table) = last_ident(table) else { return };
     let _ = walk_expressions_mut(node, |expr| {
         if let Expr::CompoundIdentifier(parts) = expr

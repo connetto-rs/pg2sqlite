@@ -15,14 +15,13 @@ use sql_traits::{
     traits::TableLike,
     utils::{
         identifier_resolution::identifiers_match,
-        walk::{walk, walk_expressions, walk_mut},
+        walk::{WalkMut, walk, walk_expressions, walk_mut},
     },
 };
 use sqlparser::ast::{
     BinaryOperator, ColumnDef, ColumnOption, Cte, Expr, GroupByExpr, Ident, InTarget, Join,
     JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, TableFactor, TableWithJoins, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions,
+    SetQuantifier, TableFactor, TableWithJoins, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
 #[cfg(not(feature = "std"))]
@@ -708,7 +707,7 @@ impl Substitution<'_> {
         self.columns.iter().position(|name| name.as_ref().is_some_and(|name| same(name, column)))
     }
 
-    fn apply<T: VisitMut>(&self, node: &mut T) {
+    fn apply<T: WalkMut>(&self, node: &mut T) {
         let ControlFlow::Continue(()) = walk_mut(node, &mut Replace { substitution: self });
     }
 }

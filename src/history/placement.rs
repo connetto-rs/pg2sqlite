@@ -10,12 +10,12 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, TableLike, ViewLike},
-    utils::walk::walk_statements_mut,
+    utils::walk::{Walk, walk_statements_mut},
 };
 use sqlparser::ast::{
     AlterTableOperation, ColumnOption, CreateTable, CreateTrigger, FromTable, Grant, GrantObjects,
     ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind, Revoke, SetExpr, Statement,
-    TableConstraint, TableFactor, TableObject, Visit,
+    TableConstraint, TableFactor, TableObject,
 };
 
 #[cfg(not(feature = "std"))]
@@ -1132,7 +1132,7 @@ fn unqualified_key(name: &str) -> HomeKey {
     HomeKey { main: false, name: key(name) }
 }
 
-fn relation_names<Node: Visit>(node: &Node) -> Vec<HomeKey> {
+fn relation_names<Node: Walk>(node: &Node) -> Vec<HomeKey> {
     relation_occurrences(node).iter().map(key_of).collect()
 }
 

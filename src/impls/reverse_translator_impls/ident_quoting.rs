@@ -30,8 +30,8 @@
 
 use core::{convert::Infallible, ops::ControlFlow};
 
-use sql_traits::utils::walk::walk_mut;
-use sqlparser::ast::{DoUpdate, Expr, Ident, ObjectName, Query, VisitMut, VisitorMut};
+use sql_traits::utils::walk::{WalkMut, walk_mut};
+use sqlparser::ast::{DoUpdate, Expr, Ident, ObjectName, Query, VisitorMut};
 
 use crate::errors::Error;
 #[cfg(not(feature = "std"))]
@@ -66,7 +66,7 @@ impl VisitorMut for IdentQuoteNormalizer {
 /// # Errors
 ///
 /// Refuses an empty delimited identifier.
-pub(crate) fn normalize_identifier_quotes<N: VisitMut>(node: &mut N) -> Result<(), Error> {
+pub(crate) fn normalize_identifier_quotes<N: WalkMut>(node: &mut N) -> Result<(), Error> {
     match walk_mut(node, &mut IdentQuoteNormalizer) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),

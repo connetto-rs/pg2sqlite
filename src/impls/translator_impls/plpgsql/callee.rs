@@ -14,7 +14,7 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{FunctionLike, RoleLike},
-    utils::walk::{walk_expressions, walk_expressions_mut, walk_relations},
+    utils::walk::{Walk, walk_expressions, walk_expressions_mut, walk_relations},
 };
 use sqlparser::{
     ast::{
@@ -657,7 +657,7 @@ fn returned_value(callee: &BodyScope, as_other_owner: bool) -> BoundValue {
 }
 
 /// The name of the first PL/pgSQL helper `node` calls.
-fn first_helper_call<N: sqlparser::ast::Visit>(
+fn first_helper_call<N: Walk>(
     node: &N,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
@@ -678,7 +678,7 @@ fn first_helper_call<N: sqlparser::ast::Visit>(
 
 /// Refuses a PL/pgSQL helper `node` calls where PostgreSQL may skip the
 /// call or run it once per row.
-pub(super) fn refuse_skippable_calls<N: sqlparser::ast::Visit>(
+pub(super) fn refuse_skippable_calls<N: Walk>(
     node: &N,
     schema: &ParserDB,
     options: &TranslationContext<'_>,

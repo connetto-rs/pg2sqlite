@@ -2,8 +2,8 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::utils::walk::walk;
-use sqlparser::ast::{Ident, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor};
+use sql_traits::utils::walk::{Walk, walk};
+use sqlparser::ast::{Ident, ObjectName, Query, SetExpr, Statement, TableFactor, Visitor};
 
 use crate::impls::{
     object_name::{last_ident, last_ident_value_or_display},
@@ -14,7 +14,7 @@ use crate::no_std::prelude::*;
 
 /// Physical relation names in first-occurrence order, ASCII-folded for SQLite.
 #[must_use]
-pub(crate) fn relation_names<V: Visit>(node: &V) -> Vec<String> {
+pub(crate) fn relation_names<V: Walk>(node: &V) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for occurrence in relation_occurrences(node) {
         let name = last_ident_value_or_display(&occurrence).to_ascii_lowercase();
@@ -28,7 +28,7 @@ pub(crate) fn relation_names<V: Visit>(node: &V) -> Vec<String> {
 /// Every name that denotes stored relations rather than a common-table
 /// expression, in source order and with repeats.
 #[must_use]
-pub(crate) fn relation_occurrences<V: Visit>(node: &V) -> Vec<ObjectName> {
+pub(crate) fn relation_occurrences<V: Walk>(node: &V) -> Vec<ObjectName> {
     let mut collector = RelationCollector {
         occurrences: Vec::new(),
         scopes: RelationScopes::default(),

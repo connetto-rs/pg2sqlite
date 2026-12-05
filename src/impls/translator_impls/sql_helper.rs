@@ -41,7 +41,7 @@ use sql_traits::{
     utils::{
         identifier_resolution::identifiers_match,
         walk::{
-            walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations,
+            Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations,
             walk_relations_mut,
         },
     },
@@ -53,7 +53,7 @@ use sqlparser::{
         FunctionReturnType, FunctionSecurity, GroupByExpr, Ident, JoinConstraint, JoinOperator,
         ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
         SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
-        TableWithJoins, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut, With,
+        TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut, With,
         helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
@@ -739,7 +739,7 @@ impl<'s> Inliner<'s, '_> {
     /// to the value it has when a statement is planned and keep it while the
     /// session changes. The arguments bound later are the caller's and stay
     /// out of the test.
-    fn check_immutable<N: Visit>(&self, helper: &CreateFunction, body: &N) -> Result<(), Error> {
+    fn check_immutable<N: Walk>(&self, helper: &CreateFunction, body: &N) -> Result<(), Error> {
         if session_reads(body).is_empty() {
             return Ok(());
         }
@@ -983,7 +983,7 @@ impl<'s> Inliner<'s, '_> {
     /// `search_path` resolves to a declared function, so that expanding it
     /// reaches what PostgreSQL reaches. A call resolving to a builtin, or to
     /// nothing the schema holds, stays as written.
-    fn qualify_calls<N: VisitMut>(
+    fn qualify_calls<N: WalkMut>(
         &self,
         name: &ObjectName,
         helper: &CreateFunction,
@@ -1817,7 +1817,7 @@ fn wildcard_qualifiers(
 }
 
 /// Whether `node` reads a column of `relation`, the arguments of a call.
-fn reads_arguments<N: Visit>(node: &N, relation: &Ident) -> bool {
+fn reads_arguments<N: Walk>(node: &N, relation: &Ident) -> bool {
     walk_expressions(node, |expr| {
         match expr {
             Expr::CompoundIdentifier(parts) if parts.first() == Some(relation) => {
@@ -2099,7 +2099,7 @@ fn statement_query(
 }
 
 /// Whether `node` names a table, a view or any other relation.
-fn names_relation<N: sqlparser::ast::Visit>(node: &N) -> bool {
+fn names_relation<N: Walk>(node: &N) -> bool {
     walk_relations(node, |_| ControlFlow::Break(())).is_break()
 }
 
@@ -2316,7 +2316,7 @@ fn plain_cast_type(expr: &Expr) -> Option<&DataType> {
 }
 
 /// What `body` reads of the session.
-fn session_reads<N: Visit>(body: &N) -> Vec<SessionRead> {
+fn session_reads<N: Walk>(body: &N) -> Vec<SessionRead> {
     let mut reads = Vec::new();
     let _: ControlFlow<()> = walk_expressions(body, |expr| {
         if let Some(read) = session_variable::session_read(expr) {
@@ -2332,7 +2332,7 @@ fn session_reads<N: Visit>(body: &N) -> Vec<SessionRead> {
 /// whose body it is expanded into, sets for its own duration, and the role
 /// when one of them is `SECURITY DEFINER` or sets the role, or when the call
 /// sits in a body running as `running_as`.
-fn check_session_reads<'f, N: Visit>(
+fn check_session_reads<'f, N: Walk>(
     name: &ObjectName,
     enclosing: impl Iterator<Item = &'f CreateFunction>,
     running_as: Option<&str>,
@@ -2610,7 +2610,7 @@ impl<'f> Arguments<'f> {
     /// Refuses an argument `node` reads other than exactly once that is
     /// neither a column nor a literal and may answer differently on a second
     /// evaluation, since PostgreSQL evaluates each argument once.
-    pub(crate) fn bind<N: VisitMut>(
+    pub(crate) fn bind<N: WalkMut>(
         &self,
         name: &ObjectName,
         node: &mut N,
@@ -2697,7 +2697,7 @@ impl Parameters {
     /// # Errors
     ///
     /// Propagates the first error `named` answers.
-    pub(crate) fn resolve<N: Visit>(
+    pub(crate) fn resolve<N: Walk>(
         node: &N,
         count: usize,
         mut named: impl FnMut(&Expr) -> Result<Option<usize>, Error>,

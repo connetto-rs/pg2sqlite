@@ -21,13 +21,13 @@ use sql_traits::{
         QueryOutput, TargetName, View, WrittenRelation,
     },
     traits::{ColumnLike, DatabaseLike, TableLike, ViewLike},
-    utils::walk::{walk, walk_mut},
+    utils::walk::{Walk, WalkMut, walk, walk_mut},
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, CaseWhen, ConflictTarget, Delete, Expr,
     FromTable, Ident, Insert, ObjectName, ObjectNamePart, OnConflictAction, OnInsert, Query,
-    Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableObject, Update, Visit,
-    VisitMut, Visitor, VisitorMut, helpers::attached_token::AttachedToken,
+    Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableObject, Update, Visitor,
+    VisitorMut, helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -1022,7 +1022,7 @@ fn address<T>(node: &T) -> usize {
 
 /// The replacement `choose` gives each expression of `node`, by the position
 /// a post-order walk reaches it at, which [`replace`] walks alike.
-fn decide<N: Visit + ?Sized>(
+fn decide<N: Walk + ?Sized>(
     node: &N,
     mut choose: impl FnMut(&Expr) -> Result<Option<Expr>, Error>,
 ) -> Result<Vec<(usize, Expr)>, Error> {
@@ -1053,7 +1053,7 @@ fn decide<N: Visit + ?Sized>(
 }
 
 /// Puts each replacement [`decide`] chose in place.
-fn replace<N: VisitMut + ?Sized>(node: &mut N, replacements: Vec<(usize, Expr)>) {
+fn replace<N: WalkMut + ?Sized>(node: &mut N, replacements: Vec<(usize, Expr)>) {
     struct Replacements {
         position: usize,
         pending: core::iter::Peekable<alloc::vec::IntoIter<(usize, Expr)>>,
