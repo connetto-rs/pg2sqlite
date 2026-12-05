@@ -2,8 +2,12 @@
 
 use pg2sqlite::{
     errors::Error as PgError,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
+    manifest::TranslationManifest,
+    prelude::{HelperFunction, Pg2Sqlite, Pg2SqliteOptions},
+    script::Script,
 };
+use sql_traits::prelude::ParserDB;
+use sqlparser::ast::Statement;
 
 use crate::{
     request::declaring_role,
@@ -12,7 +16,15 @@ use crate::{
 
 pub struct TranslationOutput {
     pub sqlite_sql: String,
+    /// The SQL functions every connection registers before running the script.
+    pub functions: Vec<HelperFunction>,
     pub stats: TranslationStats,
+    pub manifest: Result<TranslationManifest, TranslationError>,
+    /// The schema the PostgreSQL declares, which the diagrams draw.
+    pub postgres_schema: Result<ParserDB, PgError>,
+    /// The statements of the script, which the diagrams read the SQLite schema
+    /// from.
+    pub statements: Vec<Statement>,
 }
 
 /// `elapsed_ms_fn` is injected so the browser can pass
@@ -24,17 +36,21 @@ pub fn translate(
     mut elapsed_ms_fn: impl FnMut() -> f64,
 ) -> Result<TranslationOutput, TranslationError> {
     let start = elapsed_ms_fn();
-    let stmts = Pg2Sqlite::default()
-        .sql(&declaring_role(pg_sql))
-        .and_then(|t| t.translate(options).map(pg2sqlite::script::Script::into_vec))
-        .map_err(classify_error)?;
+    let translator = Pg2Sqlite::default().sql(&declaring_role(pg_sql)).map_err(classify_error)?;
+    let mut script = translator.translate(options).map_err(classify_error)?;
 
     let elapsed_ms = elapsed_ms_fn() - start;
-    let sqlite_sql = stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join(";\n");
+    let functions = std::mem::take(&mut script.functions);
+    let statements = script.into_vec();
+    let sqlite_sql = statements.iter().map(ToString::to_string).collect::<Vec<_>>().join(";\n");
 
     Ok(TranslationOutput {
         sqlite_sql,
-        stats: TranslationStats { statement_count: stmts.len(), elapsed_ms },
+        functions,
+        stats: TranslationStats { statement_count: statements.len(), elapsed_ms },
+        manifest: translator.translation_manifest(options).map_err(classify_error),
+        postgres_schema: translator.build_schema(),
+        statements,
     })
 }
 
@@ -88,4 +104,20 @@ fn classify_error(err: PgError) -> TranslationError {
     };
 
     TranslationError { category, message: err.to_string() }
+}
+
+/// `pg_sql` translated under `options`, beside the translator holding it.
+pub fn translate_example(
+    pg_sql: &str,
+    options: &Pg2SqliteOptions,
+) -> Result<(Pg2Sqlite, Script), TranslationError> {
+    let translator = Pg2Sqlite::default().sql(&declaring_role(pg_sql)).map_err(classify_error)?;
+    let script = translator.translate(options).map_err(classify_error)?;
+    Ok((translator, script))
+}
+
+/// The statements of `script` initializing a fresh database, pretty printed,
+/// leaving out the connection setup every translation repeats.
+pub fn initialization(script: &Script) -> String {
+    script.files.iter().map(|statement| format!("{statement:#};")).collect::<Vec<_>>().join("\n\n")
 }

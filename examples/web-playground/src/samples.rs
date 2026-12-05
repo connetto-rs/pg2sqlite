@@ -1,29 +1,15 @@
-//! Curated sample schemas surfaced in the Step 1 dropdown.
+//! The query chips of the examples that carry them.
 
 use crate::{
     sample_sql::{CONSTRAINTS_SQL, FTS5_SQL, PGVECTOR_SQL, POSTGIS_SQL, RLS_SQL, SIMPLE_SQL},
-    state::{QueryDialect, SessionVarEntry, WebOptions},
+    state::QueryDialect,
 };
 
-/// A picker entry.
+/// The query chips of one example, keyed by its PostgreSQL.
 pub struct Sample {
-    pub name: &'static str,
-    /// An enum so renaming a badge cannot silently drop its icon.
-    pub icon: SampleIcon,
     pub sql: &'static str,
-    pub apply_options: fn(&mut WebOptions),
     pub queries: &'static [SampleQuery],
     pub reverse_queries: &'static [ReverseSampleQuery],
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SampleIcon {
-    Table,
-    FullText,
-    Vector,
-    Geometry,
-    Policy,
-    Constraint,
 }
 
 pub struct SampleQuery {
@@ -52,14 +38,6 @@ pub struct ReverseSampleQuery {
 pub enum SampleQueryKind {
     Positive,
     Negative,
-}
-
-/// Looks up by name because deriving `PartialEq` on a struct with an `fn` field
-/// trips `unpredictable_function_pointer_comparisons`. Names are unique within
-/// `SAMPLES`.
-#[must_use]
-pub fn find_sample(name: &str) -> Option<&'static Sample> {
-    SAMPLES.iter().find(|s| s.name == name)
 }
 
 /// Looks up by exact source SQL to decide whether to render canned-query chips.
@@ -241,7 +219,8 @@ const PGVECTOR_REVERSE_QUERIES: &[ReverseSampleQuery] = &[
 ];
 
 const RLS_REVERSE_QUERIES: &[ReverseSampleQuery] = &[
-    // Negative chip: the reverse translator rejects `_rls`-suffixed backing-table names.
+    // Negative chip: the reverse translator rejects `_rls`-suffixed
+    // backing-table names.
     ReverseSampleQuery {
         label: "Backing-table access (rejected by reverse)",
         sql: "SELECT id, owner_id, title FROM documents_rls",
@@ -250,78 +229,16 @@ const RLS_REVERSE_QUERIES: &[ReverseSampleQuery] = &[
     },
 ];
 
-/// All samples, in dropdown order. Each `name` pairs the PG construct with the
-/// SQLite construct.
-pub const SAMPLES: &[Sample] = &[
+/// The examples that carry query chips.
+const SAMPLES: &[Sample] = &[
+    Sample { sql: SIMPLE_SQL, queries: SIMPLE_QUERIES, reverse_queries: SIMPLE_REVERSE_QUERIES },
+    Sample { sql: FTS5_SQL, queries: FTS5_QUERIES, reverse_queries: &[] },
     Sample {
-        name: "SERIAL → INTEGER",
-        icon: SampleIcon::Table,
-        sql: SIMPLE_SQL,
-        apply_options: simple_options,
-        queries: SIMPLE_QUERIES,
-        reverse_queries: SIMPLE_REVERSE_QUERIES,
-    },
-    Sample {
-        name: "GIN → FTS5",
-        icon: SampleIcon::FullText,
-        sql: FTS5_SQL,
-        apply_options: simple_options,
-        queries: FTS5_QUERIES,
-        reverse_queries: &[],
-    },
-    Sample {
-        name: "pgvector → sqlite-vec",
-        icon: SampleIcon::Vector,
         sql: PGVECTOR_SQL,
-        apply_options: simple_options,
         queries: PGVECTOR_QUERIES,
         reverse_queries: PGVECTOR_REVERSE_QUERIES,
     },
-    Sample {
-        name: "PostGIS → SQLiteGIS",
-        icon: SampleIcon::Geometry,
-        sql: POSTGIS_SQL,
-        apply_options: postgis_options,
-        queries: POSTGIS_QUERIES,
-        reverse_queries: &[],
-    },
-    Sample {
-        name: "RLS → INSTEAD OF",
-        icon: SampleIcon::Policy,
-        sql: RLS_SQL,
-        apply_options: rls_options,
-        queries: RLS_QUERIES,
-        reverse_queries: RLS_REVERSE_QUERIES,
-    },
-    Sample {
-        name: "NUMERIC → REAL",
-        icon: SampleIcon::Constraint,
-        sql: CONSTRAINTS_SQL,
-        apply_options: simple_options,
-        queries: CONSTRAINTS_QUERIES,
-        reverse_queries: &[],
-    },
+    Sample { sql: POSTGIS_SQL, queries: POSTGIS_QUERIES, reverse_queries: &[] },
+    Sample { sql: RLS_SQL, queries: RLS_QUERIES, reverse_queries: RLS_REVERSE_QUERIES },
+    Sample { sql: CONSTRAINTS_SQL, queries: CONSTRAINTS_QUERIES, reverse_queries: &[] },
 ];
-
-fn simple_options(opts: &mut WebOptions) {
-    *opts = WebOptions::default();
-}
-
-fn postgis_options(opts: &mut WebOptions) {
-    *opts = WebOptions::default();
-}
-
-fn rls_options(opts: &mut WebOptions) {
-    // Maps `current_setting('app.user_id')` to a SQLite UDF call
-    // `current_app_user()`; the type is the one the sample's policies cast
-    // it to.
-    *opts = WebOptions {
-        rls_audit_table_name: "rls_violations".to_string(),
-        session_variables: vec![SessionVarEntry {
-            setting: "app.user_id".to_string(),
-            pg_type: "integer".to_string(),
-            function: "current_app_user".to_string(),
-        }],
-        ..WebOptions::default()
-    };
-}

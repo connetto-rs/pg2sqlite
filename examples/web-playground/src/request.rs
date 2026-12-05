@@ -3,7 +3,9 @@
 
 use std::borrow::Cow;
 
-use pg2sqlite::prelude::Pg2Sqlite;
+use pg2sqlite::prelude::{
+    CaseFoldFunctions, JsonbFunctions, Pg2Sqlite, Pg2SqliteOptions, RegexFunctions,
+};
 use sql_traits::{
     errors::DeploymentError,
     structs::{Deployment, SessionSetting},
@@ -52,4 +54,27 @@ pub fn declaring_role(pg_sql: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(format!("{pg_sql}\n;CREATE ROLE {PLAYGROUND_ROLE};"))
     }
+}
+
+/// The `jsonb` functions and collation the playground's replica registers.
+pub fn jsonb_functions() -> JsonbFunctions {
+    JsonbFunctions::new("pg_jsonb", "pg_jsonb_text", "pg_jsonb")
+}
+
+/// The case folding functions the playground's replica registers.
+pub fn case_fold_functions() -> CaseFoldFunctions {
+    CaseFoldFunctions::new("pg_lower", "pg_upper")
+}
+
+/// The regular expression function the playground's replica registers.
+pub fn regex_functions() -> RegexFunctions {
+    RegexFunctions::new("pg_regex_match")
+}
+
+/// `options` naming every function the playground's replica registers.
+pub fn with_replica_functions(options: Pg2SqliteOptions) -> Pg2SqliteOptions {
+    options
+        .with_jsonb_functions(jsonb_functions())
+        .with_case_fold_functions(case_fold_functions())
+        .with_regex_functions(regex_functions())
 }

@@ -26,8 +26,7 @@ pub fn SqlEditor(value: String, aria_label: String, oninput: EventHandler<String
     }
 }
 
-/// Read-only SQL viewer. `dioxus_code_editor` 0.1 has no read-only flag, so
-/// `oninput` is dropped.
+/// Read-only SQL viewer.
 #[component]
 pub fn SqlViewer(value: String, aria_label: String) -> Element {
     rsx! {
@@ -38,7 +37,8 @@ pub fn SqlViewer(value: String, aria_label: String) -> Element {
             line_numbers: true,
             spellcheck: false,
             aria_label: aria_label,
-            class: "editor editor-readonly".to_string(),
+            read_only: true,
+            class: "editor".to_string(),
             oninput: move |_| {},
         }
     }

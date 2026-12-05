@@ -11,6 +11,9 @@ use diesel::{
     sql_types::BigInt,
     sqlite::{SqliteConnection, SqliteFunctionBehavior},
 };
+use pg2sqlite::prelude::HelperFunction;
+
+use crate::request;
 
 /// Stand-in for every session-variable UDF (e.g. `current_app_user()`). Matches
 /// seed row `owner_id = 42` so RLS policies produce visible output. Must be
@@ -48,20 +51,70 @@ fn ensure_auto_extensions() {
     });
 }
 
-/// Open a fresh in-memory connection. `session_var_funcs` lists the UDF names
+/// Why a fresh in-memory connection cannot be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(transparent)]
+    Connect(#[from] diesel::ConnectionError),
+    #[error("could not register session-variable UDF '{name}': {source}")]
+    SessionFunction {
+        name: String,
+        #[source]
+        source: diesel::result::Error,
+    },
+    #[error("could not register the replica functions: {0}")]
+    ReplicaFunctions(#[source] diesel::result::Error),
+    #[error("could not register the SQL function '{name}': {source}")]
+    Helper {
+        name: String,
+        #[source]
+        source: diesel::result::Error,
+    },
+}
+
+/// Opens a fresh in-memory connection. `session_var_funcs` lists the UDF names
 /// pg2sqlite emits for `current_setting`/`current_user` references. Each gets a
-/// no-arg stub returning `SESSION_VAR_VALUE`.
-pub fn reopen(session_var_funcs: &[String]) -> Result<(), String> {
+/// no-arg stub returning `SESSION_VAR_VALUE`. With `replica_functions` it
+/// registers the `jsonb`, case folding and regex functions of
+/// [`request::with_replica_functions`], and then every SQL function in
+/// `helpers`.
+pub fn open(
+    session_var_funcs: &[String],
+    replica_functions: bool,
+    helpers: &[HelperFunction],
+) -> Result<SqliteConnection, OpenError> {
     ensure_auto_extensions();
-    let mut conn = SqliteConnection::establish(":memory:").map_err(|e| e.to_string())?;
+    let mut conn = SqliteConnection::establish(":memory:")?;
     for name in session_var_funcs {
         conn.register_noarg_sql_function::<BigInt, _, _>(
             name,
             SqliteFunctionBehavior::DETERMINISTIC,
             || SESSION_VAR_VALUE,
         )
-        .map_err(|e| format!("could not register session-variable UDF '{name}': {e}"))?;
+        .map_err(|source| OpenError::SessionFunction { name: name.clone(), source })?;
     }
+    if replica_functions {
+        request::jsonb_functions()
+            .register(&mut conn)
+            .and_then(|()| request::case_fold_functions().register(&mut conn))
+            .and_then(|()| request::regex_functions().register(&mut conn))
+            .map_err(OpenError::ReplicaFunctions)?;
+    }
+    for helper in helpers {
+        helper
+            .register(&mut conn)
+            .map_err(|source| OpenError::Helper { name: helper.name.clone(), source })?;
+    }
+    Ok(conn)
+}
+
+/// Replaces the page's connection with one [`open`] returns.
+pub fn reopen(
+    session_var_funcs: &[String],
+    replica_functions: bool,
+    helpers: &[HelperFunction],
+) -> Result<(), String> {
+    let conn = open(session_var_funcs, replica_functions, helpers).map_err(|e| e.to_string())?;
     CONN.with(|cell| *cell.borrow_mut() = Some(conn));
     Ok(())
 }
