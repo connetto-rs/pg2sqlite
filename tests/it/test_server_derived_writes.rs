@@ -218,13 +218,17 @@ struct Replica {
 
 impl Replica {
     fn new(pg: &str, options: &Pg2SqliteOptions) -> Self {
+        Self::on(establish_connection(), pg, options)
+    }
+
+    /// A replica of `pg` translated under `options` on `connection`.
+    fn on(mut connection: SqliteConnection, pg: &str, options: &Pg2SqliteOptions) -> Self {
         let mut script = Pg2Sqlite::default()
             .sql(pg)
             .expect("fixture parses")
             .translate_to_sql(options)
             .expect("fixture translates");
         let before_commit = core::mem::take(&mut script.before_commit);
-        let mut connection = establish_connection();
         script.register_functions(&mut connection).expect("register helper functions");
         let depth = Arc::new(AtomicI32::new(0));
         let counted = Arc::clone(&depth);
@@ -859,9 +863,9 @@ impl Replica {
     }
 }
 
-#[test]
-fn a_cascade_into_a_generated_key_column_reaches_the_row_its_before_trigger_completes() {
-    let mut replica = Replica::new(ARCHIVE, &replica_options());
+/// Archives node 1 of the archive fixture and its descendants 2 and 3, and
+/// answers the archive columns of each node.
+fn archive_three_generations(replica: &mut Replica) -> Vec<(i32, bool, bool, bool)> {
     replica
         .commit(|connection| {
             diesel::insert_into(nodes::table)
@@ -882,11 +886,38 @@ fn a_cascade_into_a_generated_key_column_reaches_the_row_its_before_trigger_comp
                 .map(drop)
         })
         .expect("PostgreSQL archives a node with children");
-    let archived: Vec<(i32, bool, bool, bool)> = nodes::table
+    nodes::table
         .select((nodes::id, nodes::parent_archived, nodes::inherits_archive, nodes::archived))
         .order(nodes::id)
         .load(&mut replica.connection)
-        .expect("nodes");
-    assert_eq!(archived, [(1, false, false, true), (2, true, true, true), (3, true, true, true)]);
+        .expect("nodes")
+}
+
+const ARCHIVED: [(i32, bool, bool, bool); 3] =
+    [(1, false, false, true), (2, true, true, true), (3, true, true, true)];
+
+#[test]
+fn a_cascade_into_a_generated_key_column_reaches_the_row_its_before_trigger_completes() {
+    let mut replica = Replica::new(ARCHIVE, &replica_options());
+    assert_eq!(archive_three_generations(&mut replica), ARCHIVED);
     assert_eq!(replica.depth.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_connection_running_only_the_script_cascades_through_a_merged_trigger_frame() {
+    let audited = format!(
+        "{ARCHIVE}
+CREATE TABLE audit (id INTEGER PRIMARY KEY GENERATED ALWAYS AS IDENTITY, node INT NOT NULL);
+CREATE FUNCTION record_audit() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO audit (node) VALUES (NEW.id);
+  RETURN NULL;
+END
+$$;
+CREATE TRIGGER nodes_audit AFTER UPDATE ON nodes FOR EACH ROW EXECUTE FUNCTION record_audit();
+"
+    );
+    let connection = SqliteConnection::establish(":memory:").expect("open the replica");
+    let mut replica = Replica::on(connection, &audited, &replica_options());
+    assert_eq!(archive_three_generations(&mut replica), ARCHIVED);
 }

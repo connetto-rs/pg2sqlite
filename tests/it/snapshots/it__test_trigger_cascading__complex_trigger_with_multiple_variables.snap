@@ -3,6 +3,7 @@ source: tests/it/test_trigger_cascading.rs
 expression: translated_sql
 ---
 PRAGMA case_sensitive_like = 1
+PRAGMA recursive_triggers = 1
 CREATE TABLE IF NOT EXISTS pg2sqlite_definer_frames (id INTEGER PRIMARY KEY, owner TEXT NOT NULL CHECK (owner <> '' AND length(owner) <= 63)) STRICT, WITHOUT ROWID
 CREATE TABLE IF NOT EXISTS pg2sqlite_body_values (frame INTEGER, iteration_site INTEGER NOT NULL, iteration INTEGER NOT NULL, slot INTEGER, value, PRIMARY KEY (frame, iteration_site, iteration, slot))
 CREATE TABLE products (id BLOB PRIMARY KEY CHECK (length(id) = 16) NOT NULL, name TEXT NOT NULL, price REAL NOT NULL, initial_stock INTEGER NOT NULL DEFAULT 0 CHECK (initial_stock BETWEEN -2147483648 AND 2147483647)) STRICT

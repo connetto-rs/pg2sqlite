@@ -72,9 +72,12 @@ pub type HelperFunction<S = Statement> = pg2sqlite_runtime::HelperFunction<S>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script<S = Statement> {
     /// Connection pragmas, `PRAGMA case_sensitive_like = 1` whenever the
-    /// script is not empty, so `LIKE` matches case as PostgreSQL does, and
+    /// script is not empty, so `LIKE` matches case as PostgreSQL does,
     /// `PRAGMA foreign_keys = 1` when a table declares a foreign key, since
-    /// SQLite enforces one only under that pragma.
+    /// SQLite enforces one only under that pragma, and `PRAGMA
+    /// recursive_triggers = 1` when the script creates a trigger, since
+    /// SQLite fires a trigger for the rows its own body writes only under
+    /// that pragma.
     pub setup: Vec<S>,
     /// The source-ordered initialization of the newly created database files,
     /// with a prevalidated selection per newly created file.
