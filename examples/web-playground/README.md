@@ -1,6 +1,6 @@
 # pg2sqlite live demo and project site
 
-A Dioxus + sqlite-wasm-rs web app that runs entirely in the browser. Paste PostgreSQL DDL on the left, see the SQLite translation on the right (updates 700 ms after you stop typing), execute it against an in-memory SQLite, and run queries against the populated schema in either PG or SQLite dialect.
+A Dioxus + sqlite-wasm-rs web app that runs entirely in the browser. Paste PostgreSQL DDL on the left, see the SQLite translation on the right (updates 700 ms after you stop typing), execute it against an in-memory SQLite, and run queries against the populated schema in either PG or SQLite dialect. The strategies page at `#/strategies` sets each translation strategy's PostgreSQL beside the SQLite it becomes.
 
 ## Run it
 

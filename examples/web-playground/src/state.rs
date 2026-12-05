@@ -2,16 +2,24 @@
 //!
 //! Per-signal so Dioxus's reactivity tracks each piece independently:
 //! the SQLite output pane shouldn't invalidate when the user toggles
-//! a checkbox in the Advanced options, and vice versa.
+//! a setting, and vice versa.
+
+use std::rc::Rc;
 
 use dioxus::prelude::*;
-use pg2sqlite::prelude::{
-    ArrayRepresentation, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
+use pg2sqlite::{
+    manifest::TranslationManifest,
+    prelude::{ArrayRepresentation, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation},
 };
 use sql_traits::structs::{SessionSetting, SettingValue};
 use sqlparser::{ast::DataType, dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::{request, runner::QueryOutcome, samples::SAMPLES};
+use crate::{
+    diagram::Sources,
+    request,
+    runner::QueryOutcome,
+    strategies::{Preset, STRATEGIES},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCategory {
@@ -80,6 +88,12 @@ pub struct WebOptions {
     /// The server's `TimeZone`, which a `timestamptz` read and a temporal
     /// default answer from.
     pub time_zone: String,
+    /// The role whose grants decide what reaches the replica. Empty
+    /// translates without one.
+    pub acting_role: String,
+    /// Whether the replica registers the `jsonb`, case folding and regex
+    /// functions, which the translation then calls.
+    pub replica_functions: bool,
 }
 
 impl Default for WebOptions {
@@ -92,13 +106,41 @@ impl Default for WebOptions {
             rls_audit_table_name: String::new(),
             session_variables: Vec::new(),
             time_zone: request::DEFAULT_TIME_ZONE.to_string(),
+            acting_role: String::new(),
+            replica_functions: true,
         }
     }
 }
 
 impl WebOptions {
+    /// The settings an example translates under.
+    pub fn for_preset(preset: Preset) -> Self {
+        match preset {
+            Preset::Default => Self::default(),
+            // `current_setting('app.user_id')` reads `current_app_user()`,
+            // typed as the example's policies cast it.
+            Preset::SessionUser => {
+                Self {
+                    rls_audit_table_name: "rls_violations".to_string(),
+                    session_variables: vec![SessionVarEntry {
+                        setting: "app.user_id".to_string(),
+                        pg_type: "integer".to_string(),
+                        function: "current_app_user".to_string(),
+                    }],
+                    ..Self::default()
+                }
+            }
+            Preset::ActingRole => {
+                Self { acting_role: request::PLAYGROUND_ROLE.to_string(), ..Self::default() }
+            }
+        }
+    }
+
     pub fn to_options(&self) -> Pg2SqliteOptions {
         let mut opts = Pg2SqliteOptions::default().with_sqlitegis_enabled();
+        if self.replica_functions {
+            opts = request::with_replica_functions(opts);
+        }
         if let Some(rep) = self.uuid_representation {
             opts = opts.with_uuid_representation(rep);
         }
@@ -138,6 +180,10 @@ impl WebOptions {
         // needing it is refused and the options panel names the zone.
         let (deployment, _) = request::deployment(&self.time_zone, settings);
         opts = opts.with_deployment(deployment);
+        let acting_role = self.acting_role.trim();
+        if !acting_role.is_empty() {
+            opts = opts.with_acting_role(acting_role);
+        }
         for (setting, function) in functions {
             opts = opts.with_session_variable(SessionVariableMapping::new(setting, function));
         }
@@ -171,15 +217,13 @@ pub struct QueryDisplay {
     pub outcome: QueryOutcome,
 }
 
-pub type ReverseOutcome = Result<String, TranslationError>;
-
 #[derive(Clone, Copy)]
 pub struct AppState {
     pub pg_input: Signal<String>,
     /// Kept alongside `pg_input` so the pane can reorder and remove files,
     /// rebuilding `pg_input` from this list.
     pub input_files: Signal<Vec<(String, String)>>,
-    /// Bumped after a discrete edit (sample badge, file operation) so the
+    /// Bumped after a discrete edit (sample pill, file operation) so the
     /// auto-translate watcher skips its typing debounce.
     pub translate_now: Signal<u32>,
     pub sqlite_output: Signal<Option<String>>,
@@ -187,21 +231,23 @@ pub struct AppState {
     pub apply_error: Signal<Option<String>>,
     pub apply_ok: Signal<bool>,
     pub stats: Signal<Option<TranslationStats>>,
+    pub manifest: Signal<Option<Result<TranslationManifest, TranslationError>>>,
+    /// What the diagrams draw, read once the in-page SQLite applied the
+    /// translation.
+    pub diagram_sources: Signal<Option<Rc<Sources>>>,
     pub options: Signal<WebOptions>,
     pub query_input: Signal<String>,
     pub query_dialect: Signal<QueryDialect>,
     pub query_result: Signal<Option<QueryDisplay>>,
     pub reverse_input: Signal<String>,
-    pub reverse_output: Signal<Option<ReverseOutcome>>,
 }
 
 impl AppState {
-    /// Construct initial state. Seeded with the first sample so a first visitor
-    /// lands on a real translation.
+    /// Construct initial state. Seeded with the first example so a first
+    /// visitor lands on a real translation.
     pub fn new() -> Self {
-        let seed = &SAMPLES[0];
-        let mut options = WebOptions::default();
-        (seed.apply_options)(&mut options);
+        let seed = &STRATEGIES[0];
+        let options = WebOptions::for_preset(seed.preset);
         Self {
             pg_input: Signal::new(seed.sql.to_string()),
             input_files: Signal::new(Vec::new()),
@@ -211,13 +257,26 @@ impl AppState {
             apply_error: Signal::new(None),
             apply_ok: Signal::new(false),
             stats: Signal::new(None),
+            manifest: Signal::new(None),
+            diagram_sources: Signal::new(None),
             options: Signal::new(options),
             query_input: Signal::new(String::new()),
             query_dialect: Signal::new(QueryDialect::default()),
             query_result: Signal::new(None),
             reverse_input: Signal::new(String::new()),
-            reverse_output: Signal::new(None),
         }
+    }
+
+    /// Loads an example and the settings it translates under into the editor.
+    pub fn load_example(&self, sql: &str, preset: Preset) {
+        let (mut options, mut pg_input, mut input_files) =
+            (self.options, self.pg_input, self.input_files);
+        // Options before input, so the auto-translate watcher sees both.
+        options.set(WebOptions::for_preset(preset));
+        pg_input.set(sql.to_string());
+        // The editor no longer holds the uploaded migrations.
+        input_files.set(Vec::new());
+        self.request_immediate_translation();
     }
 
     /// Call after setting `pg_input` from a discrete action rather than typing.

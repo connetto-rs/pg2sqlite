@@ -2,7 +2,6 @@
 //! load it by path without pulling in the wasm-only playground.
 
 pub const SIMPLE_SQL: &str = "\
--- A minimal PostgreSQL schema. Translates without any extra options.
 CREATE TABLE users (
     id SERIAL PRIMARY KEY,
     name TEXT NOT NULL,
@@ -13,8 +12,6 @@ INSERT INTO users (name) VALUES ('alice'), ('bob'), ('carol');
 ";
 
 pub const FTS5_SQL: &str = "\
--- PostgreSQL full-text search via GIN over a tsvector expression
--- becomes a SQLite FTS5 virtual table with sync triggers.
 CREATE TABLE docs (
     id INTEGER PRIMARY KEY,
     body TEXT
@@ -29,9 +26,6 @@ INSERT INTO docs (id, body) VALUES
 ";
 
 pub const PGVECTOR_SQL: &str = "\
--- pgvector columns and distance operators map to sqlite-vec.
--- Note: the playground does not load sqlite-vec at runtime (yet),
--- so queries using vec_distance_* will translate but fail to execute.
 CREATE EXTENSION vector;
 
 CREATE TABLE items (
@@ -46,8 +40,6 @@ INSERT INTO items (id, embedding) VALUES
 ";
 
 pub const POSTGIS_SQL: &str = "\
--- PostGIS geometry columns become BLOBs; GiST indexes become
--- `SELECT CreateSpatialIndex(...)`. Requires SQLiteGIS at runtime.
 CREATE TABLE places (
     id INTEGER PRIMARY KEY,
     name TEXT,
@@ -63,21 +55,6 @@ INSERT INTO places (id, name, geom) VALUES
 ";
 
 pub const RLS_SQL: &str = "\
--- Row-Level Security: PostgreSQL `CREATE POLICY` translates to a
--- renamed backing table + a filtered view + INSTEAD OF triggers.
--- The session-variable mapping below is auto-configured when this
--- sample is picked, and the playground registers a no-arg SQLite
--- UDF `current_app_user()` that returns 42 so the policies have a
--- concrete principal to evaluate against.
---
--- Only rows owned by user 42 are seeded here, since any insert with
--- a different `owner_id` would fail the WITH CHECK policy at apply
--- time (just like in real Postgres with RLS enabled). Try running
--- this in the query panel below once apply succeeds to see the
--- policy fire:
---
---   INSERT INTO documents (id, owner_id, title)
---   VALUES (99, 99, 'Owned by someone else');
 CREATE TABLE documents (
     id INTEGER PRIMARY KEY,
     owner_id INTEGER NOT NULL,
@@ -101,11 +78,6 @@ INSERT INTO documents (id, owner_id, title) VALUES
 ";
 
 pub const CONSTRAINTS_SQL: &str = "\
--- CHECK constraints, NUMERIC, DEFAULT NOW() and GENERATED ALWAYS AS
--- (...) STORED all translate one-to-one into SQLite. The total
--- column is computed on every write and treated as read-only by
--- SQLite, so any attempt to INSERT or UPDATE it directly is
--- rejected with `cannot INSERT into generated column \"total\"`.
 CREATE TABLE orders (
     id SERIAL PRIMARY KEY,
     quantity INTEGER NOT NULL CHECK (quantity > 0),

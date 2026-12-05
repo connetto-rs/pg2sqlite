@@ -1,99 +1,54 @@
-//! Sample-picker badges that seed the PG editor and Options form from a curated
-//! list. The active badge is derived from the editor contents, so it
-//! self-clears when the user types.
+//! The headline example pills that seed the editor and the settings, beside a
+//! link to every example on the strategies page. The active pill is derived
+//! from the editor contents, so it self-clears when the user types.
 
 use dioxus::prelude::*;
-use dioxus_free_icons::{
-    Icon,
-    icons::fa_solid_icons::{
-        FaBrain, FaListCheck, FaMagnifyingGlass, FaMapLocationDot, FaShieldHalved, FaTable,
-        FaWandSparkles,
-    },
-};
+use dioxus_free_icons::{Icon, icons::fa_solid_icons::FaBookOpen};
 
 use crate::{
-    samples::{SAMPLES, SampleIcon, find_sample, find_sample_by_sql},
+    components::strategies_page::GlyphIcon,
+    route,
     state::AppState,
+    strategies::{self, Strategy},
 };
+
+/// The examples the pills offer, by strategy id.
+const HEADLINES: [&str; 3] = ["serial", "rls", "fts5"];
 
 #[component]
 pub fn SamplePicker() -> Element {
     let state: AppState = use_context();
-    let active = find_sample_by_sql(&state.pg_input.read()).map(|s| s.name);
+    let active = strategies::find_by_sql(&state.pg_input.read()).map(|example| example.id);
 
     rsx! {
-        div { class: "sample-picker",
-            span { class: "sample-picker-label",
-                Icon {
-                    width: 14,
-                    height: 14,
-                    icon: FaWandSparkles,
-                    class: "label-icon".to_string(),
-                }
-                "Try a sample"
+        div { class: "pills", role: "group", aria_label: "Examples",
+            for example in HEADLINES.into_iter().filter_map(strategies::find) {
+                ExamplePill { example, active: active == Some(example.id) }
             }
-            div { class: "sample-badges",
-                for sample in SAMPLES {
-                    SampleBadge {
-                        name: sample.name,
-                        icon: sample.icon,
-                        active: active == Some(sample.name),
-                    }
-                }
+            a {
+                class: "pill",
+                href: route::strategies_href(None),
+                title: "Every example, with the strategy behind it",
+                Icon { width: 12, height: 12, icon: FaBookOpen }
+                "More examples"
             }
         }
     }
 }
 
 #[component]
-fn SampleBadge(name: &'static str, icon: SampleIcon, active: bool) -> Element {
+fn ExamplePill(example: &'static Strategy, active: bool) -> Element {
     let state: AppState = use_context();
-
-    let on_click = move |_| {
-        let Some(sample) = find_sample(name) else {
-            log::warn!("unknown sample name: {name}");
-            return;
-        };
-        let mut pg_input = state.pg_input;
-        let mut options = state.options;
-        let mut opts = options.read().clone();
-        (sample.apply_options)(&mut opts);
-        // Set options first, then input, so the auto-translate
-        // watcher observes both changes and re-translates with the
-        // sample's pre-configured options.
-        options.set(opts);
-        pg_input.set(sample.sql.to_string());
-        // The editor no longer holds the uploaded migrations, so drop the file
-        // list rather than leave a stale order the user could drag.
-        state.input_files.clone().set(Vec::new());
-        state.request_immediate_translation();
-    };
 
     rsx! {
         button {
             r#type: "button",
-            class: if active { "sample-badge is-active" } else { "sample-badge" },
-            "aria-pressed": active,
-            onclick: on_click,
-            SampleBadgeIcon { icon }
-            "{name}"
+            class: if active { "pill active" } else { "pill" },
+            aria_label: "Load the {example.title} example",
+            "aria-pressed": active.to_string(),
+            onclick: move |_| state.load_example(example.sql, example.preset),
+            GlyphIcon { glyph: example.glyph, size: 12 }
+            "{example.title}"
         }
-    }
-}
-
-#[component]
-fn SampleBadgeIcon(icon: SampleIcon) -> Element {
-    let class = "badge-icon".to_string();
-    match icon {
-        SampleIcon::Table => rsx! { Icon { width: 14, height: 14, icon: FaTable, class } },
-        SampleIcon::FullText => {
-            rsx! { Icon { width: 14, height: 14, icon: FaMagnifyingGlass, class } }
-        }
-        SampleIcon::Vector => rsx! { Icon { width: 14, height: 14, icon: FaBrain, class } },
-        SampleIcon::Geometry => {
-            rsx! { Icon { width: 14, height: 14, icon: FaMapLocationDot, class } }
-        }
-        SampleIcon::Policy => rsx! { Icon { width: 14, height: 14, icon: FaShieldHalved, class } },
-        SampleIcon::Constraint => rsx! { Icon { width: 14, height: 14, icon: FaListCheck, class } },
     }
 }

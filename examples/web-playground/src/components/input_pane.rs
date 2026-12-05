@@ -1,6 +1,6 @@
-//! Left-hand pane: PostgreSQL editor, migration upload, and inline error.
-//! Uploaded files are concatenated in apply order because later migrations
-//! reference tables from earlier ones.
+//! Left-hand pane: sample pills, PostgreSQL editor, migration upload, and
+//! inline error. Uploaded files are concatenated in apply order because later
+//! migrations reference tables from earlier ones.
 
 use dioxus::{html::FileData, prelude::*};
 use dioxus_free_icons::{
@@ -11,7 +11,7 @@ use dioxus_free_icons::{
 };
 
 use crate::{
-    components::{brand::PostgresLogo, editor::SqlEditor},
+    components::{editor::SqlEditor, sample_picker::SamplePicker},
     state::{AppState, TranslationError},
 };
 
@@ -27,51 +27,44 @@ pub fn InputPane() -> Element {
     let files = state.input_files.read().clone();
 
     rsx! {
-        section { class: "pane pane-input",
-            header { class: "pane-header",
-                div { class: "pane-title-row",
-                    h2 { class: "pane-title",
-                        PostgresLogo {}
-                        "PostgreSQL"
-                    }
-                    div { class: "pane-actions",
-                        label {
-                            class: "icon-link",
-                            title: "Upload one or more .sql files, concatenated in filename order",
-                            "aria-label": "Upload .sql files",
-                            Icon { width: 16, height: 16, icon: FaUpload }
-                            input {
-                                class: "file-input",
-                                r#type: "file",
-                                accept: ".sql",
-                                multiple: true,
-                                "aria-label": "Upload one or more .sql files, ordered by filename",
-                                onchange: move |evt| load_files(state, evt.files(), false),
-                            }
+        section { id: "sql-pane", class: "pane input", aria_label: "PostgreSQL schema",
+            div { class: "pane-bar",
+                SamplePicker {}
+                div { class: "uploads",
+                    label {
+                        class: "upload",
+                        title: "Upload one or more .sql files, concatenated in filename order",
+                        Icon { width: 14, height: 14, icon: FaUpload }
+                        input {
+                            class: "file-input",
+                            r#type: "file",
+                            accept: ".sql",
+                            multiple: true,
+                            "aria-label": "Upload one or more .sql files, ordered by filename",
+                            onchange: move |evt| load_files(state, evt.files(), false),
                         }
-                        label {
-                            class: "icon-link",
-                            title: "Upload a folder of migrations, concatenated in relative-path order",
-                            "aria-label": "Upload a folder of migrations",
-                            Icon { width: 16, height: 16, icon: FaFolderOpen }
-                            input {
-                                class: "file-input",
-                                r#type: "file",
-                                directory: true,
-                                // A directory pick yields many files. Browsers
-                                // imply this, declaring it keeps the element
-                                // honest about what it returns.
-                                multiple: true,
-                                "aria-label": "Upload a folder of .sql migrations, ordered by relative path",
-                                onchange: move |evt| load_files(state, evt.files(), true),
-                            }
+                    }
+                    label {
+                        class: "upload",
+                        title: "Upload a folder of migrations, concatenated in relative-path order",
+                        Icon { width: 14, height: 14, icon: FaFolderOpen }
+                        input {
+                            class: "file-input",
+                            r#type: "file",
+                            directory: true,
+                            // A directory pick yields many files. Browsers
+                            // imply this, declaring it keeps the element
+                            // honest about what it returns.
+                            multiple: true,
+                            "aria-label": "Upload a folder of .sql migrations, ordered by relative path",
+                            onchange: move |evt| load_files(state, evt.files(), true),
                         }
                     }
                 }
             }
 
             if !files.is_empty() {
-                div { class: "input-files",
+                div { class: "pane-section",
                     span { class: "field-label", "Input files, applied top to bottom (drag to reorder)" }
                     ul { class: "file-list",
                         for (i , (name , _)) in files.iter().enumerate() {
@@ -108,10 +101,12 @@ pub fn InputPane() -> Element {
                 }
             }
 
-            SqlEditor {
-                value: pg_input_text,
-                aria_label: "PostgreSQL schema".to_string(),
-                oninput: move |v| state.pg_input.clone().set(v),
+            div { class: "editor-box",
+                SqlEditor {
+                    value: pg_input_text,
+                    aria_label: "PostgreSQL schema".to_string(),
+                    oninput: move |v| state.pg_input.clone().set(v),
+                }
             }
             if let Some(err) = error_card {
                 ErrorCard { error: err }
@@ -177,7 +172,7 @@ fn concat_files(files: &[(String, String)]) -> String {
 }
 
 #[component]
-fn ErrorCard(error: TranslationError) -> Element {
+pub fn ErrorCard(error: TranslationError) -> Element {
     rsx! {
         div { class: "error-card",
             div { class: "error-header",

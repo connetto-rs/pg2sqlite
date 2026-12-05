@@ -8,9 +8,8 @@
 //!    enabled, RLS audit table for the RLS sample, session variable mapping
 //!    where applicable).
 //! 2. Applies the translated SQL to an in-memory `rusqlite` connection that
-//!    registers the same auxiliary surface the playground's `db::reopen` does:
-//!    the `sqlite-vec` auto-extension and a `current_app_user()` UDF returning
-//!    the integer `42` for RLS.
+//!    registers the `sqlite-vec` auto-extension and a `current_app_user()` UDF
+//!    returning the integer `42` for RLS.
 //! 3. Runs every chip query through the matching dialect path
 //!    (`Pg2Sqlite::translate` for the Postgres dialect, raw SQL for the SQLite
 //!    dialect) and asserts that positive chips succeed and negative chips fail.
@@ -41,9 +40,15 @@ mod helpers;
 mod request;
 #[path = "../examples/web-playground/src/sample_sql.rs"]
 mod sample_sql;
+#[expect(dead_code, reason = "this binary reads the examples, not their page text")]
+#[path = "../examples/web-playground/src/strategies.rs"]
+mod strategies;
 
+use diesel::{Connection as _, connection::SimpleConnection as _};
 use helpers::deployment::caller;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::{
+    ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
+};
 use request::declaring_role;
 use rusqlite::Connection;
 use sample_sql::{
@@ -102,9 +107,10 @@ fn playground_deployment(settings: Vec<SessionSetting>) -> Deployment {
 
 /// The options the playground configures by default.
 fn playground_options() -> Pg2SqliteOptions {
-    Pg2SqliteOptions::default()
+    request::with_replica_functions(Pg2SqliteOptions::default())
         .with_sqlitegis_enabled()
         .with_uuid_representation(UuidRepresentation::Blob)
+        .with_array_representation(ArrayRepresentation::Json)
         .with_deployment(playground_deployment(Vec::new()))
 }
 
@@ -297,9 +303,10 @@ const RLS_QUERIES: &[CannedQuery] = &[
 
 /// Options for the RLS samples, whose `app.user_id` is an integer.
 fn rls_options() -> Pg2SqliteOptions {
-    Pg2SqliteOptions::default()
+    request::with_replica_functions(Pg2SqliteOptions::default())
         .with_sqlitegis_enabled()
         .with_uuid_representation(UuidRepresentation::Blob)
+        .with_array_representation(ArrayRepresentation::Json)
         .with_rls_audit_table_name("rls_violations")
         .with_deployment(playground_deployment(vec![caller("app.user_id", "integer")]))
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
@@ -513,4 +520,72 @@ fn pgvector_sample_reverse_queries() {
 fn rls_sample_reverse_queries() {
     let opts = rls_options();
     run_reverse_chips(RLS_SCHEMA, RLS_REVERSE_CHIPS, &opts);
+}
+
+/// A diesel connection registering what the playground's replica does.
+fn replica_connection() -> diesel::SqliteConnection {
+    helpers::register_sqlite_vec_once();
+    let mut connection =
+        diesel::SqliteConnection::establish(":memory:").expect("open in-memory sqlite");
+    connection
+        .register_noarg_sql_function::<diesel::sql_types::BigInt, _, _>(
+            "current_app_user",
+            diesel::sqlite::SqliteFunctionBehavior::DETERMINISTIC,
+            || 42_i64,
+        )
+        .expect("register current_app_user");
+    request::jsonb_functions().register(&mut connection).expect("register the jsonb functions");
+    request::case_fold_functions().register(&mut connection).expect("register case folding");
+    request::regex_functions().register(&mut connection).expect("register the regex function");
+    connection
+}
+
+/// The options the strategies page translates an example under.
+fn preset_options(preset: strategies::Preset) -> Pg2SqliteOptions {
+    match preset {
+        strategies::Preset::Default => playground_options(),
+        strategies::Preset::SessionUser => rls_options(),
+        strategies::Preset::ActingRole => {
+            playground_options().with_acting_role(request::PLAYGROUND_ROLE)
+        }
+    }
+}
+
+#[test]
+fn every_strategy_example_applies_or_is_refused_as_stated() {
+    // SQLiteGIS registers process-wide, so later connections get `ST_*`.
+    #[cfg(feature = "sqlitegis")]
+    let _gis_connection = helpers::sqlitegis::sqlitegis_connection();
+    for strategy in strategies::STRATEGIES {
+        let translated = Pg2Sqlite::default()
+            .sql(&declaring_role(strategy.sql))
+            .and_then(|source| source.translate(&preset_options(strategy.preset)));
+        match (strategy.outcome, translated) {
+            (strategies::Outcome::Translates, Ok(script)) => {
+                if strategy.id == "postgis" && !cfg!(feature = "sqlitegis") {
+                    continue;
+                }
+                let mut connection = replica_connection();
+                script.register_functions(&mut connection).expect("register the SQL functions");
+                let sql =
+                    script.iter().map(|statement| format!("{statement};")).collect::<Vec<_>>();
+                connection.batch_execute(&sql.join("\n")).unwrap_or_else(|error| {
+                    panic!("[{}] the translation does not apply: {error}", strategy.id)
+                });
+            }
+            (strategies::Outcome::Refused(message), Err(error)) => {
+                assert!(
+                    error.to_string().contains(message),
+                    "[{}] refused with another message: {error}",
+                    strategy.id,
+                );
+            }
+            (strategies::Outcome::Translates, Err(error)) => {
+                panic!("[{}] refused: {error}", strategy.id)
+            }
+            (strategies::Outcome::Refused(message), Ok(_)) => {
+                panic!("[{}] translated, expected a refusal naming `{message}`", strategy.id)
+            }
+        }
+    }
 }

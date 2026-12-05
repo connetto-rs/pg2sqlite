@@ -1,62 +1,36 @@
-/* pg2sqlite web demo - landing page + live translator. */
-
 :root {
-    --bg: #FBFCFD;
-    --bg-panel: #FFFFFF;
-    --bg-muted: #F4F5F7;
-    --border: #E1E4E8;
-    --border-strong: #C8CDD3;
-    --text: #1F2328;
-    --text-muted: #57606A;
-    --accent: #336791;          /* PostgreSQL navy */
-    --accent-strong: #1F4060;
-    --accent-soft: #E3EAF1;
-    --sqlite: #0F80CC;          /* SQLite blue */
-    --sqlite-soft: #E1F0FB;
-    --pg-brand: #336791;        /* PostgreSQL elephant */
-    --sqlite-brand: #003B57;    /* SQLite feather */
-    --error: #B91C1C;
-    --error-soft: #FEF2F2;
-    --error-line: #FECACA;
-    --warn-soft: #FEF3C7;
-    --warn: #92400E;
-    --warn-line: #FDE68A;
-    --shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
-    --shadow-strong: 0 4px 12px rgba(0, 0, 0, 0.08);
-    --radius: 8px;
-    --space: 16px;
+    --p2s-bg: #ffffff;
+    --p2s-ink: #0a0a0a;
+    --p2s-muted: rgba(10, 10, 10, 0.55);
+    --p2s-line: rgba(10, 10, 10, 0.16);
+    --p2s-panel: rgba(255, 255, 255, 0.92);
+    --p2s-glass: rgba(255, 255, 255, 0.55);
+    --p2s-hover: rgba(10, 10, 10, 0.06);
+    --p2s-accent: #336791;
+    --p2s-ok: #15803d;
+    --p2s-warn: #b45309;
+    --p2s-err: #b91c1c;
+    --p2s-pg: #336791;
+    --p2s-sqlite: #003b57;
+    --p2s-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
     color-scheme: light dark;
 }
 
-/* Dark mode is a palette swap only. Every rule below draws from these
-   variables, so the layout, the brand accents, and the editor keep their
-   identity while the canvas inverts. The soft tints become translucent washes
-   rather than pale pastels, which is the only way they stay legible on a dark
-   panel. */
 @media (prefers-color-scheme: dark) {
     :root {
-        --bg: #0D1117;
-        --bg-panel: #161B22;
-        --bg-muted: #1C222B;
-        --border: #30363D;
-        --border-strong: #484F58;
-        --text: #E6EDF3;
-        --text-muted: #9198A1;
-        --accent: #5A9BD4;
-        --accent-strong: #8CC2F0;
-        --accent-soft: rgba(90, 155, 212, 0.16);
-        --sqlite: #4FB3F0;
-        --sqlite-soft: rgba(79, 179, 240, 0.16);
-        --pg-brand: #6E9CC4;
-        --sqlite-brand: #48A7DC;
-        --error: #FF7B72;
-        --error-soft: rgba(248, 81, 73, 0.12);
-        --error-line: rgba(248, 81, 73, 0.4);
-        --warn-soft: rgba(210, 153, 34, 0.14);
-        --warn: #E3B341;
-        --warn-line: rgba(210, 153, 34, 0.42);
-        --shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
-        --shadow-strong: 0 4px 12px rgba(0, 0, 0, 0.6);
+        --p2s-bg: #0a0a0a;
+        --p2s-ink: #f4f4f4;
+        --p2s-muted: rgba(244, 244, 244, 0.6);
+        --p2s-line: rgba(244, 244, 244, 0.2);
+        --p2s-panel: rgba(18, 18, 18, 0.92);
+        --p2s-glass: rgba(22, 22, 22, 0.5);
+        --p2s-hover: rgba(244, 244, 244, 0.08);
+        --p2s-accent: #6e9cc4;
+        --p2s-ok: #4ade80;
+        --p2s-warn: #fbbf24;
+        --p2s-err: #f87171;
+        --p2s-pg: #6e9cc4;
+        --p2s-sqlite: #48a7dc;
     }
 }
 
@@ -64,67 +38,105 @@
     box-sizing: border-box;
 }
 
-html, body {
+html,
+body {
+    height: 100%;
     margin: 0;
     padding: 0;
-    background: var(--bg);
-    color: var(--text);
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI",
-        Roboto, "Helvetica Neue", Arial, sans-serif;
-    font-size: 15px;
+    background: var(--p2s-bg);
+    color: var(--p2s-ink);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
     line-height: 1.5;
 }
 
-code, pre {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 0.875rem;
-}
-
-/* Page frame sized to match the sibling rls2fga site: a wider column with
-   tighter side padding, so the two editors get real width on a large screen. */
 main.app {
-    max-width: 1500px;
-    margin: 0 auto;
-    padding: 28px 20px 48px;
+    height: 100vh;
     display: flex;
     flex-direction: column;
-    gap: calc(var(--space) * 1.5);
 }
 
-/* -------- Header (project name + tagline + sample + options) -------- */
-
-.app-header {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+code,
+pre {
+    font-family: var(--p2s-mono);
 }
 
-.app-header-titles {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
-/* Title on the left, icon-only project links pinned to the far right of the
-   same row. Wraps rather than crushes the title on narrow viewports. */
-.app-title-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-}
-
-.topbar-actions {
+.topbar {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 18px;
+    min-width: 0;
+    padding: 6px 16px;
+    border-bottom: 1px solid var(--p2s-line);
 }
 
-/* Element agnostic on purpose: this class is worn by an <a> in the header, a
-   <label> wrapping a file input, and a <button> in the output pane. The global
-   `button` rule contributes padding and a border, so both are zeroed here or a
-   button variant ends up with a 6px content box that squashes its glyph. */
+.brand {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+}
+
+.brand h1 {
+    margin: 0 0 0 4px;
+    font-size: 1.7rem;
+    letter-spacing: -0.01em;
+}
+
+.brand .brand-logo {
+    width: 30px;
+    height: 30px;
+}
+
+.brand-arrow {
+    color: var(--p2s-muted);
+}
+
+.brand-logo {
+    flex: none;
+    width: 1.1em;
+    height: 1.1em;
+}
+
+.brand-logo-postgres {
+    color: var(--p2s-pg);
+}
+
+.brand-logo-sqlite {
+    color: var(--p2s-sqlite);
+}
+
+.topbar .tagline {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    color: var(--p2s-muted);
+    font-size: 0.95rem;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+@media (max-width: 700px) {
+    .topbar {
+        flex-wrap: wrap;
+        gap: 6px 18px;
+    }
+
+    .topbar .tagline {
+        order: 1;
+        flex-basis: 100%;
+        white-space: normal;
+    }
+}
+
+.topbar-actions,
+.actions {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+}
+
 .icon-link {
     display: inline-flex;
     align-items: center;
@@ -134,59 +146,49 @@ main.app {
     padding: 0;
     border: 0;
     background: transparent;
-    color: var(--text);
+    color: var(--p2s-ink);
     text-decoration: none;
     cursor: pointer;
-    opacity: 0.7;
+    opacity: 0.75;
     transition:
-        opacity 120ms ease,
-        color 120ms ease,
-        transform 120ms ease;
+        opacity 0.15s ease,
+        color 0.15s ease,
+        transform 0.15s ease;
 }
 
-/* The glyph is a flex item in a fixed-size box, so pin it against any future
-   constraint rather than letting it shrink. */
-.icon-link > svg {
-    flex: none;
-}
-
-.icon-link:hover {
+.icon-link:hover,
+.icon-link:focus-visible {
     opacity: 1;
-    color: var(--accent-strong);
 }
 
-/* The copy button is an .icon-link that can be disabled, which an <a> never is,
-   so it needs its own inert state. */
 .icon-link:disabled {
     opacity: 0.3;
-    cursor: not-allowed;
+    cursor: default;
 }
 
-.icon-link:disabled:hover {
-    opacity: 0.3;
-    color: var(--text);
+.icon-link.copied {
+    color: var(--p2s-ok);
+    opacity: 1;
 }
 
-/* Sponsor heart: reddens on hover, and pulses a few times once a translation
-   has landed, to draw the eye without nagging. */
 .heartbtn:hover {
-    color: #E2264D;
+    color: #e2264d;
     opacity: 1;
 }
 
 .heart-attention {
-    animation: pg2s-heart-pulse 1s ease-in-out 0.6s 3;
+    animation: p2s-heart-pulse 1s ease-in-out 0.6s 3;
     transform-origin: center;
 }
 
-@keyframes pg2s-heart-pulse {
+@keyframes p2s-heart-pulse {
     0%,
     100% {
-        color: var(--text);
+        color: var(--p2s-ink);
         transform: scale(1);
     }
     50% {
-        color: #E5102D;
+        color: #e5102d;
         transform: scale(1.28);
     }
 }
@@ -197,160 +199,341 @@ main.app {
     }
 }
 
-.app-title {
-    margin: 0;
-    font-size: 2rem;
-    letter-spacing: -0.01em;
+/* Hidden while closed, so its controls leave the tab order. */
+.sidebar {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    width: min(26rem, 92vw);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    padding: 18px 20px;
+    overflow-y: auto;
+    background: var(--p2s-bg);
+    border-left: 1px solid var(--p2s-line);
+    transform: translateX(100%);
+    visibility: hidden;
+    transition:
+        transform 0.22s ease,
+        visibility 0s linear 0.22s;
 }
 
-.app-tagline {
-    margin: 0;
-    color: var(--text-muted);
-    font-size: 1.05rem;
+.sidebar.open {
+    transform: translateX(0);
+    visibility: visible;
+    transition: transform 0.22s ease;
 }
 
-.sample-picker {
+.sidebar-head {
     display: flex;
     align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
+    justify-content: space-between;
 }
 
-.sample-picker-label {
-    font-weight: 500;
-    color: var(--text-muted);
-    font-size: 0.9rem;
+.sidebar-head h2 {
+    margin: 0;
+    font-size: 1.1rem;
 }
 
-.sample-badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
+.backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
 }
 
-.sample-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    border: 1px solid var(--accent-soft);
-    background: var(--accent-soft);
-    color: var(--accent-strong);
-    border-radius: 999px;
-    padding: 4px 10px;
-    font-size: 0.75rem;
-    font-weight: 600;
-    letter-spacing: 0.01em;
-    cursor: pointer;
-    /* The labels name a construct pair, so never break one across the arrow. */
-    white-space: nowrap;
-    transition: background 120ms, border-color 120ms, color 120ms,
-        transform 80ms;
-}
-
-.sample-badge .badge-icon {
-    flex-shrink: 0;
-}
-
-.sample-badge:hover {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-}
-
-.sample-badge:active {
-    transform: scale(0.97);
-}
-
-/* The badge whose sample the editor still holds verbatim. Filled rather than
-   tinted so the landing state says which sample is on screen at a glance. */
-.sample-badge.is-active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-}
-
-/* -------- Side-by-side editors -------- */
-
-.editors-row {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: var(--space);
-    align-items: start;
-}
-
-@media (max-width: 880px) {
-    /* Stack vertically on narrow screens. */
-    .editors-row {
-        grid-template-columns: 1fr;
+@media (prefers-reduced-motion: reduce) {
+    .sidebar,
+    .sidebar.open {
+        transition: none;
     }
 }
 
-.pane {
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: var(--space);
-    box-shadow: var(--shadow);
+.setting {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    min-width: 0;  /* allow the grid track to shrink so editors stay inside */
+    gap: 6px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    color: var(--p2s-muted);
+    font-size: 0.85rem;
 }
 
-.pane-input {
-    border-top: 3px solid var(--accent);
+.choice-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--p2s-ink);
+    font-weight: 600;
 }
 
-.pane-output {
-    border-top: 3px solid var(--sqlite);
+.setting input[type="text"],
+.session-var-form input {
+    width: 100%;
+    min-width: 0;
+    font: inherit;
+    font-family: var(--p2s-mono);
+    color: var(--p2s-ink);
+    background: var(--p2s-panel);
+    border: 1px solid var(--p2s-line);
+    border-radius: 8px;
+    padding: 5px 10px;
 }
 
-.pane-header {
+.setting .segmented {
+    align-self: flex-start;
+}
+
+.setting-refusal {
+    color: var(--p2s-err);
+}
+
+.session-vars {
+    list-style: none;
+    margin: 0;
+    padding: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;
 }
 
-.pane-title-row {
+.session-vars li {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--space);
-}
-
-.pane-title {
-    margin: 0;
-    font-size: 1.1rem;
-    color: var(--accent-strong);
-}
-
-.pane-output .pane-title {
-    color: var(--sqlite);
-}
-
-.pane-actions {
-    display: flex;
     gap: 8px;
+    padding: 0.35rem 0.6rem;
+    border: 1px solid var(--p2s-line);
+    border-radius: 6px;
+    background: var(--p2s-glass);
+    color: var(--p2s-ink);
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
 }
 
-/* -------- Migration upload (input pane) -------- */
-
-/* The real input is hidden and driven by its wrapping label, which is styled as
-   one of the header icon buttons. A bare file input cannot be restyled. */
-.file-input {
-    display: none;
+.session-var-form {
+    display: grid;
+    grid-template-columns: 1.3fr 0.8fr 1.3fr auto;
+    gap: 6px;
 }
 
 .field-label {
     display: block;
+    font-size: 0.8rem;
+    color: var(--p2s-muted);
     margin-bottom: 6px;
-    color: var(--text-muted);
-    font-size: 0.7rem;
     text-transform: uppercase;
     letter-spacing: 0.04em;
 }
 
-/* Ordered upload list with drag-to-reorder. */
+.field-help {
+    margin: 0;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    color: var(--p2s-muted);
+    overflow-wrap: anywhere;
+}
+
+.workspace {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(320px, 1fr) auto minmax(0, 1fr);
+}
+
+.workspace.sql-hidden {
+    grid-template-columns: auto minmax(0, 1fr);
+}
+
+.workspace.sql-hidden .pane.input {
+    display: none;
+}
+
+.divider {
+    width: 14px;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--p2s-muted);
+    background: transparent;
+    border: 0;
+    border-inline: 1px solid var(--p2s-line);
+    cursor: pointer;
+}
+
+.workspace.sql-hidden .divider {
+    border-left: 0;
+}
+
+.divider:hover,
+.divider:focus-visible {
+    color: var(--p2s-ink);
+    background: var(--p2s-hover);
+}
+
+@media (max-width: 960px) {
+    main.app {
+        height: auto;
+        min-height: 100vh;
+    }
+
+    .workspace,
+    .workspace.sql-hidden {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .divider {
+        display: none;
+    }
+
+    .workspace.sql-hidden .pane.input {
+        display: flex;
+    }
+
+    .pane {
+        height: 70vh;
+    }
+
+    .pane.input {
+        border-bottom: 1px solid var(--p2s-line);
+    }
+}
+
+.pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    animation: fade-in 0.4s ease-out backwards;
+}
+
+@keyframes fade-in {
+    from {
+        opacity: 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .pane {
+        animation: none;
+    }
+}
+
+.pane-bar,
+.tabbar {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--p2s-line);
+}
+
+.pane-bar > .pills,
+.tabbar > .tabs {
+    flex: 1;
+}
+
+.pane > .pane-section,
+.pane > .error-card,
+.pane > .apply-error {
+    margin: 8px 12px;
+}
+
+.editor-box {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+}
+
+.pane-status {
+    margin: 0;
+    padding: 6px 12px;
+    border-top: 1px solid var(--p2s-line);
+    color: var(--p2s-muted);
+    font-size: 0.8rem;
+}
+
+.pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.pill,
+.upload,
+.sample-query-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--p2s-line);
+    border-radius: 999px;
+    padding: 0.3rem 0.7rem;
+    font: inherit;
+    font-size: 0.85rem;
+    background: transparent;
+    color: var(--p2s-ink);
+    cursor: pointer;
+}
+
+.pill:hover,
+.upload:hover,
+.sample-query-chip:hover {
+    background: var(--p2s-hover);
+}
+
+.pill:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.pill.active,
+.pill.run:not(:disabled) {
+    background: var(--p2s-ink);
+    color: var(--p2s-bg);
+    border-color: var(--p2s-ink);
+}
+
+.sample-query-chip.negative {
+    border-color: var(--p2s-err);
+    color: var(--p2s-err);
+}
+
+.uploads {
+    display: flex;
+    gap: 6px;
+}
+
+.upload {
+    position: relative;
+    justify-content: center;
+    min-height: calc(1lh + 0.6rem + 2px);
+    padding: 0.3rem 0.55rem;
+}
+
+.upload:has(.file-input:focus-visible) {
+    outline: 2px solid var(--p2s-accent);
+    outline-offset: 2px;
+}
+
+/* Native file inputs stay focusable but invisible, inside the labels that open them. */
+.file-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+}
+
 .file-list {
     list-style: none;
     margin: 0;
@@ -364,464 +547,208 @@ main.app {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 4px 10px;
-    border: 1px solid var(--border);
+    padding: 0.35rem 0.6rem;
+    border: 1px solid var(--p2s-line);
     border-radius: 6px;
-    background: var(--bg-muted);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 0.75rem;
+    background: var(--p2s-glass);
+    font-family: var(--p2s-mono);
+    font-size: 0.82rem;
     cursor: grab;
 }
 
 .file-list .drag-handle {
-    color: var(--text-muted);
-    flex-shrink: 0;
+    color: var(--p2s-muted);
 }
 
 .file-list .file-order {
-    color: var(--text-muted);
+    color: var(--p2s-muted);
     min-width: 1.4em;
     text-align: right;
 }
 
-.file-list .file-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.file-list .file-remove {
+.file-remove {
     margin-left: auto;
-    padding: 0 2px;
     border: 0;
     background: transparent;
-    color: var(--text-muted);
-    line-height: 1;
+    color: var(--p2s-muted);
     cursor: pointer;
+    padding: 0 4px;
+    line-height: 1;
 }
 
-.file-list .file-remove:hover {
-    color: var(--error);
+.file-remove:hover {
+    color: var(--p2s-err);
 }
 
-.pane-status {
-    margin: 0;
-    color: var(--text-muted);
-    font-size: 0.85rem;
-}
-
-.pane-placeholder {
-    background: var(--bg-muted);
-    color: var(--text-muted);
-    border: 1px dashed var(--border-strong);
-    border-radius: 6px;
-    padding: 18px;
-    font-size: 0.9rem;
-    min-height: 220px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    text-align: center;
-}
-
-/* -------- Editor (dioxus-code-editor host) -------- */
-
-.editor {
-    border: 1px solid var(--border-strong);
-    border-radius: 6px;
-    min-height: 360px;
-    max-height: 75vh;
-    overflow: auto;
-    background: var(--bg-panel);
-    /* dioxus-code-editor draws a focus-ring box-shadow when the editor
-       has keyboard focus. The panes already carry a border and a panel
-       shadow, so the extra ring reads as visual noise. Suppress it. */
-    --dxc-editor-focus-ring: none;
-}
-
-.editor .dxc-editor:focus-within {
-    box-shadow: none;
-}
-
-.editor.editor-readonly {
-    background: var(--bg-muted);
-}
-
-/* The dxc-editor-input textarea sits invisibly on top of the highlight
-   overlay; the library sets caret-color: transparent on it, so override
-   with !important to keep the cursor visible when the user clicks in. */
-.dxc-editor-input {
-    caret-color: var(--text) !important;
-}
-
-/* -------- Error card (translation error) -------- */
-
-.error-card {
-    background: var(--error-soft);
-    border: 1px solid var(--error-line);
-    border-radius: 6px;
-    padding: 12px;
+.error-card,
+.apply-error,
+.query-error {
     display: flex;
     flex-direction: column;
     gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--p2s-err);
+    border-radius: 8px;
+    color: var(--p2s-err);
+    background: color-mix(in srgb, var(--p2s-err) 10%, transparent);
 }
 
-.error-header {
+.error-header,
+.apply-error-title,
+.query-error-header {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
+    font-weight: 600;
 }
 
-.error-icon {
-    color: var(--error);
-}
-
-.error-badge {
-    background: var(--error);
-    color: #fff;
-    padding: 2px 8px;
-    border-radius: 999px;
+.error-badge,
+.query-error-badge {
+    padding: 1px 8px;
+    border-radius: 6px;
     font-size: 0.75rem;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
+    font-weight: 700;
+    color: #fff;
+    background: var(--p2s-err);
 }
 
-.error-message {
+.error-card pre,
+.apply-error pre,
+.query-error pre {
     margin: 0;
-    color: var(--error);
+    font-size: 0.83rem;
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
 }
 
-/* -------- Apply error (translation OK but SQLite refused) -------- */
-
-.apply-error-card {
-    background: var(--warn-soft);
-    border: 1px solid var(--warn-line);
-    border-radius: 6px;
-    padding: 10px 12px;
+.tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
 }
 
-.apply-error-header {
-    color: var(--warn);
-    font-weight: 600;
-    margin-bottom: 4px;
-}
-
-.apply-error-message {
-    margin: 0 0 6px 0;
-    color: var(--warn);
-    white-space: pre-wrap;
-    word-break: break-word;
-}
-
-.apply-error-hint {
-    margin: 0;
-    color: var(--text-muted);
-    font-size: 0.875rem;
-}
-
-/* -------- Buttons -------- */
-
-button {
-    border: 1px solid var(--border-strong);
-    background: var(--bg-panel);
-    color: var(--text);
-    border-radius: 6px;
-    padding: 6px 12px;
-    font-size: 0.9rem;
-    font-weight: 500;
+.tab {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
+    padding: 0.3rem 0.9rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--p2s-ink);
+    font: inherit;
+    font-weight: 600;
     cursor: pointer;
-    transition: background 120ms;
 }
 
-button:hover:not(:disabled) {
-    background: var(--bg-muted);
+.tab:hover {
+    background: var(--p2s-hover);
 }
 
-button:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
+.tab[aria-selected="true"] {
+    background: var(--p2s-ink);
+    color: var(--p2s-bg);
 }
 
-button.primary {
-    background: var(--accent);
-    border-color: var(--accent-strong);
-    color: #fff;
+.tab[aria-selected="true"] .brand-logo {
+    color: inherit;
 }
 
-button.primary:hover:not(:disabled) {
-    background: var(--accent-strong);
-}
-
-.btn-icon {
-    color: currentColor;
-}
-
-.title-icon {
-    color: var(--accent-strong);
-    margin-right: 8px;
-    vertical-align: -2px;
-}
-
-.pane-output .title-icon {
-    color: var(--sqlite);
-}
-
-.summary-icon {
-    color: var(--text-muted);
-    margin-right: 8px;
-    vertical-align: -2px;
-}
-
-.label-icon {
-    color: var(--text-muted);
-    margin-right: 6px;
-    vertical-align: -2px;
-}
-
-/* Brand logos (PostgreSQL elephant, SQLite feather). Inline <svg> produced by
-   dx_icons_simple, filled with currentColor so the palette lives here and the
-   marks lighten in dark mode instead of sinking into the panel. Sized to match
-   the surrounding glyphs and spaced like the .title-icon class. */
-.brand-logo {
-    display: inline-block;
-    width: 1.1em;
-    height: 1.1em;
-    vertical-align: -0.2em;
-    margin-right: 8px;
-}
-
-.brand-logo-postgres {
-    color: var(--pg-brand);
-}
-
-.brand-logo-sqlite {
-    color: var(--sqlite-brand);
-}
-
-.app-title .brand-logo {
-    width: 1.4em;
-    height: 1.4em;
-    vertical-align: -0.3em;
-    margin: 0 6px;
-}
-
-.app-title .title-arrow {
-    color: var(--text-muted);
-    vertical-align: -2px;
-    margin: 0 4px;
-}
-
-.app-title-text {
-    margin-left: 6px;
-}
-
-/* -------- Options panel (collapsed details) -------- */
-
-.options-panel {
-    background: var(--bg-muted);
-    border: 1px solid var(--border);
+.segmented {
+    display: inline-flex;
+    flex: none;
+    border: 1px solid var(--p2s-line);
     border-radius: 6px;
-    padding: 10px 14px;
+    overflow: hidden;
 }
 
-.options-panel summary {
+.seg-option {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0.3rem 0.8rem;
+    border: 0;
+    border-left: 1px solid var(--p2s-line);
+    background: transparent;
+    color: var(--p2s-ink);
     cursor: pointer;
-    user-select: none;
-    font-weight: 500;
-    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 0.85rem;
 }
 
-.options-panel[open] summary {
-    color: var(--text);
-    margin-bottom: 10px;
+.seg-option:first-child {
+    border-left: 0;
 }
 
-.options-grid {
+.seg-option:hover {
+    background: var(--p2s-hover);
+}
+
+.seg-option.active {
+    background: var(--p2s-ink);
+    color: var(--p2s-bg);
+}
+
+.output-empty {
+    padding: 24px;
+    margin: 0;
+    text-align: center;
+    color: var(--p2s-muted);
+}
+
+.tab-body {
+    flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 10px;
+    padding: 10px 12px;
+    overflow: auto;
 }
 
-.options-row {
-    display: grid;
-    grid-template-columns: 200px 1fr;
-    gap: var(--space);
-    align-items: start;
-}
-
-.options-label {
-    font-size: 0.875rem;
-    color: var(--text-muted);
-    padding-top: 4px;
-}
-
-.options-control {
+.tab-toolbar {
     display: flex;
-    flex-direction: column;
-    gap: 4px;
+    align-items: flex-start;
+    gap: 8px;
 }
 
-.options-control label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
+.tab-toolbar > .pills {
+    flex: 1;
 }
 
-.options-control input[type="text"] {
-    padding: 4px 8px;
-    border: 1px solid var(--border-strong);
-    border-radius: 4px;
-    font-size: 0.9rem;
-    max-width: 260px;
+.tab-toolbar > .segmented {
+    margin-left: auto;
 }
 
-.options-muted {
-    color: var(--text-muted);
-    font-style: italic;
-    font-size: 0.875rem;
+.tab-body > .dxc-editor.editor {
+    flex: none;
+    min-height: 7.5rem;
+    max-height: 16rem;
 }
 
-.options-refusal {
-    color: var(--error);
-    font-size: 0.875rem;
-}
-
-.session-vars {
-    gap: 6px;
-}
-
-.session-var-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 0.875rem;
-}
-
-.session-var-form {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    margin-top: 4px;
-}
-
-.session-var-form input {
-    max-width: 160px;
-}
-
-.session-var-remove {
-    margin-left: 6px;
-    padding: 0 6px;
-    font-size: 0.9rem;
-    line-height: 1;
-}
-
-/* -------- Panels below the editors (query + reverse) -------- */
-
-.panel {
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: var(--space);
-    box-shadow: var(--shadow);
+.tab-actions {
     display: flex;
-    flex-direction: column;
-    gap: var(--space);
 }
 
-.panel-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space);
+/* Each editor of the split takes half of what the pills and titles leave. */
+.tab-body.split {
+    overflow: hidden;
 }
 
-.panel-title {
-    margin: 0;
-    font-size: 1.1rem;
-    color: var(--accent-strong);
+.tab-body.split > .editor-box {
+    flex: 1 1 0;
 }
 
-.query-panel-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--space);
+.tab-body.split > .editor-box > .dxc-editor.editor {
+    border: 1px solid var(--p2s-line);
+    border-radius: 8px;
 }
 
-.sample-queries {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-}
-
-.sample-queries-label {
-    color: var(--text-muted);
-    font-size: 0.85rem;
-    font-weight: 500;
-}
-
-.sample-queries-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-}
-
-.sample-query-chip {
+.split-title {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    border: 1px solid var(--accent-soft);
-    background: var(--accent-soft);
-    color: var(--accent-strong);
-    border-radius: 999px;
-    padding: 4px 12px;
-    font-size: 0.85rem;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 120ms, border-color 120ms, color 120ms, transform 80ms;
-}
-
-.sample-query-chip .chip-icon {
-    flex-shrink: 0;
-}
-
-.sample-query-chip:hover {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-}
-
-.sample-query-chip:active {
-    transform: scale(0.97);
-}
-
-.sample-query-chip.negative {
-    border-color: var(--error-line);
-    background: var(--error-soft);
-    color: var(--error);
-}
-
-.sample-query-chip.negative:hover {
-    background: var(--error);
-    border-color: var(--error);
-    color: #fff;
-}
-
-.dialect-toggle {
-    display: inline-flex;
-    gap: 12px;
-    font-size: 0.9rem;
-}
-
-.dialect-toggle label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
+    font-weight: 600;
 }
 
 .query-display {
@@ -834,147 +761,51 @@ button.primary:hover:not(:disabled) {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    font-size: 0.875rem;
 }
 
-.query-rewrite-label {
-    color: var(--text-muted);
-    font-weight: 500;
-}
-
-/* Tighter editor host for the inline rewrite preview: the regular
-   .editor min-height (360px) is for full-pane editing and would
-   dwarf a one-line translated SELECT. The viewer still scrolls
-   internally when the rewrite expands (e.g. RLS view + IN-subquery
-   rewrites). */
-.query-rewrite-viewer .editor {
-    min-height: 0;
-    max-height: 240px;
-}
-
-.query-stats {
+.query-rewrite-label,
+.query-stats,
+.results-empty {
     margin: 0;
-    color: var(--text-muted);
-    font-size: 0.875rem;
+    color: var(--p2s-muted);
+    font-size: 0.85rem;
+}
+
+.query-rewrite-viewer .dxc-editor.editor {
+    max-height: 12rem;
 }
 
 .results-table-wrap {
-    overflow-x: auto;
+    overflow: auto;
     max-height: 400px;
-    overflow-y: auto;
-    border: 1px solid var(--border);
-    border-radius: 6px;
+    border: 1px solid var(--p2s-line);
+    border-radius: 8px;
 }
 
 .results-table {
-    border-collapse: collapse;
     width: 100%;
-    font-size: 0.875rem;
+    border-collapse: collapse;
+    font-size: 0.85rem;
 }
 
 .results-table th,
 .results-table td {
+    padding: 5px 10px;
     text-align: left;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
     white-space: nowrap;
+    border-bottom: 1px solid var(--p2s-line);
 }
 
 .results-table th {
-    background: var(--bg-muted);
     position: sticky;
     top: 0;
+    background: var(--p2s-bg);
     font-weight: 600;
-    color: var(--accent-strong);
 }
 
 .results-table tbody tr:last-child td {
-    border-bottom: none;
+    border-bottom: 0;
 }
-
-.results-empty {
-    margin: 0;
-    color: var(--text-muted);
-    font-size: 0.875rem;
-}
-
-.query-error {
-    background: var(--error-soft);
-    border: 1px solid var(--error-line);
-    border-radius: 6px;
-    padding: 10px 12px;
-}
-
-.query-error-header {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-bottom: 4px;
-}
-
-.query-error-badge {
-    background: var(--error);
-    color: #fff;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 0.75rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.02em;
-}
-
-.query-error-message {
-    margin: 0;
-    color: var(--error);
-    white-space: pre-wrap;
-    word-break: break-word;
-}
-
-/* -------- Reverse panel -------- */
-
-.reverse-panel {
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 12px 16px;
-    box-shadow: var(--shadow);
-}
-
-.reverse-panel summary {
-    cursor: pointer;
-    user-select: none;
-    font-weight: 500;
-    color: var(--accent-strong);
-}
-
-.reverse-panel[open] summary {
-    margin-bottom: 12px;
-}
-
-.reverse-panel-body {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-}
-
-.reverse-panel-actions {
-    display: flex;
-    justify-content: flex-start;
-}
-
-.reverse-result {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-}
-
-.reverse-result-title {
-    margin: 0;
-    font-size: 0.95rem;
-    color: var(--accent-strong);
-}
-
-/* -------- Map (PostGIS-only, embedded in query results) -------- */
 
 .map-wrap {
     display: flex;
@@ -984,65 +815,395 @@ button.primary:hover:not(:disabled) {
 
 .map-canvas {
     width: 100%;
-    height: auto;
     max-width: 720px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--bg-muted);
+    height: auto;
+    border: 1px solid var(--p2s-line);
+    border-radius: 8px;
 }
 
 .map-caption {
     margin: 0;
-    color: var(--text-muted);
-    font-size: 0.875rem;
+    color: var(--p2s-muted);
+    font-size: 0.85rem;
 }
 
-.map-caption code {
-    background: var(--bg-muted);
-    padding: 1px 4px;
+.manifest {
+    gap: 16px;
+}
+
+.manifest-table h3 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 6px;
+    font-size: 0.95rem;
+    font-weight: 600;
+}
+
+.manifest-table .field-help {
+    margin-bottom: 6px;
+}
+
+.manifest-table .results-table td:first-child {
+    width: 40%;
+}
+
+.manifest-wrapper {
+    margin-left: auto;
+    padding: 1px 8px;
+    border: 1px solid var(--p2s-line);
+    border-radius: 999px;
+    color: var(--p2s-muted);
+    font-size: 0.75rem;
+    font-weight: 500;
+}
+
+/* dioxus-code-editor sets caret-color: transparent on its input layer. */
+.dxc-editor-input {
+    caret-color: var(--p2s-ink) !important;
+}
+
+.dxc-editor.editor {
+    border: 1px solid var(--p2s-line);
+    border-radius: 8px;
+    --dxc-light-background: var(--p2s-panel);
+    --dxc-dark-background: var(--p2s-panel);
+    --dxc-editor-focus-ring: none;
+    --dxc-editor-font-size: 13px;
+    --dxc-editor-line-height: 20px;
+    overflow: auto;
+}
+
+.editor-box > .dxc-editor.editor {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    border-radius: 0;
+    --dxc-light-background: var(--p2s-bg);
+    --dxc-dark-background: var(--p2s-bg);
+}
+
+/* Strategies page */
+
+a.brand {
+    color: inherit;
+    text-decoration: none;
+}
+
+.icon-link[aria-current="page"] {
+    color: var(--p2s-accent);
+    background: var(--p2s-hover);
+}
+
+a.pill {
+    color: inherit;
+    text-decoration: none;
+}
+
+.strategies-page {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: 220px minmax(0, 1fr);
+    gap: 32px;
+    padding: 24px 32px 64px;
+}
+
+.strategies-toc {
+    position: sticky;
+    top: 0;
+    align-self: start;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 13px;
+}
+
+.strategies-toc a {
+    color: var(--p2s-muted);
+    text-decoration: none;
+    padding: 2px 8px;
+    border-radius: 6px;
+}
+
+.strategies-toc a:hover,
+.strategies-toc a:focus-visible {
+    color: var(--p2s-ink);
+    background: var(--p2s-hover);
+}
+
+.strategies-toc .toc-group {
+    color: var(--p2s-ink);
+    font-weight: 600;
+    margin-top: 10px;
+}
+
+.strategies-toc .toc-card {
+    padding-left: 18px;
+}
+
+.strategies-list {
+    max-width: 1200px;
+}
+
+.strategies-title {
+    margin: 0 0 4px;
+    font-size: 22px;
+}
+
+.strategies-lede {
+    margin: 0 0 24px;
+    color: var(--p2s-muted);
+}
+
+.strategy-group > h3 {
+    margin: 32px 0 12px;
+    font-size: 17px;
+    border-bottom: 1px solid var(--p2s-line);
+    padding-bottom: 6px;
+}
+
+.strategy-card {
+    border: 1px solid var(--p2s-line);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+    scroll-margin-top: 12px;
+}
+
+.strategy-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.strategy-head h4 {
+    margin: 0;
+    font-size: 15px;
+}
+
+.strategy-reason,
+.strategy-difference {
+    margin: 6px 0 12px;
+}
+
+.strategy-reason code,
+.strategy-difference code {
+    font-size: 12px;
+    padding: 0 2px;
+    border-radius: 4px;
+    background: var(--p2s-hover);
+}
+
+.strategy-sides {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px;
+}
+
+.strategy-side {
+    margin: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.strategy-side figcaption {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--p2s-muted);
+}
+
+.strategy-side pre.dxc {
+    margin: 0;
+    max-height: 420px;
+    overflow: auto;
+    padding: 10px 12px;
+    border: 1px solid var(--p2s-line);
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.strategy-side .error-card {
+    margin: 0;
+}
+
+.strategy-difference {
+    margin-bottom: 0;
+    color: var(--p2s-muted);
+}
+
+.difference-badge {
+    display: inline-block;
+    margin-right: 8px;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--p2s-warn);
+    border: 1px solid currentColor;
+}
+
+@media (max-width: 900px) {
+    .strategies-page {
+        grid-template-columns: minmax(0, 1fr);
+        padding: 16px;
+    }
+
+    .strategies-toc {
+        display: none;
+    }
+
+    .strategy-sides {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+.anchor-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: inherit;
+    text-decoration: none;
+}
+
+.anchor-title:hover,
+.anchor-title:focus-visible {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
+.anchor-title svg,
+.strategies-toc svg {
+    flex: none;
+    color: var(--p2s-accent);
+}
+
+.strategies-toc a {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.strategy-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.strategy-registration {
+    margin-top: 12px;
+}
+
+.strategy-side pre.registration {
+    white-space: pre;
+    color: var(--p2s-ink);
+    background: var(--p2s-hover);
+}
+
+.strategy-side pre.dxc {
+    font-family: var(--p2s-mono);
+    tab-size: 4;
+}
+
+.code-pending {
+    grid-column: 1 / -1;
+    margin: 0;
+    min-height: 120px;
+    color: var(--p2s-muted);
+}
+
+.diagram-pair {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px;
+}
+
+.diagram-side {
+    margin: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.diagram-side figcaption {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--p2s-muted);
+}
+
+/* The drawings carry light theme colours, so they keep a light ground. */
+.diagram {
+    overflow: auto;
+    padding: 10px;
+    border: 1px solid var(--p2s-line);
+    border-radius: 8px;
+    background: #ffffff;
+}
+
+/* Every drawing keeps the scale it was measured at, scrolling where it is
+   wider than its column: the drawing's own max-width, its natural width,
+   caps this width. */
+.diagram > svg {
+    display: block;
+    width: 100000px;
+    margin: 0 auto;
+}
+
+.diagram-failed {
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--p2s-err);
+    border-radius: 8px;
+    color: var(--p2s-err);
+    font-size: 12px;
+}
+
+.diagram-legend {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0;
+    font-size: 12px;
+    color: var(--p2s-muted);
+}
+
+.diagram-legend .swatch {
+    width: 12px;
+    height: 12px;
     border-radius: 3px;
+    border: 1px solid;
 }
 
-/* -------- Panel entrance -------- */
-
-/* Boxes rise into place instead of snapping in. This matters most for the
-   panels that are conditionally rendered: the query panel appears once the
-   translated schema has been applied, the map once a result carries lon / lat,
-   and the animation reads as the page filling itself in rather than a jump.
-   `backwards` fill keeps a staggered box hidden until its delay elapses. */
-@keyframes fade-in-up {
-    from {
-        opacity: 0;
-        transform: translateY(8px);
-    }
-    to {
-        opacity: 1;
-        transform: none;
-    }
+.diagram-legend .swatch:not(:first-child) {
+    margin-left: 10px;
 }
 
-.editors-row > .pane,
-.panel,
-.reverse-panel,
-.map-wrap {
-    animation: fade-in-up 0.4s ease-out backwards;
+.swatch.added {
+    background: #dcfce7;
+    border-color: #16a34a;
 }
 
-/* The SQLite pane trails the PostgreSQL pane, mirroring the direction of the
-   translation the page is about to show. */
-.editors-row > .pane-output {
-    animation-delay: 80ms;
+.swatch.changed {
+    background: #fef3c7;
+    border-color: #d97706;
 }
 
-.map-wrap {
-    animation-delay: 120ms;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .editors-row > .pane,
-    .panel,
-    .reverse-panel,
-    .map-wrap {
-        animation: none;
+@media (max-width: 960px) {
+    .diagram-pair {
+        grid-template-columns: minmax(0, 1fr);
     }
 }

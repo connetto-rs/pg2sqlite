@@ -1,17 +1,18 @@
-//! Step 3: query the populated in-memory SQLite.
+//! Query tab: run a query against the populated in-memory SQLite.
 //! PG inputs go through `pg2sqlite::Pg2Sqlite::translate` first. SQLite inputs
 //! are passed verbatim.
 
 use dioxus::prelude::*;
 use dioxus_free_icons::{
     Icon,
-    icons::fa_solid_icons::{FaPlay, FaTerminal, FaTriangleExclamation},
+    icons::fa_solid_icons::{FaPlay, FaTriangleExclamation},
 };
 
 use crate::{
     components::{
         editor::{SqlEditor, SqlViewer},
         map::{Map, extract_lonlat},
+        output_pane::{EmptyOutput, format_ms},
         results_table::ResultsTable,
         sample_chip::SampleQueryChip,
     },
@@ -25,52 +26,43 @@ use crate::{
 pub fn QueryPanel() -> Element {
     let state: AppState = use_context();
 
-    // The query panel reveals only when the translated schema has
-    // actually been applied to the in-memory SQLite. Otherwise the
-    // user could type a SELECT against a DB whose tables don't exist.
+    if state.sqlite_output.read().is_none() {
+        return rsx! { EmptyOutput {} };
+    }
+    // A query needs the translated schema applied, or its tables do not exist.
     if !*state.apply_ok.read() {
-        return rsx! {};
+        return rsx! {
+            p { class: "output-empty",
+                "The in-page SQLite refused the translation, so there is no database to query. The SQLite tab shows why."
+            }
+        };
     }
 
     let query = state.query_input.read().clone();
     let run_disabled = query.trim().is_empty();
     let display = state.query_result.read().clone();
 
-    let on_run = move |_| run_query(state);
-
     rsx! {
-        section { class: "panel query-panel",
-            div { class: "panel-header",
-                h2 { class: "panel-title",
-                    Icon {
-                        width: 16,
-                        height: 16,
-                        icon: FaTerminal,
-                        class: "title-icon".to_string(),
-                    }
-                    "Query the populated database"
-                }
+        div { class: "tab-body", role: "tabpanel",
+            div { class: "tab-toolbar",
+                SampleQueriesStrip {}
                 DialectToggle {}
             }
-
-            SampleQueriesStrip {}
-
             SqlEditor {
                 value: query,
                 aria_label: "Query SQL".to_string(),
                 oninput: move |v| state.query_input.clone().set(v),
             }
-
-            div { class: "query-panel-actions",
+            div { class: "tab-actions",
                 button {
-                    class: "primary",
+                    r#type: "button",
+                    class: "pill run",
                     disabled: run_disabled,
-                    onclick: on_run,
-                    Icon { width: 14, height: 14, icon: FaPlay, class: "btn-icon".to_string() }
-                    " Run"
+                    onclick: move |_| run_query(state),
+                    Icon { width: 12, height: 12, icon: FaPlay }
+                    "Run"
                 }
             }
-
             if let Some(display) = display {
                 QueryDisplayCard { display: display }
             }
@@ -81,27 +73,20 @@ pub fn QueryPanel() -> Element {
 #[component]
 fn DialectToggle() -> Element {
     let state: AppState = use_context();
-    let dialect = *state.query_dialect.read();
+    let mut query_dialect = state.query_dialect;
+    let current = query_dialect();
 
     rsx! {
-        div { class: "dialect-toggle",
-            label {
-                input {
-                    r#type: "radio",
-                    name: "query-dialect",
-                    checked: dialect == QueryDialect::Postgres,
-                    onchange: move |_| state.query_dialect.clone().set(QueryDialect::Postgres),
+        div { class: "segmented", role: "group", aria_label: "Query dialect",
+            for (label, dialect) in [("PostgreSQL", QueryDialect::Postgres), ("SQLite", QueryDialect::Sqlite)] {
+                button {
+                    r#type: "button",
+                    class: if current == dialect { "seg-option active" } else { "seg-option" },
+                    title: "Write the query in {label}",
+                    "aria-pressed": (current == dialect).to_string(),
+                    onclick: move |_| query_dialect.set(dialect),
+                    "{label}"
                 }
-                " PostgreSQL"
-            }
-            label {
-                input {
-                    r#type: "radio",
-                    name: "query-dialect",
-                    checked: dialect == QueryDialect::Sqlite,
-                    onchange: move |_| state.query_dialect.clone().set(QueryDialect::Sqlite),
-                }
-                " SQLite"
             }
         }
     }
@@ -166,15 +151,10 @@ fn QueryDisplayCard(display: QueryDisplay) -> Element {
     }
 }
 
-fn format_ms(ms: f64) -> String {
-    if ms < 1.0 { format!("{ms:.2}") } else { format!("{ms:.1}") }
-}
-
 #[component]
 fn SampleQueriesStrip() -> Element {
     let state: AppState = use_context();
-    let pg_input = state.pg_input.read().clone();
-    let Some(sample) = find_sample_by_sql(&pg_input) else {
+    let Some(sample) = find_sample_by_sql(&state.pg_input.read()) else {
         return rsx! {};
     };
     if sample.queries.is_empty() {
@@ -182,20 +162,17 @@ fn SampleQueriesStrip() -> Element {
     }
 
     rsx! {
-        div { class: "sample-queries",
-            span { class: "sample-queries-label", "Try these queries" }
-            div { class: "sample-queries-chips",
-                for query in sample.queries.iter() {
-                    SampleQueryChip {
-                        label: query.label,
-                        sql: query.sql,
-                        kind: query.kind,
-                        on_click: move |_| {
-                            state.query_dialect.clone().set(query.dialect);
-                            state.query_input.clone().set(query.sql.to_string());
-                            run_query(state);
-                        },
-                    }
+        div { class: "pills", role: "group", aria_label: "Sample queries",
+            for query in sample.queries.iter() {
+                SampleQueryChip {
+                    label: query.label,
+                    sql: query.sql,
+                    kind: query.kind,
+                    on_click: move |_| {
+                        state.query_dialect.clone().set(query.dialect);
+                        state.query_input.clone().set(query.sql.to_string());
+                        run_query(state);
+                    },
                 }
             }
         }

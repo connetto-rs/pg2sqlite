@@ -42,8 +42,8 @@ pub fn run(sql: &str) -> QueryOutcome {
     type RawCapture = Result<(Option<Vec<String>>, Vec<Vec<String>>), String>;
 
     let outcome = db::with_conn(|conn| -> Result<QueryOutcome, String> {
-        // Drain the cursor in a nested scope to drop the `&mut conn` borrow before the
-        // `changes()` fallback re-borrows it.
+        // Drain the cursor in a nested scope to drop the `&mut conn` borrow
+        // before the `changes()` fallback re-borrows it.
         let captured: RawCapture = {
             let cursor = LoadConnection::<diesel::connection::DefaultLoadingMode>::load(
                 conn,
