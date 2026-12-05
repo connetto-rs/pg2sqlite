@@ -739,6 +739,30 @@ SELECT timing || ' ' || branch FROM log ORDER BY timing;";
     );
 }
 
+/// A helper the trigger calls is no trigger function, so a `tg_when` it reads
+/// is the column of that name and keeps its value.
+#[test]
+fn a_helper_reads_its_tg_when_column() {
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY);
+CREATE TABLE marks (tg_when TEXT);
+CREATE TABLE log (seen TEXT);
+INSERT INTO marks VALUES ('the column');
+CREATE FUNCTION copy_mark() RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+INSERT INTO log SELECT tg_when FROM marks;
+END $$;
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+PERFORM copy_mark();
+RETURN NEW;
+END $$;
+CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+INSERT INTO t (id) VALUES (1);
+SELECT seen FROM log;";
+    assert_eq!(
+        helpers::run_translated::run_translated_default(sql),
+        vec![Some("the column".to_owned())]
+    );
+}
+
 /// A trigger special other than `TG_OP`, `TG_WHEN` and `TG_TABLE_NAME` is
 /// refused at translation, since emitted bare SQLite reads it as a column and
 /// rejects the trigger only when it is created.

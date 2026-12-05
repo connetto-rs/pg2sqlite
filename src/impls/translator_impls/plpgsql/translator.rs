@@ -1934,9 +1934,10 @@ impl PlPgSqlTranslator {
                 }
             }
             "TG_WHEN" => {
-                if let Some(when) = facts.when() {
-                    *expr =
-                        Expr::Value(Value::SingleQuotedString(when.to_string()).with_empty_span());
+                if let Some(period) = facts.period {
+                    *expr = Expr::Value(
+                        Value::SingleQuotedString(period.to_string()).with_empty_span(),
+                    );
                 }
             }
             "TG_TABLE_NAME" => {

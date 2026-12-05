@@ -63,16 +63,6 @@ impl TriggerFacts {
         matches!(self.period, Some(TriggerPeriod::After))
     }
 
-    /// When the trigger fires, spelled as `TG_WHEN` reads it.
-    pub(crate) fn when(&self) -> Option<&'static str> {
-        match self.period? {
-            TriggerPeriod::Before => Some("BEFORE"),
-            TriggerPeriod::After => Some("AFTER"),
-            TriggerPeriod::InsteadOf => Some("INSTEAD OF"),
-            TriggerPeriod::For => None,
-        }
-    }
-
     /// The row an INSERT-only or DELETE-only trigger has none of, `OLD` or
     /// `NEW`, whose fields read as `NULL`.
     pub(crate) fn absent_row(&self) -> Option<&'static str> {
