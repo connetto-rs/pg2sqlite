@@ -54,7 +54,10 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        derived_writes::{definer_hidden_read, foreign_key_left_to_server, trigger_left_to_server},
+        derived_writes::{
+            added_key_check_left_to_server, definer_hidden_read, foreign_key_left_to_server,
+            trigger_left_to_server,
+        },
         object_name::{
             append_suffix, last_ident, last_ident_value_or_display,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident, reads_column,
@@ -1056,8 +1059,9 @@ fn translate_alter_table_operation(
         | AlterTableOperation::ForceRowLevelSecurity
         | AlterTableOperation::NoForceRowLevelSecurity
         | AlterTableOperation::OwnerTo { .. } => Ok(None),
-        // A key into a table off the replica, left to the server, or into
-        // hidden rows adds nothing.
+        // A key into a table off the replica, left to the server, into hidden
+        // rows, or whose actions the replica runs as triggers marking the
+        // server's writes adds nothing.
         AlterTableOperation::AddConstraint {
             constraint: sqlparser::ast::TableConstraint::ForeignKey(key),
             ..
@@ -1072,7 +1076,8 @@ fn translate_alter_table_operation(
                 emit,
             )?
             || hidden_referenced_rows::hidden_rows(&key.foreign_table, schema, options)?
-                .is_some() =>
+                .is_some()
+            || added_key_check_left_to_server(key, &alter_table.name, schema, options, emit)? =>
         {
             Ok(None)
         }

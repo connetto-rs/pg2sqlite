@@ -2207,17 +2207,20 @@ impl Pg2SqliteOptions {
     /// into or out of it is left to the server.
     ///
     /// A foreign key whose `ON DELETE` or `ON UPDATE` action is `CASCADE`,
-    /// `SET NULL` or `SET DEFAULT` is left out whole, since SQLite runs the
-    /// action itself where no call can mark it, and kept as `NO ACTION` it
-    /// would refuse an offline delete of a parent whose children the server
-    /// removes.
+    /// `SET NULL` or `SET DEFAULT` runs that action as triggers on the
+    /// referenced table, each write between the same calls, so the checks the
+    /// replica keeps read the rows PostgreSQL holds after its actions. A key
+    /// whose actions lead back to its own trigger through other keys is
+    /// refused, since SQLite fires a trigger once in a chain, and one that
+    /// `ALTER TABLE` adds leaves its referencing check to the server, since
+    /// SQLite adds no foreign key to an existing table.
     /// [`Pg2Sqlite::translate_with_report`](crate::pg2sqlite::Pg2Sqlite::translate_with_report)
-    /// names each such key in a
+    /// names each key and trigger the replica leaves to the server in a
     /// [`TranslationWarning::LeftToServer`](crate::warnings::TranslationWarning::LeftToServer),
     /// and each policy, `CHECK`, trigger, unique key or index and foreign key
-    /// the replica keeps that reads what its action changes, which it judges
-    /// on the rows as they were before the action until the server's rows
-    /// arrive, in a
+    /// the replica keeps that reads what such a trigger or key action writes,
+    /// which it judges on the rows as they were before that write until the
+    /// server's rows arrive, in a
     /// [`TranslationWarning::ReadsLeftToServer`](crate::warnings::TranslationWarning::ReadsLeftToServer).
     ///
     /// ```

@@ -21,13 +21,7 @@
 //! [`with_postgres_major`](crate::options::Pg2SqliteOptions::with_postgres_major)
 //! names that major.
 //! A `NO ACTION` key declared `DEFERRABLE INITIALLY DEFERRED` queues that
-//! check for the commit, as a deferred constraint trigger does. Under
-//! [`with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function)
-//! the actions writing referencing rows are the server's, and only the
-//! refusals stay. A queued delete check beside another key whose
-//! `ON DELETE CASCADE` reaches the same referenced row refuses only the rows
-//! a NULL keeps out of that cascade, since PostgreSQL runs the cascade before
-//! the commit.
+//! check for the commit, as a deferred constraint trigger does.
 //!
 //! SQLite fires a trigger once in a chain of triggers, so a key referencing
 //! its own table cascades a delete through a recursive query, and a key whose
@@ -53,6 +47,14 @@
 //! key action frame on the definer stack, which the referencing table's guards
 //! let through. A row the server delivers fires them too, as it fires SQLite's
 //! own actions.
+//!
+//! Under
+//! [`with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function)
+//! every key whose actions write referencing rows keeps them as the same
+//! triggers, each write between calls of the named function as the server
+//! derives it, and a row the server delivers fires none of them. The replica
+//! then holds at commit the rows PostgreSQL holds after its actions, which its
+//! deferred checks read.
 //!
 //! A key also runs its check or action as a trigger where SQLite's own key
 //! would run it out of PostgreSQL's order with the referenced table's other
@@ -80,7 +82,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        derived_writes::cascading_siblings,
+        derived_writes::marked,
         object_name::{
             COLUMN_LOOKUP_CASE, append_suffix, last_ident_value_or_display,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
@@ -182,7 +184,7 @@ fn acts_past_guards(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    if !actions_write_rows(key, options)
+    if !writes_referencing_rows(key)
         || !(guards_writes(child, schema, options)?
             || fires_owned_triggers(child, key, schema, options)?)
     {
@@ -191,11 +193,32 @@ fn acts_past_guards(
     runs_as_triggers(&child.name, key, schema, options)
 }
 
-/// Whether the actions of `key` write rows on the replica, which leaves no
-/// write to the server's derived writes.
-fn actions_write_rows(key: &ForeignKeyConstraint, options: &TranslationContext<'_>) -> bool {
-    options.get_server_derived_write_function().is_none()
-        && [key.on_delete, key.on_update].into_iter().flatten().any(writes_rows)
+/// Whether an action of `key` writes referencing rows.
+fn writes_referencing_rows(key: &ForeignKeyConstraint) -> bool {
+    [key.on_delete, key.on_update].into_iter().flatten().any(writes_rows)
+}
+
+/// Whether the replica runs the actions of `key` writing rows, which `child`
+/// declares, as triggers on the referenced table: those writing rows past the
+/// guards of `child`, and every one under
+/// [`with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function),
+/// which marks their writes as the server's.
+///
+/// # Errors
+///
+/// Fails as [`hidden_rows`] does.
+pub(crate) fn runs_actions(
+    child: &CreateTable,
+    key: &ForeignKeyConstraint,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<bool, Error> {
+    if options.get_server_derived_write_function().is_none() {
+        return acts_past_guards(child, key, schema, options);
+    }
+    Ok(writes_referencing_rows(key)
+        && Withheld::referenced_by(key, schema, options)?.is_empty()
+        && runs_as_triggers(&child.name, key, schema, options)?)
 }
 
 /// Whether the replica runs the actions of `key`, which the table `child`
@@ -267,12 +290,12 @@ pub(crate) fn receives_key_actions(
 
 /// `key`, which the table `table` names declares on its `columns`, with the
 /// actions its SQLite foreign key runs, `None` when they are the declared
-/// ones. The actions writing rows that its triggers run past the table's
-/// guards or in PostgreSQL's order ([`firing_order`]) leave the key, and a
-/// `RESTRICT` into `table` itself or checked in that order is SQLite's `NO
-/// ACTION`.
-/// PostgreSQL checks a `RESTRICT` into its own table once the statement has
-/// written every row, where SQLite's checks each row as it goes and so
+/// ones. The actions writing rows that [`runs_actions`] runs as triggers or
+/// that run in PostgreSQL's order ([`firing_order`]) leave the key, and a
+/// `RESTRICT` into `table` itself checked as each statement ends or checked in
+/// that order is SQLite's `NO ACTION`. PostgreSQL checks a `RESTRICT` into its
+/// own table once the statement has written every row, where SQLite's checks
+/// each row as it goes and so
 /// refuses a statement removing a row with every row referencing it.
 ///
 /// # Errors
@@ -286,7 +309,7 @@ pub(crate) fn sqlite_actions(
     options: &TranslationContext<'_>,
 ) -> Result<Option<ForeignKeyConstraint>, Error> {
     let Some(child) = resolve_translation_table(schema, table)? else { return Ok(None) };
-    let guarded = acts_past_guards(child, key, schema, options)?;
+    let guarded = runs_actions(child, key, schema, options)?;
     let restricts_itself = [key.on_delete, key.on_update]
         .contains(&Some(ReferentialAction::Restrict))
         && key.characteristics.is_none_or(|characteristics| {
@@ -508,42 +531,6 @@ impl<'s> Key<'s> {
             .collect()
     }
 
-    /// Which referencing rows the key's queued check on deleting a referenced
-    /// row still finds once the server ran the cascades of
-    /// [`cascading_siblings`] on the same row.
-    fn delete_survivors(
-        &self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
-    ) -> Result<Survivors, Error> {
-        let siblings = cascading_siblings(
-            self.constraint,
-            &self.constraint.columns,
-            &self.table.name,
-            schema,
-            options,
-        )?;
-        if siblings.is_empty() {
-            return Ok(Survivors::Every);
-        }
-        if siblings.iter().any(|sibling| sibling.nullable.is_empty()) {
-            return Ok(Survivors::Removed);
-        }
-        let condition = siblings
-            .iter()
-            .map(|sibling| {
-                let nulls: Vec<String> = sibling
-                    .nullable
-                    .iter()
-                    .map(|column| format!("{} IS NULL", quoted_ident(column)))
-                    .collect();
-                format!("({})", nulls.join(" OR "))
-            })
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        Ok(Survivors::Matching(condition))
-    }
-
     /// The names the key's triggers and refusal carry after `rename`.
     fn names(&self, rename: Option<Rename<'_>>) -> Names {
         let child = last_ident_value_or_display(&renamed(&self.table.name, rename));
@@ -645,11 +632,11 @@ impl<'s> Key<'s> {
         if hidden_rows(&self.constraint.foreign_table, schema, options)?.is_some() {
             return Ok(true);
         }
-        let past_guards = match resolve_translation_table(schema, &self.table.name)? {
-            Some(child) => acts_past_guards(child, self.constraint, schema, options)?,
+        let runs = match resolve_translation_table(schema, &self.table.name)? {
+            Some(child) => runs_actions(child, self.constraint, schema, options)?,
             None => false,
         };
-        Ok(past_guards || self.ordered(schema, options)?.contains(&true))
+        Ok(runs || self.ordered(schema, options)?.contains(&true))
     }
 
     /// Whether the replica could keep the key's referenced side as triggers,
@@ -662,21 +649,10 @@ impl<'s> Key<'s> {
         options: &TranslationContext<'_>,
     ) -> Result<bool, Error> {
         Ok(hidden_rows(&self.constraint.foreign_table, schema, options)?.is_some()
-            || (actions_write_rows(self.constraint, options)
+            || (writes_referencing_rows(self.constraint)
                 && runs_as_triggers(&self.table.name, self.constraint, schema, options)?)
             || self.ordered(schema, options)?.contains(&true))
     }
-}
-
-/// The referencing rows a key's queued delete check still finds once the
-/// server's cascades of the same referenced row ran.
-enum Survivors {
-    /// Every referencing row.
-    Every,
-    /// The rows matching a condition on the referencing table.
-    Matching(String),
-    /// None.
-    Removed,
 }
 
 /// The names a key's triggers and refusal carry.
@@ -732,8 +708,7 @@ impl Event {
     }
 }
 
-/// Whether `action` writes referencing rows, which a replica leaving the
-/// writes the server derives leaves to the server.
+/// Whether `action` writes referencing rows.
 pub(crate) fn writes_rows(action: ReferentialAction) -> bool {
     matches!(
         action,
@@ -773,7 +748,7 @@ pub(crate) fn declared(
 /// The statements keeping the referenced side of `key`, its columns read from
 /// `written` and its rows hidden or not as `schema` holds them, under the
 /// names `rename` gives its tables, every action for a key into rows a policy
-/// may hide, the actions writing rows past the referencing table's guards and
+/// may hide, the actions writing rows [`runs_actions`] runs as triggers and
 /// what runs in PostgreSQL's order for any other.
 fn referenced_side(
     key: &Key<'_>,
@@ -785,14 +760,17 @@ fn referenced_side(
 ) -> Result<Vec<Statement>, Error> {
     let hidden = hidden_rows(&key.constraint.foreign_table, schema, options)?;
     let hides = hidden.is_some();
-    let past_guards = match resolve_translation_table(schema, &key.table.name)? {
-        Some(child) => acts_past_guards(child, key.constraint, schema, options)?,
-        None => false,
+    let (runs, past_guards) = match resolve_translation_table(schema, &key.table.name)? {
+        Some(child) => {
+            (
+                runs_actions(child, key.constraint, schema, options)?,
+                acts_past_guards(child, key.constraint, schema, options)?,
+            )
+        }
+        None => (false, false),
     };
     let ordered = if hides { [false; 2] } else { key.ordered(schema, options)? };
-    if (!hides && !past_guards && !ordered.contains(&true))
-        || key.references_withheld(schema, options)?
-    {
+    if (!hides && !runs && !ordered.contains(&true)) || key.references_withheld(schema, options)? {
         return Ok(Vec::new());
     }
     let names = key.names(rename);
@@ -804,32 +782,22 @@ fn referenced_side(
             policies,
         });
     }
-    if options.get_server_derived_write_function().is_none() {
-        refuse_cycle(key, schema, options)?;
-    }
+    refuse_cycle(key, hides, past_guards, schema, options)?;
     let parent_backed =
         hides || names_table_with_backing(schema, &key.constraint.foreign_table, options)?;
     let parts = Parts::of(key, written, written, parent_backed, options, rename)?;
-    let survivors = key.delete_survivors(written, options)?;
+    let derived = options.get_server_derived_write_function();
     let mut statements = Vec::new();
     let mut queued = Vec::new();
     for ((event, action), ordered) in key.actions().into_iter().zip(ordered) {
-        let kept = hides || ordered || (past_guards && writes_rows(action));
-        if !kept
-            || (writes_rows(action) && options.get_server_derived_write_function().is_some())
-            || (event == Event::Delete && matches!(survivors, Survivors::Removed))
-        {
+        if !(hides || ordered || (runs && writes_rows(action))) {
             continue;
         }
-        let surviving = match (event, &survivors) {
-            (Event::Delete, Survivors::Matching(condition)) => Some(condition.as_str()),
-            _ => None,
-        };
         let (body, refused) = match action {
             ReferentialAction::NoAction | ReferentialAction::Restrict => {
                 (
                     raise(&refusal_message(key, &names, event, action, options)?),
-                    Some(parts.refused(action == ReferentialAction::NoAction, surviving)),
+                    Some(parts.refused(action == ReferentialAction::NoAction)),
                 )
             }
             ReferentialAction::Cascade => (parts.cascade(event), None),
@@ -846,9 +814,14 @@ fn referenced_side(
             Some(condition) if key.queues(action) => (format!("{body} WHERE {condition}"), None),
             refused => (body, refused),
         };
-        let mut firing = parts.event(event, &body, when, hides, options)?;
-        if past_guards && writes_rows(action) {
-            firing.body = definer::as_key_action(firing.body);
+        let mut firing = parts.event(event, &body, when, hides || derived.is_some(), options)?;
+        if writes_rows(action) {
+            if let Some(function) = derived {
+                firing.body = marked(firing.body, function, options);
+            }
+            if past_guards {
+                firing.body = definer::as_key_action(firing.body);
+            }
         }
         if key.queues(action) {
             queued.push(firing);
@@ -926,12 +899,16 @@ struct Firing<'s> {
 
 /// Refuses `key` when the rows its actions write lead, through the actions of
 /// the keys `schema` holds, back to the event that fires its own trigger,
-/// which SQLite does not fire twice in one chain.
+/// which SQLite does not fire twice in one chain. `hides` tells a key into
+/// rows a policy may hide, and `past_guards` one whose actions write past its
+/// referencing table's guards, from one running in PostgreSQL's order.
 ///
 /// A key referencing its own table is exempt on its own delete, which its
 /// trigger carries through itself.
 fn refuse_cycle(
     key: &Key<'_>,
+    hides: bool,
+    past_guards: bool,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<(), Error> {
@@ -962,13 +939,30 @@ fn refuse_cycle(
         let mut seen = Vec::new();
         let returns = !(self_cascade && event == Event::Delete) && first.fires(&start);
         if returns || reaches(&first, &start, &keys, &own, self_cascade, &mut seen, &mut path) {
+            let child = last_ident_value_or_display(&key.table.name);
+            let (reason, remedy) = if options.get_server_derived_write_function().is_some() {
+                ("writes rows the server derives, which the replica marks as it writes them", None)
+            } else if hides {
+                (
+                    "references rows a policy may hide from the acting role",
+                    Some(format!(
+                        "read every row of {}",
+                        last_ident_value_or_display(&parent.name)
+                    )),
+                )
+            } else if past_guards {
+                ("writes rows the acting role may not write itself", Some(format!("write {child}")))
+            } else {
+                ("runs in PostgreSQL's order with its referenced table's triggers", None)
+            };
+            let remedy =
+                remedy.map_or_else(String::new, |remedy| format!(", or let the role {remedy}"));
             return Err(Error::forward_refusal(format!(
-                "the foreign key {} of {} is on a cycle of actions writing rows, as its ON {} \
-                 action leads back through {}. SQLite fires a trigger once in a \
-                 chain, so the replica cannot carry such actions through as PostgreSQL does. \
-                 Break the cycle of actions writing rows.",
+                "the foreign key {} of {child} {reason}, so the replica keeps its actions as \
+                 triggers, and its ON {} action leads back to its own trigger through {}. SQLite \
+                 fires a trigger once in a chain, so the replica cannot carry the actions through \
+                 as PostgreSQL does. Break the cycle of actions writing rows{remedy}.",
                 key.name,
-                last_ident_value_or_display(&key.table.name),
                 event.keyword(),
                 path.join(" -> "),
             )));
@@ -1059,18 +1053,12 @@ pub(crate) fn deferred_checks(
 ) -> Result<Vec<DeferredTrigger>, Error> {
     let mut checks = Vec::new();
     for key in Key::of(table, schema)? {
-        let mut events = key.queued_events();
+        let events = key.queued_events();
         if events.is_empty()
             || hidden_rows(&key.constraint.foreign_table, schema, options)?.is_none()
             || key.references_withheld(schema, options)?
         {
             continue;
-        }
-        if matches!(key.delete_survivors(schema, options)?, Survivors::Removed) {
-            events.retain(|event| *event != DeferredEvent::Delete);
-            if events.is_empty() {
-                continue;
-            }
         }
         checks.push(key.names(None).deferred_check(events));
     }
@@ -1245,14 +1233,11 @@ impl Parts {
             .join(" AND ")
     }
 
-    /// Whether a referencing row remains, among those `surviving` names when
-    /// given, and, `again`, no referenced row holds the key once more.
-    fn refused(&self, again: bool, surviving: Option<&str>) -> String {
-        let mut matched = self.referencing_old();
-        if let Some(surviving) = surviving {
-            matched = format!("{matched} AND {surviving}");
-        }
-        let remaining = format!("EXISTS (SELECT 1 FROM {} WHERE {matched})", self.referencing);
+    /// Whether a referencing row remains, and, `again`, no referenced row
+    /// holds the key once more.
+    fn refused(&self, again: bool) -> String {
+        let remaining =
+            format!("EXISTS (SELECT 1 FROM {} WHERE {})", self.referencing, self.referencing_old());
         if again {
             let held = self
                 .referenced_columns

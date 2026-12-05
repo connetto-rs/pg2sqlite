@@ -283,6 +283,29 @@ fn a_tree_deleting_its_descendants_still_translates() {
 }
 
 #[test]
+fn a_cycle_of_cascades_beside_a_trigger_is_refused() {
+    let refusal = Pg2Sqlite::default()
+        .sql(
+            "CREATE TABLE log (seen INT);
+             CREATE TABLE nodes (id INT PRIMARY KEY, a INT UNIQUE, b INT UNIQUE,
+               FOREIGN KEY (b) REFERENCES nodes (a) ON UPDATE CASCADE,
+               FOREIGN KEY (a) REFERENCES nodes (b) ON UPDATE CASCADE);
+             CREATE FUNCTION on_update() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN INSERT INTO log VALUES (1); RETURN NULL; END $$;
+             CREATE TRIGGER \"Audit\" AFTER UPDATE ON nodes
+               FOR EACH ROW EXECUTE FUNCTION on_update();",
+        )
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect_err("SQLite fires a trigger once in a chain")
+        .to_string();
+    assert!(
+        refusal.contains("runs in PostgreSQL's order with its referenced table's triggers"),
+        "{refusal}"
+    );
+}
+
+#[test]
 fn a_delivered_delete_runs_the_cascade_beside_its_trigger_alone() {
     let count = "INSERT INTO log SELECT count(*) FROM sessions WHERE user_id = OLD.id;";
     let pg = with_trigger("ON DELETE CASCADE", "\"Audit\"", count);
