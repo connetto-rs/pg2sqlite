@@ -739,6 +739,29 @@ SELECT timing || ' ' || branch FROM log ORDER BY timing;";
     );
 }
 
+/// A trigger special other than `TG_OP`, `TG_WHEN` and `TG_TABLE_NAME` is
+/// refused at translation, since emitted bare SQLite reads it as a column and
+/// rejects the trigger only when it is created.
+#[test]
+fn an_unfolded_trigger_special_is_refused() {
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY);
+CREATE TABLE log (level TEXT);
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+INSERT INTO log VALUES (TG_LEVEL);
+RETURN NEW;
+END $$;
+CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();";
+    let translated = helpers::translate_pg(sql, &Pg2SqliteOptions::default());
+    assert!(
+        matches!(
+            &translated,
+            Err(pg2sqlite::prelude::Error::TranslationRefusal(refusal))
+                if refusal.detail().contains("TG_LEVEL")
+        ),
+        "{translated:?}"
+    );
+}
+
 /// SQLite's trigger body grammar takes no `WITH` before an `UPDATE`, so the
 /// CTE has to become a derived table where it is read. Emitted as written,
 /// `CREATE TRIGGER` failed with a syntax error at `UPDATE`.
