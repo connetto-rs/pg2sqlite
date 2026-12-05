@@ -858,6 +858,11 @@ impl Trackers {
                 emit,
             )?
         };
+        self.trigger_slots.follow_emitted(
+            &mut reshaped,
+            shape,
+            &at.context.with_written_schema(binding),
+        )?;
         self.overlay_mirrors.follow(&mut reshaped, shape, at.context)?;
         self.marker_tables.create_named(&mut reshaped);
         self.attachments.follow_emitted(&reshaped);
@@ -2025,6 +2030,14 @@ impl Pg2Sqlite {
         };
         let mut follower = TriggerFollower::seeded(initial_schema);
         let initial_triggers = context.seed_table_triggers(initial_schema);
+        if let Some(initial) = initial_schema {
+            // The initial schema's keys joined slots as its own triggers placed
+            // them.
+            let seeded = context.with_table_triggers(&initial_triggers);
+            trackers
+                .trigger_slots
+                .seed_keys(initial, &seeded.with_batch_triggers(&initial_triggers))?;
+        }
         trackers.shape_triggers.clone_from(&initial_triggers);
         context.settle_batch_triggers(statements, &initial_triggers);
         let outline = crate::history::transactions::Outline::new(statements, dispositions);

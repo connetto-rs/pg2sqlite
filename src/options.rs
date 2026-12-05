@@ -279,6 +279,9 @@ pub(crate) struct PrewalkCatalogs {
     /// the triggers it fires run as, since SQLite fixes a key's actions with
     /// its table.
     batch_triggers: Vec<TableTrigger>,
+    /// The tables the batch renames, in its order, each from its name to the
+    /// new one.
+    batch_renames: Vec<(TableKey, TableKey)>,
     /// The deferred constraint triggers the translation unit creates.
     deferred_triggers: Vec<crate::impls::translator_impls::deferred_constraint::DeferredTrigger>,
     /// The request's zone, resolved the first time an operation needs it.
@@ -301,6 +304,8 @@ pub(crate) struct PrewalkCatalogs {
 pub(crate) struct TableTrigger {
     /// The trigger's name as written.
     pub(crate) name: String,
+    /// The name PostgreSQL stores, by which it orders a table's triggers.
+    pub(crate) folded_name: String,
     /// The table's or view's identity.
     pub(crate) table: TableKey,
     /// The events the trigger fires on.
@@ -1365,10 +1370,28 @@ impl<'a> TranslationContext<'a> {
         seeded: &[TableTrigger],
     ) {
         let mut triggers = seeded.to_vec();
+        let mut renames = Vec::new();
         for statement in statements {
             follow_table_triggers(&mut triggers, statement);
+            renames.extend(table_renames(statement));
         }
-        self.catalogs.to_mut().batch_triggers = triggers;
+        let catalogs = self.catalogs.to_mut();
+        catalogs.batch_triggers = triggers;
+        catalogs.batch_renames = renames;
+    }
+
+    /// The identity `table`, as a statement of the batch names it, holds once
+    /// the batch has run, which keys the triggers of
+    /// [`batch_triggers`](Self::batch_triggers). A table created under a name
+    /// the batch renamed earlier takes the renamed table's identity too.
+    pub(crate) fn batch_table(&self, table: TableKey) -> TableKey {
+        if self.batch_trigger_catalog.is_some() {
+            return table;
+        }
+        self.catalogs
+            .batch_renames
+            .iter()
+            .fold(table, |table, (from, to)| if table == *from { to.clone() } else { table })
     }
 
     /// The triggers each table carries once the batch has run, or as the
@@ -1556,7 +1579,7 @@ pub(crate) fn follow_table_triggers(
     triggers: &mut Vec<TableTrigger>,
     statement: &sqlparser::ast::Statement,
 ) {
-    use sqlparser::ast::{AlterTableOperation, ObjectType, RenameTableNameKind, Statement};
+    use sqlparser::ast::{ObjectType, Statement};
 
     use crate::impls::object_name::last_ident_value_or_display;
 
@@ -1574,19 +1597,8 @@ pub(crate) fn follow_table_triggers(
             let dropped: Vec<TableKey> = names.iter().map(table_key).collect();
             triggers.retain(|kept| !dropped.contains(&kept.table));
         }
-        Statement::AlterTable(alter_table) => {
-            for operation in &alter_table.operations {
-                let AlterTableOperation::RenameTable {
-                    table_name: RenameTableNameKind::As(renamed) | RenameTableNameKind::To(renamed),
-                } = operation
-                else {
-                    continue;
-                };
-                let from = table_key(&alter_table.name);
-                let mut to = table_key(renamed);
-                if renamed.0.len() == 1 {
-                    to.temporary = from.temporary;
-                }
+        Statement::AlterTable(_) => {
+            for (from, to) in table_renames(statement) {
                 for kept in triggers.iter_mut() {
                     if kept.table == from {
                         kept.table.clone_from(&to);
@@ -1596,6 +1608,31 @@ pub(crate) fn follow_table_triggers(
         }
         _ => {}
     }
+}
+
+/// The tables `statement` renames, each from its name to the new one.
+fn table_renames(statement: &sqlparser::ast::Statement) -> Vec<(TableKey, TableKey)> {
+    use sqlparser::ast::{AlterTableOperation, RenameTableNameKind, Statement};
+
+    let Statement::AlterTable(alter_table) = statement else { return Vec::new() };
+    alter_table
+        .operations
+        .iter()
+        .filter_map(|operation| {
+            let AlterTableOperation::RenameTable {
+                table_name: RenameTableNameKind::As(renamed) | RenameTableNameKind::To(renamed),
+            } = operation
+            else {
+                return None;
+            };
+            let from = table_key(&alter_table.name);
+            let mut to = table_key(renamed);
+            if renamed.0.len() == 1 {
+                to.temporary = from.temporary;
+            }
+            Some((from, to))
+        })
+        .collect()
 }
 
 /// Records `trigger` in `triggers`, in place of one of its name on its table.
@@ -1608,6 +1645,7 @@ fn register_table_trigger(
     let table = table_key(&trigger.table_name);
     triggers.retain(|kept| kept.table != table || !kept.name.eq_ignore_ascii_case(&name));
     triggers.push(TableTrigger {
+        folded_name: crate::impls::translator_impls::trigger_slots::folded(&trigger.name),
         name,
         table,
         events: trigger.events.clone(),

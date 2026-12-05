@@ -518,7 +518,7 @@ fn a_skipped_nested_statement_does_not_check_the_enclosing_statement_early() {
            INSERT INTO p VALUES (OLD.id);
            RETURN OLD;
          END $$;
-         CREATE TRIGGER restore_parent AFTER DELETE ON p
+         CREATE TRIGGER \"Parent_restore\" AFTER DELETE ON p
          FOR EACH ROW EXECUTE FUNCTION restore_parent();",
         schema("", false)
     );

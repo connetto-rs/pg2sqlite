@@ -208,7 +208,7 @@ fn read_written<V: VisitMut>(node: &mut V, records: &ObjectName, assigned: &[Str
 
 /// `statement` run only where `condition` holds, an `INSERT ... VALUES` split
 /// into one `INSERT ... SELECT` per row.
-fn guarded(statement: Statement, condition: &Expr) -> Result<Vec<Statement>, Error> {
+pub(crate) fn guarded(statement: Statement, condition: &Expr) -> Result<Vec<Statement>, Error> {
     let rows = match &statement {
         Statement::Insert(insert) => {
             match insert.source.as_deref().map(|source| source.body.as_ref()) {

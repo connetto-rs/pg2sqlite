@@ -11,9 +11,12 @@ use diesel::{
     sql_types::{Integer, Nullable},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::{helpers, support::transaction::transaction};
+use crate::{
+    helpers,
+    support::{refusal::refusal, transaction::transaction},
+};
 
 diesel::table! {
     /// The referenced table.
@@ -152,13 +155,6 @@ fn rows(connection: &mut SqliteConnection, table: &str) -> Vec<Row> {
 
 fn row(id: i32, parent_id: Option<i32>) -> Row {
     Row { id, parent_id }
-}
-
-/// The SQLSTATE and message the replica refuses `sql` with.
-fn refusal(connection: &mut SqliteConnection, sql: &str) -> String {
-    let error = connection.batch_execute(sql).expect_err("the write is refused").to_string();
-    let refused = postgres_error(&error).unwrap_or_else(|| panic!("no PostgreSQL error: {error}"));
-    format!("{}: {}", refused.sqlstate(), refused.message())
 }
 
 /// Runs `write` on the replica of `children` declaring `key` in every

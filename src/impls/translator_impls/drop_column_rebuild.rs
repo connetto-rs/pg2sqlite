@@ -138,7 +138,8 @@ impl LiveAttachments {
                 origin: Some(Origin::Index(name.to_string())),
             });
         }
-        let slots = TriggerSlots::seeded(Some(schema))?;
+        let mut slots = TriggerSlots::seeded(Some(schema))?;
+        slots.seed_keys(schema, options)?;
         for trigger in schema.triggers() {
             // A rebuild replaces one table, which no view's trigger hangs off.
             let TriggerRelation::Table(table) = trigger_relation(trigger, schema)? else {
@@ -175,8 +176,20 @@ impl LiveAttachments {
                 }
             }
         }
+        // A merged trigger running a key trigger has no one PostgreSQL
+        // definition.
+        for name in slots.keyed_names().map(fold) {
+            if let Some(merged) =
+                self.entries.iter_mut().find(|entry| entry.trigger && entry.name == name)
+            {
+                merged.origin = None;
+            }
+        }
         for statement in hidden_referenced_rows::triggers_on(owner, schema, options)? {
             let Statement::CreateTrigger(create) = statement else { continue };
+            if slots.merges_key(&fold(&create.name)) {
+                continue;
+            }
             self.remove(&fold(&create.name), true);
             self.entries.push(Attachment {
                 name: fold(&create.name),

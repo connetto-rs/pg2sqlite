@@ -418,10 +418,36 @@ pub(super) fn foreign_keys(table: &CreateTable) -> impl Iterator<Item = &Foreign
     inline.chain(declared)
 }
 
+/// Points each foreign key of `table` into a table the run renames, as
+/// `renamed` lists them, at its new name.
+fn retarget_keys(table: &mut CreateTable, renamed: &[(String, ObjectName)]) {
+    let inline =
+        table.columns.iter_mut().flat_map(|column| &mut column.options).filter_map(|option| {
+            match &mut option.option {
+                ColumnOption::ForeignKey(key) => Some(key),
+                _ => None,
+            }
+        });
+    let declared = table.constraints.iter_mut().filter_map(|constraint| {
+        match constraint {
+            TableConstraint::ForeignKey(key) => Some(key),
+            _ => None,
+        }
+    });
+    for key in inline.chain(declared) {
+        let referenced = fold(&key.foreign_table);
+        if let Some((_, to)) = renamed.iter().find(|(from, _)| *from == referenced) {
+            key.foreign_table = super::trigger_slots::renamed_owner(&key.foreign_table, to);
+        }
+    }
+}
+
 /// How `table`, which `after` still holds as `renamed_to` when the run
 /// renames it, changes between the translation against `before`, with what
 /// `boundary`, the statements the epoch-ending statement emitted, drops and
-/// creates, and the one against `after`, absent when it does not.
+/// creates, and the one against `after`, absent when it does not. A key into
+/// a table the run renames, as `renamed` lists them, references it under
+/// its new name against `after`.
 ///
 /// # Errors
 ///
@@ -429,6 +455,7 @@ pub(super) fn foreign_keys(table: &CreateTable) -> impl Iterator<Item = &Foreign
 fn change<'s>(
     (table, renamed_to): (&CreateTable, Option<&ObjectName>),
     (before, after): (&ParserDB, &'s ParserDB),
+    renamed: &[(String, ObjectName)],
     boundary: &[Statement],
     translate: &mut Translate<'_>,
     emit: WarningSink<'_>,
@@ -444,6 +471,7 @@ fn change<'s>(
     {
         *last = to.clone();
     }
+    retarget_keys(&mut target, renamed);
     let Some(declared) = resolve_declared_table(after, &target)? else { return Ok(None) };
     let (was, held_warnings) =
         translate(&Statement::CreateTable(source), before, ReplicaSide::Held)?;
@@ -549,7 +577,8 @@ pub(crate) fn reshaped(
         reshaped_views((before, after), boundary, options, translate, &mut *emit)?;
     let mut changes = Vec::new();
     for reached in touched.reached((before, after))? {
-        changes.extend(change(reached, (before, after), boundary, translate, &mut *emit)?);
+        let renamed = &touched.renamed;
+        changes.extend(change(reached, (before, after), renamed, boundary, translate, &mut *emit)?);
     }
     if changes.is_empty() {
         let mut statements = view_drops;
