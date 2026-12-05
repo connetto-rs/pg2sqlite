@@ -911,3 +911,12 @@ fn a_foreign_key_joining_an_overlaid_table_is_left_to_the_server() {
         .collect();
     assert_eq!(left, [("FOREIGN KEY".to_owned(), "note_tags".to_owned())]);
 }
+
+#[test]
+fn a_constraint_on_a_column_a_trigger_fills_is_refused_on_an_overlaid_table() {
+    let pg = NOTES.replace("stamp TEXT)", "stamp TEXT CHECK (stamp = 'stamped'))");
+    let refusal = translate(&pg, &options())
+        .expect_err("the overlay fires its triggers oldest first")
+        .to_string();
+    assert!(refusal.contains("notes_stamp_check") && refusal.contains("TEMP"), "{refusal}");
+}

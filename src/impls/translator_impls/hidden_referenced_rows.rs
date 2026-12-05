@@ -94,6 +94,7 @@ use crate::{
             column_option::parenthesize_default,
             deferred_constraint::{self, DeferredEvent, DeferredTrigger, QueuedEvent},
             definer,
+            generated_update::update_of,
             off_replica::OffReplica,
             overlay,
             rls::{delivery_condition_expr, hiding_policies},
@@ -1174,6 +1175,10 @@ struct Parts {
     columns: Vec<String>,
     /// The referenced columns, in the order of `columns`.
     referenced_columns: Vec<Ident>,
+    /// The columns an update of the referenced table names to fire the key's
+    /// triggers when they are not `referenced_columns`, empty when every
+    /// update fires them.
+    fired: Option<Vec<Ident>>,
 }
 
 impl Parts {
@@ -1205,16 +1210,19 @@ impl Parts {
         }
         let names: Vec<String> =
             key.constraint.columns.iter().map(|column| column.value.clone()).collect();
+        let referenced_columns: Vec<Ident> =
+            key.referenced_columns(written)?.iter().map(|column| quoted_ident(column)).collect();
+        let fired = match key.parent(written)? {
+            Some(parent) => update_of(&referenced_columns, parent, written, options)?,
+            None => None,
+        };
         Ok(Self {
             referencing: quoted_name(&referencing),
             referenced: plain_name(&last_ident_value_or_display(&referenced_name)),
             columns: names.iter().map(|name| quoted_ident(name).to_string()).collect(),
             names,
-            referenced_columns: key
-                .referenced_columns(written)?
-                .iter()
-                .map(|column| quoted_ident(column))
-                .collect(),
+            referenced_columns,
+            fired,
         })
     }
 
@@ -1372,7 +1380,9 @@ impl Parts {
                         .collect::<Vec<_>>()
                         .join(" OR ")
                 ));
-                TriggerEvent::Update(self.referenced_columns.clone())
+                TriggerEvent::Update(
+                    self.fired.as_ref().unwrap_or(&self.referenced_columns).clone(),
+                )
             }
         };
         conditions.extend(when);

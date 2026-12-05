@@ -38,11 +38,11 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        derived_writes::{ServerFilled, server_filled},
+        derived_writes::{Filler, server_filled},
         expr_helpers::is_null,
         object_name::{last_ident_value_or_display, reads_column},
         translator_impls::{
-            check_triggers::{Enforced, TriggerConstraint, and},
+            check_triggers::{Enforced, Judged, TriggerConstraint, and},
             clock_check::{check_names, read_through_new, reads_clock},
             column_option::warn_no_inherit_dropped,
             create_trigger::{merge_conditions, translate_when},
@@ -58,7 +58,7 @@ use crate::{
 
 /// A trigger left to the server filling a column a constraint reads.
 struct Filling<'f, 'c> {
-    filler: &'f ServerFilled<'f>,
+    filler: &'f Filler<'f>,
     /// The first column the constraint reads that the trigger fills.
     column: &'c Ident,
 }
@@ -232,6 +232,7 @@ impl Site<'_, '_> {
             reads,
             insert,
             update,
+            judged: Judged::Written,
         }))
     }
 
@@ -262,6 +263,7 @@ impl Site<'_, '_> {
             reads,
             insert,
             update,
+            judged: Judged::Written,
         })
     }
 }
@@ -271,7 +273,7 @@ impl Site<'_, '_> {
 fn check_fillers<'f, 'c>(
     check: &CheckConstraint,
     columns: &[&'c Ident],
-    filled: &'f [ServerFilled<'f>],
+    filled: &'f [Filler<'f>],
 ) -> Vec<Filling<'f, 'c>> {
     if check.enforced == Some(false) {
         return Vec::new();
@@ -282,7 +284,7 @@ fn check_fillers<'f, 'c>(
 }
 
 /// The triggers filling one of `columns`, each with the first it fills.
-fn fillers<'f, 'c>(columns: &[&'c Ident], filled: &'f [ServerFilled<'f>]) -> Vec<Filling<'f, 'c>> {
+fn fillers<'f, 'c>(columns: &[&'c Ident], filled: &'f [Filler<'f>]) -> Vec<Filling<'f, 'c>> {
     filled
         .iter()
         .filter_map(|filler| {
@@ -294,7 +296,7 @@ fn fillers<'f, 'c>(columns: &[&'c Ident], filled: &'f [ServerFilled<'f>]) -> Vec
 
 /// Whether `column` is declared `NOT NULL` with no default, and a trigger
 /// left to the server fills it on `INSERT`.
-fn is_nullable_filled(column: &ColumnDef, filled: &[ServerFilled<'_>]) -> bool {
+fn is_nullable_filled(column: &ColumnDef, filled: &[Filler<'_>]) -> bool {
     let declared = |wanted: fn(&ColumnOption) -> bool| {
         column.options.iter().any(|option| wanted(&option.option))
     };

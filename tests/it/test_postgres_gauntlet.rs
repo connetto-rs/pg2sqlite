@@ -186,3 +186,6 @@ mod parity_trigger_variable_reassignment;
 
 #[path = "gauntlet/parity_trigger_unassigned_variables.rs"]
 mod parity_trigger_unassigned_variables;
+
+#[path = "gauntlet/parity_filled_constraints.rs"]
+mod parity_filled_constraints;

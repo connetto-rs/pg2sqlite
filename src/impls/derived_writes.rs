@@ -392,14 +392,14 @@ pub(crate) fn trigger_left_to_server(
     }
 }
 
-/// The fields of `NEW` one `BEFORE` row trigger the replica leaves to the
-/// server assigns, which only the server fills.
-pub(crate) struct ServerFilled<'t> {
+/// One `BEFORE` row trigger assigning fields of `NEW`, with the fields its
+/// own function assigns.
+pub(crate) struct Filler<'t> {
     trigger: &'t TableTrigger,
     fields: Columns,
 }
 
-impl ServerFilled<'_> {
+impl Filler<'_> {
     /// The trigger's name as written.
     pub(crate) fn trigger(&self) -> &str {
         &self.trigger.name
@@ -437,7 +437,34 @@ pub(crate) fn server_filled<'o>(
     table: &CreateTable,
     schema: &ParserDB,
     options: &'o TranslationContext<'_>,
-) -> Result<Vec<ServerFilled<'o>>, Error> {
+) -> Result<Vec<Filler<'o>>, Error> {
+    fillers(table, schema, options, true)
+}
+
+/// The `BEFORE` row triggers the batch leaves on `table` that the replica
+/// runs and that assign fields of `NEW`, each with the fields its own
+/// function assigns.
+///
+/// # Errors
+///
+/// Fails as [`chain::Walker::read`] does.
+pub(crate) fn replica_filled<'o>(
+    table: &CreateTable,
+    schema: &ParserDB,
+    options: &'o TranslationContext<'_>,
+) -> Result<Vec<Filler<'o>>, Error> {
+    fillers(table, schema, options, false)
+}
+
+/// The `BEFORE` row triggers the batch leaves on `table` that assign fields
+/// of `NEW`, those the replica leaves to the server when `left_out` and those
+/// it runs otherwise.
+fn fillers<'o>(
+    table: &CreateTable,
+    schema: &ParserDB,
+    options: &'o TranslationContext<'_>,
+    left_out: bool,
+) -> Result<Vec<Filler<'o>>, Error> {
     let key = TableKey::from(table);
     let mut filled = Vec::new();
     for trigger in options.batch_triggers() {
@@ -449,7 +476,7 @@ pub(crate) fn server_filled<'o>(
             || trigger.period != Some(TriggerPeriod::Before)
             || !trigger.row_level
             || !writes_row
-            || !options.is_left_out_trigger_name(&trigger.name)
+            || options.is_left_out_trigger_name(&trigger.name) != left_out
         {
             continue;
         }
@@ -457,7 +484,7 @@ pub(crate) fn server_filled<'o>(
         let Some(function) = trigger_function(schema, function)? else { continue };
         let fields = chain::Walker::read(function, schema, options)?.assigned;
         if !fields.is_empty() {
-            filled.push(ServerFilled { trigger, fields });
+            filled.push(Filler { trigger, fields });
         }
     }
     Ok(filled)
