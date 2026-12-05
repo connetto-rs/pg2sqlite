@@ -706,6 +706,24 @@ fn a_cycle_of_actions_through_hidden_rows_is_refused() {
 }
 
 #[test]
+fn a_cycle_of_actions_past_the_role_s_writes_is_refused() {
+    let refusal = Pg2Sqlite::default()
+        .sql(
+            "CREATE ROLE app;
+             CREATE TABLE a (id INT PRIMARY KEY, b_id INT);
+             CREATE TABLE b (id INT PRIMARY KEY, a_id INT REFERENCES a (id) ON DELETE CASCADE);
+             ALTER TABLE a ADD FOREIGN KEY (b_id) REFERENCES b (id) ON DELETE CASCADE;
+             GRANT SELECT, DELETE ON a, b TO app;",
+        )
+        .expect("parse")
+        .translate_to_sql(&options())
+        .expect_err("the cycle is refused")
+        .to_string();
+    assert!(refusal.contains("writes rows the acting role may not write itself"), "{refusal}");
+    assert!(refusal.contains(", or let the role write "), "{refusal}");
+}
+
+#[test]
 fn rebuilding_the_referenced_table_keeps_the_referenced_side() {
     let pg = "CREATE ROLE app;
          CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE);

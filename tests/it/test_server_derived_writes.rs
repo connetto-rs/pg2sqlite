@@ -785,3 +785,18 @@ fn a_cycle_of_key_actions_is_refused() {
         .to_string();
     assert!(refusal.contains("leads back to its own trigger"), "{refusal}");
 }
+
+#[test]
+fn an_added_key_without_actions_writing_rows_is_refused() {
+    let refusal = Pg2Sqlite::default()
+        .sql(
+            "CREATE TABLE right_nodes (id INTEGER PRIMARY KEY);
+             CREATE TABLE left_nodes (id INTEGER PRIMARY KEY, right_id INTEGER);
+             ALTER TABLE left_nodes ADD FOREIGN KEY (right_id) REFERENCES right_nodes (id);",
+        )
+        .expect("fixture parses")
+        .translate_to_sql(&replica_options())
+        .expect_err("SQLite adds no key to a table it already created")
+        .to_string();
+    assert!(refusal.contains("has no SQLite equivalent"), "{refusal}");
+}
