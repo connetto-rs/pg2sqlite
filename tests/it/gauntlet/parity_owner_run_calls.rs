@@ -135,12 +135,12 @@ macro_rules! run {
 
 fn seed<C: Connection>(connection: &mut C)
 where
-    for<'a> diesel::dsl::Values<
+    diesel::dsl::Values<
         diesel::dsl::insert_into<procedures::table>,
         Vec<(
             diesel::dsl::Eq<procedures::id, i32>,
-            diesel::dsl::Eq<procedures::status, &'a str>,
-            diesel::dsl::Eq<procedures::performer, Option<&'a str>>,
+            diesel::dsl::Eq<procedures::status, &'static str>,
+            diesel::dsl::Eq<procedures::performer, Option<&'static str>>,
         )>,
     >: diesel::query_dsl::methods::ExecuteDsl<C>,
 {
