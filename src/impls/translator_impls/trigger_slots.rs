@@ -6,8 +6,9 @@
 //! Each such slot therefore becomes one SQLite trigger whose body runs every
 //! member's translated body in name order, each under its own `WHEN`, which
 //! [`create_trigger`](super::create_trigger) moves into the body for that
-//! reason. A trigger alone on its event keeps a SQLite trigger of its own,
-//! named after it, with the event appended when it fires on several.
+//! reason, past the conditions every member tests, which stay in the merged
+//! trigger's `WHEN`. A trigger alone on its event keeps a SQLite trigger of its
+//! own, named after it, with the event appended when it fires on several.
 //!
 //! [`Roster`] follows which row triggers exist through the batch, so a slot
 //! takes the form its members give it at the statement that changes it: a
@@ -19,16 +20,21 @@
 //! different `UPDATE OF` columns.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::ops::ControlFlow;
 
 use sql_traits::{
     structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, TableLike, TriggerLike},
-    utils::identifier_resolution::is_temporary_schema,
+    utils::{
+        identifier_resolution::is_temporary_schema,
+        walk::{walk_expressions, walk_relations},
+    },
 };
 use sqlparser::ast::{
-    AlterTableOperation, BeginEndStatements, ConditionalStatements, CreateTable, CreateTrigger,
-    DropTrigger, Expr, Ident, ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind,
-    Statement, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator,
+    AlterTableOperation, BeginEndStatements, BinaryOperator, ConditionalStatements, CreateTable,
+    CreateTrigger, DropTrigger, Expr, Ident, ObjectName, ObjectNamePart, ObjectType,
+    RenameTableNameKind, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject,
+    TriggerObjectKind, TriggerPeriod, UnaryOperator,
 };
 
 #[cfg(not(feature = "std"))]
@@ -38,7 +44,7 @@ use crate::{
     impls::{
         object_name::{append_suffix, last_ident, quoted_ident, resolve_translation_table},
         translator_impls::{
-            create_trigger::{delivery_guard, without_delivery_guard},
+            create_trigger::{delivery_guard, merge_conditions, without_delivery_guard},
             hidden_referenced_rows::{is_key_trigger, key_member},
             trigger_frame::{Frame, FrameMember, guarded},
         },
@@ -578,21 +584,24 @@ fn skips_deliveries(part: &CreateTrigger, delivery: &Expr) -> bool {
     without_delivery_guard(part.condition.clone(), delivery) != part.condition
 }
 
-/// `part` run inside another trigger firing under `when`, its `WHEN` past the
-/// leading `delivery` guard moved into its statements.
-fn inlined_part(
-    part: &CreateTrigger,
-    delivery: Option<&Expr>,
-    when: Option<Expr>,
-) -> Result<CreateTrigger, Error> {
-    let rest = match delivery {
+/// The part of `part`'s `WHEN` past the leading `delivery` guard, which a
+/// trigger running `part` inside it tests in `part`'s statements.
+fn condition_past(part: &CreateTrigger, delivery: Option<&Expr>) -> Option<Expr> {
+    match delivery {
         Some(delivery) => without_delivery_guard(part.condition.clone(), delivery),
         None => part.condition.clone(),
-    };
-    let mut inlined = part.clone();
-    inlined.condition = when;
-    if let (Some(rest), Some(ConditionalStatements::BeginEnd(body))) =
-        (rest, &mut inlined.statements)
+    }
+}
+
+/// `part` run inside another trigger firing under `when`, its statements
+/// testing `rest`.
+fn inlined(
+    mut part: CreateTrigger,
+    rest: Option<Expr>,
+    when: Option<Expr>,
+) -> Result<CreateTrigger, Error> {
+    part.condition = when;
+    if let (Some(rest), Some(ConditionalStatements::BeginEnd(body))) = (rest, &mut part.statements)
     {
         let mut statements = Vec::with_capacity(body.statements.len());
         for statement in core::mem::take(&mut body.statements) {
@@ -600,7 +609,152 @@ fn inlined_part(
         }
         body.statements = statements;
     }
-    Ok(inlined)
+    Ok(part)
+}
+
+/// A member's part of a merged trigger, with what of its `WHEN` its
+/// statements test, as the member sorts in the trigger's firing order.
+struct MergedPart<'t> {
+    sort: String,
+    member: &'t CreateTrigger,
+    part: CreateTrigger,
+    rest: Option<Expr>,
+}
+
+/// Takes the conjuncts every one of `parts`, in firing order, tests out of
+/// their `rest` and answers them, for the merged trigger to test once in its
+/// `WHEN`.
+///
+/// A conjunct reading a table moves only when every part before the last
+/// only raises, since a write of an earlier part may change it for a later
+/// one. A conjunct calling a function other than the `delivery` guard stays,
+/// since the call may answer each part differently.
+fn shared_conjuncts(parts: &mut [MergedPart<'_>], delivery: Option<&Expr>) -> Option<Expr> {
+    let quiet = parts
+        .split_last()
+        .is_some_and(|(_, earlier)| earlier.iter().all(|earlier| only_raises(&earlier.part)));
+    let (first, others) = parts.split_first_mut()?;
+    let lists: Vec<Vec<&Expr>> = others.iter().map(|part| conjuncts(part.rest.as_ref())).collect();
+    let moves = |conjunct: &Expr| {
+        lists.iter().all(|list| list.contains(&conjunct)) && movable(conjunct, delivery, quiet)
+    };
+    if !conjuncts(first.rest.as_ref()).into_iter().any(moves) {
+        return None;
+    }
+    let (shared, kept): (Vec<Expr>, Vec<Expr>) =
+        into_conjuncts(first.rest.take()).into_iter().partition(|conjunct| moves(conjunct));
+    first.rest = all_of(kept);
+    for part in others {
+        part.rest = all_of(
+            into_conjuncts(part.rest.take())
+                .into_iter()
+                .filter(|conjunct| !shared.contains(conjunct))
+                .collect(),
+        );
+    }
+    all_of(shared)
+}
+
+/// The operands of the `AND`s `condition` chains, parenthesised chains
+/// included.
+fn conjuncts(condition: Option<&Expr>) -> Vec<&Expr> {
+    fn collect<'e>(condition: &'e Expr, into: &mut Vec<&'e Expr>) {
+        match condition {
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                collect(left, into);
+                collect(right, into);
+            }
+            Expr::Nested(inner)
+                if matches!(**inner, Expr::BinaryOp { op: BinaryOperator::And, .. }) =>
+            {
+                collect(inner, into);
+            }
+            conjunct => into.push(conjunct),
+        }
+    }
+    let mut into = Vec::new();
+    if let Some(condition) = condition {
+        collect(condition, &mut into);
+    }
+    into
+}
+
+/// [`conjuncts`], taking `condition` apart.
+fn into_conjuncts(condition: Option<Expr>) -> Vec<Expr> {
+    fn collect(condition: Expr, into: &mut Vec<Expr>) {
+        match condition {
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                collect(*left, into);
+                collect(*right, into);
+            }
+            Expr::Nested(inner)
+                if matches!(*inner, Expr::BinaryOp { op: BinaryOperator::And, .. }) =>
+            {
+                collect(*inner, into);
+            }
+            conjunct => into.push(conjunct),
+        }
+    }
+    let mut into = Vec::new();
+    if let Some(condition) = condition {
+        collect(condition, &mut into);
+    }
+    into
+}
+
+/// `conjuncts` joined by `AND`, none for no conjunct.
+fn all_of(conjuncts: Vec<Expr>) -> Option<Expr> {
+    conjuncts
+        .into_iter()
+        .map(|conjunct| {
+            match conjunct {
+                Expr::BinaryOp { op: BinaryOperator::Or | BinaryOperator::Xor, .. } => {
+                    Expr::Nested(Box::new(conjunct))
+                }
+                conjunct => conjunct,
+            }
+        })
+        .reduce(|left, right| {
+            Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::And, right: Box::new(right) }
+        })
+}
+
+/// Whether a merged trigger may test `conjunct` once in its `WHEN` for all
+/// its parts, `quiet` when no part but the last writes.
+fn movable(conjunct: &Expr, delivery: Option<&Expr>, quiet: bool) -> bool {
+    if delivery == Some(conjunct) {
+        return true;
+    }
+    let calls = walk_expressions(conjunct, |expr| {
+        if matches!(expr, Expr::Function(_)) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    !calls && (quiet || walk_relations(conjunct, |_| ControlFlow::Break(())).is_continue())
+}
+
+/// Whether every statement of `part` is a `SELECT RAISE(...)`, which writes
+/// nothing.
+fn only_raises(part: &CreateTrigger) -> bool {
+    let Some(ConditionalStatements::BeginEnd(body)) = &part.statements else {
+        return false;
+    };
+    body.statements.iter().all(|statement| {
+        let Statement::Query(query) = statement else { return false };
+        let SetExpr::Select(select) = query.body.as_ref() else { return false };
+        select.from.is_empty()
+            && select.projection.iter().all(|item| {
+                matches!(
+                    item,
+                    SelectItem::UnnamedExpr(Expr::Function(function))
+                        if last_ident(&function.name)
+                            .is_some_and(|name| name.value.eq_ignore_ascii_case("RAISE"))
+                )
+            })
+    })
 }
 
 /// Drops the `UPDATE OF` columns of `part`, a key trigger, whose `WHEN`
@@ -770,7 +924,11 @@ impl TriggerSlots {
         let mut parts = Vec::new();
         for key in self.key_parts(slot) {
             if !skips_deliveries(&key.part, delivery) {
-                let mut inlined = inlined_part(&key.part, Some(delivery), Some(delivered.clone()))?;
+                let mut inlined = inlined(
+                    key.part.clone(),
+                    condition_past(&key.part, Some(delivery)),
+                    Some(delivered.clone()),
+                )?;
                 without_update_columns(&mut inlined);
                 parts.push((&key.part, inlined));
             }
@@ -1365,23 +1523,37 @@ impl TriggerSlots {
             _ => {}
         }
         let when = self.merged_when(slot, delivery);
-        for (_, _, part) in &mut parts {
-            if part.condition != when {
-                *part = inlined_part(part, delivery, when.clone())?;
-            }
-        }
+        let mut members: Vec<MergedPart<'_>> = parts
+            .into_iter()
+            .map(|(sort, member, part)| {
+                let rest =
+                    if part.condition == when { None } else { condition_past(&part, delivery) };
+                MergedPart { sort, member, part, rest }
+            })
+            .collect();
         for key in keys {
-            let mut inlined = inlined_part(&key.part, delivery, when.clone())?;
-            without_update_columns(&mut inlined);
-            parts.push((key.sort.clone(), &key.part, inlined));
+            let mut part = key.part.clone();
+            without_update_columns(&mut part);
+            let rest = condition_past(&key.part, delivery);
+            members.push(MergedPart { sort: key.sort.clone(), member: &key.part, part, rest });
         }
-        parts.sort_by(|first, second| first.0.cmp(&second.0));
-        let mut created = merge(
-            slot,
-            parts.into_iter().map(|(_, member, part)| (member, part)).collect(),
-            schema,
-        )?;
-        capture_keys(&mut created, schema, context)?;
+        members.sort_by(|first, second| first.sort.cmp(&second.sort));
+        // A capture records every write the trigger fires on, so the trigger
+        // keeps firing where its parts do nothing.
+        let captures = key_captures(&members[0].part, schema, context)?;
+        let shared =
+            if captures.is_empty() { shared_conjuncts(&mut members, delivery) } else { None };
+        let when = merge_conditions(when, shared);
+        let parts = members
+            .into_iter()
+            .map(|MergedPart { member, part, rest, .. }| {
+                Ok((member, inlined(part, rest, when.clone())?))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut created = merge(slot, parts, schema)?;
+        if let Some(ConditionalStatements::BeginEnd(body)) = &mut created.statements {
+            body.statements.splice(0..0, captures);
+        }
         Ok(Some(created))
     }
 
@@ -1497,19 +1669,31 @@ fn capture_keys(
     schema: &ParserDB,
     context: &TranslationContext<'_>,
 ) -> Result<(), Error> {
-    if trigger.period == Some(TriggerPeriod::After)
-        && let Some(event) = trigger.events.first()
-        && let Some(ConditionalStatements::BeginEnd(body)) = &mut trigger.statements
-    {
-        let captures = super::hidden_referenced_rows::body_statement_keys::record(
-            &trigger.table_name,
-            event,
-            schema,
-            context,
-        )?;
+    let captures = key_captures(trigger, schema, context)?;
+    if let Some(ConditionalStatements::BeginEnd(body)) = &mut trigger.statements {
         body.statements.splice(0..0, captures);
     }
     Ok(())
+}
+
+/// The statements recording the row `trigger` fires on, for an `AFTER`
+/// trigger, before an unframed body can change its identity.
+fn key_captures(
+    trigger: &CreateTrigger,
+    schema: &ParserDB,
+    context: &TranslationContext<'_>,
+) -> Result<Vec<Statement>, Error> {
+    match trigger.events.first() {
+        Some(event) if trigger.period == Some(TriggerPeriod::After) => {
+            super::hidden_referenced_rows::body_statement_keys::record(
+                &trigger.table_name,
+                event,
+                schema,
+                context,
+            )
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 fn drop_trigger(name: ObjectName) -> Statement {
