@@ -403,8 +403,18 @@ impl PlPgSqlTranslator {
             ));
         }
         check_call_privileges(name, helper, schema, options)?;
+        let owner = match helper.security_mode() {
+            FunctionSecurity::Definer => Some(sql_helper::owner(name, helper, schema)?),
+            FunctionSecurity::Invoker => None,
+        };
         let (body, returns_value) = callee_body(name, helper)?;
         let body = super::unresolved::helper_raising_unresolved(body, helper, schema);
+        let body = match owner.or_else(|| options.running_as()) {
+            Some(role) => {
+                super::unresolved::helper_raising_denied_calls(body, helper, role, schema, options)?
+            }
+            None => body,
+        };
 
         let mut callee = scope.for_callee(identity.clone());
         Self::open_body(&body, &mut callee, options)?;
@@ -415,10 +425,6 @@ impl PlPgSqlTranslator {
             Self::bind_call_arguments(call, helper, scope, &mut callee, schema, options, emit)?;
         callee.next_slot = scope.next_slot;
 
-        let owner = match helper.security_mode() {
-            FunctionSecurity::Definer => Some(sql_helper::owner(name, helper, schema)?),
-            FunctionSecurity::Invoker => None,
-        };
         let other_owner = owner.filter(|owner| {
             options.running_as().is_none_or(|running| running.name() != owner.name())
         });

@@ -245,7 +245,7 @@ pub(crate) fn inlined_rows<'s>(
 
 /// Whether `function`'s body is SQL, the one language whose body has an
 /// expression to write in place of a call.
-fn written_in_sql(function: &CreateFunction) -> bool {
+pub(crate) fn written_in_sql(function: &CreateFunction) -> bool {
     function.stored_language().as_deref() == Some("sql")
 }
 
