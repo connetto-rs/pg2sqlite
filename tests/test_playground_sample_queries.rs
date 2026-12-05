@@ -8,9 +8,8 @@
 //!    enabled, RLS audit table for the RLS sample, session variable mapping
 //!    where applicable).
 //! 2. Applies the translated SQL to an in-memory `rusqlite` connection that
-//!    registers the same auxiliary surface the playground's `db::reopen` does:
-//!    the `sqlite-vec` auto-extension and a `current_app_user()` UDF returning
-//!    the integer `42` for RLS.
+//!    registers the `sqlite-vec` auto-extension and a `current_app_user()` UDF
+//!    returning the integer `42` for RLS.
 //! 3. Runs every chip query through the matching dialect path
 //!    (`Pg2Sqlite::translate` for the Postgres dialect, raw SQL for the SQLite
 //!    dialect) and asserts that positive chips succeed and negative chips fail.
@@ -579,7 +578,7 @@ fn every_strategy_example_applies_or_is_refused_as_stated() {
                     error.to_string().contains(message),
                     "[{}] refused with another message: {error}",
                     strategy.id,
-                )
+                );
             }
             (strategies::Outcome::Translates, Err(error)) => {
                 panic!("[{}] refused: {error}", strategy.id)
