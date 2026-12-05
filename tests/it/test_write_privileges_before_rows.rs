@@ -17,7 +17,8 @@ use std::sync::{
 
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, postgres_error};
-use pg2sqlite_runtime::statement_refusals::{Authorizer, TABLE};
+use pg2sqlite_diesel::Authorizer;
+use pg2sqlite_runtime::statement_refusals::TABLE;
 use sql_traits::structs::ParserDB;
 use sqlstate::pg;
 

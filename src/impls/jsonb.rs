@@ -58,7 +58,7 @@ fn named(
     options.get_jsonb_functions().ok_or_else(|| {
         Error::forward_refusal(format!(
             "{} Register the jsonb functions and collation on the connection, with \
-             `JsonbFunctions::register` under the `diesel` feature, and name them with \
+             `JsonbFunctions::register` from pg2sqlite-diesel, and name them with \
              `with_jsonb_functions(...)`.",
             need()
         ))

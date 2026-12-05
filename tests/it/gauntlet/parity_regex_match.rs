@@ -2,6 +2,7 @@
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, RegexFunctions};
+use pg2sqlite_diesel::Register;
 
 use super::harness::apply_with_seed;
 use crate::helpers::postgres as postgres_harness;
