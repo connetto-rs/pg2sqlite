@@ -4,6 +4,7 @@ expression: translated_sql
 ---
 PRAGMA foreign_keys = 1
 PRAGMA case_sensitive_like = 1
+PRAGMA recursive_triggers = 1
 CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, username TEXT NOT NULL, email TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT true) STRICT
 CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, user_id INTEGER NOT NULL REFERENCES users (id) CHECK (user_id BETWEEN -2147483648 AND 2147483647), total REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending') STRICT
 CREATE VIEW active_users AS SELECT id AS id, username AS username, email AS email FROM users WHERE is_active = true

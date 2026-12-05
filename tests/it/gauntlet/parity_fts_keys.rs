@@ -6,7 +6,7 @@
 //! that moves a row to another key.
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Script, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
 use crate::helpers::{establish_connection, postgres as postgres_harness};
@@ -189,13 +189,16 @@ fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob)
 }
 
-fn translate(source: &str) -> Vec<String> {
+fn script(source: &str) -> Script<String> {
     Pg2Sqlite::default()
         .sql(source)
         .expect("parse the source")
         .translate_to_sql(&options())
         .unwrap_or_else(|error| panic!("pg2sqlite refused {source}: {error}"))
-        .into_vec()
+}
+
+fn translate(source: &str) -> Vec<String> {
+    script(source).into_vec()
 }
 
 /// Runs translator output, which has no typed form.
@@ -251,11 +254,13 @@ fn a_search_over_a_uuid_or_composite_key_answers_as_postgresql_does() {
     postgres_harness::apply(&mut postgres, INDEXES).expect("create the PostgreSQL indexes");
     later_postgres(&mut postgres);
 
-    let tables = translate(SCHEMA);
-    let everything = translate(&format!("{SCHEMA}{INDEXES}"));
-    let (table_statements, index_statements) = everything.split_at(tables.len());
+    let tables: Vec<String> = script(SCHEMA).files.iter().cloned().collect();
+    let everything = script(&format!("{SCHEMA}{INDEXES}"));
+    let statements: Vec<String> = everything.files.iter().cloned().collect();
+    let (table_statements, index_statements) = statements.split_at(tables.len());
     assert_eq!(table_statements, tables, "the indexes changed how the tables translate");
     let mut sqlite = establish_connection();
+    execute(&mut sqlite, &everything.setup);
     execute(&mut sqlite, table_statements);
     seed_sqlite(&mut sqlite);
     execute(&mut sqlite, index_statements);
