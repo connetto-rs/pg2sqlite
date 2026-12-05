@@ -11,6 +11,11 @@ use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
     warnings::TranslationWarning,
 };
+use sqlippy::prelude::{
+    Constrainer, DefaultConstrainer, Error, IdentifierCase, Level, LintGroup, ParseOptions,
+    ParserDB,
+};
+use sqlparser::dialect::SQLiteDialect;
 
 use crate::{
     helpers,
@@ -216,6 +221,65 @@ fn a_refusal_tests_its_condition_in_the_trigger_when_clause() {
             );
         }
     }
+}
+
+/// `memberships` and `badges` both keying `users (id)` with `NO ACTION`.
+fn two_keys() -> String {
+    script_with(
+        "name = 'visible'",
+        "REFERENCES users (id)",
+        "CREATE TABLE badges (id INT PRIMARY KEY, user_id INT REFERENCES users (id));
+         GRANT SELECT, INSERT, UPDATE, DELETE ON badges TO app;",
+    )
+}
+
+#[test]
+fn sqlippy_finds_no_shared_filter_in_the_body_of_merged_refusals() {
+    let statements = helpers::translate_pg(&two_keys(), &options()).expect("translate");
+    let database = ParseOptions::default()
+        .with_identifier_case(IdentifierCase::Folded)
+        .parse::<SQLiteDialect>(&format!("{};", statements.join(";\n")))
+        .expect("the translation parses as SQLite");
+    let mut constrainer = DefaultConstrainer::<ParserDB>::default();
+    constrainer.set_group_level(LintGroup::Perf, Level::Warn);
+    let findings: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .filter(|diagnostic| {
+            matches!(
+                diagnostic,
+                Error::Violation(violation) if violation.rule().name == "trigger_filter_in_body"
+            )
+        })
+        .map(|diagnostic| diagnostic.to_string())
+        .collect();
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+#[test]
+fn merged_refusals_refuse_the_writes_each_key_refuses() {
+    let (mut connection, _) = replica_with(&two_keys(), &options());
+    let badge_refusal = "23503: update or delete on table \"users\" violates foreign key \
+                         constraint \"badges_user_id_fkey\" on table \"badges\"";
+    for (child, expected) in [("memberships", REFUSAL), ("badges", badge_refusal)] {
+        connection
+            .batch_execute(&format!("INSERT INTO {child} VALUES (1, 1)"))
+            .unwrap_or_else(|error| panic!("{child}: {error}"));
+        for write in ["UPDATE users SET id = 3 WHERE id = 1", "DELETE FROM users WHERE id = 1"] {
+            assert_eq!(refusal(&mut connection, write), expected, "{write} under {child}");
+        }
+        connection
+            .batch_execute("UPDATE users SET name = 'visible' WHERE id = 1")
+            .unwrap_or_else(|error| panic!("an update keeping the key under {child}: {error}"));
+        deliver(&mut connection, "UPDATE users_rls SET id = 3 WHERE id = 1");
+        deliver(&mut connection, "UPDATE users_rls SET id = 1 WHERE id = 3");
+        connection
+            .batch_execute(&format!("DELETE FROM {child}"))
+            .unwrap_or_else(|error| panic!("{child}: {error}"));
+    }
+    connection
+        .batch_execute("UPDATE users SET id = 3 WHERE id = 1; DELETE FROM users WHERE id = 3")
+        .expect("nothing references user 1");
 }
 
 #[test]
