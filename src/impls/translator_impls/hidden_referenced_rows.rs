@@ -1212,10 +1212,8 @@ impl Parts {
             key.constraint.columns.iter().map(|column| column.value.clone()).collect();
         let referenced_columns: Vec<Ident> =
             key.referenced_columns(written)?.iter().map(|column| quoted_ident(column)).collect();
-        let fired = match key.parent(written)? {
-            Some(parent) => update_of(&referenced_columns, parent, written, options)?,
-            None => None,
-        };
+        let fired =
+            update_of(&referenced_columns, key.held.referenced_table(written)?, written, options)?;
         Ok(Self {
             referencing: quoted_name(&referencing),
             referenced: plain_name(&last_ident_value_or_display(&referenced_name)),

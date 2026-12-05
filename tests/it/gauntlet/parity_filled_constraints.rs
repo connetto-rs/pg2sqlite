@@ -28,9 +28,14 @@ mod schema {
             slug -> Nullable<Text>,
         }
     }
+    diesel::table! {
+        stamps (id) {
+            id -> Integer,
+        }
+    }
 }
 
-use schema::{items, nodes};
+use schema::{items, nodes, stamps};
 
 const SCHEMA: &str = "
 CREATE TABLE nodes (
@@ -64,6 +69,16 @@ END
 $$;
 CREATE TRIGGER items_fill_slug BEFORE INSERT OR UPDATE ON items
   FOR EACH ROW EXECUTE FUNCTION fill_slug();
+CREATE TABLE stamps (id INT PRIMARY KEY, stamped_at TIMESTAMPTZ,
+  CHECK (stamped_at IS NOT NULL AND stamped_at <= now()));
+CREATE FUNCTION stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.stamped_at := now();
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER stamps_stamp BEFORE INSERT ON stamps
+  FOR EACH ROW EXECUTE FUNCTION stamp();
 ";
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +89,7 @@ enum Step {
     InheritsArchive { id: i32 },
     Item { id: i32, slug: Option<&'static str> },
     Slug { id: i32, slug: Option<&'static str> },
+    Stamp { id: i32 },
     Read,
 }
 
@@ -130,6 +146,13 @@ macro_rules! runner {
                         Outcome::of(
                             &diesel::update(items::table.find(id))
                                 .set(items::slug.eq(slug))
+                                .execute(connection),
+                        )
+                    }
+                    Step::Stamp { id } => {
+                        Outcome::of(
+                            &diesel::insert_into(stamps::table)
+                                .values(stamps::id.eq(id))
                                 .execute(connection),
                         )
                     }
@@ -202,4 +225,9 @@ fn a_row_its_before_trigger_leaves_broken_is_still_refused() {
         Step::InheritsArchive { id: 1 },
         Step::Read,
     ]);
+}
+
+#[test]
+fn a_check_reading_the_clock_is_judged_after_its_before_trigger_completes_the_row() {
+    assert_agree(&[Step::Stamp { id: 1 }]);
 }
