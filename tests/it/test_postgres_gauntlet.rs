@@ -192,3 +192,6 @@ mod parity_filled_constraints;
 
 #[path = "gauntlet/parity_owner_run_calls.rs"]
 mod parity_owner_run_calls;
+
+#[path = "gauntlet/parity_self_referencing_keys.rs"]
+mod parity_self_referencing_keys;
