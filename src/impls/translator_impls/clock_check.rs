@@ -37,7 +37,7 @@ use crate::{
         function_helpers::{is_function_named, single_quoted_literal},
         object_name::reads_column,
         translator_impls::{
-            check_triggers::{Enforced, TriggerConstraint},
+            check_triggers::{Enforced, Judged, TriggerConstraint},
             column_option::warn_no_inherit_dropped,
             statement::negate,
         },
@@ -112,6 +112,7 @@ pub(crate) fn split_clock_checks<'t>(
                 // PostgreSQL rechecks the whole row on any update.
                 insert: Enforced::Always,
                 update: Enforced::Always,
+                judged: Judged::Written,
             }
         })
         .collect();

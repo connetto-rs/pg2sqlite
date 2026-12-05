@@ -582,6 +582,7 @@ fn build_create_table_statements(
         &interval_companions,
         &emitted_table.name,
     );
+    refuse_overlaid_stored_judgement(create_table, &enforced, schema, options)?;
     let enforcing_triggers = enforced.into_triggers(&emitted_table.name, options);
     let referenced_sides = declared(&create_table.name, None, schema, options, emit)?;
 
@@ -594,6 +595,32 @@ fn build_create_table_statements(
     append_vec0_statements_if_needed(&mut statements, create_table, schema, options, emit)?;
     overlay_if_derived(&mut statements, create_table, schema, options, emit)?;
     Ok(statements)
+}
+
+/// Refuses a constraint of `create_table` judged on the stored row when the
+/// table keeps an overlay. Every trigger of an overlaid table is a `TEMP`
+/// trigger, and SQLite fires `TEMP` triggers on a table outside `temp` in
+/// the order they were created, so the triggers filling the row would run
+/// after the one judging it.
+fn refuse_overlaid_stored_judgement(
+    create_table: &sqlparser::ast::CreateTable,
+    enforced: &check_triggers::TriggerConstraints,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<(), Error> {
+    let Some(constraint) = enforced.judged_stored() else { return Ok(()) };
+    match resolve_declared_table(schema, create_table)? {
+        Some(table) if overlay::is_overlaid(table, options) => {
+            Err(Error::forward_refusal(format!(
+                "Constraint {constraint} on {} reads a column a BEFORE trigger fills, which the \
+                 replica judges after the write, and the table keeps an overlay, whose TEMP \
+                 triggers SQLite fires in the order they were created, so the judgement would \
+                 run before the trigger fills the row.",
+                create_table.name
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Moves `statements`, a table's translation, onto the storage table of the

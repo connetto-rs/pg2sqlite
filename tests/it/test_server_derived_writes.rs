@@ -800,3 +800,93 @@ fn an_added_key_without_actions_writing_rows_is_refused() {
         .to_string();
     assert!(refusal.contains("has no SQLite equivalent"), "{refusal}");
 }
+
+diesel::table! {
+    /// The nodes of the archive fixture.
+    nodes (id) {
+        /// The node.
+        id -> Integer,
+        /// The node's parent.
+        parent_id -> Nullable<Integer>,
+        /// When the node was archived itself.
+        archived_at -> Nullable<Text>,
+        /// Whether the parent is archived, cascaded from it.
+        parent_archived -> Bool,
+        /// Whether the node is archived through its parent.
+        inherits_archive -> Bool,
+        /// Whether the node is archived.
+        archived -> Bool,
+    }
+}
+
+const ARCHIVE: &str = "
+CREATE TABLE nodes (
+  id INT PRIMARY KEY,
+  parent_id INT,
+  archived_at TIMESTAMPTZ,
+  parent_archived BOOLEAN NOT NULL DEFAULT FALSE,
+  inherits_archive BOOLEAN NOT NULL DEFAULT FALSE,
+  archived BOOLEAN GENERATED ALWAYS AS (archived_at IS NOT NULL OR inherits_archive) STORED NOT NULL,
+  UNIQUE (id, archived),
+  CHECK (inherits_archive = parent_archived),
+  FOREIGN KEY (parent_id, parent_archived) REFERENCES nodes (id, archived)
+    ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED
+);
+CREATE FUNCTION inherit_archive() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.inherits_archive := NEW.parent_archived;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER nodes_inherit_archive BEFORE UPDATE OF parent_archived ON nodes
+  FOR EACH ROW WHEN (OLD.parent_archived IS DISTINCT FROM NEW.parent_archived)
+  EXECUTE FUNCTION inherit_archive();
+";
+
+impl Replica {
+    /// Runs `writes` in one transaction committed through the statements a
+    /// `COMMIT` runs first.
+    fn commit(
+        &mut self,
+        writes: impl FnOnce(&mut SqliteConnection) -> QueryResult<()>,
+    ) -> QueryResult<()> {
+        let before_commit = &self.before_commit;
+        self.connection.transaction(|connection| {
+            writes(connection)?;
+            // The translator's own statements, which no typed query expresses.
+            before_commit.iter().try_for_each(|statement| connection.batch_execute(statement))
+        })
+    }
+}
+
+#[test]
+fn a_cascade_into_a_generated_key_column_reaches_the_row_its_before_trigger_completes() {
+    let mut replica = Replica::new(ARCHIVE, &replica_options());
+    replica
+        .commit(|connection| {
+            diesel::insert_into(nodes::table)
+                .values(&vec![
+                    (nodes::id.eq(1), nodes::parent_id.eq(None)),
+                    (nodes::id.eq(2), nodes::parent_id.eq(Some(1))),
+                    (nodes::id.eq(3), nodes::parent_id.eq(Some(2))),
+                ])
+                .execute(connection)
+                .map(drop)
+        })
+        .expect("seed");
+    replica
+        .commit(|connection| {
+            diesel::update(nodes::table.find(1))
+                .set(nodes::archived_at.eq("2000-01-01 00:00:00.000000+00:00"))
+                .execute(connection)
+                .map(drop)
+        })
+        .expect("PostgreSQL archives a node with children");
+    let archived: Vec<(i32, bool, bool, bool)> = nodes::table
+        .select((nodes::id, nodes::parent_archived, nodes::inherits_archive, nodes::archived))
+        .order(nodes::id)
+        .load(&mut replica.connection)
+        .expect("nodes");
+    assert_eq!(archived, [(1, false, false, true), (2, true, true, true), (3, true, true, true)]);
+    assert_eq!(replica.depth.load(Ordering::Relaxed), 0);
+}

@@ -78,6 +78,26 @@ fn expanded_columns(
     Ok(expanded)
 }
 
+/// The columns a SQLite `UPDATE OF` trigger on `table` fires on to fire on
+/// every update PostgreSQL's `UPDATE OF columns` fires on, `None` when those
+/// are `columns` themselves and empty when it has to fire on every update.
+///
+/// SQLite fires `UPDATE OF` on the columns a statement assigns, so a
+/// generated column changing through its inputs fires nothing.
+///
+/// # Errors
+///
+/// Fails on a schema lookup, and refuses a generated column whose inputs
+/// cannot be resolved.
+pub(crate) fn update_of(
+    columns: &[Ident],
+    table: &CreateTable,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<Option<Vec<Ident>>, Error> {
+    expanded_columns(columns, table, schema, has_before_row_update(table, options))
+}
+
 /// Expands generated-column gates to the assignments that fire them.
 pub(crate) fn normalize(
     trigger: &mut CreateTrigger,
