@@ -1814,6 +1814,17 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             )));
         }
 
+        // Oracle's `KEEP (DENSE_RANK FIRST | LAST ORDER BY ...)` reaches here
+        // only on a caller-built tree, since `PostgreSqlDialect` does not parse
+        // it, and the builtin passthrough below would carry it out.
+        if func.keep.is_some() {
+            return Err(crate::errors::Error::forward_refusal(format!(
+                "{} with KEEP (DENSE_RANK ...) is not supported in SQLite. PostgreSQL does not \
+                 accept it either, so the input is not valid on the source side.",
+                func.name
+            )));
+        }
+
         // A measurement over a geography column is curved-earth in PostgreSQL,
         // so it reaches SQLiteGIS under a different name. Decided here rather
         // than in `translate_function`, which sees no schema and so cannot tell
