@@ -1,17 +1,20 @@
-//! The conditions the body of a helper, naming no relation, decides for the
-//! arguments it is called with, written as their value, as PostgreSQL plans
-//! the body for them.
+//! The conditions the acting role decides, written as their value, as
+//! PostgreSQL plans a statement for them: the body of a helper, naming no
+//! relation, for the arguments it is called with, and a policy's condition.
 //!
 //! A comparison of literals and of the session reads the replica answers with
 //! a literal, as `current_setting('role')` answers the acting role, is
 //! decided, and so are the `NOT`, `AND`, `OR`, `IN` and `CASE` over decided
-//! operands. A parameter reads the argument bound to it. A branch a decided
-//! condition rules out is dropped before any call in it is expanded or
-//! refused. `AND` and `OR` are decided left to right, the order PostgreSQL
-//! evaluates them in, so an operand left of the deciding one stays. An `AND`
-//! or `OR` whose decided operand leaves it the value of its other operand, a
-//! boolean, is written as that operand. A `CASE` is decided only where the
-//! branch left has the type its branches share.
+//! operands and a subquery selecting a decided value from nothing. A
+//! parameter reads the argument bound to it, and a call in a policy's
+//! condition to a helper whose body reads no relation reads the expression it
+//! expands to. A branch a decided condition rules out is dropped before any
+//! call in it is expanded or refused. `AND` and `OR` are decided left to
+//! right, the order PostgreSQL evaluates them in, so an operand left of the
+//! deciding one stays. An `AND` or `OR` whose decided operand leaves it the
+//! value of its other operand, a boolean, is written as that operand. A
+//! `CASE` is decided only where the branch left has the type its branches
+//! share.
 //!
 //! PostgreSQL checks `EXECUTE` on every function a statement calls before
 //! running any branch of it, and runs a helper's statement under a plan kept
@@ -32,7 +35,7 @@ use crate::{
     errors::Error,
     impls::{
         expression_type::{common_type, type_name},
-        function_helpers::string_literal_text,
+        function_helpers::{scalar_subquery_projection, string_literal_text},
         session_variable,
     },
     options::TranslationContext,
@@ -45,12 +48,13 @@ enum Known {
     Bool(bool),
 }
 
-/// What decides the conditions of one helper's body.
+/// What decides the conditions of one helper's body or one policy's
+/// condition.
 pub(crate) struct Decider<'d, 'o> {
     pub(crate) schema: &'d ParserDB,
     pub(crate) options: &'d TranslationContext<'o>,
-    /// The argument a node of the body reads, for a node standing for a
-    /// parameter.
+    /// What a node of the condition reads, for a node standing for a
+    /// parameter or a call.
     pub(crate) bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
 }
 
@@ -228,6 +232,7 @@ impl Decider<'_, '_> {
         }
         match expr {
             Expr::Nested(inner) => self.known(inner),
+            Expr::Subquery(_) => self.known(scalar_subquery_projection(expr)?),
             Expr::Value(value) => {
                 match &value.value {
                     Value::Boolean(value) => Some(Known::Bool(*value)),

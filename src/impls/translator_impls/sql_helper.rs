@@ -29,7 +29,7 @@
 //! inliner cannot establish is refused with the function's name and the reason.
 
 use alloc::borrow::Cow;
-use core::{convert::Infallible, ops::ControlFlow};
+use core::{borrow::Borrow, convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
     errors::LookupError,
@@ -317,6 +317,103 @@ pub(crate) fn inlined_calls<'s>(
     Ok(expr)
 }
 
+/// `condition`, which a statement evaluates as the role [`calling_role`]
+/// answers, with each condition in it the acting role decides written as its
+/// value and the branch it rules out dropped, as the body of a helper is. A
+/// call to a `LANGUAGE sql` function whose body reads no relation decides as
+/// the expression it expands to. A condition naming a relation is answered
+/// whole, since PostgreSQL checks `SELECT` on every relation a statement names
+/// before running any branch of it.
+///
+/// # Errors
+///
+/// Refuses a call a dropped branch makes that the calling role may not make,
+/// and propagates a failure to type a `CASE` or a kept operand.
+pub(crate) fn decided_condition<'c, 's>(
+    condition: &'c Expr,
+    schema: &'s ParserDB,
+    options: &TranslationContext<'s>,
+) -> Result<Cow<'c, Expr>, Error> {
+    if names_relation(condition) {
+        return Ok(Cow::Borrowed(condition));
+    }
+    let caller = calling_role(schema, options)?;
+    let mut condition = condition.clone();
+    let mut values = Vec::new();
+    let mut written = Vec::new();
+    let _: ControlFlow<()> = walk_expressions_mut(&mut condition, |expr| {
+        if let Expr::Function(call) = expr
+            && let Some((value, returned)) = expanded_expression(call, caller, schema, options)
+        {
+            values.push(value);
+            written.push(core::mem::replace(expr, stand_in(written.len(), returned)));
+        }
+        ControlFlow::Continue(())
+    });
+    fold_stood_in(&mut condition, &values, &mut written, caller, schema, options)?;
+    Ok(Cow::Owned(condition))
+}
+
+/// The expression `call` made as `caller` expands to, with the type it
+/// answers, when it calls a `LANGUAGE sql` function whose body reads no
+/// relation.
+///
+/// A call that does not expand decides nothing, and the translation writing
+/// it refuses it where it is left.
+fn expanded_expression<'s>(
+    call: &Function,
+    caller: Option<&'s Role>,
+    schema: &'s ParserDB,
+    options: &TranslationContext<'s>,
+) -> Option<(Expr, &'s DataType)> {
+    let helper = declared_helper(&call.name, schema, options).ok()??;
+    if !written_in_sql(helper) {
+        return None;
+    }
+    let returned = returned_type(&call.name, helper).ok()?;
+    let mut inliner =
+        Inliner { schema, options, expanding: Vec::new(), keep_sets: false, left_reading: false };
+    match inliner.call(call, helper, caller).ok()? {
+        Expansion::Expression(expanded) => Some((expanded, returned)),
+        Expansion::Rows(_) => None,
+    }
+}
+
+/// Writes each condition `body` decides as its value and drops the branches
+/// it rules out, checking that `role` may make every call those branches
+/// make, where the stand-in at index `n` reads `values[n]`, then writes each
+/// stand-in left back as `written[n]`.
+fn fold_stood_in<V: Borrow<Expr>>(
+    body: &mut Expr,
+    values: &[V],
+    written: &mut [Expr],
+    role: Option<&Role>,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<(), Error> {
+    let bound = |expr: &Expr| stood_in(expr).map(|index| values[index].borrow());
+    let decider = Decider { schema, options, bound: &bound };
+    let mut check = |call: &Function| {
+        match (declared_helper(&call.name, schema, options)?, role) {
+            (Some(helper), Some(role)) => check_privileges(&call.name, helper, role, schema),
+            _ => Ok(()),
+        }
+    };
+    let flow = walk_expressions_mut(&mut *body, |expr| {
+        decider.fold(expr, &mut check).map_or_else(ControlFlow::Break, ControlFlow::Continue)
+    });
+    if let ControlFlow::Break(error) = flow {
+        return Err(error);
+    }
+    let _: ControlFlow<()> = walk_expressions_mut(body, |expr| {
+        if let Some(index) = stood_in(expr) {
+            *expr = core::mem::replace(&mut written[index], Expr::Value(Value::Null.into()));
+        }
+        ControlFlow::Continue(())
+    });
+    Ok(())
+}
+
 /// The role a call in the statement being translated runs as: the owner of
 /// the definer body it sits in, else the acting role. `None` when no acting
 /// role is named, which is how a translation without a deployment runs, with
@@ -465,31 +562,10 @@ impl<'s> Inliner<'s, '_> {
         arguments: &Arguments<'s>,
         role: Option<&'s Role>,
     ) -> Result<(), Error> {
-        let references = arguments.stand_in(body, parameters);
-        let bound =
-            |expr: &Expr| stood_in(expr).map(|index| &arguments.bound[references[index].0].value);
-        let decider = Decider { schema: self.schema, options: self.options, bound: &bound };
-        let mut check = |call: &Function| {
-            match (declared_helper(&call.name, self.schema, self.options)?, role) {
-                (Some(helper), Some(role)) => {
-                    check_privileges(&call.name, helper, role, self.schema)
-                }
-                _ => Ok(()),
-            }
-        };
-        let flow = walk_expressions_mut(&mut *body, |expr| {
-            decider.fold(expr, &mut check).map_or_else(ControlFlow::Break, ControlFlow::Continue)
-        });
-        if let ControlFlow::Break(error) = flow {
-            return Err(error);
-        }
-        let _: ControlFlow<()> = walk_expressions_mut(body, |expr| {
-            if let Some(index) = stood_in(expr) {
-                *expr = references[index].1.clone();
-            }
-            ControlFlow::Continue(())
-        });
-        Ok(())
+        let (positions, mut written) = arguments.stand_in(body, parameters);
+        let values: Vec<&Expr> =
+            positions.into_iter().map(|position| &arguments.bound[position].value).collect();
+        fold_stood_in(body, &values, &mut written, role, self.schema, self.options)
     }
 
     /// What `query`, the body of `helper` called as `name` by `caller`,
@@ -2347,12 +2423,22 @@ fn parameter_value(written: &Expr, data_type: &DataType) -> Expr {
     }
 }
 
-/// The placeholder a stand-in for a parameter reference holds, spelled with a
-/// space no placeholder a statement writes holds.
-const STAND_IN: &str = "pg2sqlite parameter";
+/// The placeholder a stand-in for a parameter reference or a call holds,
+/// spelled with a space no placeholder a statement writes holds.
+const STAND_IN: &str = "pg2sqlite stand-in";
 
-/// The index of the reference `expr` stands in for, when it is a stand-in
-/// [`Arguments::stand_in`] wrote.
+/// The stand-in at `index`, answering `data_type`.
+fn stand_in(index: usize, data_type: &DataType) -> Expr {
+    let placeholder = Value::Placeholder(format!("{STAND_IN} {index}"));
+    Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(Expr::Value(placeholder.into())),
+        data_type: data_type.clone(),
+        format: None,
+    }
+}
+
+/// The index of the stand-in `expr` is, when it is one [`stand_in`] wrote.
 fn stood_in(expr: &Expr) -> Option<usize> {
     let Expr::Cast { expr, .. } = expr else { return None };
     let Expr::Value(value) = expr.as_ref() else { return None };
@@ -2447,21 +2533,19 @@ impl<'f> Arguments<'f> {
 
     /// Replaces every reference `parameters` finds in `body` with a stand-in
     /// of the parameter's type, answering the position of the parameter each
-    /// stand-in reads and the reference it replaced.
-    fn stand_in(&self, body: &mut Expr, parameters: &Parameters) -> Vec<(usize, Expr)> {
+    /// stand-in reads and the reference each replaced.
+    fn stand_in(&self, body: &mut Expr, parameters: &Parameters) -> (Vec<usize>, Vec<Expr>) {
+        let mut positions = Vec::new();
         let mut references = Vec::new();
         let _: ControlFlow<()> = walk_expressions_mut(body, |expr| {
             if let Some(position) = parameters.position(expr) {
-                let placeholder = Value::Placeholder(format!("{STAND_IN} {}", references.len()));
-                let stand_in = parameter_value(
-                    &Expr::Value(placeholder.into()),
-                    self.bound[position].data_type,
-                );
-                references.push((position, core::mem::replace(expr, stand_in)));
+                let stand_in = stand_in(references.len(), self.bound[position].data_type);
+                positions.push(position);
+                references.push(core::mem::replace(expr, stand_in));
             }
             ControlFlow::Continue(())
         });
-        references
+        (positions, references)
     }
 
     /// Each parameter's name and type with its written argument.

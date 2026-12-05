@@ -64,6 +64,7 @@ mod test_date_arithmetic;
 mod test_datetime_semantics;
 mod test_ddl_clause_gaps;
 mod test_ddl_constraint_clauses;
+mod test_decided_policy;
 mod test_default_expr_generic;
 mod test_default_in_values;
 mod test_deferrable_constraints;

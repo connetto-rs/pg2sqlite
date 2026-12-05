@@ -40,7 +40,7 @@ use crate::{
             hidden_referenced_rows::{no_sqlite_key, runs_actions},
             off_replica::OffReplica,
             plpgsql::{expand_relation, fold},
-            rls::enforced_policy_clauses,
+            rls::{EnforcedClause, enforced_policy_clauses},
         },
     },
     options::TranslationContext,
@@ -364,8 +364,10 @@ fn table_readers(
         }
     };
     let mut policies: Vec<Reader> = Vec::new();
-    for (name, expression, stored) in enforced_policy_clauses(table, schema, options)? {
-        let reads = expression_reads(expression, stored.then_some(&*own), schema, options)?;
+    for EnforcedClause { policy: name, condition, stored } in
+        enforced_policy_clauses(table, schema, options)?
+    {
+        let reads = expression_reads(&condition, stored.then_some(&*own), schema, options)?;
         match policies.iter_mut().find(|policy| policy.name == name) {
             Some(policy) => policy.reads.extend(reads),
             None => {
