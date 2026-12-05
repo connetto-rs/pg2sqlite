@@ -266,24 +266,24 @@ fn gist_tsvector_translates_to_fts5() {
     ";
     let translated_sql = translate_result(sql).unwrap();
 
-    // one pragma + table + FTS5 virtual table + 3 triggers + 1 backfill INSERT
-    // = 7 statements
-    assert_eq!(translated_sql.len(), 7, "one pragma plus the 6 FTS5 statements");
+    // two pragmas + table + FTS5 virtual table + 3 triggers + 1 backfill
+    // INSERT = 8 statements
+    assert_eq!(translated_sql.len(), 8, "two pragmas plus the 6 FTS5 statements");
 
-    // Second statement (index 1) is the table.
-    assert!(translated_sql[1].contains("CREATE TABLE articles"));
+    // Third statement (index 2) is the table.
+    assert!(translated_sql[2].contains("CREATE TABLE articles"));
 
-    // Third statement (index 2) should be CREATE VIRTUAL TABLE ... USING fts5
+    // Fourth statement (index 3) should be CREATE VIRTUAL TABLE ... USING fts5
     assert!(
-        translated_sql[2].contains("CREATE VIRTUAL TABLE"),
+        translated_sql[3].contains("CREATE VIRTUAL TABLE"),
         "Expected FTS5 virtual table, got: {}",
-        translated_sql[2]
+        translated_sql[3]
     );
-    assert!(translated_sql[2].contains("fts5"), "Expected fts5 module, got: {}", translated_sql[2]);
+    assert!(translated_sql[3].contains("fts5"), "Expected fts5 module, got: {}", translated_sql[3]);
     assert!(
-        translated_sql[2].contains("articles_fts"),
+        translated_sql[3].contains("articles_fts"),
         "Expected articles_fts table name, got: {}",
-        translated_sql[2]
+        translated_sql[3]
     );
     execute_translated(sql);
 }
@@ -296,47 +296,47 @@ fn gin_tsvector_translates_to_fts5() {
     ";
     let translated_sql = translate_result(sql).unwrap();
 
-    // one pragma + table + FTS5 virtual table + 3 triggers + 1 backfill INSERT
-    // = 7 statements
-    assert_eq!(translated_sql.len(), 7, "one pragma plus the 6 FTS5 statements");
+    // two pragmas + table + FTS5 virtual table + 3 triggers + 1 backfill
+    // INSERT = 8 statements
+    assert_eq!(translated_sql.len(), 8, "two pragmas plus the 6 FTS5 statements");
 
-    // Second statement (index 1) is the table.
-    assert!(translated_sql[1].contains("CREATE TABLE documents"));
+    // Third statement (index 2) is the table.
+    assert!(translated_sql[2].contains("CREATE TABLE documents"));
 
-    // Third statement (index 2) should be CREATE VIRTUAL TABLE ... USING fts5
+    // Fourth statement (index 3) should be CREATE VIRTUAL TABLE ... USING fts5
     assert!(
-        translated_sql[2].contains("CREATE VIRTUAL TABLE"),
+        translated_sql[3].contains("CREATE VIRTUAL TABLE"),
         "Expected FTS5 virtual table, got: {}",
-        translated_sql[2]
+        translated_sql[3]
     );
-    assert!(translated_sql[2].contains("fts5"), "Expected fts5 module, got: {}", translated_sql[2]);
+    assert!(translated_sql[3].contains("fts5"), "Expected fts5 module, got: {}", translated_sql[3]);
     assert!(
-        translated_sql[2].contains("documents_fts"),
+        translated_sql[3].contains("documents_fts"),
         "Expected documents_fts table name, got: {}",
-        translated_sql[2]
-    );
-    assert!(
-        translated_sql[2].contains("title"),
-        "Expected title column, got: {}",
-        translated_sql[2]
-    );
-    assert!(translated_sql[2].contains("body"), "Expected body column, got: {}", translated_sql[2]);
-
-    // Statements 4-6 (indices 3-5) should be triggers
-    assert!(
-        translated_sql[3].contains("CREATE TRIGGER") && translated_sql[3].contains("AFTER INSERT"),
-        "Expected INSERT trigger, got: {}",
         translated_sql[3]
     );
     assert!(
-        translated_sql[4].contains("CREATE TRIGGER") && translated_sql[4].contains("AFTER DELETE"),
-        "Expected DELETE trigger, got: {}",
+        translated_sql[3].contains("title"),
+        "Expected title column, got: {}",
+        translated_sql[3]
+    );
+    assert!(translated_sql[3].contains("body"), "Expected body column, got: {}", translated_sql[3]);
+
+    // Statements 5-7 (indices 4-6) should be triggers
+    assert!(
+        translated_sql[4].contains("CREATE TRIGGER") && translated_sql[4].contains("AFTER INSERT"),
+        "Expected INSERT trigger, got: {}",
         translated_sql[4]
     );
     assert!(
-        translated_sql[5].contains("CREATE TRIGGER") && translated_sql[5].contains("AFTER UPDATE"),
-        "Expected UPDATE trigger, got: {}",
+        translated_sql[5].contains("CREATE TRIGGER") && translated_sql[5].contains("AFTER DELETE"),
+        "Expected DELETE trigger, got: {}",
         translated_sql[5]
+    );
+    assert!(
+        translated_sql[6].contains("CREATE TRIGGER") && translated_sql[6].contains("AFTER UPDATE"),
+        "Expected UPDATE trigger, got: {}",
+        translated_sql[6]
     );
 }
 
