@@ -1,6 +1,6 @@
 //! SQLippy, with its pedantic and restriction rules raised to warn, reports
 //! nothing on the tables the translation adds for itself, apart from the
-//! documentation the translation does not write for them.
+//! documentation the translation does not write for them or their triggers.
 
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
@@ -110,7 +110,7 @@ fn sqlippy_reports_nothing_on_the_tables_the_translation_adds() {
     for group in [LintGroup::Pedantic, LintGroup::Restriction] {
         constrainer.set_group_level(group, Level::Warn);
     }
-    for rule in ["missing_table_doc", "missing_column_doc"] {
+    for rule in ["missing_table_doc", "missing_column_doc", "missing_trigger_doc"] {
         constrainer.set_rule_level(rule, Level::Allow);
     }
     let findings: Vec<String> = constrainer
