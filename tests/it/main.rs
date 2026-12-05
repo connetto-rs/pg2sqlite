@@ -248,6 +248,7 @@ mod test_recursive_view;
 mod test_reference_before_rename;
 mod test_regex_match;
 mod test_rename_table;
+mod test_replica_filled_constraints;
 mod test_returning_alias_subqueries;
 mod test_returning_old_new;
 mod test_returning_scope;
