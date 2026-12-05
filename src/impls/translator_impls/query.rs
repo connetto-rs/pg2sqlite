@@ -5,11 +5,11 @@ use alloc::borrow::Cow;
 
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
-    BinaryOperator, Distinct, Expr, Fetch, Function, GroupByExpr, GroupByWithModifier, Ident,
-    LimitClause, Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind, PipeOperator, Query,
-    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Setting, TableAlias, TableFactor,
-    TableWithJoins, Value, ValueWithSpan, WindowSpec, WindowType,
-    helpers::attached_token::AttachedToken,
+    BinaryOperator, Distinct, Expr, Fetch, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, GroupByWithModifier, Ident, LimitClause, Offset, OffsetRows,
+    OrderBy, OrderByExpr, OrderByKind, PipeOperator, Query, Select, SelectItem, SetExpr,
+    SetOperator, SetQuantifier, Setting, TableAlias, TableFactor, TableWithJoins, Value,
+    ValueWithSpan, WindowSpec, WindowType, helpers::attached_token::AttachedToken,
 };
 
 use super::helpers::{
@@ -1057,12 +1057,23 @@ pub(crate) fn is_aggregate_or_window_expression(expr: &Expr) -> bool {
     contains_call(expr, &|func| func.over.is_some() || is_aggregate_call(func))
 }
 
-/// True when `expr`, through operators, casts, `IS` tests and `CASE` arms,
-/// contains a call `matches` accepts.
+/// True when `expr`, through operators, casts, `IS` tests, `CASE` arms and the
+/// arguments of other calls, contains a call `matches` accepts.
 #[cfg_attr(feature = "std", recursive::recursive)]
 fn contains_call(expr: &Expr, matches: &dyn Fn(&Function) -> bool) -> bool {
     match expr {
-        Expr::Function(func) => matches(func),
+        Expr::Function(func) => {
+            matches(func)
+                || matches!(&func.args, FunctionArguments::List(list)
+                if list.args.iter().any(|arg| match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))
+                    | FunctionArg::Named { arg: FunctionArgExpr::Expr(arg), .. }
+                    | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(arg), .. } => {
+                        contains_call(arg, matches)
+                    }
+                    _ => false,
+                }))
+        }
         Expr::BinaryOp { left, right, .. } => {
             contains_call(left, matches) || contains_call(right, matches)
         }
@@ -1740,6 +1751,10 @@ mod tests {
         assert!(is_aggregate_expression(&parse_expr("max(v) IS NOT TRUE")));
         assert!(is_aggregate_expression(&parse_expr("max(v) IS FALSE")));
         assert!(is_aggregate_expression(&parse_expr("max(v) IS NOT FALSE")));
+        assert!(is_aggregate_expression(&parse_expr("coalesce(max(v), -1)")));
+        assert!(!is_aggregate_expression(&parse_expr("coalesce(v, (SELECT max(v) FROM t))")));
+        assert!(is_aggregate_expression(&parse_expr("make_interval(days => max(v))")));
+        assert!(!is_aggregate_expression(&parse_expr("row_to_json(t.*)")));
 
         let limit_offset = Some(sqlparser::ast::LimitClause::LimitOffset {
             limit: Some(parse_expr("10")),
