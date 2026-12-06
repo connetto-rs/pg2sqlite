@@ -352,6 +352,8 @@ fn generate_standard_trigger_body(
         // gives reads as `NULL` here, as in PostgreSQL.
         let running_as = options
             .with_dispatcher_owner(super::definer::DispatcherOwner::Definer { function, owner });
+        let body =
+            super::plpgsql::raising_denied_calls(body, function_name, owner, schema, options)?;
         let translated = super::plpgsql::PlPgSqlTranslator::translate_body(
             &function_name.to_string(),
             body,
@@ -365,31 +367,8 @@ fn generate_standard_trigger_body(
             super::definer::run_as_owner(function, owner, translated, schema, options)?;
         return Ok(Some(begin_end(statements, part, options)));
     }
-    // An invoker body a definer body's write fires runs as that body's owner,
-    // and one a foreign key action fires as the owner of the table it writes.
-    // Each owner's variant runs while one of its frames is innermost, its own
-    // or the key action's, so it still runs once it pushes its owner.
     let superuser = super::definer::key_action_superuser();
-    let mut firing_owners: Vec<(Vec<&str>, &<ParserDB as DatabaseLike>::Role)> =
-        super::definer::owners_reaching(
-            &super::trigger_slots::folded(table_name),
-            schema,
-            &superuser,
-            options,
-        )?
-        .into_iter()
-        .map(|owner| (vec![owner.name()], owner))
-        .collect();
-    if let Some(table) = table
-        && super::hidden_referenced_rows::receives_key_actions(table, schema, options)?
-        && let Some(owner) = super::definer::action_owner(table, schema, options)?
-    {
-        let owner = owner.role(&superuser);
-        match firing_owners.iter_mut().find(|(_, listed)| listed.name() == owner.name()) {
-            Some((frames, _)) => frames.push(super::definer::KEY_ACTION),
-            None => firing_owners.push((vec![super::definer::KEY_ACTION, owner.name()], owner)),
-        }
-    }
+    let firing_owners = firing_owners(table_name, table, schema, &superuser, options)?;
     let frames: Vec<&str> =
         firing_owners.iter().flat_map(|(frames, _)| frames.iter().copied()).collect();
     let acting_guard = and_guards(part.guard, super::definer::outside_owners(&frames));
@@ -413,10 +392,17 @@ fn generate_standard_trigger_body(
             owner,
             guard: &guard,
         });
+        let body = super::plpgsql::raising_denied_calls(
+            body.clone(),
+            function_name,
+            owner,
+            schema,
+            options,
+        )?;
         // The acting translation already reported what the body warns of.
         let translated = super::plpgsql::PlPgSqlTranslator::translate_body(
             &function_name.to_string(),
-            body.clone(),
+            body,
             facts.clone(),
             Some(&guard),
             schema,
@@ -433,6 +419,40 @@ fn generate_standard_trigger_body(
         )?);
     }
     Ok(Some(begin_end(statements, part, options)))
+}
+
+/// An owner an invoker body runs as, after the frames it runs in.
+type FiringOwner<'s> = (Vec<&'s str>, &'s <ParserDB as DatabaseLike>::Role);
+
+/// Each owner an invoker body on `table_name` runs as, with the frames of the
+/// definer bodies whose writes fire it and of a foreign key action firing it.
+fn firing_owners<'s>(
+    table_name: &sqlparser::ast::ObjectName,
+    table: Option<&sqlparser::ast::CreateTable>,
+    schema: &'s ParserDB,
+    superuser: &'s <ParserDB as DatabaseLike>::Role,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<Vec<FiringOwner<'s>>, crate::errors::Error> {
+    let mut firing_owners: Vec<FiringOwner<'s>> = super::definer::owners_reaching(
+        &super::trigger_slots::folded(table_name),
+        schema,
+        superuser,
+        options,
+    )?
+    .into_iter()
+    .map(|owner| (vec![owner.name()], owner))
+    .collect();
+    if let Some(table) = table
+        && super::hidden_referenced_rows::receives_key_actions(table, schema, options)?
+        && let Some(owner) = super::definer::action_owner(table, schema, options)?
+    {
+        let owner = owner.role(superuser);
+        match firing_owners.iter_mut().find(|(_, listed)| listed.name() == owner.name()) {
+            Some((frames, _)) => frames.push(super::definer::KEY_ACTION),
+            None => firing_owners.push((vec![super::definer::KEY_ACTION, owner.name()], owner)),
+        }
+    }
+    Ok(firing_owners)
 }
 
 /// The trigger body holding `statements`, each statement writing rows marked

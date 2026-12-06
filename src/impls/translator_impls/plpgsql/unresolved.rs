@@ -1,18 +1,23 @@
 //! The statements and expressions of a trigger body that name a column
-//! PostgreSQL does not find.
+//! PostgreSQL does not find, or call a function the role running the body
+//! may not call.
 //!
-//! PostgreSQL resolves the SQL of a PL/pgSQL body when a run first reaches
-//! it, so the body loads and each run reaching such SQL fails there. SQLite
-//! reads a double-quoted name no column in scope holds as a string, so each
-//! is rewritten into a step that raises PostgreSQL's error where the run
-//! reaches it.
+//! PostgreSQL resolves the SQL of a PL/pgSQL body, and checks the privileges
+//! its calls need, when a run first reaches it, so the body loads and each
+//! run reaching such SQL fails there. SQLite reads a double-quoted name no
+//! column in scope holds as a string, and a call the translation writes in
+//! place has no privilege to check, so each is rewritten into a step that
+//! raises PostgreSQL's error where the run reaches it.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{FunctionLike, RoleLike},
+    structs::{IdentifierCase, ParserDB},
+    traits::{DatabaseLike, FunctionLike, RoleLike, SchemaLike},
     utils::{
         identifier_resolution::stored_ident_name,
         walk::{walk, walk_expressions_mut},
@@ -32,7 +37,7 @@ use sqlparser_plpgsql::{
     },
     namespace::{FunctionKind, Signature, Sql, Write},
 };
-use sqlstate::SqlState;
+use sqlstate::{SqlState, pg};
 
 use super::{PlPgSqlTranslator, TriggerFacts, raise::raise_statement};
 #[cfg(not(feature = "std"))]
@@ -45,10 +50,11 @@ use crate::{
         derived_writes::{Body, parsed_body},
         object_name::{last_ident, resolve_translation_table},
         query_builder::single_expr_query,
+        session_variable::acting_role,
         translator_impls::{
             create_trigger::body_schema,
             definer::definer_owner,
-            sql_helper::{in_pg_catalog, schema_helper},
+            sql_helper::{declared_helper, in_pg_catalog, schema_helper, written_in_sql},
             trigger_slots::folded,
         },
         unlabelled_body::signature,
@@ -57,6 +63,8 @@ use crate::{
     traits::{schema::Schema, translator::TranslatorWithContext},
     warnings::WarningSink,
 };
+
+type Role = <ParserDB as DatabaseLike>::Role;
 
 /// The field of `NEW` that marks where a maintenance body reaches the SQL of
 /// one [`Unresolved`], followed by its index.
@@ -74,18 +82,42 @@ struct Unresolved {
 impl Unresolved {
     /// `RAISE` of PostgreSQL's error.
     fn raise(&self) -> Raise {
-        let message =
-            Expr::Value(Value::SingleQuotedString(self.message.clone()).with_empty_span());
-        Raise {
-            level: RaiseLevel::Exception,
-            condition: Some(Condition::Sqlstate(self.sqlstate)),
-            format: None,
-            arguments: Vec::new(),
-            options: vec![RaiseOption {
-                kind: RaiseOptionKind::Message,
-                value: single_expr_query(message, Vec::new(), None),
-            }],
-        }
+        raise_of(self.sqlstate, &self.message)
+    }
+}
+
+impl Spanned for Unresolved {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+/// SQL of a body calling a function the role running the body may not call,
+/// with PostgreSQL's `42501` message refusing the call.
+struct DeniedCall {
+    /// Where the body writes the SQL.
+    span: Span,
+    message: String,
+}
+
+impl Spanned for DeniedCall {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+/// `RAISE` of the error `sqlstate` with `message`.
+fn raise_of(sqlstate: SqlState, message: &str) -> Raise {
+    let message = Expr::Value(Value::SingleQuotedString(message.to_owned()).with_empty_span());
+    Raise {
+        level: RaiseLevel::Exception,
+        condition: Some(Condition::Sqlstate(sqlstate)),
+        format: None,
+        arguments: Vec::new(),
+        options: vec![RaiseOption {
+            kind: RaiseOptionKind::Message,
+            value: single_expr_query(message, Vec::new(), None),
+        }],
     }
 }
 
@@ -140,6 +172,134 @@ fn raising(
         Node { kind: NodeKind::Raise(unresolved.raise()), span: unresolved.span }
     });
     block
+}
+
+/// `block`, the body of the trigger function `function` running as `role`,
+/// with each step holding SQL that calls a function `role` may not call
+/// rewritten into a `RAISE` of PostgreSQL's refusal, as [`rewrite`] places
+/// it, when the translation names an acting role.
+///
+/// # Errors
+///
+/// Propagates a failure to read the acting role.
+pub(crate) fn raising_denied_calls(
+    block: Block,
+    function: &ObjectName,
+    role: &Role,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Block, Error> {
+    denying(block, &trigger_signature(function), role, schema, options)
+}
+
+/// `block`, the body of the helper `helper` running as `role`, rewritten as
+/// [`raising_denied_calls`] rewrites a trigger function's.
+///
+/// # Errors
+///
+/// Propagates a failure to read the acting role.
+pub(crate) fn helper_raising_denied_calls(
+    block: Block,
+    helper: &CreateFunction,
+    role: &Role,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Block, Error> {
+    denying(block, &signature(helper), role, schema, options)
+}
+
+/// `block` with each step calling a function `role` may not call rewritten
+/// into a `RAISE` of PostgreSQL's refusal. Privileges are modelled only for
+/// a translation naming an acting role.
+fn denying(
+    mut block: Block,
+    signature: &Signature,
+    role: &Role,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Block, Error> {
+    if acting_role(schema, options)?.is_none() {
+        return Ok(block);
+    }
+    let Ok(sites) = block.sites(signature, |_| true) else { return Ok(block) };
+    let mut bodies = ReadBodies::default();
+    let found: Vec<DeniedCall> = sites
+        .into_iter()
+        .filter_map(|site| {
+            let mut names = Names::default();
+            let span = match site.sql {
+                Sql::Statement(statement) => {
+                    let _: ControlFlow<()> = walk(statement, &mut names);
+                    statement.span()
+                }
+                Sql::Expression(query) => {
+                    let _: ControlFlow<()> = walk(query, &mut names);
+                    query.span()
+                }
+                Sql::Dynamic(_) => return None,
+            };
+            let message =
+                denied_call(&names.calls, role, schema, options, &mut bodies, &mut Vec::new())?;
+            Some(DeniedCall { span, message })
+        })
+        .collect();
+    rewrite(&mut block, &found, &|_, denied| {
+        Node {
+            kind: NodeKind::Raise(raise_of(pg::INSUFFICIENT_PRIVILEGE, &denied.message)),
+            span: denied.span,
+        }
+    });
+    Ok(block)
+}
+
+/// PostgreSQL's message refusing the first of `calls` that `role` may not
+/// make, a call made by a `LANGUAGE sql` function among them included, as
+/// the role that function runs as. PostgreSQL checks `USAGE` on the schema a
+/// call names as it looks the name up, then `EXECUTE` on the function. A
+/// name that does not resolve to one declared function, and an unqualified
+/// one PostgreSQL does not look up in a schema `role` lacks `USAGE` on, are
+/// left to the translation. `entered` holds the functions whose calls are
+/// being read.
+fn denied_call<'s>(
+    calls: &[ObjectName],
+    role: &'s Role,
+    schema: &'s ParserDB,
+    options: &TranslationContext<'_>,
+    bodies: &mut ReadBodies,
+    entered: &mut Vec<&'s CreateFunction>,
+) -> Option<String> {
+    let case = IdentifierCase::AsWritten;
+    for name in calls {
+        let Ok(Some(helper)) = declared_helper(name, schema, options) else { continue };
+        let target = helper.target_name();
+        if let Some(namespace) = target.schema()
+            && schema.schema(namespace).is_some_and(|stored| !stored.has_usage(role, schema))
+        {
+            if name.0.len() == 1 {
+                continue;
+            }
+            let namespace = case.compared_form(namespace, target.schema_is_quoted());
+            return Some(format!("permission denied for schema {namespace}"));
+        }
+        if !helper.can_execute(role, schema).unwrap_or(true) {
+            let function = case.compared_form(target.name(), target.name_is_quoted());
+            return Some(format!("permission denied for function {function}"));
+        }
+        if !written_in_sql(helper) || entered.iter().any(|seen| core::ptr::eq(*seen, helper)) {
+            continue;
+        }
+        let Ok(owner) = definer_owner(helper, schema) else { continue };
+        let read = bodies.of_function(helper, name, schema);
+        let BodyNames::Known(read) = read.as_ref() else { continue };
+        entered.push(helper);
+        let denied =
+            denied_call(&read.calls, owner.unwrap_or(role), schema, options, bodies, entered);
+        entered.pop();
+        if denied.is_some() {
+            return denied;
+        }
+    }
+    None
 }
 
 /// The table `table` names, whose row `NEW` and `OLD` hold.
@@ -247,11 +407,11 @@ pub(crate) struct BodyReach {
     pub(crate) definers: BTreeSet<String>,
 }
 
-/// What each function body [`body_reach`] read names, by its text and how it
-/// was read, so each body is parsed once.
+/// What each function body read so far names, by its text and how it was
+/// read, so each body is parsed once.
 #[derive(Default)]
 pub(crate) struct ReadBodies {
-    read: BTreeMap<String, Vec<(Reading, BodyNames)>>,
+    read: BTreeMap<String, Vec<(Reading, Rc<BodyNames>)>>,
 }
 
 /// How a body was read, as the name the call resolving to its function
@@ -350,6 +510,20 @@ impl Visitor for Names {
 }
 
 impl ReadBodies {
+    /// What the body of `function`, which the call `name` resolves to,
+    /// names.
+    fn of_function(
+        &mut self,
+        function: &CreateFunction,
+        name: &ObjectName,
+        schema: &ParserDB,
+    ) -> Rc<BodyNames> {
+        match function.body() {
+            Some(body) => self.names(body, function, name, schema),
+            None => Rc::new(BodyNames::of(function, schema, &trigger_signature(name))),
+        }
+    }
+
     /// What `body`, the body of `function`, which the call `name` resolves
     /// to, names.
     fn names(
@@ -358,7 +532,7 @@ impl ReadBodies {
         function: &CreateFunction,
         name: &ObjectName,
         schema: &ParserDB,
-    ) -> &BodyNames {
+    ) -> Rc<BodyNames> {
         let trigger = trigger_signature(name);
         let reading = Reading {
             read_as: trigger.name.clone(),
@@ -370,11 +544,11 @@ impl ReadBodies {
         }
         let read = self.read.get_mut(body).expect("the body was just added");
         if let Some(position) = read.iter().position(|(read, _)| *read == reading) {
-            return &read[position].1;
+            return Rc::clone(&read[position].1);
         }
-        let names = BodyNames::of(function, schema, &trigger);
-        read.push((reading, names));
-        &read[read.len() - 1].1
+        let names = Rc::new(BodyNames::of(function, schema, &trigger));
+        read.push((reading, Rc::clone(&names)));
+        names
     }
 }
 
@@ -413,14 +587,8 @@ pub(crate) fn body_reach(
         if let Ok(Some(owner)) = definer_owner(declared, schema) {
             reach.definers.insert(owner.stored_name().into_owned());
         }
-        let atomic;
-        let names = if let Some(body) = declared.body() {
-            bodies.names(body, declared, &function, schema)
-        } else {
-            atomic = BodyNames::of(declared, schema, &trigger_signature(&function));
-            &atomic
-        };
-        let BodyNames::Known(names) = names else { return None };
+        let names = bodies.of_function(declared, &function, schema);
+        let BodyNames::Known(names) = names.as_ref() else { return None };
         reach.relations.extend(names.relations.iter().cloned());
         reach.written.extend(names.written.iter().cloned());
         pending.extend(names.calls.iter().cloned());
@@ -481,7 +649,7 @@ fn unresolved(
 /// of the body's own declarations runs as the body is entered, so its `step`
 /// opens the body. Any other step holding such SQL, a nested block whose
 /// declarations hold it included, becomes `step`.
-fn rewrite(block: &mut Block, found: &[Unresolved], step: &dyn Fn(usize, &Unresolved) -> Node) {
+fn rewrite<S: Spanned>(block: &mut Block, found: &[S], step: &dyn Fn(usize, &S) -> Node) {
     if found.is_empty() {
         return;
     }
@@ -505,11 +673,7 @@ fn rewrite(block: &mut Block, found: &[Unresolved], step: &dyn Fn(usize, &Unreso
     }
 }
 
-fn rewrite_nodes(
-    nodes: &mut [Node],
-    found: &[Unresolved],
-    step: &dyn Fn(usize, &Unresolved) -> Node,
-) {
+fn rewrite_nodes<S: Spanned>(nodes: &mut [Node], found: &[S], step: &dyn Fn(usize, &S) -> Node) {
     for node in nodes {
         if position_within(found, node.span).is_none() {
             continue;
@@ -518,14 +682,14 @@ fn rewrite_nodes(
             .into_iter()
             .flat_map(|statements| statements.iter().map(|child| child.span))
             .collect();
-        let owned = found.iter().position(|unresolved| {
-            encloses(node.span, unresolved.span)
-                && !inner.iter().any(|child| encloses(*child, unresolved.span))
+        let owned = found.iter().position(|sql| {
+            encloses(node.span, sql.span())
+                && !inner.iter().any(|child| encloses(*child, sql.span()))
         });
         if let Some(index) = owned {
             let raising = step(index, &found[index]);
             let Some((branches, otherwise, first)) =
-                later_condition(&mut node.kind, found[index].span)
+                later_condition(&mut node.kind, found[index].span())
             else {
                 *node = raising;
                 continue;
@@ -555,8 +719,8 @@ fn later_condition(
 }
 
 /// The index of the first of `found` written inside `span`.
-fn position_within(found: &[Unresolved], span: Span) -> Option<usize> {
-    found.iter().position(|unresolved| encloses(span, unresolved.span))
+fn position_within<S: Spanned>(found: &[S], span: Span) -> Option<usize> {
+    found.iter().position(|sql| encloses(span, sql.span()))
 }
 
 /// Whether `outer` holds all of `inner`, which the body writes somewhere.

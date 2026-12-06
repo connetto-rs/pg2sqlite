@@ -1,7 +1,9 @@
 //! `PERFORM` of a PL/pgSQL helper in a trigger body, refused where the
 //! helper's body cannot stand in for the call.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use sqlstate::pg;
 
 use crate::helpers::deployment::{UTC_REQUEST_ROLE, deployment};
 
@@ -61,7 +63,7 @@ fn a_helper_whose_body_does_not_parse_is_refused() {
 /// A definer trigger calls the helper as the trigger's owner, and an owner
 /// without `USAGE` on the helper's schema makes PostgreSQL raise at the call.
 #[test]
-fn a_helper_the_trigger_owner_may_not_reach_is_refused() {
+fn a_helper_the_trigger_owner_may_not_reach_raises_at_the_call() {
     let source = format!(
         "{UTC_REQUEST_ROLE}
          CREATE ROLE trigger_owner NOLOGIN;
@@ -78,21 +80,27 @@ fn a_helper_the_trigger_owner_may_not_reach_is_refused() {
          ALTER FUNCTION f() OWNER TO trigger_owner;
          CREATE TRIGGER go AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();"
     );
-    let message = Pg2Sqlite::default()
+    let statements = Pg2Sqlite::default()
         .sql(&source)
-        .and_then(|parsed| {
-            parsed.translate_to_sql(
-                &Pg2SqliteOptions::default()
-                    .with_deployment(deployment([], []))
-                    .with_acting_role("app"),
-            )
-        })
+        .expect("parse")
+        .translate_to_sql(
+            &Pg2SqliteOptions::default()
+                .with_deployment(deployment([], []))
+                .with_acting_role("app"),
+        )
+        .expect("translate")
+        .into_vec();
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    for statement in &statements {
+        connection.batch_execute(statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    let error = diesel::sql_query("INSERT INTO t VALUES (1, 2)")
+        .execute(&mut connection)
         .expect_err("trigger_owner cannot reach checks")
         .to_string();
-    assert!(
-        message.contains("checks.check_val()")
-            && message.contains("trigger_owner")
-            && message.contains("USAGE"),
-        "{message}"
+    let refusal = postgres_error(&error).unwrap_or_else(|| panic!("{error} is no replica refusal"));
+    assert_eq!(
+        (refusal.sqlstate(), refusal.message()),
+        (pg::INSUFFICIENT_PRIVILEGE, "permission denied for schema checks")
     );
 }

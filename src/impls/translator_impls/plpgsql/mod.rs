@@ -19,5 +19,6 @@ mod unresolved;
 pub use translator::PlPgSqlTranslator;
 pub(crate) use translator::written_relations;
 pub(crate) use unresolved::{
-    BodyReach, ReadBodies, body_reach, names_unresolved, raising_unresolved, unresolved_aborts,
+    BodyReach, ReadBodies, body_reach, names_unresolved, raising_denied_calls, raising_unresolved,
+    unresolved_aborts,
 };
