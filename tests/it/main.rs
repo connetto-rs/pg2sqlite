@@ -198,6 +198,7 @@ mod test_operator_translation_gaps;
 mod test_options_builder;
 mod test_ordered_attached_initialization;
 mod test_own_tables_sqlippy;
+mod test_owner_run_calls;
 mod test_param_bind_contract;
 mod test_parity_fixtures;
 mod test_parser_pathology_regressions;
