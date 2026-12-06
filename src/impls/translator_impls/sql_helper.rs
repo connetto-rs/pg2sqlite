@@ -1702,7 +1702,7 @@ const OUTSIDE_SELECTS: &str = "reads a parameter outside the SELECT lists, FROM 
 /// Whether `query` reads one of the `WITH` queries `reading`, or a `WITH`
 /// query reading one of them, other than as an item of a FROM list reached
 /// through FROM lists, `WITH` queries, set operations, and subqueries of
-/// selects listing no FROM item and naming no column.
+/// VALUES lists and of selects listing no FROM item and naming no column.
 ///
 /// Names match without regard to case or scope, which only refuses more.
 fn reads_exposed(query: &Query, mut reading: Vec<Ident>) -> bool {
@@ -1778,6 +1778,7 @@ fn unexposed_set_reads(body: &SetExpr, names: &[Ident]) -> usize {
         SetExpr::SetOperation { left, right, .. } => {
             unexposed_set_reads(left, names) + unexposed_set_reads(right, names)
         }
+        SetExpr::Values(values) => outermost_reads(values, names),
         _ => 0,
     }
 }
@@ -1786,6 +1787,17 @@ fn unexposed_set_reads(body: &SetExpr, names: &[Ident]) -> usize {
 /// outermost subqueries of a select listing no FROM item and naming no
 /// column.
 fn unexposed_select_reads(select: &Select, names: &[Ident]) -> usize {
+    if select.from.is_empty()
+        && !select.projection.iter().any(|item| matches!(item, SelectItem::ExprWithAlias { .. }))
+    {
+        return outermost_reads(select, names);
+    }
+    select.from.iter().map(|table| unexposed_table_reads(table, names)).sum()
+}
+
+/// [`unexposed_reads`] over the outermost queries of `node`, which lists no
+/// FROM item and names no column.
+fn outermost_reads<N: Walk>(node: &N, names: &[Ident]) -> usize {
     /// The reads the outermost queries a walk meets let through.
     struct Outermost<'n> {
         names: &'n [Ident],
@@ -1808,14 +1820,9 @@ fn unexposed_select_reads(select: &Select, names: &[Ident]) -> usize {
             ControlFlow::Continue(())
         }
     }
-    if select.from.is_empty()
-        && !select.projection.iter().any(|item| matches!(item, SelectItem::ExprWithAlias { .. }))
-    {
-        let mut outermost = Outermost { names, depth: 0, reads: 0 };
-        let _: ControlFlow<()> = walk(select, &mut outermost);
-        return outermost.reads;
-    }
-    select.from.iter().map(|table| unexposed_table_reads(table, names)).sum()
+    let mut outermost = Outermost { names, depth: 0, reads: 0 };
+    let _: ControlFlow<()> = walk(node, &mut outermost);
+    outermost.reads
 }
 
 /// [`unexposed_reads`] for the items of `table`.

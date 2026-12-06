@@ -143,32 +143,48 @@ fn a_with_query_reading_a_parameter_read_where_the_body_names_resolve_is_refused
         &deviations(
             "STABLE",
             &format!(
-                "{measured}, kinds AS (SELECT 'measured'::text AS kind FROM measured) \
+                "{measured}, kinds AS (SELECT 'measured'::text AS kind \
+                 FROM runs other JOIN measured ON measured.id = other.id) \
                  SELECT 'measured'::text FROM runs run WHERE EXISTS (SELECT 1 FROM kinds)"
             ),
         ),
         DEVIATING,
     );
     assert!(chained.contains("reads a WITH query reading a parameter"), "{chained}");
+    let function = refusal(
+        &deviations(
+            "STABLE",
+            &format!(
+                "{measured}SELECT 'measured'::text FROM runs run, \
+                 unnest(ARRAY(SELECT measured.id FROM measured)) AS element (id) \
+                 WHERE element.id = run.id"
+            ),
+        ),
+        DEVIATING,
+    );
+    assert!(function.contains("reads a WITH query reading a parameter"), "{function}");
 }
 
-/// The derived table holding the `WITH` query's read lists no FROM item and
-/// names no column, so the arguments resolve where the call stands.
+/// Each body reads its `WITH` query where no FROM item or column alias of
+/// the body is in scope, so the arguments resolve where the call stands.
 #[test]
-fn a_with_query_reading_a_parameter_read_under_a_bare_select_translates() {
-    helpers::translate_pg(
-        &format!(
-            "{RUNS}{}{DEVIATING}",
-            deviations(
-                "STABLE",
-                "WITH measured AS (SELECT run.id FROM runs run \
-                 WHERE run.id = checked_run_id AND run.measured <> run.target) \
-                 SELECT 'measured'::text FROM (SELECT 1 WHERE EXISTS (SELECT 1 FROM measured)) found",
-            )
-        ),
-        &options(),
-    )
-    .unwrap_or_else(|error| panic!("the body should translate: {error}"));
+fn a_with_query_reading_a_parameter_read_out_of_the_body_names_translates() {
+    let measured = "WITH measured AS (SELECT run.id FROM runs run \
+                    WHERE run.id = checked_run_id AND run.measured <> run.target) ";
+    for read in [
+        "SELECT 'measured'::text FROM (SELECT 1 WHERE EXISTS (SELECT 1 FROM measured \
+         WHERE measured.id IN (SELECT run.id FROM runs run))) found",
+        "SELECT 'measured'::text FROM (measured JOIN runs run ON run.id = measured.id) \
+         UNION (SELECT 'again'::text FROM measured)",
+        "SELECT 'measured'::text FROM measured \
+         UNION VALUES ((SELECT 'again'::text FROM measured LIMIT 1))",
+    ] {
+        helpers::translate_pg(
+            &format!("{RUNS}{}{DEVIATING}", deviations("STABLE", &format!("{measured}{read}"))),
+            &options(),
+        )
+        .unwrap_or_else(|error| panic!("{read} should translate: {error}"));
+    }
 }
 
 /// PostgreSQL reads a call beside another FROM item `LATERAL`, written so or
