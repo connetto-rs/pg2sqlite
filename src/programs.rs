@@ -9,6 +9,7 @@
 //! ```
 //! use diesel::{connection::SimpleConnection, prelude::*};
 //! use pg2sqlite::{programs::unprepared_programs, script::HelperFunction};
+//! use pg2sqlite_diesel::Register;
 //!
 //! let mut connection = SqliteConnection::establish(":memory:")?;
 //! let mut script = String::from(

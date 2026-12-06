@@ -1996,10 +1996,9 @@ impl Pg2SqliteOptions {
     ///
     /// A translated write the acting role lacks a privilege for then
     /// translates, since the exemption lifts its refusal for a schema's seed
-    /// rows, and only the SQLite authorizer
-    /// `pg2sqlite_runtime::statement_refusals::Authorizer` refuses it before
-    /// any row. A deployment installs it on each connection and removes it
-    /// while the function answers true.
+    /// rows, and only the SQLite authorizer `pg2sqlite_diesel::Authorizer`
+    /// refuses it before any row. A deployment installs it on each connection
+    /// and removes it while the function answers true.
     pub fn with_rls_exemption_function(mut self, name: impl Into<String>) -> Self {
         self.rls_exemption_function = Some(name.into());
         self

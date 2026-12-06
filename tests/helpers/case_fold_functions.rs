@@ -4,6 +4,7 @@
 
 use diesel::sqlite::SqliteConnection;
 use pg2sqlite::prelude::{CaseFoldFunctions, Pg2SqliteOptions};
+use pg2sqlite_diesel::Register;
 
 pub const LOWER: &str = "pg_lower";
 
@@ -29,7 +30,7 @@ pub fn with_ascii_builtins(options: Pg2SqliteOptions) -> Pg2SqliteOptions {
 }
 
 /// Registers [`LOWER`] and [`UPPER`] on `connection`, through
-/// `CaseFoldFunctions::register`.
+/// pg2sqlite-diesel's `Register`.
 ///
 /// # Panics
 ///

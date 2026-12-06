@@ -17,8 +17,8 @@ categories = ["database", "parser-implementations"]
 autotests = false
 
 [workspace]
-members = ["runtime"]
-default-members = [".", "runtime"]
+members = ["runtime", "diesel"]
+default-members = [".", "runtime", "diesel"]
 
 [dependencies]
 sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
@@ -90,6 +90,11 @@ default-features = false
 features = ["sqlite"]
 optional = true
 
+[dependencies.pg2sqlite-diesel]
+version = "0.1"
+path = "diesel"
+optional = true
+
 [features]
 # Drop the defaults with `--no-default-features` to build for `wasm32-unknown-unknown` or other no_std targets.
 # The sqlparser patch below is what lets `sqlparser/visitor` build without std.
@@ -114,8 +119,8 @@ sqlitegis = [
 ]
 # Derives `Arbitrary` on `Pg2SqliteOptions` and the types it holds, for the fuzz harnesses.
 arbitrary = ["dep:arbitrary", "pg2sqlite-runtime/arbitrary"]
-# `JsonbFunctions::register`, `CaseFoldFunctions::register` and `Script::register_functions` on a diesel `SqliteConnection`.
-diesel = ["dep:diesel", "pg2sqlite-runtime/diesel"]
+# `Script::register_functions` and `parity::replay` on a diesel `SqliteConnection`, through pg2sqlite-diesel.
+diesel = ["dep:diesel", "dep:pg2sqlite-diesel"]
 # `parity::replay`, answering rls-parity's row-level security cases, which
 # sql-traits ships behind `parity-fixtures`, on the SQLite replica.
 parity = ["std", "diesel", "sql-traits/parity-fixtures"]

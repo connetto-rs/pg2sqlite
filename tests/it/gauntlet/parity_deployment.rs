@@ -19,6 +19,7 @@ use std::cell::RefCell;
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, RegexFunctions, SessionVariableMapping};
+use pg2sqlite_diesel::Register;
 use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
 

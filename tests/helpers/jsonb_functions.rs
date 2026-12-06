@@ -3,6 +3,7 @@
 
 use diesel::sqlite::SqliteConnection;
 use pg2sqlite::prelude::{JsonbFunctions, Pg2SqliteOptions};
+use pg2sqlite_diesel::Register;
 
 /// The name the canonicalising function is registered under.
 pub const CANONICAL: &str = "pg_jsonb";
@@ -26,7 +27,7 @@ pub fn with_functions(options: Pg2SqliteOptions) -> Pg2SqliteOptions {
 }
 
 /// Registers [`CANONICAL`], [`TEXT`] and [`COLLATION`] on `connection`,
-/// through `JsonbFunctions::register`.
+/// through pg2sqlite-diesel's `Register`.
 ///
 /// # Panics
 ///
