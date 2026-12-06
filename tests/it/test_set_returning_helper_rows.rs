@@ -98,6 +98,93 @@ fn a_parameter_the_selects_of_the_body_cannot_reach_is_refused() {
         DEVIATING,
     );
     assert!(right.contains("joining RIGHT or FULL"), "{right}");
+    let limited_with = refusal(
+        &deviations(
+            "STABLE",
+            "WITH measured AS (SELECT run.note FROM runs run LIMIT checked_run_id) \
+             SELECT measured.note FROM measured",
+        ),
+        DEVIATING,
+    );
+    assert!(limited_with.contains("outside the SELECT lists"), "{limited_with}");
+}
+
+/// SQLite resolves the names in the caller's arguments where a `WITH` query
+/// reading them is read, so a body reading one inside a subquery of a select
+/// with FROM items or column aliases, as the `run` and `kind` here, would
+/// resolve them against those.
+#[test]
+fn a_with_query_reading_a_parameter_read_where_the_body_names_resolve_is_refused() {
+    let measured = "WITH measured AS (SELECT run.id FROM runs run \
+                    WHERE run.id = checked_run_id AND run.measured <> run.target) ";
+    let beside = refusal(
+        &deviations(
+            "STABLE",
+            &format!(
+                "{measured}SELECT 'measured'::text FROM runs run \
+                 WHERE EXISTS (SELECT 1 FROM measured WHERE measured.id = run.id)"
+            ),
+        ),
+        DEVIATING,
+    );
+    assert!(beside.contains("reads a WITH query reading a parameter"), "{beside}");
+    let aliased = refusal(
+        &deviations(
+            "STABLE",
+            &format!(
+                "{measured}SELECT deviation.kind FROM \
+                 (SELECT 'measured'::text AS kind WHERE EXISTS (SELECT 1 FROM measured)) deviation"
+            ),
+        ),
+        DEVIATING,
+    );
+    assert!(aliased.contains("reads a WITH query reading a parameter"), "{aliased}");
+    let chained = refusal(
+        &deviations(
+            "STABLE",
+            &format!(
+                "{measured}, kinds AS (SELECT 'measured'::text AS kind \
+                 FROM runs other JOIN measured ON measured.id = other.id) \
+                 SELECT 'measured'::text FROM runs run WHERE EXISTS (SELECT 1 FROM kinds)"
+            ),
+        ),
+        DEVIATING,
+    );
+    assert!(chained.contains("reads a WITH query reading a parameter"), "{chained}");
+    let function = refusal(
+        &deviations(
+            "STABLE",
+            &format!(
+                "{measured}SELECT 'measured'::text FROM runs run, \
+                 unnest(ARRAY(SELECT measured.id FROM measured)) AS element (id) \
+                 WHERE element.id = run.id"
+            ),
+        ),
+        DEVIATING,
+    );
+    assert!(function.contains("reads a WITH query reading a parameter"), "{function}");
+}
+
+/// Each body reads its `WITH` query where no FROM item or column alias of
+/// the body is in scope, so the arguments resolve where the call stands.
+#[test]
+fn a_with_query_reading_a_parameter_read_out_of_the_body_names_translates() {
+    let measured = "WITH measured AS (SELECT run.id FROM runs run \
+                    WHERE run.id = checked_run_id AND run.measured <> run.target) ";
+    for read in [
+        "SELECT 'measured'::text FROM (SELECT 1 WHERE EXISTS (SELECT 1 FROM measured \
+         WHERE measured.id IN (SELECT run.id FROM runs run))) found",
+        "SELECT 'measured'::text FROM (measured JOIN runs run ON run.id = measured.id) \
+         UNION (SELECT 'again'::text FROM measured)",
+        "SELECT 'measured'::text FROM measured \
+         UNION VALUES ((SELECT 'again'::text FROM measured LIMIT 1))",
+    ] {
+        helpers::translate_pg(
+            &format!("{RUNS}{}{DEVIATING}", deviations("STABLE", &format!("{measured}{read}"))),
+            &options(),
+        )
+        .unwrap_or_else(|error| panic!("{read} should translate: {error}"));
+    }
 }
 
 /// PostgreSQL reads a call beside another FROM item `LATERAL`, written so or
