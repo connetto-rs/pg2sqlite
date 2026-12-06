@@ -5,11 +5,15 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, traits::FunctionLike, utils::walk::walk};
+use sql_traits::{
+    structs::ParserDB,
+    traits::FunctionLike,
+    utils::walk::{Walk, walk},
+};
 use sqlparser::ast::{
     CreateFunction, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
     ObjectNamePart, Select, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableFactor,
-    Visit, Visitor,
+    Visitor,
 };
 use sqlparser_plpgsql::embedded::{
     self, Block, Branch, DeclarationKind, Loop, LoopControl, Node, NodeKind, Open, RaiseLevel,
@@ -324,7 +328,7 @@ impl<'s, 'o, 'c> Walker<'s, 'o, 'c> {
     /// helpers it calls, which run before it, the relations it names, and
     /// whether the function reads `FOUND`. Its reads decide an outcome when
     /// `decides` says.
-    fn kept<N: Visit>(&mut self, node: &N, decides: bool) -> Result<(), Error> {
+    fn kept<N: Walk>(&mut self, node: &N, decides: bool) -> Result<(), Error> {
         let written = written_relations(node);
         self.chain.writes |= !written.is_empty();
         self.chain.written.extend(written);
@@ -365,7 +369,7 @@ fn returns_rows(statement: &Statement) -> bool {
 }
 
 /// Whether `node` reads `FOUND`.
-fn reads_found<N: Visit>(node: &N) -> bool {
+fn reads_found<N: Walk>(node: &N) -> bool {
     struct Found;
     impl Visitor for Found {
         type Break = ();
@@ -387,7 +391,7 @@ fn reads_found<N: Visit>(node: &N) -> bool {
 /// The functions the schema declares that `node` calls, in the order it names
 /// them, each once: in an expression, and as a set-returning function in
 /// `FROM`.
-pub(super) fn helpers<'s, N: Visit>(
+pub(super) fn helpers<'s, N: Walk>(
     node: &N,
     schema: &'s ParserDB,
     options: &TranslationContext<'_>,
@@ -443,7 +447,7 @@ impl Visitor for Calls<'_, '_, '_> {
 
 /// Adds the fields of `OLD` and `NEW` that `node` reads to `old` and `new`,
 /// folded, the whole row where it reads a record itself or `OLD.*`.
-pub(super) fn record_reads<N: Visit>(node: &N, old: &mut Columns, new: &mut Columns) {
+pub(super) fn record_reads<N: Walk>(node: &N, old: &mut Columns, new: &mut Columns) {
     let _: ControlFlow<()> = walk(node, &mut RecordReads { old, new });
 }
 

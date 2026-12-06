@@ -9,14 +9,14 @@ use sql_traits::{
     traits::{DatabaseLike, FunctionLike, TableLike},
     utils::{
         normalize_sqlparser_type,
-        walk::{walk, walk_expressions, walk_expressions_mut, walk_mut},
+        walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut},
     },
 };
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, FunctionReturnType, GroupByExpr, Ident, InTarget, ObjectName,
     ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
-    TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
+    TableWithJoins, Value, Visitor, VisitorMut, WildcardAdditionalOptions,
     helpers::attached_token::AttachedToken,
 };
 use sqlparser_plpgsql::embedded::{
@@ -1807,7 +1807,7 @@ impl PlPgSqlTranslator {
     /// Reads each starred trigger row as PostgreSQL does, reads every field of
     /// a record variable `node` reads through the row it holds, then
     /// constant-folds the trigger specials.
-    pub(super) fn prepare<N: VisitMut>(
+    pub(super) fn prepare<N: WalkMut>(
         mut node: N,
         scope: &BodyScope,
         schema: &ParserDB,
@@ -1889,7 +1889,7 @@ impl PlPgSqlTranslator {
     }
 
     /// Constant-folds every trigger special `node` reads, wherever it sits.
-    pub(crate) fn fold_trigger_specials_in<N: VisitMut>(
+    pub(crate) fn fold_trigger_specials_in<N: WalkMut>(
         mut node: N,
         facts: &TriggerFacts,
     ) -> Result<N, Error> {
@@ -3095,7 +3095,7 @@ impl VisitorMut for VariableSubstituter<'_> {
 /// Rewrites every read of a bound variable that [`reserve_variables`] renamed
 /// anywhere inside `node`, failing on a read of one the emitted trigger cannot
 /// compute.
-fn substitute_variables<N: VisitMut>(node: &mut N, scope: &VariableScope) -> Result<(), Error> {
+fn substitute_variables<N: WalkMut>(node: &mut N, scope: &VariableScope) -> Result<(), Error> {
     if scope.is_empty() {
         return Ok(());
     }
@@ -3130,7 +3130,7 @@ const RESERVED_VARIABLE_PREFIX: &str = "pg2sqlite_variable_";
 ///
 /// The reserved name is quoted, so it folds back to the binding's name
 /// whatever case a quoted declaration gave the variable.
-fn reserve_variables<N: VisitMut>(node: &mut N, bindings: &[Binding]) {
+fn reserve_variables<N: WalkMut>(node: &mut N, bindings: &[Binding]) {
     if bindings.is_empty() {
         return;
     }
@@ -3176,7 +3176,7 @@ fn reserved_variables(
 }
 
 /// True when `node` reads the variable `var_name`, folded, anywhere inside it.
-fn references_variable<N: Visit>(node: &N, var_name: &str) -> bool {
+fn references_variable<N: Walk>(node: &N, var_name: &str) -> bool {
     walk_expressions(node, |expr| {
         let names = match expr {
             Expr::Identifier(ident) => fold(ident) == var_name,
@@ -3198,7 +3198,7 @@ fn conjunction(conditions: impl Iterator<Item = Expr>) -> Expr {
 }
 
 /// The relations `node` writes, folded, including from inside a `WITH`.
-pub(crate) fn written_relations<N: Visit>(node: &N) -> Vec<String> {
+pub(crate) fn written_relations<N: Walk>(node: &N) -> Vec<String> {
     struct Writes(Vec<String>);
 
     impl Writes {
@@ -3365,7 +3365,7 @@ fn schema_function_call(query: &Query, schema: &ParserDB) -> Option<String> {
 }
 
 /// Whether an expression calls a volatile function.
-fn invokes_volatile<Node: Visit>(
+fn invokes_volatile<Node: Walk>(
     node: &Node,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
@@ -3488,7 +3488,7 @@ impl VisitorMut for UnreadCtePruner {
 }
 
 /// True when `node` reads the relation `name` anywhere inside it.
-fn reads_relation<N: Visit>(node: &N, name: &str) -> bool {
+fn reads_relation<N: Walk>(node: &N, name: &str) -> bool {
     struct RelationSearch<'a>(&'a str);
 
     impl Visitor for RelationSearch<'_> {
@@ -3527,7 +3527,7 @@ impl<'a> VolatileCalls<'a> {
         Self { uuid: options.get_uuid_function_name() }
     }
 
-    fn count<N: Visit>(&self, node: &N) -> usize {
+    fn count<N: Walk>(&self, node: &N) -> usize {
         let mut counter = VolatileCounter { names: self, found: 0 };
         let _: ControlFlow<()> = walk(node, &mut counter);
         counter.found
@@ -3566,7 +3566,7 @@ impl Visitor for VolatileCounter<'_> {
 /// reader or `RAISE` itself fails, an operator such as `->` that parses JSON,
 /// and a table-valued function in a `FROM` clause. The one call that cannot
 /// is a generator given no input: `random()` and the UUID functions.
-fn may_raise<N: Visit>(node: &N, options: &crate::options::TranslationContext<'_>) -> bool {
+fn may_raise<N: Walk>(node: &N, options: &crate::options::TranslationContext<'_>) -> bool {
     let generators = [
         Some("random"),
         Some(options.get_uuid_function_name()),

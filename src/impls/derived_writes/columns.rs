@@ -8,12 +8,12 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, PolicyLike, TableLike, ViewLike},
-    utils::walk::walk,
+    utils::walk::{Walk, walk},
 };
 use sqlparser::ast::{
     CreatePolicyCommand, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint,
     ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableFactor,
-    TableWithJoins, Visit, Visitor,
+    TableWithJoins, Visitor,
 };
 
 #[cfg(not(feature = "std"))]
@@ -303,7 +303,7 @@ impl Visitor for Reads<'_> {
 /// # Errors
 ///
 /// Fails when a table's policies cannot be looked up.
-pub(super) fn columns_read<N: Visit>(
+pub(super) fn columns_read<N: Walk>(
     node: &N,
     schema: &ParserDB,
 ) -> Result<BTreeMap<String, Columns>, Error> {
@@ -319,7 +319,7 @@ pub(super) fn columns_read<N: Visit>(
 /// # Errors
 ///
 /// Fails as [`columns_read`] does.
-pub(super) fn row_columns_read<N: Visit>(
+pub(super) fn row_columns_read<N: Walk>(
     node: &N,
     own: &str,
     schema: &ParserDB,
@@ -327,7 +327,7 @@ pub(super) fn row_columns_read<N: Visit>(
     reads_of(node, Some(own), schema)
 }
 
-fn reads_of<N: Visit>(
+fn reads_of<N: Walk>(
     node: &N,
     own: Option<&str>,
     schema: &ParserDB,

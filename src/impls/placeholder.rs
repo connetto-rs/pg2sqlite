@@ -28,9 +28,9 @@
 use alloc::collections::BTreeMap;
 use core::{convert::Infallible, ops::ControlFlow};
 
-use sql_traits::utils::walk::{walk, walk_mut};
+use sql_traits::utils::walk::{Walk, WalkMut, walk, walk_mut};
 use sqlparser::{
-    ast::{Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut},
+    ast::{Value, ValueWithSpan, Visitor, VisitorMut},
     tokenizer::Location,
 };
 
@@ -150,7 +150,7 @@ impl VisitorMut for PlaceholderRewriter {
 /// Rewrites every SQLite bind placeholder in `node` to a PostgreSQL numbered
 /// parameter, returning [`Error::UnsupportedNamedPlaceholder`] if a named form
 /// is present. A placeholder-free node is left byte-identical.
-pub(crate) fn rewrite_placeholders_for_postgres<N: Visit + VisitMut>(
+pub(crate) fn rewrite_placeholders_for_postgres<N: Walk + WalkMut>(
     node: &mut N,
 ) -> Result<(), Error> {
     let mut collector = PlaceholderCollector { found: Vec::new() };
@@ -198,6 +198,6 @@ impl VisitorMut for PostgresToSqlite {
 /// Rewrites every PostgreSQL numbered parameter (`$N`) in `node` to a SQLite
 /// numbered placeholder (`?N`), preserving the number so a round trip keeps the
 /// bind index. Other placeholder forms are left untouched.
-pub(crate) fn rewrite_placeholders_for_sqlite<N: VisitMut>(node: &mut N) {
+pub(crate) fn rewrite_placeholders_for_sqlite<N: WalkMut>(node: &mut N) {
     let _ = walk_mut(node, &mut PostgresToSqlite);
 }

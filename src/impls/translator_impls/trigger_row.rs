@@ -14,12 +14,12 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, TableLike},
-    utils::walk::walk_mut,
+    utils::walk::{WalkMut, walk_mut},
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
-    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TriggerEvent, Value, VisitMut,
-    VisitorMut, WildcardAdditionalOptions,
+    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TriggerEvent, Value, VisitorMut,
+    WildcardAdditionalOptions,
 };
 
 #[cfg(not(feature = "std"))]
@@ -115,7 +115,7 @@ impl<'a> TriggerRows<'a> {
     /// # Errors
     ///
     /// Returns an error when the schema cannot list the table's columns.
-    pub(crate) fn unstar<N: VisitMut>(
+    pub(crate) fn unstar<N: WalkMut>(
         self,
         node: &mut N,
         record: &dyn Fn(&Ident) -> Option<Ident>,

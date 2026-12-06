@@ -6,11 +6,14 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, TableLike},
-    utils::{identifier_resolution::identifiers_match, walk::walk},
+    utils::{
+        identifier_resolution::identifiers_match,
+        walk::{Walk, walk},
+    },
 };
 use sqlparser::ast::{
     Delete, Expr, Ident, Insert, ObjectName, Query, SetExpr, Statement, TableObject,
-    TransactionModifier, Update, Visit, Visitor,
+    TransactionModifier, Update, Visitor,
 };
 #[cfg(all(test, feature = "std"))]
 use sqlparser::ast::{LimitClause, TableFactor};
@@ -306,7 +309,7 @@ impl Visitor for RlsAstVisitor<'_> {
     }
 }
 
-fn walk_for_rls<T: Visit>(node: &T, names: &RlsTableNames<'_>) -> Result<(), Error> {
+fn walk_for_rls<T: Walk>(node: &T, names: &RlsTableNames<'_>) -> Result<(), Error> {
     let mut visitor = RlsAstVisitor { names, cte_scopes: Vec::new() };
     match walk(node, &mut visitor) {
         ControlFlow::Continue(()) => Ok(()),
@@ -314,7 +317,7 @@ fn walk_for_rls<T: Visit>(node: &T, names: &RlsTableNames<'_>) -> Result<(), Err
     }
 }
 
-fn run_rls_visitor<T: Visit>(
+fn run_rls_visitor<T: Walk>(
     node: &T,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,

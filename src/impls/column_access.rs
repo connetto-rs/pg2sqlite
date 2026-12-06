@@ -14,13 +14,13 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, TableLike},
     utils::{
         identifier_resolution::{identifiers_match, stored_ident_name},
-        walk::{walk, walk_expressions},
+        walk::{Walk, walk, walk_expressions},
     },
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, ConflictTarget, Expr, FromTable, FunctionArg, FunctionArguments,
     Ident, Insert, ObjectName, ObjectNamePart, OnConflictAction, OnInsert, Select, Statement,
-    TableAlias, TableFactor, TableObject, TableWithJoins, Visit, Visitor,
+    TableAlias, TableFactor, TableObject, TableWithJoins, Visitor,
 };
 use sqlparser_plpgsql::{
     embedded,
@@ -301,7 +301,7 @@ fn expression_in_body(
 /// A name in a schema other than `public` and `pg_temp`, which `schema`
 /// does not model, and a set-returning function called in `FROM` are left
 /// alone.
-fn missing_relation<V: Visit>(node: &V, schema: &ParserDB) -> Result<(), Error> {
+fn missing_relation<V: Walk>(node: &V, schema: &ParserDB) -> Result<(), Error> {
     let mut functions = FunctionFactors(Vec::new());
     let _ = walk(node, &mut functions);
     let FunctionFactors(functions) = functions;
@@ -376,7 +376,7 @@ struct Reads<'c> {
 ///
 /// Refuses the first name no relation in scope holds, as PostgreSQL does,
 /// and returns the lookup errors resolution meets.
-fn read_names<'c, N: Visit>(
+fn read_names<'c, N: Walk>(
     root: &N,
     context: &'c ExpressionContext<'_, '_, ParserDB>,
     relations: &Relations,
@@ -969,7 +969,7 @@ impl Relations {
     }
 
     /// These relations with the `FROM` items `node` holds.
-    fn read<N: Visit>(mut self, node: &N) -> Self {
+    fn read<N: Walk>(mut self, node: &N) -> Self {
         let _ = walk(node, &mut self);
         self
     }

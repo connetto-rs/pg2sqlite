@@ -6,8 +6,8 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::utils::walk::walk_relations;
-use sqlparser::ast::{Query, Statement, Visit};
+use sql_traits::utils::walk::{Walk, walk_relations};
+use sqlparser::ast::{Query, Statement};
 
 use super::emitted_namespace::key;
 #[cfg(not(feature = "std"))]
@@ -60,7 +60,7 @@ pub(crate) fn reads(functions: &[HelperFunction], query: &Query, table: &str) ->
 }
 
 /// Adds to `read` the key of every relation `node` reads.
-fn relations<N: Visit>(node: &N, read: &mut Vec<String>) {
+fn relations<N: Walk>(node: &N, read: &mut Vec<String>) {
     let _: ControlFlow<()> = walk_relations(node, |name| {
         read.push(key(name));
         ControlFlow::Continue(())

@@ -6,11 +6,11 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::ParserDB,
     traits::{DatabaseLike, ViewLike},
-    utils::walk::{walk, walk_expressions, walk_expressions_mut},
+    utils::walk::{Walk, walk, walk_expressions, walk_expressions_mut},
 };
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, DataType, Expr, Ident, TableFactor, TriggerEvent, TriggerPeriod,
-    Value, Visit, Visitor, helpers::attached_token::AttachedToken,
+    Value, Visitor, helpers::attached_token::AttachedToken,
 };
 
 use super::translator::bare_identifier;
@@ -249,7 +249,7 @@ impl Binding {
 
 /// The relations `node` reads, folded, each view with the relations its
 /// definition reads.
-pub(crate) fn relations_read<N: Visit>(node: &N, schema: &ParserDB) -> BTreeSet<String> {
+pub(crate) fn relations_read<N: Walk>(node: &N, schema: &ParserDB) -> BTreeSet<String> {
     let mut read = BTreeSet::new();
     for name in table_names(node) {
         expand_relation(name, schema, &mut read);
@@ -276,7 +276,7 @@ pub(crate) fn expand_relation(
 }
 
 /// The last name part, folded, of every table `node` names.
-fn table_names<N: Visit>(node: &N) -> Vec<String> {
+fn table_names<N: Walk>(node: &N) -> Vec<String> {
     struct Names(Vec<String>);
     impl Visitor for Names {
         type Break = ();

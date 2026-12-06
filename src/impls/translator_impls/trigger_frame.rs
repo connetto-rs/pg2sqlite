@@ -5,10 +5,10 @@
 //! Each run opens a frame, a record-table row whose `id` its records carry, so
 //! a member updating its own row nests a frame and finds its records after.
 
-use sql_traits::utils::walk::walk_expressions_mut;
+use sql_traits::utils::walk::{WalkMut, walk_expressions_mut};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ConditionalStatements, CreateTrigger, Expr,
-    Ident, ObjectName, ObjectNamePart, SetExpr, Statement, TriggerEvent, TriggerPeriod, VisitMut,
+    Ident, ObjectName, ObjectNamePart, SetExpr, Statement, TriggerEvent, TriggerPeriod,
 };
 
 #[cfg(not(feature = "std"))]
@@ -185,7 +185,7 @@ fn snapshot(records: &ObjectName, table: &ObjectName, column: &str, position: us
 }
 
 /// Reads each `NEW.<column>` of `assigned` as the maintainers wrote it.
-fn read_written<V: VisitMut>(node: &mut V, records: &ObjectName, assigned: &[String]) {
+fn read_written<V: WalkMut>(node: &mut V, records: &ObjectName, assigned: &[String]) {
     let _ = walk_expressions_mut(node, |expr| {
         if let Expr::CompoundIdentifier(parts) = expr
             && let [row, column] = parts.as_slice()
