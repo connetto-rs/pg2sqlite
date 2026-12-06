@@ -1649,7 +1649,8 @@ fn empty_with() -> With {
 }
 
 /// Joins `relation`, the one row of a call's arguments, into each select of
-/// `query`'s body that reads a parameter, which then reads it from there.
+/// `query`'s body and of its `WITH` queries that reads a parameter, which
+/// then reads it from there.
 ///
 /// SQLite resolves the names in the arguments, the caller's, where the
 /// `WITH` query holding them is read, so it is read only as an item of a
@@ -1662,24 +1663,177 @@ fn empty_with() -> With {
 /// Refuses a body reading a parameter outside every select, in a FROM item,
 /// beside a `RIGHT` or `FULL` join, which would read the arguments as NULL in
 /// a row it keeps of its right side alone, and through a `*` over a `USING`
-/// or `NATURAL` join or a FROM item it cannot name.
+/// or `NATURAL` join or a FROM item it cannot name, and one reading a `WITH`
+/// query reading a parameter where SQLite would resolve the names in the
+/// arguments against the body's.
 fn join_arguments(name: &ObjectName, query: &mut Query, relation: &Ident) -> Result<(), Error> {
-    let Query { with, body, order_by, limit_clause, fetch, .. } = query;
-    if reads_arguments(with, relation)
-        || reads_arguments(order_by, relation)
+    let Query { with, body, order_by, limit_clause, fetch, .. } = &mut *query;
+    if reads_arguments(order_by, relation)
         || reads_arguments(limit_clause, relation)
         || reads_arguments(fetch, relation)
     {
         return Err(refusal(name, OUTSIDE_SELECTS));
     }
-    join_set_arguments(name, body, relation)
+    let mut reading = Vec::new();
+    for cte in with.iter_mut().flat_map(|with| &mut with.cte_tables) {
+        if reads_arguments(&*cte.query, relation) {
+            join_arguments(name, &mut cte.query, relation)?;
+            reading.push(cte.alias.name.clone());
+        }
+    }
+    join_set_arguments(name, body, relation)?;
+    if !reading.is_empty() && reads_exposed(query, reading) {
+        return Err(refusal(
+            name,
+            "reads a WITH query reading a parameter inside a subquery of a select with FROM \
+             items or column aliases, against which SQLite would resolve the names in the \
+             call's arguments",
+        ));
+    }
+    Ok(())
 }
 
 /// Why a body reading a parameter outside its selects is refused.
 const OUTSIDE_SELECTS: &str = "reads a parameter outside the SELECT lists, FROM lists and \
-                               conditions of its body, as in a WITH query, a VALUES list, an \
-                               ORDER BY or a LIMIT, where its translation reads none of the \
-                               call's arguments";
+                               conditions of its body and its WITH queries, as in a VALUES \
+                               list, an ORDER BY or a LIMIT, where its translation reads none \
+                               of the call's arguments";
+
+/// Whether `query` reads one of the `WITH` queries `reading`, or a `WITH`
+/// query reading one of them, other than as an item of a FROM list reached
+/// through FROM lists, `WITH` queries, set operations, and subqueries of
+/// selects listing no FROM item and naming no column.
+///
+/// Names match without regard to case or scope, which only refuses more.
+fn reads_exposed(query: &Query, mut reading: Vec<Ident>) -> bool {
+    /// Adds to `reading` each `WITH` query reading one of `reading`, noting
+    /// whether it added any.
+    struct Grow<'r> {
+        reading: &'r mut Vec<Ident>,
+        grew: bool,
+    }
+    impl Visitor for Grow<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+            for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+                let name = &cte.alias.name;
+                if !self.reading.iter().any(|read| read.value.eq_ignore_ascii_case(&name.value))
+                    && walk_relations(&*cte.query, |relation| {
+                        if names_one_of(relation, self.reading) {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .is_break()
+                {
+                    self.reading.push(name.clone());
+                    self.grew = true;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    loop {
+        let mut grow = Grow { reading: &mut reading, grew: false };
+        let _: ControlFlow<()> = walk(query, &mut grow);
+        if !grow.grew {
+            break;
+        }
+    }
+    let mut reads = 0_usize;
+    let _: ControlFlow<()> = walk_relations(query, |relation| {
+        reads += usize::from(names_one_of(relation, &reading));
+        ControlFlow::Continue(())
+    });
+    reads != unexposed_reads(query, &reading)
+}
+
+/// Whether `relation` is one of `names`, unqualified.
+fn names_one_of(relation: &ObjectName, names: &[Ident]) -> bool {
+    matches!(
+        relation.0.as_slice(),
+        [ObjectNamePart::Identifier(ident)]
+            if names.iter().any(|name| name.value.eq_ignore_ascii_case(&ident.value))
+    )
+}
+
+/// How many reads of `names` in `query` [`reads_exposed`] lets through.
+fn unexposed_reads(query: &Query, names: &[Ident]) -> usize {
+    query
+        .with
+        .iter()
+        .flat_map(|with| &with.cte_tables)
+        .map(|cte| unexposed_reads(&cte.query, names))
+        .sum::<usize>()
+        + unexposed_set_reads(&query.body, names)
+}
+
+/// [`unexposed_reads`] over each select `body` combines.
+fn unexposed_set_reads(body: &SetExpr, names: &[Ident]) -> usize {
+    match body {
+        SetExpr::Select(select) => unexposed_select_reads(select, names),
+        SetExpr::Query(query) => unexposed_reads(query, names),
+        SetExpr::SetOperation { left, right, .. } => {
+            unexposed_set_reads(left, names) + unexposed_set_reads(right, names)
+        }
+        _ => 0,
+    }
+}
+
+/// [`unexposed_reads`] for one select, through its FROM list, or through the
+/// outermost subqueries of a select listing no FROM item and naming no
+/// column.
+fn unexposed_select_reads(select: &Select, names: &[Ident]) -> usize {
+    /// The reads the outermost queries a walk meets let through.
+    struct Outermost<'n> {
+        names: &'n [Ident],
+        depth: usize,
+        reads: usize,
+    }
+    impl Visitor for Outermost<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+            if self.depth == 0 {
+                self.reads += unexposed_reads(query, self.names);
+            }
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<Self::Break> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+    if select.from.is_empty()
+        && !select.projection.iter().any(|item| matches!(item, SelectItem::ExprWithAlias { .. }))
+    {
+        let mut outermost = Outermost { names, depth: 0, reads: 0 };
+        let _: ControlFlow<()> = walk(select, &mut outermost);
+        return outermost.reads;
+    }
+    select.from.iter().map(|table| unexposed_table_reads(table, names)).sum()
+}
+
+/// [`unexposed_reads`] for the items of `table`.
+fn unexposed_table_reads(table: &TableWithJoins, names: &[Ident]) -> usize {
+    core::iter::once(&table.relation)
+        .chain(table.joins.iter().map(|join| &join.relation))
+        .map(|factor| {
+            match factor {
+                TableFactor::Table { name, .. } => usize::from(names_one_of(name, names)),
+                TableFactor::Derived { subquery, .. } => unexposed_reads(subquery, names),
+                TableFactor::NestedJoin { table_with_joins, .. } => {
+                    unexposed_table_reads(table_with_joins, names)
+                }
+                _ => 0,
+            }
+        })
+        .sum()
+}
 
 /// [`join_arguments`] over each select `body` combines.
 fn join_set_arguments(
