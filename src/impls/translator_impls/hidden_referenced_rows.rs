@@ -904,8 +904,8 @@ struct Firing<'s> {
 /// rows a policy may hide, and `past_guards` one whose actions write past its
 /// referencing table's guards, from one running in PostgreSQL's order.
 ///
-/// A key referencing its own table is exempt on its own delete, which its
-/// trigger carries through itself.
+/// A key referencing its own table is exempt on each event its `CASCADE`
+/// action takes, whose trigger carries it through every descendant itself.
 fn refuse_cycle(
     key: &Key<'_>,
     hides: bool,
@@ -924,8 +924,7 @@ fn refuse_cycle(
         keys.push((held, held_parent, referenced));
     }
     let own = |held: &Key<'_>| core::ptr::eq(held.constraint, key.constraint);
-    let self_cascade = core::ptr::eq(parent, key.table)
-        && key.constraint.on_delete == Some(ReferentialAction::Cascade);
+    let references_itself = core::ptr::eq(parent, key.table);
     let referenced = key.referenced_columns(schema)?;
     for (event, action) in key.actions() {
         if !writes_rows(action) {
@@ -933,13 +932,14 @@ fn refuse_cycle(
         }
         let start = Firing { table: parent, event, columns: referenced.clone() };
         let first = written_by(key, event, action);
+        let exempt = (references_itself && action == ReferentialAction::Cascade).then_some(event);
         let mut path = vec![
             last_ident_value_or_display(&parent.name),
             last_ident_value_or_display(&first.table.name),
         ];
         let mut seen = Vec::new();
-        let returns = !(self_cascade && event == Event::Delete) && first.fires(&start);
-        if returns || reaches(&first, &start, &keys, &own, self_cascade, &mut seen, &mut path) {
+        let returns = exempt.is_none() && first.fires(&start);
+        if returns || reaches(&first, &start, &keys, &own, exempt, &mut seen, &mut path) {
             let child = last_ident_value_or_display(&key.table.name);
             let (reason, remedy) = if options.get_server_derived_write_function().is_some() {
                 ("writes rows the server derives, which the replica marks as it writes them", None)
@@ -1002,14 +1002,14 @@ impl Firing<'_> {
 /// Whether the rows the actions of `keys` write from `from` lead back to
 /// `target`, recording the tables passed in `path`.
 ///
-/// The key `own` names is skipped on deletes when it is `self_cascade`,
-/// whose trigger deletes every descendant at once.
+/// The key `own` names is skipped on the `exempt` event, which its trigger
+/// carries through every descendant at once.
 fn reaches<'s>(
     from: &Firing<'s>,
     target: &Firing<'s>,
     keys: &[(Key<'s>, &'s CreateTable, Vec<String>)],
     own: &dyn Fn(&Key<'_>) -> bool,
-    self_cascade: bool,
+    exempt: Option<Event>,
     seen: &mut Vec<Firing<'s>>,
     path: &mut Vec<String>,
 ) -> bool {
@@ -1018,9 +1018,7 @@ fn reaches<'s>(
     }
     seen.push(from.clone());
     for (held, parent, referenced) in keys {
-        if !from.acts_on(parent, referenced)
-            || (self_cascade && own(held) && from.event == Event::Delete)
-        {
+        if !from.acts_on(parent, referenced) || (exempt == Some(from.event) && own(held)) {
             continue;
         }
         let action = match from.event {
@@ -1033,7 +1031,7 @@ fn reaches<'s>(
         }
         let next = written_by(held, from.event, action);
         path.push(last_ident_value_or_display(&next.table.name));
-        if next.fires(target) || reaches(&next, target, keys, own, self_cascade, seen, path) {
+        if next.fires(target) || reaches(&next, target, keys, own, exempt, seen, path) {
             return true;
         }
         path.pop();
@@ -1258,12 +1256,16 @@ impl Parts {
     }
 
     /// Deletes the referencing rows, every descendant when they sit in the
-    /// referenced table, or moves them to the new key.
+    /// referenced table, or moves them to the new key, with every descendant
+    /// whose own key moves along.
     fn cascade(&self, event: Event) -> String {
         match event {
             Event::Delete if self.references_itself() => self.delete_descendants(),
             Event::Delete => {
                 format!("DELETE FROM {} WHERE {};", self.referencing, self.referencing_old())
+            }
+            Event::Update if self.references_itself() && self.rekeys_descendants() => {
+                self.update_descendants()
             }
             Event::Update => {
                 let values: Vec<String> =
@@ -1271,6 +1273,85 @@ impl Parts {
                 self.assign(&values)
             }
         }
+    }
+
+    /// The position among the referencing columns of the referenced column
+    /// at `position`, when the key writes it.
+    fn written_position(&self, position: usize) -> Option<usize> {
+        let referenced = &self.referenced_columns[position].value;
+        self.names.iter().position(|name| name.eq_ignore_ascii_case(referenced))
+    }
+
+    /// Whether moving a referencing row to a new key moves its own key.
+    fn rekeys_descendants(&self) -> bool {
+        (0..self.referenced_columns.len()).any(|position| self.written_position(position).is_some())
+    }
+
+    /// Moves the referencing rows of `OLD` to `NEW` and, row by row, those of
+    /// each referencing row whose own key moves with it.
+    fn update_descendants(&self) -> String {
+        let count = self.referenced_columns.len();
+        let old: Vec<String> =
+            (1..=count).map(|position| format!("pg2sqlite_old_{position}")).collect();
+        let new: Vec<String> =
+            (1..=count).map(|position| format!("pg2sqlite_new_{position}")).collect();
+        let keys = |row: &str| {
+            self.referenced_columns
+                .iter()
+                .map(|column| format!("{row}.{column}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let moved_keys: Vec<String> = self
+            .referenced_columns
+            .iter()
+            .enumerate()
+            .map(|(position, column)| {
+                match self.written_position(position) {
+                    Some(written) => format!("moved.{}", new[written]),
+                    None => format!("child.{column}"),
+                }
+            })
+            .collect();
+        let referencing = |row: &str| {
+            self.columns
+                .iter()
+                .zip(&old)
+                .map(|(column, output)| format!("{row}.{column} = moved.{output}"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let moves = self
+            .referenced_columns
+            .iter()
+            .enumerate()
+            .filter_map(|(position, column)| {
+                let written = self.written_position(position)?;
+                Some(format!("child.{column} IS NOT moved.{}", new[written]))
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let assignments = self
+            .columns
+            .iter()
+            .zip(&new)
+            .map(|(column, output)| format!("{column} = moved.{output}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "UPDATE {table} SET {assignments} FROM (WITH RECURSIVE moved({outputs}) AS (SELECT \
+             {old_keys}, {new_keys} UNION SELECT {child_keys}, {moved_keys} FROM {table} AS child \
+             JOIN moved ON {joined} WHERE {moves}) SELECT {outputs} FROM moved) AS moved WHERE \
+             {updated};",
+            table = self.referencing,
+            outputs = old.iter().chain(&new).map(String::as_str).collect::<Vec<_>>().join(", "),
+            old_keys = keys("OLD"),
+            new_keys = keys("NEW"),
+            child_keys = keys("child"),
+            moved_keys = moved_keys.join(", "),
+            joined = referencing("child"),
+            updated = referencing(&self.referencing),
+        )
     }
 
     /// Deletes the referencing rows of `OLD` and, row by row, theirs.
