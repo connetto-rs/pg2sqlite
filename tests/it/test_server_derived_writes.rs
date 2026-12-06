@@ -905,8 +905,14 @@ fn a_cascade_into_a_generated_key_column_reaches_the_row_its_before_trigger_comp
 
 #[test]
 fn a_connection_running_only_the_script_cascades_through_a_merged_trigger_frame() {
+    let rooted = ARCHIVE.replacen(
+        "  id INT PRIMARY KEY,\n",
+        "  id INT PRIMARY KEY,\n  root BOOLEAN GENERATED ALWAYS AS (parent_id IS NULL) STORED,\n",
+        1,
+    );
+    assert_ne!(rooted, ARCHIVE);
     let audited = format!(
-        "{ARCHIVE}
+        "{rooted}
 CREATE TABLE audit (id INTEGER PRIMARY KEY GENERATED ALWAYS AS IDENTITY, node INT NOT NULL);
 CREATE FUNCTION record_audit() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
