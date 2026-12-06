@@ -1572,6 +1572,13 @@ impl TriggerSlots {
         else {
             return Ok((statements, Vec::new()));
         };
+        // PostgreSQL stores a generated column from the row its BEFORE
+        // triggers return.
+        if !assigned.is_empty()
+            && let Some(created) = resolve_translation_table(schema, &table)?
+        {
+            assigned.extend(super::generated_update::generated_from(&assigned, created, schema)?);
+        }
         let name = owned_name(&merged_name(slot), &table, schema)?;
         let created = Frame {
             table,

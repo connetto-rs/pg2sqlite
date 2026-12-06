@@ -141,7 +141,7 @@ fn a_quoted_type_name_quoting_leaves_alone_still_maps() {
     )
     .expect(r#""vector" names the pgvector type"#);
     assert!(
-        emitted[1].contains("v BLOB"),
+        emitted[2].contains("v BLOB"),
         "the column should still store the vector as a blob, got: {emitted:?}"
     );
 }

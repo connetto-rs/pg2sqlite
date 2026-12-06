@@ -272,12 +272,12 @@ fn test_or_replace_view_emits_drop_then_create() {
 
     assert_eq!(
         stmts.len(),
-        6,
-        "the script leads with the dialect pragma, then DROP + CREATE, then the three triggers \
-         refusing writes to a view reading no relation"
+        7,
+        "the script leads with the two dialect pragmas, then DROP + CREATE, then the three \
+         triggers refusing writes to a view reading no relation"
     );
-    let drop = stmts[1].to_string();
-    let create = stmts[2].to_string();
+    let drop = stmts[2].to_string();
+    let create = stmts[3].to_string();
     assert!(
         drop.to_uppercase().contains("DROP VIEW IF EXISTS"),
         "First statement should be DROP VIEW IF EXISTS, got: {drop}"

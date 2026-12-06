@@ -448,6 +448,37 @@ fn foreign_keys_pragma() -> Statement {
     pragma_on("foreign_keys")
 }
 
+/// `PRAGMA recursive_triggers = 1`, which makes SQLite fire a trigger for
+/// the rows its own body writes.
+fn recursive_triggers_pragma() -> Statement {
+    pragma_on("recursive_triggers")
+}
+
+/// Puts in `script`'s setup the connection pragmas its statements rely on.
+fn connection_pragmas(
+    script: &mut Script,
+    warnings: &mut Vec<crate::warnings::TranslationWarning>,
+) {
+    // Connection state, so it governs every LIKE on the connection, including
+    // hand-written ones.
+    if !script.is_empty() {
+        script.setup.push(case_sensitive_like_pragma());
+    }
+    if script.files.iter().any(statement_declares_foreign_key) {
+        script.setup.insert(0, foreign_keys_pragma());
+        warnings.push(foreign_key_pragma_warning());
+    }
+    // PostgreSQL fires a table's triggers for the rows a trigger body writes.
+    if script
+        .files
+        .iter()
+        .chain(script.connection.iter().flatten())
+        .any(|statement| matches!(statement, Statement::CreateTrigger(_)))
+    {
+        script.setup.push(recursive_triggers_pragma());
+    }
+}
+
 /// True when `statement` declares a foreign key, in a column's `REFERENCES`
 /// clause or in a table constraint.
 fn statement_declares_foreign_key(statement: &Statement) -> bool {
@@ -2228,30 +2259,7 @@ impl Pg2Sqlite {
             crate::impls::sqlite_keywords::quote_reserved_identifiers(statement);
         }
 
-        // PostgreSQL's LIKE is case-sensitive. SQLite's is case-insensitive for
-        // ASCII unless the connection says otherwise, and no expression-level
-        // rewrite fixes that: a BLOB operand stops matching wildcards entirely
-        // and GLOB cannot express a pattern computed at runtime or an ESCAPE
-        // clause. The pragma is therefore part of the emitted dialect, not a
-        // reaction to the script's text (R96): it is connection state, so it
-        // governs every LIKE that later runs on the connection, including one
-        // inside a view, a trigger body, or a hand-written query no scan of
-        // the script could enumerate. Two scripts reaching the same schema
-        // must leave the same LIKE semantics behind, whatever text produced
-        // them. ILIKE is unaffected because it lowercases both operands.
-        // No statements means no script, and an empty translation stays a
-        // no-op the caller can skip.
-        if !script.is_empty() {
-            script.setup.push(case_sensitive_like_pragma());
-        }
-
-        // A foreign key SQLite does not enforce is worse than one it refuses:
-        // the delete PostgreSQL rejects leaves an orphan row and says nothing.
-        if script.files.iter().any(statement_declares_foreign_key) {
-            script.setup.insert(0, foreign_keys_pragma());
-            warnings.push(foreign_key_pragma_warning());
-        }
-
+        connection_pragmas(&mut script, &mut warnings);
         Ok(PreparedTranslation { script, warnings })
     }
 
@@ -2289,11 +2297,13 @@ impl Pg2Sqlite {
     ///
     /// The [`Script`] puts the connection pragmas in
     /// [`setup`](Script::setup), `PRAGMA case_sensitive_like = 1` whenever
-    /// the script is not empty and `PRAGMA foreign_keys = 1` where the schema
-    /// declares a foreign key. A pragma is connection state, so every
+    /// the script is not empty, `PRAGMA foreign_keys = 1` where the schema
+    /// declares a foreign key and `PRAGMA recursive_triggers = 1` where the
+    /// script creates a trigger. A pragma is connection state, so every
     /// connection to the replica has to run `setup`, or a delete PostgreSQL
-    /// refuses will leave an orphan row with no error and a `LIKE` will match
-    /// case the source database never would.
+    /// refuses will leave an orphan row with no error, a `LIKE` will match
+    /// case the source database never would, and a row a trigger writes will
+    /// skip the triggers PostgreSQL fires for it.
     ///
     /// Warnings about dropped or downgraded constructs are discarded on this
     /// path. Use [`translate_with_report`](Self::translate_with_report) to

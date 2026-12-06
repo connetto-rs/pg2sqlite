@@ -98,6 +98,34 @@ pub(crate) fn update_of(
     expanded_columns(columns, table, schema, has_before_row_update(table, options))
 }
 
+/// The generated columns of `table` whose expression reads a column of
+/// `columns`, every generated column whose inputs cannot be resolved among
+/// them.
+///
+/// # Errors
+///
+/// Fails on a schema lookup.
+pub(crate) fn generated_from(
+    columns: &[String],
+    table: &CreateTable,
+    schema: &ParserDB,
+) -> Result<Vec<String>, Error> {
+    let mut generated = Vec::new();
+    for column in table.columns(schema)? {
+        let Some(expression) = column.generation_expression() else { continue };
+        let independent = matches!(
+            extract_columns_from_expr(expression),
+            ColumnReferences::Complete(dependencies) if !dependencies.iter().any(|dependency| {
+                columns.iter().any(|column| column.eq_ignore_ascii_case(dependency))
+            })
+        );
+        if !independent {
+            generated.push(column.column_name().to_owned());
+        }
+    }
+    Ok(generated)
+}
+
 /// Expands generated-column gates to the assignments that fire them.
 pub(crate) fn normalize(
     trigger: &mut CreateTrigger,
