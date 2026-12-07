@@ -27,7 +27,7 @@ sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main
 # Reads an interval type's or interval literal's typmod the way PostgreSQL's grammar and `intervaltypmodin` do.
 sqlparser-expr-eval = { git = "https://github.com/connetto-rs/sqlparser-expr-eval", branch = "main", default-features = false }
 # Reads, prints and computes PostgreSQL intervals, timestamps and time zones the way PostgreSQL 18 does.
-sql-values = { version = "0.8", default-features = false, features = ["tzdb"] }
+sql-values = { version = "0.9", default-features = false, features = ["tzdb"] }
 # The `jsonb` and case fold functions a replica registers, which the options name.
 pg2sqlite-runtime = { version = "0.1", path = "runtime" }
 # The SQLSTATE a replica refusal reports, the type diesel reads PostgreSQL's
@@ -143,9 +143,8 @@ diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlit
 # Follows diesel's patch, so the `SqlState` the decoder returns is the type
 # diesel reports a PostgreSQL error's code as.
 sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-valued-functions-dynamic" }
-# `PgJsonb::to_text`, which the registered `->>` function answers with, and
-# `PgRegex`, which the registered regex matcher compiles, are on sql-values
-# main and absent from its releases.
+# sql-values 0.9, which the requirements above and `sqlparser-expr-eval` main
+# build against, is on sql-values main and absent from its releases.
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 
 [[test]]
