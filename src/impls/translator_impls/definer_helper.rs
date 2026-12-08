@@ -1634,7 +1634,9 @@ fn row(mut values: Vec<Expr>) -> Expr {
 
 /// The values an arm returning `returned` in columns of the `declared` types
 /// projects, `read` writing a value read off the arm's row, and the lists of
-/// labels it joins, one per position returning labels.
+/// labels it joins, one per position returning labels. `helper_set` answers
+/// a list of labels only in the arms of a helper it answers, whose type at
+/// that position `declared` holds.
 fn returned_values<S>(
     returned: &[Returned<S>],
     declared: &[&DataType],
@@ -1649,7 +1651,7 @@ fn returned_values<S>(
                 Returned::Read(value) => read(value),
                 Returned::Labels(labels) => {
                     let name = labels_alias(position);
-                    lists.push(label_list(labels, declared.get(position).copied(), &name));
+                    lists.push(label_list(labels, declared[position], &name));
                     qualified(&name, Ident::new(LABEL))
                 }
             }
@@ -1677,13 +1679,10 @@ fn projection(values: impl IntoIterator<Item = Expr>, names: &[Ident]) -> Vec<Se
 /// <label>::<type> AS label]...) AS <name>`, which pairs every row of the arm
 /// with each label, and with none for no label, each label of the type
 /// `declared` names, so a condition compares it as PostgreSQL does.
-fn label_list(labels: &[Value], declared: Option<&DataType>, name: &str) -> Join {
+fn label_list(labels: &[Value], declared: &DataType, name: &str) -> Join {
     let column = [Ident::new(LABEL)];
     let rows = labels.iter().map(|label| {
-        let mut label = Expr::Value(label.clone().into());
-        if let Some(declared) = declared {
-            label = cast(label, declared.clone());
-        }
+        let label = cast(Expr::Value(label.clone().into()), declared.clone());
         SetExpr::Select(Box::new(make_simple_select(
             projection([label], &column),
             Vec::new(),

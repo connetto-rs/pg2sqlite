@@ -137,6 +137,11 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   WHERE EXISTS (SELECT 1 FROM resources resource
     WHERE resource.organization_id = project.organization_id AND resource.kind = project.kind)
 $$;
+CREATE FUNCTION organizations_capped_to_projects() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT granted.organization_id FROM organizations_granted() granted (organization_id)
+  WHERE (granted.organization_id, 'project'::kind) IN (SELECT * FROM capped())
+$$;
 CREATE FUNCTION organization_kinds_with() RETURNS TABLE (organization_id TEXT, kind kind)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   WITH organizations AS MATERIALIZED (
@@ -170,6 +175,7 @@ ALTER FUNCTION organizations_while_projects() OWNER TO owner;
 ALTER FUNCTION projects_holding() OWNER TO owner;
 ALTER FUNCTION organization_kinds_with() OWNER TO owner;
 ALTER FUNCTION organizations_reaching() OWNER TO owner;
+ALTER FUNCTION organizations_capped_to_projects() OWNER TO owner;
 ";
 
 const PAIRS: [&str; 6] = [
@@ -181,7 +187,7 @@ const PAIRS: [&str; 6] = [
     "organization_kinds_with",
 ];
 
-const ORGANIZATIONS: [&str; 7] = [
+const ORGANIZATIONS: [&str; 8] = [
     "organizations_holding",
     "organizations_lacking",
     "organizations_with_project",
@@ -189,6 +195,7 @@ const ORGANIZATIONS: [&str; 7] = [
     "organizations_while_projects",
     "projects_holding",
     "organizations_reaching",
+    "organizations_capped_to_projects",
 ];
 
 /// Every helper's rows under the `helper` that returns them, a pair written
@@ -292,6 +299,8 @@ const MEASURED: &[(&str, &str, Option<&str>, &[&str])] = &[
     ("organizations_reaching", "bob", None, &["o3"]),
     ("organizations_reaching", "bob", Some("i1"), &[]),
     ("organizations_reaching", "carol", None, &[]),
+    ("organizations_capped_to_projects", "alice", None, &["o1"]),
+    ("organizations_capped_to_projects", "bob", None, &["o3"]),
 ];
 
 /// Each condition a called arm writes, a restriction, a lifted cap, an
