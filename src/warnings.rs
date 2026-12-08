@@ -123,7 +123,9 @@ pub enum TranslationWarning {
         policies: Vec<String>,
     },
     /// A construct left out of the replica for the server alone to run: any
-    /// foreign key under
+    /// top-level write of rows under
+    /// [`Pg2SqliteOptions::with_seed_rows_omitted`](crate::options::Pg2SqliteOptions::with_seed_rows_omitted),
+    /// any foreign key under
     /// [`Pg2SqliteOptions::with_foreign_keys_omitted`](crate::options::Pg2SqliteOptions::with_foreign_keys_omitted),
     /// under
     /// [`Pg2SqliteOptions::with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function)
@@ -140,13 +142,14 @@ pub enum TranslationWarning {
     /// makes on the replica sees what it writes, and is refused by it, only
     /// once the server's changes arrive.
     LeftToServer {
-        /// `"FOREIGN KEY"` or `"TRIGGER"`.
+        /// `"FOREIGN KEY"`, `"TRIGGER"`, or the keyword opening a top-level
+        /// write.
         construct: String,
         /// The construct's name. A foreign key declared without a name is
         /// named by its columns and the table it references, as
-        /// `(org, member) REFERENCES memberships`.
+        /// `(org, member) REFERENCES memberships`, and a write by its text.
         name: String,
-        /// The table the construct is declared on.
+        /// The table the construct is declared on, or the write targets.
         table: String,
         /// Why the server runs the construct.
         reason: String,
