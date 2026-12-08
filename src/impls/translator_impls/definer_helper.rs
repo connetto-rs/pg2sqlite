@@ -23,10 +23,11 @@ use sql_traits::{
     errors::HelperSetError,
     structs::{
         AntiJoin, ArmCondition, BodyItem, CalledArm, CallerGate, CapOperand, ComparisonOperands,
-        ExcludedSet, GrantArm, GrantedTo, HelperArm, HelperSet, ParentArm, ParserDB,
-        RequestNormalization, Restriction, Returned, RowCap, RowField, SetPacking, SetSetting,
-        SetSource, SettingArm, SettingComparison, SettingContent, SettingRows, SettingValue,
-        TableTest, TimeBound, TimeComparison, UnsetSetting, WalkArm, WalkDirection,
+        ExcludedSet, GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, ParserDB,
+        RequestNormalization, Restriction, Returned, RowCap, RowField, SetCapOperand, SetColumn,
+        SetPacking, SetSetting, SetSource, SettingArm, SettingComparison, SettingContent,
+        SettingRows, SettingValue, TableTest, TimeBound, TimeComparison, UnsetSetting, WalkArm,
+        WalkDirection,
     },
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
     utils::{
@@ -388,6 +389,7 @@ fn helper_query(
                     ArmCondition::SetSetting,
                     ArmCondition::EdgeCondition,
                     ArmCondition::ParentCondition,
+                    ArmCondition::CalledCondition,
                     ArmCondition::Cap,
                     ArmCondition::RequestCondition,
                     ArmCondition::TableTest,
@@ -396,12 +398,14 @@ fn helper_query(
         })
         .map_err(|error| untranslatable(name, &error))?;
     let mut warnings = Vec::new();
-    let lowered = lower(&set, name, &[], schema, options, &mut |warning| warnings.push(warning))?;
+    let declared = returned_types(helper, schema);
+    let lowered =
+        lower(&set, name, &declared, &[], schema, options, &mut |warning| warnings.push(warning))?;
     let reads_the_written_table = options.inserting_into().is_some_and(|table| {
         crate::impls::helper_functions::reads(&options.helper_functions(), &lowered, table)
     });
     if reads_the_written_table {
-        let in_place = lower(&set, name, names, schema, options, &mut |_| {})?;
+        let in_place = lower(&set, name, &declared, names, schema, options, &mut |_| {})?;
         raise(warnings, emit);
         return Ok(in_place);
     }
@@ -420,11 +424,12 @@ fn helper_query(
     Ok(query)
 }
 
-/// The SQLite query answering `set`, the set a call to `name` returns, under
-/// `names`.
+/// The SQLite query answering `set`, the set a call to `name` returns in
+/// columns of the `declared` types, under `names`.
 fn lower<'db>(
     set: &HelperSet<'db, ParserDB>,
     name: &ObjectName,
+    declared: &[&DataType],
     names: &[Ident],
     schema: &'db ParserDB,
     options: &TranslationContext<'_>,
@@ -432,7 +437,7 @@ fn lower<'db>(
 ) -> Result<Query, Error> {
     let mut lowering =
         Lowering { helper: name, schema, read: Vec::new(), named: 0, items: Vec::new() };
-    let mut lowered = lowering.set(set, names)?;
+    let mut lowered = lowering.set(set, declared, names)?;
     if !lowering.items.is_empty() {
         // Items go ahead of any walk the set already names.
         let mut cte_tables: Vec<Cte> = lowering.items.into_iter().map(|item| item.cte).collect();
@@ -480,6 +485,20 @@ fn returned_columns(
             }
         })
         .collect()
+}
+
+/// The type `helper` declares each column it returns in, or the one type of
+/// a set of a scalar type.
+fn returned_types<'db>(
+    helper: &'db <ParserDB as DatabaseLike>::Function,
+    schema: &'db ParserDB,
+) -> Vec<&'db DataType> {
+    let mut declared: Vec<&DataType> =
+        helper.returned_columns(schema).map(|(_, declared)| declared).collect();
+    if declared.is_empty() {
+        declared.extend(helper.return_type(schema));
+    }
+    declared
 }
 
 /// The query kept for `call`, raising the warnings its translation raised.
@@ -710,9 +729,15 @@ struct LoweredItem {
 impl<'db> Lowering<'_, 'db> {
     /// The set as one query: its arms joined by `UNION`, grown along its
     /// walks, and kept to the rows its selection keeps, projecting its
-    /// columns under `names`, or unnamed where `names` is empty.
+    /// columns, of the `declared` types, under `names`, or unnamed where
+    /// `names` is empty.
     #[cfg_attr(feature = "std", recursive::recursive)]
-    fn set(&mut self, set: &HelperSet<'db, ParserDB>, names: &[Ident]) -> Result<Query, Error> {
+    fn set(
+        &mut self,
+        set: &HelperSet<'db, ParserDB>,
+        declared: &[&DataType],
+        names: &[Ident],
+    ) -> Result<Query, Error> {
         // A walk reads the arms' rows as its own column and names what it
         // keeps.
         let walked = set.selection().is_some()
@@ -743,9 +768,9 @@ impl<'db> Lowering<'_, 'db> {
                 }
             }
             match arm {
-                HelperArm::Grant(grant) => arms.push(self.grant(grant, arm_names)?),
+                HelperArm::Grant(grant) => arms.push(self.grant(grant, declared, arm_names)?),
                 HelperArm::Parent(parent) => arms.push(self.parent(parent, arm_names)?),
-                HelperArm::Called(called) => arms.push(self.called(called, arm_names)?),
+                HelperArm::Called(called) => arms.push(self.called(called, declared, arm_names)?),
                 HelperArm::Walk(walk) => edges.push(self.edge(walk)?),
                 HelperArm::Setting(setting) => arms.push(setting_rows(setting, arm_names)),
             }
@@ -754,7 +779,7 @@ impl<'db> Lowering<'_, 'db> {
             Some(selection) => {
                 let mut kept = Vec::new();
                 for arm in selection {
-                    kept.push(self.grant(arm, &[])?);
+                    kept.push(self.grant(arm, &[], &[])?);
                 }
                 // A selection none of whose arms keeps a row keeps no value.
                 let Some(kept) = union(kept, SetQuantifier::None) else {
@@ -891,8 +916,9 @@ impl<'db> Lowering<'_, 'db> {
             return Ok(held.cte.alias.name.clone());
         }
         let columns: Vec<Ident> = (0..item.columns().len()).map(called_column).collect();
-        // An item this one reads is written ahead of it as it lowers.
-        let query = self.set(set, &columns)?;
+        // An item this one reads is written ahead of it as it lowers, and an
+        // item's arms return no list of labels.
+        let query = self.set(set, &[], &columns)?;
         let name = self.fresh_name("item");
         self.items.push(LoweredItem {
             helper: address(item.helper().function()),
@@ -1055,7 +1081,7 @@ impl<'db> Lowering<'_, 'db> {
             WalkDirection::Down => (walk.child(), walk.parent()),
             WalkDirection::Up => (walk.parent(), walk.child()),
         };
-        let mut conditions: Vec<Expr> = restrictions(ARM, walk.restrictions())
+        let mut conditions: Vec<Expr> = restrictions(walk.restrictions(), table_column(ARM))
             .chain(time_bounds(ARM, walk.time_bounds()))
             .chain(walk.request_conditions().iter().map(|held| held.condition().clone()))
             .collect();
@@ -1063,10 +1089,10 @@ impl<'db> Lowering<'_, 'db> {
             conditions.push(self.table_test(test));
         }
         for exclusion in walk.exclusions() {
-            conditions.push(self.exclusion(exclusion)?);
+            conditions.push(self.exclusion(exclusion, table_column(ARM))?);
         }
         for cap in walk.caps() {
-            conditions.push(self.cap(cap)?);
+            conditions.push(self.cap(cap, cap_operand)?);
         }
         Ok(SetExpr::Select(Box::new(make_simple_select(
             numbered_columns(next, NEXT).chain(numbered_columns(previous, PREVIOUS)).collect(),
@@ -1086,17 +1112,17 @@ impl<'db> Lowering<'_, 'db> {
         let parents = self.source_set(parent.source(), parent.set())?;
         let mut conditions =
             vec![in_query(qualified(ARM, declared_column_ident(parent.column())), parents)];
-        conditions.extend(restrictions(ARM, parent.restrictions()));
+        conditions.extend(restrictions(parent.restrictions(), table_column(ARM)));
         conditions.extend(time_bounds(ARM, parent.time_bounds()));
         conditions.extend(parent.request_conditions().iter().map(|held| held.condition().clone()));
         for test in parent.table_tests() {
             conditions.push(self.table_test(test));
         }
         for exclusion in parent.exclusions() {
-            conditions.push(self.exclusion(exclusion)?);
+            conditions.push(self.exclusion(exclusion, table_column(ARM))?);
         }
         for cap in parent.caps() {
-            conditions.push(self.cap(cap)?);
+            conditions.push(self.cap(cap, cap_operand)?);
         }
         Ok(SetExpr::Select(Box::new(make_simple_select(
             projection([qualified(ARM, declared_column_ident(parent.key()))], names),
@@ -1151,11 +1177,13 @@ impl<'db> Lowering<'_, 'db> {
     }
 
     /// `SELECT <returned> FROM f(...) AS called (<columns>) [CROSS JOIN
-    /// <labels>]...`, the rows the called helper or item returns under
-    /// positional column names.
+    /// <labels>]... [WHERE <conditions>]`, the rows the called helper or
+    /// item returns under positional column names, kept to the ones every
+    /// condition the arm holds keeps.
     fn called(
         &mut self,
         called: &CalledArm<'db, ParserDB>,
+        declared: &[&DataType],
         names: &[Ident],
     ) -> Result<SetExpr, Error> {
         let arity = match called.source() {
@@ -1165,13 +1193,33 @@ impl<'db> Lowering<'_, 'db> {
         };
         let columns: Vec<Ident> = (0..arity).map(called_column).collect();
         let relation = self.source_relation(called.source(), called.set(), &columns)?;
-        let (returned, labels) = returned_values(called.returned(), |position| {
-            qualified(CALLED, called_column(*position))
+        let mut conditions: Vec<Expr> =
+            called.request_conditions().iter().map(|held| held.condition().clone()).collect();
+        for test in called.table_tests() {
+            conditions.push(self.table_test(test));
+        }
+        conditions.extend(restrictions(called.restrictions(), |position| {
+            set_column(SetColumn::Set(position))
+        }));
+        for (index, joined) in called.joined_rows().iter().enumerate() {
+            conditions.push(self.semi_join(index, joined));
+        }
+        for cap in called.caps() {
+            conditions.push(self.cap(cap, set_cap_operand)?);
+        }
+        for anti_join in called.anti_joins() {
+            conditions.push(self.anti_join(anti_join, set_column));
+        }
+        for exclusion in called.exclusions() {
+            conditions.push(self.exclusion(exclusion, set_column)?);
+        }
+        let (returned, labels) = returned_values(called.returned(), declared, |position| {
+            set_column(SetColumn::Set(*position))
         });
         Ok(SetExpr::Select(Box::new(make_simple_select(
             projection(returned, names),
             vec![TableWithJoins { relation, joins: labels }],
-            None,
+            conjunction(conditions),
         ))))
     }
 
@@ -1181,6 +1229,7 @@ impl<'db> Lowering<'_, 'db> {
     fn grant(
         &mut self,
         grant: &GrantArm<'db, ParserDB>,
+        declared: &[&DataType],
         names: &[Ident],
     ) -> Result<SetExpr, Error> {
         self.read.push(grant.table());
@@ -1202,7 +1251,7 @@ impl<'db> Lowering<'_, 'db> {
                     conjunction(key).map_or(JoinConstraint::None, JoinConstraint::On),
                 ),
             });
-            conditions.extend(restrictions(&name, joined.restrictions()));
+            conditions.extend(restrictions(joined.restrictions(), table_column(&name)));
             conditions.extend(time_bounds(&name, joined.time_bounds()));
         }
         match grant.granted_to() {
@@ -1225,18 +1274,18 @@ impl<'db> Lowering<'_, 'db> {
         for test in grant.table_tests() {
             conditions.push(self.table_test(test));
         }
-        conditions.extend(restrictions(ARM, grant.restrictions()));
+        conditions.extend(restrictions(grant.restrictions(), table_column(ARM)));
         conditions.extend(time_bounds(ARM, grant.time_bounds()));
         for cap in grant.caps() {
-            conditions.push(self.cap(cap)?);
+            conditions.push(self.cap(cap, cap_operand)?);
         }
         for anti_join in grant.anti_joins() {
-            conditions.push(self.anti_join(anti_join));
+            conditions.push(self.anti_join(anti_join, table_column(ARM)));
         }
         for exclusion in grant.exclusions() {
-            conditions.push(self.exclusion(exclusion)?);
+            conditions.push(self.exclusion(exclusion, table_column(ARM))?);
         }
-        let (returned, labels) = returned_values(grant.returned(), |column| {
+        let (returned, labels) = returned_values(grant.returned(), declared, |column| {
             qualified(ARM, declared_column_ident(column))
         });
         joins.extend(labels);
@@ -1274,22 +1323,14 @@ impl<'db> Lowering<'_, 'db> {
         Ok(conditions)
     }
 
-    /// `[<setting> IS NULL OR] (<operands>) IN (<set>)`.
-    fn cap(&mut self, cap: &RowCap<'db, ParserDB>) -> Result<Expr, Error> {
-        let operands: Vec<Expr> = cap
-            .operands()
-            .iter()
-            .map(|operand| {
-                match operand {
-                    CapOperand::Column(column) => qualified(ARM, declared_column_ident(column)),
-                    CapOperand::Joined { row, column } => {
-                        qualified(&joined_alias(*row), declared_column_ident(column))
-                    }
-                    CapOperand::Value(value) => Expr::Value(value.clone().into()),
-                }
-            })
-            .collect();
-        let row = row(operands);
+    /// `[<setting> IS NULL OR] (<operands>) IN (<set>)`, `operand` writing
+    /// each operand.
+    fn cap<O>(
+        &mut self,
+        cap: &RowCap<'db, ParserDB, O>,
+        operand: impl Fn(&O) -> Expr,
+    ) -> Result<Expr, Error> {
+        let row = row(cap.operands().iter().map(operand).collect());
         // `SELECT NULL WHERE false` has one column, so a row cap cannot compare
         // with it.
         let capped = if cap.set().arms().is_empty() {
@@ -1310,29 +1351,38 @@ impl<'db> Lowering<'_, 'db> {
     }
 
     /// `NOT EXISTS (SELECT 1 FROM <table> WHERE <correlations> AND
-    /// <conditions>)`.
-    fn anti_join(&mut self, anti_join: &AntiJoin<'db, ParserDB>) -> Expr {
+    /// <conditions>)`, `arm_column` writing a column of the arm's row.
+    fn anti_join<C: Copy>(
+        &mut self,
+        anti_join: &AntiJoin<'db, ParserDB, C>,
+        arm_column: impl Fn(C) -> Expr,
+    ) -> Expr {
         self.read.push(anti_join.table());
-        let mut conditions: Vec<Expr> = anti_join
-            .correlations()
-            .iter()
-            .map(|correlation| {
-                equals(
-                    qualified(BLOCKING, declared_column_ident(correlation.blocking_column())),
-                    qualified(ARM, declared_column_ident(correlation.arm_column())),
-                )
-            })
-            .collect();
-        conditions.extend(restrictions(BLOCKING, anti_join.restrictions()));
-        conditions.extend(time_bounds(BLOCKING, anti_join.time_bounds()));
-        Expr::Exists {
-            subquery: Box::new(single_expr_query(
-                Expr::Value(Value::Number("1".into(), false).into()),
-                from_relation(aliased_table(anti_join.table(), BLOCKING)),
-                conjunction(conditions),
-            )),
-            negated: true,
-        }
+        let correlations = anti_join.correlations().iter().map(|correlation| {
+            equals(
+                qualified(BLOCKING, declared_column_ident(correlation.blocking_column())),
+                arm_column(correlation.arm_column()),
+            )
+        });
+        let conditions = correlations
+            .chain(restrictions(anti_join.restrictions(), table_column(BLOCKING)))
+            .chain(time_bounds(BLOCKING, anti_join.time_bounds()));
+        exists(anti_join.table(), BLOCKING, conditions, true)
+    }
+
+    /// `EXISTS (SELECT 1 FROM <table> WHERE <correlations> [AND
+    /// <conditions>])`, the row a called arm joins at `index` in its joined
+    /// rows.
+    fn semi_join(&mut self, index: usize, joined: &JoinedRow<'db, ParserDB, SetColumn>) -> Expr {
+        self.read.push(joined.table());
+        let name = joined_alias(index);
+        let correlations = joined.columns().iter().map(|(column, referenced)| {
+            equals(qualified(&name, declared_column_ident(referenced)), set_column(*column))
+        });
+        let conditions = correlations
+            .chain(restrictions(joined.restrictions(), table_column(&name)))
+            .chain(time_bounds(&name, joined.time_bounds()));
+        exists(joined.table(), &name, conditions, false)
     }
 
     /// `[NOT] EXISTS (SELECT 1 FROM <table> [WHERE <conditions>])`.
@@ -1342,38 +1392,85 @@ impl<'db> Lowering<'_, 'db> {
             .comparisons()
             .iter()
             .map(|comparison| request(TESTED, comparison))
-            .chain(restrictions(TESTED, test.restrictions()))
+            .chain(restrictions(test.restrictions(), table_column(TESTED)))
             .chain(time_bounds(TESTED, test.time_bounds()));
-        Expr::Exists {
-            subquery: Box::new(single_expr_query(
-                Expr::Value(Value::Number("1".into(), false).into()),
-                from_relation(aliased_table(test.table(), TESTED)),
-                conjunction(conditions),
-            )),
-            negated: !test.exists(),
-        }
+        exists(test.table(), TESTED, conditions, !test.exists())
     }
 
-    /// `<columns> NOT IN (<set>)`, which is `NULL`, dropping the row, where a
-    /// column holds `NULL` and the set a row matching the others, or the set
-    /// holds a row with `NULL` matching the row's other values but no row
-    /// holding them all, as PostgreSQL's exclusion is. A helper's set takes
-    /// its declared columns and an item's its own, so a set keeping no row
-    /// compares with as many columns as the row holds.
-    fn exclusion(&mut self, exclusion: &ExcludedSet<'db, ParserDB>) -> Result<Expr, Error> {
+    /// `<columns> NOT IN (<set>)`, `column` writing a column of the arm's
+    /// row, which is `NULL`, dropping the row, where a column holds `NULL`
+    /// and the set a row matching the others, or the set holds a row with
+    /// `NULL` matching the row's other values but no row holding them all,
+    /// as PostgreSQL's exclusion is. A helper's set takes its declared
+    /// columns and an item's its own, so a set keeping no row compares with
+    /// as many columns as the row holds.
+    fn exclusion<C: Copy>(
+        &mut self,
+        exclusion: &ExcludedSet<'db, ParserDB, C>,
+        column: impl Fn(C) -> Expr,
+    ) -> Result<Expr, Error> {
         let excluded = match exclusion.source() {
             SetSource::Helper(call) => {
                 let names = returned_columns(call.function(), self.schema);
-                self.set(exclusion.set(), &names)?
+                self.set(exclusion.set(), &returned_types(call.function(), self.schema), &names)?
             }
             SetSource::Item(_) => self.source_set(exclusion.source(), exclusion.set())?,
         };
-        let columns = exclusion
-            .columns()
-            .iter()
-            .map(|column| qualified(ARM, declared_column_ident(column)))
-            .collect();
+        let columns = exclusion.columns().iter().map(|held| column(*held)).collect();
         Ok(not_in_query(row(columns), excluded))
+    }
+}
+
+/// An operand of a cap on a table's row, a column of the arm's row or of a
+/// row it joins, or a value.
+fn cap_operand(operand: &CapOperand<'_, ParserDB>) -> Expr {
+    match operand {
+        CapOperand::Column(column) => qualified(ARM, declared_column_ident(column)),
+        CapOperand::Joined { row, column } => {
+            qualified(&joined_alias(*row), declared_column_ident(column))
+        }
+        CapOperand::Value(value) => Expr::Value(value.clone().into()),
+    }
+}
+
+/// An operand of a cap on a row of a called arm's set, a column or a label
+/// of the row, or a value.
+fn set_cap_operand(operand: &SetCapOperand) -> Expr {
+    match operand {
+        SetCapOperand::Column(column) => set_column(*column),
+        SetCapOperand::Value(value) => Expr::Value(value.clone().into()),
+    }
+}
+
+/// `called.column_<position>` for a column of a called arm's set, and
+/// `labels_<position>.label` for the label its row is taken with.
+fn set_column(column: SetColumn) -> Expr {
+    match column {
+        SetColumn::Set(position) => qualified(CALLED, called_column(position)),
+        SetColumn::Labels(position) => qualified(&labels_alias(position), Ident::new(LABEL)),
+    }
+}
+
+/// `<relation>.<column>`, written for a column of the table row `relation`
+/// names.
+fn table_column(relation: &str) -> impl Fn(&<ParserDB as DatabaseLike>::Column) -> Expr + '_ {
+    move |column| qualified(relation, declared_column_ident(column))
+}
+
+/// `[NOT] EXISTS (SELECT 1 FROM <table> AS <name> [WHERE <conditions>])`.
+fn exists(
+    table: &CreateTable,
+    name: &str,
+    conditions: impl IntoIterator<Item = Expr>,
+    negated: bool,
+) -> Expr {
+    Expr::Exists {
+        subquery: Box::new(single_expr_query(
+            number_literal("1"),
+            from_relation(aliased_table(table, name)),
+            conjunction(conditions),
+        )),
+        negated,
     }
 }
 
@@ -1479,9 +1576,14 @@ fn item_key<'i>(item: &'i BodyItem<'_, ParserDB>) -> ((usize, &'i [Value]), &'i 
     (call_key(item.helper()), item.name(), item.name_is_quoted())
 }
 
-/// The alias of the row a grant arm joins at `row` in its joined rows.
+/// The alias of the row an arm joins at `row` in its joined rows.
 fn joined_alias(row: usize) -> String {
     format!("joined_{row}")
+}
+
+/// The alias of the list of labels an arm returns at `position`.
+fn labels_alias(position: usize) -> String {
+    format!("labels_{position}")
 }
 
 /// The name a called arm reads the column of its helper's rows at `position`
@@ -1530,11 +1632,12 @@ fn row(mut values: Vec<Expr>) -> Expr {
     }
 }
 
-/// The values an arm returning `returned` projects, `read` writing a value
-/// read off the arm's row, and the lists of labels it joins, one per position
-/// returning labels.
+/// The values an arm returning `returned` in columns of the `declared` types
+/// projects, `read` writing a value read off the arm's row, and the lists of
+/// labels it joins, one per position returning labels.
 fn returned_values<S>(
     returned: &[Returned<S>],
+    declared: &[&DataType],
     read: impl Fn(&S) -> Expr,
 ) -> (Vec<Expr>, Vec<Join>) {
     let mut lists = Vec::new();
@@ -1545,8 +1648,8 @@ fn returned_values<S>(
             match returned {
                 Returned::Read(value) => read(value),
                 Returned::Labels(labels) => {
-                    let name = format!("labels_{position}");
-                    lists.push(label_list(labels, &name));
+                    let name = labels_alias(position);
+                    lists.push(label_list(labels, declared.get(position).copied(), &name));
                     qualified(&name, Ident::new(LABEL))
                 }
             }
@@ -1570,14 +1673,19 @@ fn projection(values: impl IntoIterator<Item = Expr>, names: &[Ident]) -> Vec<Se
         .collect()
 }
 
-/// `CROSS JOIN (SELECT <label> AS label [UNION ALL SELECT <label> AS
-/// label]...) AS <name>`, which pairs every row of the arm with each label,
-/// and with none for no label.
-fn label_list(labels: &[Value], name: &str) -> Join {
+/// `CROSS JOIN (SELECT <label>::<type> AS label [UNION ALL SELECT
+/// <label>::<type> AS label]...) AS <name>`, which pairs every row of the arm
+/// with each label, and with none for no label, each label of the type
+/// `declared` names, so a condition compares it as PostgreSQL does.
+fn label_list(labels: &[Value], declared: Option<&DataType>, name: &str) -> Join {
     let column = [Ident::new(LABEL)];
     let rows = labels.iter().map(|label| {
+        let mut label = Expr::Value(label.clone().into());
+        if let Some(declared) = declared {
+            label = cast(label, declared.clone());
+        }
         SetExpr::Select(Box::new(make_simple_select(
-            projection([Expr::Value(label.clone().into())], &column),
+            projection([label], &column),
             Vec::new(),
             None,
         )))
@@ -1625,13 +1733,13 @@ fn set_operation(left: SetExpr, right: SetExpr, set_quantifier: SetQuantifier) -
     }
 }
 
-/// What each column has to hold, `relation` naming the row read.
-fn restrictions<'r>(
-    relation: &'r str,
-    restrictions: &'r [Restriction<'_, ParserDB>],
+/// What each column has to hold, `column` writing the column restricted.
+fn restrictions<'r, C: Copy + 'r>(
+    restrictions: &'r [Restriction<C>],
+    column: impl Fn(C) -> Expr + 'r,
 ) -> impl Iterator<Item = Expr> + 'r {
     restrictions.iter().map(move |restriction| {
-        let column = qualified(relation, declared_column_ident(restriction.column()));
+        let column = column(restriction.column());
         match restriction {
             Restriction::In(set) => {
                 Expr::In {
