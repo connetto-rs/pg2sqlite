@@ -1,0 +1,39 @@
+[package]
+name = "pg2sqlite-diesel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Registers pg2sqlite-runtime's SQLite functions and collation, and installs a pg2sqlite replica's write refusals, on a diesel SqliteConnection."
+homepage = "https://pg2sqlite.luca.phd"
+repository = "https://github.com/connetto-rs/pg2sqlite"
+documentation = "https://docs.rs/pg2sqlite-diesel"
+readme = "README.md"
+keywords = ["postgresql", "sqlite", "jsonb", "collation", "diesel"]
+categories = ["database"]
+
+[dependencies]
+# The functions, collation and refusals registered here.
+pg2sqlite-runtime = { version = "0.1", path = "../runtime" }
+# The errors a `jsonb` function and the regex matcher raise, which SQLite
+# reports, and the regex the matcher compiles.
+sql-values = { version = "0.8", default-features = false }
+
+# Registers on a native or WebAssembly diesel connection.
+[dependencies.diesel]
+version = "2.4"
+default-features = false
+features = ["sqlite"]
+
+[dependencies.diesel-dynamic-schema]
+git = "https://github.com/diesel-rs/diesel"
+branch = "upstream/sqlite-table-valued-functions-dynamic"
+default-features = false
+features = ["sqlite"]
+
+[dev-dependencies]
+# The doctests and tests open SQLite connections.
+diesel = { version = "2.4", features = ["sqlite"] }
+
+[lints]
+workspace = true

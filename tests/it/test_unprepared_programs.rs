@@ -16,6 +16,7 @@ use pg2sqlite::{
     prelude::{Error, HelperFunction, Pg2SqliteOptions, Script},
     programs::{ProgramsError, UnpreparedProgram, unprepared_programs},
 };
+use pg2sqlite_diesel::Register;
 use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
 
