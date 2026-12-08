@@ -51,6 +51,7 @@ pub(crate) mod reentry;
 mod referential_action;
 mod replica_filled;
 pub mod rls;
+pub(crate) mod seed_rows;
 pub(crate) mod server_filled;
 pub(crate) mod sql_helper;
 pub(crate) mod statement;

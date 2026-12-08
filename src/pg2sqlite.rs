@@ -2099,8 +2099,18 @@ impl Pg2Sqlite {
                     translated.push(Vec::new());
                     continue;
                 }
+                let index = epoch.start + offset;
+                if let Some(left_out) = crate::impls::translator_impls::seed_rows::left_to_server(
+                    statement,
+                    epoch.written(index),
+                    context,
+                )? {
+                    warnings.extend(left_out);
+                    translated.push(Vec::new());
+                    continue;
+                }
                 let mut emit = |warning| warnings.push(warning);
-                match dispositions[epoch.start + offset] {
+                match dispositions[index] {
                     Disposition::DropNoOp { construct, reason } => {
                         emit(crate::warnings::TranslationWarning::LossyDrop {
                             construct: construct.to_string(),
@@ -2109,7 +2119,6 @@ impl Pg2Sqlite {
                         translated.push(Vec::new());
                     }
                     Disposition::Translate => {
-                        let index = epoch.start + offset;
                         let at = Position {
                             schema: &epoch.schema,
                             binding: epoch.written(index),

@@ -164,6 +164,10 @@ pub struct Pg2SqliteOptions {
     /// translation's analysis and emitted nowhere. Set via
     /// `with_foreign_keys_omitted`.
     foreign_keys_omitted: bool,
+    /// Whether every top-level write of rows is left to the server, read for
+    /// the translation's analysis and emitted nowhere. Set via
+    /// `with_seed_rows_omitted`.
+    seed_rows_omitted: bool,
     /// The major version of the PostgreSQL server the replica stands in for.
     /// `None` refuses what answers differently across majors. Set via
     /// `with_postgres_major`.
@@ -203,6 +207,7 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             server_derived_write_function: Option::<String>::arbitrary(u)?,
             stored_text_checks_omitted: bool::arbitrary(u)?,
             foreign_keys_omitted: bool::arbitrary(u)?,
+            seed_rows_omitted: bool::arbitrary(u)?,
             postgres_major: Option::<u16>::arbitrary(u)?,
         })
     }
@@ -239,6 +244,7 @@ impl Default for Pg2SqliteOptions {
             server_derived_write_function: None,
             stored_text_checks_omitted: false,
             foreign_keys_omitted: false,
+            seed_rows_omitted: false,
             postgres_major: None,
         }
     }
@@ -2325,6 +2331,47 @@ impl Pg2SqliteOptions {
     /// Returns whether every foreign key is left to the server.
     pub fn is_foreign_keys_omitted(&self) -> bool {
         self.foreign_keys_omitted
+    }
+
+    #[must_use]
+    /// Leaves every top-level write of rows to the server, for a replica
+    /// receiving its rows from the server, where a seed the device ran would
+    /// write rows the server already wrote, under keys the server never sees.
+    ///
+    /// The translation still reads each `INSERT`, `UPDATE`, `DELETE`,
+    /// `MERGE`, `TRUNCATE` and `COPY ... FROM` the source runs outside a
+    /// function body, and the script runs none of them. A write into `TEMP`
+    /// tables and views alone stays, since the server sends none of their
+    /// rows, and so do the statements of function and trigger bodies, which
+    /// the replica's own writes run. A backfill leaves with the seeds, so a
+    /// replica migrated in place keeps the rows it holds as they were, and a
+    /// constraint the backfill prepared for refuses them.
+    ///
+    /// [`Pg2Sqlite::translate_with_report`](crate::pg2sqlite::Pg2Sqlite::translate_with_report)
+    /// names each table such a write targets in a
+    /// [`TranslationWarning::LeftToServer`](crate::warnings::TranslationWarning::LeftToServer).
+    ///
+    /// ```
+    /// # use pg2sqlite::prelude::*;
+    /// let options = Pg2SqliteOptions::default().with_seed_rows_omitted();
+    /// let script = Pg2Sqlite::default()
+    ///     .sql(
+    ///         "CREATE TABLE kinds (name TEXT PRIMARY KEY);
+    ///          INSERT INTO kinds VALUES ('everyone');",
+    ///     )?
+    ///     .translate_to_sql(&options)?;
+    /// assert!(script.iter().all(|statement| !statement.contains("everyone")));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn with_seed_rows_omitted(mut self) -> Self {
+        self.seed_rows_omitted = true;
+        self
+    }
+
+    #[must_use]
+    /// Returns whether every top-level write of rows is left to the server.
+    pub fn is_seed_rows_omitted(&self) -> bool {
+        self.seed_rows_omitted
     }
 
     #[must_use]
