@@ -31,6 +31,7 @@ mod test_body_statement_keys;
 mod test_boolean_cast;
 mod test_boolean_helper_calls;
 mod test_boolean_to_text;
+mod test_called_arm_conditions;
 mod test_case_folding;
 mod test_cast_array_elements;
 mod test_char_length;
