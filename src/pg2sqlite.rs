@@ -744,7 +744,6 @@ impl PreparedSchema<'_> {
 struct PreparedStatements<'a> {
     sources: Cow<'a, [Statement]>,
     schema: ParserDB,
-    options: Pg2SqliteOptions,
     statements: Vec<Vec<Statement>>,
     /// Whether each statement's emitted triggers were rebuilt from other
     /// statements' triggers sharing their slots, or drop SQLite triggers an
@@ -770,6 +769,19 @@ type TranslatedUnits = (Vec<Vec<Statement>>, Vec<bool>, Vec<crate::warnings::Tra
 struct PreparedTranslation {
     script: Script,
     warnings: Vec<crate::warnings::TranslationWarning>,
+}
+
+/// A translated batch once its objects are placed, before the history forms
+/// are built.
+struct PlacedBatch<'b, 'c> {
+    /// The schema the batch leaves.
+    schema: &'b ParserDB,
+    sources: &'b [Statement],
+    /// The statements each of `sources` emits.
+    statements: &'b [Vec<Statement>],
+    prelude: &'b [Statement],
+    placed: &'b crate::history::placement::Placed,
+    context: &'b TranslationContext<'c>,
 }
 
 /// Where in the batch a statement is translated.
@@ -2025,7 +2037,6 @@ impl Pg2Sqlite {
         Ok(PreparedStatements {
             sources,
             schema,
-            options,
             statements: translated,
             rebuilt_triggers,
             held_views,
@@ -2157,23 +2168,27 @@ impl Pg2Sqlite {
         Ok((translated, rebuilt_triggers, warnings))
     }
 
-    fn prepare_translation(
+    /// The translation of the batch under `options`, starting from
+    /// `initial_schema`, with what `read` answers from the batch once placed.
+    fn prepare_translation<R>(
         &self,
         options: &Pg2SqliteOptions,
         initial_schema: Option<&ParserDB>,
-    ) -> Result<PreparedTranslation, crate::errors::Error> {
+        read: impl FnOnce(&PlacedBatch<'_, '_>) -> Result<R, crate::errors::Error>,
+    ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
-            self.prepare_translation_here(options, initial_schema)
+            self.prepare_translation_here(options, initial_schema, read)
         })
     }
 
     /// The translation [`prepare_translation`](Self::prepare_translation)
     /// answers, run on the current stack.
-    fn prepare_translation_here(
+    fn prepare_translation_here<R>(
         &self,
         options: &Pg2SqliteOptions,
         initial_schema: Option<&ParserDB>,
-    ) -> Result<PreparedTranslation, crate::errors::Error> {
+        read: impl FnOnce(&PlacedBatch<'_, '_>) -> Result<R, crate::errors::Error>,
+    ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         let prepared = self.prepare_schema(options, initial_schema)?;
         // The prepared options carry what the batch's triggers decide.
         let options = &prepared.options.clone();
@@ -2181,7 +2196,6 @@ impl Pg2Sqlite {
         let PreparedStatements {
             sources,
             schema,
-            options: _,
             mut statements,
             rebuilt_triggers,
             held_views,
@@ -2213,6 +2227,14 @@ impl Pg2Sqlite {
             record.relations(),
             options,
         )?;
+        let read = read(&PlacedBatch {
+            schema: &schema,
+            sources: &sources,
+            statements: &statements,
+            prelude: &prelude,
+            placed: &placed,
+            context: &context,
+        })?;
         let units: Vec<crate::history::Unit<'_>> = epochs
             .iter()
             .flat_map(|epoch| {
@@ -2269,7 +2291,7 @@ impl Pg2Sqlite {
         }
 
         connection_pragmas(&mut script, &mut warnings);
-        Ok(PreparedTranslation { script, warnings })
+        Ok((PreparedTranslation { script, warnings }, read))
     }
 
     /// The helper functions of `translated` that `emitted` or a body of
@@ -2332,7 +2354,7 @@ impl Pg2Sqlite {
     /// assert_eq!(script.files.len(), 1);
     /// ```
     pub fn translate(&self, options: &Pg2SqliteOptions) -> Result<Script, crate::errors::Error> {
-        Ok(self.prepare_translation(options, None)?.script)
+        Ok(self.prepare_translation(options, None, |_| Ok(()))?.0.script)
     }
 
     /// Translates loaded PostgreSQL statements using `schema` as the complete
@@ -2357,7 +2379,7 @@ impl Pg2Sqlite {
         schema: &ParserDB,
         options: &Pg2SqliteOptions,
     ) -> Result<Script, crate::errors::Error> {
-        Ok(self.prepare_translation(options, Some(schema))?.script)
+        Ok(self.prepare_translation(options, Some(schema), |_| Ok(()))?.0.script)
     }
 
     /// Translates the loaded PostgreSQL statements to SQLite and returns
@@ -2386,8 +2408,46 @@ impl Pg2Sqlite {
         &self,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::warnings::TranslationReport, crate::errors::Error> {
-        let PreparedTranslation { script, warnings } = self.prepare_translation(options, None)?;
+        let (PreparedTranslation { script, warnings }, ()) =
+            self.prepare_translation(options, None, |_| Ok(()))?;
         Ok(crate::warnings::TranslationReport { script, warnings })
+    }
+
+    /// Translates the loaded PostgreSQL statements to SQLite and returns the
+    /// [`TranslationReport`] of
+    /// [`translate_with_report`](Self::translate_with_report) with the
+    /// [`TranslationManifest`] of
+    /// [`translation_manifest`](Self::translation_manifest), both from one
+    /// pass over the batch.
+    ///
+    /// # Errors
+    ///
+    /// * If parsing or translation fails.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pg2sqlite::prelude::*;
+    /// let (report, manifest) = Pg2Sqlite::default()
+    ///     .sql("CREATE TABLE t (a INT);")?
+    ///     .translate_with_manifest(&Pg2SqliteOptions::default())?;
+    /// assert_eq!(report.script.files.len(), 1);
+    /// assert_eq!(manifest.tables[0].logical, "t");
+    /// # Ok::<(), Error>(())
+    /// ```
+    ///
+    /// [`TranslationReport`]: crate::warnings::TranslationReport
+    /// [`TranslationManifest`]: crate::manifest::TranslationManifest
+    pub fn translate_with_manifest(
+        &self,
+        options: &Pg2SqliteOptions,
+    ) -> Result<
+        (crate::warnings::TranslationReport, crate::manifest::TranslationManifest),
+        crate::errors::Error,
+    > {
+        let (PreparedTranslation { script, warnings }, manifest) =
+            self.prepare_translation(options, None, Self::manifest)?;
+        Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
     }
 
     /// Translates against a complete starting `schema` and returns the script
@@ -2401,8 +2461,8 @@ impl Pg2Sqlite {
         schema: &ParserDB,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::warnings::TranslationReport, crate::errors::Error> {
-        let PreparedTranslation { script, warnings } =
-            self.prepare_translation(options, Some(schema))?;
+        let (PreparedTranslation { script, warnings }, ()) =
+            self.prepare_translation(options, Some(schema), |_| Ok(()))?;
         Ok(crate::warnings::TranslationReport { script, warnings })
     }
 
@@ -2559,6 +2619,38 @@ impl Pg2Sqlite {
         &self,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
+        let prepared = self.prepare_schema(options, None)?;
+        let recorded = prepared.options.clone();
+        let mut context = prepared.context(&recorded);
+        let PreparedStatements { sources, schema, mut statements, prelude, .. } =
+            Self::translate_prepared(
+                prepared,
+                &mut context,
+                Self::manifest_statement_needs_translation,
+            )?;
+        let placed = crate::history::placement::place(
+            &sources,
+            &mut statements,
+            &schema,
+            None,
+            [],
+            &context,
+        )?;
+        Self::manifest(&PlacedBatch {
+            schema: &schema,
+            sources: &sources,
+            statements: &statements,
+            prelude: &prelude,
+            placed: &placed,
+            context: &context,
+        })
+    }
+
+    /// The tables `batch` stores the source's rows in and the tables it adds
+    /// for its own bookkeeping.
+    fn manifest(
+        batch: &PlacedBatch<'_, '_>,
+    ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
         use sql_traits::traits::{ColumnLike, DatabaseLike, TableLike};
 
         use crate::{
@@ -2566,20 +2658,8 @@ impl Pg2Sqlite {
             manifest::{ColumnManifestEntry, TableManifestEntry, TranslationManifest, WrapperKind},
         };
 
-        let prepared = self.prepare_schema(options, None)?;
-        let recorded = prepared.options.clone();
-        let mut context = prepared.context(&recorded);
-        let PreparedStatements { sources, schema, options, mut statements, prelude, .. } =
-            Self::translate_prepared(
-                prepared,
-                &mut context,
-                Self::manifest_statement_needs_translation,
-            )?;
-        let schema = &schema;
-        let options = &options;
-        let placed =
-            crate::history::placement::place(&sources, &mut statements, schema, None, [], options)?;
-
+        let PlacedBatch { schema, sources, statements, prelude, placed, context } = *batch;
+        let options: &Pg2SqliteOptions = context;
         let role = crate::impls::session_variable::acting_role(schema, options)?;
 
         let mut entries = Vec::new();
@@ -2654,12 +2734,12 @@ impl Pg2Sqlite {
         )?);
 
         let helpers = crate::impls::helper_tables::listed(
-            core::iter::once(prelude.as_slice())
+            core::iter::once(prelude)
                 .chain(statements.iter().map(Vec::as_slice))
                 .zip(core::iter::once(None).chain(sources.iter().map(Some))),
             &entries,
             schema,
-            &context,
+            context,
         )?;
         Ok(TranslationManifest { tables: entries, helpers })
     }

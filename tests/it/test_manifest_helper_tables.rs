@@ -233,30 +233,35 @@ fn a_helper_lives_in_the_database_of_its_table() {
     );
 }
 
+const DERIVED: &str = "
+CREATE TABLE sources (id INTEGER PRIMARY KEY);
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, stamp TEXT);
+CREATE FUNCTION derive_notes() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO notes (id, body) VALUES (NEW.id, 'derived');
+  RETURN NEW;
+END $$;
+CREATE TRIGGER sources_derive AFTER INSERT ON sources
+FOR EACH ROW EXECUTE FUNCTION derive_notes();
+CREATE FUNCTION stamp_note() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.stamp := 'stamped';
+  RETURN NEW;
+END $$;
+CREATE TRIGGER notes_stamp BEFORE INSERT OR UPDATE ON notes
+FOR EACH ROW EXECUTE FUNCTION stamp_note();
+";
+
+fn derived_options() -> Pg2SqliteOptions {
+    Pg2SqliteOptions::default()
+        .with_server_derived_write_function("derived")
+        .with_attached_tables("shared", ["notes"])
+}
+
 #[test]
 fn the_overlay_markers_live_in_main() {
-    let source = "
-        CREATE TABLE sources (id INTEGER PRIMARY KEY);
-        CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, stamp TEXT);
-        CREATE FUNCTION derive_notes() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-        BEGIN
-          INSERT INTO notes (id, body) VALUES (NEW.id, 'derived');
-          RETURN NEW;
-        END $$;
-        CREATE TRIGGER sources_derive AFTER INSERT ON sources
-        FOR EACH ROW EXECUTE FUNCTION derive_notes();
-        CREATE FUNCTION stamp_note() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-        BEGIN
-          NEW.stamp := 'stamped';
-          RETURN NEW;
-        END $$;
-        CREATE TRIGGER notes_stamp BEFORE INSERT OR UPDATE ON notes
-        FOR EACH ROW EXECUTE FUNCTION stamp_note();";
-    let options = Pg2SqliteOptions::default()
-        .with_server_derived_write_function("derived")
-        .with_attached_tables("shared", ["notes"]);
     assert_eq!(
-        manifest(source, &options).helpers,
+        manifest(DERIVED, &derived_options()).helpers,
         [
             helper("notes_pg2sqlite_reentries", Placement::Main, HelperKind::ReentryMarker),
             helper(
@@ -282,6 +287,41 @@ fn the_manifest_names_every_table_the_replica_holds() {
         assert_eq!(
             named_tables(&manifest(source, options)),
             replica_tables(source, options),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn one_translation_answers_the_report_and_the_manifest() {
+    let plain = Pg2SqliteOptions::default();
+    let attached = Pg2SqliteOptions::default().with_attached_tables("shared", ["docs"]);
+    let unseeded = Pg2SqliteOptions::default().with_seed_rows_omitted();
+    let seeded = format!("{STAMPED} INSERT INTO effects VALUES (1, 'seed', 'unstamped');");
+    let derived_seeded = format!("{DERIVED} INSERT INTO sources VALUES (1);");
+    let searched_attached = searched("CREATE TABLE");
+    for (source, options) in [
+        (STAMPED, &plain),
+        (seeded.as_str(), &plain),
+        (seeded.as_str(), &unseeded),
+        (derived_seeded.as_str(), &derived_options()),
+        (derived_seeded.as_str(), &derived_options().with_seed_rows_omitted()),
+        (REFERENCED_KEYS, &plain),
+        (LOOPED, &uuid_options()),
+        (searched_attached.as_str(), &attached),
+        (crate::test_own_tables_sqlippy::SOURCE, &own_tables_options()),
+    ] {
+        let translator = Pg2Sqlite::default().sql(source).expect("the source parses");
+        let (report, manifest) =
+            translator.translate_with_manifest(options).expect("the source translates");
+        assert_eq!(
+            report,
+            translator.translate_with_report(options).expect("the source translates"),
+            "{source}"
+        );
+        assert_eq!(
+            manifest,
+            translator.translation_manifest(options).expect("the manifest builds"),
             "{source}"
         );
     }
