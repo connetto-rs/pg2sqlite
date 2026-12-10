@@ -8,7 +8,7 @@ use sql_traits::{
     structs::{DerivedCollation, ParserDB, ResolvedReference, text_rules_of},
     traits::{ColumnCollation, DatabaseLike},
 };
-use sqlparser::ast::{DataType, Expr};
+use sqlparser::ast::{DataType, Expr, SetOperator, SetQuantifier};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -17,7 +17,8 @@ use crate::{
     impls::{
         expression_type::{arms_common_type, declared_type_name, owned_type_name, parse_type_name},
         shared_helpers::{
-            ColumnDeclaration, DeclaredCollation, function_arg_expr, inspect_combined_in_scope,
+            ColumnDeclaration, Combination, DeclaredCollation, function_arg_expr,
+            inspect_combined_in_scope,
         },
     },
     options::TranslationContext,
@@ -91,7 +92,7 @@ fn resolved_reference(
                     .map(|derived| derived.collation),
             }))
         },
-        &|arms| settled_arms(arms, schema),
+        &|combination, arms| settled_arms(combination, arms, schema),
     )?;
     let Some(Carried { type_name, collation }) = carried else { return Ok(default()) };
     let data_type = type_name.as_deref().and_then(parse_type_name).unwrap_or(DataType::Unspecified);
@@ -117,25 +118,56 @@ fn declared_collation(
     })
 }
 
-/// The type and collation the arms of a set operation, or the rows of a
-/// `VALUES` list, settle on. A collation other than the default wins over
-/// it, and two different ones leave none.
-fn settled_arms(arms: Vec<Option<Carried>>, schema: &ParserDB) -> Option<Carried> {
+/// The type and collation the arms `combination` combines settle on.
+fn settled_arms(
+    combination: Combination,
+    arms: Vec<Option<Carried>>,
+    schema: &ParserDB,
+) -> Option<Carried> {
     let arms: Vec<Carried> = arms.into_iter().collect::<Option<_>>()?;
-    let mut collation = Ok(ColumnCollation::DatabaseDefault);
-    let mut type_names = Vec::with_capacity(arms.len());
-    for arm in arms {
-        type_names.push(arm.type_name);
-        collation = match (collation, arm.collation) {
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(ColumnCollation::DatabaseDefault), Ok(other)) => Ok(other),
-            (Ok(settled), Ok(other))
-                if other == ColumnCollation::DatabaseDefault || other == settled =>
-            {
-                Ok(settled)
+    let (type_names, collations): (Vec<_>, Vec<_>) =
+        arms.into_iter().map(|arm| (arm.type_name, arm.collation)).unzip();
+    let collation = collations
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map(|collations| settled_collation(combination, collations));
+    Some(Carried { type_name: arms_common_type(schema)(combination, type_names), collation })
+}
+
+/// The collation arms carrying `collations` settle on when `combination`
+/// combines them. An arm without a collation leaves it to the others, and a
+/// collation other than the default wins over the default. Two different
+/// ones leave none under a `UNION ALL` or a `VALUES` list, and an unknown one
+/// under the other combinations, which PostgreSQL refuses.
+fn settled_collation(
+    combination: Combination,
+    collations: Vec<ColumnCollation<'static>>,
+) -> ColumnCollation<'static> {
+    let mut settled = ColumnCollation::Absent;
+    for collation in collations {
+        settled = match (settled, collation) {
+            (_, ColumnCollation::Unknown) => return ColumnCollation::Unknown,
+            (settled, ColumnCollation::Absent) => settled,
+            (ColumnCollation::Absent | ColumnCollation::DatabaseDefault, other) => other,
+            (settled, other) if other == ColumnCollation::DatabaseDefault || other == settled => {
+                settled
             }
-            (Ok(_), Ok(_)) => Ok(ColumnCollation::Unknown),
+            _ => {
+                let leaves_none = matches!(
+                    combination,
+                    Combination::Values
+                        | Combination::SetOperation {
+                            operator: SetOperator::Union,
+                            quantifier: SetQuantifier::All,
+                        }
+                );
+                return if leaves_none {
+                    ColumnCollation::Absent
+                } else {
+                    ColumnCollation::Unknown
+                };
+            }
         };
     }
-    Some(Carried { type_name: arms_common_type(schema)(type_names), collation })
+    settled
 }

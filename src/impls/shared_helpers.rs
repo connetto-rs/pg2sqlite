@@ -442,7 +442,8 @@ fn function_result_declaration<'d>(
                 sql_traits::traits::ColumnCollation::Named(named) => {
                     DeclaredCollation::Named(Cow::Owned(target_object_name(named.name())))
                 }
-                sql_traits::traits::ColumnCollation::Unknown => DeclaredCollation::Unnamed,
+                sql_traits::traits::ColumnCollation::Unknown
+                | sql_traits::traits::ColumnCollation::Absent => DeclaredCollation::Unnamed,
             };
             ColumnDeclaration { data_type: Cow::Borrowed(field.data_type()), collation }
         }
@@ -514,7 +515,7 @@ pub(crate) fn combined_in_scope<T>(
         &ParserDB,
         &crate::options::TranslationContext<'_>,
     ) -> Result<Option<T>, crate::errors::Error>,
-    combine: &impl Fn(Vec<Option<T>>) -> Option<T>,
+    combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, crate::errors::Error> {
     read_scoped_declaration(expr, schema, options, read_column, read_expression, true, combine)
 }
@@ -553,7 +554,7 @@ pub(crate) fn inspect_combined_in_scope<T>(
         &ParserDB,
         &crate::options::TranslationContext<'_>,
     ) -> Result<Option<T>, crate::errors::Error>,
-    combine: &impl Fn(Vec<Option<T>>) -> Option<T>,
+    combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, crate::errors::Error> {
     read_scoped_declaration(expr, schema, options, read_column, read_expression, false, combine)
 }
@@ -569,7 +570,7 @@ fn read_scoped_declaration<T>(
         &crate::options::TranslationContext<'_>,
     ) -> Result<Option<T>, crate::errors::Error>,
     opaque_is_error: bool,
-    combine: &impl Fn(Vec<Option<T>>) -> Option<T>,
+    combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, crate::errors::Error> {
     let reference = strip_nesting(expr);
     let bare_column;
@@ -651,7 +652,7 @@ fn evaluate_definition<T>(
         &ParserDB,
         &crate::options::TranslationContext<'_>,
     ) -> Result<Option<T>, crate::errors::Error>,
-    combine: &impl Fn(Vec<Option<T>>) -> Option<T>,
+    combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<DefinitionValue<T>, crate::errors::Error> {
     let evaluate = |definition: &ColumnDefinition<'_, '_, '_, ParserDB>| {
         evaluate_definition(definition, schema, options, read_column, read_expression, combine)
@@ -667,16 +668,26 @@ fn evaluate_definition<T>(
         // PostgreSQL types a set operation on its two arms, a nested one
         // first, a column a USING or NATURAL join merged on its two sides,
         // and a VALUES list on all of its rows at once.
-        ColumnDefinition::SetOperation { left, right, .. }
-        | ColumnDefinition::Merged { left, right, .. } => {
-            Ok(combined([evaluate(&left.definition())?, evaluate(&right.definition())?], combine))
+        ColumnDefinition::SetOperation { operator, quantifier, left, right } => {
+            let combination =
+                Combination::SetOperation { operator: *operator, quantifier: *quantifier };
+            let arms = [evaluate(&left.definition())?, evaluate(&right.definition())?];
+            Ok(combined(combination, arms, combine))
+        }
+        ColumnDefinition::Merged { left, right, .. } => {
+            let sides = [evaluate(&left.definition())?, evaluate(&right.definition())?];
+            Ok(combined(Combination::Merged, sides, combine))
         }
         ColumnDefinition::Values { rows } => {
             let rows = rows
                 .iter()
                 .map(|row| evaluate(&row.definition()))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(if rows.is_empty() { DefinitionValue::Opaque } else { combined(rows, combine) })
+            Ok(if rows.is_empty() {
+                DefinitionValue::Opaque
+            } else {
+                combined(Combination::Values, rows, combine)
+            })
         }
         ColumnDefinition::ArrayElement { array, scope } => {
             Ok(match element_column(array, *scope, schema, options)? {
@@ -704,10 +715,23 @@ fn evaluate_definition<T>(
     }
 }
 
-/// What `combine` settles the known `arms` on, opaque where any arm is.
+/// What combines the arms `combine` settles.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Combination {
+    /// A set operation, with its quantifier.
+    SetOperation { operator: SetOperator, quantifier: SetQuantifier },
+    /// The rows of a `VALUES` list.
+    Values,
+    /// The two sides of a column a `USING` or `NATURAL` join merges.
+    Merged,
+}
+
+/// What `combine` settles the known `arms` `combination` combines on,
+/// opaque where any arm is.
 fn combined<T>(
+    combination: Combination,
     arms: impl IntoIterator<Item = DefinitionValue<T>>,
-    combine: &impl Fn(Vec<Option<T>>) -> Option<T>,
+    combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> DefinitionValue<T> {
     let mut known = Vec::new();
     for arm in arms {
@@ -716,11 +740,11 @@ fn combined<T>(
             DefinitionValue::Opaque => return DefinitionValue::Opaque,
         }
     }
-    DefinitionValue::Known(combine(known))
+    DefinitionValue::Known(combine(combination, known))
 }
 
 /// The value every one of `values` carries, `None` where two differ.
-fn equal_values<T: PartialEq>(values: Vec<Option<T>>) -> Option<T> {
+fn equal_values<T: PartialEq>(_combination: Combination, values: Vec<Option<T>>) -> Option<T> {
     let mut values = values.into_iter();
     let first = values.next().flatten()?;
     values.all(|value| value.as_ref() == Some(&first)).then_some(first)
@@ -889,7 +913,7 @@ pub(crate) fn first_query_output<T>(
         &ParserDB,
         &crate::options::TranslationContext<'_>,
     ) -> Result<Option<T>, Error>,
-    combine: &impl Fn(Vec<Option<T>>) -> Option<T>,
+    combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, Error> {
     with_output_scope(query, schema, options, |scope| {
         let Some(QueryOutput::Column { definition, .. }) =

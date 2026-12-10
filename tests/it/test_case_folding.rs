@@ -195,6 +195,64 @@ fn two_implicit_collations_are_refused() {
     }
 }
 
+/// PostgreSQL 18.7 leaves no collation on the column of a `UNION ALL` or a
+/// `VALUES` list whose arms carry two different implicit ones, so the other
+/// operand of a fold decides it and a fold with no other raises. A third
+/// `VALUES` row keeps the conflict, while a further set operation over the
+/// column takes the other arm's collation, as `pg_collation_for` reads. The
+/// default folds through the registered functions and `C` through SQLite's.
+#[test]
+fn text_without_a_collation_folds_under_another_operands() {
+    let schema = Pg2Sqlite::default()
+        .sql(
+            r#"CREATE TABLE t (a text COLLATE "C", u text COLLATE "en-x-icu", v text COLLATE "sv-x-icu");"#,
+        )
+        .expect("parse the schema")
+        .build_schema()
+        .expect("build the schema");
+    let options = case_fold_functions::with_functions(Pg2SqliteOptions::default());
+    let translated = |pg: &str| {
+        Pg2Sqlite::default()
+            .sql(pg)
+            .expect("parse the query")
+            .translate_with_report_and_schema(&schema, &options)
+            .map(|report| {
+                report.script.map(|statement| statement.to_string()).into_vec().join("\n")
+            })
+            .map_err(|error| error.to_string())
+    };
+    for (pg, registered) in [
+        ("SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t UNION ALL SELECT u FROM t) s;", true),
+        ("SELECT x ILIKE 'a' FROM (VALUES ((SELECT a FROM t)), ((SELECT u FROM t))) s (x);", true),
+        (
+            "SELECT x ILIKE 'a' FROM (VALUES ((SELECT u FROM t)), ((SELECT v FROM t)), ((SELECT a FROM t))) s (x);",
+            true,
+        ),
+        (
+            "SELECT x ILIKE c FROM (SELECT u AS x, a AS c FROM t UNION ALL SELECT v, a FROM t) s;",
+            false,
+        ),
+        (
+            "SELECT x ILIKE 'a' FROM (SELECT x FROM (SELECT u AS x FROM t UNION ALL SELECT v FROM t) i UNION ALL SELECT a FROM t) s;",
+            false,
+        ),
+    ] {
+        let script =
+            translated(pg).unwrap_or_else(|message| panic!("PostgreSQL answers {pg}: {message}"));
+        assert_eq!(script.contains("pg_lower("), registered, "{pg}: {script}");
+    }
+    for pg in [
+        "SELECT x ILIKE y FROM (SELECT a AS x, a AS y FROM t UNION ALL SELECT u, u FROM t) s;",
+        "SELECT lower(x) FROM (SELECT a AS x FROM t UNION ALL SELECT u FROM t) s;",
+        "SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t INTERSECT SELECT u FROM t) s;",
+        "SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t EXCEPT SELECT u FROM t) s;",
+        "SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t) l JOIN (SELECT u AS x FROM t) r USING (x);",
+    ] {
+        let message = translated(pg).expect_err("PostgreSQL raises on the fold");
+        assert!(message.contains("could not determine which collation to use"), "{pg}: {message}");
+    }
+}
+
 /// A server whose `LC_CTYPE` is `C` declares SQLite's own functions, and
 /// every fold then goes through them.
 #[test]
