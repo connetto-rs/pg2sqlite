@@ -4,6 +4,7 @@
 use core::str::FromStr;
 
 use diesel::{
+    connection::SimpleConnection,
     prelude::*,
     sql_types::{Blob, Text},
     sqlite::SqliteConnection,
@@ -329,9 +330,9 @@ fn uuid_function_name_accepts_str_literal() -> Result<(), Box<dyn std::error::Er
         ddl.contains("my_uuid_fn"),
         "Custom UUID function name must appear in DEFAULT, got: {ddl}"
     );
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     for stmt in &translated {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("emitted SQL failed: {e}\n{stmt}"));
     }
     Ok(())

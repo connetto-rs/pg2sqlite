@@ -220,9 +220,7 @@ fn cbrt_refuses_volatile_operand() {
     assert!(err.contains("cbrt"), "error should name cbrt: {err}");
 }
 
-/// A literal operand is replayable; `cbrt` still translates to the sign-aware
-/// form. The default `rusqlite` bundled build omits `pow`, so the emitted SQL
-/// is asserted by text rather than executed.
+/// Literal `cbrt` operands emit the sign-aware form without executing `pow`.
 #[test]
 fn cbrt_with_literal_arg_emits_signed_form() {
     let sql = translate_ok(

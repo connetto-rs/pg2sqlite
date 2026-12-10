@@ -1,6 +1,6 @@
 //! Test for DELETE ... USING translation inside triggers.
 
-use diesel::{Connection, RunQueryDsl, SqliteConnection, prelude::*};
+use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 // Schema definitions for test tables
@@ -230,20 +230,21 @@ fn test_delete_using_with_rls_table() -> Result<(), Box<dyn std::error::Error>> 
 
     // The whole batch must apply, and the DELETE must then remove exactly the
     // posts whose author is inactive when re-run against seeded rows.
-    let conn = rusqlite::Connection::open_in_memory()?;
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
     for stmt in &translated {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("SQLite rejected output: {e}\n{stmt}"));
     }
-    conn.execute_batch(
+    conn.batch_execute(
         "INSERT INTO users_rls (id, username, active) VALUES (1, 'a', 1), (2, 'b', 0);
-         INSERT INTO posts (id, author_id, title) VALUES (10, 1, 'keep'), (20, 2, 'drop');",
+     INSERT INTO posts (id, author_id, title) VALUES (10, 1, 'keep'), (20, 2, 'drop');",
     )?;
-    conn.execute_batch(&format!("{delete_stmt};"))?;
-    let surviving: Vec<i64> = conn
-        .prepare("SELECT id FROM posts ORDER BY id")?
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    conn.batch_execute(&format!("{delete_stmt};"))?;
+    let surviving: Vec<i64> =
+        crate::helpers::raw_query::query(&mut conn, "SELECT id FROM posts ORDER BY id", [])?
+            .iter()
+            .map(|row| row.get::<i64>(0))
+            .collect();
     assert_eq!(surviving, vec![10], "only the inactive author's post is deleted");
 
     Ok(())

@@ -31,7 +31,7 @@ fn pk_constraint_columns_translated() {
     // Execute the emitted DDL to prove real SQLite accepts the translated
     // schema.
     let stmts = helpers::translate_pg(sql, &options).unwrap();
-    helpers::apply_rusqlite_statements(&stmts);
+    helpers::apply_bare_statements(&stmts);
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn unique_constraint_columns_translated() {
     // Execute the emitted DDL to prove real SQLite accepts the translated
     // schema.
     let stmts = helpers::translate_pg(sql, &options).unwrap();
-    helpers::apply_rusqlite_statements(&stmts);
+    helpers::apply_bare_statements(&stmts);
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn the_translatable_constraints_still_translate() {
     // Execute the emitted DDL to prove real SQLite accepts the translated
     // schema.
     let stmts = helpers::translate_pg(sql, &default_options()).unwrap();
-    helpers::apply_rusqlite_statements(&stmts);
+    helpers::apply_bare_statements(&stmts);
 }
 
 mod keyed {
@@ -232,5 +232,5 @@ fn unique_nulls_distinct_is_translated() {
     // Execute the emitted DDL to prove real SQLite accepts the translated
     // schema.
     let stmts = helpers::translate_pg(sql, &default_options()).unwrap();
-    helpers::apply_rusqlite_statements(&stmts);
+    helpers::apply_bare_statements(&stmts);
 }

@@ -12,8 +12,18 @@
 //!
 //! Every expected value below was read off PostgreSQL 17.
 
+use diesel::Connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::{Connection, functions::FunctionFlags, types::FromSql};
+
+use crate::helpers::raw_query::FromCell;
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    fn pow(
+        base: diesel::sql_types::Nullable<diesel::sql_types::Double>,
+        exponent: diesel::sql_types::Nullable<diesel::sql_types::Double>,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Double>;
+}
 
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_math_functions_available()
@@ -32,18 +42,15 @@ fn translate(pg: &str) -> String {
 
 /// The bundled SQLite is built without the math functions, so `pow` is
 /// registered here. `abs` and `sign` are core and need nothing.
-fn evaluate<T: FromSql>(pg: &str) -> T {
+fn evaluate<T: FromCell>(pg: &str) -> T {
     let probe = translate(pg);
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
-    connection
-        .create_scalar_function("pow", 2, FunctionFlags::SQLITE_DETERMINISTIC, |context| {
-            // SQLite's own math functions answer NULL for a NULL argument.
-            let (base, exponent) = (context.get::<Option<f64>>(0)?, context.get::<Option<f64>>(1)?);
-            Ok(base.zip(exponent).map(|(base, exponent)| base.powf(exponent)))
-        })
-        .expect("register pow");
-    connection
-        .query_row(&probe, [], |row| row.get::<_, T>(0))
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    pow_utils::register_impl(&mut connection, |base: Option<f64>, exponent: Option<f64>| {
+        base.zip(exponent).map(|(base, exponent)| base.powf(exponent))
+    })
+    .expect("register pow");
+    crate::helpers::raw_query::query_value::<T>(&mut connection, &probe, [])
         .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"))
 }
 

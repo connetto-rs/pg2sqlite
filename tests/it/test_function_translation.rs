@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use diesel::{RunQueryDsl, prelude::*};
+use diesel::{RunQueryDsl, connection::SimpleConnection, prelude::*};
 
 use crate::helpers;
 
@@ -131,17 +131,16 @@ fn test_now_translation() {
         "Should not contain NOW(), got: {select_stmt}"
     );
 
-    // Execute DDL statements and prepare the SELECT to verify SQLite accepts
-    // them.
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    // Execute the emitted statements on SQLite.
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     // Only `Query` nodes render SELECT-prefixed, so the text filter skips
     // exactly the queries the AST filter used to skip.
     for s in
         translated.iter().filter(|s| !s.trim_start().to_ascii_uppercase().starts_with("SELECT"))
     {
-        conn.execute_batch(&format!("{s};")).unwrap();
+        conn.batch_execute(&format!("{s};")).unwrap();
     }
-    conn.prepare(&select_stmt).unwrap();
+    crate::helpers::raw_query::query(&mut conn, &select_stmt, []).unwrap();
 }
 
 #[test]
@@ -207,17 +206,16 @@ fn test_string_agg_translation() {
         "Should not contain string_agg, got: {select_stmt}"
     );
 
-    // Execute DDL statements and prepare the SELECT to verify SQLite accepts
-    // them.
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    // Execute the emitted statements on SQLite.
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     // Only `Query` nodes render SELECT-prefixed, so the text filter skips
     // exactly the queries the AST filter used to skip.
     for s in
         translated.iter().filter(|s| !s.trim_start().to_ascii_uppercase().starts_with("SELECT"))
     {
-        conn.execute_batch(&format!("{s};")).unwrap();
+        conn.batch_execute(&format!("{s};")).unwrap();
     }
-    conn.prepare(&select_stmt).unwrap();
+    crate::helpers::raw_query::query(&mut conn, &select_stmt, []).unwrap();
 }
 
 #[test]
@@ -293,17 +291,16 @@ fn test_ilike_translation() {
         "Should not contain ILIKE, got: {select_stmt}"
     );
 
-    // Execute DDL statements and prepare the SELECT to verify SQLite accepts
-    // them.
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    // Execute the emitted statements on SQLite.
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     // Only `Query` nodes render SELECT-prefixed, so the text filter skips
     // exactly the queries the AST filter used to skip.
     for s in
         translated.iter().filter(|s| !s.trim_start().to_ascii_uppercase().starts_with("SELECT"))
     {
-        conn.execute_batch(&format!("{s};")).unwrap();
+        conn.batch_execute(&format!("{s};")).unwrap();
     }
-    conn.prepare(&select_stmt).unwrap();
+    crate::helpers::raw_query::query(&mut conn, &select_stmt, []).unwrap();
 }
 
 #[test]

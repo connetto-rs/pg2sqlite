@@ -5,8 +5,8 @@
 //! reported `Expected: an SQL statement, found: v`. A statement ends at an
 //! unquoted semicolon, not at a newline.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 
 use crate::support;
 
@@ -19,15 +19,16 @@ fn logged(body: &str) -> Result<Option<String>, String> {
         .map(pg2sqlite::script::Script::into_vec)
         .map_err(|error| error.to_string())?;
 
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .map_err(|error| format!("{error}\n{statement}"))?;
     }
-    connection.execute("INSERT INTO t VALUES (1, 5)", []).map_err(|e| e.to_string())?;
-    connection
-        .query_row("SELECT note FROM log", [], |row| row.get(0))
+    crate::helpers::raw_query::execute(&mut connection, "INSERT INTO t VALUES (1, 5)", [])
+        .map_err(|e| e.to_string())?;
+    crate::helpers::raw_query::query_value(&mut connection, "SELECT note FROM log", [])
         .map_err(|error| error.to_string())
 }
 

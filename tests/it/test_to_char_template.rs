@@ -13,8 +13,8 @@
 //! the fix, and the pairs that must agree are asserted as one value here: the
 //! translated call is run and compared to the literal PostgreSQL answered.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 
 use crate::helpers;
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP);";
@@ -35,13 +35,18 @@ fn formatted(template: &str) -> String {
         translate(&format!("SELECT to_char(ts, '{template}') FROM t;")).expect("translate");
     let probe = statements.last().expect("a statement").clone();
 
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements[..statements.len() - 1] {
-        connection.execute_batch(&format!("{statement};")).expect("emitted setup");
+        connection.batch_execute(&format!("{statement};")).expect("emitted setup");
     }
-    connection.execute("INSERT INTO t (id, ts) VALUES (1, ?1)", [INSTANT]).expect("row");
-    connection
-        .query_row(&probe, [], |row| row.get::<_, Option<String>>(0))
+    crate::helpers::raw_query::execute(
+        &mut connection,
+        "INSERT INTO t (id, ts) VALUES (1, ?1)",
+        crate::params![INSTANT],
+    )
+    .expect("row");
+    crate::helpers::raw_query::query_value::<Option<String>>(&mut connection, &probe, [])
         .unwrap_or_else(|error| panic!("emitted probe failed: {probe}: {error}"))
         .unwrap_or_else(|| panic!("emitted probe answered NULL: {probe}"))
 }

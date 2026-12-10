@@ -9,8 +9,8 @@
 //! A README claim that stops being true is worse than no claim, because a
 //! reader has no way to tell.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 
 /// What SQLite answers for `expression`, rendered the way SQLite renders it,
 /// with `None` for SQL NULL.
@@ -18,12 +18,14 @@ use rusqlite::Connection;
 /// The cast matters: reading the value through a host language would render
 /// the float itself, and the README quotes what SQLite prints.
 fn sqlite_answers(expression: &str) -> Option<String> {
-    Connection::open_in_memory()
-        .expect("in-memory SQLite")
-        .query_row(&format!("SELECT CAST({expression} AS TEXT)"), [], |row| {
-            row.get::<_, Option<String>>(0)
-        })
-        .expect("expression")
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    crate::helpers::raw_query::query_value::<Option<String>>(
+        &mut connection,
+        &format!("SELECT CAST({expression} AS TEXT)"),
+        [],
+    )
+    .expect("expression")
 }
 
 fn translate(pg: &str) -> String {
@@ -86,13 +88,17 @@ fn upper_case_sorts_before_lower_case() {
 /// The section says this reaches ordering, not only explicit comparisons.
 #[test]
 fn the_same_ordering_reaches_order_by() {
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     connection
-        .execute_batch("CREATE TABLE t (s TEXT); INSERT INTO t VALUES ('a'), ('B');")
+        .batch_execute("CREATE TABLE t (s TEXT); INSERT INTO t VALUES ('a'), ('B');")
         .expect("fixture");
-    let first: String = connection
-        .query_row("SELECT s FROM t ORDER BY s LIMIT 1", [], |row| row.get(0))
-        .expect("ordering");
+    let first: String = crate::helpers::raw_query::query_value(
+        &mut connection,
+        "SELECT s FROM t ORDER BY s LIMIT 1",
+        [],
+    )
+    .expect("ordering");
     assert_eq!(first, "B");
 }
 

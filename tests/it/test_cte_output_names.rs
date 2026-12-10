@@ -1,7 +1,7 @@
 //! CTE output names remain stable across physical column renames.
 
+use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 
 fn assert_after_rename(definition: &str, query: &str, expected: &[i64]) {
     let source = format!(
@@ -18,29 +18,30 @@ fn assert_after_rename(definition: &str, query: &str, expected: &[i64]) {
         .expect("translate source");
     let directory = tempfile::tempdir().expect("database directory");
     let path = directory.path().join("main.db");
-    let values = |connection: &Connection| {
-        connection
-            .prepare(query)
-            .expect("prepare result")
-            .query_map([], |row| row.get::<_, i64>(0))
+    let values = |connection: &mut SqliteConnection| {
+        crate::helpers::raw_query::query(connection, query, [])
             .expect("query result")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("read result")
+            .into_iter()
+            .map(|row| row.get::<i64>(0))
+            .collect::<Vec<_>>()
     };
     {
-        let connection = Connection::open(&path).expect("create database");
+        let mut connection =
+            SqliteConnection::establish(path.to_str().expect("UTF-8 database path"))
+                .expect("create database");
         for statement in script.iter() {
             connection
-                .execute_batch(statement)
+                .batch_execute(statement)
                 .unwrap_or_else(|error| panic!("{error}\n{statement}"));
         }
-        assert_eq!(values(&connection), expected);
+        assert_eq!(values(&mut connection), expected);
     }
-    let connection = Connection::open(&path).expect("reopen database");
+    let mut connection = SqliteConnection::establish(path.to_str().expect("UTF-8 database path"))
+        .expect("reopen database");
     for statement in script.connect().expect("connection program") {
-        connection.execute_batch(statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+        connection.batch_execute(statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
-    assert_eq!(values(&connection), expected);
+    assert_eq!(values(&mut connection), expected);
 }
 
 #[test]

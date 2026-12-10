@@ -24,11 +24,14 @@
 
 use std::cell::Cell;
 
-use diesel::prelude::*;
+use diesel::{connection::SimpleConnection, prelude::*};
 use helpers::apply_translated_ddl as apply;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::{helpers, helpers::deployment::deployment};
+use crate::{
+    helpers,
+    helpers::{deployment::deployment, raw_query},
+};
 
 diesel::define_sql_function! {
     /// Reports whether the current backing write is exempt from RLS checks.
@@ -399,9 +402,9 @@ fn rendered_translation(pg: &str, opts: &Pg2SqliteOptions) -> Vec<String> {
         .collect()
 }
 
-fn apply_rendered(conn: &rusqlite::Connection, statements: &[String]) {
+fn apply_rendered(conn: &mut SqliteConnection, statements: &[String]) {
     for statement in statements {
-        conn.execute_batch(statement).expect("apply translated statement");
+        conn.batch_execute(statement).expect("apply translated statement");
     }
 }
 
@@ -726,24 +729,21 @@ fn configured_but_unregistered_exemption_fails_closed() {
 
 #[test]
 fn innocuous_nondeterministic_exemption_works_with_trusted_schema_off() {
-    use rusqlite::{Connection, functions::FunctionFlags};
-
     let translated = rendered_translation(ZERO_POLICY_SCHEMA, &exemption_opts());
-    let conn = Connection::open_in_memory().expect("open");
-    conn.create_scalar_function(
-        "write_is_exempt",
-        0,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
-        |_| Ok(true),
+    let mut conn = SqliteConnection::establish(":memory:").expect("open");
+    write_is_exempt_utils::register_impl_with_behavior(
+        &mut conn,
+        diesel::sqlite::SqliteFunctionBehavior::INNOCUOUS,
+        || true,
     )
     .expect("register innocuous RLS exemption");
-    conn.execute_batch("PRAGMA trusted_schema = OFF;").expect("disable trusted schema");
-    apply_rendered(&conn, &translated);
+    conn.batch_execute("PRAGMA trusted_schema = OFF;").expect("disable trusted schema");
+    apply_rendered(&mut conn, &translated);
 
-    conn.execute("INSERT INTO posts_rls (body) VALUES ('restored')", [])
+    raw_query::execute(&mut conn, "INSERT INTO posts_rls (body) VALUES ('restored')", [])
         .expect("hardened SQLite accepts the exemption function in a trigger");
     let count: i64 =
-        conn.query_row("SELECT COUNT(*) FROM posts_rls", [], |row| row.get(0)).unwrap();
+        raw_query::query_value(&mut conn, "SELECT COUNT(*) FROM posts_rls", []).unwrap();
     assert_eq!(count, 1);
 }
 
@@ -752,14 +752,23 @@ fn null_and_error_exemption_results_abort_writes() {
     use rusqlite::{Connection, Error, functions::FunctionFlags};
 
     let translated = rendered_translation(ZERO_POLICY_SCHEMA, &exemption_opts());
-    let null_conn = Connection::open_in_memory().expect("open");
-    null_conn
-        .create_scalar_function("write_is_exempt", 0, FunctionFlags::SQLITE_UTF8, |_| {
-            Ok(None::<bool>)
-        })
+    let mut null_connection = SqliteConnection::establish(":memory:").expect("open");
+    null_connection
+        .register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Bool>, _, _>(
+            "write_is_exempt",
+            diesel::sqlite::SqliteFunctionBehavior::empty(),
+            || None::<bool>,
+        )
         .expect("register nullable exemption");
-    apply_rendered(&null_conn, &translated);
-    assert!(null_conn.execute("INSERT INTO posts_rls (body) VALUES ('blocked')", []).is_err());
+    apply_rendered(&mut null_connection, &translated);
+    assert!(
+        raw_query::execute(
+            &mut null_connection,
+            "INSERT INTO posts_rls (body) VALUES ('blocked')",
+            []
+        )
+        .is_err()
+    );
 
     let error_conn = Connection::open_in_memory().expect("open");
     error_conn
@@ -772,7 +781,9 @@ fn null_and_error_exemption_results_abort_writes() {
             },
         )
         .expect("register failing exemption");
-    apply_rendered(&error_conn, &translated);
+    for statement in &translated {
+        error_conn.execute_batch(statement).expect("apply translated statement");
+    }
     assert!(error_conn.execute("INSERT INTO posts_rls (body) VALUES ('blocked')", []).is_err());
 }
 
@@ -783,47 +794,56 @@ fn exemption_short_circuits_policy_calls_but_not_function_resolution() {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use rusqlite::{Connection, functions::FunctionFlags};
+    #[diesel::declare_sql_function]
+    extern "SQL" {
+        fn policy_probe() -> diesel::sql_types::Bool;
+    }
 
     let opts = exemption_opts().with_user_defined_functions(["policy_probe"]);
     let translated = rendered_translation(POLICY_FUNCTION_SCHEMA, &opts);
     let calls = Arc::new(AtomicUsize::new(0));
-    let conn = Connection::open_in_memory().expect("open");
-    conn.create_scalar_function("write_is_exempt", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(true))
+    let mut conn = SqliteConnection::establish(":memory:").expect("open");
+    write_is_exempt_utils::register_nondeterministic_impl(&mut conn, || true)
         .expect("register exemption");
     let function_calls = Arc::clone(&calls);
-    conn.create_scalar_function("policy_probe", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+    policy_probe_utils::register_nondeterministic_impl(&mut conn, move || {
         function_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(false)
+        false
     })
     .expect("register policy function");
-    apply_rendered(&conn, &translated);
-    conn.execute("INSERT INTO policy_items (id, body) VALUES (1, 'restored')", [])
+    apply_rendered(&mut conn, &translated);
+    raw_query::execute(&mut conn, "INSERT INTO policy_items (id, body) VALUES (1, 'restored')", [])
         .expect("exemption bypasses the policy");
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
-    let missing_conn = Connection::open_in_memory().expect("open");
-    missing_conn
-        .create_scalar_function("write_is_exempt", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(true))
+    let mut missing_conn = SqliteConnection::establish(":memory:").expect("open");
+    write_is_exempt_utils::register_nondeterministic_impl(&mut missing_conn, || true)
         .expect("register exemption");
-    apply_rendered(&missing_conn, &translated);
-    let error = missing_conn
-        .execute("INSERT INTO policy_items (id, body) VALUES (1, 'blocked')", [])
-        .expect_err("SQLite must resolve every trigger function");
+    apply_rendered(&mut missing_conn, &translated);
+    let error = raw_query::execute(
+        &mut missing_conn,
+        "INSERT INTO policy_items (id, body) VALUES (1, 'blocked')",
+        [],
+    )
+    .expect_err("SQLite must resolve every trigger function");
     assert!(error.to_string().contains("policy_probe"));
 }
 
 #[test]
 fn keyword_shaped_exemption_function_name_is_quoted() {
-    use rusqlite::{Connection, functions::FunctionFlags};
+    #[diesel::declare_sql_function]
+    extern "SQL" {
+        #[sql_name = "select"]
+        fn selected_exemption() -> diesel::sql_types::Bool;
+    }
 
     let opts = strict_opts().with_rls_exemption_function("select");
     let translated = rendered_translation(ZERO_POLICY_SCHEMA, &opts);
-    let conn = Connection::open_in_memory().expect("open");
-    conn.create_scalar_function("select", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(true))
+    let mut conn = SqliteConnection::establish(":memory:").expect("open");
+    selected_exemption_utils::register_nondeterministic_impl(&mut conn, || true)
         .expect("register keyword-shaped exemption");
-    apply_rendered(&conn, &translated);
-    conn.execute("INSERT INTO posts_rls (body) VALUES ('restored')", [])
+    apply_rendered(&mut conn, &translated);
+    raw_query::execute(&mut conn, "INSERT INTO posts_rls (body) VALUES ('restored')", [])
         .expect("quoted exemption function remains callable");
 }
 

@@ -7,17 +7,10 @@
 //! expected to return a typed translation refusal rather
 //! than silently returning a wrong answer.
 //!
-//! The SQL executed here is the output of the translator, which is not known
-//! at compile time. That is why this file uses rusqlite to execute the
-//! translated strings directly rather than diesel's typed DSL (which requires
-//! a fixed schema at compile time). Every other test file in this suite that
-//! exercises translated SQL follows the same pattern.
+//! The emitted SQL runs through diesel as runtime text.
 
+use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-// rusqlite is used here because the SQL being executed is dynamically generated
-// by the translator at test runtime. diesel's typed DSL requires a schema known
-// at compile time and cannot execute an arbitrary translated SQL string.
-use rusqlite::Connection;
 
 use crate::helpers::deployment::{UTC_REQUEST_ROLE, utc_request};
 
@@ -59,7 +52,7 @@ fn translate_err(pg: &str) -> String {
 /// Applies the translated DDL of `ddl`, seeds `seed`, and probes the last
 /// emitted statement, returning its first column as `Option<T>`. The script
 /// is led by the role declaration `role` and translated under `options`.
-fn eval_row<T: rusqlite::types::FromSql>(
+fn eval_row<T: crate::helpers::raw_query::FromCell>(
     ddl: &str,
     seed: &str,
     select_list: &str,
@@ -73,15 +66,18 @@ fn eval_row<T: rusqlite::types::FromSql>(
 
 /// Applies every statement of `script` but the last, seeds `seed`, and probes
 /// the last one, returning its first column as `Option<T>`.
-fn eval_row_script<T: rusqlite::types::FromSql>(script: &[String], seed: &str) -> Option<T> {
-    let conn = Connection::open_in_memory().expect("in-memory SQLite");
+fn eval_row_script<T: crate::helpers::raw_query::FromCell>(
+    script: &[String],
+    seed: &str,
+) -> Option<T> {
+    let mut conn = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for stmt in &script[..script.len() - 1] {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("DDL failed: {e}\n{stmt}"));
     }
-    conn.execute_batch(seed).expect("seed row");
+    conn.batch_execute(seed).expect("seed row");
     let probe = script.last().expect("a query");
-    conn.query_row(probe, [], |r| r.get::<_, Option<T>>(0))
+    crate::helpers::raw_query::query_value::<Option<T>>(&mut conn, probe, [])
         .unwrap_or_else(|e| panic!("query failed: {e}\n{probe}"))
 }
 

@@ -1,9 +1,9 @@
 //! Tests for forward UPDATE translation in
 //! `src/impls/translator_impls/update.rs`.
 
+use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use helpers::execute_joined_statements as execute_all;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 use sqlparser::{
     ast::{
         BinaryOperator, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
@@ -150,9 +150,9 @@ fn forward_update_limit_translates_expressions() {
     // Execute DDL statements. The UPDATE uses LIMIT which requires
     // SQLITE_ENABLE_UPDATE_DELETE_LIMIT at compile time, so only the DDL
     // (non-Update) statements are run here to prove SQLite accepts the schema.
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = SqliteConnection::establish(":memory:").unwrap();
     for s in stmts.iter().filter(|s| !matches!(s, Statement::Update(_))) {
-        conn.execute_batch(&format!("{s};")).unwrap();
+        conn.batch_execute(&format!("{s};")).unwrap();
     }
 }
 

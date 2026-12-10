@@ -10,9 +10,9 @@
 //! derived table, since the names SQLite gives the translated outputs need not
 //! be PostgreSQL's.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
-use rusqlite::Connection;
 
 use crate::helpers::{run_translated as run_translated_helper, translate::assert_refused};
 
@@ -35,16 +35,16 @@ fn probe_column_names(query: &str) -> Vec<String> {
         .into_vec();
     let probe = statements.pop().expect("the script should emit at least one statement");
 
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .unwrap_or_else(|error| panic!("emitted setup failed: {error}\n{statement}"));
     }
-    let prepared = connection
-        .prepare(&probe)
+    let row = crate::helpers::raw_query::query_row(&mut connection, &probe, [])
         .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"));
-    prepared.column_names().map(str::to_string).collect()
+    row.column_names().map(str::to_string).collect()
 }
 
 fn refuse(query: &str) -> String {

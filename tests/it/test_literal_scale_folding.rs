@@ -11,7 +11,7 @@
 //! folded factor that does not run is worth nothing, and check that the two
 //! spellings produce the same answer rather than merely both producing one.
 
-use rusqlite::Connection;
+use diesel::{Connection, connection::SimpleConnection};
 
 use crate::helpers;
 
@@ -26,17 +26,19 @@ fn translate(dml: &str) -> Result<Vec<String>, String> {
 fn answer(dml: &str, row: &str) -> String {
     let statements = translate(dml).expect("translate");
     let probe = statements.last().expect("a statement").clone();
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements[..statements.len() - 1] {
-        connection.execute_batch(&format!("{statement};")).expect("emitted setup");
+        connection.batch_execute(&format!("{statement};")).expect("emitted setup");
     }
-    connection.execute_batch(row).expect("row");
-    connection
-        .query_row(&format!("SELECT CAST(({probe}) AS TEXT)"), [], |r| {
-            r.get::<_, Option<String>>(0)
-        })
-        .unwrap_or_else(|error| panic!("emitted probe failed: {probe}: {error}"))
-        .unwrap_or_else(|| panic!("emitted probe answered NULL: {probe}"))
+    connection.batch_execute(row).expect("row");
+    helpers::raw_query::query_value::<Option<String>>(
+        &mut connection,
+        &format!("SELECT CAST(({probe}) AS TEXT)"),
+        [],
+    )
+    .unwrap_or_else(|error| panic!("emitted probe failed: {probe}: {error}"))
+    .unwrap_or_else(|| panic!("emitted probe answered NULL: {probe}"))
 }
 
 const ROW: &str = "INSERT INTO t (id, r, amount) VALUES (1, 1.987, 1234);";

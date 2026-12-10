@@ -8,8 +8,8 @@
 //! branch condition as a guard, so a value assigned inside a branch has to
 //! reach later reads as a conditional value rather than as itself.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 
 /// Translates a trigger function over `body`, fires it for a row with
 /// `t.val = val`, and returns the `log` rows as `note|n` with `NULL` spelled
@@ -43,32 +43,32 @@ CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
         .expect("fixture translates")
         .into_vec();
 
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .unwrap_or_else(|error| panic!("emitted statement failed: {error}\n{statement}"));
     }
     connection
-        .execute_batch("INSERT INTO log (id, note, n) VALUES (1, 'seed', 0);")
+        .batch_execute("INSERT INTO log (id, note, n) VALUES (1, 'seed', 0);")
         .expect("seed row");
     connection
-        .execute_batch(&format!("INSERT INTO t (id, val) VALUES (1, {val});"))
+        .batch_execute(&format!("INSERT INTO t (id, val) VALUES (1, {val});"))
         .expect("the write that fires the trigger");
 
-    let mut prepared =
-        connection.prepare("SELECT note, n FROM log ORDER BY id").expect("probe prepares");
-    prepared
-        .query_map([], |row| {
-            Ok(format!(
-                "{}|{}",
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?.map_or_else(|| "NULL".to_string(), |n| n.to_string())
-            ))
-        })
+    crate::helpers::raw_query::query(&mut connection, "SELECT note, n FROM log ORDER BY id", [])
         .expect("probe runs")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("probe rows decode")
+        .into_iter()
+        .map(|row| {
+            format!(
+                "{}|{}",
+                row.get::<String>(0),
+                row.get::<Option<i64>>(1)
+                    .map_or_else(|| "NULL".to_string(), |number| number.to_string())
+            )
+        })
+        .collect()
 }
 
 #[test]

@@ -7,9 +7,8 @@
 //!    the same options the playground configures (UUID = Blob, SQLiteGIS
 //!    enabled, RLS audit table for the RLS sample, session variable mapping
 //!    where applicable).
-//! 2. Applies the translated SQL to an in-memory `rusqlite` connection that
-//!    registers the `sqlite-vec` auto-extension and a `current_app_user()` UDF
-//!    returning the integer `42` for RLS.
+//! 2. Applies the translated SQL to an in-memory `diesel` connection with
+//!    `sqlite-vec` and `current_app_user()` returning the integer `42` for RLS.
 //! 3. Runs every chip query through the matching dialect path
 //!    (`Pg2Sqlite::translate` for the Postgres dialect, raw SQL for the SQLite
 //!    dialect) and asserts that positive chips succeed and negative chips fail.
@@ -27,37 +26,28 @@
 //! `sqlitegis` cargo feature: without it we exercise translation only
 //! (and assert that translation itself does not crash), since the
 //! `ST_*` functions are not registered on the native test connection.
-//! With `--features sqlitegis` the test registers `sqlitegis::sqlite::
-//! register_functions` on the rusqlite connection so the full chip
-//! pipeline (translate + apply + run twice) executes end-to-end.
+//! With `--features sqlitegis`, the connection also loads `SQLiteGIS`.
 
 #![allow(clippy::too_many_lines)]
 
-#[expect(dead_code, reason = "this binary uses part of the shared helpers")]
-mod helpers;
-
-#[path = "../examples/web-playground/src/request.rs"]
-mod request;
-#[path = "../examples/web-playground/src/sample_sql.rs"]
-mod sample_sql;
-#[expect(dead_code, reason = "this binary reads the examples, not their page text")]
-#[path = "../examples/web-playground/src/strategies.rs"]
-mod strategies;
-
 use diesel::{Connection as _, connection::SimpleConnection as _};
-use helpers::deployment::caller;
 use pg2sqlite::prelude::{
     ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
-use request::declaring_role;
-use rusqlite::Connection;
-use sample_sql::{
-    CONSTRAINTS_SQL as CONSTRAINTS_SCHEMA, FTS5_SQL as FTS5_SCHEMA,
-    PGVECTOR_SQL as PGVECTOR_SCHEMA, POSTGIS_SQL as POSTGIS_SCHEMA, RLS_SQL as RLS_SCHEMA,
-    SIMPLE_SQL as SIMPLE_SCHEMA,
-};
 use sql_traits::structs::{Deployment, SessionSetting};
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+use crate::{
+    helpers::{self, deployment::caller},
+    request,
+    request::declaring_role,
+    sample_sql::{
+        CONSTRAINTS_SQL as CONSTRAINTS_SCHEMA, FTS5_SQL as FTS5_SCHEMA,
+        PGVECTOR_SQL as PGVECTOR_SCHEMA, POSTGIS_SQL as POSTGIS_SCHEMA, RLS_SQL as RLS_SCHEMA,
+        SIMPLE_SQL as SIMPLE_SCHEMA,
+    },
+    strategies,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dialect {
@@ -82,19 +72,23 @@ struct CannedQuery {
     expectation: Expectation,
 }
 
-fn open_connection() -> Connection {
-    helpers::register_sqlite_vec_once();
-    Connection::open_in_memory().expect("open in-memory sqlite")
+fn open_connection() -> diesel::SqliteConnection {
+    let mut connection =
+        diesel::SqliteConnection::establish(":memory:").expect("open in-memory sqlite");
+    helpers::load_sqlite_vec(&mut connection);
+    #[cfg(feature = "sqlitegis")]
+    helpers::sqlitegis::load_sqlitegis(&mut connection);
+    connection
 }
 
-fn register_current_app_user(conn: &Connection) {
-    conn.create_scalar_function(
-        "current_app_user",
-        0,
-        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-        |_| Ok(42i64),
-    )
-    .expect("register current_app_user");
+fn register_current_app_user(connection: &mut diesel::SqliteConnection) {
+    connection
+        .register_noarg_sql_function::<diesel::sql_types::BigInt, _, _>(
+            "current_app_user",
+            diesel::sqlite::SqliteFunctionBehavior::DETERMINISTIC,
+            || 42_i64,
+        )
+        .expect("register current_app_user");
 }
 
 /// The playground's deployment in the server zone it starts with, declaring
@@ -125,7 +119,7 @@ fn translate(schema: &str, options: &Pg2SqliteOptions) -> String {
 }
 
 fn run_query_once(
-    conn: &Connection,
+    connection: &mut diesel::SqliteConnection,
     schema: &str,
     query: &CannedQuery,
     options: &Pg2SqliteOptions,
@@ -157,7 +151,7 @@ fn run_query_once(
         }
     };
 
-    let outcome = conn.execute_batch(&effective_sql);
+    let outcome = connection.batch_execute(&effective_sql);
 
     match (query.expectation, &outcome) {
         (Expectation::Positive, Ok(())) | (Expectation::Negative, Err(_)) => {}
@@ -182,14 +176,14 @@ fn run_query_once(
 /// INSERTs must remain re-runnable, and negative chips must keep
 /// failing for the same reason.
 fn run_queries_twice(
-    conn: &Connection,
+    connection: &mut diesel::SqliteConnection,
     schema: &str,
     queries: &[CannedQuery],
     options: &Pg2SqliteOptions,
 ) {
     for q in queries {
-        run_query_once(conn, schema, q, options, "first click");
-        run_query_once(conn, schema, q, options, "second click");
+        run_query_once(connection, schema, q, options, "first click");
+        run_query_once(connection, schema, q, options, "second click");
     }
 }
 
@@ -217,9 +211,9 @@ const SIMPLE_QUERIES: &[CannedQuery] = &[
 #[test]
 fn simple_sample_queries() {
     let opts = playground_options();
-    let conn = open_connection();
-    conn.execute_batch(&translate(SIMPLE_SCHEMA, &opts)).expect("apply Simple schema");
-    run_queries_twice(&conn, SIMPLE_SCHEMA, SIMPLE_QUERIES, &opts);
+    let mut connection = open_connection();
+    connection.batch_execute(&translate(SIMPLE_SCHEMA, &opts)).expect("apply Simple schema");
+    run_queries_twice(&mut connection, SIMPLE_SCHEMA, SIMPLE_QUERIES, &opts);
 }
 
 const FTS5_QUERIES: &[CannedQuery] = &[
@@ -246,9 +240,9 @@ const FTS5_QUERIES: &[CannedQuery] = &[
 #[test]
 fn fts5_sample_queries() {
     let opts = playground_options();
-    let conn = open_connection();
-    conn.execute_batch(&translate(FTS5_SCHEMA, &opts)).expect("apply FTS5 schema");
-    run_queries_twice(&conn, FTS5_SCHEMA, FTS5_QUERIES, &opts);
+    let mut connection = open_connection();
+    connection.batch_execute(&translate(FTS5_SCHEMA, &opts)).expect("apply FTS5 schema");
+    run_queries_twice(&mut connection, FTS5_SCHEMA, FTS5_QUERIES, &opts);
 }
 
 const PGVECTOR_QUERIES: &[CannedQuery] = &[
@@ -275,9 +269,9 @@ const PGVECTOR_QUERIES: &[CannedQuery] = &[
 #[test]
 fn pgvector_sample_queries() {
     let opts = playground_options();
-    let conn = open_connection();
-    conn.execute_batch(&translate(PGVECTOR_SCHEMA, &opts)).expect("apply pgvector schema");
-    run_queries_twice(&conn, PGVECTOR_SCHEMA, PGVECTOR_QUERIES, &opts);
+    let mut connection = open_connection();
+    connection.batch_execute(&translate(PGVECTOR_SCHEMA, &opts)).expect("apply pgvector schema");
+    run_queries_twice(&mut connection, PGVECTOR_SCHEMA, PGVECTOR_QUERIES, &opts);
 }
 
 const RLS_QUERIES: &[CannedQuery] = &[
@@ -315,10 +309,10 @@ fn rls_options() -> Pg2SqliteOptions {
 #[test]
 fn rls_sample_queries() {
     let opts = rls_options();
-    let conn = open_connection();
-    register_current_app_user(&conn);
-    conn.execute_batch(&translate(RLS_SCHEMA, &opts)).expect("apply RLS schema");
-    run_queries_twice(&conn, RLS_SCHEMA, RLS_QUERIES, &opts);
+    let mut connection = open_connection();
+    register_current_app_user(&mut connection);
+    connection.batch_execute(&translate(RLS_SCHEMA, &opts)).expect("apply RLS schema");
+    run_queries_twice(&mut connection, RLS_SCHEMA, RLS_QUERIES, &opts);
 }
 
 const CONSTRAINTS_QUERIES: &[CannedQuery] = &[
@@ -351,9 +345,11 @@ const CONSTRAINTS_QUERIES: &[CannedQuery] = &[
 #[test]
 fn constraints_sample_queries() {
     let opts = playground_options();
-    let conn = open_connection();
-    conn.execute_batch(&translate(CONSTRAINTS_SCHEMA, &opts)).expect("apply Constraints schema");
-    run_queries_twice(&conn, CONSTRAINTS_SCHEMA, CONSTRAINTS_QUERIES, &opts);
+    let mut connection = open_connection();
+    connection
+        .batch_execute(&translate(CONSTRAINTS_SCHEMA, &opts))
+        .expect("apply Constraints schema");
+    run_queries_twice(&mut connection, CONSTRAINTS_SCHEMA, CONSTRAINTS_QUERIES, &opts);
 }
 
 // PostGIS (translation-only without the `SQLiteGIS` feature; full apply
@@ -405,13 +401,10 @@ fn postgis_sample_queries_translate() {
 #[cfg(feature = "sqlitegis")]
 #[test]
 fn postgis_sample_queries() {
-    // The shared helper's auto-extension registration is process-wide, so the
-    // rusqlite connection below also gets the ST_* functions.
-    let _gis_connection = helpers::sqlitegis::sqlitegis_connection();
     let opts = playground_options();
-    let conn = open_connection();
-    conn.execute_batch(&translate(POSTGIS_SCHEMA, &opts)).expect("apply PostGIS schema");
-    run_queries_twice(&conn, POSTGIS_SCHEMA, POSTGIS_QUERIES, &opts);
+    let mut connection = open_connection();
+    connection.batch_execute(&translate(POSTGIS_SCHEMA, &opts)).expect("apply PostGIS schema");
+    run_queries_twice(&mut connection, POSTGIS_SCHEMA, POSTGIS_QUERIES, &opts);
 }
 
 // Reverse-chip coverage
@@ -524,16 +517,8 @@ fn rls_sample_reverse_queries() {
 
 /// A diesel connection registering what the playground's replica does.
 fn replica_connection() -> diesel::SqliteConnection {
-    helpers::register_sqlite_vec_once();
-    let mut connection =
-        diesel::SqliteConnection::establish(":memory:").expect("open in-memory sqlite");
-    connection
-        .register_noarg_sql_function::<diesel::sql_types::BigInt, _, _>(
-            "current_app_user",
-            diesel::sqlite::SqliteFunctionBehavior::DETERMINISTIC,
-            || 42_i64,
-        )
-        .expect("register current_app_user");
+    let mut connection = open_connection();
+    register_current_app_user(&mut connection);
     request::jsonb_functions().register(&mut connection).expect("register the jsonb functions");
     request::case_fold_functions().register(&mut connection).expect("register case folding");
     request::regex_functions().register(&mut connection).expect("register the regex function");
@@ -553,9 +538,6 @@ fn preset_options(preset: strategies::Preset) -> Pg2SqliteOptions {
 
 #[test]
 fn every_strategy_example_applies_or_is_refused_as_stated() {
-    // SQLiteGIS registers process-wide, so later connections get `ST_*`.
-    #[cfg(feature = "sqlitegis")]
-    let _gis_connection = helpers::sqlitegis::sqlitegis_connection();
     for strategy in strategies::STRATEGIES {
         let translated = Pg2Sqlite::default()
             .sql(&declaring_role(strategy.sql))

@@ -254,18 +254,12 @@ fn blob_passes_through() {
     parse_sqlite(&output);
 }
 
-/// Execute each statement emitted by the `translate` helper against a fresh
-/// in-memory SQLite connection.
-///
-/// The `translate` helper joins multiple statements with `\n` (no `;`), so
-/// each line runs on its own. sqlite-vec is registered as an auto extension
-/// so tests that translate vector types can execute the resulting vec0 DDL,
-/// and the connection carries the `jsonb` function and collation.
+/// Executes emitted statements with sqlite-vec and the shared helper functions.
 fn parse_sqlite(sql: &str) {
     use diesel::RunQueryDsl;
 
-    helpers::register_sqlite_vec_once();
     let mut connection = helpers::establish_connection();
+    helpers::load_sqlite_vec(&mut connection);
     for stmt in sql.lines().filter(|l| !l.trim().is_empty()) {
         // The statement is translator output, a runtime string.
         diesel::sql_query(stmt)

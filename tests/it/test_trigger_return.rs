@@ -6,8 +6,8 @@
 //! vetoing negatives: rows 1 and 3 survive. SQLite's equivalent is
 //! `SELECT RAISE(IGNORE)`, measured to keep the same two rows.
 
+use diesel::{Connection as _, SqliteConnection as Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 
 fn applied(body: &str) -> Result<Connection, String> {
     let statements = Pg2Sqlite::default()
@@ -25,53 +25,63 @@ fn applied(body: &str) -> Result<Connection, String> {
         .map(pg2sqlite::script::Script::into_vec)
         .map_err(|error| error.to_string())?;
 
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .map_err(|error| format!("{error}\n{statement}"))?;
     }
     Ok(connection)
 }
 
-fn surviving_ids(connection: &Connection) -> Vec<i64> {
-    let mut prepared = connection.prepare("SELECT id FROM t ORDER BY id").expect("prepare");
-    prepared
-        .query_map([], |row| row.get(0))
+fn surviving_ids(connection: &mut Connection) -> Vec<i64> {
+    crate::helpers::raw_query::query(connection, "SELECT id FROM t ORDER BY id", [])
         .expect("query")
-        .collect::<Result<Vec<i64>, _>>()
-        .expect("rows")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
 }
 
 /// The item's case: the veto has to survive translation.
 #[test]
 fn return_null_vetoes_the_row() {
-    let connection = applied(
+    let mut connection = applied(
         "IF NEW.val < 0 THEN RETURN NULL; END IF;
          RETURN NEW;",
     )
     .expect("the trigger should translate and apply");
     for (id, val) in [(1, 5), (2, -1), (3, 7)] {
-        connection.execute("INSERT INTO t VALUES (?1, ?2)", [id, val]).expect("insert");
+        crate::helpers::raw_query::execute(
+            &mut connection,
+            "INSERT INTO t VALUES (?1, ?2)",
+            crate::params![id, val],
+        )
+        .expect("insert");
     }
-    assert_eq!(surviving_ids(&connection), vec![1, 3], "the negative row must be vetoed");
+    assert_eq!(surviving_ids(&mut connection), vec![1, 3], "the negative row must be vetoed");
 }
 
 /// A trailing `RETURN NEW` allows the row, which is what makes the veto
 /// meaningful rather than a trigger that rejects everything.
 #[test]
 fn return_new_allows_every_row() {
-    let connection = applied("RETURN NEW;").expect("the trigger should translate and apply");
+    let mut connection = applied("RETURN NEW;").expect("the trigger should translate and apply");
     for (id, val) in [(1, 5), (2, -1)] {
-        connection.execute("INSERT INTO t VALUES (?1, ?2)", [id, val]).expect("insert");
+        crate::helpers::raw_query::execute(
+            &mut connection,
+            "INSERT INTO t VALUES (?1, ?2)",
+            crate::params![id, val],
+        )
+        .expect("insert");
     }
-    assert_eq!(surviving_ids(&connection), vec![1, 2]);
+    assert_eq!(surviving_ids(&mut connection), vec![1, 2]);
 }
 
 /// A `RETURN` with no mapping is refused rather than dropped, since dropping it
 /// is what made the veto disappear.
 #[test]
 fn an_unmappable_return_is_refused() {
-    let error = applied("RETURN QUERY SELECT 1;").expect_err("RETURN QUERY has no SQLite form");
+    let error = applied("RETURN QUERY SELECT 1;").err().expect("RETURN QUERY has no SQLite form");
     assert!(error.to_uppercase().contains("RETURN"), "the error must name it, got: {error}");
 }

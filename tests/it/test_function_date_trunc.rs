@@ -1,6 +1,6 @@
 //! Tests for `date_trunc` translation to SQLite `strftime`.
 
-use diesel::RunQueryDsl;
+use diesel::{Connection, RunQueryDsl, connection::SimpleConnection};
 use helpers::translate_sql;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
@@ -188,16 +188,16 @@ fn a_window_aggregate_over_partition_still_translates() {
     let lower = sql.to_lowercase();
     assert!(lower.contains("over (partition by"), "OVER PARTITION BY should survive: {sql}");
     assert!(lower.contains("user_id"), "partition column should survive: {sql}");
-    // translate_sql joins statements with '\n'; extract just the SELECT for
-    // prepare.
+    // Extract the query from the emitted script.
     let select = sql.split('\n').find(|s| !s.trim().starts_with("PRAGMA")).unwrap();
     {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
+        let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
             "CREATE TABLE events (id INT PRIMARY KEY, user_id INT, created_at TEXT);",
         )
         .unwrap();
-        conn.prepare(select).expect("COUNT OVER must prepare in SQLite");
+        crate::helpers::raw_query::query(&mut conn, select, [])
+            .expect("COUNT OVER must run in SQLite");
     }
 }
 

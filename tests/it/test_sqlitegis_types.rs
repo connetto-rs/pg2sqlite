@@ -3,6 +3,7 @@
 //! at runtime, and the new `sqlitegis_enabled` option plumbs through
 //! `Pg2SqliteOptions` for use by later steps.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::{pg2sqlite::Pg2Sqlite, prelude::Pg2SqliteOptions};
 
 #[test]
@@ -18,9 +19,9 @@ fn geometry_column_translates_to_blob() {
         joined.to_ascii_uppercase().contains("BLOB"),
         "expected BLOB for geometry column, got: {joined}"
     );
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     for stmt in &sqlite {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("emitted DDL must run in SQLite: {e}\n{stmt}"));
     }
 }
@@ -38,9 +39,9 @@ fn geography_column_translates_to_blob() {
         joined.to_ascii_uppercase().contains("BLOB"),
         "expected BLOB for geography column, got: {joined}"
     );
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     for stmt in &sqlite {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("emitted DDL must run in SQLite: {e}\n{stmt}"));
     }
 }

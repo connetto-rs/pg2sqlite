@@ -20,8 +20,8 @@
 //! the ASCII letters only, so it would introduce a non-ASCII divergence rather
 //! than remove one. There is a test for that too.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 use sql_traits::structs::ParserDB;
 
 const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);";
@@ -41,11 +41,13 @@ fn reverse(sqlite: &str) -> String {
 
 /// Answers one boolean expression on a fresh SQLite connection.
 fn sqlite_says(pragma: Option<&str>, expression: &str) -> i64 {
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     if let Some(pragma) = pragma {
-        connection.execute_batch(pragma).expect("pragma");
+        connection.batch_execute(pragma).expect("pragma");
     }
-    connection.query_row(&format!("SELECT {expression}"), [], |row| row.get(0)).expect("expression")
+    crate::helpers::raw_query::query_value(&mut connection, &format!("SELECT {expression}"), [])
+        .expect("expression")
 }
 
 /// Without the pragma the two engines disagree, which is why the contract

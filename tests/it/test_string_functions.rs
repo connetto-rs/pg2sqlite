@@ -1,6 +1,6 @@
 //! Tests for PostgreSQL string function translations.
 
-use diesel::prelude::*;
+use diesel::{connection::SimpleConnection, prelude::*};
 use helpers::translate_pg;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
@@ -98,11 +98,11 @@ fn test_strpos_translation() {
         !select_stmt.to_lowercase().contains("strpos"),
         "strpos should not appear in output, got: {select_stmt}"
     );
-    // Translated SQL is dynamically generated; rusqlite execute_batch proves
-    // SQLite accepts it.
-    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+    // Execute the emitted SQL on a bare connection.
+    let mut conn =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for stmt in &translated {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("SQLite rejected emitted SQL: {e}\n{stmt}"));
     }
 }
@@ -170,11 +170,11 @@ fn test_chr_translation() {
         !select_stmt.to_lowercase().contains("chr("),
         "chr should not appear in output, got: {select_stmt}"
     );
-    // Translated SQL is dynamically generated; rusqlite execute_batch proves
-    // SQLite accepts it.
-    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+    // Execute the emitted SQL on a bare connection.
+    let mut conn =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for stmt in &translated {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("SQLite rejected emitted SQL: {e}\n{stmt}"));
     }
 }
@@ -240,11 +240,11 @@ fn test_concat_ws_translation() {
         !select_stmt.to_uppercase().contains("CONCAT_WS"),
         "CONCAT_WS should not appear in output, got: {select_stmt}"
     );
-    // Translated SQL is dynamically generated; rusqlite execute_batch proves
-    // SQLite accepts it.
-    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+    // Execute the emitted SQL on a bare connection.
+    let mut conn =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for stmt in &translated {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("SQLite rejected emitted SQL: {e}\n{stmt}"));
     }
 }
