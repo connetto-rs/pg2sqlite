@@ -109,16 +109,10 @@ fn test_vec0_rls_triggers_reference_backing_table() -> Result<(), Box<dyn std::e
         "DELETE trigger should be ON embeddings_rls (backing table), got: {delete_trigger}"
     );
 
-    // Executes the translated DDL without sqlite-vec, so the vec0 virtual
-    // tables are skipped.
-    {
-        let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
-        for s in &translated_sql {
-            if s.contains("USING vec0") {
-                continue;
-            }
-            conn.batch_execute(&format!("{s};")).expect("translated SQL must execute in SQLite");
-        }
+    helpers::register_sqlite_vec();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
+    for s in &translated_sql {
+        conn.batch_execute(&format!("{s};")).expect("translated SQL must execute in SQLite");
     }
     Ok(())
 }
@@ -126,8 +120,8 @@ fn test_vec0_rls_triggers_reference_backing_table() -> Result<(), Box<dyn std::e
 /// Verifies `vec0` synchronization through an RLS view.
 #[test]
 fn test_vec0_sync_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
+    helpers::register_sqlite_vec();
     let mut conn = establish_connection();
-    helpers::load_sqlite_vec(&mut conn);
     let fixture = include_str!("../fixtures/vector_rls.sql");
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit".to_string());
     let translated = Pg2Sqlite::default().sql(fixture)?.translate(&options)?.into_vec();
@@ -195,17 +189,10 @@ fn test_role_filtered_vector_translation_keeps_vec0_artifacts()
         "Role-filtered translation should emit vec0 triggers on backing table, got:\n{output}"
     );
 
-    // Executes the translated DDL without sqlite-vec, so the vec0 virtual
-    // tables are skipped.
-    {
-        let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
-        for stmt in &translated {
-            let s = stmt.to_string();
-            if s.contains("USING vec0") {
-                continue;
-            }
-            conn.batch_execute(&format!("{s};")).expect("translated SQL must execute in SQLite");
-        }
+    helpers::register_sqlite_vec();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
+    for stmt in &translated {
+        conn.batch_execute(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
     }
     Ok(())
 }

@@ -6,8 +6,7 @@
 
 use helpers::translate_default_or_err as translate_err;
 
-use super::support;
-use crate::helpers;
+use crate::{helpers, support};
 
 #[test]
 fn vector_with_table_level_pk() {

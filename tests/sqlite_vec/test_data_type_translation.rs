@@ -258,8 +258,8 @@ fn blob_passes_through() {
 fn parse_sqlite(sql: &str) {
     use diesel::RunQueryDsl;
 
+    helpers::register_sqlite_vec();
     let mut connection = helpers::establish_connection();
-    helpers::load_sqlite_vec(&mut connection);
     for stmt in sql.lines().filter(|l| !l.trim().is_empty()) {
         // The statement is translator output, a runtime string.
         diesel::sql_query(stmt)

@@ -13,12 +13,17 @@ pub mod statistical_aggregates;
 pub mod translate;
 pub mod zone_functions;
 
+#[allow(dead_code, reason = "used by the sqlitegis test binary alone")]
 #[cfg(feature = "sqlitegis")]
 pub mod sqlitegis;
 
 use std::cell::RefCell;
 
-use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{
+    connection::SimpleConnection,
+    prelude::*,
+    sqlite::{BorrowedSqliteConnection, SqliteConnection, register_auto_extension},
+};
 use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
     script::{HelperFunction, Script},
@@ -459,28 +464,26 @@ type ExtensionInit = unsafe extern "C" fn(
     *const libsqlite3_sys::sqlite3_api_routines,
 ) -> std::ffi::c_int;
 
-/// Loads sqlite-vec into `connection` alone.
-///
-/// # Panics
-///
-/// Panics with SQLite's message when the extension refuses to initialise.
-pub fn load_sqlite_vec(connection: &mut SqliteConnection) {
+/// Initialises sqlite-vec on a connection SQLite is opening.
+fn sqlite_vec_extension(connection: &mut BorrowedSqliteConnection) -> QueryResult<()> {
     // SAFETY: `sqlite3_vec_init` is defined in sqlite-vec.c as
     // `int sqlite3_vec_init(sqlite3*, char**, const sqlite3_api_routines*)`,
     // so the pointer has exactly the `ExtensionInit` ABI and arity.
     let init =
         unsafe { std::mem::transmute::<*const (), ExtensionInit>(sqlite3_vec_init as *const ()) };
     let mut message: *mut std::ffi::c_char = std::ptr::null_mut();
-    // SAFETY: `db` is the open handle diesel owns for the whole closure and
-    // no diesel statement runs on it meanwhile. `message` is a live, writable
-    // slot sqlite-vec may set to a `sqlite3_malloc` string. A null `pApi` is
-    // valid because sqlite-vec is compiled with `SQLITE_CORE` and calls the
-    // linked SQLite directly.
+    // SAFETY: nothing here moves or replaces the borrowed connection. `db` is
+    // the handle SQLite is opening, and no diesel statement runs on it
+    // meanwhile. `message` is a live, writable slot sqlite-vec may set to a
+    // `sqlite3_malloc` string. A null `pApi` is valid because sqlite-vec is
+    // compiled with `SQLITE_CORE` and calls the linked SQLite directly.
     let code = unsafe {
-        connection.with_raw_connection(|db| init(db, &raw mut message, std::ptr::null()))
+        connection
+            .inner_mut()
+            .with_raw_connection(|db| init(db, &raw mut message, std::ptr::null()))
     };
     if code == libsqlite3_sys::SQLITE_OK {
-        return;
+        return Ok(());
     }
     let text = if message.is_null() {
         String::new()
@@ -493,19 +496,34 @@ pub fn load_sqlite_vec(connection: &mut SqliteConnection) {
         unsafe { libsqlite3_sys::sqlite3_free(message.cast()) };
         text
     };
-    panic!("sqlite-vec failed to load (code {code}): {text}");
+    Err(diesel::result::Error::DatabaseError(
+        diesel::result::DatabaseErrorKind::Unknown,
+        Box::new(format!("sqlite-vec failed to load (code {code}): {text}")),
+    ))
+}
+
+/// Registers sqlite-vec as an auto-extension, so every connection the process
+/// opens afterwards carries it.
+///
+/// # Panics
+///
+/// Panics when SQLite refuses the registration.
+#[allow(dead_code, reason = "used by the sqlite_vec and playground test binaries alone")]
+pub fn register_sqlite_vec() {
+    register_auto_extension(sqlite_vec_extension).expect("register sqlite-vec");
 }
 
 /// Encodes an `f32` as little-endian IEEE 754 binary16.
+#[allow(dead_code, reason = "used by the sqlite_vec test binary alone")]
 pub fn f32_to_f16_le(value: f32) -> [u8; 2] {
     half::f16::from_f32(value).to_le_bytes()
 }
 
-/// Opens an in-memory connection carrying sqlite-vec and nothing else.
+/// Opens an in-memory connection with sqlite-vec registered.
+#[allow(dead_code, reason = "used by the sqlite_vec test binary alone")]
 pub fn vec_connection() -> SqliteConnection {
-    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
-    load_sqlite_vec(&mut connection);
-    connection
+    register_sqlite_vec();
+    SqliteConnection::establish(":memory:").expect("in-memory SQLite")
 }
 
 // ── Shared translation helpers ─────────────────────────────────────────────
@@ -530,6 +548,7 @@ pub fn translate_default_joined(pg: &str) -> Result<String, String> {
 /// Translates `pg` with default options and returns the emitted statements
 /// joined with newlines, or the translation error message when translation
 /// is refused.
+#[allow(dead_code, reason = "used by the sqlite_vec test binary alone")]
 pub fn translate_default_or_err(pg: &str) -> String {
     match Pg2Sqlite::default()
         .sql(pg)

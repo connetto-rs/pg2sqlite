@@ -1011,8 +1011,8 @@ fn execute_emitted(sql: &str) {
 
 fn execute_emitted_with_options(sql: &str, options: &Pg2SqliteOptions) {
     let script = helpers::translate_script(sql, options).expect("translation should succeed");
+    helpers::register_sqlite_vec();
     let mut connection = helpers::establish_connection();
-    helpers::load_sqlite_vec(&mut connection);
     script.register_functions(&mut connection).expect("register helper functions");
     for statement in script.iter() {
         connection

@@ -163,6 +163,28 @@ path = "tests/it/main.rs"
 name = "test_postgres_harness_lifecycle"
 path = "tests/test_postgres_harness_lifecycle.rs"
 
+# Separate because sqlite-vec is registered with diesel's
+# `register_auto_extension`, which loads it into every later connection in the
+# process.
+[[test]]
+name = "sqlite_vec"
+path = "tests/sqlite_vec/main.rs"
+
+# Separate because SQLiteGIS is registered with diesel's
+# `register_auto_extension`, which loads it into every later connection in the
+# process.
+[[test]]
+name = "sqlitegis"
+path = "tests/sqlitegis/main.rs"
+required-features = ["sqlitegis"]
+
+# Separate because it registers both sqlite-vec and, with the `sqlitegis`
+# feature, SQLiteGIS as auto-extensions, so it shares a process with neither
+# group above.
+[[test]]
+name = "test_playground_sample_queries"
+path = "tests/test_playground_sample_queries.rs"
+
 [[bench]]
 name = "translation"
 harness = false

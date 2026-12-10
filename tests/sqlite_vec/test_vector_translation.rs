@@ -16,8 +16,7 @@
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use super::support;
-use crate::helpers;
+use crate::{helpers, support};
 
 #[test]
 fn test_vector_type_to_blob() -> Result<(), Box<dyn std::error::Error>> {

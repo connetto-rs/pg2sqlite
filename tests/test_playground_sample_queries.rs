@@ -26,28 +26,35 @@
 //! `sqlitegis` cargo feature: without it we exercise translation only
 //! (and assert that translation itself does not crash), since the
 //! `ST_*` functions are not registered on the native test connection.
-//! With `--features sqlitegis`, the connection also loads `SQLiteGIS`.
+//! With `--features sqlitegis`, SQLiteGIS is registered as an auto-extension
+//! too.
 
 #![allow(clippy::too_many_lines)]
 
+#[expect(dead_code, reason = "this binary uses part of the shared helpers")]
+mod helpers;
+
+#[path = "../examples/web-playground/src/request.rs"]
+mod request;
+#[path = "../examples/web-playground/src/sample_sql.rs"]
+mod sample_sql;
+#[expect(dead_code, reason = "this binary reads the examples, not their page text")]
+#[path = "../examples/web-playground/src/strategies.rs"]
+mod strategies;
+
 use diesel::{Connection as _, connection::SimpleConnection as _};
+use helpers::deployment::caller;
 use pg2sqlite::prelude::{
     ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
+use request::declaring_role;
+use sample_sql::{
+    CONSTRAINTS_SQL as CONSTRAINTS_SCHEMA, FTS5_SQL as FTS5_SCHEMA,
+    PGVECTOR_SQL as PGVECTOR_SCHEMA, POSTGIS_SQL as POSTGIS_SCHEMA, RLS_SQL as RLS_SCHEMA,
+    SIMPLE_SQL as SIMPLE_SCHEMA,
+};
 use sql_traits::structs::{Deployment, SessionSetting};
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-
-use crate::{
-    helpers::{self, deployment::caller},
-    request,
-    request::declaring_role,
-    sample_sql::{
-        CONSTRAINTS_SQL as CONSTRAINTS_SCHEMA, FTS5_SQL as FTS5_SCHEMA,
-        PGVECTOR_SQL as PGVECTOR_SCHEMA, POSTGIS_SQL as POSTGIS_SCHEMA, RLS_SQL as RLS_SCHEMA,
-        SIMPLE_SQL as SIMPLE_SCHEMA,
-    },
-    strategies,
-};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dialect {
@@ -73,12 +80,10 @@ struct CannedQuery {
 }
 
 fn open_connection() -> diesel::SqliteConnection {
-    let mut connection =
-        diesel::SqliteConnection::establish(":memory:").expect("open in-memory sqlite");
-    helpers::load_sqlite_vec(&mut connection);
+    helpers::register_sqlite_vec();
     #[cfg(feature = "sqlitegis")]
-    helpers::sqlitegis::load_sqlitegis(&mut connection);
-    connection
+    helpers::sqlitegis::register_sqlitegis();
+    diesel::SqliteConnection::establish(":memory:").expect("open in-memory sqlite")
 }
 
 fn register_current_app_user(connection: &mut diesel::SqliteConnection) {

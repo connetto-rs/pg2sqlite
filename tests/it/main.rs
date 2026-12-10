@@ -5,17 +5,10 @@
 #[path = "../helpers/mod.rs"]
 mod helpers;
 
-#[path = "../../examples/web-playground/src/request.rs"]
-mod request;
+#[expect(dead_code, reason = "`it` uses only `RLS_SQL` from the shared samples")]
 #[path = "../../examples/web-playground/src/sample_sql.rs"]
 mod sample_sql;
-#[expect(dead_code, reason = "`it` reads the examples, not their page text")]
-#[path = "../../examples/web-playground/src/strategies.rs"]
-mod strategies;
 
-mod sqlite_vec;
-#[cfg(feature = "sqlitegis")]
-mod sqlitegis;
 mod support;
 mod test_advisory_xact_lock;
 mod test_aggregate_ordered_set;
@@ -219,7 +212,6 @@ mod test_pk_not_null;
 mod test_placeholder_roundtrip;
 mod test_placement_scope;
 mod test_plain_view_writes;
-mod test_playground_sample_queries;
 mod test_plpgsql;
 mod test_plpgsql_completeness;
 mod test_plpgsql_cte_injection;
@@ -416,7 +408,6 @@ mod test_uuid_translation;
 mod test_uuid_version;
 mod test_value_fidelity_coverage;
 mod test_vector_dimensionless;
-mod test_vector_rls;
 mod test_view_output_names;
 mod test_view_tables;
 mod test_view_triggers;
