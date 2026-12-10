@@ -29,7 +29,8 @@ impl<S: core::fmt::Display> HelperFunction<S> {
     ///
     /// # Errors
     ///
-    /// The error SQLite answers when it refuses the registration.
+    /// The refusal when the function cannot be declared, such as a parameter
+    /// named like a column under SQLite's case-insensitive comparison.
     pub fn register(
         &self,
         connection: &mut diesel::sqlite::SqliteConnection,

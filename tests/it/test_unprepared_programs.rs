@@ -516,6 +516,21 @@ DROP TABLE gone;",
     assert!(error.to_string().contains("no such table: gone"), "{error}");
 }
 
+/// A helper whose parameter repeats a column name in another case is refused.
+#[test]
+fn a_helper_function_whose_parameter_repeats_a_column_is_refused() {
+    let function = HelperFunction {
+        name: "echo".to_owned(),
+        parameters: vec!["Value".to_owned()],
+        columns: vec!["value".to_owned()],
+        body: "SELECT ?1",
+    };
+    let error = function
+        .register(&mut helpers::establish_connection())
+        .expect_err("SQLite compares column names case-insensitively");
+    assert!(error.to_string().contains("duplicate column"), "{error}");
+}
+
 #[test]
 fn a_deep_helper_chain_translates_on_a_default_thread() {
     assert_translates(&walk_chain(7, 1));
