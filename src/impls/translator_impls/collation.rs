@@ -56,11 +56,10 @@ struct Carried {
     collation: Result<ColumnCollation<'static>, Error>,
 }
 
-/// The type and collation of the column or parameter `reference` names. A
-/// parameter of unknown type, a column whose definition the scope cannot
-/// inspect, such as one of a table the translation never saw, and a name the
-/// scope declines by rule, such as `rowid`, have the database default
-/// collation.
+/// The type and collation of the column `reference` names. A parameter, a
+/// column whose definition the scope cannot inspect, such as one of a table
+/// the translation never saw, and a name the scope declines by rule, such as
+/// `rowid`, have the database default collation.
 fn resolved_reference(
     reference: &Expr,
     schema: &ParserDB,
@@ -72,13 +71,8 @@ fn resolved_reference(
             collation: ColumnCollation::DatabaseDefault,
         }
     };
-    if let Expr::Value(value) = reference {
-        return Ok(options.parameter_type(&value.value).map_or_else(default, |data_type| {
-            ResolvedReference {
-                data_type: Cow::Owned(data_type.clone()),
-                collation: ColumnCollation::DatabaseDefault,
-            }
-        }));
+    if matches!(reference, Expr::Value(_)) {
+        return Ok(default());
     }
     let carried = inspect_combined_in_scope(
         reference,

@@ -169,8 +169,9 @@ fn another_collation_stays_refused_with_fold_functions() {
 }
 
 /// PostgreSQL 18.7 raises "could not determine which collation to use" for
-/// `ILIKE` and `lower()` over two different implicit collations, so the
-/// translation refuses rather than picking a fold.
+/// `ILIKE` and `lower()` over two different implicit collations, and
+/// "collation mismatch between implicit collations" for a `UNION` of them,
+/// so the translation refuses rather than picking a fold.
 #[test]
 fn two_implicit_collations_are_refused() {
     let schema = Pg2Sqlite::default()
@@ -179,7 +180,11 @@ fn two_implicit_collations_are_refused() {
         .build_schema()
         .expect("build the schema");
     let options = case_fold_functions::with_functions(Pg2SqliteOptions::default());
-    for pg in ["SELECT a ILIKE u FROM t;", "SELECT lower(a || u) FROM t;"] {
+    for pg in [
+        "SELECT a ILIKE u FROM t;",
+        "SELECT lower(a || u) FROM t;",
+        "SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t UNION SELECT u FROM t) s;",
+    ] {
         let message = Pg2Sqlite::default()
             .sql(pg)
             .expect("parse the query")
