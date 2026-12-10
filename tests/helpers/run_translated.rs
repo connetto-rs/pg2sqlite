@@ -46,18 +46,32 @@ pub fn run_translated_bound_with(
     options: &Pg2SqliteOptions,
     params: &[&str],
 ) -> Vec<Option<String>> {
+    run_translated_on(&mut super::establish_connection(), pg, options, params)
+}
+
+/// [`run_translated_bound_with`] on `connection`, which carries the caller's
+/// own registrations.
+///
+/// # Panics
+///
+/// As [`run_translated_bound_with`].
+pub fn run_translated_on(
+    connection: &mut SqliteConnection,
+    pg: &str,
+    options: &Pg2SqliteOptions,
+    params: &[&str],
+) -> Vec<Option<String>> {
     let script =
         Pg2Sqlite::default().sql(pg).expect("parse").translate_to_sql(options).expect("translate");
-    let mut connection = super::establish_connection();
     script
-        .register_functions(&mut connection)
+        .register_functions(connection)
         .unwrap_or_else(|error| panic!("SQLite must register the helper functions: {error}"));
     let mut statements = script.into_vec();
     let probe = statements.pop().expect("script should emit at least one statement");
 
     for statement in &statements {
         diesel::sql_query(statement)
-            .execute(&mut connection)
+            .execute(connection)
             .unwrap_or_else(|error| panic!("emitted setup failed: {error}\n{statement}"));
     }
 
@@ -66,7 +80,7 @@ pub fn run_translated_bound_with(
         query = query.bind::<Text, _>(*parameter);
     }
     query
-        .load::<DynamicRow<NamedField<TextCell>>>(&mut connection)
+        .load::<DynamicRow<NamedField<TextCell>>>(connection)
         .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"))
         .into_iter()
         .map(first_column_text)

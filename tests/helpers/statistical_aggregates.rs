@@ -1,46 +1,51 @@
-//! Registers the nine PostgreSQL statistical aggregates on a `rusqlite`
-//! connection, which SQLite does not provide.
-//! The translator refuses these names unless the caller declares them, so a
-//! test that wants a number out of one has to supply the implementation. The
-//! same list is what `with_user_defined_functions` is handed, which keeps the
-//! declaration and the registration from drifting apart.
+//! Registers the nine PostgreSQL statistical aggregates, which SQLite lacks,
+//! as window functions on a diesel connection.
 //!
-//! Each accumulator keeps the values it was given and computes the answer in
-//! two passes over them. That is exact rather than merely stable, it makes
-//! `inverse` a removal instead of an algebraic undo, and the cost of holding a
-//! test group in memory is irrelevant here. A caller writing this for
-//! production would use Welford's method instead and give up the exactness.
-//!
-//! Registration goes through `create_window_function`, so the same
-//! registration answers both a plain aggregate call and one carrying `OVER`.
+//! Each accumulator holds its values and answers in two passes over them, so
+//! the answer is exact and `inverse` removes a value instead of undoing it.
 
-// A group's row count crosses into `f64` to be divided by, which is what
-// every one of these aggregates is defined as.
+// A group's row count crosses into `f64` to be divided by.
 #![allow(clippy::cast_precision_loss)]
 
-use rusqlite::{
-    Connection, Result,
-    functions::{Aggregate, Context, FunctionFlags, WindowAggregate},
+use core::marker::PhantomData;
+
+use diesel::{
+    QueryResult, declare_sql_function,
+    sql_types::{Double, Nullable},
+    sqlite::{SqliteAggregateFunction, SqliteConnection, SqliteWindowFunction},
 };
 
-/// What each name is registered as. One table so the list a caller declares
-/// and the implementations a connection carries cannot drift apart.
-const UNIVARIATE: &[(&str, Univariate)] = &[
-    ("var_pop", Univariate::VarPop),
-    ("var_samp", Univariate::VarSamp),
-    ("variance", Univariate::VarSamp),
-    ("stddev_pop", Univariate::StddevPop),
-    ("stddev", Univariate::StddevSamp),
-    ("stddev_samp", Univariate::StddevSamp),
-];
+#[declare_sql_function]
+extern "SQL" {
+    #[aggregate]
+    #[window]
+    fn var_pop(x: Nullable<Double>) -> Nullable<Double>;
+    #[aggregate]
+    #[window]
+    fn var_samp(x: Nullable<Double>) -> Nullable<Double>;
+    #[aggregate]
+    #[window]
+    fn variance(x: Nullable<Double>) -> Nullable<Double>;
+    #[aggregate]
+    #[window]
+    fn stddev_pop(x: Nullable<Double>) -> Nullable<Double>;
+    #[aggregate]
+    #[window]
+    fn stddev(x: Nullable<Double>) -> Nullable<Double>;
+    #[aggregate]
+    #[window]
+    fn stddev_samp(x: Nullable<Double>) -> Nullable<Double>;
+    #[aggregate]
+    #[window]
+    fn covar_pop(y: Nullable<Double>, x: Nullable<Double>) -> Nullable<Double>;
+    #[aggregate]
+    #[window]
+    fn covar_samp(y: Nullable<Double>, x: Nullable<Double>) -> Nullable<Double>;
+    #[aggregate]
+    #[window]
+    fn corr(y: Nullable<Double>, x: Nullable<Double>) -> Nullable<Double>;
+}
 
-const BIVARIATE: &[(&str, Bivariate)] = &[
-    ("covar_pop", Bivariate::CovarPop),
-    ("covar_samp", Bivariate::CovarSamp),
-    ("corr", Bivariate::Corr),
-];
-
-/// Every aggregate this module registers, in the spelling the translator sees.
 pub const STATISTICAL_AGGREGATES: &[&str] = &[
     "var_pop",
     "var_samp",
@@ -53,179 +58,183 @@ pub const STATISTICAL_AGGREGATES: &[&str] = &[
     "corr",
 ];
 
-/// Registers all nine on `connection`.
+/// Registers every name in [`STATISTICAL_AGGREGATES`] on `connection`.
 ///
 /// # Errors
 ///
-/// Propagates a `rusqlite` registration failure.
-pub fn register_statistical_aggregates(connection: &Connection) -> Result<()> {
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
-    for (name, kind) in UNIVARIATE {
-        connection.create_window_function(*name, 1, flags, *kind)?;
-    }
-    for (name, kind) in BIVARIATE {
-        connection.create_window_function(*name, 2, flags, *kind)?;
-    }
-    Ok(())
+/// Propagates a diesel registration failure.
+pub fn register_statistical_aggregates(connection: &mut SqliteConnection) -> QueryResult<()> {
+    var_pop_utils::register_impl::<Samples<VarPop, f64>, _>(connection)?;
+    var_samp_utils::register_impl::<Samples<VarSamp, f64>, _>(connection)?;
+    variance_utils::register_impl::<Samples<VarSamp, f64>, _>(connection)?;
+    stddev_pop_utils::register_impl::<Samples<StddevPop, f64>, _>(connection)?;
+    stddev_utils::register_impl::<Samples<StddevSamp, f64>, _>(connection)?;
+    stddev_samp_utils::register_impl::<Samples<StddevSamp, f64>, _>(connection)?;
+    covar_pop_utils::register_impl::<Samples<CovarPop, (f64, f64)>, _, _>(connection)?;
+    covar_samp_utils::register_impl::<Samples<CovarSamp, (f64, f64)>, _, _>(connection)?;
+    corr_utils::register_impl::<Samples<Corr, (f64, f64)>, _, _>(connection)
 }
 
-/// The names `register_statistical_aggregates` registers, in order.
-pub fn registered_names() -> Vec<&'static str> {
-    UNIVARIATE
-        .iter()
-        .map(|(name, _)| *name)
-        .chain(BIVARIATE.iter().map(|(name, _)| *name))
-        .collect()
+/// One row's contribution, present only when every argument is non-NULL.
+trait Sample: Copy + Send + core::panic::UnwindSafe + 'static {
+    type Args;
+
+    fn complete(args: Self::Args) -> Option<Self>;
+
+    /// Bit identity, so `inverse` removes exactly the value a step put in.
+    fn same(self, other: Self) -> bool;
 }
 
-/// Mean and sum of squared deviations, or `None` when there is nothing to
-/// average.
-fn moments(values: &[f64]) -> Option<(f64, f64)> {
+impl Sample for f64 {
+    type Args = Option<f64>;
+
+    fn complete(args: Self::Args) -> Option<Self> {
+        args
+    }
+
+    fn same(self, other: Self) -> bool {
+        self.to_bits() == other.to_bits()
+    }
+}
+
+impl Sample for (f64, f64) {
+    type Args = (Option<f64>, Option<f64>);
+
+    fn complete((y, x): Self::Args) -> Option<Self> {
+        Some((y?, x?))
+    }
+
+    fn same(self, other: Self) -> bool {
+        self.0.same(other.0) && self.1.same(other.1)
+    }
+}
+
+trait Statistic<T>: Send + core::panic::UnwindSafe + 'static {
+    fn answer(samples: &[T]) -> Option<f64>;
+}
+
+/// The held samples of one group or frame, answered by `S`.
+struct Samples<S, T> {
+    held: Vec<T>,
+    statistic: PhantomData<S>,
+}
+
+impl<S, T> Default for Samples<S, T> {
+    fn default() -> Self {
+        Self { held: Vec::new(), statistic: PhantomData }
+    }
+}
+
+impl<S: Statistic<T>, T: Sample> SqliteAggregateFunction<T::Args> for Samples<S, T> {
+    type Output = Option<f64>;
+
+    fn step(&mut self, args: T::Args) {
+        self.held.extend(T::complete(args));
+    }
+
+    fn finalize(aggregator: Option<Self>) -> Self::Output {
+        aggregator.and_then(|samples| S::answer(&samples.held))
+    }
+}
+
+impl<S: Statistic<T>, T: Sample> SqliteWindowFunction<T::Args> for Samples<S, T> {
+    fn value(aggregator: Option<&Self>) -> Self::Output {
+        aggregator.and_then(|samples| S::answer(&samples.held))
+    }
+
+    fn inverse(&mut self, args: T::Args) {
+        if let Some(sample) = T::complete(args)
+            && let Some(position) = self.held.iter().position(|held| held.same(sample))
+        {
+            self.held.remove(position);
+        }
+    }
+}
+
+/// Row count and sum of squared deviations, or `None` over no rows.
+fn deviations(values: &[f64]) -> Option<(f64, f64)> {
     if values.is_empty() {
         return None;
     }
     let count = values.len() as f64;
     let mean = values.iter().sum::<f64>() / count;
-    Some((mean, values.iter().map(|value| (value - mean) * (value - mean)).sum()))
+    Some((count, values.iter().map(|value| (value - mean) * (value - mean)).sum()))
 }
 
-/// Whether two values are the same one, bit for bit.
-///
-/// A window's inverse step removes a value that a step put in, so the match
-/// wanted here is identity rather than nearness, and comparing the bits says
-/// that without inviting a tolerance that would remove the wrong row.
-fn same_value(left: f64, right: f64) -> bool {
-    left.to_bits() == right.to_bits()
-}
+struct VarPop;
+struct VarSamp;
+struct StddevPop;
+struct StddevSamp;
 
-/// The four aggregates over one column.
-#[derive(Clone, Copy)]
-enum Univariate {
-    VarPop,
-    VarSamp,
-    StddevPop,
-    StddevSamp,
-}
-
-impl Univariate {
-    /// PostgreSQL takes the population forms over one row and the sample forms
-    /// over two, and answers NULL below that.
-    fn answer(self, values: &[f64]) -> Option<f64> {
-        let (_, deviations) = moments(values)?;
-        let count = values.len() as f64;
-        match self {
-            Self::VarPop => Some(deviations / count),
-            Self::StddevPop => Some((deviations / count).sqrt()),
-            Self::VarSamp if values.len() >= 2 => Some(deviations / (count - 1.0)),
-            Self::StddevSamp if values.len() >= 2 => Some((deviations / (count - 1.0)).sqrt()),
-            Self::VarSamp | Self::StddevSamp => None,
-        }
+impl Statistic<f64> for VarPop {
+    fn answer(values: &[f64]) -> Option<f64> {
+        deviations(values).map(|(count, squares)| squares / count)
     }
 }
 
-impl Aggregate<Vec<f64>, Option<f64>> for Univariate {
-    fn init(&self, _: &mut Context<'_>) -> Result<Vec<f64>> {
-        Ok(Vec::new())
-    }
-
-    fn step(&self, context: &mut Context<'_>, accumulator: &mut Vec<f64>) -> Result<()> {
-        if let Some(value) = context.get::<Option<f64>>(0)? {
-            accumulator.push(value);
-        }
-        Ok(())
-    }
-
-    fn finalize(&self, _: &mut Context<'_>, accumulator: Option<Vec<f64>>) -> Result<Option<f64>> {
-        Ok(accumulator.and_then(|values| self.answer(&values)))
+/// PostgreSQL answers NULL for a sample statistic over fewer than two rows.
+impl Statistic<f64> for VarSamp {
+    fn answer(values: &[f64]) -> Option<f64> {
+        deviations(values)
+            .filter(|(count, _)| *count >= 2.0)
+            .map(|(count, squares)| squares / (count - 1.0))
     }
 }
 
-impl WindowAggregate<Vec<f64>, Option<f64>> for Univariate {
-    fn value(&self, accumulator: Option<&mut Vec<f64>>) -> Result<Option<f64>> {
-        Ok(accumulator.and_then(|values| self.answer(values)))
-    }
-
-    fn inverse(&self, context: &mut Context<'_>, accumulator: &mut Vec<f64>) -> Result<()> {
-        if let Some(value) = context.get::<Option<f64>>(0)?
-            && let Some(position) = accumulator.iter().position(|held| same_value(*held, value))
-        {
-            accumulator.remove(position);
-        }
-        Ok(())
+impl Statistic<f64> for StddevPop {
+    fn answer(values: &[f64]) -> Option<f64> {
+        VarPop::answer(values).map(f64::sqrt)
     }
 }
 
-/// The three aggregates over two columns, all taken over the complete pairs.
-#[derive(Clone, Copy)]
-enum Bivariate {
-    CovarPop,
-    CovarSamp,
-    Corr,
-}
-
-impl Bivariate {
-    fn answer(self, pairs: &[(f64, f64)]) -> Option<f64> {
-        if pairs.is_empty() {
-            return None;
-        }
-        let count = pairs.len() as f64;
-        let mean_x = pairs.iter().map(|(x, _)| x).sum::<f64>() / count;
-        let mean_y = pairs.iter().map(|(_, y)| y).sum::<f64>() / count;
-        let product = pairs.iter().map(|(x, y)| (x - mean_x) * (y - mean_y)).sum::<f64>();
-        match self {
-            Self::CovarPop => Some(product / count),
-            Self::CovarSamp if pairs.len() >= 2 => Some(product / (count - 1.0)),
-            Self::CovarSamp => None,
-            // PostgreSQL answers NULL rather than dividing by zero when either
-            // side does not vary, measured on 17 over two rows sharing an x.
-            Self::Corr => {
-                let spread_x = pairs.iter().map(|(x, _)| (x - mean_x) * (x - mean_x)).sum::<f64>();
-                let spread_y = pairs.iter().map(|(_, y)| (y - mean_y) * (y - mean_y)).sum::<f64>();
-                if spread_x == 0.0 || spread_y == 0.0 {
-                    None
-                } else {
-                    Some(product / (spread_x * spread_y).sqrt())
-                }
-            }
-        }
+impl Statistic<f64> for StddevSamp {
+    fn answer(values: &[f64]) -> Option<f64> {
+        VarSamp::answer(values).map(f64::sqrt)
     }
 }
 
-impl Aggregate<Vec<(f64, f64)>, Option<f64>> for Bivariate {
-    fn init(&self, _: &mut Context<'_>) -> Result<Vec<(f64, f64)>> {
-        Ok(Vec::new())
+/// Row count and the two means, or `None` over no pairs.
+fn means(pairs: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+    if pairs.is_empty() {
+        return None;
     }
+    let count = pairs.len() as f64;
+    let mean_y = pairs.iter().map(|(y, _)| y).sum::<f64>() / count;
+    let mean_x = pairs.iter().map(|(_, x)| x).sum::<f64>() / count;
+    Some((count, mean_y, mean_x))
+}
 
-    fn step(&self, context: &mut Context<'_>, accumulator: &mut Vec<(f64, f64)>) -> Result<()> {
-        if let (Some(x), Some(y)) = (context.get::<Option<f64>>(0)?, context.get::<Option<f64>>(1)?)
-        {
-            accumulator.push((x, y));
-        }
-        Ok(())
-    }
+/// Row count and the sum of co-deviations, or `None` over no pairs.
+fn co_deviations(pairs: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let (count, mean_y, mean_x) = means(pairs)?;
+    Some((count, pairs.iter().map(|(y, x)| (y - mean_y) * (x - mean_x)).sum()))
+}
 
-    fn finalize(
-        &self,
-        _: &mut Context<'_>,
-        accumulator: Option<Vec<(f64, f64)>>,
-    ) -> Result<Option<f64>> {
-        Ok(accumulator.and_then(|pairs| self.answer(&pairs)))
+struct CovarPop;
+struct CovarSamp;
+struct Corr;
+
+impl Statistic<(f64, f64)> for CovarPop {
+    fn answer(pairs: &[(f64, f64)]) -> Option<f64> {
+        co_deviations(pairs).map(|(count, products)| products / count)
     }
 }
 
-impl WindowAggregate<Vec<(f64, f64)>, Option<f64>> for Bivariate {
-    fn value(&self, accumulator: Option<&mut Vec<(f64, f64)>>) -> Result<Option<f64>> {
-        Ok(accumulator.and_then(|pairs| self.answer(pairs)))
+impl Statistic<(f64, f64)> for CovarSamp {
+    fn answer(pairs: &[(f64, f64)]) -> Option<f64> {
+        co_deviations(pairs)
+            .filter(|(count, _)| *count >= 2.0)
+            .map(|(count, products)| products / (count - 1.0))
     }
+}
 
-    fn inverse(&self, context: &mut Context<'_>, accumulator: &mut Vec<(f64, f64)>) -> Result<()> {
-        if let (Some(x), Some(y)) = (context.get::<Option<f64>>(0)?, context.get::<Option<f64>>(1)?)
-            && let Some(position) = accumulator
-                .iter()
-                .position(|(held_x, held_y)| same_value(*held_x, x) && same_value(*held_y, y))
-        {
-            accumulator.remove(position);
-        }
-        Ok(())
+/// NULL when either side does not vary, as PostgreSQL answers.
+impl Statistic<(f64, f64)> for Corr {
+    fn answer(pairs: &[(f64, f64)]) -> Option<f64> {
+        let (_, mean_y, mean_x) = means(pairs)?;
+        let (_, products) = co_deviations(pairs)?;
+        let spread_y = pairs.iter().map(|(y, _)| (y - mean_y) * (y - mean_y)).sum::<f64>();
+        let spread_x = pairs.iter().map(|(_, x)| (x - mean_x) * (x - mean_x)).sum::<f64>();
+        (spread_y != 0.0 && spread_x != 0.0).then(|| products / (spread_y * spread_x).sqrt())
     }
 }

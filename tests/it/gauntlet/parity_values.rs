@@ -17,22 +17,13 @@
 //! - UUID equality comparison: UUID on PG vs BLOB on SQLite; no shared diesel
 //!   column type for a cross-backend comparison.
 //!
-//! The statistical-aggregates test additionally opens a rusqlite Connection
-//! for aggregate registration; diesel provides no API for window-aggregate
-//! registration (create_window_function is a rusqlite API).
-//!
 //! Floating point comparisons use a relative tolerance of FLOAT_TOL (1e-9),
 //! which covers last-digit rounding ("0.6666666666666666" vs
 //! "0.6666666666666667") and the PG/SQLite text-representation difference
 //! where PG emits "1" and SQLite emits "1.0" for the same 1.0 value.
 
-// Window-aggregate registration requires a rusqlite::Connection; there is no
-// diesel equivalent.
-use std::fmt::Write;
-
 use diesel::{dsl, pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
-use rusqlite::Connection as RusqliteConn;
 use stat_agg::{STATISTICAL_AGGREGATES, register_statistical_aggregates};
 
 use crate::helpers::{
@@ -134,33 +125,6 @@ fn setup_sq_diesel() -> SqliteConnection {
     conn
 }
 
-// Returns a rusqlite Connection with statistical aggregates registered. Used
-// only by `statistical_aggregates_agree_within_tolerance` because diesel
-// provides no API for window-aggregate registration.
-fn setup_sq_rusqlite() -> RusqliteConn {
-    let source = utc_script(
-        "CREATE TABLE vals (id INTEGER PRIMARY KEY, n INTEGER, r DOUBLE PRECISION, s TEXT);
-         INSERT INTO vals VALUES (1, 10, 1.5, 'hello'), (2, 20, 2.5, 'world'),
-             (3, NULL, NULL, NULL), (4, 30, 3.5, 'hello');",
-    );
-    let stmts = Pg2Sqlite::default()
-        .sql(&source)
-        .expect("parse schema and seeds")
-        .translate_to_sql(&values_options())
-        .expect("translate schema and seeds")
-        .into_vec();
-
-    let sq = RusqliteConn::open_in_memory().expect("in-memory SQLite");
-    sq.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")
-        .expect("configure SQLite pragmas");
-    register_statistical_aggregates(&sq).expect("register statistical aggregates");
-    for stmt in &stmts {
-        sq.execute_batch(&format!("{stmt};"))
-            .unwrap_or_else(|e| panic!("SQLite setup: {e}\n{stmt}"));
-    }
-    sq
-}
-
 // ── raw-SQL helpers
 // ───────────────────────────────────────────────────────────
 //
@@ -206,32 +170,6 @@ fn sq_sql_diesel(conn: &mut SqliteConnection, pg_query: &str) -> Vec<Option<Stri
         .into_iter()
         .map(|r| r.val)
         .collect()
-}
-
-// Runs the last emitted statement on a rusqlite Connection (for
-// statistical aggregates).
-fn sq_sql_rusqlite(sq: &RusqliteConn, pg_query: &str) -> Vec<Option<String>> {
-    let probe = translate_last(pg_query);
-    let mut stmt =
-        sq.prepare(&probe).unwrap_or_else(|e| panic!("SQLite prepare failed: {e}\n{probe}"));
-    stmt.query_map([], |row| {
-        use rusqlite::types::ValueRef;
-        Ok(match row.get_ref(0)? {
-            ValueRef::Null => None,
-            ValueRef::Integer(i) => Some(i.to_string()),
-            ValueRef::Real(f) => Some(f.to_string()),
-            ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
-            ValueRef::Blob(b) => {
-                Some(b.iter().fold(String::new(), |mut hex, byte| {
-                    let _ = write!(hex, "{byte:02x}");
-                    hex
-                }))
-            }
-        })
-    })
-    .unwrap_or_else(|e| panic!("SQLite query failed: {e}\n{probe}"))
-    .collect::<Result<Vec<_>, _>>()
-    .expect("SQLite rows")
 }
 
 // ── comparison helpers
@@ -406,16 +344,9 @@ fn array_agg_element_count_agrees() {
 
 #[test]
 fn statistical_aggregates_agree_within_tolerance() {
-    // rusqlite is used because register_statistical_aggregates requires a
-    // rusqlite::Connection; diesel provides no API for window-aggregate
-    // registration (create_window_function is a rusqlite API).
-    //
-    // r values (NULL in row 3 excluded): 1.5, 2.5, 3.5
-    // var_pop = 2/3; var_samp = 1.0; stddev = 1.0
-    // n=[10,20,30] and r=[1.5,2.5,3.5] are perfectly linearly correlated:
-    // corr=1.0
     let mut pg = setup_pg();
-    let sq = setup_sq_rusqlite();
+    let mut sq = setup_sq_diesel();
+    register_statistical_aggregates(&mut sq).expect("register statistical aggregates");
 
     for (q, label) in [
         ("SELECT var_pop(r)::text AS val FROM vals", "var_pop"),
@@ -426,7 +357,7 @@ fn statistical_aggregates_agree_within_tolerance() {
         ("SELECT var_pop(r)::text AS val FROM vals WHERE id < 0", "var_pop empty"),
         ("SELECT corr(n, r)::text AS val FROM vals WHERE id < 0", "corr empty"),
     ] {
-        assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_rusqlite(&sq, q), label);
+        assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_diesel(&mut sq, q), label);
     }
 }
 

@@ -27,7 +27,7 @@ use diesel::{
 use diesel_dynamic_schema::dynamic_value::{DynamicRow, NamedField};
 use emitted_corpus::{CORPUS_GROUPS, FIXTURE, row_statements, sweep_options};
 use pg2sqlite::prelude::Pg2Sqlite;
-use statistical_aggregates::STATISTICAL_AGGREGATES;
+use statistical_aggregates::{STATISTICAL_AGGREGATES, register_statistical_aggregates};
 
 use crate::helpers::{emitted_corpus, run_translated::TextCell, statistical_aggregates};
 
@@ -71,6 +71,7 @@ fn sqlite_accepts(setup: &[String], stmts: &[String]) -> Result<(), String> {
     pow_utils::register_impl(&mut connection, f64::powf).map_err(|error| error.to_string())?;
     uuid_utils::register_impl(&mut connection, next_uuid).map_err(|error| error.to_string())?;
     uuid7_utils::register_impl(&mut connection, next_uuid).map_err(|error| error.to_string())?;
+    register_statistical_aggregates(&mut connection).map_err(|error| error.to_string())?;
     for statement in setup {
         diesel::sql_query(statement)
             .execute(&mut connection)
@@ -183,7 +184,6 @@ fn every_corpus_group_is_swept() {
 }
 
 #[test]
-#[ignore = "statistical aggregates register on diesel only with diesel-rs/diesel#5178, connetto-rs/pg2sqlite#311"]
 fn statistical_aggregate_constructs() {
     report(&["statistical-aggregates"]);
 }
