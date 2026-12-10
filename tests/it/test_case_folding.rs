@@ -246,6 +246,7 @@ fn text_without_a_collation_folds_under_another_operands() {
         "SELECT lower(x) FROM (SELECT a AS x FROM t UNION ALL SELECT u FROM t) s;",
         "SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t INTERSECT SELECT u FROM t) s;",
         "SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t EXCEPT SELECT u FROM t) s;",
+        "SELECT x ILIKE 'a' FROM (SELECT a || u AS x FROM t UNION SELECT a FROM t) s;",
         "SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t) l JOIN (SELECT u AS x FROM t) r USING (x);",
     ] {
         let message = translated(pg).expect_err("PostgreSQL raises on the fold");
