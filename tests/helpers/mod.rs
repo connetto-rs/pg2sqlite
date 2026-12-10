@@ -5,6 +5,7 @@ pub mod deployment;
 pub mod emitted_corpus;
 pub mod jsonb_functions;
 pub mod postgres;
+pub mod raw_query;
 pub mod replay;
 pub mod rls;
 pub mod run_translated;
@@ -12,13 +13,17 @@ pub mod statistical_aggregates;
 pub mod translate;
 pub mod zone_functions;
 
-#[cfg(feature = "sqlitegis")]
 #[allow(dead_code, reason = "used by the sqlitegis test binary alone")]
+#[cfg(feature = "sqlitegis")]
 pub mod sqlitegis;
 
-use std::{cell::RefCell, sync::Once};
+use std::cell::RefCell;
 
-use diesel::{prelude::*, sqlite::SqliteConnection};
+use diesel::{
+    connection::SimpleConnection,
+    prelude::*,
+    sqlite::{BorrowedSqliteConnection, SqliteConnection, register_auto_extension},
+};
 use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
     script::{HelperFunction, Script},
@@ -451,27 +456,61 @@ pub fn prepared_user_select(pg: &str, options: &Pg2SqliteOptions) -> String {
     statements[select].to_owned()
 }
 
-/// Registers sqlite-vec once per process, so every later connection has it.
+/// The C entry point `sqlite3_vec_init` really has, which the `sqlite-vec`
+/// crate declares without parameters.
+type ExtensionInit = unsafe extern "C" fn(
+    *mut libsqlite3_sys::sqlite3,
+    *mut *mut std::ffi::c_char,
+    *const libsqlite3_sys::sqlite3_api_routines,
+) -> std::ffi::c_int;
+
+/// Initialises sqlite-vec on a connection SQLite is opening.
+fn sqlite_vec_extension(connection: &mut BorrowedSqliteConnection) -> QueryResult<()> {
+    // SAFETY: `sqlite3_vec_init` is defined in sqlite-vec.c as
+    // `int sqlite3_vec_init(sqlite3*, char**, const sqlite3_api_routines*)`,
+    // so the pointer has exactly the `ExtensionInit` ABI and arity.
+    let init =
+        unsafe { std::mem::transmute::<*const (), ExtensionInit>(sqlite3_vec_init as *const ()) };
+    let mut message: *mut std::ffi::c_char = std::ptr::null_mut();
+    // SAFETY: nothing here moves or replaces the borrowed connection. `db` is
+    // the handle SQLite is opening, and no diesel statement runs on it
+    // meanwhile. `message` is a live, writable slot sqlite-vec may set to a
+    // `sqlite3_malloc` string. A null `pApi` is valid because sqlite-vec is
+    // compiled with `SQLITE_CORE` and calls the linked SQLite directly.
+    let code = unsafe {
+        connection
+            .inner_mut()
+            .with_raw_connection(|db| init(db, &raw mut message, std::ptr::null()))
+    };
+    if code == libsqlite3_sys::SQLITE_OK {
+        return Ok(());
+    }
+    let text = if message.is_null() {
+        String::new()
+    } else {
+        // SAFETY: a non-null `message` is a NUL-terminated string sqlite-vec
+        // allocated with `sqlite3_malloc`, read here before its only release.
+        let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        // SAFETY: SQLite's allocator owns `message`, and nothing reads it
+        // after this single free.
+        unsafe { libsqlite3_sys::sqlite3_free(message.cast()) };
+        text
+    };
+    Err(diesel::result::Error::DatabaseError(
+        diesel::result::DatabaseErrorKind::Unknown,
+        Box::new(format!("sqlite-vec failed to load (code {code}): {text}")),
+    ))
+}
+
+/// Registers sqlite-vec as an auto-extension, so every connection the process
+/// opens afterwards carries it.
+///
+/// # Panics
+///
+/// Panics when SQLite refuses the registration.
 #[allow(dead_code, reason = "used by the sqlite_vec and playground test binaries alone")]
-pub fn register_sqlite_vec_once() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        // SAFETY: `sqlite3_vec_init` is sqlite-vec's C entry point, whose
-        // signature is `(db, pzErrMsg, pApi) -> int`; the transmute restores
-        // that type so the C API can store and call it.
-        unsafe {
-            rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute::<
-                *const (),
-                unsafe extern "C" fn(
-                    *mut rusqlite::ffi::sqlite3,
-                    *mut *mut std::os::raw::c_char,
-                    *const rusqlite::ffi::sqlite3_api_routines,
-                ) -> i32,
-            >(
-                sqlite3_vec_init as *const ()
-            )));
-        }
-    });
+pub fn register_sqlite_vec() {
+    register_auto_extension(sqlite_vec_extension).expect("register sqlite-vec");
 }
 
 /// Encodes an `f32` as little-endian IEEE 754 binary16.
@@ -480,11 +519,11 @@ pub fn f32_to_f16_le(value: f32) -> [u8; 2] {
     half::f16::from_f32(value).to_le_bytes()
 }
 
-/// Opens an in-memory connection with the native vector extension.
+/// Opens an in-memory connection with sqlite-vec registered.
 #[allow(dead_code, reason = "used by the sqlite_vec test binary alone")]
-pub fn vec_connection() -> rusqlite::Connection {
-    register_sqlite_vec_once();
-    rusqlite::Connection::open_in_memory().expect("in-memory SQLite")
+pub fn vec_connection() -> SqliteConnection {
+    register_sqlite_vec();
+    SqliteConnection::establish(":memory:").expect("in-memory SQLite")
 }
 
 // ── Shared translation helpers ─────────────────────────────────────────────
@@ -650,19 +689,19 @@ pub fn apply_ddl(stmts: &[String]) -> SqliteConnection {
     conn
 }
 
-/// Applies every statement of `stmts` to a fresh in-memory rusqlite
-/// connection and returns it, panicking on the first failure.
+/// Applies every statement of `stmts` to a fresh in-memory connection that
+/// registers no function, and returns it.
 ///
 /// # Panics
 ///
 /// Panics when the connection cannot be opened or a statement is rejected.
-pub fn apply_rusqlite_statements(stmts: &[String]) -> rusqlite::Connection {
-    let connection = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+pub fn apply_bare_statements(stmts: &[String]) -> SqliteConnection {
+    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in stmts {
         // Emitted SQL is the artifact under test, which no typed DSL can
         // stand in for.
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .unwrap_or_else(|error| panic!("emitted statement failed: {error}\n{statement}"));
     }
     connection
@@ -781,12 +820,11 @@ pub fn reverse_translate_against(sqlite_sql: &str, schema: &str) -> String {
         .join("; ")
 }
 
-/// Evaluates `probe` in a fresh in-memory SQLite and returns the first
-/// column of the first row.
-pub fn evaluate_probe<T: rusqlite::types::FromSql>(probe: &str) -> T {
-    let connection = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-    connection
-        .query_row(probe, [], |row| row.get::<_, T>(0))
+/// Evaluates `probe` in a fresh in-memory SQLite that registers no function
+/// and reads the first column of the first row as `T`.
+pub fn evaluate_probe<T: raw_query::FromCell>(probe: &str) -> T {
+    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    raw_query::query_value(&mut connection, probe, [])
         .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"))
 }
 

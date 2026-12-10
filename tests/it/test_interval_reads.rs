@@ -7,6 +7,7 @@
 //! A drift between the shape the translator emits and what SQLite accepts
 //! fails here.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::{first_column_text, run_translated_utc, run_translated_with};
 
@@ -507,12 +508,7 @@ fn texts(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Translates `pg`, applies every emitted statement but the last, then
-/// returns the first column of the last one with its single bind parameter
-/// bound to `binding`, as text. The `$1` PostgreSQL spells reaches SQLite as
-/// `?1`, so the bind is positional. The probe is the translator's own emitted
-/// SQL, which diesel cannot express, so it runs through the driver the way
-/// the emitted script will.
+/// Runs the emitted query with `binding` and renders its first column as text.
 fn run_translated_bound(pg: &str, binding: &str) -> Vec<String> {
     let mut statements = Pg2Sqlite::default()
         .sql(&format!("{SCHEMA}\n{pg}"))
@@ -521,29 +517,26 @@ fn run_translated_bound(pg: &str, binding: &str) -> Vec<String> {
         .expect("translate")
         .into_vec();
     let probe = statements.pop().expect("script should emit at least one statement");
-    let connection = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .unwrap_or_else(|error| panic!("emitted setup failed: {error}\n{statement}"));
     }
-    let mut prepared = connection
-        .prepare(&probe)
-        .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"));
-    prepared
-        .query_map([binding], |row| {
-            Ok(match row.get_ref(0)? {
-                rusqlite::types::ValueRef::Integer(i) => Some(i.to_string()),
-                rusqlite::types::ValueRef::Real(f) => Some(f.to_string()),
-                rusqlite::types::ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
-                _ => None,
-            })
-        })
+    crate::helpers::raw_query::query(&mut connection, &probe, crate::params![binding])
         .unwrap_or_else(|error| panic!("emitted probe failed to run: {error}\n{probe}"))
-        .collect::<Result<Vec<Option<String>>, _>>()
-        .expect("probe rows should decode")
         .into_iter()
-        .map(|cell| cell.expect("bound probe cell is never NULL"))
+        .map(|row| {
+            use crate::helpers::raw_query::Cell;
+            match row.cell(0) {
+                Cell::Integer(value) => Some(value.to_string()),
+                Cell::Real(value) => Some(value.to_string()),
+                Cell::Text(_) => Some(row.get::<String>(0)),
+                _ => None,
+            }
+            .expect("bound probe cell is never NULL")
+        })
         .collect()
 }
 
@@ -618,22 +611,20 @@ fn a_greatest_that_ignores_null_keeps_the_column() {
     );
 }
 
-// A bound parameter binds canonical interval text; the translation keys the
-// placeholder. rusqlite, not diesel, runs the translated parameterized SQL:
-// the emitted statement is the artifact under test, and diesel's sql_query
-// bind rewrites the numbered placeholders the translator emits.
+// A bound parameter carries canonical interval text through its comparison key.
 
 /// Runs every translated statement of `sql` in a fresh in-memory connection.
-fn bind_setup(sql: &str) -> rusqlite::Connection {
+fn bind_setup(sql: &str) -> diesel::SqliteConnection {
     let stmts = Pg2Sqlite::default()
         .sql(sql)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
         .expect("translate")
         .into_vec();
-    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+    let mut conn =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for stmt in &stmts {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|err| panic!("setup: {err}\n{stmt}"));
     }
     conn
@@ -802,21 +793,22 @@ fn a_distinct_wildcard_over_an_interval_values_relation_is_refused() {
 
 #[test]
 fn a_bound_parameter_is_keyed_like_a_column() {
-    let conn = bind_setup(SCHEMA);
+    let mut conn = bind_setup(SCHEMA);
     let query = bind_query(&format!("{SCHEMA}\nSELECT id FROM t WHERE iv = $1;"));
-    let mut stmt = conn.prepare(&query).unwrap_or_else(|err| panic!("prepare: {err}\n{query}"));
-    let rows: Vec<i64> = stmt
-        .query_map(rusqlite::params!["1 day"], |row| row.get::<_, i64>(0))
-        .unwrap()
-        .map(|cell| cell.unwrap())
-        .collect();
+    let rows: Vec<i64> =
+        crate::helpers::raw_query::query(&mut conn, &query, crate::params!["1 day"])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<i64>(0))
+            .collect();
     assert_eq!(rows, vec![1]);
 
-    let rows: Vec<i64> = stmt
-        .query_map(rusqlite::params!["24:00:00"], |row| row.get::<_, i64>(0))
-        .unwrap()
-        .map(|cell| cell.unwrap())
-        .collect();
+    let rows: Vec<i64> =
+        crate::helpers::raw_query::query(&mut conn, &query, crate::params!["24:00:00"])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<i64>(0))
+            .collect();
     assert_eq!(rows, vec![1]);
 }
 
@@ -946,47 +938,46 @@ fn a_table_keyed_by_an_interval_keeps_its_declared_key() {
         "CREATE TABLE shifts (span interval PRIMARY KEY, crew text);",
         "CREATE TABLE shifts (span interval, crew text, PRIMARY KEY (span));",
     ] {
-        let connection = run_script(&format!(
+        let mut connection = run_script(&format!(
             "{ddl}
              INSERT INTO shifts VALUES ('1 day', 'a');"
         ));
-        let pk: i64 = connection
-            .query_row(
-                "SELECT pk FROM pragma_table_info('shifts') WHERE name = 'span'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("the span column");
+        let pk: i64 = crate::helpers::raw_query::query_value(
+            &mut connection,
+            "SELECT pk FROM pragma_table_info('shifts') WHERE name = 'span'",
+            [],
+        )
+        .expect("the span column");
         assert_eq!(pk, 1, "{ddl}");
         assert!(
-            connection.execute_batch("INSERT INTO shifts VALUES ('24:00:00', 'b');").is_err(),
+            connection.batch_execute("INSERT INTO shifts VALUES ('24:00:00', 'b');").is_err(),
             "{ddl}: the key index must still reject an equal interval"
         );
     }
-    let connection = run_script("CREATE TABLE crews (id int, span interval UNIQUE);");
-    let unique: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM pragma_index_list('crews') WHERE origin = 'u'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("the index list");
+    let mut connection = run_script("CREATE TABLE crews (id int, span interval UNIQUE);");
+    let unique: i64 = crate::helpers::raw_query::query_value(
+        &mut connection,
+        "SELECT count(*) FROM pragma_index_list('crews') WHERE origin = 'u'",
+        [],
+    )
+    .expect("the index list");
     assert_eq!(unique, 1);
 }
 
 /// Runs every statement translated from `pg` on a fresh in-memory SQLite and
 /// hands the connection back for raw probes of the replica.
-fn run_script(pg: &str) -> rusqlite::Connection {
+fn run_script(pg: &str) -> diesel::SqliteConnection {
     let statements = Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
         .expect("translate")
         .into_vec();
-    let connection = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
     connection
@@ -1400,10 +1391,13 @@ fn execution_error(pg: &str) -> Option<String> {
         .translate_to_sql(&Pg2SqliteOptions::default())
         .expect("translate")
         .into_vec();
-    let connection = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     let mut error = None;
     for statement in &statements {
-        if let Err(e) = connection.execute(&format!("{statement};"), []) {
+        if let Err(e) =
+            crate::helpers::raw_query::execute(&mut connection, &format!("{statement};"), [])
+        {
             error = Some(e.to_string());
         }
     }

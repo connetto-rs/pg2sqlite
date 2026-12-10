@@ -9,30 +9,27 @@
 
 #![allow(dead_code)]
 
-use diesel::prelude::*;
+use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use translate_helpers::translate_default_err as translate_err;
 
 use crate::{helpers, helpers::translate as translate_helpers};
 
-/// Applies every non-query statement of `stmts` on a fresh in-memory rusqlite
-/// connection and returns it. The query statements are left to `prepare`.
-///
-/// The statements are the translator's own output, which no typed query
-/// builder can express.
+/// Applies every non-query statement on a bare in-memory SQLite connection.
 ///
 /// # Panics
 ///
 /// Panics when the connection cannot be opened or a statement is rejected.
-fn apply_ddl_rusqlite(stmts: &[String]) -> rusqlite::Connection {
-    let connection = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+fn apply_bare_ddl(stmts: &[String]) -> SqliteConnection {
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     let ddl = stmts
         .iter()
         .filter(|s| !s.to_ascii_uppercase().trim_start().starts_with("SELECT"))
         .map(|s| format!("{s};"))
         .collect::<Vec<_>>()
         .join("\n");
-    connection.execute_batch(&ddl).unwrap();
+    connection.batch_execute(&ddl).unwrap();
     connection
 }
 
@@ -468,14 +465,16 @@ fn test_filter_clause_to_case() {
 
     // Value check: 3 rows, 2 active -> window reports active_count = 2 for
     // every row.
-    let conn = apply_ddl_rusqlite(&translated);
-    conn.execute_batch(
+    let mut conn = apply_bare_ddl(&translated);
+    conn.batch_execute(
         "INSERT INTO data (status, value) VALUES ('active', 1), ('active', 2), ('inactive', 3);",
     )
     .unwrap();
-    let mut stmt = conn.prepare(&select_stmt).unwrap();
-    let counts: Vec<i64> =
-        stmt.query_map([], |row| row.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    let counts: Vec<i64> = crate::helpers::raw_query::query(&mut conn, &select_stmt, [])
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
     assert_eq!(counts, vec![2, 2, 2], "window FILTER must count only active rows: {counts:?}");
 }
 
@@ -499,11 +498,11 @@ fn test_filter_clause_aggregate_to_case() {
     assert!(!lower.contains("case when"), "no CASE WHEN lowering expected: {select_stmt}");
 
     // Value check: 2 click events out of 3.
-    let conn = apply_ddl_rusqlite(&translated);
-    conn.execute_batch("INSERT INTO events (event_type) VALUES ('click'), ('click'), ('view');")
+    let mut conn = apply_bare_ddl(&translated);
+    conn.batch_execute("INSERT INTO events (event_type) VALUES ('click'), ('click'), ('view');")
         .unwrap();
-    let mut stmt = conn.prepare(&select_stmt).unwrap();
-    let click_count: i64 = stmt.query_row([], |row| row.get(0)).unwrap();
+    let click_count: i64 =
+        crate::helpers::raw_query::query_value(&mut conn, &select_stmt, []).unwrap();
     assert_eq!(click_count, 2, "FILTER must count only click events: {click_count}");
 }
 
@@ -1089,18 +1088,18 @@ fn frame_exclusions_keep_postgresql_results() {
     ";
     let (translated, select_stmt) =
         helpers::translate::translate_default_statements_and_first_query(sql);
-    let connection = apply_ddl_rusqlite(&translated);
+    let mut connection = apply_bare_ddl(&translated);
     connection
-        .execute_batch(
+        .batch_execute(
             "INSERT INTO w (id, n) VALUES (1, 1), (2, 2), (3, 2), (4, 3), (5, 3), (6, 5);",
         )
         .expect("insert the rows");
-    let mut statement = connection.prepare(&select_stmt).expect("prepare the query");
-    let rows: Vec<[Option<i64>; 5]> = statement
-        .query_map([], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?]))
-        .expect("run the query")
-        .collect::<Result<_, _>>()
-        .expect("read the rows");
+    let rows: Vec<[Option<i64>; 5]> =
+        crate::helpers::raw_query::query(&mut connection, &select_stmt, [])
+            .expect("run the query")
+            .into_iter()
+            .map(|row| [row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)])
+            .collect();
     assert_eq!(
         rows,
         [

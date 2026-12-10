@@ -13,8 +13,8 @@
 //! forward direction emits this same call for both, so no reversal can be
 //! right about both.
 
+use diesel::Connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 use sql_traits::structs::ParserDB;
 
 use crate::helpers;
@@ -42,9 +42,11 @@ fn a_bare_unixepoch_becomes_the_current_epoch_in_whole_seconds() {
 /// The whole point of the floor: SQLite's answer has no fraction.
 #[test]
 fn sqlite_answers_whole_seconds() {
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     let kind: String =
-        connection.query_row("SELECT typeof(unixepoch())", [], |row| row.get(0)).expect("typeof");
+        crate::helpers::raw_query::query_value(&mut connection, "SELECT typeof(unixepoch())", [])
+            .expect("typeof");
     assert_eq!(kind, "integer");
 }
 

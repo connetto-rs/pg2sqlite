@@ -4,6 +4,7 @@
 //! Covers: Default with UnaryOp, Nested, BinaryOp, Cast, generated columns
 //! (ALWAYS), generated column (BY DEFAULT) error, and FK to RLS table.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 use translate_helpers::translate_default as translate;
 
@@ -244,9 +245,7 @@ fn default_now_translates_to_canonical_now() {
 /// translation emitted them bare, so every `DEFAULT` shape is checked here by
 /// executing the emitted DDL rather than by grepping for the keyword.
 ///
-/// The DDL is executed as generated text through `rusqlite` because the string
-/// the translator produced is exactly what is under test; a typed diesel schema
-/// would describe a table this test is trying to discover the shape of.
+/// Diesel executes the emitted DDL as SQL text.
 #[test]
 fn every_default_shape_produces_runnable_ddl() {
     // The temporal defaults read the zone of the request, so the DDL
@@ -268,11 +267,12 @@ fn every_default_shape_produces_runnable_ddl() {
         &utc_request(),
     );
 
-    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+    let mut conn =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     // The translator leads with a dialect pragma; execute each statement
     // individually.
     for stmt in ddl.split('\n').filter(|s| !s.trim().is_empty()) {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("emitted DDL is not runnable: {e}\n{stmt}"));
     }
 
@@ -419,17 +419,17 @@ fn c_and_posix_collations_become_binary() {
 }
 
 fn assert_stmt_parses_as_sqlite(sql: &str) {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     // The translator leads with a dialect pragma; execute each statement
     // individually.
     for stmt in sql.split('\n').filter(|s| !s.trim().is_empty()) {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("emitted statement must run in SQLite: {e}\n{stmt}"));
     }
 }
 
 fn assert_all_stmts_parse_as_sqlite_with(pg_sql: &str, opts: &Pg2SqliteOptions) {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     for stmt in Pg2Sqlite::default()
         .sql(pg_sql)
         .expect("parse")
@@ -437,7 +437,7 @@ fn assert_all_stmts_parse_as_sqlite_with(pg_sql: &str, opts: &Pg2SqliteOptions) 
         .expect("translate")
         .into_vec()
     {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("emitted statement must run in SQLite: {e}\n{stmt}"));
     }
 }

@@ -1,13 +1,7 @@
-//! Bound parameters must carry the value PostgreSQL takes, not the stored
-//! representation.  These tests bind a real value through rusqlite and assert
-//! rows, so every assertion is a runtime execution proof.
-//!
-//! Translator output uses SQLite numbered placeholders (`?1`, `?2`, …) which
-//! rusqlite handles natively; diesel's `sql_query.bind` emits unnamed `?` so
-//! rusqlite is the correct tool for all parameterised probes here.
-
+use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
-use rusqlite::{Connection as RusqliteConn, types::ValueRef};
+
+use crate::helpers::raw_query::{self, Cell, Param};
 
 const UUID_STR: &str = "550e8400-e29b-41d4-a716-446655440000";
 
@@ -22,19 +16,18 @@ fn uuid_text_opts() -> Pg2SqliteOptions {
 }
 
 /// Opens a vector-enabled connection with `schema` and `seed` applied.
-fn vec_setup(opt: &Pg2SqliteOptions, schema: &str, seed: &str) -> rusqlite::Connection {
+fn vec_setup(opt: &Pg2SqliteOptions, schema: &str, seed: &str) -> SqliteConnection {
     let stmts = Pg2Sqlite::default()
         .sql(&format!("{schema}{seed}"))
         .expect("parse")
         .translate_to_sql(opt)
         .expect("translate")
         .into_vec();
-    // rusqlite: sqlite_vec extension is not exposed through diesel's API.
-    let conn = helpers::vec_connection();
+    let mut connection = helpers::vec_connection();
     for s in &stmts {
-        conn.execute_batch(&format!("{s};")).unwrap_or_else(|e| panic!("setup: {e}\n{s}"));
+        connection.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("setup: {e}\n{s}"));
     }
-    conn
+    connection
 }
 
 /// Translates `query_sql` (the last statement after `schema_sql`) into a
@@ -50,48 +43,46 @@ fn translate_query(schema_sql: &str, query_sql: &str, opt: &Pg2SqliteOptions) ->
     stmts.into_iter().last().expect("at least one translated statement")
 }
 
-/// Runs `query` on `conn` with `params`, collecting the first column as
-/// optional strings.  rusqlite handles SQLite numbered parameters (`?1`).
-fn run_with<P: rusqlite::Params>(
-    conn: &RusqliteConn,
+/// Collects the first column as optional strings.
+fn run_with(
+    connection: &mut SqliteConnection,
     query: &str,
-    params: P,
+    params: impl IntoIterator<Item = Param>,
 ) -> Vec<Option<String>> {
-    let mut stmt = conn.prepare(query).unwrap_or_else(|e| panic!("prepare: {e}\n{query}"));
-    stmt.query_map(params, |row| {
-        Ok(match row.get_ref(0)? {
-            ValueRef::Null => None,
-            ValueRef::Integer(i) => Some(i.to_string()),
-            ValueRef::Real(f) => Some(f.to_string()),
-            ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
-            ValueRef::Blob(bytes) => {
-                Some(bytes.iter().fold(String::new(), |mut hex, byte| {
-                    use core::fmt::Write as _;
-                    let _ = write!(hex, "{byte:02x}");
-                    hex
-                }))
+    raw_query::query(connection, query, params)
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            match row.cell(0) {
+                Cell::Null => None,
+                Cell::Integer(integer) => Some(integer.to_string()),
+                Cell::Real(real) => Some(real.to_string()),
+                Cell::Text(_) => Some(row.get::<String>(0)),
+                Cell::Blob(bytes) => {
+                    Some(bytes.iter().fold(String::new(), |mut hex, byte| {
+                        use core::fmt::Write as _;
+                        let _ = write!(hex, "{byte:02x}");
+                        hex
+                    }))
+                }
             }
         })
-    })
-    .unwrap()
-    .collect::<Result<_, _>>()
-    .unwrap()
+        .collect()
 }
 
-/// Sets up a schema and seed data in a rusqlite connection using translated
-/// SQL.
-fn rusqlite_apply(sql: &str, opt: &Pg2SqliteOptions) -> RusqliteConn {
+/// Applies translated SQL to a bare in-memory connection.
+fn apply_sql(sql: &str, opt: &Pg2SqliteOptions) -> SqliteConnection {
     let stmts = Pg2Sqlite::default()
         .sql(sql)
         .expect("parse")
         .translate_to_sql(opt)
         .expect("translate")
         .into_vec();
-    let conn = RusqliteConn::open_in_memory().expect("in-memory SQLite");
+    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for s in &stmts {
-        conn.execute_batch(&format!("{s};")).unwrap_or_else(|e| panic!("setup: {e}\n{s}"));
+        connection.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("setup: {e}\n{s}"));
     }
-    conn
+    connection
 }
 
 // ---------------------------------------------------------------------------
@@ -107,103 +98,103 @@ fn numeric_param_comparison_gt() {
     // Baseline: WHERE price > $1 with 1.5 finds the row where price=19.99.
     // Before this fix: the emitted ?1 was not scaled, comparing 150 vs 1999
     // would still work here, but 1.5 vs 1999 gives the wrong answer.
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     let q = translate_query(
         NUMERIC_SCHEMA,
         "SELECT id FROM amounts WHERE price > $1 ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![1.5_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![1.5_f64]);
     assert_eq!(rows, vec![Some("1".into())], "only price=19.99 > 1.5");
 }
 
 #[test]
 fn numeric_param_comparison_eq() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     let q = translate_query(NUMERIC_SCHEMA, "SELECT id FROM amounts WHERE price = $1;", &opts());
-    let rows = run_with(&conn, &q, rusqlite::params![1.5_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![1.5_f64]);
     assert_eq!(rows, vec![Some("2".into())], "price=1.50 matches bind 1.5");
 }
 
 #[test]
 fn numeric_param_on_left_of_binary_op() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     // $1 < price: right carries the NUMERIC scale; param on the left is scaled.
     let q = translate_query(
         NUMERIC_SCHEMA,
         "SELECT id FROM amounts WHERE $1 < price ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![1.5_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![1.5_f64]);
     assert_eq!(rows, vec![Some("1".into())], "only price=19.99 exceeds 1.5");
 }
 
 #[test]
 fn numeric_param_negative() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     let q = translate_query(NUMERIC_SCHEMA, "SELECT id FROM amounts WHERE price = $1;", &opts());
-    let rows = run_with(&conn, &q, rusqlite::params![-0.05_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![-0.05_f64]);
     assert_eq!(rows, vec![Some("3".into())], "negative bind -0.05 matches price=-0.05");
 }
 
 #[test]
 fn numeric_param_null_propagates() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     let q = translate_query(
         NUMERIC_SCHEMA,
         "SELECT (price > $1) AS gt FROM amounts WHERE id = 1;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![Option::<f64>::None]);
+    let rows = run_with(&mut connection, &q, crate::params![Option::<f64>::None]);
     // CAST(ROUND(NULL*100) AS INTEGER) = NULL; 1999 > NULL = NULL in SQL.
     assert_eq!(rows, vec![None], "NULL bind → NULL comparison result");
 }
 
 #[test]
 fn numeric_param_in_list() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     let q = translate_query(
         NUMERIC_SCHEMA,
         "SELECT id FROM amounts WHERE price IN ($1, $2) ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![1.5_f64, 19.99_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![1.5_f64, 19.99_f64]);
     assert_eq!(rows, vec![Some("1".into()), Some("2".into())]);
 }
 
 #[test]
 fn numeric_param_between() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     let q = translate_query(
         NUMERIC_SCHEMA,
         "SELECT id FROM amounts WHERE price BETWEEN $1 AND $2 ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![1.0_f64, 20.0_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![1.0_f64, 20.0_f64]);
     assert_eq!(rows, vec![Some("1".into()), Some("2".into())]);
 }
 
 #[test]
 fn numeric_param_is_distinct_from() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     let q = translate_query(
         NUMERIC_SCHEMA,
         "SELECT id FROM amounts WHERE price IS DISTINCT FROM $1 ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![1.5_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![1.5_f64]);
     assert_eq!(rows, vec![Some("1".into()), Some("3".into())]);
 }
 
 #[test]
 fn numeric_param_in_scale_preserving_call() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     let q = translate_query(
         NUMERIC_SCHEMA,
         "SELECT id FROM amounts WHERE coalesce(price, $1) > $2 ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![0.0_f64, 1.0_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![0.0_f64, 1.0_f64]);
     assert_eq!(rows, vec![Some("1".into()), Some("2".into())]);
 }
 
@@ -219,56 +210,61 @@ const UUID_BLOB_SEED: &str =
 fn uuid_blob_literal_comparison_finds_row() {
     // Measured defect: WHERE id = '...' found 0 rows because the literal was
     // compared as text against the stored blob.
-    let conn = rusqlite_apply(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
+    let mut connection =
+        apply_sql(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
     let q = translate_query(
         UUID_BLOB_SCHEMA,
         &format!("SELECT label FROM uids WHERE id = '{UUID_STR}';"),
         &uuid_blob_opts(),
     );
-    let rows = run_with(&conn, &q, []);
+    let rows = run_with(&mut connection, &q, []);
     assert_eq!(rows, vec![Some("alice".into())], "literal UUID comparison must find the blob row");
 }
 
 #[test]
 fn uuid_blob_param_comparison_finds_row() {
     // The same comparison with a bound parameter instead of a literal.
-    let conn = rusqlite_apply(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
+    let mut connection =
+        apply_sql(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
     let q = translate_query(
         UUID_BLOB_SCHEMA,
         "SELECT label FROM uids WHERE id = $1;",
         &uuid_blob_opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![UUID_STR]);
+    let rows = run_with(&mut connection, &q, crate::params![UUID_STR]);
     assert_eq!(rows, vec![Some("alice".into())], "parameter UUID must match the stored blob");
 }
 
 #[test]
 fn uuid_blob_param_in_list() {
-    let conn = rusqlite_apply(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
+    let mut connection =
+        apply_sql(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
     let q = translate_query(
         UUID_BLOB_SCHEMA,
         "SELECT label FROM uids WHERE id IN ($1);",
         &uuid_blob_opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![UUID_STR]);
+    let rows = run_with(&mut connection, &q, crate::params![UUID_STR]);
     assert_eq!(rows, vec![Some("alice".into())]);
 }
 
 #[test]
 fn uuid_blob_param_is_distinct_from() {
-    let conn = rusqlite_apply(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
+    let mut connection =
+        apply_sql(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
     let q = translate_query(
         UUID_BLOB_SCHEMA,
         "SELECT count(*) FROM uids WHERE id IS DISTINCT FROM $1;",
         &uuid_blob_opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![UUID_STR]);
+    let rows = run_with(&mut connection, &q, crate::params![UUID_STR]);
     assert_eq!(rows, vec![Some("0".into())], "IS DISTINCT FROM same UUID → 0 distinct rows");
 }
 
 #[test]
 fn uuid_blob_param_on_left_of_eq() {
-    let conn = rusqlite_apply(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
+    let mut connection =
+        apply_sql(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
     // $1 = id: UUID column on the right triggers convert_beside_column_expr on
     // the left param; the right column passes through unchanged (line
     // 1867).
@@ -277,7 +273,7 @@ fn uuid_blob_param_on_left_of_eq() {
         "SELECT label FROM uids WHERE $1 = id;",
         &uuid_blob_opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![UUID_STR]);
+    let rows = run_with(&mut connection, &q, crate::params![UUID_STR]);
     assert_eq!(rows, vec![Some("alice".into())], "param-on-left UUID eq must find the row");
 }
 
@@ -293,13 +289,14 @@ const UUID_TEXT_SEED: &str =
 #[test]
 fn uuid_text_param_passthrough_finds_row() {
     // Under Text representation, the caller already binds the canonical form.
-    let conn = rusqlite_apply(&format!("{UUID_TEXT_SCHEMA}{UUID_TEXT_SEED}"), &uuid_text_opts());
+    let mut connection =
+        apply_sql(&format!("{UUID_TEXT_SCHEMA}{UUID_TEXT_SEED}"), &uuid_text_opts());
     let q = translate_query(
         UUID_TEXT_SCHEMA,
         "SELECT label FROM uids_t WHERE id = $1;",
         &uuid_text_opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![UUID_STR]);
+    let rows = run_with(&mut connection, &q, crate::params![UUID_STR]);
     assert_eq!(rows, vec![Some("bob".into())]);
 }
 
@@ -310,17 +307,16 @@ fn uuid_text_param_passthrough_finds_row() {
 use crate::helpers;
 #[test]
 fn vector_param_comparison_finds_row() {
-    helpers::register_sqlite_vec_once();
     let opt = Pg2SqliteOptions::default();
     let schema = "CREATE EXTENSION vector; CREATE TABLE vecs (id INT PRIMARY KEY, emb vector(3));";
     let seed = "INSERT INTO vecs VALUES (1, '[1.0,2.0,3.0]');";
 
-    let conn = vec_setup(&opt, schema, seed);
+    let mut connection = vec_setup(&opt, schema, seed);
 
     let q = translate_query(schema, "SELECT id FROM vecs WHERE emb = $1;", &opt);
     // $1 carries the PostgreSQL vector text; the translator wraps it with
     // vec_f32.
-    let rows = run_with(&conn, &q, rusqlite::params!["[1.0,2.0,3.0]"]);
+    let rows = run_with(&mut connection, &q, crate::params!["[1.0,2.0,3.0]"]);
     assert_eq!(rows, vec![Some("1".into())], "vector parameter must match the stored blob");
 }
 
@@ -357,13 +353,14 @@ fn round_trip_exact_f64_values_agree_with_postgresql() {
         (0.0_f64, "0"),
         (5.0_f64, "500"),
     ];
-    let conn = RusqliteConn::open_in_memory().expect("sqlite");
+    let mut connection = SqliteConnection::establish(":memory:").expect("sqlite");
     for (val, expected_minor_units) in exact_cases {
-        let got: i64 = conn
-            .query_row("SELECT CAST(ROUND(?1 * 100) AS INTEGER)", rusqlite::params![val], |r| {
-                r.get(0)
-            })
-            .expect("query");
+        let got: i64 = raw_query::query_value(
+            &mut connection,
+            "SELECT CAST(ROUND(?1 * 100) AS INTEGER)",
+            crate::params![*val],
+        )
+        .expect("query");
         assert_eq!(
             got.to_string(),
             *expected_minor_units,
@@ -379,7 +376,7 @@ fn round_trip_exact_f64_values_agree_with_postgresql() {
 
 #[test]
 fn numeric_param_is_distinct_from_col_on_right() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     // $1 IS DISTINCT FROM price: right carries the NUMERIC scale, param is
     // scaled.
     let q = translate_query(
@@ -387,26 +384,26 @@ fn numeric_param_is_distinct_from_col_on_right() {
         "SELECT id FROM amounts WHERE $1 IS DISTINCT FROM price ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, rusqlite::params![1.5_f64]);
+    let rows = run_with(&mut connection, &q, crate::params![1.5_f64]);
     assert_eq!(rows, vec![Some("1".into()), Some("3".into())]);
 }
 
 #[test]
 fn numeric_literal_is_distinct_from_col_on_right() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     // 1.50 IS DISTINCT FROM price: right carries the scale, literal is scaled.
     let q = translate_query(
         NUMERIC_SCHEMA,
         "SELECT id FROM amounts WHERE 1.50 IS DISTINCT FROM price ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, []);
+    let rows = run_with(&mut connection, &q, []);
     assert_eq!(rows, vec![Some("1".into()), Some("3".into())]);
 }
 
 #[test]
 fn numeric_col_is_distinct_from_unscaled_col() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     // price IS DISTINCT FROM id: right is a column ref — neither literal nor
     // param — so the else-branch of Branch 1 passes it through unscaled.
     let q = translate_query(
@@ -415,13 +412,13 @@ fn numeric_col_is_distinct_from_unscaled_col() {
         &opts(),
     );
     // Minor-unit prices (1999, 150, -5) are all distinct from ids (1, 2, 3).
-    let rows = run_with(&conn, &q, []);
+    let rows = run_with(&mut connection, &q, []);
     assert_eq!(rows, vec![Some("1".into()), Some("2".into()), Some("3".into())]);
 }
 
 #[test]
 fn unscaled_col_is_distinct_from_numeric_col() {
-    let conn = rusqlite_apply(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
     // id IS DISTINCT FROM price: left is a column ref — neither literal nor
     // param — so the else-branch of Branch 2 passes it through unscaled.
     let q = translate_query(
@@ -429,7 +426,7 @@ fn unscaled_col_is_distinct_from_numeric_col() {
         "SELECT id FROM amounts WHERE id IS DISTINCT FROM price ORDER BY id;",
         &opts(),
     );
-    let rows = run_with(&conn, &q, []);
+    let rows = run_with(&mut connection, &q, []);
     assert_eq!(rows, vec![Some("1".into()), Some("2".into()), Some("3".into())]);
 }
 
@@ -439,18 +436,18 @@ fn unscaled_col_is_distinct_from_numeric_col() {
 
 #[test]
 fn vector_param_update_wraps_with_vec_f32() {
-    helpers::register_sqlite_vec_once();
     let opt = Pg2SqliteOptions::default();
     let schema = "CREATE EXTENSION vector; CREATE TABLE vecs (id INT PRIMARY KEY, emb vector(3));";
     let seed = "INSERT INTO vecs VALUES (1, '[1.0,2.0,3.0]');";
 
-    let conn = vec_setup(&opt, schema, seed);
+    let mut connection = vec_setup(&opt, schema, seed);
 
     // finish_value wraps the param with vec_f32 for UPDATE; verify by WHERE
     // comparison.
     let update_q = translate_query(schema, "UPDATE vecs SET emb = $1 WHERE id = 1;", &opt);
-    conn.execute(&update_q, rusqlite::params!["[4.0,5.0,6.0]"])
+    raw_query::execute(&mut connection, &update_q, crate::params!["[4.0,5.0,6.0]"])
         .unwrap_or_else(|e| panic!("vector param UPDATE: {e}\n{update_q}"));
-    let found = run_with(&conn, "SELECT id FROM vecs WHERE emb = vec_f32('[4.0,5.0,6.0]');", []);
+    let found =
+        run_with(&mut connection, "SELECT id FROM vecs WHERE emb = vec_f32('[4.0,5.0,6.0]');", []);
     assert_eq!(found, vec![Some("1".into())], "updated vector must round-trip through vec_f32");
 }

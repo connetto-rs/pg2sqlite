@@ -1,10 +1,6 @@
 //! Translation of PostgreSQL arrays onto the SQLite `json1` extension.
 //!
-//! Each behavioural assertion is paired with an execution against a real
-//! in-memory SQLite so the emitted SQL is proven runnable, not merely
-//! plausible. `rusqlite` is used rather than diesel's typed DSL because the
-//! statements under test are generated text whose shape is the thing being
-//! verified.
+//! Diesel executes the emitted SQL against in-memory SQLite.
 
 use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;

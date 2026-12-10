@@ -2,7 +2,7 @@
 //!
 //! Feeds an `Arbitrary`-derived (options, sql) pair through
 //! `Pg2Sqlite::sql().translate()` and then applies the translated
-//! script to a fresh in-memory SQLite connection via `rusqlite`. The
+//! script to a fresh in-memory diesel `SqliteConnection`. The
 //! contract under test:
 //!
 //!   If pg2sqlite parses the input as valid PostgreSQL and translates
@@ -21,6 +21,10 @@
 
 #![no_main]
 
+use diesel::{
+    Connection, RunQueryDsl, connection::SimpleConnection, sql_types::Text,
+    sqlite::SqliteConnection,
+};
 use libfuzzer_sys::fuzz_target;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
@@ -49,11 +53,14 @@ fuzz_target!(|input: FuzzInput| {
 
     let translated = stmts.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n");
 
-    let Ok(conn) = rusqlite::Connection::open_in_memory() else {
+    let Ok(mut connection) = SqliteConnection::establish(":memory:") else {
         return;
     };
     if let Some(attached) = input.options.get_attached_tables()
-        && conn.execute("ATTACH ':memory:' AS ?1", [attached.schema()]).is_err()
+        && diesel::sql_query("ATTACH ':memory:' AS ?1")
+            .bind::<Text, _>(attached.schema())
+            .execute(&mut connection)
+            .is_err()
     {
         return;
     }
@@ -61,7 +68,7 @@ fuzz_target!(|input: FuzzInput| {
     // Other error classes (no such table/column/function, type
     // mismatch, constraint violation) are user-side references that
     // wouldn't resolve in either backend; ignore.
-    if let Err(err) = conn.execute_batch(&translated)
+    if let Err(err) = connection.batch_execute(&translated)
         && is_translator_bug(&err)
     {
         panic!(
@@ -79,7 +86,7 @@ fuzz_target!(|input: FuzzInput| {
 /// we only flag the unambiguous syntax markers ("syntax error",
 /// `near "..."`, "incomplete input"). Other runtime errors fall
 /// through as not-a-translator-bug.
-fn is_translator_bug(err: &rusqlite::Error) -> bool {
+fn is_translator_bug(err: &diesel::result::Error) -> bool {
     let msg = err.to_string().to_lowercase();
     msg.contains("syntax error")
         || msg.contains("near \"")

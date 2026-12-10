@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use diesel::prelude::*;
+use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 mod schema {
@@ -287,9 +287,9 @@ fn test_or_replace_view_emits_drop_then_create() {
         "Second statement should be CREATE VIEW, got: {create}"
     );
     {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
         for stmt in &stmts {
-            conn.execute_batch(&format!("{stmt};")).unwrap();
+            conn.batch_execute(&format!("{stmt};")).unwrap();
         }
     }
 }

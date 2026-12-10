@@ -341,7 +341,6 @@ fn an_explicit_caller_codec_preserves_genuine_binary16_bytes() {
 
 #[test]
 fn float32_distance_executes_with_an_opaque_function_relation() {
-    helpers::register_sqlite_vec_once();
     let options = Pg2SqliteOptions::default().with_user_defined_functions(["pragma_table_info"]);
     let statements = Pg2Sqlite::default()
         .sql(
@@ -356,7 +355,7 @@ fn float32_distance_executes_with_an_opaque_function_relation() {
         .unwrap()
         .translate(&options)
         .unwrap();
-    let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+    let mut connection = helpers::vec_connection();
     let rows = run_emitted::<Distance>(&statements, &mut connection);
     assert_eq!(
         rows,
@@ -408,7 +407,6 @@ struct ScalarDistance {
 fn float32_scalar_outputs_preserve_binding_and_cardinality() {
     use diesel::{ExpressionMethods, connection::SimpleConnection};
 
-    helpers::register_sqlite_vec_once();
     let schema = ParserDB::from_statements(
         Parser::parse_sql(
             &PostgreSqlDialect {},
@@ -422,7 +420,7 @@ fn float32_scalar_outputs_preserve_binding_and_cardinality() {
     )
     .unwrap();
     let options = Pg2SqliteOptions::default().with_user_defined_functions(["pragma_table_info"]);
-    let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+    let mut connection = helpers::vec_connection();
     connection
         .batch_execute(
             "CREATE TABLE scalar_items(id INTEGER PRIMARY KEY,v BLOB);
@@ -507,7 +505,6 @@ fn float32_scalar_outputs_preserve_binding_and_cardinality() {
 fn float32_bound_parameters_store_native_vectors() {
     use diesel::{connection::SimpleConnection, sql_types::Text};
 
-    helpers::register_sqlite_vec_once();
     let schema = ParserDB::from_statements(
         Parser::parse_sql(
             &PostgreSqlDialect {},
@@ -520,7 +517,7 @@ fn float32_bound_parameters_store_native_vectors() {
     )
     .unwrap();
     let options = Pg2SqliteOptions::default();
-    let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+    let mut connection = helpers::vec_connection();
     connection
         .batch_execute(
             "CREATE TABLE scalar_items(id INTEGER PRIMARY KEY,v BLOB);
@@ -577,7 +574,6 @@ fn float32_bytes(values: &[f32]) -> Vec<u8> {
 /// Stores `expression` into a `vector(dimensions)` column over a row holding
 /// `[1,2,3]` and `[4,6,3]` and a row whose first vector is NULL, then reads it.
 fn vector_results(expression: &str, dimensions: u32) -> Vec<VectorResult> {
-    helpers::register_sqlite_vec_once();
     let statements = Pg2Sqlite::default()
         .sql(&format!(
             "CREATE EXTENSION vector;
@@ -589,7 +585,7 @@ fn vector_results(expression: &str, dimensions: u32) -> Vec<VectorResult> {
         .unwrap()
         .translate(&Pg2SqliteOptions::default())
         .unwrap();
-    let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+    let mut connection = helpers::vec_connection();
     run_emitted::<VectorResult>(&statements, &mut connection)
 }
 
@@ -668,7 +664,6 @@ struct NullableDistance {
 fn a_distance_to_a_null_vector_is_null() {
     // sqlite-vec refuses a NULL argument, where pgvector's distance operators
     // are strict and answer NULL.
-    helpers::register_sqlite_vec_once();
     for (operator, expected) in
         [("<->", 5.0), ("<=>", 1.0 - 25.0 / (14.0_f64.sqrt() * 61.0_f64.sqrt()))]
     {
@@ -682,7 +677,7 @@ fn a_distance_to_a_null_vector_is_null() {
             .unwrap()
             .translate(&Pg2SqliteOptions::default())
             .unwrap();
-        let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+        let mut connection = helpers::vec_connection();
         let rows = run_emitted::<NullableDistance>(&statements, &mut connection);
         assert_eq!(rows.len(), 2, "{operator}");
         assert!((rows[0].distance.unwrap() - expected).abs() < 1e-6, "{operator}: {rows:?}");

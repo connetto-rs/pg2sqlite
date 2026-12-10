@@ -14,8 +14,8 @@
 //! emitted SQL, because the whole defect was output that parses and answers the
 //! wrong thing.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 
 use crate::helpers;
 const FIXTURE: &str = "CREATE TABLE t (id INT PRIMARY KEY);";
@@ -28,17 +28,20 @@ fn translate(dml: &str) -> Result<Vec<String>, String> {
 fn answer(dml: &str) -> String {
     let statements = translate(dml).expect("translate");
     let probe = statements.last().expect("a statement").clone();
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements[..statements.len() - 1] {
-        connection.execute_batch(&format!("{statement};")).expect("emitted setup");
+        connection.batch_execute(&format!("{statement};")).expect("emitted setup");
     }
-    connection.execute("INSERT INTO t (id) VALUES (1)", []).expect("row");
-    connection
-        .query_row(&format!("SELECT CAST(({probe}) AS TEXT)"), [], |r| {
-            r.get::<_, Option<String>>(0)
-        })
-        .unwrap_or_else(|error| panic!("emitted probe failed: {probe}: {error}"))
-        .unwrap_or_else(|| panic!("emitted probe answered NULL: {probe}"))
+    crate::helpers::raw_query::execute(&mut connection, "INSERT INTO t (id) VALUES (1)", [])
+        .expect("row");
+    crate::helpers::raw_query::query_value::<Option<String>>(
+        &mut connection,
+        &format!("SELECT CAST(({probe}) AS TEXT)"),
+        [],
+    )
+    .unwrap_or_else(|error| panic!("emitted probe failed: {probe}: {error}"))
+    .unwrap_or_else(|| panic!("emitted probe answered NULL: {probe}"))
 }
 
 fn refusal(dml: &str) -> String {

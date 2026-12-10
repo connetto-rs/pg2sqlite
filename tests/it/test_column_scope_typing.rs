@@ -19,12 +19,12 @@
 //! definition belongs to, and a reference the scope cannot answer is refused
 //! rather than guessed.
 
+use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use helpers::translate_pg as translate;
 use pg2sqlite::{
     errors::Error,
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
 };
-use rusqlite::Connection;
 
 use crate::helpers;
 
@@ -41,14 +41,13 @@ fn run(pg: &str) -> String {
     let mut emitted =
         translate(pg, &Pg2SqliteOptions::default()).expect("translation should succeed");
     let probe = emitted.pop().expect("the script emits at least one statement");
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &emitted {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .unwrap_or_else(|error| panic!("emitted setup failed: {error}\n{statement}"));
     }
-    connection
-        .query_row(&probe, [], |row| row.get::<_, String>(0))
+    crate::helpers::raw_query::query_value::<String>(&mut connection, &probe, [])
         .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"))
 }
 

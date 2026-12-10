@@ -13,8 +13,10 @@
 //!
 //! Every expected value below was read off PostgreSQL 17.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::{Connection, types::FromSql};
+
+use crate::helpers::raw_query::FromCell;
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, tags TEXT[]);";
 
@@ -33,17 +35,17 @@ fn translate(pg: &str) -> Vec<String> {
 
 /// Applies everything but the last statement, then reads the last one's first
 /// column.
-fn evaluate<T: FromSql>(pg: &str) -> T {
+fn evaluate<T: FromCell>(pg: &str) -> T {
     let mut statements = translate(pg);
     let probe = statements.pop().expect("a probe statement");
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .unwrap_or_else(|error| panic!("emitted setup failed: {error}\n{statement}"));
     }
-    connection
-        .query_row(&probe, [], |row| row.get::<_, T>(0))
+    crate::helpers::raw_query::query_value::<T>(&mut connection, &probe, [])
         .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"))
 }
 
@@ -102,18 +104,18 @@ fn a_column_holding_each_case_answers_as_postgresql_does() {
          SELECT array_to_string(tags, ',') FROM t ORDER BY id;",
     );
     let (probe, setup) = statements.split_last().expect("a probe statement");
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in setup {
         connection
-            .execute_batch(&format!("{statement};"))
+            .batch_execute(&format!("{statement};"))
             .unwrap_or_else(|error| panic!("emitted setup failed: {error}\n{statement}"));
     }
-    let mut prepared = connection.prepare(probe).expect("prepare the probe");
-    let answers: Vec<Option<String>> = prepared
-        .query_map([], |row| row.get::<_, Option<String>>(0))
+    let answers: Vec<Option<String>> = crate::helpers::raw_query::query(&mut connection, probe, [])
         .expect("query")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("read every row");
+        .into_iter()
+        .map(|row| row.get::<Option<String>>(0))
+        .collect();
     assert_eq!(
         answers,
         vec![Some(String::new()), Some("a,b".to_string()), None, Some(String::new())]

@@ -5,6 +5,7 @@
 //! Standalone INTERVAL stays unsupported (no SQLite target). Every request
 //! runs in UTC, whose calendar SQLite's modifiers compute.
 
+use diesel::connection::SimpleConnection;
 use pg2sqlite::prelude::Pg2Sqlite;
 
 use crate::helpers::{
@@ -72,20 +73,19 @@ fn p1_default_now_plus_interval() {
 
 #[test]
 fn p1_apply_roundtrip_seven_days_default() {
-    use rusqlite::Connection;
+    use diesel::Connection;
     let script = translate(
         "CREATE TABLE jobs (id INTEGER PRIMARY KEY, deadline TIMESTAMP NOT NULL DEFAULT (NOW() + INTERVAL '7 days'));\n\
          INSERT INTO jobs (id) VALUES (1);",
     );
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&script).expect("apply");
-    let days: f64 = conn
-        .query_row(
-            "SELECT julianday(deadline) - julianday('now') FROM jobs WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+    conn.batch_execute(&script).expect("apply");
+    let days: f64 = helpers::raw_query::query_value(
+        &mut conn,
+        "SELECT julianday(deadline) - julianday('now') FROM jobs WHERE id = 1",
+        [],
+    )
+    .unwrap();
     assert!((6.9..7.1).contains(&days), "deadline ~7 days, got {days}");
 }
 

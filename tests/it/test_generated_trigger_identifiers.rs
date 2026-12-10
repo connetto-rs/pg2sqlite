@@ -1,6 +1,7 @@
 //! Regression tests for trigger identifiers built through direct AST
 //! construction.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 #[test]
@@ -30,9 +31,9 @@ fn fts5_generated_trigger_sql_handles_quoted_identifiers() {
     );
     // Execute all translated statements to verify the output is valid SQLite.
     {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
         for stmt in &translated {
-            conn.execute_batch(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
+            conn.batch_execute(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
         }
     }
 }
@@ -61,15 +62,15 @@ fn vec0_generated_trigger_sql_handles_quoted_identifiers() {
             .any(|sql| sql.contains("CREATE TRIGGER \"embeddings-bad_embedding_vec_ai\"")),
         "Expected generated vec0 trigger in translated SQL"
     );
-    // Execute translated DDL, skipping vec0 virtual tables that need the
-    // sqlite-vec extension loaded (unavailable in the standard test runtime).
+    // Executes the translated DDL without sqlite-vec, so the vec0 virtual
+    // tables are skipped.
     {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
         for stmt in &translated {
             if stmt.contains("USING vec0") {
                 continue;
             }
-            conn.execute_batch(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
+            conn.batch_execute(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
         }
     }
 }

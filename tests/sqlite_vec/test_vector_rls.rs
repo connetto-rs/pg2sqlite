@@ -6,7 +6,7 @@
 
 #![allow(dead_code, clippy::cast_sign_loss, clippy::cast_precision_loss)]
 
-use diesel::prelude::*;
+use diesel::{connection::SimpleConnection, prelude::*};
 use helpers::establish_connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
@@ -109,28 +109,18 @@ fn test_vec0_rls_triggers_reference_backing_table() -> Result<(), Box<dyn std::e
         "DELETE trigger should be ON embeddings_rls (backing table), got: {delete_trigger}"
     );
 
-    // Execute translated DDL (skip vec0 virtual tables that need the sqlite-vec
-    // extension loaded, which is unavailable in the standard test runtime).
-    {
-        let conn = rusqlite::Connection::open_in_memory()?;
-        for s in &translated_sql {
-            if s.contains("USING vec0") {
-                continue;
-            }
-            conn.execute_batch(&format!("{s};")).expect("translated SQL must execute in SQLite");
-        }
+    helpers::register_sqlite_vec();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
+    for s in &translated_sql {
+        conn.batch_execute(&format!("{s};")).expect("translated SQL must execute in SQLite");
     }
     Ok(())
 }
 
-/// Diesel functionality test: verify that vec0 sync actually works with RLS
-/// tables.
-///
-/// Note: Ignored because sqlite-vec needs to be loaded via rusqlite.
-/// See test_vector_semantic.rs for proper sqlite-vec testing patterns.
+/// Verifies `vec0` synchronization through an RLS view.
 #[test]
-#[ignore = "sqlite-vec requires rusqlite, see test_vector_semantic.rs"]
 fn test_vec0_sync_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
+    helpers::register_sqlite_vec();
     let mut conn = establish_connection();
     let fixture = include_str!("../fixtures/vector_rls.sql");
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit".to_string());
@@ -199,17 +189,10 @@ fn test_role_filtered_vector_translation_keeps_vec0_artifacts()
         "Role-filtered translation should emit vec0 triggers on backing table, got:\n{output}"
     );
 
-    // Execute translated DDL (skip vec0 virtual tables that need the sqlite-vec
-    // extension loaded, which is unavailable in the standard test runtime).
-    {
-        let conn = rusqlite::Connection::open_in_memory()?;
-        for stmt in &translated {
-            let s = stmt.to_string();
-            if s.contains("USING vec0") {
-                continue;
-            }
-            conn.execute_batch(&format!("{s};")).expect("translated SQL must execute in SQLite");
-        }
+    helpers::register_sqlite_vec();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
+    for stmt in &translated {
+        conn.batch_execute(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
     }
     Ok(())
 }

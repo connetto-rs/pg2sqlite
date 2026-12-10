@@ -8,9 +8,17 @@
 //! The literal cases read the declared value back out of the row, so a default
 //! that is mangled rather than lost is visible.
 
-use rusqlite::Connection;
+use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 
 use crate::helpers;
+
+#[derive(Debug, thiserror::Error)]
+enum TriggerError {
+    #[error("{0}")]
+    Translation(String),
+    #[error(transparent)]
+    Execution(#[from] diesel::result::Error),
+}
 
 /// The schema and trigger around the body under test.
 fn template(body: &str) -> String {
@@ -25,22 +33,21 @@ fn template(body: &str) -> String {
 }
 
 /// Translate a trigger whose function body is `body`, then apply it.
-fn apply(body: &str) -> Result<Connection, String> {
-    let statements = helpers::translate_default_statements(&template(body))?;
+fn apply(body: &str) -> Result<SqliteConnection, TriggerError> {
+    let statements = helpers::translate_default_statements(&template(body))
+        .map_err(TriggerError::Translation)?;
 
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for statement in &statements {
-        connection
-            .execute_batch(&format!("{statement};"))
-            .map_err(|error| format!("{error}\n{statement}"))?;
+        connection.batch_execute(&format!("{statement};"))?;
     }
     Ok(connection)
 }
 
 /// Declare `v_msg` with `default`, write it into the row, and return what was
 /// stored. A default the scanner cut short comes back short.
-fn stored_default(default: &str) -> Result<Option<String>, String> {
-    let connection = apply(&format!(
+fn stored_default(default: &str) -> Result<Option<String>, TriggerError> {
+    let mut connection = apply(&format!(
         "DECLARE
              v_msg TEXT := {default};
          BEGIN
@@ -48,10 +55,9 @@ fn stored_default(default: &str) -> Result<Option<String>, String> {
              RETURN NEW;
          END;"
     ))?;
-    connection.execute("INSERT INTO t VALUES (1, 5, NULL)", []).map_err(|e| e.to_string())?;
-    connection
-        .query_row("SELECT note FROM log", [], |row| row.get(0))
-        .map_err(|error| error.to_string())
+    crate::helpers::raw_query::execute(&mut connection, "INSERT INTO t VALUES (1, 5, NULL)", [])?;
+    crate::helpers::raw_query::query_value(&mut connection, "SELECT note FROM log", [])
+        .map_err(TriggerError::from)
 }
 
 /// R52: `BEGIN` and `END` inside a DECLARE default split the body in the wrong
@@ -105,7 +111,7 @@ fn a_dollar_quoted_default_is_scanned_as_one_token() {
 #[test]
 fn a_keyword_inside_a_comment_is_not_a_keyword() {
     for comment in ["-- RAISE EXCEPTION never happens; END", "/* RAISE EXCEPTION happens; END */"] {
-        let connection = apply(&format!(
+        let mut connection = apply(&format!(
             "BEGIN
                  {comment}
                  INSERT INTO log (note) VALUES ('ok');
@@ -113,9 +119,15 @@ fn a_keyword_inside_a_comment_is_not_a_keyword() {
              END;"
         ))
         .unwrap_or_else(|error| panic!("`{comment}` must be ignored: {error}"));
-        connection.execute("INSERT INTO t VALUES (1, 5, NULL)", []).expect("insert");
+        crate::helpers::raw_query::execute(
+            &mut connection,
+            "INSERT INTO t VALUES (1, 5, NULL)",
+            [],
+        )
+        .expect("insert");
         let note: Option<String> =
-            connection.query_row("SELECT note FROM log", [], |row| row.get(0)).expect("row");
+            crate::helpers::raw_query::query_value(&mut connection, "SELECT note FROM log", [])
+                .expect("row");
         assert_eq!(note, Some("ok".to_string()), "{comment}");
     }
 }
@@ -123,7 +135,7 @@ fn a_keyword_inside_a_comment_is_not_a_keyword() {
 /// R55: an identifier that merely contains a keyword must not be rewritten.
 #[test]
 fn an_identifier_containing_a_keyword_is_left_alone() {
-    let connection = apply(
+    let mut connection = apply(
         "DECLARE
              myelsif INT := 1;
          BEGIN
@@ -134,8 +146,10 @@ fn an_identifier_containing_a_keyword_is_left_alone() {
          END;",
     )
     .expect("the identifier must not be rewritten");
-    connection.execute("INSERT INTO t VALUES (1, 5, NULL)", []).expect("insert");
+    crate::helpers::raw_query::execute(&mut connection, "INSERT INTO t VALUES (1, 5, NULL)", [])
+        .expect("insert");
     let note: Option<String> =
-        connection.query_row("SELECT note FROM log", [], |row| row.get(0)).expect("row");
+        crate::helpers::raw_query::query_value(&mut connection, "SELECT note FROM log", [])
+            .expect("row");
     assert_eq!(note, Some("positive".to_string()));
 }

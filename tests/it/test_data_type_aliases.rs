@@ -3,7 +3,7 @@
 //! Covers integer, float, numeric, binary, text, bit, and temporal type
 //! aliases, typed string literals, and a Diesel end-to-end integration test.
 
-use diesel::prelude::*;
+use diesel::{connection::SimpleConnection, prelude::*};
 use helpers::translate_sql;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
@@ -392,7 +392,7 @@ fn float_with_a_precision_maps_to_real() {
     }
 }
 fn execute_pg(pg_sql: &str) {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     let stmts = Pg2Sqlite::default()
         .sql(pg_sql)
         .unwrap()
@@ -400,7 +400,7 @@ fn execute_pg(pg_sql: &str) {
         .unwrap()
         .into_vec();
     for s in &stmts {
-        conn.execute_batch(&format!("{s};"))
+        conn.batch_execute(&format!("{s};"))
             .unwrap_or_else(|e| panic!("emitted SQL failed: {e}\n{s}"));
     }
 }

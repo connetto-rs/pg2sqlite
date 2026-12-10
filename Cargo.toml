@@ -56,6 +56,10 @@ diesel-dynamic-schema = { git = "https://github.com/diesel-rs/diesel", branch = 
 half = "2.7"
 insta = "1.47.2"
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "postgres", "sqlite"] }
+# Bundles the SQLite diesel links, and types the handle the extension loaders
+# pass to `sqlite3_vec_init` and SQLiteGIS.
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
+# Lets a test SQL function raise an error, which a diesel-registered function cannot.
 rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 sqlite-vec = "0.1.9"
 # Lints the tables the translation adds for itself.
@@ -159,22 +163,24 @@ path = "tests/it/main.rs"
 name = "test_postgres_harness_lifecycle"
 path = "tests/test_postgres_harness_lifecycle.rs"
 
-# Separate because sqlite-vec is registered with `sqlite3_auto_extension`,
-# which loads it into every later connection in the process.
+# Separate because sqlite-vec is registered with diesel's
+# `register_auto_extension`, which loads it into every later connection in the
+# process.
 [[test]]
 name = "sqlite_vec"
 path = "tests/sqlite_vec/main.rs"
 
-# Separate because SQLiteGIS is registered with `sqlite3_auto_extension`,
-# which loads it into every later connection in the process.
+# Separate because SQLiteGIS is registered with diesel's
+# `register_auto_extension`, which loads it into every later connection in the
+# process.
 [[test]]
 name = "sqlitegis"
 path = "tests/sqlitegis/main.rs"
 required-features = ["sqlitegis"]
 
 # Separate because it registers both sqlite-vec and, with the `sqlitegis`
-# feature, SQLiteGIS with `sqlite3_auto_extension`, so it shares a process
-# with neither group above.
+# feature, SQLiteGIS as auto-extensions, so it shares a process with neither
+# group above.
 [[test]]
 name = "test_playground_sample_queries"
 path = "tests/test_playground_sample_queries.rs"

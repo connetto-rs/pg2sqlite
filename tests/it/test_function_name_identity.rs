@@ -19,9 +19,9 @@
 //! Types take the quoting half of that rule and not the prefix half, because an
 //! extension may be installed into a named schema, which is why
 //! `public.vector` maps to `BLOB` and must keep doing so.
+use diesel::Connection;
 use helpers::translate_pg as translate;
 use pg2sqlite::prelude::Pg2SqliteOptions;
-use rusqlite::Connection;
 
 use crate::helpers;
 
@@ -39,9 +39,9 @@ fn run_one(pg: &str, options: &Pg2SqliteOptions) -> String {
         .iter()
         .find(|s| !s.starts_with("PRAGMA"))
         .unwrap_or_else(|| panic!("expected a user statement in: {emitted:?}"));
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
-    connection
-        .query_row(probe, [], |row| row.get::<_, String>(0))
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    helpers::raw_query::query_value::<String>(&mut connection, probe, [])
         .unwrap_or_else(|error| panic!("emitted statement failed: {error}\n{probe}"))
 }
 

@@ -8,8 +8,8 @@
 //! RETURNING (including auto-assigned integer primary keys) must
 //! come back as the value actually stored.
 
+use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
-use rusqlite::Connection;
 
 use crate::helpers::deployment::{caller, deployment};
 
@@ -80,32 +80,34 @@ fn translate_query_tail(pg_query: &str, schema: &str, opts: &Pg2SqliteOptions) -
         .join("\n")
 }
 
-fn open_with_session_user() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.create_scalar_function(
-        "current_app_user",
-        0,
-        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-        |_| Ok(42i64),
-    )
-    .unwrap();
-    conn
+#[diesel::declare_sql_function]
+extern "SQL" {
+    fn current_app_user() -> diesel::sql_types::BigInt;
+}
+
+fn open_with_session_user() -> diesel::sqlite::SqliteConnection {
+    let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+    current_app_user_utils::register_impl(&mut connection, || 42i64).unwrap();
+    connection
 }
 
 #[test]
 fn insert_returning_id_yields_the_assigned_primary_key() {
     let opts = opts();
-    let conn = open_with_session_user();
-    conn.execute_batch(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
+    let mut conn = open_with_session_user();
+    conn.batch_execute(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
 
     let sql = translate_query_tail(
         "INSERT INTO documents (owner_id, title) VALUES (42, 'r') RETURNING id",
         RLS_SCHEMA,
         &opts,
     );
-    let returned: Option<i64> = conn
-        .query_row(sql.trim_end_matches(";\n").trim_end_matches(';'), [], |r| r.get(0))
-        .expect("RETURNING id must produce a row");
+    let returned: Option<i64> = crate::helpers::raw_query::query_value(
+        &mut conn,
+        sql.trim_end_matches(";\n").trim_end_matches(';'),
+        [],
+    )
+    .expect("RETURNING id must produce a row");
     let id = returned
         .expect("RETURNING id must surface the auto-assigned PK from the backing table, got NULL");
     assert!(id > 0, "the returned PK should be a positive integer, got {id}");
@@ -119,17 +121,20 @@ fn insert_returning_when_policy_fails_raises() {
     // bypass policy enforcement (the backing-table BEFORE INSERT
     // guard trigger picks up the slack).
     let opts = opts();
-    let conn = open_with_session_user();
-    conn.execute_batch(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
+    let mut conn = open_with_session_user();
+    conn.batch_execute(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
 
     let sql = translate_query_tail(
         "INSERT INTO documents (owner_id, title) VALUES (99, 't') RETURNING id",
         RLS_SCHEMA,
         &opts,
     );
-    let err = conn
-        .query_row(sql.trim_end_matches(";\n").trim_end_matches(';'), [], |r| r.get::<_, i64>(0))
-        .expect_err("policy must reject RETURNING-bearing INSERT with foreign owner_id");
+    let err = crate::helpers::raw_query::query_value::<i64>(
+        &mut conn,
+        sql.trim_end_matches(";\n").trim_end_matches(';'),
+        [],
+    )
+    .expect_err("policy must reject RETURNING-bearing INSERT with foreign owner_id");
     let err_msg = err.to_string();
     assert!(
         err_msg.contains("row-level security policy") || err_msg.contains("RLS"),
@@ -157,9 +162,9 @@ fn plain_insert_still_uses_view_path() {
         last.contains("INSERT INTO documents (") && !last.contains("documents_rls"),
         "plain INSERT must target the view, got: {last}"
     );
-    let conn = open_with_session_user();
-    conn.execute_batch(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
-    conn.execute_batch(&format!("{last};")).unwrap();
+    let mut conn = open_with_session_user();
+    conn.batch_execute(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
+    conn.batch_execute(&format!("{last};")).unwrap();
 }
 
 #[test]
@@ -189,27 +194,30 @@ fn insert_returning_through_custom_rls_suffix() {
         last.contains("INSERT INTO documents_inner"),
         "rewrite must use the configured suffix, got: {last}"
     );
-    let conn = open_with_session_user();
-    conn.execute_batch(&translate(RLS_SCHEMA, &custom_opts)).expect("apply schema");
-    conn.execute_batch(&format!("{last};")).unwrap();
+    let mut conn = open_with_session_user();
+    conn.batch_execute(&translate(RLS_SCHEMA, &custom_opts)).expect("apply schema");
+    conn.batch_execute(&format!("{last};")).unwrap();
 }
 
 #[test]
 fn insert_returning_star_yields_full_row_from_backing_table() {
     let opts = opts();
-    let conn = open_with_session_user();
-    conn.execute_batch(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
+    let mut conn = open_with_session_user();
+    conn.batch_execute(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
 
     let sql = translate_query_tail(
         "INSERT INTO documents (owner_id, title) VALUES (42, 'star') RETURNING *",
         RLS_SCHEMA,
         &opts,
     );
-    let (id, owner_id, title): (Option<i64>, Option<i64>, Option<String>) = conn
-        .query_row(sql.trim_end_matches(";\n").trim_end_matches(';'), [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .expect("RETURNING * must produce a row");
+    let row = crate::helpers::raw_query::query_row(
+        &mut conn,
+        sql.trim_end_matches(";\n").trim_end_matches(';'),
+        [],
+    )
+    .expect("RETURNING * must produce a row");
+    let (id, owner_id, title): (Option<i64>, Option<i64>, Option<String>) =
+        (row.get(0), row.get(1), row.get(2));
 
     assert!(id.is_some(), "RETURNING * must surface the assigned PK, got NULL");
     assert_eq!(owner_id, Some(42), "owner_id must come back as written");
@@ -274,17 +282,20 @@ fn monitor_mode_refuses_returning_star() {
 #[test]
 fn monitor_mode_returns_a_column_the_caller_wrote() {
     let opts = monitor_opts();
-    let conn = open_with_session_user();
-    conn.execute_batch(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
+    let mut conn = open_with_session_user();
+    conn.batch_execute(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
 
     let sql = translate_query_tail(
         "INSERT INTO documents (owner_id, title) VALUES (42, 'written') RETURNING title",
         RLS_SCHEMA,
         &opts,
     );
-    let title: Option<String> = conn
-        .query_row(sql.trim_end_matches(";\n").trim_end_matches(';'), [], |r| r.get(0))
-        .expect("a caller-written column comes back through the view");
+    let title: Option<String> = crate::helpers::raw_query::query_value(
+        &mut conn,
+        sql.trim_end_matches(";\n").trim_end_matches(';'),
+        [],
+    )
+    .expect("a caller-written column comes back through the view");
 
     assert_eq!(title.as_deref(), Some("written"));
 }
@@ -532,23 +543,22 @@ fn translate_grant_query(pg_query: &str) -> Result<String, pg2sqlite::errors::Er
 /// the acting role's grants itself, the way the view would.
 #[test]
 fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&translate(GRANT_SCHEMA, &grant_opts())).expect("apply schema");
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+    conn.batch_execute(&translate(GRANT_SCHEMA, &grant_opts())).expect("apply schema");
 
     let star = translate_grant_query("INSERT INTO items (id, owner) VALUES (1, 'a') RETURNING *")
         .expect("an insert of insertable columns translates");
-    let mut statement = conn.prepare(&star).expect("prepare the redirected insert");
-    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
+    let row = crate::helpers::raw_query::query_row(&mut conn, &star, [])
+        .expect("the redirected insert runs");
+    let names: Vec<String> = row.column_names().map(str::to_owned).collect();
     assert_eq!(names, ["id", "owner", "title"], "RETURNING * names the readable columns");
-    let row: (i64, String) = statement.query_row([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let row: (i64, String) = (row.get(0), row.get(1));
     assert_eq!(row, (1, "a".to_owned()));
 
-    let returned = |query: &str| -> Vec<String> {
+    let mut returned = |query: &str| -> Vec<String> {
         let sql = translate_grant_query(query).expect(query);
-        let mut statement = conn.prepare(&sql).expect(query);
-        let names = statement.column_names().map(str::to_owned).collect();
-        statement.query_row([], |_| Ok(())).expect(query);
-        names
+        let row = crate::helpers::raw_query::query_row(&mut conn, &sql, []).expect(query);
+        row.column_names().map(str::to_owned).collect()
     };
     assert_eq!(
         returned("INSERT INTO items VALUES (2, 'b') RETURNING items.*"),

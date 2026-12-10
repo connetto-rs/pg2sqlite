@@ -10,8 +10,8 @@
 //! The expected PostgreSQL values are from the documented semantics of each
 //! function, noted per test.
 
+use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT, n INT);";
 
@@ -30,33 +30,32 @@ fn translate(pg: &str) -> Vec<String> {
 /// `select_list` and return it as text.
 fn eval_on(row: &str, select_list: &str) -> Option<String> {
     let script = translate(&format!("{DDL}\nSELECT {select_list} FROM t WHERE id = 1;"));
-    let conn = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut conn = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for stmt in &script[..script.len() - 1] {
-        conn.execute_batch(&format!("{stmt};"))
+        conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("emitted DDL failed: {e}\n{stmt}"));
     }
-    conn.execute_batch(row).expect("seed row");
+    conn.batch_execute(row).expect("seed row");
     let probe = script.last().expect("a query");
-    conn.query_row(probe, [], |r| r.get::<_, Option<String>>(0))
+    crate::helpers::raw_query::query_value::<Option<String>>(&mut conn, probe, [])
         .unwrap_or_else(|e| panic!("emitted query failed: {e}\n{probe}"))
 }
 
 /// Rows surviving a translated WHERE clause, in id order.
 fn rows_matching(predicate: &str) -> Vec<String> {
     let script = translate(&format!("{DDL}\nSELECT s FROM t WHERE {predicate} ORDER BY id;"));
-    let conn = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut conn = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for stmt in &script[..script.len() - 1] {
-        conn.execute_batch(&format!("{stmt};")).expect("emitted DDL");
+        conn.batch_execute(&format!("{stmt};")).expect("emitted DDL");
     }
-    conn.execute_batch("INSERT INTO t (id, s) VALUES (1, 'Alpha'), (2, 'alpha'), (3, 'beta');")
+    conn.batch_execute("INSERT INTO t (id, s) VALUES (1, 'Alpha'), (2, 'alpha'), (3, 'beta');")
         .expect("seed rows");
     let probe = script.last().expect("a query");
-    let mut stmt =
-        conn.prepare(probe).unwrap_or_else(|e| panic!("emitted query failed: {e}\n{probe}"));
-    stmt.query_map([], |r| r.get::<_, String>(0))
-        .expect("runs")
-        .collect::<Result<_, _>>()
-        .expect("decodes")
+    crate::helpers::raw_query::query(&mut conn, probe, [])
+        .unwrap_or_else(|error| panic!("emitted query failed {error}\n{probe}"))
+        .into_iter()
+        .map(|row| row.get::<String>(0))
+        .collect()
 }
 
 /// PostgreSQL's `LIKE` is case-sensitive. SQLite's is case-insensitive for
@@ -98,19 +97,18 @@ fn like_against_a_column_pattern_is_case_sensitive() {
     let script = translate(&format!(
         "{DDL}\nSELECT a.s FROM t AS a JOIN t AS b ON a.s LIKE b.s WHERE b.id = 2 ORDER BY a.id;"
     ));
-    let conn = Connection::open_in_memory().expect("in-memory SQLite");
+    let mut conn = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
     for stmt in &script[..script.len() - 1] {
-        conn.execute_batch(&format!("{stmt};")).expect("emitted DDL");
+        conn.batch_execute(&format!("{stmt};")).expect("emitted DDL");
     }
-    conn.execute_batch("INSERT INTO t (id, s) VALUES (1, 'Alpha'), (2, 'alpha');")
+    conn.batch_execute("INSERT INTO t (id, s) VALUES (1, 'Alpha'), (2, 'alpha');")
         .expect("seed rows");
     let probe = script.last().expect("a query");
-    let mut stmt = conn.prepare(probe).expect("emitted query parses");
-    let got: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))
+    let got: Vec<String> = crate::helpers::raw_query::query(&mut conn, probe, [])
         .expect("runs")
-        .collect::<Result<_, _>>()
-        .expect("decodes");
+        .into_iter()
+        .map(|row| row.get::<String>(0))
+        .collect();
     assert_eq!(got, vec!["alpha".to_string()], "only the exact-case row matches in PostgreSQL");
 }
 

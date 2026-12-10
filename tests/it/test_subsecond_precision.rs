@@ -14,9 +14,8 @@
 //! Every expected value below was read off PostgreSQL 17 before the change.
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::types::FromSql;
 
-use crate::helpers;
+use crate::{helpers, helpers::raw_query::FromCell};
 const TABLE: &str = "CREATE TABLE t (ts TIMESTAMP, n DOUBLE PRECISION);";
 
 fn translate(pg: &str) -> String {
@@ -30,7 +29,7 @@ fn translate(pg: &str) -> String {
         .expect("a probe statement")
 }
 
-fn evaluate<T: FromSql>(pg: &str) -> T {
+fn evaluate<T: FromCell>(pg: &str) -> T {
     helpers::evaluate_probe(&translate(pg))
 }
 

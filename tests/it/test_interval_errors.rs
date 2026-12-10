@@ -1,5 +1,6 @@
 //! Tests for INTERVAL expression rejection and error messages.
 
+use diesel::{Connection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 use crate::helpers::deployment::{utc_request, utc_script};
@@ -106,9 +107,8 @@ fn translated_value(sql: &str) -> String {
         .expect("translation")
         .into_vec();
     let probe = statements.last().expect("a select").clone();
-    let connection = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-    connection
-        .query_row(&probe, [], |row| row.get::<_, String>(0))
+    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    crate::helpers::raw_query::query_value::<String>(&mut connection, &probe, [])
         .unwrap_or_else(|error| panic!("probe failed: {error}\n{probe}"))
 }
 

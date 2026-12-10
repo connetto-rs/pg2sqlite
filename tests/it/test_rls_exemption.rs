@@ -6,7 +6,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
+use diesel::{
+    Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection,
+    connection::SimpleConnection,
+};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sqlippy::prelude::{Constrainer, DefaultConstrainer, ParseOptions, ParserDB};
 use sqlparser::dialect::SQLiteDialect;
@@ -929,7 +932,7 @@ fn restrictive_and_one_sided_update_guards_honour_exemption() {
 
 #[test]
 fn hardened_connection_accepts_only_innocuous_exemption_function() {
-    use rusqlite::functions::FunctionFlags;
+    use diesel::sqlite::SqliteFunctionBehavior;
 
     let translated = translated(
         POLICY_SCHEMA,
@@ -937,32 +940,46 @@ fn hardened_connection_accepts_only_innocuous_exemption_function() {
             .with_rls_audit_table_name("rls_audit")
             .with_rls_exemption_function(EXEMPTION_FUNCTION),
     );
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS;
-    let connection = rusqlite::Connection::open_in_memory().expect("open hardened SQLite");
+    let flags = SqliteFunctionBehavior::INNOCUOUS;
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("open hardened SQLite");
     connection
-        .create_scalar_function(EXEMPTION_FUNCTION, 0, flags, |_| Ok(true))
+        .register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
+            EXEMPTION_FUNCTION,
+            flags,
+            || true,
+        )
         .expect("register innocuous exemption");
-    connection.execute_batch("PRAGMA trusted_schema = OFF").expect("disable trusted schema");
+    connection.batch_execute("PRAGMA trusted_schema = OFF").expect("disable trusted schema");
     for statement in &translated {
-        connection.execute_batch(statement).expect("apply hardened DDL");
+        connection.batch_execute(statement).expect("apply hardened DDL");
     }
-    // rusqlite is required here because the project's Diesel version cannot set
-    // SQLITE_INNOCUOUS.
-    connection
-        .execute("INSERT INTO shared_items_rls (id, owner, body) VALUES (1, 'bob', 'server')", [])
-        .expect("innocuous exemption runs from the trigger");
+    crate::helpers::raw_query::execute(
+        &mut connection,
+        "INSERT INTO shared_items_rls (id, owner, body) VALUES (1, 'bob', 'server')",
+        [],
+    )
+    .expect("innocuous exemption runs from the trigger");
 
-    let unsafe_connection = rusqlite::Connection::open_in_memory().expect("open unsafe SQLite");
+    let mut unsafe_connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("open unsafe SQLite");
     unsafe_connection
-        .create_scalar_function(EXEMPTION_FUNCTION, 0, FunctionFlags::SQLITE_UTF8, |_| Ok(true))
+        .register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
+            EXEMPTION_FUNCTION,
+            SqliteFunctionBehavior::empty(),
+            || true,
+        )
         .expect("register non-innocuous exemption");
-    unsafe_connection.execute_batch("PRAGMA trusted_schema = OFF").expect("disable trusted schema");
+    unsafe_connection.batch_execute("PRAGMA trusted_schema = OFF").expect("disable trusted schema");
     for statement in &translated {
-        unsafe_connection.execute_batch(statement).expect("apply unsafe DDL");
+        unsafe_connection.batch_execute(statement).expect("apply unsafe DDL");
     }
-    let error = unsafe_connection
-        .execute("INSERT INTO shared_items_rls (id, owner, body) VALUES (1, 'bob', 'server')", [])
-        .expect_err("non-innocuous schema function must fail");
+    let error = crate::helpers::raw_query::execute(
+        &mut unsafe_connection,
+        "INSERT INTO shared_items_rls (id, owner, body) VALUES (1, 'bob', 'server')",
+        [],
+    )
+    .expect_err("non-innocuous schema function must fail");
     assert!(error.to_string().contains("unsafe use"));
 }
 

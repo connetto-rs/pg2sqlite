@@ -1,6 +1,6 @@
 //! Tests for COLLATE clause translation and validation.
 
-use diesel::{RunQueryDsl, SqliteConnection, prelude::*};
+use diesel::{RunQueryDsl, SqliteConnection, connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 use crate::helpers;
@@ -75,9 +75,9 @@ fn test_collate_translation() {
 
     assert!(select_stmt.contains("COLLATE"), "Should contain COLLATE clause, got: {select_stmt}");
 
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     for s in &translated {
-        conn.execute_batch(&format!("{s};"))
+        conn.batch_execute(&format!("{s};"))
             .unwrap_or_else(|e| panic!("emitted SQL failed: {e}\n{s}"));
     }
 }
