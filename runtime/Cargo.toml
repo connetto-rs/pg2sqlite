@@ -27,7 +27,7 @@ optional = true
 
 [dependencies.diesel-dynamic-schema]
 git = "https://github.com/diesel-rs/diesel"
-branch = "upstream/sqlite-table-valued-functions-dynamic"
+branch = "upstream/sqlite-table-function-registration"
 default-features = false
 features = ["sqlite"]
 optional = true

@@ -29,36 +29,51 @@ impl<S: core::fmt::Display> HelperFunction<S> {
     ///
     /// # Errors
     ///
-    /// The error SQLite answers when it refuses the registration.
+    /// The refusal when the function cannot be declared, such as a parameter
+    /// named like a column under SQLite's case-insensitive comparison.
     pub fn register(
         &self,
         connection: &mut diesel::sqlite::SqliteConnection,
     ) -> diesel::QueryResult<()> {
         use alloc::string::ToString;
 
-        use diesel::RunQueryDsl;
-        use diesel_dynamic_schema::dynamic_value::{Any, DynamicRow, SqliteAnyValue};
-
-        let function = diesel_dynamic_schema::table(self.name.clone());
-        let columns = |names: &[String]| -> Vec<_> {
-            names.iter().map(|name| function.column::<Any, _>(name.clone())).collect()
-        };
-        let body = self.body.to_string();
-        connection.register_table_valued_function(
-            columns(&self.columns),
-            columns(&self.parameters),
-            diesel::sqlite::SqliteFunctionBehavior::INNOCUOUS,
-            // The body is translated SQL text, which no typed query can stand
-            // for.
-            move |connection, arguments: DynamicRow<SqliteAnyValue>| {
-                arguments
-                    .iter()
-                    .fold(
-                        diesel::sql_query(body.as_str()).into_boxed::<diesel::sqlite::Sqlite>(),
-                        |query, argument| argument.bind_to(query),
-                    )
-                    .load::<DynamicRow<SqliteAnyValue>>(connection)
+        use diesel::{
+            RunQueryDsl,
+            result::Error,
+            sqlite::{
+                OwnedSqliteBindValue, Sqlite, SqliteBindValue, SqliteFunctionBehavior,
+                SqliteTableFunction,
             },
-        )
+        };
+        use diesel_dynamic_schema::dynamic_value::DynamicRow;
+
+        let builder = self
+            .columns
+            .iter()
+            .fold(SqliteTableFunction::builder(self.name.as_str()), |builder, column| {
+                builder.column(column.as_str())
+            });
+        let body = self.body.to_string();
+        let function = self
+            .parameters
+            .iter()
+            .fold(builder, |builder, parameter| builder.parameter(parameter.as_str()))
+            .behavior(SqliteFunctionBehavior::INNOCUOUS)
+            .implementation(move |connection, arguments, rows| {
+                let arguments = DynamicRow::<OwnedSqliteBindValue>::from_row(arguments)
+                    .map_err(Error::DeserializationError)?;
+                // The body is translated SQL text, which no typed query can
+                // stand for.
+                let query = arguments.iter().fold(
+                    diesel::sql_query(body.as_str()).into_boxed::<Sqlite>(),
+                    |query, argument| argument.bind_to(query),
+                );
+                for row in query.load::<DynamicRow<OwnedSqliteBindValue>>(connection)? {
+                    rows.push(row.into_iter().map(SqliteBindValue::from))?;
+                }
+                Ok(())
+            })
+            .build()?;
+        connection.register_table_function(&function)
     }
 }
