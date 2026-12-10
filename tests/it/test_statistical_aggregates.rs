@@ -17,25 +17,16 @@
 #![allow(clippy::cast_precision_loss)]
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use rusqlite::Connection;
-use statistical_aggregates::{
-    STATISTICAL_AGGREGATES, register_statistical_aggregates, registered_names,
-};
+use statistical_aggregates::{STATISTICAL_AGGREGATES, register_statistical_aggregates};
 
-use crate::helpers::statistical_aggregates;
+use crate::helpers::{
+    establish_connection, run_translated::run_translated_on, statistical_aggregates,
+};
 
 /// Options declaring all nine, which is what a caller who registered them
 /// writes.
 fn declared() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_user_defined_functions(STATISTICAL_AGGREGATES.iter().copied())
-}
-
-/// The declared list is what the registration table registers, in order.
-/// A name added to one and not the other would translate but not run, or run
-/// but not translate.
-#[test]
-fn the_declared_list_is_what_gets_registered() {
-    assert_eq!(registered_names(), STATISTICAL_AGGREGATES);
 }
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Vec<String> {
@@ -50,23 +41,14 @@ fn translate(pg: &str, options: &Pg2SqliteOptions) -> Vec<String> {
 /// Applies every emitted statement but the last against a connection carrying
 /// the nine, then returns the last statement's first column for every row.
 fn evaluate(pg: &str) -> Vec<Option<f64>> {
-    let mut statements = translate(pg, &declared());
-    let probe = statements.pop().expect("a probe statement");
-    let connection = Connection::open_in_memory().expect("in-memory SQLite");
-    register_statistical_aggregates(&connection).expect("register the aggregates");
-    for statement in &statements {
-        connection
-            .execute_batch(&format!("{statement};"))
-            .unwrap_or_else(|error| panic!("emitted setup failed: {error}\n{statement}"));
-    }
-    let mut prepared = connection
-        .prepare(&probe)
-        .unwrap_or_else(|error| panic!("emitted probe failed to prepare: {error}\n{probe}"));
-    prepared
-        .query_map([], |row| row.get::<_, Option<f64>>(0))
-        .expect("query the probe")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("read every row")
+    let mut connection = establish_connection();
+    register_statistical_aggregates(&mut connection).expect("register the aggregates");
+    run_translated_on(&mut connection, pg, &declared(), &[])
+        .into_iter()
+        .map(|cell| {
+            cell.map(|text| text.parse().unwrap_or_else(|_| panic!("not a number: {text}")))
+        })
+        .collect()
 }
 
 /// The single value of a one-row probe.

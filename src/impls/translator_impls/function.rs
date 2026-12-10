@@ -1135,7 +1135,7 @@ fn classify_statistical_aggregate(name: &str, options: &Pg2SqliteOptions) -> Fun
          rewritten over avg, sum and count without losing precision: a running mean is stateful, \
          and the closed form is wrong by orders of magnitude once the values are large and close \
          together. Register an implementation on the destination, through diesel's #[aggregate] \
-         or rusqlite's create_window_function, and declare it with \
+         #[window] or rusqlite's create_window_function, and declare it with \
          with_user_defined_functions([\"{name}\"])."
     ))
 }
