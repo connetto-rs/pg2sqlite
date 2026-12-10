@@ -2,8 +2,8 @@
 //! the `Expr` type.
 
 use sql_traits::{
-    structs::{ColumnDefinition, ParserDB},
-    traits::{DatabaseLike, TableLike},
+    structs::{Collation, ColumnDefinition, ParserDB},
+    traits::{ColumnCollation, DatabaseLike, TableLike},
 };
 use sqlparser::{
     ast::{
@@ -35,10 +35,7 @@ use crate::{
         },
         idioms::{delimited_membership, single_character},
         interval::{ClockShift, IntervalShift, interval_shift, interval_shift_scaled},
-        object_name::{
-            fts_table_name, last_ident_value_or_display, postgres_catalog_function_name,
-            quoted_ident,
-        },
+        object_name::{fts_table_name, postgres_catalog_function_name, quoted_ident},
         query_builder::{
             from_relation, plain_table_factor, single_expr_query, table_function_factor,
         },
@@ -46,12 +43,12 @@ use crate::{
         request_zone::RequestZone,
         session_variable,
         shared_helpers::{
-            DeclaredCollation, declared_in_scope, declared_numeric_precision,
-            declared_type_matches, extract_column_references_from_function, function_arg_expr,
-            function_argument_exprs, inspect_declared_in_scope, is_bound_parameter,
-            is_integral_expression, is_scale_preserving_call, numeric_scale, query_output_find,
-            referenced_column_name, rescale_minor_units, scale_decimal_literal, scale_of,
-            scale_parameter, scope_declines_column, translate_expr_recursive,
+            declared_in_scope, declared_numeric_precision, declared_type_matches,
+            extract_column_references_from_function, function_argument_exprs,
+            inspect_declared_in_scope, is_bound_parameter, is_integral_expression,
+            is_scale_preserving_call, numeric_scale, query_output_find, referenced_column_name,
+            rescale_minor_units, scale_decimal_literal, scale_of, scale_parameter,
+            translate_expr_recursive,
         },
         temporal_arithmetic::{
             TemporalKind, epoch_of_temporal_difference, from_year_one, temporal_kind_of,
@@ -68,7 +65,7 @@ use crate::{
                 translate_array_literal, translate_array_subscript,
                 translate_quantified_over_array,
             },
-            case_fold,
+            case_fold, collation,
             create_index::FtsKey,
             data_type::{MAX_NUMERIC_PRECISION, exact_numeric_info, numeric_precision_and_scale},
             definer_helper::{helper_membership, helper_value},
@@ -1914,242 +1911,6 @@ fn membership_delimiter(delimiter: &Expr) -> Result<char, crate::errors::Error> 
     })
 }
 
-/// How a comparison under `collation` compares.
-///
-/// A name with no SQLite counterpart is neither bytes nor a collation the
-/// search could honour. `sqlite_collation` refuses it when the declaration
-/// itself is translated, but a query translated against a schema built
-/// elsewhere never revisits that DDL, so PostgreSQL's locale comparison
-/// would otherwise reach a byte search unchallenged.
-fn classify_collation(collation: &ObjectName) -> ComparisonCollation {
-    let Ok(mapped) = sqlite_collation(collation) else {
-        return ComparisonCollation::Unmappable(collation.clone());
-    };
-    let name = last_ident_value_or_display(&mapped).to_ascii_uppercase();
-    if name == "BINARY" { ComparisonCollation::Byte } else { ComparisonCollation::Named(name) }
-}
-
-/// Where a collation came from, since an explicit one outranks an inherited
-/// one in both engines.
-enum Derivation {
-    /// Written on the expression, which decides the comparison.
-    Explicit(ComparisonCollation),
-    /// Carried up from a column the expression reads.
-    Inherited(ComparisonCollation),
-}
-
-/// The collation `expr` carries, derived the way PostgreSQL derives one.
-///
-/// `instr()` compares bytes whatever collation its operands carry. Measured
-/// on SQLite 3.51.1, `'a' COLLATE NOCASE = 'A'` answers 1 where
-/// `instr(',a,', ',A,')` answers 0, so an equality that is not a byte
-/// comparison has no `instr()` form.
-///
-/// The derivation runs bottom up, because PostgreSQL carries a collation
-/// through the expressions built over a column while SQLite keeps one only
-/// through parentheses and a `CAST`. Measured on PostgreSQL 17 over a column
-/// with a nondeterministic ICU collation holding `'A'`, `k = 'a'`,
-/// `lower(k) = 'A'`, `trim(k) = 'a'` and `k || '' = 'a'` all answer true,
-/// where the same expressions answer 0 in SQLite.
-///
-/// Only a collation written on the operand itself decides the comparison.
-/// Inside a compound expression the strictest child decides instead, because
-/// PostgreSQL derives a `CASE` from its result arms rather than from its
-/// condition, and taking a nested explicit collation as the answer would read
-/// the wrong child. `lower(k COLLATE BINARY)` still compares bytes, since
-/// that child answers a byte comparison whatever `k` is declared.
-///
-/// That leaves one deliberate limit. PostgreSQL lets an explicit collation on
-/// one child outrank a collated sibling, as in `coalesce(k COLLATE "C", n)`
-/// over a collated `n`, where the comparison is a byte one. Telling that
-/// child apart from a `CASE` condition needs a list of which children carry
-/// each expression's result, and reading the wrong one there answers a
-/// membership test wrongly rather than refusing it, so the strictest child
-/// decides and the shape is refused.
-fn derived_collation(
-    expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Derivation, crate::errors::Error> {
-    match expr {
-        Expr::Nested(inner) => derived_collation(inner, schema, options),
-        Expr::Collate { collation, .. } => Ok(Derivation::Explicit(classify_collation(collation))),
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            Ok(Derivation::Inherited(reference_collation(expr, schema, options)?))
-        }
-        _ => {
-            let mut inherited = InheritedCollation::default();
-            for_each_child_expr(expr, &mut |child| inherited.read(child, schema, options));
-            Ok(Derivation::Inherited(inherited.settle()?))
-        }
-    }
-}
-
-/// The collation an expression inherits from its operands, the first other
-/// than bytes, refused only when an unsettled operand leaves none settled.
-#[derive(Default)]
-struct InheritedCollation {
-    inherited: Option<ComparisonCollation>,
-    refusal: Option<crate::errors::Error>,
-}
-
-impl InheritedCollation {
-    /// Takes in the collation `operand` carries.
-    fn read(
-        &mut self,
-        operand: &Expr,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
-    ) {
-        match derived_collation(operand, schema, options) {
-            Ok(Derivation::Explicit(collation) | Derivation::Inherited(collation)) => {
-                if collation != ComparisonCollation::Byte && self.inherited.is_none() {
-                    self.inherited = Some(collation);
-                }
-            }
-            Err(error) => self.refusal = self.refusal.take().or(Some(error)),
-        }
-    }
-
-    /// The collation the operands read so far settle on.
-    fn settle(self) -> Result<ComparisonCollation, crate::errors::Error> {
-        match (self.inherited, self.refusal) {
-            (Some(collation), _) => Ok(collation),
-            (None, Some(error)) => Err(error),
-            (None, None) => Ok(ComparisonCollation::Byte),
-        }
-    }
-}
-
-/// The collation the whole comparison runs under.
-///
-/// An explicit collation on either side decides it in PostgreSQL, whatever
-/// the other side inherits, so `k COLLATE "C" = ANY(string_to_array(setting,
-/// ','))` compares bytes however `setting` is declared.
-fn effective_collation(
-    left: &Expr,
-    text: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<ComparisonCollation, crate::errors::Error> {
-    let mut inherited = ComparisonCollation::Byte;
-    let mut refusal = None;
-    for operand in [left, text] {
-        match derived_collation(operand, schema, options) {
-            Ok(Derivation::Explicit(collation)) => return Ok(collation),
-            Ok(Derivation::Inherited(collation)) => {
-                if inherited == ComparisonCollation::Byte {
-                    inherited = collation;
-                }
-            }
-            Err(error) => refusal = refusal.or(Some(error)),
-        }
-    }
-    if inherited != ComparisonCollation::Byte {
-        return Ok(inherited);
-    }
-    match refusal {
-        Some(error) => Err(error),
-        None => Ok(ComparisonCollation::Byte),
-    }
-}
-
-/// The collation a comparison runs under, as far as the scope settles it.
-#[derive(PartialEq, Eq)]
-enum ComparisonCollation {
-    /// A byte comparison, which the search measures exactly.
-    Byte,
-    /// A collation the search cannot honour, named for the refusal.
-    Named(String),
-    /// A collation SQLite has no counterpart for, kept whole so the refusal
-    /// that owns that message can raise it.
-    Unmappable(ObjectName),
-}
-
-/// The collation the relations in scope declare for the column `reference`
-/// names.
-///
-/// A reference the scope answers with two disagreeing collations is refused
-/// rather than read as a byte comparison. SQLite gives a compound select the
-/// leftmost branch's collation, measured on 3.51.1 over a view whose left
-/// branch is a `NOCASE` column, where the view's own equality is
-/// case-insensitive and the search is not. A name the scope declines by rule
-/// carries no declaration to dispute, so `rowid` and a bare PL/pgSQL
-/// variable keep comparing bytes.
-fn reference_collation(
-    reference: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<ComparisonCollation, crate::errors::Error> {
-    match declared_collation(reference, schema, options)? {
-        Some(settled) => Ok(settled),
-        None if !collation_declined_by_rule(reference, options) => {
-            Err(crate::errors::Error::forward_refusal(format!(
-                "A membership test over string_to_array() becomes an instr() search, which \
-                 compares bytes, and the relations in scope do not settle the collation of \
-                 {reference}, so whether the equality it replaces compares bytes is unknown. A \
-                 compound select takes the collation of its leftmost branch, and a name a \
-                 PL/pgSQL variable also carries is not read as a column, so name the column \
-                 through a single branch, or rename the variable."
-            )))
-        }
-        None => Ok(ComparisonCollation::Byte),
-    }
-}
-
-/// True when the scope answers nothing for `operand` by rule, leaving no
-/// declaration to dispute.
-///
-/// `rowid` and the variable-value column are synthetic and carry no declared
-/// collation, and a bare name a PL/pgSQL variable holds is the variable
-/// rather than a column. Anything else the scope declines to answer stays
-/// unsettled instead of reading as bytes.
-fn collation_declined_by_rule(
-    operand: &Expr,
-    options: &crate::options::TranslationContext<'_>,
-) -> bool {
-    let Some(name) = referenced_column_name(operand) else { return true };
-    scope_declines_column(operand, name, options)
-}
-
-/// The collation the relations in scope declare for `operand`, or `None` when
-/// it names no column or the scope answers two collations for it.
-fn declared_collation(
-    operand: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Option<ComparisonCollation>, crate::errors::Error> {
-    declared_in_scope(
-        operand,
-        schema,
-        options,
-        |column| {
-            match column.collation() {
-                DeclaredCollation::TypeDefault => Some(ComparisonCollation::Byte),
-                DeclaredCollation::Named(collation) => Some(classify_collation(collation)),
-                DeclaredCollation::Call { arguments, scope } => {
-                    let scoped = options.with_definition_scope(*scope);
-                    let mut inherited = InheritedCollation::default();
-                    for argument in arguments.iter().filter_map(function_arg_expr) {
-                        inherited.read(argument, schema, &scoped);
-                    }
-                    // An argument whose collation is unsettled leaves the
-                    // call's unsettled too.
-                    inherited.settle().ok()
-                }
-                DeclaredCollation::Unnamed => None,
-            }
-        },
-        |expression, schema, options| {
-            // A view column's own expression carries the collation it reads,
-            // and an explicit one there decides just the same.
-            Ok(Some(match derived_collation(expression, schema, options)? {
-                Derivation::Explicit(collation) | Derivation::Inherited(collation) => collation,
-            }))
-        },
-    )
-}
-
 /// `x = ANY(string_to_array(a, d))`, and its `<> ALL` negation, as the
 /// [`delimited_membership`] search.
 ///
@@ -2200,23 +1961,24 @@ fn translate_delimited_membership(
         None if element_cast.is_some() => return Ok(None),
         None => Split::Text(membership_delimiter(delimiter)?),
     };
-    match effective_collation(left, text, schema, options)? {
-        ComparisonCollation::Byte => {}
-        // The message about a name SQLite has no counterpart for belongs to
-        // the mapping, which refuses it.
-        ComparisonCollation::Unmappable(collation) => {
-            sqlite_collation(&collation)?;
-        }
-        ComparisonCollation::Named(collation) => {
-            return Err(crate::errors::Error::forward_refusal(format!(
-                "A membership test over string_to_array() becomes an instr() search, and \
-                 SQLite's instr() compares bytes whatever collation its operands carry, so an \
-                 equality under COLLATE {collation} would answer differently from the search. \
-                 PostgreSQL carries that collation through the expressions built over the \
-                 column, so folding the operand does not drop it either. Compare a column \
-                 declared without a collation, or name a byte collation on the comparison."
-            )));
-        }
+    let derived = collation::comparison_collation(&[left, text], schema, options)?;
+    if derived.rules.collation == Collation::Unknown {
+        return Err(collation::undetermined_collation(&"a membership test over string_to_array()"));
+    }
+    // The default and the byte collations decide `=` by identity, so a
+    // collation that does not is a named one.
+    if let (false, ColumnCollation::Named(named)) =
+        (derived.rules.identity_equality, &derived.collation)
+    {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "A membership test over string_to_array() becomes an instr() search, and SQLite's \
+             instr() compares bytes whatever collation its operands carry, so an equality under \
+             the nondeterministic collation {name} would answer differently from the search. \
+             PostgreSQL carries that collation through the expressions built over the column, \
+             so folding the operand does not drop it either. Compare under a deterministic \
+             collation, or name one on the comparison with COLLATE.",
+            name = named.name()
+        )));
     }
     if !is_replayable(left, options) {
         return Err(reject_duplicated_operand("= ANY(string_to_array(...))", left));

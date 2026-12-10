@@ -145,7 +145,9 @@ pub(crate) fn query_output_type_name(
 /// The type PostgreSQL's `select_common_type` settles the arms of a set
 /// operation or the rows of a `VALUES` list on, an untyped literal taking the
 /// type of the arms beside it.
-fn arms_common_type(schema: &ParserDB) -> impl Fn(Vec<Option<String>>) -> Option<String> + '_ {
+pub(crate) fn arms_common_type(
+    schema: &ParserDB,
+) -> impl Fn(Vec<Option<String>>) -> Option<String> + '_ {
     move |types| {
         let types: Vec<Option<&str>> = types.iter().map(Option::as_deref).collect();
         schema.common_type_name(&types).map(Cow::into_owned)
@@ -203,12 +205,12 @@ fn is_interval_type_name(lower: &str) -> bool {
 }
 
 /// The type name of a column's declaration.
-fn declared_type_name(column: &ColumnDeclaration<'_>) -> String {
+pub(crate) fn declared_type_name(column: &ColumnDeclaration<'_>) -> String {
     normalize_sqlparser_type(column.data_type()).into_owned()
 }
 
 /// [`type_name`] for an expression a relation in scope defines a column by.
-fn owned_type_name(
+pub(crate) fn owned_type_name(
     expr: &Expr,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
