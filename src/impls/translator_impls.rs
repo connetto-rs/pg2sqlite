@@ -7,6 +7,7 @@ pub(crate) mod body_storage;
 pub(crate) mod case_fold;
 mod check_triggers;
 pub(crate) mod clock_check;
+pub(crate) mod collation;
 pub(crate) mod column;
 pub(crate) mod column_option;
 mod condition_injection;

@@ -542,6 +542,22 @@ pub(crate) fn inspect_declared_in_scope<T: PartialEq>(
     )
 }
 
+/// [`combined_in_scope`] without claiming a value for opaque bindings.
+pub(crate) fn inspect_combined_in_scope<T>(
+    expr: &Expr,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    read_expression: impl Fn(
+        &Expr,
+        &ParserDB,
+        &crate::options::TranslationContext<'_>,
+    ) -> Result<Option<T>, crate::errors::Error>,
+    combine: &impl Fn(Vec<Option<T>>) -> Option<T>,
+) -> Result<Option<T>, crate::errors::Error> {
+    read_scoped_declaration(expr, schema, options, read_column, read_expression, false, combine)
+}
+
 fn read_scoped_declaration<T>(
     expr: &Expr,
     schema: &ParserDB,

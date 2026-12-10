@@ -523,7 +523,7 @@ fn case_insensitive_refusal(predicate: &str) -> String {
 #[test]
 fn a_case_insensitive_column_is_refused() {
     let message = case_insensitive_refusal("k = ANY(string_to_array('a,b', ','))");
-    assert!(message.contains("CI_COLL"), "names the collation: {message}");
+    assert!(message.contains("ci_coll"), "names the collation: {message}");
 }
 
 /// PostgreSQL propagates a column's collation through parentheses and a
@@ -534,9 +534,9 @@ fn a_case_insensitive_column_is_refused() {
 #[test]
 fn a_cast_over_a_case_insensitive_column_is_refused() {
     let cast = case_insensitive_refusal("CAST(k AS TEXT) = ANY(string_to_array('a,b', ','))");
-    assert!(cast.contains("CI_COLL"), "a cast keeps the collation: {cast}");
+    assert!(cast.contains("ci_coll"), "a cast keeps the collation: {cast}");
     let nested = case_insensitive_refusal("(k) <> ALL(string_to_array('a,b', ','))");
-    assert!(nested.contains("CI_COLL"), "parentheses keep the collation: {nested}");
+    assert!(nested.contains("ci_coll"), "parentheses keep the collation: {nested}");
 }
 
 /// Functions called in `FROM` over the case-insensitive corpus, one for each
@@ -588,7 +588,7 @@ fn a_function_result_column_carries_the_collation_postgresql_gives_it() {
             Ok(script) => panic!("{query}\nwas translated: {}", script.join("\n")),
             Err(error) => error.to_string(),
         };
-        assert!(message.contains("CI_COLL"), "{query}\nnames the collation: {message}");
+        assert!(message.contains("ci_coll"), "{query}\nnames the collation: {message}");
     }
     for query in [
         "SELECT e.v FROM echo('A') AS e(v) WHERE e.v = ANY(string_to_array('a,b', ','));",
@@ -608,29 +608,31 @@ fn a_qualified_quoted_function_attribute_collation_is_refused() {
     )
     .expect_err("the composite attribute compares case-insensitively")
     .to_string();
-    assert!(message.contains("CI_COLL"), "{message}");
+    assert!(message.contains("ci_coll"), "{message}");
 }
 
+/// PostgreSQL 18.6 settles `SELECT k FROM ci UNION ALL SELECT 'zz'` on the
+/// column's collation, so the argument of `echo` carries it into the
+/// function's result column.
 #[test]
-fn a_function_argument_with_an_unsettled_collation_is_refused() {
+fn a_function_argument_over_a_compound_select_carries_its_collation() {
     let message = translated_over_collated_functions(
         "SELECT e.v FROM (SELECT k FROM ci UNION ALL SELECT 'zz') AS disputed, \
          echo(disputed.k) AS e(v) WHERE e.v = ANY(string_to_array('a,b', ','));",
     )
-    .expect_err("the argument leaves the function result's collation unsettled")
+    .expect_err("the argument carries the case-insensitive collation")
     .to_string();
-    assert!(message.contains("do not settle the collation of e.v"), "{message}");
+    assert!(message.contains("ci_coll"), "{message}");
 }
 
 /// PostgreSQL settles a compound select on the collation its branches agree
 /// on, measured on PostgreSQL 18.6, where a view over `SELECT k FROM ci
 /// UNION ALL SELECT 'zz'` settles `k` to the column's collation and
 /// `k <> ALL(string_to_array('a', ','))` answers the `b` and `zz` rows, the
-/// `'A'` row out. The scope answers the two branch expressions with two
-/// collations, so the rewrite refuses rather than reading the column as
-/// byte collated.
+/// `'A'` row out. The literal's default collation gives way to the column's,
+/// so the view's column compares case-insensitively and is refused.
 #[test]
-fn an_unsettled_view_collation_is_refused() {
+fn a_view_over_a_compound_select_carries_the_column_collation() {
     let schema = Pg2Sqlite::default()
         .sql(
             "CREATE COLLATION ci_coll (provider = icu, locale = 'und-u-ks-level2', deterministic = false);\n\
@@ -644,34 +646,53 @@ fn an_unsettled_view_collation_is_refused() {
         .sql("SELECT k FROM v WHERE k <> ALL(string_to_array('a', ','));")
         .expect("parse the query")
         .translate_with_report_and_schema(&schema, &Pg2SqliteOptions::default())
-        .expect_err("the branches do not settle one collation")
+        .expect_err("the view's column compares case-insensitively")
         .to_string();
-    assert!(message.contains("do not settle the collation"), "names what is unsettled: {message}");
+    assert!(message.contains("ci_coll"), "names the collation: {message}");
 }
 
-/// A schema built elsewhere is never revisited by the translation, so a
-/// column declared with a collation SQLite has no counterpart for reaches the
-/// rewrite with that collation intact. PostgreSQL applies the locale where
-/// the search compares bytes, so the rewrite raises the refusal the
-/// collation mapping owns rather than assuming bytes for a name it could not
-/// map.
+/// A deterministic collation decides `=` by bytes in PostgreSQL, whatever
+/// order it sorts in, so a column declared with one keeps the byte search
+/// even where SQLite has no counterpart for its name, as in a schema built
+/// elsewhere.
 #[test]
-fn an_unmappable_declared_collation_is_refused() {
+fn a_deterministic_declared_collation_keeps_the_byte_search() {
+    for collation in ["en_US", "en-x-icu"] {
+        let schema = Pg2Sqlite::default()
+            .sql(&format!(r#"CREATE TABLE ci (id INT PRIMARY KEY, k TEXT COLLATE "{collation}");"#))
+            .expect("parse the schema")
+            .build_schema()
+            .expect("build the schema");
+        let script = Pg2Sqlite::default()
+            .sql("SELECT k FROM ci WHERE k = ANY(string_to_array('a,b', ','));")
+            .expect("parse the query")
+            .translate_with_report_and_schema(&schema, &Pg2SqliteOptions::default())
+            .unwrap_or_else(|error| panic!("{collation} compares `=` by bytes: {error}"))
+            .script
+            .map(|statement| statement.to_string())
+            .into_vec()
+            .join("\n");
+        assert!(script.contains("instr("), "{collation}: {script}");
+    }
+}
+
+/// Two different implicit collations leave PostgreSQL 18.7 without one for
+/// the comparison, which raises "could not determine which collation to use",
+/// and so does the translation.
+#[test]
+fn two_implicit_collations_are_refused() {
     let schema = Pg2Sqlite::default()
-        .sql(r#"CREATE TABLE ci (id INT PRIMARY KEY, k TEXT COLLATE "en_US");"#)
+        .sql(r#"CREATE TABLE ci (id INT PRIMARY KEY, a TEXT COLLATE "C", u TEXT COLLATE "en-x-icu");"#)
         .expect("parse the schema")
         .build_schema()
         .expect("build the schema");
-    let error = Pg2Sqlite::default()
-        .sql("SELECT k FROM ci WHERE k = ANY(string_to_array('a,b', ','));")
+    let message = Pg2Sqlite::default()
+        .sql("SELECT id FROM ci WHERE a = ANY(string_to_array(u, ','));")
         .expect("parse the query")
         .translate_with_report_and_schema(&schema, &Pg2SqliteOptions::default())
-        .expect_err("a locale collation has no byte search")
+        .expect_err("PostgreSQL raises on the comparison")
         .to_string();
-    assert!(
-        error.contains("EN_US") && error.contains("not a valid SQLite collation"),
-        "the mapping's own refusal: {error}"
-    );
+    assert!(message.contains("could not determine which collation to use"), "{message}");
 }
 
 /// A PL/pgSQL body may declare a variable whose name a column also carries,
@@ -742,17 +763,19 @@ fn a_collated_column_inside_a_wrapper_is_refused() {
         "(k || '') = ANY(string_to_array('a,b', ','))",
     ] {
         let message = case_insensitive_refusal(predicate);
-        assert!(message.contains("CI_COLL"), "{predicate} names the collation: {message}");
+        assert!(message.contains("ci_coll"), "{predicate} names the collation: {message}");
     }
 }
 
+/// PostgreSQL has no `RTRIM` collation, so the comparison has none the
+/// translation can read.
 #[test]
 fn an_explicitly_collated_left_side_is_refused() {
     let message = refusal(
         "CREATE TABLE ci (s TEXT);\n\
          SELECT s FROM ci WHERE s COLLATE RTRIM <> ALL(string_to_array('a,b', ','));",
     );
-    assert!(message.contains("RTRIM"), "names the collation: {message}");
+    assert!(message.contains("could not determine which collation to use"), "{message}");
 }
 
 /// A byte collation is what the search already measures, so naming one
@@ -862,7 +885,7 @@ fn a_byte_collation_in_a_condition_does_not_decide() {
         "CASE WHEN k COLLATE \"C\" = 'x' THEN k ELSE k END \
          = ANY(string_to_array('a,b', ','))",
     );
-    assert!(message.contains("CI_COLL"), "the arms decide: {message}");
+    assert!(message.contains("ci_coll"), "the arms decide: {message}");
 }
 
 /// A call carrying a function argument clause is not the two-argument
