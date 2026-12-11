@@ -695,6 +695,31 @@ fn two_implicit_collations_are_refused() {
     assert!(message.contains("could not determine which collation to use"), "{message}");
 }
 
+/// The column of a `UNION ALL` whose arms carry two different implicit
+/// collations has none in PostgreSQL 18.7, so the literal list's default
+/// decides the comparison, which answers by bytes.
+#[test]
+fn text_without_a_collation_keeps_the_byte_search() {
+    let schema = Pg2Sqlite::default()
+        .sql(r#"CREATE TABLE ci (id INT PRIMARY KEY, a TEXT COLLATE "C", u TEXT COLLATE "en-x-icu");"#)
+        .expect("parse the schema")
+        .build_schema()
+        .expect("build the schema");
+    let script = Pg2Sqlite::default()
+        .sql(
+            "SELECT x FROM (SELECT a AS x FROM ci UNION ALL SELECT u FROM ci) s \
+             WHERE x = ANY(string_to_array('a,b', ','));",
+        )
+        .expect("parse the query")
+        .translate_with_report_and_schema(&schema, &Pg2SqliteOptions::default())
+        .unwrap_or_else(|error| panic!("PostgreSQL answers under the default: {error}"))
+        .script
+        .map(|statement| statement.to_string())
+        .into_vec()
+        .join("\n");
+    assert!(script.contains("instr("), "{script}");
+}
+
 /// A PL/pgSQL body may declare a variable whose name a column also carries,
 /// and a qualified reference is still the column, so its declared collation
 /// decides. Measured on PostgreSQL 18.6 over the corpus, the body's

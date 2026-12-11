@@ -24,7 +24,8 @@ use crate::{
         function_helpers::positional_arity,
         object_name::last_ident,
         shared_helpers::{
-            ColumnDeclaration, combined_in_scope, first_query_output, function_arg_expr,
+            ColumnDeclaration, Combination, combined_in_scope, first_query_output,
+            function_arg_expr,
         },
         translator_impls::{expr::is_boolean_by_construction, postgis},
     },
@@ -147,8 +148,8 @@ pub(crate) fn query_output_type_name(
 /// type of the arms beside it.
 pub(crate) fn arms_common_type(
     schema: &ParserDB,
-) -> impl Fn(Vec<Option<String>>) -> Option<String> + '_ {
-    move |types| {
+) -> impl Fn(Combination, Vec<Option<String>>) -> Option<String> + '_ {
+    move |_combination, types| {
         let types: Vec<Option<&str>> = types.iter().map(Option::as_deref).collect();
         schema.common_type_name(&types).map(Cow::into_owned)
     }

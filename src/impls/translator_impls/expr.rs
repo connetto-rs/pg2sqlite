@@ -1962,7 +1962,7 @@ fn translate_delimited_membership(
         None => Split::Text(membership_delimiter(delimiter)?),
     };
     let derived = collation::comparison_collation(&[left, text], schema, options)?;
-    if derived.rules.collation == Collation::Unknown {
+    if matches!(derived.rules.collation, Collation::Unknown | Collation::Absent) {
         return Err(collation::undetermined_collation(&"a membership test over string_to_array()"));
     }
     // The default and the byte collations decide `=` by identity, so a

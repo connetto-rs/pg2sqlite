@@ -71,7 +71,7 @@ pub(crate) fn fold_function<'o>(
         return Ok(case.builtin());
     }
     let rules = comparison_collation(operands, schema, options)?.rules;
-    if rules.collation == Collation::Unknown {
+    if matches!(rules.collation, Collation::Unknown | Collation::Absent) {
         return Err(undetermined_collation(call));
     }
     if rules.byte_order {
