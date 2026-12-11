@@ -28,14 +28,14 @@
 //! body is read as a body reading relations. A call whose equivalence the
 //! inliner cannot establish is refused with the function's name and the reason.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, rc::Rc};
 use core::{borrow::Borrow, convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
     errors::LookupError,
     structs::{
-        ColumnDefinition, ExpressionContext, ExpressionScope, FunctionKind, IdentifierCase,
-        ParserDB, ReturnedOutput, ReturnedValue, TargetName, UnqualifiedName,
+        ColumnDefinition, Deployment, ExpressionContext, ExpressionScope, FunctionKind,
+        IdentifierCase, ParserDB, ReturnedOutput, ReturnedValue, TargetName, UnqualifiedName,
     },
     traits::{ColumnLike, DatabaseLike, FunctionLike, RoleLike, SchemaLike, TableLike},
     utils::{
@@ -65,6 +65,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        batch_cache::{Returned, address},
         bind_once::is_atomic,
         expr_helpers::is_null,
         object_name::{last_ident, resolve_translation_table, same_identifier},
@@ -626,7 +627,8 @@ impl<'s> Inliner<'s, '_> {
             check_privileges(validator_name, validator, role, self.schema)?;
         }
         check_volatility(validator_name, validator)?;
-        let returned = validator.returned_values(self.schema, deployment).map_err(|error| {
+        let returned = returned_values(validator, self.schema, deployment, self.options);
+        let returned = returned.as_ref().as_ref().map_err(|error| {
             refusal(
                 name,
                 &format!(
@@ -2363,6 +2365,29 @@ fn is_row_type(data_type: &DataType, schema: &ParserDB) -> Result<bool, Error> {
     }
 }
 
+/// What `validator`'s output parameters hold when it returns under
+/// `deployment`, kept in the batch cache against `schema`, since every call
+/// selecting its outputs reads the same answer.
+fn returned_values(
+    validator: &CreateFunction,
+    schema: &ParserDB,
+    deployment: &Deployment,
+    options: &TranslationContext<'_>,
+) -> Rc<Returned> {
+    let (schema_address, validator_address) = (address(schema), address(validator));
+    if let Some(kept) =
+        options.batch_cache().borrow().returned_values.of(schema_address, validator_address)
+    {
+        return Rc::clone(kept);
+    }
+    let returned = Rc::new(validator.returned_values(schema, deployment));
+    let mut cache = options.batch_cache().borrow_mut();
+    if cache.holds(schema_address) {
+        cache.returned_values.keep(schema_address, validator_address, Rc::clone(&returned));
+    }
+    returned
+}
+
 /// Refuses a `VOLATILE` function, which PostgreSQL may answer differently
 /// on each evaluation of a call.
 fn check_volatility(name: &ObjectName, helper: &CreateFunction) -> Result<(), Error> {
@@ -2936,12 +2961,6 @@ impl Parameters {
             ControlFlow::Break(error) => Err(error),
         }
     }
-}
-
-/// The address of `expr`, which identifies the node while its tree is not
-/// restructured.
-fn address(expr: &Expr) -> usize {
-    core::ptr::from_ref(expr).addr()
 }
 
 /// A refusal of a call to the declared function `name`, which names the

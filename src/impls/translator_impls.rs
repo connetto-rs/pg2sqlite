@@ -33,6 +33,7 @@ pub(crate) mod function_cascade;
 pub(crate) mod function_moves;
 pub(crate) mod generated_update;
 pub(crate) mod held_views;
+pub(crate) mod helper_answers;
 mod helpers;
 pub(crate) use helpers::Forward;
 pub(crate) mod hidden_referenced_rows;

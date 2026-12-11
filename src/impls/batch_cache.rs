@@ -6,16 +6,22 @@ use alloc::{
     rc::Rc,
 };
 
-use sql_traits::structs::ParserDB;
+use sql_traits::{
+    errors::ReturnedValuesError,
+    structs::{ParserDB, ReturnedValue},
+};
 use sqlparser::ast::CreateTrigger;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
-    impls::translator_impls::{
-        HelperQueries,
-        hidden_referenced_rows::body_statement_keys::{BoundKeys, Captures},
-        trigger_slots::TableKey,
+    impls::{
+        derived_writes::Chains,
+        translator_impls::{
+            HelperQueries,
+            hidden_referenced_rows::body_statement_keys::{BoundKeys, Captures},
+            trigger_slots::TableKey,
+        },
     },
     options::TableTrigger,
 };
@@ -36,6 +42,10 @@ pub(crate) struct BatchCache {
     /// Why the replica leaves each trigger to the server, by its confined
     /// definer read proof.
     pub(crate) unconfined_definer_reads: UnconfinedDefinerReads,
+    /// What each function's output parameters hold when it returns.
+    pub(crate) returned_values: ReturnedValues,
+    /// What each trigger function does, read through the helpers it calls.
+    pub(crate) chains: Chains,
 }
 
 impl BatchCache {
@@ -55,6 +65,30 @@ impl BatchCache {
     pub(crate) fn holds(&self, schema: usize) -> bool {
         self.schemas.contains(&schema)
     }
+
+    /// Takes the results every acting role reads alike, for the translation
+    /// of the same batch under another role, which holds the same schemas
+    /// alive.
+    pub(crate) fn take_role_independent(&mut self) -> RoleIndependent {
+        RoleIndependent {
+            returned_values: core::mem::take(&mut self.returned_values),
+            chains: core::mem::take(&mut self.chains),
+        }
+    }
+
+    /// Adopts the results [`Self::take_role_independent`] took from the
+    /// translation of the same batch under another role.
+    pub(crate) fn adopt(&mut self, kept: RoleIndependent) {
+        self.returned_values = kept.returned_values;
+        self.chains = kept.chains;
+    }
+}
+
+/// The results of a [`BatchCache`] that read nothing of the acting role.
+#[derive(Default)]
+pub(crate) struct RoleIndependent {
+    returned_values: ReturnedValues,
+    chains: Chains,
 }
 
 /// Whether each table receives foreign key actions past its guards, by the
@@ -259,6 +293,27 @@ impl UnconfinedDefinerReads {
         unconfined: Option<String>,
     ) {
         self.0.entry(schema).or_default().insert(trigger.clone(), unconfined);
+    }
+}
+
+/// What each function's output parameters hold when it returns, by the
+/// address of the schema and of the function. Past them, the answer reads
+/// only the deployment the batch's options name.
+#[derive(Default, Clone)]
+pub(crate) struct ReturnedValues(BTreeMap<(usize, usize), Rc<Returned>>);
+
+/// What one function's output parameters hold when it returns.
+pub(crate) type Returned = Result<Vec<ReturnedValue>, ReturnedValuesError>;
+
+impl ReturnedValues {
+    /// What is kept for the function at `function` against `schema`.
+    pub(crate) fn of(&self, schema: usize, function: usize) -> Option<&Rc<Returned>> {
+        self.0.get(&(schema, function))
+    }
+
+    /// Keeps `returned` for the function at `function` against `schema`.
+    pub(crate) fn keep(&mut self, schema: usize, function: usize, returned: Rc<Returned>) {
+        self.0.insert((schema, function), returned);
     }
 }
 

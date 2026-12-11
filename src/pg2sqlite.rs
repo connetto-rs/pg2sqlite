@@ -26,6 +26,7 @@ use crate::no_std::prelude::*;
 use crate::{
     history,
     impls::{
+        batch_cache::RoleIndependent,
         column_access,
         emitted_namespace::{Source, reject_name_collisions, sourced},
         object_name::last_ident_value_or_display,
@@ -36,6 +37,7 @@ use crate::{
             create_index::{FtsTranslation, analyze_fts_index},
             deferred_constraint, definer,
             drop_column_rebuild::{LiveAttachments, StatementHistory},
+            helper_answers::Answerers,
             hidden_referenced_rows::{
                 self,
                 body_statement_keys::{BoundKeys, Captures},
@@ -454,6 +456,21 @@ fn recursive_triggers_pragma() -> Statement {
     pragma_on("recursive_triggers")
 }
 
+/// Quotes the reserved identifiers of `script`'s statements, the replay and
+/// rebinding forms among them, and puts in its setup the connection pragmas
+/// they rely on.
+fn finish_script(script: &mut Script, warnings: &mut Vec<crate::warnings::TranslationWarning>) {
+    for statement in script
+        .files
+        .statements_mut()
+        .chain(script.connection.iter_mut().flatten())
+        .chain(script.functions.iter_mut().map(|function| &mut function.body))
+    {
+        crate::impls::sqlite_keywords::quote_reserved_identifiers(statement);
+    }
+    connection_pragmas(script, warnings);
+}
+
 /// Puts in `script`'s setup the connection pragmas its statements rely on.
 fn connection_pragmas(
     script: &mut Script,
@@ -541,6 +558,7 @@ pub struct Pg2Sqlite {
     starting_functions: Vec<HelperFunction>,
 }
 
+#[derive(Clone)]
 struct PreparedEpoch {
     start: usize,
     /// The end of the statements `schema` holds, short of `end` by the
@@ -566,7 +584,19 @@ struct PreparedEpoch {
     key_bindings: Vec<(Rc<ParserDB>, Rc<ParserDB>)>,
 }
 
+/// The schema `input` finishes as, the last of `epochs` where that one ends
+/// the batch and finishing rolls back no transaction left open.
+fn finished_schema(input: ParserDBIngestor, epochs: &[PreparedEpoch]) -> Rc<ParserDB> {
+    match epochs.last() {
+        Some(last) if last.schema_end == last.end && !input.rolls_back_on_finish() => {
+            Rc::clone(&last.schema)
+        }
+        _ => Rc::new(input.finish()),
+    }
+}
+
 /// The schemas before and after statement `index`.
+#[derive(Clone)]
 struct EventSnapshots {
     index: usize,
     before: Rc<ParserDB>,
@@ -585,6 +615,7 @@ fn shared_snapshot(input: &ParserDBIngestor, current: &mut Option<Rc<ParserDB>>)
 }
 
 /// A statement changing a table's columns, and the schema before it.
+#[derive(Clone)]
 struct ColumnChange {
     index: usize,
     before: Rc<ParserDB>,
@@ -608,12 +639,16 @@ impl ColumnChange {
 impl PreparedEpoch {
     /// Every schema the epoch holds.
     fn schemas(&self) -> impl Iterator<Item = &ParserDB> {
+        self.held().map(|schema| &**schema)
+    }
+
+    /// The schemas [`Self::schemas`] reads, each shared.
+    fn held(&self) -> impl Iterator<Item = &Rc<ParserDB>> {
         core::iter::once(&self.schema)
             .chain(self.bindings.iter().map(|change| &change.before))
             .chain(self.before_index_drops.iter().map(|(_, schema)| schema))
             .chain(self.declaration_snapshots.iter().map(|(_, schema)| schema))
             .chain(self.events.iter().flat_map(|event| [&event.before, &event.after]))
-            .map(|schema| &**schema)
     }
 
     /// The schema a column reference in statement `index` binds against.
@@ -721,7 +756,7 @@ fn pass_through_view(
 struct PreparedSchema<'a> {
     /// The statements as written, with each unnamed index given its name.
     sources: Cow<'a, [Statement]>,
-    schema: Result<ParserDB, crate::errors::Error>,
+    schema: Result<Rc<ParserDB>, crate::errors::Error>,
     options: Pg2SqliteOptions,
     epochs: Vec<PreparedEpoch>,
     had_rls_tables: bool,
@@ -739,11 +774,39 @@ impl PreparedSchema<'_> {
             TranslationContext::new(options)
         }
     }
+
+    /// The schemas the batch builds, each shared.
+    fn held(&self) -> Vec<Rc<ParserDB>> {
+        self.schema
+            .iter()
+            .chain(self.epochs.iter().flat_map(PreparedEpoch::held))
+            .map(Rc::clone)
+            .collect()
+    }
+
+    /// This preparation acting as `role`, sharing its schemas, or `None`
+    /// when the batch did not ingest.
+    fn acting_as(&self, role: &str) -> Option<Self> {
+        let schema = self.schema.as_ref().ok()?;
+        Some(Self {
+            sources: self.sources.clone(),
+            schema: Ok(Rc::clone(schema)),
+            options: self.options.clone().with_acting_role(role),
+            epochs: self.epochs.clone(),
+            had_rls_tables: self.had_rls_tables,
+            initial_schema: self.initial_schema.clone(),
+            complete: self.complete,
+            dispositions: self.dispositions.clone(),
+        })
+    }
 }
 
 struct PreparedStatements<'a> {
     sources: Cow<'a, [Statement]>,
-    schema: ParserDB,
+    schema: Rc<ParserDB>,
+    /// The copy of the starting schema the statements were translated
+    /// against, which results the batch cache keeps are read against.
+    initial_schema: Option<ParserDB>,
     statements: Vec<Vec<Statement>>,
     /// Whether each statement's emitted triggers were rebuilt from other
     /// statements' triggers sharing their slots, or drop SQLite triggers an
@@ -1680,7 +1743,7 @@ impl Pg2Sqlite {
                 )?
             }
         };
-        let mut epochs = Vec::new();
+        let mut epochs: Vec<PreparedEpoch> = Vec::new();
         let follows_triggers = initial_schema
             .is_some_and(|schema| schema.triggers().next().is_some())
             || statements.iter().any(|statement| matches!(statement, Statement::CreateTrigger(_)));
@@ -1689,7 +1752,7 @@ impl Pg2Sqlite {
         let mut current = None;
         let schema = loop {
             if start >= statements.len() {
-                break Ok(input.finish());
+                break Ok(finished_schema(input, &epochs));
             }
             let boundary = statements[start..]
                 .iter()
@@ -1955,11 +2018,12 @@ impl Pg2Sqlite {
         epochs.iter_mut().try_for_each(PreparedEpoch::settle_key_bindings)?;
         register_pending_tables(statements, &epochs, context)?;
         // The translation reads again what registering the triggers left to
-        // the server proved against the same schemas.
+        // the server proved against the same schemas. The schemas stay alive
+        // in what this returns, so the caller forgets them.
         context.batch_cache().borrow_mut().keep_for(
             initial_schema
                 .iter()
-                .chain(schema.as_ref().ok())
+                .chain(schema.as_deref().ok())
                 .chain(epochs.iter().flat_map(PreparedEpoch::schemas)),
         );
         register_left_out_triggers(statements, &epochs, initial_schema.as_ref(), context);
@@ -1973,12 +2037,11 @@ impl Pg2Sqlite {
                 statements,
                 &epochs,
                 &dispositions,
-                (initial_schema.as_ref(), schema.as_ref().ok()),
+                (initial_schema.as_ref(), schema.as_deref().ok()),
                 context,
                 should_translate,
             )
         });
-        context.batch_cache().borrow_mut().forget();
         let (mut translated, rebuilt_triggers, mut warnings) = units?;
         // A schema failing mid-batch leaves the statements after it
         // untranslated.
@@ -1997,7 +2060,7 @@ impl Pg2Sqlite {
                 pass_through_view(&epochs, context, (index, at), create_table)
             },
         )?;
-        let schemas = core::iter::once(&schema).chain(epochs.iter().map(|epoch| &*epoch.schema));
+        let schemas = core::iter::once(&*schema).chain(epochs.iter().map(|epoch| &*epoch.schema));
         let prelude = generated_prelude(&translated, schemas, &options, had_rls_tables, context)?;
         let client_functions =
             crate::impls::client_functions::client_functions(&schema, context, &mut |warning| {
@@ -2037,6 +2100,7 @@ impl Pg2Sqlite {
         Ok(PreparedStatements {
             sources,
             schema,
+            initial_schema,
             statements: translated,
             rebuilt_triggers,
             held_views,
@@ -2190,12 +2254,33 @@ impl Pg2Sqlite {
         read: impl FnOnce(&PlacedBatch<'_, '_>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         let prepared = self.prepare_schema(options, initial_schema)?;
+        self.translate_schema(prepared, initial_schema, &mut RoleIndependent::default(), read)
+    }
+
+    /// The translation of the batch `prepared` holds, starting from
+    /// `initial_schema`, with what `read` answers from the batch once placed.
+    /// The results `shared` holds from translating the same preparation
+    /// under another acting role are read again, and those of this
+    /// translation left in it.
+    fn translate_schema<R>(
+        &self,
+        prepared: PreparedSchema<'_>,
+        initial_schema: Option<&ParserDB>,
+        shared: &mut RoleIndependent,
+        read: impl FnOnce(&PlacedBatch<'_, '_>) -> Result<R, crate::errors::Error>,
+    ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         // The prepared options carry what the batch's triggers decide.
         let options = &prepared.options.clone();
-        let mut context = prepared.context(options);
+        let held = prepared.held();
+        let answerers = Answerers::of(&held, options);
+        let mut context = prepared
+            .context(options)
+            .with_helper_sets(answerers.as_ref().map(|answerers| answerers as _));
+        context.batch_cache().borrow_mut().adopt(core::mem::take(shared));
         let PreparedStatements {
             sources,
             schema,
+            initial_schema: _translated_initial,
             mut statements,
             rebuilt_triggers,
             held_views,
@@ -2208,14 +2293,17 @@ impl Pg2Sqlite {
         context
             .batch_cache()
             .borrow_mut()
-            .keep_for(core::iter::once(&schema).chain(initial_schema));
+            .keep_for(core::iter::once(&*schema).chain(initial_schema));
         let left_to_server = crate::impls::derived_writes::reads_left_to_server(
             &schema,
             initial_schema,
             &sources,
             &context,
         );
-        context.batch_cache().borrow_mut().forget();
+        let mut cache = context.batch_cache().borrow_mut();
+        *shared = cache.take_role_independent();
+        cache.forget();
+        drop(cache);
         warnings.extend(left_to_server?);
         let record =
             Record::of(&schema, &sources, &dispositions, initial_schema.is_some(), &context)?;
@@ -2274,23 +2362,12 @@ impl Pg2Sqlite {
             attached,
             refusals,
         );
-        let before_commit = if context.deferred_triggers().is_empty() {
-            Vec::new()
-        } else {
-            vec![deferred_constraint::drain()]
-        };
+        let before_commit = (!context.deferred_triggers().is_empty())
+            .then(deferred_constraint::drain)
+            .into_iter()
+            .collect();
         let mut script = Script { setup: Vec::new(), files, connection, before_commit, functions };
-        // Last, so the replay and rebinding forms built above are covered too.
-        for statement in script
-            .files
-            .statements_mut()
-            .chain(script.connection.iter_mut().flatten())
-            .chain(script.functions.iter_mut().map(|function| &mut function.body))
-        {
-            crate::impls::sqlite_keywords::quote_reserved_identifiers(statement);
-        }
-
-        connection_pragmas(&mut script, &mut warnings);
+        finish_script(&mut script, &mut warnings);
         Ok((PreparedTranslation { script, warnings }, read))
     }
 
@@ -2448,6 +2525,69 @@ impl Pg2Sqlite {
         let (PreparedTranslation { script, warnings }, manifest) =
             self.prepare_translation(options, None, Self::manifest)?;
         Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
+    }
+
+    /// Translates the loaded PostgreSQL statements to SQLite once for each
+    /// of `roles`, returning for each what
+    /// [`translate_with_manifest`](Self::translate_with_manifest) returns
+    /// under `options` acting as that role. The schemas the batch builds and
+    /// what reads them without the acting role are worked out once.
+    ///
+    /// # Errors
+    ///
+    /// * The first error translating as each role in turn meets.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pg2sqlite::prelude::*;
+    /// # use sql_traits::structs::Deployment;
+    /// let options = Pg2SqliteOptions::default()
+    ///     .with_deployment(Deployment::new("reader", ["reader", "writer"], []).unwrap());
+    /// let translations = Pg2Sqlite::default()
+    ///     .sql("CREATE ROLE reader; CREATE ROLE writer; CREATE TABLE t (a INT);")?
+    ///     .translate_with_manifest_as(&options, ["reader", "writer"])?;
+    /// assert_eq!(translations.len(), 2);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn translate_with_manifest_as<'r>(
+        &self,
+        options: &Pg2SqliteOptions,
+        roles: impl IntoIterator<Item = &'r str>,
+    ) -> Result<
+        Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
+        crate::errors::Error,
+    > {
+        let mut roles = roles.into_iter().peekable();
+        if roles.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        crate::impls::stack_headroom::on_deep_stack(|| {
+            let prepared = self.prepare_schema(options, None)?;
+            let mut shared = RoleIndependent::default();
+            roles
+                .map(|role| {
+                    let (PreparedTranslation { script, warnings }, manifest) = match prepared
+                        .acting_as(role)
+                    {
+                        Some(acting) => {
+                            self.translate_schema(acting, None, &mut shared, Self::manifest)?
+                        }
+                        // Each preparation builds its own schemas, which
+                        // the results kept for another's do not name.
+                        None => {
+                            self.translate_schema(
+                                self.prepare_schema(&options.clone().with_acting_role(role), None)?,
+                                None,
+                                &mut RoleIndependent::default(),
+                                Self::manifest,
+                            )?
+                        }
+                    };
+                    Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
+                })
+                .collect()
+        })
     }
 
     /// Translates against a complete starting `schema` and returns the script
@@ -2628,6 +2768,7 @@ impl Pg2Sqlite {
                 &mut context,
                 Self::manifest_statement_needs_translation,
             )?;
+        context.batch_cache().borrow_mut().forget();
         let placed = crate::history::placement::place(
             &sources,
             &mut statements,

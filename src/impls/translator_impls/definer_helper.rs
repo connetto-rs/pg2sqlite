@@ -16,14 +16,14 @@
 //! grants. A table on which the acting role holds no privilege is left out
 //! of the replica, so a helper reading one is refused.
 
-use alloc::{borrow::Cow, collections::BTreeMap};
+use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use core::{convert::Infallible, ops::ControlFlow, ptr};
 
 use sql_traits::{
     errors::HelperSetError,
     structs::{
-        AntiJoin, ArmCondition, BodyItem, CalledArm, CallerGate, CapOperand, ComparisonOperands,
-        ExcludedSet, GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, ParserDB,
+        AntiJoin, BodyItem, CalledArm, CallerGate, CapOperand, ComparisonOperands, ExcludedSet,
+        GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, ParserDB,
         RequestNormalization, Restriction, Returned, RowCap, RowField, SetCapOperand, SetColumn,
         SetPacking, SetSetting, SetSource, SettingArm, SettingComparison, SettingContent,
         SettingRows, SettingValue, TableTest, TimeBound, TimeComparison, UnsetSetting, WalkArm,
@@ -65,6 +65,7 @@ use crate::{
         shared_helpers::leaf_factors,
         translator_impls::{
             expr::raised_error,
+            helper_answers::CONDITIONS,
             sql_helper::{self, declared_helper, hidden_read, inlined_rows},
         },
     },
@@ -376,25 +377,17 @@ fn helper_query(
              setting. Pass it with with_deployment(...)."
         )));
     };
+    let role = options.get_acting_role();
     let set = arguments
         .and_then(|arguments| {
-            helper.helper_set(
-                &arguments,
-                deployment,
-                options.get_acting_role(),
-                schema,
-                &[
-                    ArmCondition::Exclusion,
-                    ArmCondition::UnsetSetting,
-                    ArmCondition::SetSetting,
-                    ArmCondition::EdgeCondition,
-                    ArmCondition::ParentCondition,
-                    ArmCondition::CalledCondition,
-                    ArmCondition::Cap,
-                    ArmCondition::RequestCondition,
-                    ArmCondition::TableTest,
-                ],
-            )
+            options
+                .helper_sets()
+                .and_then(|sets| sets.answer(helper, &arguments, schema, role))
+                .unwrap_or_else(|| {
+                    helper
+                        .helper_set(&arguments, deployment, role, schema, &CONDITIONS)
+                        .map(Arc::new)
+                })
         })
         .map_err(|error| untranslatable(name, &error))?;
     let mut warnings = Vec::new();

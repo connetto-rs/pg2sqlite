@@ -11,8 +11,9 @@ mod columns;
 mod firing;
 mod readers;
 
-use alloc::{borrow::Cow, collections::BTreeSet};
+use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
+pub(crate) use chain::Chains;
 use columns::Columns;
 pub(crate) use firing::FiringTrigger;
 pub(crate) use readers::reads_left_to_server;
@@ -131,17 +132,17 @@ pub(crate) fn parsed_body<'f>(
 ///
 /// # Errors
 ///
-/// Fails as [`chain::Walker::read`] does.
+/// Fails as [`chain::read`] does.
 fn trigger_chain<'s>(
     trigger: &CreateTrigger,
     schema: &'s ParserDB,
     options: &TranslationContext<'_>,
-) -> Result<Option<(&'s CreateFunction, chain::Chain)>, Error> {
+) -> Result<Option<(&'s CreateFunction, Rc<chain::Chain>)>, Error> {
     let Some(exec_body) = &trigger.exec_body else { return Ok(None) };
     let Some(function) = trigger_function(schema, &exec_body.func_desc.name)? else {
         return Ok(None);
     };
-    Ok(Some((function, chain::Walker::read(function, schema, options)?)))
+    Ok(Some((function, chain::read(function, schema, options)?)))
 }
 
 /// The tables the derived regions of `triggers` write, folded, read through
@@ -151,7 +152,7 @@ fn trigger_chain<'s>(
 ///
 /// # Errors
 ///
-/// Fails as [`chain::Walker::read`] does.
+/// Fails as [`chain::read`] does.
 pub(crate) fn derived_targets<'t>(
     triggers: impl IntoIterator<Item = (&'t CreateTrigger, &'t ParserDB)>,
     options: &TranslationContext<'_>,
@@ -165,7 +166,7 @@ pub(crate) fn derived_targets<'t>(
         if chain.unreadable.is_some() {
             return Ok(None);
         }
-        written.extend(chain.written);
+        written.extend(chain.written.iter().cloned());
     }
     Ok(Some(written))
 }
@@ -176,15 +177,15 @@ pub(crate) fn derived_targets<'t>(
 ///
 /// # Errors
 ///
-/// Fails as [`chain::Walker::read`] does.
+/// Fails as [`chain::read`] does.
 pub(crate) fn trigger_writes(
     function: &ObjectName,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Option<BTreeSet<String>>, Error> {
     let Some(function) = trigger_function(schema, function)? else { return Ok(None) };
-    let chain = chain::Walker::read(function, schema, options)?;
-    Ok(chain.unreadable.is_none().then_some(chain.written))
+    let chain = chain::read(function, schema, options)?;
+    Ok(chain.unreadable.is_none().then(|| chain.written.clone()))
 }
 
 /// Why the replica leaves `trigger` to the server, or `None` when it keeps
@@ -220,7 +221,7 @@ pub(crate) fn trigger_writes(
 ///
 /// # Errors
 ///
-/// Fails as [`chain::Walker::read`], [`OffReplica::of`], [`hiding_policies`]
+/// Fails as [`chain::read`], [`OffReplica::of`], [`hiding_policies`]
 /// and [`TriggerLike::unconfined_definer_read`] do.
 pub(crate) fn definer_hidden_read(
     trigger: &CreateTrigger,
@@ -432,7 +433,7 @@ impl Filler<'_> {
 ///
 /// # Errors
 ///
-/// Fails as [`chain::Walker::read`] does.
+/// Fails as [`chain::read`] does.
 pub(crate) fn server_filled<'o>(
     table: &CreateTable,
     schema: &ParserDB,
@@ -447,7 +448,7 @@ pub(crate) fn server_filled<'o>(
 ///
 /// # Errors
 ///
-/// Fails as [`chain::Walker::read`] does.
+/// Fails as [`chain::read`] does.
 pub(crate) fn replica_filled<'o>(
     table: &CreateTable,
     schema: &ParserDB,
@@ -482,7 +483,7 @@ fn fillers<'o>(
         }
         let Some(function) = trigger.function.as_ref() else { continue };
         let Some(function) = trigger_function(schema, function)? else { continue };
-        let fields = chain::Walker::read(function, schema, options)?.assigned;
+        let fields = chain::read(function, schema, options)?.assigned.clone();
         if !fields.is_empty() {
             filled.push(Filler { trigger, fields });
         }
@@ -515,7 +516,7 @@ impl Footprint {
     ///
     /// # Errors
     ///
-    /// Fails as [`chain::Walker::read`] does.
+    /// Fails as [`chain::read`] does.
     pub(crate) fn of(
         trigger: &CreateTrigger,
         schema: &ParserDB,
@@ -529,12 +530,13 @@ impl Footprint {
             .flatten();
         // Translation refuses a trigger whose function the schema lacks first.
         let Some(function) = function else { return Ok(Self::unread()) };
-        let mut chain = chain::Walker::read(function, schema, options)?;
+        let chain = chain::read(function, schema, options)?;
+        let mut new = chain.new.clone();
         if let Some(condition) = &trigger.condition {
-            chain::record_reads(condition, &mut Columns::none(), &mut chain.new);
+            chain::record_reads(condition, &mut Columns::none(), &mut new);
         }
         Ok(Self {
-            new: chain.new,
+            new,
             writes: chain.writes || chain.unreadable.is_some(),
             reads: !chain.reads.is_empty(),
         })

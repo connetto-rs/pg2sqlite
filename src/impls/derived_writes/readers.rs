@@ -9,7 +9,7 @@
 //! a `CHECK`, a trigger, a unique key or index and a foreign key, each
 //! reading the table itself or through the functions it calls.
 
-use alloc::{borrow::Cow, collections::BTreeSet};
+use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 use sql_traits::{
     structs::ParserDB,
@@ -24,7 +24,7 @@ use sqlparser::ast::{
 
 use super::{
     Event, action_writes_rows,
-    chain::{Chain, Read, Walker, helpers, record_reads},
+    chain::{self, Chain, Read, helpers, record_reads},
     columns::{Columns, columns_read, row_columns_read},
     definer_hidden_read,
     firing::live_triggers,
@@ -84,7 +84,7 @@ type Triggers<'a> = [Cow<'a, CreateTrigger>];
 /// function does.
 struct ReadTrigger<'a> {
     trigger: &'a CreateTrigger,
-    run: Option<(&'a CreateFunction, Chain)>,
+    run: Option<(&'a CreateFunction, Rc<Chain>)>,
     /// Whether the replica leaves the trigger to the server, since a
     /// definer body it runs reads rows the acting role may not.
     left_out: bool,
@@ -276,11 +276,11 @@ fn readers(
     }
     for ReadTrigger { trigger, run, left_out } in triggers {
         // A trigger left to the server never runs on the replica.
-        let (false, Some((function, mut chain))) = (left_out, run) else { continue };
+        let (false, Some((function, chain))) = (left_out, run) else { continue };
         let Some(record) = last_ident(&trigger.table_name).map(fold) else { continue };
         let events: Vec<Event> = trigger.events.iter().map(Event::of).collect();
-        let body = (core::mem::take(&mut chain.old), core::mem::take(&mut chain.new));
-        let mut reads = chain.reads;
+        let body = (chain.old.clone(), chain.new.clone());
+        let mut reads = chain.reads.clone();
         reads.extend(stored_reads(&record, &events, body, &[function.name().to_owned()], schema));
         if let Some(condition) = &trigger.condition {
             reads.extend(expression_reads(condition, None, schema, options)?);
@@ -472,7 +472,7 @@ fn expression_reads(
         })
         .collect();
     for helper in helpers(expression, schema, options)? {
-        reads.extend(Walker::read(helper, schema, options)?.reads);
+        reads.extend(chain::read(helper, schema, options)?.reads.iter().cloned());
     }
     Ok(reads)
 }
