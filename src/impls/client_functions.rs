@@ -2,10 +2,12 @@
 //!
 //! With an acting role, the replica registers every function
 //! [`ResolvedDeployment::callable_functions`] lists for that role as a
-//! table-valued function under its bare name. Its body is the translation of
-//! a call to the function made as that role, `SELECT * FROM f($1, ..)` for a
-//! function returning a set and `SELECT f($1, ..) AS f` for one returning a
-//! value, which answers one row of one column named after the function.
+//! table-valued function under its bare name, except one whose bare name
+//! `with_user_defined_functions` names, which the destination registers. Its
+//! body is the translation of a call to the function made as that role,
+//! `SELECT * FROM f($1, ..)` for a function returning a set and
+//! `SELECT f($1, ..) AS f` for one returning a value, which answers one row of
+//! one column named after the function.
 //!
 //! [`ResolvedDeployment::callable_functions`]: sql_traits::structs::ResolvedDeployment::callable_functions
 
@@ -32,7 +34,7 @@ use crate::{
 
 /// The functions the acting role may call, each as the function the replica
 /// registers under its bare name, none when the translation names no acting
-/// role.
+/// role. A function whose bare name the destination registers is left to it.
 ///
 /// # Errors
 ///
@@ -56,6 +58,9 @@ pub(crate) fn client_functions(
     let functions = resolved.callable_functions(role).map_err(listing)?;
     let mut registered = Vec::with_capacity(functions.len());
     for function in functions {
+        if context.declares_user_defined_function(function.target_name().name()) {
+            continue;
+        }
         registered.push(client_function(function, schema, context, emit).map_err(|source| {
             Error::ClientFunctionUntranslatable {
                 role: role.to_owned(),
