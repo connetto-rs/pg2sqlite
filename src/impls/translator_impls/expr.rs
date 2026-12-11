@@ -2603,6 +2603,31 @@ fn numeric_division_refusal(left: &Expr, right: &Expr) -> crate::errors::Error {
     ))
 }
 
+/// Refuses `avg` over a `NUMERIC(p,s)` with `s` above 0. PostgreSQL picks the
+/// result scale from the averaged values, 16 places for 1.00 and 2.00 and 12
+/// for values near 12 million, so no fixed minor-unit scale matches it.
+fn refuse_scaled_average(
+    function: &Function,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<(), crate::errors::Error> {
+    let is_average = crate::impls::object_name::last_ident(&function.name)
+        .is_some_and(|name| name.value.eq_ignore_ascii_case("avg"));
+    if !is_average
+        || !function_argument_exprs(&function.args).first().is_some_and(|argument| {
+            scale_of(argument, schema, options).is_some_and(|scale| scale > 0)
+        })
+    {
+        return Ok(());
+    }
+    Err(crate::errors::Error::forward_refusal(format!(
+        "averaging NUMERIC values has no faithful SQLite form. PostgreSQL chooses the result \
+         scale of `{function}` from the averaged values, and SQLite averages the stored minor \
+         units as a float. Average a float, as avg(CAST(... AS DOUBLE PRECISION)), or do the \
+         average in the application."
+    )))
+}
+
 /// The values a division operand can take in SQLite, across every branch a
 /// `CASE` or a call answering one of its arguments can select.
 #[derive(Clone, Copy, Default)]
@@ -4658,6 +4683,7 @@ impl TranslateUnfinished for Expr {
                 {
                     keyed
                 } else {
+                    refuse_scaled_average(func, schema, options)?;
                     let translated = func.translate_with_warnings(schema, options, emit)?;
                     match scale_of(self, schema, options) {
                         Some(scale) if scale > 0 => {

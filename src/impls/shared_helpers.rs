@@ -1407,8 +1407,10 @@ pub(crate) fn declared_numeric_precision(
 /// Calls that answer on their operands' NUMERIC scale.
 ///
 /// - `abs`: PostgreSQL preserves the NUMERIC type exactly.
-/// - `avg`: the stored integers average as integers; a literal beside it is on
-///   the same minor-unit scale as the column.
+/// - `avg`: SQLite averages the stored minor units, so the reverse translator
+///   reads a literal beside it at the column's scale. The forward translation
+///   refuses `avg` of a scaled NUMERIC, whose PostgreSQL scale follows the
+///   values.
 /// - `coalesce`, `greatest`, `least`, `max`, `min`, `nullif`, `sum`: return the
 ///   common type of their arguments.
 ///
