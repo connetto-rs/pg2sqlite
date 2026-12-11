@@ -38,6 +38,7 @@ use sqlparser::ast::{
     SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, TableWithJoins, Value,
     ValueWithSpan,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -434,10 +435,7 @@ fn json_array_length_call(array: Expr) -> Expr {
 #[must_use]
 pub(crate) fn distribute_array_cast(expr: &Expr, data_type: &DataType) -> Option<Expr> {
     let element_type = super::data_type::array_element_type(data_type)?;
-    let mut peeled = expr;
-    while let Expr::Nested(inner) = peeled {
-        peeled = inner;
-    }
+    let peeled = unnest(expr);
     let Expr::Array(array) = peeled else { return None };
     let cast = |element: &Expr| {
         let target =

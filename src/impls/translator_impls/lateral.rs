@@ -23,6 +23,7 @@ use sqlparser::ast::{
     JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
     SetQuantifier, TableFactor, TableWithJoins, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -364,10 +365,7 @@ fn distributed_arm(
                 SelectItem::UnnamedExpr(expr) => {
                     let mut value = expr.clone();
                     substitution.apply(&mut value);
-                    let mut read = expr;
-                    while let Expr::Nested(inner) = read {
-                        read = inner;
-                    }
+                    let read = unnest(expr);
                     match substitution
                         .position(read)
                         .and_then(|at| substitution.columns[at].clone())

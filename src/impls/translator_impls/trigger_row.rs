@@ -21,6 +21,7 @@ use sqlparser::ast::{
     Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TriggerEvent, Value, VisitorMut,
     WildcardAdditionalOptions,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -94,10 +95,7 @@ impl<'a> TriggerRows<'a> {
 
     /// The whole row `expr` reads, or `None` when it reads something else.
     pub(crate) fn row(self, expr: &Expr) -> Option<TriggerRow<'a>> {
-        let mut expr = expr;
-        while let Expr::Nested(inner) = expr {
-            expr = inner;
-        }
+        let expr = unnest(expr);
         let Expr::Identifier(name) = expr else { return None };
         let which = PseudoRow::named(name)?;
         let present = match which {

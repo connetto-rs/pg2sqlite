@@ -6,6 +6,7 @@ use sqlparser::ast::{
     CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident, IndexColumn,
     ObjectName, PrimaryKeyConstraint, TimezoneInfo, UnaryOperator, Value, ValueWithSpan,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -51,10 +52,7 @@ use crate::{
 /// at translate time, and PostgreSQL itself rejects a malformed string here
 /// with `invalid input syntax for type numeric`.
 fn scaled_numeric_default(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error> {
-    let mut peeled = expr;
-    while let Expr::Nested(inner) = peeled {
-        peeled = inner;
-    }
+    let peeled = unnest(expr);
 
     if let Some(scaled) = scale_decimal_literal(peeled, scale)? {
         return Ok(Some(scaled));
@@ -201,10 +199,7 @@ fn round_scale_zero_default(data_type: &DataType, expr: &Expr) -> Expr {
     if scale != 0 {
         return expr.clone();
     }
-    let mut peeled = expr;
-    while let Expr::Nested(inner) = peeled {
-        peeled = inner;
-    }
+    let peeled = unnest(expr);
     round_literal_to_integer(peeled).unwrap_or_else(|| peeled.clone())
 }
 

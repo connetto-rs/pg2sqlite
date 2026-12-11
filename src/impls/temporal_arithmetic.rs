@@ -16,6 +16,7 @@ use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, DateTimeField, Expr, ExtractSyntax, TimezoneInfo, Value,
     ValueWithSpan,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 use super::{
     datetime_helpers::build_subsecond_unixepoch_call,
@@ -456,10 +457,7 @@ pub(crate) fn epoch_of_temporal_difference(
     options: &crate::options::TranslationContext<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Option<Result<Expr, Error>> {
-    let mut operand = expr;
-    while let Expr::Nested(inner) = operand {
-        operand = inner;
-    }
+    let operand = unnest(expr);
     let Expr::BinaryOp { left, op: BinaryOperator::Minus, right } = operand else {
         return None;
     };
@@ -603,10 +601,7 @@ pub(crate) fn reverse_temporal_arithmetic(
         return Some(reversed_binary_op(date, op, right, schema, options));
     }
 
-    let mut difference = expr;
-    while let Expr::Nested(inner) = difference {
-        difference = inner;
-    }
+    let difference = unnest(expr);
     if let Expr::BinaryOp { left, op: BinaryOperator::Minus, right } = difference
         && let (Some(from), Some(subtracted)) =
             (subsec_epoch_argument(left), subsec_epoch_argument(right))

@@ -15,6 +15,7 @@ use sqlparser::{
     },
     tokenizer::Span,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -5643,10 +5644,7 @@ fn scale_call_arguments(
 /// string literal, bare or parenthesized, names an escape character this
 /// translator can reason about; anything else returns `None`.
 fn escape_string_literal(escape: &Expr) -> Option<(&str, Span)> {
-    let mut current = escape;
-    while let Expr::Nested(inner) = current {
-        current = inner.as_ref();
-    }
+    let current = unnest(escape);
     match current {
         Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), span }) => {
             Some((text.as_str(), *span))

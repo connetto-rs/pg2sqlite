@@ -17,6 +17,7 @@ use sqlparser::ast::{
     OrderByExpr, OrderByOptions, PrimaryKeyConstraint, Query, Select, SelectItem, SetExpr,
     SqliteTableOption, Statement, TableConstraint, TableFactor, TableWithJoins, Value,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 use super::{
     off_replica::OffReplica,
@@ -400,10 +401,7 @@ fn entry_of(
     expression: &Expr,
     context: &ExpressionContext<'_, '_, ParserDB>,
 ) -> Result<Option<Entry>, Error> {
-    let mut expression = expression;
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
-    }
+    let expression = unnest(expression);
     if !matches!(expression, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
         return Ok(None);
     }
