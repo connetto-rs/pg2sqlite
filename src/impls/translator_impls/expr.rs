@@ -32,7 +32,7 @@ use crate::{
         function_helpers::{
             array_constructor_subquery, integer_literal, integer_literal_value, number_literal,
             plain_catalog_function_args, simple_function_expr, single_quoted_literal,
-            string_literal,
+            string_literal, trim_postgres_blanks,
         },
         idioms::{delimited_membership, single_character},
         interval::{ClockShift, IntervalShift, interval_shift, interval_shift_scaled},
@@ -402,11 +402,7 @@ const FALSE_SPELLINGS: [&str; 10] =
 /// an error for any other text, as `boolin` raises.
 pub(crate) fn boolean_from_text(value: Expr) -> Expr {
     let value = nested(value);
-    let normalized = simple_function_expr(
-        "lower",
-        vec![simple_function_expr("trim", vec![value.clone()], None)],
-        None,
-    );
+    let normalized = simple_function_expr("lower", vec![trim_postgres_blanks(value.clone())], None);
 
     Expr::Case {
         case_token: AttachedToken::empty(),

@@ -21,7 +21,7 @@ use crate::{
     impls::{
         bind_once::{is_atomic, try_bind_once},
         function_helpers::{
-            is_function_named, number_literal, simple_function_expr, string_literal,
+            is_function_named, simple_function_expr, string_literal, trim_postgres_blanks,
         },
         idioms::{
             infinite_epoch_guard, infinite_temporal_guard, split_same_temporal_guard,
@@ -109,12 +109,7 @@ pub(crate) fn text_guard(
 /// `replace(lower(trim(text, <whitespace>)), '+infinity', 'infinity')`, the
 /// stored word for every spelling of an infinity PostgreSQL reads.
 fn infinity_spelling(text: Expr) -> Expr {
-    let whitespace = simple_function_expr(
-        "char",
-        [32, 9, 10, 11, 12, 13].map(|code: u8| number_literal(&code.to_string())).to_vec(),
-        None,
-    );
-    let trimmed = simple_function_expr("trim", vec![text, whitespace], None);
+    let trimmed = trim_postgres_blanks(text);
     simple_function_expr(
         "replace",
         vec![
