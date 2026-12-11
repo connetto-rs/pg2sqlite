@@ -2296,32 +2296,13 @@ fn boolean_text_literal(expr: &Expr) -> Result<Option<Expr>, Error> {
     let Some(text) = crate::impls::function_helpers::single_quoted_literal(expr) else {
         return Ok(None);
     };
-    let Some(value) = postgres_bool(text) else {
+    let Some(value) = sql_values::postgres::parse_bool(text) else {
         return Err(Error::forward_refusal(format!(
             "'{text}' is not a boolean PostgreSQL accepts, so it cannot be written into a boolean \
              column."
         )));
     };
     Ok(Some(Expr::Value(Value::Boolean(value).with_empty_span())))
-}
-
-/// PostgreSQL's `parse_bool`, which takes any case-insensitive prefix of
-/// `true`, `false`, `yes` and `no`, at least two letters of `on` and `off`, and
-/// `1` or `0`.
-fn postgres_bool(text: &str) -> Option<bool> {
-    let value = text.trim().to_ascii_lowercase();
-    let prefix_of = |word: &str, least: usize| value.len() >= least && word.starts_with(&value);
-    match value.chars().next()? {
-        't' if prefix_of("true", 1) => Some(true),
-        'f' if prefix_of("false", 1) => Some(false),
-        'y' if prefix_of("yes", 1) => Some(true),
-        'n' if prefix_of("no", 1) => Some(false),
-        'o' if prefix_of("on", 2) => Some(true),
-        'o' if prefix_of("off", 2) => Some(false),
-        '1' if value.len() == 1 => Some(true),
-        '0' if value.len() == 1 => Some(false),
-        _ => None,
-    }
 }
 
 /// Converts PostgreSQL's hex-format `bytea` literal into the bytes it names.
@@ -6498,6 +6479,21 @@ mod tests {
         },
         prelude::Pg2SqliteOptions,
     };
+
+    #[test]
+    fn boolean_literals_follow_postgres_blanks() {
+        for text in ["\ttrue", "\u{b}true", "\u{c}true"] {
+            let expression = parse_expr(&format!("'{text}'"));
+            assert_eq!(
+                super::boolean_text_literal(&expression).expect("valid boolean"),
+                Some(Expr::Value(sqlparser::ast::Value::Boolean(true).with_empty_span()))
+            );
+        }
+        for text in ["\u{a0}true", "true\u{2003}"] {
+            let expression = parse_expr(&format!("'{text}'"));
+            assert!(super::boolean_text_literal(&expression).is_err(), "{text:?}");
+        }
+    }
 
     /// A `TranslationDirection` whose `translate_expr` either clones the
     /// expression or wraps it in `Expr::Nested`, chosen at compile time by
