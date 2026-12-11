@@ -50,14 +50,20 @@ fn registered(script: &pg2sqlite::script::Script<String>) -> Vec<&str> {
 /// A replica of `script` holding the notes `alpha` and `beta`.
 fn replica(script: pg2sqlite::script::Script<String>) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
-    script.register_functions(&mut connection).expect("register the functions");
-    for statement in script.into_vec() {
-        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
-    }
+    load(&mut connection, script);
     connection
         .batch_execute("INSERT INTO notes VALUES (1, 'alpha'), (2, 'beta');")
         .expect("seed the replica");
     connection
+}
+
+/// Registers the functions of `script` on `connection` and runs its
+/// statements.
+fn load(connection: &mut SqliteConnection, script: pg2sqlite::script::Script<String>) {
+    script.register_functions(connection).expect("register the functions");
+    for statement in script.into_vec() {
+        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
 }
 
 #[derive(QueryableByName, Debug, PartialEq)]
@@ -72,6 +78,11 @@ struct Note {
 struct Count {
     #[diesel(sql_type = sql_types::BigInt)]
     note_count: i64,
+}
+
+diesel::define_sql_function! {
+    /// Whether `label` holds a character, registered by the destination.
+    fn non_empty(label: sql_types::Text) -> sql_types::Bool;
 }
 
 #[test]
@@ -190,4 +201,30 @@ fn a_function_sharing_a_relation_name_is_refused() {
         "{NOTES}CREATE TABLE note_count (total BIGINT); GRANT SELECT ON note_count TO app;"
     ));
     assert!(error.contains("note_count"), "{error}");
+}
+
+/// A function the destination registers under its bare name is the
+/// destination's own, so a `CHECK` calling it reaches that registration and
+/// the replica registers nothing of its own under that name.
+#[test]
+fn a_function_the_destination_registers_is_left_to_it() {
+    let script = translated(
+        &format!(
+            "{NOTES}CREATE FUNCTION public.non_empty(label TEXT) RETURNS BOOLEAN LANGUAGE c STRICT \
+             AS '$libdir/labels', 'non_empty';
+             CREATE TABLE labels (id INTEGER PRIMARY KEY, label TEXT CHECK (non_empty(label)));
+             GRANT SELECT, INSERT ON labels TO app;"
+        ),
+        &options().with_user_defined_functions(["non_empty"]),
+    );
+    assert!(!registered(&script).contains(&"non_empty"), "{:?}", registered(&script));
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    non_empty_utils::register_impl(&mut connection, |label: String| !label.is_empty())
+        .expect("register non_empty");
+    load(&mut connection, script);
+    connection.batch_execute("INSERT INTO labels VALUES (1, 'kept');").expect("a label passes");
+    let error = connection
+        .batch_execute("INSERT INTO labels VALUES (2, '');")
+        .expect_err("an empty label fails the check");
+    assert!(error.to_string().contains("CHECK constraint failed"), "{error}");
 }
