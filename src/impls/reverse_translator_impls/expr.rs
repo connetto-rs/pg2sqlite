@@ -9,6 +9,7 @@ use sqlparser::{
     },
     tokenizer::Span,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 use super::{
     function::reverse_translate_function,
@@ -616,10 +617,7 @@ fn is_jsonb_text(
     let Expr::Cast { data_type: DataType::Text, expr, .. } = operand else {
         return false;
     };
-    let mut inner = expr.as_ref();
-    while let Expr::Nested(nested) = inner {
-        inner = nested;
-    }
+    let inner = unnest(expr.as_ref());
     match inner {
         Expr::Collate { collation: name, .. } => {
             name.0

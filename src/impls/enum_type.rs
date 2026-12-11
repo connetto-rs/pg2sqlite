@@ -23,6 +23,7 @@ use sqlparser::ast::{
     UserDefinedTypeRepresentation, Value, ValueWithSpan, WildcardAdditionalOptions,
     helpers::attached_token::AttachedToken,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -33,7 +34,6 @@ use crate::{
         function_helpers::{integer_literal, string_literal, string_literal_text},
         object_name::last_ident,
         query_builder::{from_relation, make_query, make_simple_select},
-        shared_helpers::strip_nesting,
     },
     options::TranslationContext,
 };
@@ -143,7 +143,7 @@ fn side<'e>(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Side<'e>, Error> {
-    let expr = strip_nesting(expr);
+    let expr = unnest(expr);
     if let Some(label) = label_literal(expr) {
         return position(label, data_type, schema).map(Side::Position);
     }
@@ -156,7 +156,7 @@ fn side<'e>(
             if !same_type(target, data_type, schema) {
                 return Err(operator_refusal(data_type, operator, &target.to_string()));
             }
-            let inner = strip_nesting(inner);
+            let inner = unnest(inner);
             if let Some(label) = label_literal(inner) {
                 return position(label, data_type, schema).map(Side::Position);
             }
@@ -358,7 +358,7 @@ fn tuple_refusal(
     options: &TranslationContext<'_>,
 ) -> Result<(), Error> {
     let holds_enum = |side: &Expr| {
-        matches!(strip_nesting(side), Expr::Tuple(elements)
+        matches!(unnest(side), Expr::Tuple(elements)
             if elements.iter().any(|element| enum_type_of(element, schema, options).is_some()))
     };
     if holds_enum(left) || holds_enum(right) {
@@ -384,7 +384,7 @@ fn cast(
     if !is_enum(data_type, schema) {
         return Ok(None);
     }
-    let inner = strip_nesting(inner);
+    let inner = unnest(inner);
     if let Some(label) = label_literal(inner) {
         position(label, data_type, schema)?;
         return Ok(Some(string_literal(label)));

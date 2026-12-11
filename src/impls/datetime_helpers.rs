@@ -7,6 +7,7 @@ use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, DateTimeField, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, Value, ValueWithSpan,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 use super::{
     expr_helpers::{case_when, concat},
@@ -476,7 +477,7 @@ pub(crate) fn promote_date_to_midnight(date_expr: Expr) -> Expr {
 /// Whether `expr` is a [`canonical_timestamptz_call`].
 #[must_use]
 pub(crate) fn is_canonical_timestamptz_call(expr: &Expr) -> bool {
-    let Expr::Function(function) = peel_nested(expr) else { return false };
+    let Expr::Function(function) = unnest(expr) else { return false };
     super::function_helpers::is_function_named(function, "strftime")
         && matches!(
             super::shared_helpers::function_argument_exprs(&function.args).as_slice(),
@@ -755,10 +756,10 @@ fn take_last_argument(expr: &mut Expr) -> Option<Expr> {
 #[must_use]
 #[cfg_attr(feature = "std", recursive::recursive)]
 pub(crate) fn is_offset_less_timestamp_call(expr: &Expr) -> bool {
-    if let Some(guarded) = super::temporal_arithmetic::year_one_guarded(peel_nested(expr)) {
+    if let Some(guarded) = super::temporal_arithmetic::year_one_guarded(unnest(expr)) {
         return is_offset_less_timestamp_call(guarded);
     }
-    let Expr::Function(function) = peel_nested(expr) else { return false };
+    let Expr::Function(function) = unnest(expr) else { return false };
     let named = |name| super::function_helpers::is_function_named(function, name);
     if named("datetime") || named("date") {
         return true;
@@ -776,13 +777,6 @@ pub(crate) fn is_offset_less_timestamp_call(expr: &Expr) -> bool {
             .is_some_and(|format| {
                 format != TIMESTAMPTZ_FORMAT && format.starts_with("%Y-") && format.contains(':')
             })
-}
-
-fn peel_nested(mut expr: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = expr {
-        expr = inner;
-    }
-    expr
 }
 
 fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr {

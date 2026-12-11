@@ -27,6 +27,7 @@ use sqlparser::ast::{
     WindowType, With, WithFill, XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause,
     XmlTableColumn, XmlTableColumnOption, helpers::attached_token::AttachedToken,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -347,7 +348,7 @@ pub(crate) fn variable_declaration<'o>(
     reference: &Expr,
     options: &'o crate::options::TranslationContext<'_>,
 ) -> Option<&'o sqlparser::ast::ColumnDef> {
-    options.variable_declaration(bare_identifier_name(strip_nesting(reference))?)
+    options.variable_declaration(bare_identifier_name(unnest(reference))?)
 }
 
 /// What a column's declaration says about it, its type and where its
@@ -572,7 +573,7 @@ fn read_scoped_declaration<T>(
     opaque_is_error: bool,
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, crate::errors::Error> {
-    let reference = strip_nesting(expr);
+    let reference = unnest(expr);
     let bare_column;
     let pseudo_row_reference = match reference {
         Expr::CompoundIdentifier(parts)
@@ -1298,15 +1299,6 @@ pub(crate) fn relations_scope_query(
             ),
         )),
     )
-}
-
-/// Unwraps parentheses, which carry no meaning for resolution.
-#[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn strip_nesting(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Nested(inner) => strip_nesting(inner),
-        other => other,
-    }
 }
 
 fn unresolved_reference(reference: &Expr, reason: &str) -> crate::errors::Error {
@@ -3002,17 +2994,11 @@ pub(crate) fn untyped_array_refusal(
 /// and arrays of the same, which PostgreSQL types as `text[]`.
 #[cfg_attr(feature = "std", recursive::recursive)]
 fn is_untyped_array(expr: &Expr) -> bool {
-    let mut peeled = expr;
-    while let Expr::Nested(inner) = peeled {
-        peeled = inner;
-    }
+    let peeled = unnest(expr);
     let Expr::Array(array) = peeled else { return false };
     !array.elem.is_empty()
         && array.elem.iter().all(|element| {
-            let mut element = element;
-            while let Expr::Nested(inner) = element {
-                element = inner;
-            }
+            let element = unnest(element);
             match element {
                 Expr::Value(ValueWithSpan { value, .. }) => {
                     matches!(
@@ -5363,7 +5349,7 @@ fn values_relation_carries_interval(
         let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
             return false;
         };
-        let position = match strip_nesting(expr) {
+        let position = match unnest(expr) {
             Expr::Identifier(ident) => {
                 if options.is_variable(&ident.value) {
                     return false;
