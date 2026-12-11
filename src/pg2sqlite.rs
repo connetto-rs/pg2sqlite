@@ -2558,14 +2558,11 @@ impl Pg2Sqlite {
         Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
         crate::errors::Error,
     > {
-        let mut roles = roles.into_iter().peekable();
-        if roles.peek().is_none() {
-            return Ok(Vec::new());
-        }
         crate::impls::stack_headroom::on_deep_stack(|| {
             let prepared = self.prepare_schema(options, None)?;
             let mut shared = RoleIndependent::default();
             roles
+                .into_iter()
                 .map(|role| {
                     let (PreparedTranslation { script, warnings }, manifest) = match prepared
                         .acting_as(role)

@@ -382,7 +382,7 @@ fn helper_query(
         .and_then(|arguments| {
             options
                 .helper_sets()
-                .and_then(|sets| sets.answer(helper, &arguments, schema, role))
+                .and_then(|sets| sets.answer(helper, &arguments, schema))
                 .unwrap_or_else(|| {
                     helper
                         .helper_set(&arguments, deployment, role, schema, &CONDITIONS)

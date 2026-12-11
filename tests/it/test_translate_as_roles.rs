@@ -1,7 +1,9 @@
 //! One call translating a batch for several acting roles answers, for each
-//! role, what translating the batch for that role alone answers.
+//! role, what translating the batch for that role alone answers, and a
+//! statement translated on its own reads a helper's set as a batch does.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, Translator};
+use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
 use crate::helpers::deployment::{caller, deployment};
 
@@ -90,4 +92,39 @@ fn a_role_the_deployment_does_not_declare_fails_as_it_fails_alone() {
         .translate_with_manifest_as(&options(), ["member", "checker"])
         .expect_err("checker is no acting role");
     assert_eq!(together.to_string(), alone.to_string());
+}
+
+#[test]
+fn a_batch_that_does_not_build_fails_as_it_fails_alone() {
+    let batch = || Pg2Sqlite::default().sql(&format!("{PG} DROP FUNCTION administered();"));
+    let alone = batch()
+        .expect("parse")
+        .translate_with_manifest(&options().with_acting_role("steward"))
+        .expect_err("a policy calls the dropped helper");
+    let together = batch()
+        .expect("parse")
+        .translate_with_manifest_as(&options(), ["steward", "member"])
+        .expect_err("a policy calls the dropped helper");
+    assert_eq!(together.to_string(), alone.to_string());
+}
+
+#[test]
+fn a_statement_translated_on_its_own_reads_the_set_a_batch_reads() {
+    const QUERY: &str = "SELECT org FROM admissions WHERE org IN (SELECT administered())";
+    let options = options().with_acting_role("member");
+    let schema = translator().build_schema().expect("schema");
+    let Ok([statement]) =
+        <[_; 1]>::try_from(Parser::parse_sql(&PostgreSqlDialect {}, QUERY).expect("parse"))
+    else {
+        panic!("one statement")
+    };
+    let alone = statement.translate(&schema, &options).expect("the query translates");
+    let batch = Pg2Sqlite::default()
+        .sql(QUERY)
+        .expect("parse")
+        .translate_to_sql_with_schema(&schema, &options)
+        .expect("the batch translates")
+        .into_vec();
+    let alone: Vec<_> = alone.iter().map(ToString::to_string).collect();
+    assert!(batch.ends_with(&alone), "{alone:?} alone, {batch:?} in a batch");
 }

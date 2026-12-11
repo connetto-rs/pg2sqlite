@@ -29,16 +29,15 @@ pub(crate) const CONDITIONS: [ArmCondition; 9] = [
 /// Answers the sets of helper calls against the schemas a translation holds
 /// alive.
 pub(crate) trait HelperSets {
-    /// The set `helper` returns for `arguments` against `schema` acting as
-    /// `role`, read with [`CONDITIONS`], or `None` where `role` is not the
-    /// one the answers are for, `schema` is not one held, or it does not
-    /// declare `helper`.
+    /// The set `helper` returns for `arguments` against `schema` under the
+    /// translation's deployment and acting role, read with [`CONDITIONS`],
+    /// or `None` where `schema` is not one held, it does not declare
+    /// `helper`, or the deployment does not declare the acting role.
     fn answer<'s>(
         &'s self,
         helper: &<ParserDB as DatabaseLike>::Function,
         arguments: &[Value],
         schema: &ParserDB,
-        role: Option<&str>,
     ) -> Option<Result<Arc<HelperSet<'s, ParserDB>>, HelperSetError>>;
 }
 
@@ -70,21 +69,16 @@ impl HelperSets for Answerers<'_> {
         helper: &<ParserDB as DatabaseLike>::Function,
         arguments: &[Value],
         schema: &ParserDB,
-        role: Option<&str>,
     ) -> Option<Result<Arc<HelperSet<'s, ParserDB>>, HelperSetError>> {
-        if role != self.role {
-            return None;
-        }
         let held = *self.schemas.get(&address(schema))?;
         let helper = held.functions().find(|function| core::ptr::eq(*function, helper))?;
         let mut by_schema = self.by_schema.borrow_mut();
         let answerer = match by_schema.entry(address(held)) {
             alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             alloc::collections::btree_map::Entry::Vacant(entry) => {
-                match HelperSetAnswerer::new(self.deployment, self.role, held, &CONDITIONS) {
-                    Ok(answerer) => entry.insert(answerer),
-                    Err(error) => return Some(Err(error.into())),
-                }
+                entry.insert(
+                    HelperSetAnswerer::new(self.deployment, self.role, held, &CONDITIONS).ok()?,
+                )
             }
         };
         Some(answerer.answer(helper, arguments))
