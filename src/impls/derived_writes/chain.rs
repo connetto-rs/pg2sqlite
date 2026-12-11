@@ -2,7 +2,10 @@
 //! helpers it calls: what its statements read, the fields of `OLD` and `NEW`
 //! its own body reads, and whether it writes rows.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use core::ops::ControlFlow;
 
 use sql_traits::{
@@ -28,15 +31,19 @@ use super::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::translator_impls::{
-        plpgsql::{fold, relations_read, written_relations},
-        sql_helper::declared_helper,
+    impls::{
+        batch_cache::address,
+        translator_impls::{
+            plpgsql::{fold, relations_read, written_relations},
+            sql_helper::declared_helper,
+        },
     },
     options::TranslationContext,
 };
 
 /// What a statement reads of one table, and the functions it reads it
 /// through, the trigger's own first.
+#[derive(Clone)]
 pub(super) struct Read {
     /// The table read, folded.
     pub(super) relation: String,
@@ -53,7 +60,7 @@ pub(super) struct Read {
 
 /// What a trigger function does, read in the order PostgreSQL runs it.
 #[derive(Default)]
-pub(super) struct Chain {
+pub(crate) struct Chain {
     /// What its statements read, in the order the function runs them.
     pub(super) reads: Vec<Read>,
     /// Whether a statement of the function or of a helper writes rows.
@@ -73,8 +80,38 @@ pub(super) struct Chain {
     pub(super) assigned: Columns,
 }
 
+/// The chains read against the schemas a batch's translation holds alive, by
+/// the address of the schema and of the function. Past them, a chain reads
+/// only the functions the destination registers, which the batch's options
+/// name.
+#[derive(Default, Clone)]
+pub(crate) struct Chains(BTreeMap<(usize, usize), Rc<Chain>>);
+
+/// What `function` does and the helpers it calls, read once against `schema`
+/// and kept in the batch cache.
+///
+/// # Errors
+///
+/// Fails as [`Walker::read`] does.
+pub(super) fn read(
+    function: &CreateFunction,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Rc<Chain>, Error> {
+    let key = (address(schema), address(function));
+    if let Some(kept) = options.batch_cache().borrow().chains.0.get(&key) {
+        return Ok(Rc::clone(kept));
+    }
+    let chain = Rc::new(Walker::read(function, schema, options)?);
+    let mut cache = options.batch_cache().borrow_mut();
+    if cache.holds(key.0) {
+        cache.chains.0.insert(key, Rc::clone(&chain));
+    }
+    Ok(chain)
+}
+
 /// Reads a trigger function's call chain.
-pub(super) struct Walker<'s, 'o, 'c> {
+struct Walker<'s, 'o, 'c> {
     schema: &'s ParserDB,
     options: &'o TranslationContext<'c>,
     /// The functions being read, the trigger's own first.
@@ -110,7 +147,7 @@ impl<'s, 'o, 'c> Walker<'s, 'o, 'c> {
     /// # Errors
     ///
     /// Refuses a function whose body cannot be read.
-    pub(super) fn read(
+    fn read(
         function: &'s CreateFunction,
         schema: &'s ParserDB,
         options: &'o TranslationContext<'c>,

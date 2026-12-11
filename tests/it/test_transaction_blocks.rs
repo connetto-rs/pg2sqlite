@@ -50,6 +50,17 @@ fn warned_about(pg: &str, construct: &str) -> bool {
 }
 
 #[test]
+fn a_table_created_in_a_transaction_left_open_is_rolled_back_with_it() {
+    let manifest = Pg2Sqlite::default()
+        .sql(&format!("{TABLE} BEGIN; CREATE TABLE rolled_back (a int);"))
+        .expect("fixture parses")
+        .translation_manifest(&Pg2SqliteOptions::default())
+        .expect("fixture translates");
+    let tables: Vec<&str> = manifest.tables.iter().map(|table| table.logical.as_str()).collect();
+    assert_eq!(tables, ["t"]);
+}
+
+#[test]
 fn a_second_begin_inside_a_transaction_is_dropped() {
     // PostgreSQL: WARNING: there is already a transaction in progress, and the
     // insert commits, so the count is 1. SQLite failed the script at the

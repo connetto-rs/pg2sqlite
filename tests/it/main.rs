@@ -372,6 +372,7 @@ mod test_to_char_template;
 mod test_to_json;
 mod test_transaction_blocks;
 mod test_transaction_control;
+mod test_translate_as_roles;
 mod test_translation_warnings;
 mod test_translator;
 mod test_translator_branch_coverage;

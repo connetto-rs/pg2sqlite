@@ -19,6 +19,7 @@ use crate::{
         translator_impls::{
             array::WholeRow,
             drop_column_rebuild::StatementHistory,
+            helper_answers::HelperSets,
             trigger_row::{TriggerRow, TriggerRows},
             trigger_slots::{TableKey, table_key},
         },
@@ -441,6 +442,9 @@ pub struct TranslationContext<'a> {
     /// The key of the table the `INSERT` whose source is being translated
     /// writes.
     inserting_into: Option<&'a str>,
+    /// What answers the sets of helper calls against the schemas the
+    /// translation holds alive.
+    helper_sets: Option<&'a dyn HelperSets>,
 }
 
 /// A declaration whose expressions a translation reads.
@@ -510,6 +514,7 @@ struct ContextFields<'a> {
     locks_whole_query: bool,
     declaration: Option<Declaration<'a>>,
     inserting_into: Option<&'a str>,
+    helper_sets: Option<&'a dyn HelperSets>,
 }
 
 impl<'a> ContextFields<'a> {
@@ -535,6 +540,7 @@ impl<'a> ContextFields<'a> {
             locks_whole_query: context.locks_whole_query,
             declaration: context.declaration,
             inserting_into: context.inserting_into,
+            helper_sets: context.helper_sets,
         }
     }
 
@@ -568,6 +574,7 @@ impl<'a> ContextFields<'a> {
             locks_whole_query: self.locks_whole_query,
             declaration: self.declaration,
             inserting_into: self.inserting_into,
+            helper_sets: self.helper_sets,
         }
     }
 }
@@ -600,12 +607,25 @@ impl<'a> TranslationContext<'a> {
             locks_whole_query: false,
             declaration: None,
             inserting_into: None,
+            helper_sets: None,
         }
     }
     pub(crate) fn with_complete_schema(options: &'a Pg2SqliteOptions) -> Self {
         let mut context = Self::new(options);
         context.schema_is_complete = true;
         context
+    }
+
+    /// The same context answering the sets of helper calls with `sets`.
+    pub(crate) fn with_helper_sets(mut self, sets: Option<&'a dyn HelperSets>) -> Self {
+        self.helper_sets = sets;
+        self
+    }
+
+    /// What answers the sets of helper calls against the schemas the
+    /// translation holds alive, where it has one.
+    pub(crate) fn helper_sets(&self) -> Option<&'a dyn HelperSets> {
+        self.helper_sets
     }
 
     #[cfg(test)]
@@ -633,6 +653,7 @@ impl<'a> TranslationContext<'a> {
             locks_whole_query: false,
             declaration: None,
             inserting_into: None,
+            helper_sets: None,
         }
     }
 
@@ -947,6 +968,7 @@ impl<'a> TranslationContext<'a> {
             locks_whole_query: false,
             declaration: None,
             inserting_into: self.inserting_into,
+            helper_sets: self.helper_sets,
         })
     }
 
