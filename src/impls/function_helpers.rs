@@ -202,6 +202,19 @@ pub(crate) fn simple_function_expr(name: &str, args: Vec<Expr>, over: Option<Win
     })
 }
 
+/// `trim(text, <blanks>)`, stripping the blanks C's `isspace` names, as
+/// PostgreSQL's input functions trim. SQLite's one-argument `trim` strips only
+/// spaces.
+#[must_use]
+pub(crate) fn trim_postgres_blanks(text: Expr) -> Expr {
+    let blanks = simple_function_expr(
+        "char",
+        [32, 9, 10, 11, 12, 13].map(|code: u8| number_literal(&code.to_string())).to_vec(),
+        None,
+    );
+    simple_function_expr("trim", vec![text, blanks], None)
+}
+
 /// Extract an expression from a function argument, returning an error for
 /// non-expression arguments (wildcards, qualified wildcards).
 pub(crate) fn function_arg_expr_or_err(arg: &FunctionArg) -> Result<&Expr, Error> {

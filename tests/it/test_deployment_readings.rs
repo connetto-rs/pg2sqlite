@@ -1037,7 +1037,9 @@ fn text_and_boolean_fields_cross_through_their_rules() {
     .expect("translates");
     assert!(
         translated.contains("owner = pg_jsonb_text(request_jwt_claims() -> '$.\"app\".\"role\"')")
-            && translated.contains("trim(pg_jsonb_text(request_jwt_claims() -> '$.\"admin\"'))"),
+            && translated.contains(
+                "trim(pg_jsonb_text(request_jwt_claims() -> '$.\"admin\"'), char(32, 9, 10, 11, 12, 13))"
+            ),
         "{translated}"
     );
 }

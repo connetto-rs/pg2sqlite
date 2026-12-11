@@ -12,7 +12,7 @@
 //! else raises `invalid input syntax for type boolean`.
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use run_translated_helper::run_translated_with;
+use run_translated_helper::{run_translated_bound_with, run_translated_with};
 use sqlippy::prelude::{Constrainer, DefaultConstrainer, ParseOptions, ParserDB};
 use sqlparser::dialect::SQLiteDialect;
 
@@ -64,10 +64,33 @@ fn the_cast_operator_behaves_the_same() {
     assert_eq!(evaluate_over_column("off", "s::boolean"), vec![Some("0".to_string())]);
 }
 
-/// Surrounding whitespace is trimmed before the value is read.
+/// Surrounding whitespace is trimmed before the value is read, every blank C's
+/// `isspace` names, as `boolin` trims.
 #[test]
 fn surrounding_whitespace_is_ignored() {
     assert_eq!(evaluate_over_column("  on  ", "CAST(s AS BOOLEAN)"), vec![Some("1".to_string())]);
+    for (padded, read) in [("\ttrue\n", "1"), ("\u{b}false\u{c}", "0"), ("\r yes \r", "1")] {
+        assert_eq!(
+            run_translated_bound_with(
+                "SELECT CAST($1 AS BOOLEAN);",
+                &Pg2SqliteOptions::default(),
+                &[padded],
+            ),
+            vec![Some(read.to_string())],
+            "PostgreSQL reads {padded:?} as {read}"
+        );
+    }
+}
+
+/// A no-break space is not a blank to `boolin`, so PostgreSQL 18.7 refuses it.
+#[test]
+#[should_panic(expected = "invalid input syntax for type boolean")]
+fn a_no_break_space_is_not_trimmed() {
+    run_translated_bound_with(
+        "SELECT CAST($1 AS BOOLEAN);",
+        &Pg2SqliteOptions::default(),
+        &["\u{a0}true"],
+    );
 }
 
 /// A literal PostgreSQL will not accept is known to be wrong at translation
