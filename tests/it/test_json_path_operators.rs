@@ -144,13 +144,22 @@ fn a_computed_path_is_refused_rather_than_guessed() {
     assert!(error.to_string().contains("literal"), "got: {error}");
 }
 
+/// PostgreSQL 18.7 answers NULL for a path with a NULL element, wherever it
+/// sits and whether or not the keys before it exist.
 #[test]
-fn a_null_element_is_refused() {
-    // PG parses '{NULL}' as a path containing a NULL element and answers NULL.
-    // Reproducing that would mean emitting a comparison with NULL that always
-    // misses, silently; naming it is worth more.
-    let error = forward("SELECT payload #> '{NULL}' FROM t").expect_err("a NULL element");
-    assert!(error.to_string().contains("NULL"), "got: {error}");
+fn a_null_element_answers_null() {
+    assert_answers("SELECT payload #> '{NULL}' FROM t", None);
+    assert_answers("SELECT payload #>> '{a,NULL}' FROM t", None);
+    assert_answers("SELECT payload #> '{zz,NULL}' FROM t", None);
+    assert_answers("SELECT arr #> '{0,NULL}' FROM t", None);
+}
+
+/// The document beside a NULL element is still read, so a column the table
+/// lacks is refused as it is for any other path.
+#[test]
+fn a_null_element_still_checks_the_document() {
+    let error = forward("SELECT missing #> '{NULL}' FROM t").expect_err("no such column");
+    assert!(error.to_string().contains("missing"), "got: {error}");
 }
 
 #[test]

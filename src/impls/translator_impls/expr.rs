@@ -1371,7 +1371,8 @@ fn classify_path_text(text: String) -> JsonPathElement {
 /// function, as `->>` does.
 ///
 /// The empty path is the document itself: the operand for `#>`, and the text
-/// function over the operand for `#>>`.
+/// function over the operand for `#>>`. A path with a NULL element answers
+/// NULL, as PostgreSQL 18.7 does whatever the document holds.
 fn translate_json_path_operator(
     left: &Expr,
     right: &Expr,
@@ -1395,10 +1396,10 @@ fn translate_json_path_operator(
         )));
     };
     let Some(elements) = elements.into_iter().collect::<Option<Vec<_>>>() else {
-        return Err(crate::errors::Error::forward_refusal(format!(
-            "the path `{literal}` contains a NULL element, which PostgreSQL answers NULL for; \
-             write the path without NULL."
-        )));
+        // The document is still translated, so a reference PostgreSQL would
+        // refuse is refused here too.
+        left.translate_with_warnings(schema, options, emit)?;
+        return Ok(Expr::Value(Value::Null.with_empty_span()));
     };
     let value = if elements.is_empty() {
         left.translate_with_warnings(schema, options, emit)?
