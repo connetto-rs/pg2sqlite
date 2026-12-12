@@ -1488,9 +1488,9 @@ fn json_keys_from_text_array(
     path: &Expr,
     label: &str,
 ) -> Result<Vec<String>, crate::errors::Error> {
-    let elements = crate::impls::translator_impls::expr::text_array_path_elements(path)
+    let text_path = crate::impls::translator_impls::expr::text_array_path_elements(path)
         .ok_or_else(|| json_path_not_literal(label, path))?;
-    crate::impls::translator_impls::expr::json_update_keys(label, elements)
+    crate::impls::translator_impls::expr::json_update_keys(label, text_path)
 }
 
 fn json_path_not_literal(label: &str, path: &Expr) -> crate::errors::Error {

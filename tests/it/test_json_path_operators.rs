@@ -123,6 +123,18 @@ fn the_empty_path_is_the_document() {
     assert_answers("SELECT payload #> '{a,b}' #>> '{}' FROM t", Some("2"));
 }
 
+/// The path is read as `array_in` reads it, so an escaped comma, explicit
+/// bounds and nested levels name the keys they name in PostgreSQL 18.7, which
+/// reads the levels of a `#>` path flat.
+#[test]
+fn every_array_in_spelling_of_a_path_reads_its_keys() {
+    assert_answers("SELECT payload #> '{a\\,b}' FROM t", Some("3"));
+    assert_answers("SELECT payload #> '[0:1]={a,b}' FROM t", Some("2"));
+    assert_answers("SELECT payload #> '{{a},{b}}' FROM t", Some("2"));
+    assert_answers("SELECT payload #>> '{{a},{b}}' FROM t", Some("2"));
+    assert_answers("SELECT payload #> '{{}}' -> 'a' -> 'b' FROM t", Some("2"));
+}
+
 // ---------- refusals ----------
 
 #[test]
@@ -143,7 +155,7 @@ fn a_null_element_is_refused() {
 
 #[test]
 fn a_malformed_literal_is_refused() {
-    for path in ["'{\"unclosed}'", "'{a,}'", "'no braces'"] {
+    for path in ["'{\"unclosed}'", "'{a,}'", "'no braces'", "'{a} x'"] {
         let error = forward(&format!("SELECT payload #> {path} FROM t"))
             .expect_err("PostgreSQL would refuse this literal too");
         assert!(

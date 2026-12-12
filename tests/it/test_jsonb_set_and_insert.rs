@@ -135,11 +135,11 @@ fn a_null_path_element_is_rejected() {
     }
 }
 
-/// A malformed path and a bound parameter lack the literal elements the
-/// SQLite path is written from.
+/// A malformed path, a bound parameter and an `ARRAY[...]` with a computed
+/// element lack the literal elements the SQLite path is written from.
 #[test]
 fn a_path_without_literal_elements_is_rejected() {
-    for path in ["'{a,}'", "$1"] {
+    for path in ["'{a,}'", "$1", "ARRAY['a', upper('b')]"] {
         let error = translate_err(&format!(
             "CREATE TABLE t (d JSONB); SELECT jsonb_set(d, {path}, '2') FROM t;"
         ));
@@ -163,4 +163,32 @@ fn an_array_literal_path_is_translated() {
         run_translated("SELECT jsonb_set('{\"a\":{\"b\":1}}', ARRAY['a','b'], '2');"),
         r#"{"a": {"b": 2}}"#
     );
+}
+
+/// The path is read as `array_in` reads it, explicit bounds and an escaped
+/// comma included, as PostgreSQL 18.7 reads them.
+#[test]
+fn an_array_in_spelling_of_the_path_is_translated() {
+    assert_eq!(
+        run_translated("SELECT jsonb_set('{\"a\":{\"b\":1}}', '[5:6]={a,b}', '2');"),
+        r#"{"a": {"b": 2}}"#
+    );
+    assert_eq!(
+        run_translated("SELECT '{\"a\":{\"b,c\":1}}'::jsonb #- '{a,b\\,c}';"),
+        r#"{"a": {}}"#
+    );
+}
+
+/// A path of nested levels names no single key, which PostgreSQL 18.7 refuses
+/// with `wrong number of array subscripts` for every path write.
+#[test]
+fn a_path_of_nested_levels_is_refused_by_every_write() {
+    for write in [
+        "jsonb_set('{\"a\":{\"b\":1}}', '{{a},{b}}', '2')",
+        "jsonb_insert('{\"a\":{\"b\":1}}', '{{a},{c}}', '2')",
+        "'{\"a\":{\"b\":1}}'::jsonb #- '{{a},{b}}'",
+    ] {
+        let error = translate_err(&format!("SELECT {write};"));
+        assert!(error.contains("wrong number of array subscripts"), "{write}: {error}");
+    }
 }
