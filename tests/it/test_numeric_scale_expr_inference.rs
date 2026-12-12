@@ -33,7 +33,7 @@ fn refuse(pg: &str) -> String {
         .to_string()
 }
 
-// ── B1: scale-preserving calls abs, round, avg ──────────────────────────────
+// ── B1: scale-preserving calls abs, round ───────────────────────────────────
 
 /// `abs(amount) = 1.5` must answer the one row where abs(1.50) = 1.50.
 #[test]
@@ -62,11 +62,29 @@ fn round_of_numeric_scales_literal() {
     assert_eq!(rows, vec![Some("2".to_string())]);
 }
 
-/// `avg(amount) = 1.5` — avg is treated as scale-preserving.
+/// PostgreSQL picks the scale of `avg` over a NUMERIC from the averaged
+/// values, so every reading of one is refused, the rounded and the text one
+/// included.
 #[test]
-fn avg_of_numeric_scales_literal() {
-    let rows = run_translated_default(&format!("{SETUP} SELECT (avg(amount) = 1.5) FROM t;"));
-    // avg(1.00+1.00+1.00+2.00+2.50+1.50)/6 = 9.00/6 = 1.50
+fn avg_of_scaled_numeric_is_refused() {
+    for probe in [
+        "SELECT avg(amount) FROM t;",
+        "SELECT round(avg(amount), 2) FROM t;",
+        "SELECT avg(amount)::text FROM t;",
+        "SELECT avg(amount) OVER () FROM t;",
+    ] {
+        let error = refuse(&format!("{SETUP} {probe}"));
+        assert!(error.contains("averaging NUMERIC"), "{probe}: {error}");
+    }
+}
+
+/// The averages the refusal leaves alone: an integer column and a NUMERIC
+/// cast to a float, which the refusal names as the way out.
+#[test]
+fn avg_of_integer_or_float_still_answers() {
+    let rows = run_translated_default(&format!(
+        "{SETUP} SELECT avg(id) = 3.5 AND avg(CAST(amount AS DOUBLE PRECISION)) = 1.5 FROM t;"
+    ));
     assert_eq!(rows, vec![Some("1".to_string())]);
 }
 
