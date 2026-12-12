@@ -135,11 +135,11 @@ fn a_null_path_element_is_rejected() {
     }
 }
 
-/// A malformed path and a bound parameter lack the literal elements the
-/// SQLite path is written from.
+/// A malformed path, a bound parameter and an `ARRAY[...]` with a computed
+/// element lack the literal elements the SQLite path is written from.
 #[test]
 fn a_path_without_literal_elements_is_rejected() {
-    for path in ["'{a,}'", "$1"] {
+    for path in ["'{a,}'", "$1", "ARRAY['a', upper('b')]"] {
         let error = translate_err(&format!(
             "CREATE TABLE t (d JSONB); SELECT jsonb_set(d, {path}, '2') FROM t;"
         ));

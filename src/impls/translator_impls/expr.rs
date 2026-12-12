@@ -1210,14 +1210,8 @@ fn parse_text_array_path(literal: &str) -> Option<TextArrayPath> {
     let elements = array
         .elements()
         .iter()
-        .map(|element| {
-            match element {
-                None => Some(None),
-                Some(PgValue::Text(text)) => Some(Some(classify_path_text(text))),
-                Some(_) => None,
-            }
-        })
-        .collect::<Option<_>>()?;
+        .map(|element| element.as_ref().map(|value| classify_path_text(value.to_string())))
+        .collect();
     Some(TextArrayPath { elements, nested: array.dims().len() > 1 })
 }
 
@@ -1235,7 +1229,8 @@ pub(crate) fn text_array_path_elements(path: &Expr) -> Option<TextArrayPath> {
                     match element {
                         Expr::Value(ValueWithSpan { value: Value::Null, .. }) => Some(None),
                         other => {
-                            single_quoted_literal(other).map(|text| Some(classify_path_text(text)))
+                            single_quoted_literal(other)
+                                .map(|text| Some(classify_path_text(text.to_owned())))
                         }
                     }
                 })
@@ -1364,10 +1359,10 @@ pub(crate) fn raised_error(message: &str) -> Expr {
 /// PostgreSQL reads the index with `strtol`, which skips leading whitespace,
 /// so `' 1'` indexes an array and names the key ` 1` in an object, measured on
 /// 18.7.
-fn classify_path_text(text: &str) -> JsonPathElement {
+fn classify_path_text(text: String) -> JsonPathElement {
     match text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b').parse::<i64>() {
-        Ok(index) => JsonPathElement::Numeric { index, verbatim: text.to_string() },
-        Err(_) => JsonPathElement::Key(text.to_string()),
+        Ok(index) => JsonPathElement::Numeric { index, verbatim: text },
+        Err(_) => JsonPathElement::Key(text),
     }
 }
 
@@ -1437,7 +1432,8 @@ pub(crate) fn translate_json_extract_path(
     options: &crate::options::TranslationContext<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
-    let elements = elements.iter().map(|element| classify_path_text(element)).collect();
+    let elements =
+        elements.iter().map(|element| classify_path_text((*element).to_owned())).collect();
     let value = json_path_chain(function, document, elements, schema, options, emit)?;
     if text_form {
         return crate::impls::jsonb::extracted_text(value, options, &format_args!("`{function}`"));
