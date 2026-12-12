@@ -5,6 +5,7 @@ use sql_traits::{
     structs::{Collation, ColumnDefinition, ParserDB},
     traits::{ColumnCollation, DatabaseLike, TableLike},
 };
+use sql_values::postgres::{BuiltinType, PgArray, PgValue};
 use sqlparser::{
     ast::{
         AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, DataType,
@@ -1005,7 +1006,7 @@ pub(crate) fn numeric_json_path_element(construct: &str, element: &str) -> crate
 /// cannot read.
 pub(crate) fn sqlite_json_path_to_pg_text_path(s: &str) -> Option<String> {
     let mut rest = s.strip_prefix('$')?;
-    let mut elements = Vec::new();
+    let mut keys = Vec::new();
     while let Some(label) = rest.strip_prefix('.') {
         let (key, after) = if let Some(quoted) = label.strip_prefix('"') {
             json_string_label(quoted)?
@@ -1016,10 +1017,10 @@ pub(crate) fn sqlite_json_path_to_pg_text_path(s: &str) -> Option<String> {
             }
             (label[..end].to_string(), &label[end..])
         };
-        elements.push(text_array_element(&key));
+        keys.push(Some(PgValue::Text(key)));
         rest = after;
     }
-    (rest.is_empty() && !elements.is_empty()).then(|| format!("{{{}}}", elements.join(",")))
+    (rest.is_empty() && !keys.is_empty()).then(|| PgArray::new(keys).to_string())
 }
 
 /// The JSON string a quoted path label holds, decoded, and the path after its
@@ -1050,18 +1051,6 @@ fn json_string_label(quoted: &str) -> Option<(String, &str)> {
         }
     }
     None
-}
-
-/// `key` as one element of a PostgreSQL `text[]` literal, double-quoted when
-/// PostgreSQL would otherwise read it as something else.
-fn text_array_element(key: &str) -> String {
-    let bare = !key.is_empty()
-        && !key.eq_ignore_ascii_case("null")
-        && !key.chars().any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace());
-    if bare {
-        return key.to_string();
-    }
-    format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Extract a slice of string key literals from an `ARRAY[...]` expression.
@@ -1206,76 +1195,42 @@ pub(crate) enum JsonPathElement {
     Key(String),
 }
 
-/// Reads a PostgreSQL `text[]` literal like `{a, "b,c", 0}` into its elements,
-/// `None` standing for a NULL element.
-///
-/// The rules, measured against 18.4 rather than recalled: elements split on
-/// top-level commas, whitespace around an unquoted element is trimmed, a
-/// double-quoted element is taken verbatim with `\x` unescaping to `x`, and an
-/// unquoted `NULL` in any letter case is a NULL element. `None` for anything
-/// malformed, which PostgreSQL refuses as a literal too.
-fn parse_text_array_path(literal: &str) -> Option<Vec<Option<JsonPathElement>>> {
-    let inner = literal.trim().strip_prefix('{')?.strip_suffix('}')?;
-    if inner.trim().is_empty() {
-        return Some(Vec::new());
-    }
-
-    let mut elements = Vec::new();
-    let mut chars = inner.chars().peekable();
-    loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        let element = if chars.peek() == Some(&'"') {
-            chars.next();
-            let mut text = String::new();
-            loop {
-                match chars.next()? {
-                    '"' => break,
-                    '\\' => text.push(chars.next()?),
-                    other => text.push(other),
-                }
-            }
-            while chars.peek().is_some_and(|c| c.is_whitespace()) {
-                chars.next();
-            }
-            Some(classify_path_text(&text))
-        } else {
-            let mut text = String::new();
-            while chars.peek().is_some_and(|c| *c != ',') {
-                let c = chars.next()?;
-                // A quote or brace inside an unquoted element is not a text[]
-                // literal PostgreSQL would take either.
-                if matches!(c, '"' | '{' | '}' | '\\') {
-                    return None;
-                }
-                text.push(c);
-            }
-            let text = text.trim();
-            if text.is_empty() {
-                return None;
-            }
-            if text.eq_ignore_ascii_case("null") { None } else { Some(classify_path_text(text)) }
-        };
-        elements.push(element);
-
-        match chars.next() {
-            Some(',') => {}
-            None => return Some(elements),
-            Some(_) => return None,
-        }
-    }
+/// A PostgreSQL `text[]` path, its elements in row-major order, `None`
+/// standing for a NULL element.
+pub(crate) struct TextArrayPath {
+    elements: Vec<Option<JsonPathElement>>,
+    /// More than one dimension, which only `#>` and `#>>` read, flat.
+    nested: bool,
 }
 
-/// The elements of a `'{a,b}'` or `ARRAY['a','b']` path, `None` when it is
-/// neither or malformed.
-pub(crate) fn text_array_path_elements(path: &Expr) -> Option<Vec<Option<JsonPathElement>>> {
+/// Reads a PostgreSQL `text[]` literal as `array_in` reads it, `None` for one
+/// it refuses.
+fn parse_text_array_path(literal: &str) -> Option<TextArrayPath> {
+    let array = PgArray::parse(literal, BuiltinType::Text).ok()?;
+    let elements = array
+        .elements()
+        .iter()
+        .map(|element| {
+            match element {
+                None => Some(None),
+                Some(PgValue::Text(text)) => Some(Some(classify_path_text(text))),
+                Some(_) => None,
+            }
+        })
+        .collect::<Option<_>>()?;
+    Some(TextArrayPath { elements, nested: array.dims().len() > 1 })
+}
+
+/// The path a `'{a,b}'` or `ARRAY['a','b']` names, `None` when it is neither
+/// or malformed.
+pub(crate) fn text_array_path_elements(path: &Expr) -> Option<TextArrayPath> {
     match path {
         Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(literal), .. }) => {
             parse_text_array_path(literal)
         }
         Expr::Array(Array { elem, .. }) => {
-            elem.iter()
+            let elements = elem
+                .iter()
                 .map(|element| {
                     match element {
                         Expr::Value(ValueWithSpan { value: Value::Null, .. }) => Some(None),
@@ -1284,25 +1239,33 @@ pub(crate) fn text_array_path_elements(path: &Expr) -> Option<Vec<Option<JsonPat
                         }
                     }
                 })
-                .collect()
+                .collect::<Option<_>>()?;
+            Some(TextArrayPath { elements, nested: false })
         }
         _ => None,
     }
 }
 
-/// The keys `elements` names for `construct`, which writes at that path and so
+/// The keys `path` names for `construct`, which writes at that path and so
 /// cannot read a numeric element both ways as `#>` does.
 ///
 /// # Errors
 ///
-/// Refuses a NULL element, which PostgreSQL refuses, and a numeric one, which
-/// PostgreSQL reads as an index or a key by the value it meets.
+/// Refuses a path of nested levels and a NULL element, which PostgreSQL
+/// refuses, and a numeric element, which PostgreSQL reads as an index or a key
+/// by the value it meets.
 pub(crate) fn json_update_keys(
     construct: &str,
-    elements: Vec<Option<JsonPathElement>>,
+    path: TextArrayPath,
 ) -> Result<Vec<String>, crate::errors::Error> {
+    if path.nested {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "{construct} cannot take a path of nested levels, as PostgreSQL refuses it with \
+             `wrong number of array subscripts`."
+        )));
+    }
     (1..)
-        .zip(elements)
+        .zip(path.elements)
         .map(|(position, element)| {
             match element {
                 None => {
@@ -1429,7 +1392,7 @@ fn translate_json_path_operator(
              the path decides which keys are read, so it cannot be rewritten without its value."
         )));
     };
-    let Some(elements) = parse_text_array_path(literal) else {
+    let Some(TextArrayPath { elements, .. }) = parse_text_array_path(literal) else {
         return Err(crate::errors::Error::forward_refusal(format!(
             "`{literal}` is not a path literal `{operator}` can read: PostgreSQL takes a text \
              array like '{{a,b}}', with a double-quoted element for a key containing a comma, \
@@ -4283,13 +4246,13 @@ fn translate_binary_op(
         }
         BinaryOperator::HashMinus => {
             return rebuild(|| {
-                let elements = text_array_path_elements(right).ok_or_else(|| {
+                let removed = text_array_path_elements(right).ok_or_else(|| {
                     crate::errors::Error::forward_refusal(
                         "#- path must be a '{key1,key2}' PostgreSQL text-array literal."
                             .to_string(),
                     )
                 })?;
-                let keys = json_update_keys("#-", elements)?;
+                let keys = json_update_keys("#-", removed)?;
                 if !is_replayable(left, options) {
                     return Err(reject_duplicated_operand("#-", left));
                 }

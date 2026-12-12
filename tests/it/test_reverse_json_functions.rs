@@ -97,6 +97,8 @@ fn json_remove_reads_a_quoted_label_as_a_json_string() {
         (r#"$."null""#, r#"#- '{"null"}'"#),
         ("$.\"\"", r#"#- '{""}'"#),
         ("$.\"\\b\\f\\n\\r\\t\"", "#- '{\"\u{8}\u{c}\n\r\t\"}'"),
+        // `array_out` quotes only the blanks `array_in` trims.
+        (r#"$."a\u00a0b""#, "#- '{a\u{a0}b}'"),
     ] {
         assert_emits(&format!("SELECT json_remove(payload, '{path}') FROM t"), want);
     }
