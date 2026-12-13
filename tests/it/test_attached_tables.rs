@@ -283,6 +283,36 @@ fn a_second_connection_running_the_connection_program_sees_its_own_caller_rows()
 }
 
 #[test]
+fn reconnecting_restores_both_cascades_from_an_attached_parent() {
+    let source = "
+        CREATE ROLE app;
+        CREATE TABLE papers (id INT PRIMARY KEY, title TEXT NOT NULL);
+        ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY visible ON papers FOR SELECT TO app USING (id > 0);
+        CREATE POLICY remove ON papers FOR DELETE TO app USING (true);
+        CREATE TABLE paper_shares (id INT PRIMARY KEY,
+            paper_id INT NOT NULL REFERENCES papers ON DELETE CASCADE, grantee TEXT NOT NULL);
+        GRANT SELECT, INSERT, UPDATE, DELETE ON papers, paper_shares TO app;";
+    let migration = "
+        CREATE TABLE notes (id INT PRIMARY KEY REFERENCES papers ON DELETE CASCADE, owner TEXT);
+        GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app;";
+    let options = placed_options()
+        .with_deployment(deployment(["app"], [caller("app.user_id", "text")]))
+        .with_acting_role("app");
+    let (files, script) = migrate("attached-cascades", source, migration, &options);
+    let mut connection = files.connect("alice");
+    run(&mut connection, script.connect().unwrap());
+    seed_papers(&mut connection);
+    connection.batch_execute("INSERT INTO notes VALUES (10, 'alice')").unwrap();
+    connection.batch_execute("DELETE FROM papers WHERE id = 10").unwrap();
+    assert_eq!(notes::table.count().get_result::<i64>(&mut connection).unwrap(), 0);
+    assert_eq!(
+        paper_shares::table.select(paper_shares::paper_id).load::<i32>(&mut connection).unwrap(),
+        [11]
+    );
+}
+
+#[test]
 fn a_second_main_file_reads_an_existing_shared_file_through_its_policy() {
     const NOTES: &str = "
         CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT NOT NULL);
