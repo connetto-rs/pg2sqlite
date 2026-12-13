@@ -415,9 +415,10 @@ pub(crate) fn timestamptz_text_form(
     instant: Expr,
     written: &Expr,
     operation: &str,
+    schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Expr, Error> {
-    guard(operation, written, instant, InfiniteAnswer::Same, options, |instant| {
+    guard(operation, written, instant, InfiniteAnswer::Same, schema, options, |instant| {
         let local = match zoned {
             ZonedWallClock::Utc => local_timestamp_text(instant.clone(), None),
             ZonedWallClock::Zone(clock) => {
@@ -480,7 +481,7 @@ pub(crate) fn zoned_date_part(
     if matches!(kind, Some(TemporalKind::Time { .. })) {
         return read(value);
     }
-    guard(operation, expr, value, answer, options, read)
+    guard(operation, expr, value, answer, schema, options, read)
 }
 
 /// `extract(unit FROM t)` of the UTC offset of the instant `t` holds, `unit`
@@ -527,7 +528,7 @@ pub(crate) fn zoned_offset_of(
     }
     let zoned = zoned_wall_clock(operation, "read the wall clock of", schema, options)?;
     let translated = expr.translate_with_warnings(schema, options, emit)?;
-    guard(operation, expr, translated, InfiniteAnswer::Null, options, |translated| {
+    guard(operation, expr, translated, InfiniteAnswer::Null, schema, options, |translated| {
         if let ZonedWallClock::Utc = zoned {
             return Ok(case_when(
                 is_null(translated),
@@ -678,7 +679,7 @@ pub(crate) fn zoned_to_char(
         Ok(printed.expect("a format holding OF prints the offset"))
     };
     match answer {
-        Some(answer) => guard(operation, expr, translated, answer, options, print),
+        Some(answer) => guard(operation, expr, translated, answer, schema, options, print),
         None => print(translated),
     }
 }

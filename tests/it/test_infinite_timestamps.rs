@@ -243,6 +243,26 @@ fn a_text_cast_repeating_an_xor_in_a_check_is_refused() {
     );
 }
 
+/// An operand PostgreSQL answers finite on every branch is read once, without
+/// an infinity test.
+#[test]
+fn an_operand_finite_on_every_branch_is_not_tested() {
+    let sqlite = pg2sqlite::prelude::Pg2Sqlite::default()
+        .sql(&utc_script(
+            "CREATE TABLE c (id integer PRIMARY KEY);
+             SELECT extract(year FROM COALESCE(DATE '2024-01-01', DATE '2025-01-01')) FROM c;",
+        ))
+        .expect("parse")
+        .translate_to_sql(&utc_request())
+        .expect("translate")
+        .into_vec()
+        .pop();
+    assert_eq!(
+        sqlite.as_deref(),
+        Some("SELECT CAST(strftime('%Y', COALESCE('2024-01-01', '2025-01-01')) AS INTEGER) FROM c")
+    );
+}
+
 #[test]
 fn interval_shifts_keep_the_infinity() {
     assert_parity(&[

@@ -1989,6 +1989,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     ts_expr,
                     translated_ts,
                     InfiniteAnswer::Same,
+                    schema,
                     options,
                     |translated_ts| {
                         let wall_clock = match zoned {
@@ -2152,6 +2153,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 subsecond_timestamp_from_epoch(
                     exprs[0],
                     exprs[0].translate_with_warnings(schema, options, emit)?,
+                    schema,
                     options,
                 )
             }
