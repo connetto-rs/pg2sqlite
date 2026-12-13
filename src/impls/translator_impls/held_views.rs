@@ -43,7 +43,9 @@ use crate::{
 /// columns until a later statement of the epoch adds, drops or renames one,
 /// with its triggers and every other generated object of its unit reading the
 /// view, such a relation or such a column, to the end of the unit creating the
-/// last relation or changing the last column. A generated view is
+/// last relation or changing the last column. A held trigger that a later
+/// statement up to there drops or creates again is left out, since that
+/// statement replaces it. A generated view is
 /// one a table's creation or a later reshape emits, named after the table
 /// whose backing table carries `backing_suffix`. When a statement in between
 /// names the table, the view `pass_through` builds for the table from the
@@ -113,9 +115,10 @@ pub(crate) fn hold_forward_views(
             let mut emitted = core::mem::take(&mut translated[index]);
             let tail = emitted.split_off(end);
             let window = emitted.split_off(start);
+            let stale = superseded_triggers(&window, &tail, &translated[index + 1..=ready]);
             let (mut held, mut kept) = (Vec::new(), Vec::new());
             let mut view_position = None;
-            for (statement, names) in window.into_iter().zip(relations) {
+            for ((statement, names), stale) in window.into_iter().zip(relations).zip(stale) {
                 if creates(&statement)
                     && (created_later(&names).is_some()
                         || names.contains(&view_key)
@@ -124,7 +127,7 @@ pub(crate) fn hold_forward_views(
                         || reads(&statement, &foreign.read))
                 {
                     view_position.get_or_insert(kept.len());
-                    held.push(statement);
+                    held.extend((!stale).then_some(statement));
                 } else {
                     kept.push(statement);
                 }
@@ -168,6 +171,35 @@ pub(crate) fn hold_forward_views(
         }
     }
     Ok(moved)
+}
+
+/// Whether a later statement drops or creates again the trigger each of
+/// `window` creates, among the rest of `window`, `tail` and the `later` units,
+/// which then replaces it.
+fn superseded_triggers(
+    window: &[Statement],
+    tail: &[Statement],
+    later: &[Vec<Statement>],
+) -> Vec<bool> {
+    let mut named: BTreeSet<String> =
+        tail.iter().chain(later.iter().flatten()).filter_map(trigger_name).collect();
+    let mut superseded = vec![false; window.len()];
+    for (position, statement) in window.iter().enumerate().rev() {
+        let Some(name) = trigger_name(statement) else { continue };
+        superseded[position] =
+            matches!(statement, Statement::CreateTrigger(_)) && named.contains(&name);
+        named.insert(name);
+    }
+    superseded
+}
+
+/// The name SQLite files the trigger `statement` creates or drops under.
+fn trigger_name(statement: &Statement) -> Option<String> {
+    match statement {
+        Statement::CreateTrigger(create) => Some(key(&create.name)),
+        Statement::DropTrigger(drop) => Some(key(&drop.trigger_name)),
+        _ => None,
+    }
 }
 
 /// The units naming each relation, as [`relation_names`] reads the names of
