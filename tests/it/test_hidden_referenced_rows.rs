@@ -306,6 +306,33 @@ fn parent_writes_between_child_declarations_run_the_keys_in_force() {
 }
 
 #[test]
+fn dropping_one_child_keeps_the_other_childs_check() {
+    let (mut connection, _) =
+        replica_with(&format!("{} DROP TABLE badges;", two_keys()), &options());
+    connection.batch_execute("INSERT INTO memberships VALUES (1, 1)").unwrap();
+    assert_eq!(refusal(&mut connection, "DELETE FROM users WHERE id = 1"), REFUSAL);
+}
+
+#[test]
+fn a_key_sharing_an_update_of_trigger_refuses_an_unguardable_insert() {
+    let source = script_with(
+        "name = 'visible'",
+        "",
+        "CREATE TABLE log (seen INT);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON log TO app;
+         CREATE FUNCTION on_update() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log SELECT 1 UNION ALL SELECT 2; RETURN NULL; END $$;
+         CREATE TRIGGER audit AFTER UPDATE OF id ON users
+             FOR EACH ROW EXECUTE FUNCTION on_update();
+         CREATE TABLE sessions (id INT PRIMARY KEY, user_id INT REFERENCES users ON UPDATE CASCADE);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON sessions TO app;
+         SELECT 1;",
+    );
+    let error = Pg2Sqlite::default().sql(&source).unwrap().translate(&options()).unwrap_err();
+    assert!(error.to_string().contains("INSERT with non-SELECT source"), "{error}");
+}
+
+#[test]
 fn a_restrict_key_is_refused_without_the_server_major() {
     for key in
         ["REFERENCES users (id) ON DELETE RESTRICT", "REFERENCES users (id) ON UPDATE RESTRICT"]
