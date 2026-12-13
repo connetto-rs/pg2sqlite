@@ -19,10 +19,9 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     BinaryOperator, CreateTable, CreateTrigger, Expr, GroupByExpr, Ident, Insert, JoinConstraint,
-    JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableWithJoins,
-    TriggerObject, TriggerObjectKind, TriggerReferencing, TriggerReferencingType, Visitor,
-    VisitorMut,
+    JoinOperator, ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    Statement, TableFactor, TableWithJoins, TriggerObject, TriggerObjectKind, TriggerReferencing,
+    TriggerReferencingType, Visitor, VisitorMut,
 };
 use sqlparser_plpgsql::embedded::{Block, NodeKind};
 
@@ -153,9 +152,8 @@ fn hoist_shared_filter(block: &mut Block) -> Option<Expr> {
 fn filter_of(kind: &mut NodeKind) -> Option<&mut Option<Expr>> {
     let NodeKind::Statement { statement, .. } = kind else { return None };
     let Statement::Insert(insert) = statement.as_mut() else { return None };
-    let SetExpr::Select(select) = insert.source.as_deref_mut()?.body.as_mut() else {
-        return None;
-    };
+    let body = insert.source.as_deref_mut()?.body.as_mut();
+    let SetExpr::Select(select) = body else { return None };
     Some(&mut select.selection)
 }
 
@@ -232,11 +230,7 @@ impl Rows<'_> {
 
     fn reads_transition(&self, query: &Query) -> bool {
         walk_relations(query, |name| {
-            if self.transition(name).is_some() {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
+            self.transition(name).map_or(ControlFlow::Continue(()), |_| ControlFlow::Break(()))
         })
         .is_break()
     }
@@ -248,21 +242,19 @@ impl Rows<'_> {
     }
 
     /// The row the transition table `factor` reads holds and the name the
-    /// query reads it by, `None` for a read naming its columns or taking
-    /// arguments.
-    fn transition_factor(&self, factor: TableFactor) -> Option<(PseudoRow, Ident)> {
-        let TableFactor::Table { mut name, alias, args: None, .. } = factor else { return None };
-        let row = self.transition(&name)?;
-        match alias {
-            Some(alias) if alias.columns.is_empty() => Some((row, alias.name)),
-            Some(_) => None,
-            None => {
-                match name.0.pop()? {
-                    ObjectNamePart::Identifier(ident) => Some((row, ident)),
-                    ObjectNamePart::Function(_) => None,
-                }
-            }
+    /// query reads it by, or why the query reads `factor` otherwise.
+    fn transition_factor(&self, factor: TableFactor) -> Result<(PseudoRow, Ident), &'static str> {
+        let elsewhere = "reads rows whose FROM does not start with a transition table";
+        let TableFactor::Table { name, alias, args, .. } = factor else { return Err(elsewhere) };
+        let row = self.transition(&name).ok_or(elsewhere)?;
+        if args.is_some() || alias.as_ref().is_some_and(|alias| !alias.columns.is_empty()) {
+            return Err("reads a transition table renaming its columns or calling it");
         }
+        let read_as = match alias {
+            Some(alias) => alias.name,
+            None => last_ident(&name).ok_or(elsewhere)?.clone(),
+        };
+        Ok((row, read_as))
     }
 
     /// Rewrites `insert` to read `OLD` and `NEW` in place of the transition
@@ -332,9 +324,7 @@ impl Rows<'_> {
         let Some(TableWithJoins { relation, joins }) = from.next() else {
             return Err("inserts rows read from no transition table");
         };
-        let Some(first) = self.transition_factor(relation) else {
-            return Err("reads rows whose FROM does not start with a transition table");
-        };
+        let first = self.transition_factor(relation)?;
         let mut joins = joins.into_iter().peekable();
         let mut aliases = vec![first];
         let mut merged = Vec::new();
@@ -344,18 +334,8 @@ impl Rows<'_> {
             else {
                 return Err("joins its transition tables other than with USING");
             };
-            let Some(second) = self.transition_factor(join.relation) else {
-                return Err("reads a transition table naming its columns");
-            };
-            merged = using
-                .into_iter()
-                .filter_map(|mut column| {
-                    match column.0.pop()? {
-                        ObjectNamePart::Identifier(ident) => Some(ident),
-                        ObjectNamePart::Function(_) => None,
-                    }
-                })
-                .collect();
+            let second = self.transition_factor(join.relation)?;
+            merged = using.iter().filter_map(|column| last_ident(column).cloned()).collect();
             let pairs_versions = second.0 != aliases[0].0
                 && !self.key.is_empty()
                 && self

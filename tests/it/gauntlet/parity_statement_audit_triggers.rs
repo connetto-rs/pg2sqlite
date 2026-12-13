@@ -10,6 +10,15 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use crate::helpers::{jsonb_functions, postgres as postgres_harness};
 
 diesel::table! {
+    item_copies (namespace_id, id) {
+        namespace_id -> Integer,
+        id -> Integer,
+        name -> Text,
+        note -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
     item_audit_text (op, namespace_id, id) {
         op -> Text,
         namespace_id -> Integer,
@@ -35,6 +44,12 @@ CREATE TABLE item_audit (
     old_row JSONB,
     new_row JSONB,
     actor TEXT
+);
+CREATE TABLE item_copies (
+    namespace_id INTEGER NOT NULL,
+    id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    note TEXT
 );
 CREATE VIEW item_audit_text AS
     SELECT op, namespace_id, id, old_row::text AS old_row, new_row::text AS new_row, actor
@@ -78,9 +93,26 @@ CREATE FUNCTION record_item_inserts() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO item_audit (op, namespace_id, id, new_row)
     SELECT 'INSERT', namespace_id, id, to_jsonb(added) FROM new_rows added;
+    INSERT INTO item_copies SELECT * FROM new_rows;
     RETURN NULL;
 END
 $$;
+
+CREATE FUNCTION copy_item_notes() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO item_copies SELECT later.* FROM old_rows earlier
+    JOIN new_rows later USING (namespace_id, id)
+    WHERE earlier.note IS DISTINCT FROM later.note;
+    INSERT INTO item_copies SELECT later.namespace_id, later.id, marker.* FROM old_rows earlier
+    JOIN new_rows later USING (namespace_id, id)
+    CROSS JOIN (SELECT 'noted' AS name, 'marker' AS note) marker
+    WHERE earlier.note IS DISTINCT FROM later.note;
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER items_note_copies AFTER UPDATE ON items
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION copy_item_notes();
 CREATE TRIGGER items_insert_audit AFTER INSERT ON items
     REFERENCING NEW TABLE AS new_rows
     FOR EACH STATEMENT EXECUTE FUNCTION record_item_inserts();
@@ -136,6 +168,17 @@ macro_rules! audit {
     };
 }
 
+type CopyRow = (i32, i32, String, Option<String>);
+
+/// The copied rows, sorted here since the engines sort `NULL` apart.
+macro_rules! copies {
+    ($connection:expr) => {{
+        let mut rows = item_copies::table.load::<CopyRow>($connection).expect("read the copies");
+        rows.sort_unstable();
+        rows
+    }};
+}
+
 fn replica() -> SqliteConnection {
     let script = Pg2Sqlite::default()
         .sql(SCHEMA)
@@ -165,6 +208,7 @@ fn each_changed_key_is_audited_once_as_postgresql_audits_it() {
         // it.
         sqlite.batch_execute(write).unwrap_or_else(|error| panic!("{write}: {error}"));
         assert_eq!(audit!(&mut sqlite), audit!(&mut postgres), "after {write}");
+        assert_eq!(copies!(&mut sqlite), copies!(&mut postgres), "after {write}");
     }
     let operations: Vec<String> =
         audit!(&mut postgres).into_iter().map(|(operation, ..)| operation).collect();
