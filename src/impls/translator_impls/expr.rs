@@ -16,7 +16,7 @@ use sqlparser::{
     },
     tokenizer::Span,
 };
-use sqlparser_expr_eval::syntax::unnest;
+use sqlparser_expr_eval::syntax::{boolean_by_construction, unnest};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -389,7 +389,7 @@ fn answers_boolean(expr: &Expr) -> bool {
                     })
             )
         }
-        _ => is_boolean_by_construction(expr),
+        _ => boolean_by_construction(expr),
     }
 }
 
@@ -488,68 +488,13 @@ pub(crate) fn is_boolean_expression(
         Expr::Cast { data_type, .. } => {
             matches!(data_type, DataType::Boolean | DataType::Bool)
         }
-        _ if is_boolean_by_construction(expr) => true,
+        _ if boolean_by_construction(expr) => true,
         _ => {
             declared_type_matches(expr, schema, options, |declared| {
                 matches!(declared.to_ascii_lowercase().as_str(), "boolean" | "bool")
             })?
         }
     })
-}
-
-/// Whether `expr` answers a boolean by construction, whatever its operands
-/// are.
-pub(crate) fn is_boolean_by_construction(expr: &Expr) -> bool {
-    match expr {
-        Expr::Value(ValueWithSpan { value: Value::Boolean(_), .. })
-        | Expr::UnaryOp { op: UnaryOperator::Not, .. }
-        | Expr::IsNull { .. }
-        | Expr::IsNotNull { .. }
-        | Expr::IsTrue(_)
-        | Expr::IsNotTrue(_)
-        | Expr::IsFalse(_)
-        | Expr::IsNotFalse(_)
-        | Expr::IsUnknown(_)
-        | Expr::IsNotUnknown(_)
-        | Expr::IsDistinctFrom(_, _)
-        | Expr::IsNotDistinctFrom(_, _)
-        | Expr::IsJson { .. }
-        | Expr::IsNormalized { .. }
-        | Expr::In { .. }
-        | Expr::Between { .. }
-        | Expr::Like { .. }
-        | Expr::ILike { .. }
-        | Expr::SimilarTo { .. }
-        | Expr::RLike { .. }
-        | Expr::AnyOp { .. }
-        | Expr::AllOp { .. }
-        | Expr::Exists { .. }
-        | Expr::Cast { data_type: DataType::Boolean | DataType::Bool, .. } => true,
-        Expr::BinaryOp { op, .. } => {
-            matches!(
-                op,
-                BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
-                    | BinaryOperator::And
-                    | BinaryOperator::Or
-                    | BinaryOperator::Xor
-            )
-        }
-        Expr::Function(call) => {
-            crate::impls::object_name::last_ident(&call.name).is_some_and(|name| {
-                name.quote_style.is_none()
-                    && matches!(
-                        name.value.to_ascii_lowercase().as_str(),
-                        "bool_or" | "bool_and" | "every"
-                    )
-            })
-        }
-        _ => false,
-    }
 }
 
 /// Renders a boolean operand the way PostgreSQL renders one as text.
