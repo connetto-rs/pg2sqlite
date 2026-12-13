@@ -142,6 +142,7 @@ fn rewrite(
                 op,
                 (right, right.translate_with_warnings(schema, options, emit)?),
                 (left, op, right),
+                schema,
                 options,
             )
         }
@@ -151,6 +152,7 @@ fn rewrite(
                 &BinaryOperator::Plus,
                 (left, left.translate_with_warnings(schema, options, emit)?),
                 (left, op, right),
+                schema,
                 options,
             )
         }
@@ -207,19 +209,27 @@ fn day_difference(
              replica refuses it the same way."
         )));
     }
-    guard(&operation, left, translated_left, InfiniteAnswer::Null, options, |from| {
-        guard(&operation, right, translated_right, InfiniteAnswer::Null, options, |subtracted| {
-            Ok(Expr::Cast {
-                expr: Box::new(Expr::BinaryOp {
-                    left: Box::new(simple_function_expr("julianday", vec![from], None)),
-                    op: BinaryOperator::Minus,
-                    right: Box::new(simple_function_expr("julianday", vec![subtracted], None)),
-                }),
-                data_type: DataType::Integer(None),
-                format: None,
-                kind: CastKind::Cast,
-            })
-        })
+    guard(&operation, left, translated_left, InfiniteAnswer::Null, schema, options, |from| {
+        guard(
+            &operation,
+            right,
+            translated_right,
+            InfiniteAnswer::Null,
+            schema,
+            options,
+            |subtracted| {
+                Ok(Expr::Cast {
+                    expr: Box::new(Expr::BinaryOp {
+                        left: Box::new(simple_function_expr("julianday", vec![from], None)),
+                        op: BinaryOperator::Minus,
+                        right: Box::new(simple_function_expr("julianday", vec![subtracted], None)),
+                    }),
+                    data_type: DataType::Integer(None),
+                    format: None,
+                    kind: CastKind::Cast,
+                })
+            },
+        )
     })
 }
 
@@ -236,6 +246,7 @@ fn shift_date(
     op: &BinaryOperator,
     (written_days, days): (&Expr, Expr),
     (written_left, written_op, written_right): (&Expr, &BinaryOperator, &Expr),
+    schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Expr, Error> {
     let operation = format!("{written_left} {written_op} {written_right}");
@@ -261,9 +272,15 @@ fn shift_date(
         ))
     };
     if count.is_some() {
-        return guard(&operation, written_date, date, InfiniteAnswer::Same, options, |date| {
-            Ok(shifted(date, days))
-        });
+        return guard(
+            &operation,
+            written_date,
+            date,
+            InfiniteAnswer::Same,
+            schema,
+            options,
+            |date| Ok(shifted(date, days)),
+        );
     }
     // A NULL count answers NULL over an infinite date too.
     strict_guard(
@@ -271,6 +288,7 @@ fn shift_date(
         (written_date, date),
         (written_days, days),
         InfiniteAnswer::Same,
+        schema,
         options,
         |date, days| Ok(shifted(date, days)),
     )
@@ -367,9 +385,15 @@ fn subsec_epoch_difference(
     }
     // Without `'subsec'` the integer difference would truncate under `/ 60`.
     let epoch = |written: &Expr, translated: Expr| {
-        guard(&operation, written, translated, InfiniteAnswer::Signed, options, |translated| {
-            Ok(build_subsecond_unixepoch_call(translated))
-        })
+        guard(
+            &operation,
+            written,
+            translated,
+            InfiniteAnswer::Signed,
+            schema,
+            options,
+            |translated| Ok(build_subsecond_unixepoch_call(translated)),
+        )
     };
     Ok(Expr::Nested(Box::new(Expr::BinaryOp {
         left: Box::new(epoch(left, translated_left)?),
@@ -391,6 +415,7 @@ fn subsec_epoch_difference(
 pub(crate) fn subsecond_timestamp_from_epoch(
     written: &Expr,
     epoch: Expr,
+    schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Expr, Error> {
     let rendered = |epoch: Expr| {
@@ -425,7 +450,7 @@ pub(crate) fn subsecond_timestamp_from_epoch(
             return Ok(string_literal(text));
         }
     }
-    epoch_guard(written, epoch, options, rendered)
+    epoch_guard(written, epoch, schema, options, rendered)
 }
 
 /// `rtrim(rtrim(x, '0'), '.')`, which turns `09.500` into `09.5` and `09.000`

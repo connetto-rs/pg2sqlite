@@ -11,8 +11,8 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::utils::walk::walk_expressions_mut;
-use sqlparser::ast::{BinaryOperator, Expr, Function, UnaryOperator, Value};
+use sql_traits::{structs::ParserDB, utils::walk::walk_expressions_mut};
+use sqlparser::ast::{Expr, Value};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -20,16 +20,14 @@ use crate::{
     errors::Error,
     impls::{
         bind_once::{is_atomic, try_bind_once},
-        function_helpers::{
-            is_function_named, simple_function_expr, string_literal, trim_postgres_blanks,
-        },
+        function_helpers::{simple_function_expr, string_literal, trim_postgres_blanks},
         idioms::{
             infinite_epoch_guard, infinite_temporal_guard, split_same_temporal_guard,
             strict_infinite_temporal_guard,
         },
         replay::is_replayable,
-        shared_helpers::{function_argument_exprs, is_float_special},
-        temporal_literals::{INFINITY, infinite_keyword},
+        scope_context::may_hold_infinity,
+        temporal_literals::INFINITY,
     },
     options::TranslationContext,
 };
@@ -67,12 +65,14 @@ pub(crate) fn guard(
     source: &Expr,
     operand: Expr,
     answer: InfiniteAnswer,
+    schema: &ParserDB,
     options: &TranslationContext<'_>,
     finite: impl FnOnce(Expr) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
     tested(
         construct,
         source,
+        !may_hold_infinity(source, schema, options),
         operand,
         options,
         |tested, finite| infinite_temporal_guard(tested, answer, finite),
@@ -82,21 +82,24 @@ pub(crate) fn guard(
 
 /// [`guard`] of text cast to a `date`, `timestamp` or `timestamptz`, which
 /// tests the text in any case, between whitespace and with a leading `+`, as
-/// PostgreSQL reads it.
+/// PostgreSQL reads it. `cast` is the cast as written, which decides whether
+/// the text can read as an infinity.
 ///
 /// # Errors
 ///
 /// Passes on the refusals of `finite` and of [`try_bind_once`].
 pub(crate) fn text_guard(
     construct: &str,
-    source: &Expr,
+    (cast, source): (&Expr, &Expr),
     text: Expr,
+    schema: &ParserDB,
     options: &TranslationContext<'_>,
     finite: impl FnOnce(Expr) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
     tested(
         construct,
         source,
+        !may_hold_infinity(cast, schema, options),
         text,
         options,
         |text, finite| {
@@ -130,22 +133,28 @@ fn infinity_spelling(text: Expr) -> Expr {
 pub(crate) fn epoch_guard(
     source: &Expr,
     epoch: Expr,
+    schema: &ParserDB,
     options: &TranslationContext<'_>,
     finite: impl FnOnce(Expr) -> Expr,
 ) -> Result<Expr, Error> {
-    tested("to_timestamp", source, epoch, options, infinite_epoch_guard, |epoch| Ok(finite(epoch)))
+    let source_finite = !may_hold_infinity(source, schema, options);
+    tested("to_timestamp", source, source_finite, epoch, options, infinite_epoch_guard, |epoch| {
+        Ok(finite(epoch))
+    })
 }
 
-/// [`guard`] with the infinity test `wrap` builds around the finite lowering.
+/// [`guard`] with the infinity test `wrap` builds around the finite lowering,
+/// which a `source_finite` operand skips.
 fn tested(
     construct: &str,
     source: &Expr,
+    source_finite: bool,
     operand: Expr,
     options: &TranslationContext<'_>,
     wrap: impl FnOnce(Expr, Expr) -> Expr,
     finite: impl FnOnce(Expr) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
-    if is_finite_by_construction(source) {
+    if source_finite {
         return finite(operand);
     }
     let operand = match split_same_temporal_guard(operand) {
@@ -177,11 +186,12 @@ pub(crate) fn strict_guard(
     (source, operand): (&Expr, Expr),
     (other_source, other): (&Expr, Expr),
     answer: InfiniteAnswer,
+    schema: &ParserDB,
     options: &TranslationContext<'_>,
     finite: impl FnOnce(Expr, Expr) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
     let other_source = without_subqueries(other_source);
-    if is_finite_by_construction(source)
+    if !may_hold_infinity(source, schema, options)
         || (!is_atomic(&other) && !is_replayable(&other_source, options))
     {
         return finite(operand, other);
@@ -219,66 +229,4 @@ fn without_subqueries(source: &Expr) -> Expr {
         ControlFlow::Continue(())
     });
     source
-}
-
-/// True when `source` cannot be infinite: a literal spelling a finite value,
-/// a clock or constructor PostgreSQL only answers finite values from, and
-/// casts, zone reads, truncations, signs and arithmetic over those. A
-/// parameter may be bound to either infinity.
-fn is_finite_by_construction(source: &Expr) -> bool {
-    let finite_text = |value: &Value| {
-        match value {
-            Value::SingleQuotedString(text) => {
-                infinite_keyword(text.trim()).is_none() && !is_float_special(text.trim())
-            }
-            Value::Null | Value::Number(..) => true,
-            _ => false,
-        }
-    };
-    match source {
-        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => is_finite_by_construction(inner),
-        Expr::AtTimeZone { timestamp, .. } => is_finite_by_construction(timestamp),
-        Expr::BinaryOp {
-            left,
-            op:
-                BinaryOperator::Plus
-                | BinaryOperator::Minus
-                | BinaryOperator::Multiply
-                | BinaryOperator::Divide,
-            right,
-        } => is_finite_by_construction(left) && is_finite_by_construction(right),
-        Expr::UnaryOp { op: UnaryOperator::Plus | UnaryOperator::Minus, expr } => {
-            is_finite_by_construction(expr)
-        }
-        Expr::Interval(interval) => is_finite_by_construction(&interval.value),
-        Expr::TypedString(typed) => finite_text(&typed.value.value),
-        Expr::Value(literal) => finite_text(&literal.value),
-        Expr::Function(function)
-            if is_function_named(function, "date_trunc")
-                || is_function_named(function, "to_timestamp") =>
-        {
-            function_argument_exprs(&function.args)
-                .last()
-                .is_some_and(|truncated| is_finite_by_construction(truncated))
-        }
-        Expr::Function(function) => is_finite_constructor(function),
-        _ => false,
-    }
-}
-
-/// The clocks and constructors whose every answer is finite.
-fn is_finite_constructor(function: &Function) -> bool {
-    [
-        "now",
-        "current_timestamp",
-        "current_date",
-        "localtimestamp",
-        "transaction_timestamp",
-        "statement_timestamp",
-        "clock_timestamp",
-        "make_date",
-        "make_timestamp",
-    ]
-    .into_iter()
-    .any(|name| is_function_named(function, name))
 }

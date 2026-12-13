@@ -2505,14 +2505,15 @@ pub(crate) fn convert_temporal_value(
                    source: &Expr,
                    finite: &dyn Fn(Expr) -> Result<Expr, Error>|
      -> Result<Expr, Error> {
-        match options {
-            Some(options) => {
+        match site {
+            Some(site) => {
                 crate::impls::temporal_infinity::guard(
                     operation.unwrap_or("a temporal write"),
                     written.unwrap_or(source),
                     operand,
                     infinite_answer,
-                    options,
+                    site.schema,
+                    site.options,
                     finite,
                 )
             }

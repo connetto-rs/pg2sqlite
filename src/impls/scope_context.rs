@@ -69,6 +69,42 @@ pub(crate) fn expression_evaluation(
     )
 }
 
+/// Whether `expr` may hold an infinity once SQLite's date functions read it.
+/// Text holds none in PostgreSQL but reads as one here, and so may a value of
+/// a type the statement does not settle.
+pub(crate) fn may_hold_infinity(
+    expr: &Expr,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> bool {
+    use sql_values::postgres::BuiltinType::{
+        Bigint, Date, DoublePrecision, Integer, Interval, Numeric, Real, Smallint, Time, TimeTz,
+        Timestamp, TimestampTz, Unknown,
+    };
+    let Ok(evaluation) = expression_evaluation(expr, schema, options) else {
+        return true;
+    };
+    let modelled = matches!(
+        evaluation.ty(),
+        Some(Type::Builtin(
+            Unknown
+                | Date
+                | Time(_)
+                | TimeTz(_)
+                | Timestamp(_)
+                | TimestampTz(_)
+                | Interval(_)
+                | Smallint
+                | Integer
+                | Bigint
+                | Numeric(_)
+                | Real
+                | DoublePrecision
+        ))
+    );
+    !evaluation.is_always_null() && (!modelled || evaluation.may_be_infinite())
+}
+
 /// The evaluator builtin named by a call.
 fn builtin(function: &Function) -> Option<Builtin> {
     let name = crate::impls::object_name::postgres_catalog_function_name(&function.name)?;

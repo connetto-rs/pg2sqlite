@@ -1608,6 +1608,7 @@ fn translate_at_time_zone(
             timestamp,
             translated,
             crate::impls::temporal_infinity::InfiniteAnswer::Same,
+            schema,
             options,
             |translated| {
                 Ok(match awareness {
@@ -1641,6 +1642,7 @@ fn translate_at_time_zone(
         timestamp,
         translated,
         crate::impls::temporal_infinity::InfiniteAnswer::Same,
+        schema,
         options,
         |translated| {
             Ok(match awareness {
@@ -3247,6 +3249,7 @@ pub(crate) fn shifted_interval_target(
         left,
         target,
         crate::impls::temporal_infinity::InfiniteAnswer::Same,
+        schema,
         options,
         |target| {
             Ok(match calendar {
@@ -4415,6 +4418,7 @@ fn translate_binary_op(
                     side,
                     translated,
                     crate::impls::temporal_infinity::InfiniteAnswer::Same,
+                    schema,
                     options,
                     |translated| {
                         let local = if kind == Some(TemporalKind::Date) {
@@ -4910,8 +4914,9 @@ impl TranslateUnfinished for Expr {
                                     _ => {
                                         crate::impls::temporal_infinity::text_guard(
                                             &cast,
-                                            expr,
+                                            (self, expr),
                                             translated,
+                                            schema,
                                             options,
                                             |operand| Ok(read(operand)),
                                         )?
@@ -4959,7 +4964,7 @@ impl TranslateUnfinished for Expr {
                             )?;
                             let translated = expr.translate_with_warnings(schema, options, emit)?;
                             return crate::impls::zone_clock::timestamptz_text_form(
-                                zoned, translated, expr, &cast, options,
+                                zoned, translated, expr, &cast, schema, options,
                             );
                         }
                     }

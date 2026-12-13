@@ -102,7 +102,7 @@ pub(crate) fn translate_temporal_kind_cast(
         )
     };
     let infinite = |answer, rewrite: &dyn Fn(Expr) -> Result<Expr, Error>| {
-        guard(operation, written, operand.clone(), answer, options, rewrite)
+        guard(operation, written, operand.clone(), answer, schema, options, rewrite)
     };
     let rewritten = match (target, source) {
         // A timestamptz into the session's local zone is another lowering's.
