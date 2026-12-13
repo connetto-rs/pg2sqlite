@@ -1040,3 +1040,63 @@ fn a_grant_reading_a_withheld_referenced_column_brings_back_the_key() {
     let refusal = dangling_use(&mut late).expect_err("the key holds again");
     assert!(refusal.to_string().contains("FOREIGN KEY constraint failed"), "{refusal}");
 }
+
+diesel::table! {
+    /// A table under row-level security whose rows `sessions` reference.
+    accounts (id) {
+        id -> Text,
+    }
+}
+
+diesel::table! {
+    /// The table the trigger on `accounts` writes, created after `sessions`.
+    labels (kind) {
+        kind -> Text,
+    }
+}
+
+/// A trigger on `accounts` writing `labels`, a table created after
+/// `sessions`, whose key into `accounts` joins that trigger's slot.
+const LATE_SLOT: &str = "
+CREATE ROLE app NOLOGIN;
+CREATE TABLE accounts (id TEXT PRIMARY KEY);
+ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, UPDATE ON accounts TO app;
+CREATE POLICY accounts_visible ON accounts TO app USING (id <> 'hidden');
+CREATE FUNCTION label_account() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO labels VALUES (NEW.id);
+  RETURN NULL;
+END $$;
+CREATE TRIGGER label_account AFTER UPDATE ON accounts FOR EACH ROW EXECUTE FUNCTION label_account();
+CREATE TABLE sessions (id TEXT PRIMARY KEY, account TEXT REFERENCES accounts (id));
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON sessions TO app;
+CREATE POLICY sessions_visible ON sessions TO app USING (true);
+CREATE TABLE kinds (id TEXT PRIMARY KEY);
+CREATE TABLE labels (kind TEXT PRIMARY KEY REFERENCES kinds (id));
+GRANT SELECT ON kinds TO app;
+GRANT SELECT, INSERT ON labels TO app;
+INSERT INTO accounts VALUES ('a'), ('b');
+INSERT INTO sessions VALUES ('s', 'a');
+INSERT INTO kinds VALUES ('c');
+";
+
+#[test]
+fn a_trigger_writing_a_later_table_keeps_the_keys_joining_it() {
+    let (mut connection, exempt) = loaded(LATE_SLOT);
+    exempt.store(false, Ordering::Relaxed);
+    let refusal = diesel::update(accounts::table.filter(accounts::id.eq("a")))
+        .set(accounts::id.eq("z"))
+        .execute(&mut connection)
+        .expect_err("a session still references the account");
+    assert!(refusal.to_string().contains("violates foreign key constraint"), "{refusal}");
+    diesel::update(accounts::table.filter(accounts::id.eq("b")))
+        .set(accounts::id.eq("c"))
+        .execute(&mut connection)
+        .expect("no session references the account");
+    assert_eq!(
+        labels::table.select(labels::kind).load::<String>(&mut connection),
+        Ok(vec!["c".to_owned()])
+    );
+}
