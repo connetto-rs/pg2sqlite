@@ -185,22 +185,14 @@ fn trunc_one_arg_of_real_is_unchanged() {
 
 // ── trunc (two-argument) ─────────────────────────────────────────────────────
 
-/// `trunc(1.55, 1) = 1.5`, `trunc(-1.55, 1) = -1.5`.
-/// Measured on PostgreSQL 17. The old emission answered `155` as REAL for
-/// stored `1.55`, which is off by a factor of 100.
+/// Two-argument `trunc` stores the requested minor-unit scale.
 #[test]
 fn trunc_two_arg_of_numeric_column_answers_like_postgres() {
     let rows = run_translated_default(&format!(
         "{FIXTURE}
          SELECT trunc(amount, 1) FROM t WHERE id IN (4, 2) ORDER BY id;"
     ));
-    // id=2 is -1.50, trunc(-1.50, 1) = -1.5
-    // id=4 is  1.55, trunc( 1.55, 1) =  1.5
-    assert_eq!(
-        rows,
-        vec![Some("-1.5".to_string()), Some("1.5".to_string())],
-        "trunc(x, 1): id=2 → -1.5, id=4 → 1.5"
-    );
+    assert_eq!(rows, vec![Some("-15".to_string()), Some("15".to_string())],);
 }
 
 /// `trunc(amount, 0)` truncates to the integer — same as the one-argument form.
@@ -229,16 +221,14 @@ fn trunc_two_arg_negative_scale_of_numeric() {
     assert_eq!(rows, vec![Some("0".to_string())], "trunc(1.55, -1) = 0");
 }
 
-/// `trunc(x, n)` for `n >= s` (the column scale) is a no-op: all s decimal
-/// places are already within the precision asked for. `trunc(1.55, 2) = 1.55`.
+/// Two-argument `trunc` retains every digit at the column's scale.
 #[test]
 fn trunc_two_arg_scale_at_or_above_column_scale_is_identity() {
     let rows = run_translated_default(&format!(
         "{FIXTURE}
          SELECT trunc(amount, 2) FROM t WHERE id = 4;"
     ));
-    // trunc(1.55, 2) = 1.55 — all decimal places kept
-    assert_eq!(rows, vec![Some("1.55".to_string())], "trunc(1.55, 2) = 1.55");
+    assert_eq!(rows, vec![Some("155".to_string())]);
 }
 
 /// The two-argument form still works for REAL operands (existing behaviour

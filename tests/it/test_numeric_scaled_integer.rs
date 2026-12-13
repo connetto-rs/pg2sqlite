@@ -31,6 +31,31 @@ fn refuse(pg: &str) -> String {
 }
 
 #[test]
+fn products_without_typmods_refuse_unrepresentable_storage_scales() {
+    for expression in
+        ["(abs(value) * abs(value))::text", "(abs(value) * abs(value) * abs(value))::text"]
+    {
+        let error = refuse(&format!(
+            "CREATE TABLE amounts (id integer primary key, value numeric(18,18)); SELECT {expression} FROM amounts;"
+        ));
+        assert!(error.contains("18"), "{expression} {error}");
+    }
+}
+
+#[test]
+fn rounding_scale_expansion_checks_minor_unit_overflow() {
+    for expression in ["round(value,5)", "trunc(value,5)"] {
+        let error = run_translated_or_error(&format!(
+            "CREATE TABLE amounts (id integer primary key, value numeric(18,2));
+             INSERT INTO amounts VALUES (1, 9999999999999999.99);
+             SELECT {expression} FROM amounts;"
+        ))
+        .expect_err("the expanded minor units exceed an integer");
+        assert!(error.contains("overflow"), "{expression} {error}");
+    }
+}
+
+#[test]
 fn a_scaled_numeric_becomes_an_integer() {
     let stmts = Pg2Sqlite::default()
         .sql("CREATE TABLE t (id INT PRIMARY KEY, price NUMERIC(10,2));")
@@ -128,6 +153,17 @@ fn run_translated_or_error(pg: &str) -> Result<Vec<Option<String>>, String> {
                 .unwrap_or_default()
         },
     )
+}
+
+#[test]
+fn numeric_product_without_typmod_rejects_runtime_overflow() {
+    let error = run_translated_or_error(
+        "CREATE TABLE samples (amount numeric(10,2));
+         INSERT INTO samples VALUES (99999999.99);
+         SELECT (amount + amount) * amount FROM samples;",
+    )
+    .expect_err("the minor-unit product exceeds the integer range");
+    assert!(error.contains("integer overflow"), "{error}");
 }
 
 #[test]

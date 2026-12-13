@@ -32,7 +32,8 @@ use crate::{
         session_variable,
         shared_helpers::{
             GENERATE_SERIES_UNSUPPORTED_MESSAGE, declared_in_scope, declared_type_matches,
-            function_argument_exprs, rescale_minor_units, scale_of, translate_function_arguments,
+            function_argument_exprs, is_scale_preserving_call, rescale_minor_units, scale_of,
+            translate_function_arguments, translate_function_arguments_with,
         },
         temporal_arithmetic::{
             TemporalKind, epoch_of_temporal_difference, subsecond_timestamp_from_epoch,
@@ -127,9 +128,11 @@ enum FunctionTranslation {
     /// An array function whose body is rewritten over `json_each` /
     /// `json_group_array`. See [`super::array`].
     Array(ArrayFunction),
-    /// `round(x, n)` over a value held as minor units, which has to move to
-    /// scale `n` and back rather than round the integer count.
+    /// `round` emits minor units at the requested scale.
     NumericRound,
+    /// `nullif` compares aligned operands and retains the first operand's
+    /// scale.
+    NumericNullIf,
     /// `string_agg`, whose separator argument SQLite's `group_concat` refuses
     /// to take alongside DISTINCT.
     StringAgg,
@@ -578,6 +581,13 @@ fn unfoldable_scale_error(places: i64) -> crate::errors::Error {
     ))
 }
 
+/// Refuses a display scale beyond the minor-unit representation.
+fn minor_unit_scale_error(function: &str, places: i64) -> crate::errors::Error {
+    crate::errors::Error::forward_refusal(format!(
+        "PostgreSQL returns {function} at scale {places}, beyond SQLite's 18-digit minor-unit limit."
+    ))
+}
+
 /// What a written function name can name.
 ///
 /// PostgreSQL keeps the capitals of a delimited identifier, so only a spelling
@@ -639,6 +649,25 @@ fn translate_function(
         // declaring the name.
         WrittenName::OwnName(written) => classify_unrecognised_function(&written, args, options),
         WrittenName::Prefixed => FunctionTranslation::Unsupported(qualified_call_message(name)),
+    }
+}
+
+/// Whether the call's numeric output is emitted as minor units.
+pub(crate) fn uses_minor_units(
+    function: &Function,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> bool {
+    let arguments = function_argument_exprs(&function.args);
+    match translate_function(&function.name, &function.args, options) {
+        FunctionTranslation::NumericRound | FunctionTranslation::ToTrunc => {
+            arguments.first().is_some_and(|operand| scale_of(operand, schema, options).is_some())
+        }
+        _ => {
+            arguments
+                .into_iter()
+                .any(|operand| scale_of(operand, schema, options).is_some_and(|scale| scale > 0))
+        }
     }
 }
 
@@ -809,6 +838,7 @@ fn translate_catalog_function(
     // round over a NUMERIC needs the column's scale, so it is decided at
     // emission where the schema is in hand.
     "round" => FunctionTranslation::NumericRound,
+    "nullif" => FunctionTranslation::NumericNullIf,
     // string_agg: SQLite takes no separator argument beside DISTINCT.
     "string_agg" => FunctionTranslation::StringAgg,
     // char_length / character_length: text only in PostgreSQL.
@@ -1785,6 +1815,13 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             .map(|f| f.translate_with_warnings(schema, options, emit).map(Box::new))
             .transpose()?;
         let func = Function { filter: translated_filter, ..self.clone() };
+        let numeric_scale = is_scale_preserving_call(self)
+            .then(|| scale_of(&Expr::Function(self.clone()), schema, options))
+            .flatten()
+            .filter(|scale| *scale > 0);
+        let numeric_argument = |expression: &Expr, emit: crate::warnings::WarningSink<'_>| {
+            super::expr::scale_or_translate(expression, numeric_scale, schema, options, emit)
+        };
 
         // WITHIN GROUP is ordered-set aggregate syntax (percentile_cont, mode,
         // ...). SQLite has no equivalent; reject early with a clear
@@ -1863,8 +1900,13 @@ impl crate::traits::translator::TranslatorWithContext for Function {
 
         match translate_function(&func.name, &func.args, options) {
             FunctionTranslation::Rename(new_name) => {
-                let args =
-                    translate_function_arguments::<Forward>(&func.args, schema, options, emit)?;
+                let args = translate_function_arguments_with::<Forward>(
+                    &func.args,
+                    schema,
+                    options,
+                    emit,
+                    &numeric_argument,
+                )?;
                 rebuilt_function(
                     ObjectName::from(vec![Ident::new(new_name)]),
                     func,
@@ -2183,46 +2225,50 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     2 => {
                         let operand = exprs[0];
                         let places_expr = exprs[1];
-                        match scale_of(operand, schema, options) {
-                            Some(col_scale) if col_scale > 0 => {
-                                let Some(n) = integer_literal_value(places_expr) else {
-                                    return Err(crate::errors::Error::forward_refusal(format!(
-                                        "trunc({operand}, n) over NUMERIC(p,{col_scale}) requires \
-                                         a literal n: the scale step is folded at translation \
-                                         time. Write n as a literal, or cast the column to REAL."
-                                    )));
-                                };
-                                // scale ≤ 18 by DDL enforcement; fits i32 and
-                                // 10^scale fits i64
-                                debug_assert!(col_scale <= 18);
-                                let translated =
-                                    operand.translate_with_warnings(schema, options, emit)?;
-                                // CAST to REAL so the factor division is not
-                                // integer truncation.
-                                let factor_str =
-                                    literal_power_of_ten(i32::try_from(col_scale).unwrap_or(18));
-                                let descaled = Expr::Nested(Box::new(Expr::BinaryOp {
-                                    left: Box::new(Expr::Cast {
-                                        expr: Box::new(translated),
-                                        data_type: DataType::Real,
-                                        format: None,
-                                        kind: CastKind::Cast,
-                                    }),
-                                    op: BinaryOperator::Divide,
-                                    right: Box::new(number_literal(&factor_str)),
-                                }));
-                                // n >= col_scale: all col_scale decimal places
-                                // survive.
-                                if i64::from(col_scale) - n <= 0 {
-                                    Ok(descaled)
-                                } else {
-                                    truncate_to_scale(descaled, places_expr, schema, options, emit)
-                                }
+                        if let Some(source_scale) = scale_of(operand, schema, options) {
+                            let Some(places) = integer_literal_value(places_expr) else {
+                                return Err(crate::errors::Error::forward_refusal(format!(
+                                    "trunc({operand}, n) over NUMERIC requires a literal n."
+                                )));
+                            };
+                            let target = u32::try_from(places.max(0))
+                                .ok()
+                                .filter(|target| *target <= 18)
+                                .ok_or_else(|| minor_unit_scale_error("trunc", places))?;
+                            let translated =
+                                operand.translate_with_warnings(schema, options, emit)?;
+                            if places >= i64::from(source_scale) {
+                                return super::expr::rescale_numeric_result(
+                                    operand,
+                                    translated,
+                                    (source_scale, target),
+                                    schema,
+                                    options,
+                                );
                             }
-                            _ => {
-                                let x = operand.translate_with_warnings(schema, options, emit)?;
-                                truncate_to_scale(x, places_expr, schema, options, emit)
+                            let discarded = i64::from(source_scale).saturating_sub(places);
+                            if discarded >= 19 {
+                                return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
+                                    left: Box::new(translated),
+                                    op: BinaryOperator::Multiply,
+                                    right: Box::new(integer_literal(0)),
+                                })));
                             }
+                            let discarded = u32::try_from(discarded)
+                                .map_err(|_| minor_unit_scale_error("trunc", places))?;
+                            let truncated = Expr::Nested(Box::new(Expr::BinaryOp {
+                                left: Box::new(translated),
+                                op: BinaryOperator::Divide,
+                                right: Box::new(integer_literal(10_i64.pow(discarded))),
+                            }));
+                            Ok(if places < 0 {
+                                rescale_minor_units(truncated, 0, discarded - source_scale)
+                            } else {
+                                truncated
+                            })
+                        } else {
+                            let x = operand.translate_with_warnings(schema, options, emit)?;
+                            truncate_to_scale(x, places_expr, schema, options, emit)
                         }
                     }
                     _ => {
@@ -2439,7 +2485,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 let exprs = function_argument_exprs(&func.args);
                 let arguments = exprs
                     .iter()
-                    .map(|expr| expr.translate_with_warnings(schema, options, emit))
+                    .map(|expr| numeric_argument(expr, emit))
                     .collect::<Result<Vec<_>, _>>()?;
                 let label = if greatest { "greatest" } else { "least" };
                 if arguments.len() >= 2 {
@@ -2450,6 +2496,56 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     }
                 }
                 null_ignoring_extremum(&arguments, greatest, label)
+            }
+            FunctionTranslation::NumericNullIf => {
+                reject_over_on_scalar(&func)?;
+                let arguments = extract_exactly(&func.args, 2, "nullif")?;
+                let storage = arguments
+                    .iter()
+                    .filter_map(|argument| scale_of(argument, schema, options))
+                    .max()
+                    .unwrap_or(0);
+                let result_scale =
+                    crate::impls::shared_helpers::numeric_scale(arguments[0], schema, options)?;
+                let Some(result_scale) = result_scale.filter(|_| storage > 0) else {
+                    let translated = arguments
+                        .iter()
+                        .map(|argument| argument.translate_with_warnings(schema, options, emit))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    return Ok(simple_function_expr("nullif", translated, None));
+                };
+                let comparison_scale = arguments
+                    .iter()
+                    .filter_map(|argument| {
+                        crate::impls::shared_helpers::numeric_scale(argument, schema, options)
+                            .ok()
+                            .flatten()
+                    })
+                    .fold(storage, u32::max);
+                let translated = arguments
+                    .iter()
+                    .map(|argument| {
+                        super::expr::scale_or_translate(
+                            argument,
+                            Some(comparison_scale),
+                            schema,
+                            options,
+                            emit,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let compared = simple_function_expr("nullif", translated, None);
+                Ok(if comparison_scale > result_scale {
+                    Expr::Nested(Box::new(Expr::BinaryOp {
+                        left: Box::new(compared),
+                        op: BinaryOperator::Divide,
+                        right: Box::new(integer_literal(
+                            10_i64.pow(comparison_scale - result_scale),
+                        )),
+                    }))
+                } else {
+                    compared
+                })
             }
             FunctionTranslation::NumericRound => {
                 let exprs = function_argument_exprs(&func.args);
@@ -2511,11 +2607,17 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     let digits = u32::try_from(-written).unwrap_or(0);
                     return Ok(round_to_multiple_of_ten(translated, scale, digits));
                 }
-                // Down to the requested places and back, so the result keeps
-                // the column's scale exactly as PostgreSQL keeps the numeric's.
-                let target = u32::try_from(written).unwrap_or(scale);
-                let rounded = rescale_minor_units(translated, scale, target.min(scale));
-                Ok(rescale_minor_units(rounded, target.min(scale), scale))
+                let target = u32::try_from(written)
+                    .ok()
+                    .filter(|target| *target <= 18)
+                    .ok_or_else(|| minor_unit_scale_error("round", written))?;
+                super::expr::rescale_numeric_result(
+                    value,
+                    translated,
+                    (scale, target),
+                    schema,
+                    options,
+                )
             }
             FunctionTranslation::StringAgg => {
                 let mut args =
@@ -2855,8 +2957,13 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 session_variable::translate_session_read(&read, schema, options)
             }
             FunctionTranslation::PassThrough => {
-                let translated_args =
-                    translate_function_arguments::<Forward>(&func.args, schema, options, emit)?;
+                let translated_args = translate_function_arguments_with::<Forward>(
+                    &func.args,
+                    schema,
+                    options,
+                    emit,
+                    &numeric_argument,
+                )?;
                 let mut func = func;
                 let filter = core::mem::take(&mut func.filter);
                 rebuilt_function(

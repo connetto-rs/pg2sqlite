@@ -13,8 +13,8 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
-    Callee, Context, Evaluation, Guarantees, PostgreSqlOptions, Resolved, Type, builtin_type,
-    evaluate,
+    Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult,
+    PostgreSqlOptions, Resolved, Type, Volatility, builtin_type, evaluate,
 };
 
 #[cfg(not(feature = "std"))]
@@ -22,8 +22,8 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        expression_type::{parse_type_name, type_name},
-        shared_helpers::declared_in_scope,
+        expression_type::{call_type_name, parse_type_name},
+        shared_helpers::{declared_in_scope, scalar_query_declared},
     },
     options::TranslationContext,
 };
@@ -46,14 +46,33 @@ pub(crate) fn expression_type(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Option<Type>, Error> {
-    let evaluation = evaluate(
+    Ok(expression_evaluation(expr, schema, options)?.ty().cloned())
+}
+
+/// The outcomes PostgreSQL permits for `expr` in the statement's scope.
+///
+/// # Errors
+///
+/// Returns a reference's scope refusal.
+#[cfg_attr(feature = "std", recursive::recursive)]
+pub(crate) fn expression_evaluation(
+    expr: &Expr,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Evaluation, Error> {
+    evaluate(
         expr,
         &PostgreSqlDialect {},
         &PostgreSqlOptions::default(),
         &mut ScopeContext { schema, options },
         &Guarantees::new(),
-    )?;
-    Ok(evaluation.ty().cloned())
+    )
+}
+
+/// The evaluator builtin named by a call.
+fn builtin(function: &Function) -> Option<Builtin> {
+    let name = crate::impls::object_name::postgres_catalog_function_name(&function.name)?;
+    Builtin::from_postgres_name(&name)
 }
 
 impl Context for ScopeContext<'_, '_, '_> {
@@ -66,40 +85,81 @@ impl Context for ScopeContext<'_, '_, '_> {
     type Error = Error;
 
     fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<String>>, Error> {
-        let ty = match expression {
+        let evaluation = match expression {
             Expr::Value(value) => {
-                self.options.parameter_type(&value.value).and_then(builtin_type).map(Type::Builtin)
+                self.options
+                    .parameter_type(&value.value)
+                    .and_then(builtin_type)
+                    .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
             }
             _ => {
                 declared_in_scope(
                     expression,
                     self.schema,
                     self.options,
-                    |column| builtin_type(column.data_type()).map(Type::Builtin),
-                    expression_type,
+                    |column| {
+                        builtin_type(column.data_type())
+                            .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
+                    },
+                    |expression, schema, options| {
+                        expression_evaluation(expression, schema, options).map(Some)
+                    },
                 )?
             }
         };
-        Ok(ty.map(|ty| {
-            Resolved { reference: expression.to_string(), evaluation: Evaluation::unknown(ty) }
-        }))
+        Ok(evaluation.map(|evaluation| Resolved { reference: expression.to_string(), evaluation }))
     }
 
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Error> {
-        Ok(Vec::new())
-    }
-
-    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Error> {
-        if !matches!(expression, Expr::Function(_) | Expr::Subquery(_)) {
-            return Ok(None);
-        }
-        // A type the statement cannot settle leaves the node to expr-eval, so
-        // the expression's own translation raises the refusal it earns.
-        Ok(type_name(expression, self.schema, self.options)
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Error> {
+        let builtin = builtin(call);
+        let returns = call_type_name(call, self.schema, self.options)
             .ok()
             .flatten()
             .and_then(|name| parse_type_name(&name))
             .and_then(|data_type| builtin_type(&data_type))
-            .map(|ty| Evaluation::unknown(Type::Builtin(ty))))
+            .map(|ty| {
+                if matches!(ty, sql_values::postgres::BuiltinType::Numeric(_)) {
+                    Type::Builtin(sql_values::postgres::BuiltinType::Numeric(None))
+                } else {
+                    Type::Builtin(ty)
+                }
+            });
+        Ok(vec![Callee::new(
+            builtin,
+            NullInput::CalledOnNull(Vec::new()),
+            NullResult::AnyInput,
+            if builtin.is_some() { Volatility::Immutable } else { Volatility::Volatile },
+            if matches!(
+                builtin,
+                Some(Builtin::Count | Builtin::Min | Builtin::Max | Builtin::Avg | Builtin::Sum)
+            ) {
+                CalleeKind::Aggregate
+            } else {
+                CalleeKind::Normal
+            },
+            returns,
+            false,
+            true,
+            false,
+            0,
+        )])
+    }
+
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Error> {
+        if let Expr::Subquery(query) = expression {
+            return scalar_query_declared(
+                query,
+                self.schema,
+                self.options,
+                |column| {
+                    builtin_type(column.data_type())
+                        .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
+                },
+                |expression, schema, options| {
+                    expression_evaluation(expression, schema, options).map(Some)
+                },
+            );
+        }
+        Ok(None)
     }
 }

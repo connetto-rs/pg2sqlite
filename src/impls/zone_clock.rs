@@ -238,7 +238,11 @@ pub(crate) fn unsettled_operand_refusal(
         || crate::impls::expression_type::type_name(operand, schema, options)
             .ok()
             .flatten()
-            .is_some();
+            .is_some()
+        || matches!(
+            crate::impls::scope_context::expression_type(operand, schema, options).ok().flatten(),
+            Some(sqlparser_expr_eval::Type::Builtin(sql_values::postgres::BuiltinType::Numeric(_)))
+        );
     match options.request_zone(schema) {
         _ if settled => Ok(()),
         Ok(RequestZone::Fixed(0)) => Ok(()),

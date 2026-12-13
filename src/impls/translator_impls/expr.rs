@@ -2473,8 +2473,8 @@ fn translate_numeric_arithmetic(
         }
         BinaryOperator::Multiply => {
             let (left_precision, right_precision) = (
-                numeric_precision(left, schema, options)?,
-                numeric_precision(right, schema, options)?,
+                declared_numeric_precision(left, schema, options)?,
+                declared_numeric_precision(right, schema, options)?,
             );
             if let (Some(left_precision), Some(right_precision)) = (left_precision, right_precision)
                 && left_precision + right_precision > MAX_NUMERIC_PRECISION
@@ -2486,6 +2486,13 @@ fn translate_numeric_arithmetic(
                              PostgreSQL gives a product the sum of the operand precisions, so the \
                              result would silently become a float. Narrow one of the operands.",
                     left_precision + right_precision
+                )));
+            }
+            let result_scale = u64::from(left_scale) + u64::from(right_scale);
+            if result_scale > MAX_NUMERIC_PRECISION {
+                return Err(crate::errors::Error::forward_refusal(format!(
+                    "the numeric product needs minor-unit scale {result_scale}, beyond the \
+                     {MAX_NUMERIC_PRECISION}-digit minor-unit representation limit."
                 )));
             }
             checked_numeric_product(translated(left)?, translated(right)?, options)?
@@ -2657,26 +2664,6 @@ fn keeps_the_fraction(
                 })
         }
     }
-}
-
-/// The declared precision of a NUMERIC expression, when it has one.
-fn numeric_precision(
-    expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Option<u64>, crate::errors::Error> {
-    Ok(match expr {
-        Expr::Nested(inner) => numeric_precision(inner, schema, options)?,
-        Expr::Cast { data_type, .. } => {
-            match exact_numeric_info(data_type) {
-                Some(info) => {
-                    numeric_precision_and_scale(info).ok().map(|(precision, _)| precision)
-                }
-                None => declared_numeric_precision(expr, schema, options)?,
-            }
-        }
-        _ => declared_numeric_precision(expr, schema, options)?,
-    })
 }
 
 /// True when NUMERIC scale rules might apply to this binary operation.
@@ -2907,6 +2894,29 @@ fn checked_numeric_product(
     })
 }
 
+/// Rescales numeric results with a checked expansion when their precision may
+/// overflow.
+pub(super) fn rescale_numeric_result(
+    source: &Expr,
+    translated: Expr,
+    (source_scale, target_scale): (u32, u32),
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    if target_scale <= source_scale
+        || declared_numeric_precision(source, schema, options)?.is_some_and(|precision| {
+            precision + u64::from(target_scale - source_scale) <= MAX_NUMERIC_PRECISION
+        })
+    {
+        return Ok(rescale_minor_units(translated, source_scale, target_scale));
+    }
+    checked_numeric_product(
+        translated,
+        integer_literal(10_i64.pow(target_scale - source_scale)),
+        options,
+    )
+}
+
 /// `scaled * plain`, where the plain side is a literal rather than another
 /// scaled value.
 ///
@@ -2934,7 +2944,7 @@ fn multiply_by_plain_operand(
         })
     };
     let literal_at_own_scale = |side: &Expr| -> Result<Option<Expr>, crate::errors::Error> {
-        let places = decimal_literal_places(side);
+        let Some(places) = numeric_scale(side, schema, options)? else { return Ok(None) };
         crate::impls::shared_helpers::scale_decimal_literal(side, places)
     };
     if plain_side(right, scales.1).is_some()
@@ -2958,17 +2968,6 @@ fn multiply_by_plain_operand(
         .map(Some);
     }
     Ok(None)
-}
-
-/// The decimal places a number literal is written with, and zero for anything
-/// else.
-fn decimal_literal_places(expr: &Expr) -> u32 {
-    let digits = match expr {
-        Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. }) => digits,
-        Expr::UnaryOp { expr, .. } => return decimal_literal_places(expr),
-        _ => return 0,
-    };
-    digits.split_once('.').map_or(0, |(_, fraction)| u32::try_from(fraction.len()).unwrap_or(0))
 }
 
 /// The text a PostgreSQL string literal stands for, when it is written in a
@@ -3538,25 +3537,33 @@ fn translate_binary_op(
         {
             return Ok(product);
         }
-        if scalable
-            && let Some(scale) = scales.0.filter(|scale| *scale > 0)
-            && let Some(scaled) = scale_decimal_literal(right, scale)?
-        {
-            return Ok(Expr::BinaryOp {
-                left: Box::new(left.translate_with_warnings(schema, options, emit)?),
-                op: op.clone(),
-                right: Box::new(scaled),
-            });
+        if scalable && let Some(held) = scales.0.filter(|scale| *scale > 0) {
+            let scale = held.max(numeric_scale(right, schema, options).ok().flatten().unwrap_or(0));
+            if let Some(scaled) = scale_decimal_literal(right, scale)? {
+                return Ok(Expr::BinaryOp {
+                    left: Box::new(rescale_minor_units(
+                        left.translate_with_warnings(schema, options, emit)?,
+                        held,
+                        scale,
+                    )),
+                    op: op.clone(),
+                    right: Box::new(scaled),
+                });
+            }
         }
-        if scalable
-            && let Some(scale) = scales.1.filter(|scale| *scale > 0)
-            && let Some(scaled) = scale_decimal_literal(left, scale)?
-        {
-            return Ok(Expr::BinaryOp {
-                left: Box::new(scaled),
-                op: op.clone(),
-                right: Box::new(right.translate_with_warnings(schema, options, emit)?),
-            });
+        if scalable && let Some(held) = scales.1.filter(|scale| *scale > 0) {
+            let scale = held.max(numeric_scale(left, schema, options).ok().flatten().unwrap_or(0));
+            if let Some(scaled) = scale_decimal_literal(left, scale)? {
+                return Ok(Expr::BinaryOp {
+                    left: Box::new(scaled),
+                    op: op.clone(),
+                    right: Box::new(rescale_minor_units(
+                        right.translate_with_warnings(schema, options, emit)?,
+                        held,
+                        scale,
+                    )),
+                });
+            }
         }
         if scalable
             && let Some(scale) = scales.0.filter(|scale| *scale > 0)
@@ -4589,13 +4596,7 @@ impl TranslateUnfinished for Expr {
                     keyed
                 } else {
                     refuse_scaled_average(func, schema, options)?;
-                    let translated = func.translate_with_warnings(schema, options, emit)?;
-                    match scale_of(self, schema, options) {
-                        Some(scale) if scale > 0 => {
-                            scale_call_arguments(translated, scale, schema, options)?
-                        }
-                        _ => translated,
-                    }
+                    func.translate_with_warnings(schema, options, emit)?
                 }
             }
             Expr::In { expr: operand, target: InTarget::List(list), negated, global } => {
@@ -5497,9 +5498,8 @@ impl TranslateUnfinished for Expr {
     }
 }
 
-/// A literal or parameter scaled to `scale`, or the ordinary translation when
-/// `scale` is `None` or `expr` is neither.
-fn scale_or_translate(
+/// Translates an operand into the requested minor-unit representation.
+pub(crate) fn scale_or_translate(
     expr: &Expr,
     scale: Option<u32>,
     schema: &ParserDB,
@@ -5516,51 +5516,14 @@ fn scale_or_translate(
             let translated = expr.translate_with_warnings(schema, options, emit)?;
             return Ok(scale_parameter(translated, scale));
         }
+        if let Some(held) = scale_of(expr, schema, options)
+            && held < scale
+        {
+            let translated = expr.translate_with_warnings(schema, options, emit)?;
+            return Ok(rescale_minor_units(translated, held, scale));
+        }
     }
     expr.translate_with_warnings(schema, options, emit)
-}
-
-/// Brings each argument of an already-translated scale-preserving call onto
-/// `scale`, which is the scale the call answers on.
-///
-/// A literal is written at that scale and a narrower minor-unit value is
-/// widened to it, which is what PostgreSQL does by giving the call the common
-/// type of its arguments. Without the widening, `coalesce(cents, micros)`
-/// answers cents' minor units where the caller reads micros'.
-///
-/// Only the argument list: a literal in a `FILTER` predicate or a window
-/// clause counts rows, not minor units. A nested scale-preserving call is
-/// followed, because a `greatest` lowers to `MAX(coalesce(a, b), coalesce(b,
-/// a))` and its arguments sit one level in.
-fn scale_call_arguments(
-    call: Expr,
-    scale: u32,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Expr, crate::errors::Error> {
-    let Expr::Function(mut function) = call else { return Ok(call) };
-    if !crate::impls::shared_helpers::is_scale_preserving_call(&function) {
-        return Ok(Expr::Function(function));
-    }
-    crate::impls::shared_helpers::visit_scale_arguments(&mut function, &mut |expr| {
-        if let Some(scaled) = scale_decimal_literal(expr, scale)? {
-            *expr = scaled;
-            return Ok(());
-        }
-        // Bound parameter: wrap with CAST(ROUND(…) AS INTEGER).
-        if is_bound_parameter(expr) {
-            let taken = core::mem::replace(expr, Expr::Wildcard(AttachedToken::empty()));
-            *expr = scale_parameter(taken, scale);
-            return Ok(());
-        }
-        let taken = core::mem::replace(expr, Expr::Wildcard(AttachedToken::empty()));
-        *expr = match numeric_scale(&taken, schema, options)? {
-            Some(held) if held < scale => rescale_minor_units(taken, held, scale),
-            _ => taken,
-        };
-        Ok(())
-    })?;
-    Ok(Expr::Function(function))
 }
 
 /// The single-quoted string an escape names, with any `Expr::Nested`

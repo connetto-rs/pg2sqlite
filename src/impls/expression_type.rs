@@ -274,7 +274,7 @@ fn number_type_name(digits: &str) -> &'static str {
 /// PostgreSQL's builtins, then against the SQLiteGIS catalog when the call
 /// passes through to it.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn call_type_name(
+pub(crate) fn call_type_name(
     call: &Function,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
