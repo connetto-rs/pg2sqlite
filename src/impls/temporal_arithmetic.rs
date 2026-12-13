@@ -13,10 +13,9 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, DateTimeField, Expr, ExtractSyntax, TimezoneInfo, Value,
-    ValueWithSpan,
+    BinaryOperator, CastKind, DataType, DateTimeField, Expr, ExtractSyntax, Value, ValueWithSpan,
 };
-use sqlparser_expr_eval::syntax::unnest;
+use sqlparser_expr_eval::{Type, sql_values::postgres::BuiltinType, syntax::unnest};
 
 use super::{
     datetime_helpers::build_subsecond_unixepoch_call,
@@ -25,7 +24,8 @@ use super::{
         string_literal,
     },
     idioms::{infinite_epoch_guard_finite, infinite_temporal_guard_finite},
-    shared_helpers::{declared_in_scope, function_argument_exprs, is_integral_expression},
+    scope_context::expression_type,
+    shared_helpers::{function_argument_exprs, is_integral_expression},
     temporal_casts::is_interval_expr,
     temporal_infinity::{InfiniteAnswer, epoch_guard, guard, strict_guard},
     temporal_literals,
@@ -49,72 +49,21 @@ pub(crate) enum TemporalKind {
     },
 }
 
-/// Resolve the temporal type of `expr` from its own spelling, from the
-/// declared type of the column it names, or from the type the statement
-/// settles for it.
-#[cfg_attr(feature = "std", recursive::recursive)]
+/// The temporal type of `expr`, as PostgreSQL types it over the statement's
+/// scope.
 pub(crate) fn temporal_kind(
     expr: &Expr,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<TemporalKind>, Error> {
-    Ok(match expr {
-        Expr::Nested(inner) => temporal_kind(inner, schema, options)?,
-        Expr::TypedString(typed) => kind_of_data_type(&typed.data_type),
-        Expr::Cast { data_type, .. } => kind_of_data_type(data_type),
-        // `AT TIME ZONE` turns an instant into a wall clock and back.
-        Expr::AtTimeZone { timestamp, .. } => {
-            match temporal_kind(timestamp, schema, options)? {
-                Some(TemporalKind::TimestampTz) => Some(TemporalKind::Timestamp),
-                Some(TemporalKind::Date | TemporalKind::Timestamp) => {
-                    Some(TemporalKind::TimestampTz)
-                }
-                Some(TemporalKind::Time { .. }) => Some(TemporalKind::Time { zoned: true }),
-                None => None,
-            }
-        }
-        Expr::Function(function) => {
-            match crate::impls::object_name::last_ident(&function.name)
-                .and_then(|name| kind_of_nullary(&name.value))
-            {
-                Some(kind) => Some(kind),
-                None => settled_kind(expr, schema, options),
-            }
-        }
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            declared_in_scope(
-                expr,
-                schema,
-                options,
-                |column| kind_of_data_type(column.data_type()),
-                temporal_kind,
-            )?
-        }
-        // A rewritten subexpression is an operand in its own right, so
-        // `(d + 7) - d` resolves.
-        Expr::BinaryOp { left, op, right } => binary_result_kind(left, op, right, schema, options)?,
-        // A `CASE` or a scalar subquery takes the type the statement settles
-        // for it.
-        _ => settled_kind(expr, schema, options),
+    Ok(match expression_type(expr, schema, options)? {
+        Some(Type::Builtin(BuiltinType::Date)) => Some(TemporalKind::Date),
+        Some(Type::Builtin(BuiltinType::Timestamp(_))) => Some(TemporalKind::Timestamp),
+        Some(Type::Builtin(BuiltinType::TimestampTz(_))) => Some(TemporalKind::TimestampTz),
+        Some(Type::Builtin(BuiltinType::Time(_))) => Some(TemporalKind::Time { zoned: false }),
+        Some(Type::Builtin(BuiltinType::TimeTz(_))) => Some(TemporalKind::Time { zoned: true }),
+        _ => None,
     })
-}
-
-/// The temporal type the statement settles for a call, a `CASE` or a scalar
-/// subquery, as [`type_name`](crate::impls::expression_type::type_name)
-/// reads it.
-///
-/// A type the statement cannot settle answers no type, so the expression's
-/// own translation raises the refusal it earns.
-fn settled_kind(
-    expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Option<TemporalKind> {
-    crate::impls::expression_type::type_name(expr, schema, options)
-        .ok()
-        .flatten()
-        .and_then(|name| crate::impls::expression_type::parse_type_name(&name))
-        .and_then(|data_type| kind_of_data_type(&data_type))
 }
 
 /// The temporal type of `expr`, with a reference this cannot resolve
@@ -132,85 +81,6 @@ pub(crate) fn temporal_kind_of(
     options: &crate::options::TranslationContext<'_>,
 ) -> Option<TemporalKind> {
     temporal_kind(expr, schema, options).ok().flatten()
-}
-
-fn kind_of_data_type(data_type: &DataType) -> Option<TemporalKind> {
-    match data_type {
-        DataType::Date => Some(TemporalKind::Date),
-        DataType::Timestamp(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => {
-            Some(TemporalKind::TimestampTz)
-        }
-        DataType::Timestamp(_, _) | DataType::Datetime(_) => Some(TemporalKind::Timestamp),
-        DataType::Time(_, info) => {
-            Some(TemporalKind::Time {
-                zoned: matches!(info, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone),
-            })
-        }
-        _ => None,
-    }
-}
-
-/// The clock and calendar functions PostgreSQL spells without arguments.
-fn kind_of_nullary(name: &str) -> Option<TemporalKind> {
-    match name.to_ascii_lowercase().as_str() {
-        "current_date" => Some(TemporalKind::Date),
-        "now"
-        | "current_timestamp"
-        | "transaction_timestamp"
-        | "statement_timestamp"
-        | "clock_timestamp" => Some(TemporalKind::TimestampTz),
-        "localtimestamp" => Some(TemporalKind::Timestamp),
-        "localtime" => Some(TemporalKind::Time { zoned: false }),
-        "current_time" => Some(TemporalKind::Time { zoned: true }),
-        _ => None,
-    }
-}
-
-/// The temporal type `left op right` answers, for the combinations that answer
-/// one at all. `date - date` is an integer and `timestamp - timestamp` is an
-/// interval, so both resolve to `None`.
-fn binary_result_kind(
-    left: &Expr,
-    op: &BinaryOperator,
-    right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Option<TemporalKind>, Error> {
-    if !matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
-        return Ok(None);
-    }
-    // An INTERVAL keeps the other operand's type, except that it widens a date
-    // to a timestamp.
-    let widen = |kind| if kind == TemporalKind::Date { TemporalKind::Timestamp } else { kind };
-    let interval =
-        |operand| crate::impls::expression_type::is_interval_typed(operand, schema, options);
-    if interval(right) {
-        return Ok(temporal_kind(left, schema, options)?.map(widen));
-    }
-    if interval(left) && matches!(op, BinaryOperator::Plus) {
-        return Ok(temporal_kind(right, schema, options)?.map(widen));
-    }
-
-    let kinds = (temporal_kind(left, schema, options)?, temporal_kind(right, schema, options)?);
-    // Asked before the match, since a guard cannot carry a refusal, and only
-    // for the operand whose kind is open, so a resolvable pair never asks about
-    // an operand it does not need.
-    let right_integral = kinds.1.is_none() && is_integral_expression(right, schema, options)?;
-    let left_integral = kinds.0.is_none() && is_integral_expression(left, schema, options)?;
-
-    Ok(match kinds {
-        (Some(TemporalKind::Date), None) if right_integral => Some(TemporalKind::Date),
-        (None, Some(TemporalKind::Date)) if matches!(op, BinaryOperator::Plus) && left_integral => {
-            Some(TemporalKind::Date)
-        }
-        (Some(TemporalKind::Date), Some(TemporalKind::Time { zoned }))
-        | (Some(TemporalKind::Time { zoned }), Some(TemporalKind::Date))
-            if matches!(op, BinaryOperator::Plus) =>
-        {
-            Some(if zoned { TemporalKind::TimestampTz } else { TemporalKind::Timestamp })
-        }
-        _ => None,
-    })
 }
 
 /// Rewrite or refuse `left op right` when either operand resolves to a date, a
