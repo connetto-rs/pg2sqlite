@@ -263,7 +263,7 @@ fn reverse_statement_and_update_cover_additional_checker_variants() {
     let reversed_insert = insert_stmt
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
         .expect("statement insert reverse translation should succeed");
-    assert!(matches!(reversed_insert, Statement::Insert(_)));
+    assert!(matches!(reversed_insert.statement, Statement::Insert(_)));
 
     let stmt = parse_statement("UPDATE users SET name = 'x'");
     let Statement::Update(mut update) = stmt else {
@@ -282,7 +282,7 @@ fn reverse_statement_and_update_cover_additional_checker_variants() {
     let reversed_update = Statement::Update(update)
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
         .expect("statement update reverse translation should succeed");
-    let Statement::Update(Update { from, .. }) = reversed_update else {
+    let Statement::Update(Update { from, .. }) = reversed_update.statement else {
         panic!("expected reversed UPDATE");
     };
     assert!(matches!(from, Some(UpdateTableFromKind::BeforeSet(_))));
@@ -291,19 +291,19 @@ fn reverse_statement_and_update_cover_additional_checker_variants() {
     let reversed_query = query_stmt
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
         .expect("table-function query should reverse");
-    assert!(matches!(reversed_query, Statement::Query(_)));
+    assert!(matches!(reversed_query.statement, Statement::Query(_)));
 
     let substring_query = parse_statement("SELECT SUBSTRING(name FROM 1 FOR 2) FROM users");
     let reversed_substring = substring_query
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
         .expect("substring query should reverse");
-    assert!(matches!(reversed_substring, Statement::Query(_)));
+    assert!(matches!(reversed_substring.statement, Statement::Query(_)));
 
     let fn_query = parse_statement("SELECT custom_fn(name) FROM users");
     let reversed_fn_query = fn_query
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
         .expect("function query should reverse");
-    assert!(matches!(reversed_fn_query, Statement::Query(_)));
+    assert!(matches!(reversed_fn_query.statement, Statement::Query(_)));
 
     let bad_stmt = parse_statement("INSERT INTO users(id, name) VALUES (1, 'a')");
     let Statement::Insert(mut insert) = bad_stmt else {

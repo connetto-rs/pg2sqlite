@@ -106,6 +106,7 @@ fn reverse_stmt(schema: &str, sqlite: &str) -> sqlparser::ast::Statement {
         .into_iter()
         .next()
         .expect("one statement")
+        .statement
 }
 
 /// A volatile operand is read by both the whole-second and the fraction part
@@ -152,6 +153,7 @@ fn reverse_of(expression: &str) -> sqlparser::ast::Statement {
         .into_iter()
         .next()
         .expect("one statement")
+        .statement
 }
 
 /// Runs `expression`, then runs the forward translation of its own reversal.

@@ -25,11 +25,13 @@ use crate::{
     errors::Error,
     impls::{
         object_name::last_ident,
-        placeholder::rewrite_placeholders_for_postgres,
+        placeholder::{parameter_types, rewrite_placeholders_for_postgres},
         shared_helpers::debug_variant_name,
         translator_impls::rls::{ensure_usable_rls_table_suffix, resolve_trigger_table_name},
     },
+    options::ParameterSink,
     prelude::{Pg2SqliteOptions, ReverseTranslator},
+    reversed::ReversedStatement,
 };
 
 /// True when `name` ends with `suffix`, ignoring ASCII case.
@@ -400,7 +402,7 @@ fn check_delete_for_rls(
 
 impl ReverseTranslator for Statement {
     type Schema = ParserDB;
-    type PostgresEntry = Statement;
+    type PostgresEntry = ReversedStatement;
 
     fn reverse_translate(
         &self,
@@ -408,6 +410,8 @@ impl ReverseTranslator for Statement {
         options: &crate::options::TranslationContext<'_>,
     ) -> Result<Self::PostgresEntry, Error> {
         crate::impls::stack_headroom::ensure();
+        let fixed = ParameterSink::default();
+        let options = &options.with_parameter_sink(&fixed);
         ensure_usable_rls_table_suffix(options)?;
         let mut translated = match self {
             Statement::Insert(insert) => {
@@ -465,13 +469,16 @@ impl ReverseTranslator for Statement {
         // PostgreSQL accepts only numbered `$N` bind parameters, so map the
         // SQLite placeholder tokens the parse produced. Runs before identifier
         // normalization; a named placeholder aborts with a typed error.
-        rewrite_placeholders_for_postgres(&mut translated)?;
+        let numbers = rewrite_placeholders_for_postgres(&mut translated)?;
 
         // Reverse output is presented as PostgreSQL, which accepts only
         // double-quoted identifiers. Rewrite any backtick, bracket or string
         // quoting the SQLite parse produced.
         normalize_identifier_quotes(&mut translated)?;
-        Ok(translated)
+        Ok(ReversedStatement {
+            statement: translated,
+            parameters: parameter_types(&numbers, fixed.into_inner()),
+        })
     }
 }
 

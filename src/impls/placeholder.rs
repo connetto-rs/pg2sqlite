@@ -25,7 +25,7 @@
 //! in any clause (WHERE, IN, BETWEEN, LIMIT, OFFSET, function arguments, or the
 //! select list) is numbered by its textual position.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use core::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::utils::walk::{Walk, WalkMut, walk, walk_mut};
@@ -34,9 +34,9 @@ use sqlparser::{
     tokenizer::Location,
 };
 
-use crate::errors::Error;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
+use crate::{errors::Error, reversed::ParameterType};
 
 // Reverse direction: SQLite placeholders to PostgreSQL `$N` parameters.
 
@@ -103,10 +103,10 @@ impl Visitor for PlaceholderCollector {
     }
 }
 
-/// Assigns a PostgreSQL `$N` token to each placeholder location following
-/// SQLite's bind-index rule in source order: a bare `?` takes one greater than
-/// the largest number used so far, and `?N` keeps its number.
-fn assign_numbers(found: &[(Location, NumberablePlaceholder)]) -> BTreeMap<Location, String> {
+/// Assigns a PostgreSQL parameter number to each placeholder location
+/// following SQLite's bind-index rule in source order: a bare `?` takes one
+/// greater than the largest number used so far, and `?N` keeps its number.
+fn assign_numbers(found: &[(Location, NumberablePlaceholder)]) -> BTreeMap<Location, u32> {
     let mut ordered = found.to_vec();
     ordered.sort_by_key(|(location, _)| *location);
 
@@ -123,46 +123,71 @@ fn assign_numbers(found: &[(Location, NumberablePlaceholder)]) -> BTreeMap<Locat
                 number
             }
         };
-        mapping.insert(location, format!("${number}"));
+        mapping.insert(location, number);
     }
     mapping
 }
 
 /// Replaces each placeholder token with its assigned `$N`, matched by source
 /// location.
-struct PlaceholderRewriter {
-    mapping: BTreeMap<Location, String>,
+struct PlaceholderRewriter<'mapping> {
+    mapping: &'mapping BTreeMap<Location, u32>,
 }
 
-impl VisitorMut for PlaceholderRewriter {
+impl VisitorMut for PlaceholderRewriter<'_> {
     type Break = Infallible;
 
     fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<Self::Break> {
         if let Value::Placeholder(_) = &value.value
-            && let Some(replacement) = self.mapping.get(&value.span.start)
+            && let Some(number) = self.mapping.get(&value.span.start)
         {
-            value.value = Value::Placeholder(replacement.clone());
+            value.value = Value::Placeholder(format!("${number}"));
         }
         ControlFlow::Continue(())
     }
 }
 
 /// Rewrites every SQLite bind placeholder in `node` to a PostgreSQL numbered
-/// parameter, returning [`Error::UnsupportedNamedPlaceholder`] if a named form
-/// is present. A placeholder-free node is left byte-identical.
+/// parameter and returns the number each placeholder location took, or
+/// [`Error::UnsupportedNamedPlaceholder`] if a named form is present. A
+/// placeholder-free node is left byte-identical.
 pub(crate) fn rewrite_placeholders_for_postgres<N: Walk + WalkMut>(
     node: &mut N,
-) -> Result<(), Error> {
+) -> Result<BTreeMap<Location, u32>, Error> {
     let mut collector = PlaceholderCollector { found: Vec::new() };
     if let ControlFlow::Break(placeholder) = walk(&*node, &mut collector) {
         return Err(Error::UnsupportedNamedPlaceholder { placeholder });
     }
-    if collector.found.is_empty() {
-        return Ok(());
+    let mapping = assign_numbers(&collector.found);
+    if !mapping.is_empty() {
+        let _ = walk_mut(node, &mut PlaceholderRewriter { mapping: &mapping });
     }
-    let mut rewriter = PlaceholderRewriter { mapping: assign_numbers(&collector.found) };
-    let _ = walk_mut(node, &mut rewriter);
-    Ok(())
+    Ok(mapping)
+}
+
+/// The type each parameter number takes, from the types its placeholder
+/// locations fixed, leaving out a number whose locations fixed different ones.
+pub(crate) fn parameter_types(
+    numbers: &BTreeMap<Location, u32>,
+    fixed: Vec<(Location, ParameterType)>,
+) -> BTreeMap<u32, ParameterType> {
+    let mut types = BTreeMap::new();
+    let mut disputed = BTreeSet::new();
+    for (location, parameter) in fixed {
+        let Some(&number) = numbers.get(&location) else { continue };
+        match types.entry(number) {
+            Entry::Vacant(slot) => {
+                slot.insert(parameter);
+            }
+            Entry::Occupied(slot) => {
+                if *slot.get() != parameter {
+                    disputed.insert(number);
+                }
+            }
+        }
+    }
+    types.retain(|number, _| !disputed.contains(number));
+    types
 }
 
 // Forward direction: PostgreSQL `$N` parameters to SQLite `?N` placeholders.

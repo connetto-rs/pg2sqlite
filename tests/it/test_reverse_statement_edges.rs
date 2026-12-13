@@ -103,7 +103,7 @@ fn reverse_statement_covers_table_function_and_query_setexpr_variants() {
         let out = stmt
             .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
             .expect("query should reverse");
-        assert!(matches!(out, Statement::Query(_)));
+        assert!(matches!(out.statement, Statement::Query(_)));
     }
 
     let delete_with_using =
@@ -111,7 +111,7 @@ fn reverse_statement_covers_table_function_and_query_setexpr_variants() {
     let out = delete_with_using
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
         .expect("delete using should reverse");
-    assert!(matches!(out, Statement::Delete(_)));
+    assert!(matches!(out.statement, Statement::Delete(_)));
 
     let mut delete_with_tables = parse_statement("DELETE FROM users WHERE id = 1");
     if let Statement::Delete(delete) = &mut delete_with_tables {
@@ -120,7 +120,7 @@ fn reverse_statement_covers_table_function_and_query_setexpr_variants() {
     let out = delete_with_tables
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
         .expect("delete tables list should reverse");
-    assert!(matches!(out, Statement::Delete(_)));
+    assert!(matches!(out.statement, Statement::Delete(_)));
 }
 
 #[test]
@@ -216,6 +216,6 @@ fn reverse_statement_covers_expression_and_limit_checker_variants() {
         let out = stmt
             .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
             .expect("query with expression should reverse");
-        assert!(matches!(out, Statement::Query(_)));
+        assert!(matches!(out.statement, Statement::Query(_)));
     }
 }

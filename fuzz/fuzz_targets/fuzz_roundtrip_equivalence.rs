@@ -122,6 +122,6 @@ fuzz_target!(|input: FuzzInput| {
     }
 });
 
-fn render(stmts: &[sqlparser::ast::Statement]) -> String {
+fn render<S: std::fmt::Display>(stmts: &[S]) -> String {
     stmts.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n")
 }
