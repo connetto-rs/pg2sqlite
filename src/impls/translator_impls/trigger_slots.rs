@@ -10,10 +10,21 @@
 //! trigger's `WHEN`. A trigger alone on its event keeps a SQLite trigger of its
 //! own, named after it, with the event appended when it fires on several.
 //!
-//! [`Roster`] follows which row triggers exist through the batch, so a slot
-//! takes the form its members give it at the statement that changes it: a
-//! later `CREATE TRIGGER` drops the slot's trigger and creates the merged one,
-//! and a `DROP TRIGGER` recreates what remains.
+//! [`Roster`] follows row triggers in statement order. Plain `CREATE TABLE`
+//! declarations can share a rebuild because no parent write observes the
+//! intermediate keys.
+//!
+//! | Input or job | Current slot | Pending slot |
+//! | --- | --- | --- |
+//! | Plain table adds a shared key | Hold rebuild | Move to latest contributor |
+//! | Other plain table, `GRANT`, `REVOKE` | Keep | Keep |
+//! | Reshape or trigger rebuild of this slot | Rebuild | Cancel pending and rebuild |
+//! | Other source, even if skipped | Process | Flush first |
+//! | End of epoch or batch | Finish | Flush first |
+//! | Translation error | Discard batch | Discard batch |
+//!
+//! A flush replaces the installed names, twins and attachments at the last
+//! contributing declaration and clears its pending entry.
 //!
 //! A table's `AFTER UPDATE` slot is framed by [`super::trigger_frame`] when the
 //! table has `BEFORE UPDATE` triggers assigning `NEW` or its members name
@@ -104,7 +115,7 @@ impl Event {
 /// One table, timing and event, whose row triggers PostgreSQL fires in name
 /// order.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct SlotKey {
+pub(crate) struct SlotKey {
     table: TableKey,
     timing: Timing,
     event: Event,
@@ -559,6 +570,8 @@ pub(crate) struct TriggerSlots {
     constraints: Roster,
     /// The key triggers in force, by folded name.
     keys: BTreeMap<String, KeyPart>,
+    /// The last declaration contributing to each shared slot in this run.
+    pending: BTreeMap<SlotKey, usize>,
     /// The SQLite name each occupied slot is emitted under.
     names: BTreeMap<SlotKey, ObjectName>,
     /// The `BEFORE UPDATE OF` twins of each framed slot.
@@ -995,6 +1008,7 @@ impl TriggerSlots {
     pub(crate) fn apply(
         &mut self,
         source: &Statement,
+        index: usize,
         emitted: &mut Vec<Statement>,
         schema: &ParserDB,
         context: &TranslationContext<'_>,
@@ -1052,8 +1066,31 @@ impl TriggerSlots {
         if keyed.is_empty() {
             return Ok(rebuilt);
         }
-        emitted.extend(self.rebuild(keyed, None, &mut Vec::new(), schema, context)?);
+        if matches!(source, Statement::CreateTable(table) if table.query.is_none()) {
+            self.pending.extend(keyed.into_iter().map(|slot| (slot, index)));
+        } else {
+            emitted.extend(self.rebuild_keys(keyed, schema, context)?);
+        }
         Ok(true)
+    }
+
+    /// Groups pending slots by the declaration that installs them.
+    pub(crate) fn take_pending(&mut self) -> BTreeMap<usize, BTreeSet<SlotKey>> {
+        let mut declarations = BTreeMap::<usize, BTreeSet<SlotKey>>::new();
+        for (slot, index) in core::mem::take(&mut self.pending) {
+            declarations.entry(index).or_default().insert(slot);
+        }
+        declarations
+    }
+
+    /// Rebuilds the slots changed by foreign keys.
+    pub(crate) fn rebuild_keys(
+        &mut self,
+        slots: BTreeSet<SlotKey>,
+        schema: &ParserDB,
+        context: &TranslationContext<'_>,
+    ) -> Result<Vec<Statement>, Error> {
+        self.rebuild(slots, None, &mut Vec::new(), schema, context)
     }
 
     /// Follows the key triggers `emitted`, statements no one PostgreSQL
@@ -1070,7 +1107,7 @@ impl TriggerSlots {
     ) -> Result<(), Error> {
         let keyed = self.follow_keys(emitted, schema, context)?;
         if !keyed.is_empty() {
-            emitted.extend(self.rebuild(keyed, None, &mut Vec::new(), schema, context)?);
+            emitted.extend(self.rebuild_keys(keyed, schema, context)?);
         }
         Ok(())
     }
@@ -1081,6 +1118,10 @@ impl TriggerSlots {
             || self.frames.contains_key(slot)
             || self.delivered.contains_key(slot)
             || self.is_framed(slot)
+    }
+
+    fn needs_rebuild(&self, slot: &SlotKey) -> bool {
+        self.pending.contains_key(slot) || self.is_merged(slot)
     }
 
     /// Follows the key triggers `emitted` creates and drops, taking out of
@@ -1105,7 +1146,7 @@ impl TriggerSlots {
                     };
                     let event = if update { Event::Update } else { Event::Delete };
                     let slot = SlotKey { table: table_key(&parent), timing: Timing::After, event };
-                    merged_before.entry(slot.clone()).or_insert_with(|| self.is_merged(&slot));
+                    merged_before.entry(slot.clone()).or_insert_with(|| self.needs_rebuild(&slot));
                     self.keys.insert(
                         folded(&part.name),
                         KeyPart { slot: slot.clone(), sort, part: part.clone() },
@@ -1117,7 +1158,7 @@ impl TriggerSlots {
                     let Some(slot) = self.keys.get(&name).map(|key| key.slot.clone()) else {
                         continue;
                     };
-                    merged_before.entry(slot.clone()).or_insert_with(|| self.is_merged(&slot));
+                    merged_before.entry(slot.clone()).or_insert_with(|| self.needs_rebuild(&slot));
                     self.keys.remove(&name);
                     slot
                 }
@@ -1382,6 +1423,7 @@ impl TriggerSlots {
         let mut statements = Vec::new();
         let mut unframed = BTreeSet::new();
         for slot in &affected {
+            self.pending.remove(slot);
             statements.extend(self.names.remove(slot).map(drop_trigger));
             statements.extend(self.delivered.remove(slot).map(drop_trigger));
             if let Some(twins) = self.frames.remove(slot) {

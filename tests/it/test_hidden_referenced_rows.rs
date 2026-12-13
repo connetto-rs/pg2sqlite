@@ -283,6 +283,29 @@ fn merged_refusals_refuse_the_writes_each_key_refuses() {
 }
 
 #[test]
+fn parent_writes_between_child_declarations_run_the_keys_in_force() {
+    let source = script_with(
+        "name = 'visible'",
+        "REFERENCES users (id) ON DELETE CASCADE",
+        "GRANT INSERT ON users TO app;
+         CREATE POLICY users_insert ON users FOR INSERT TO app WITH CHECK (true);
+         CREATE TABLE badges (id INT PRIMARY KEY, user_id INT REFERENCES users (id) ON DELETE CASCADE);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON badges TO app;
+         INSERT INTO users VALUES (2, 'visible');
+         INSERT INTO memberships VALUES (2, 2);
+         INSERT INTO badges VALUES (2, 2);
+         DELETE FROM users WHERE id = 2;
+         CREATE TABLE awards (id INT PRIMARY KEY, user_id INT REFERENCES users (id));
+         GRANT SELECT, INSERT, UPDATE, DELETE ON awards TO app;",
+    );
+    let (mut connection, _) = replica_with(&source, &options());
+    assert_eq!(memberships(&mut connection), []);
+    connection.batch_execute("INSERT INTO badges VALUES (2, 1)").expect("badge 2 cascaded");
+    connection.batch_execute("INSERT INTO awards VALUES (1, 1)").unwrap();
+    assert!(refusal(&mut connection, "DELETE FROM users WHERE id = 1").contains("awards"));
+}
+
+#[test]
 fn a_restrict_key_is_refused_without_the_server_major() {
     for key in
         ["REFERENCES users (id) ON DELETE RESTRICT", "REFERENCES users (id) ON UPDATE RESTRICT"]
