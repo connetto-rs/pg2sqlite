@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 
 use sql_traits::{
     structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, TableLike},
+    traits::{ColumnLike, DatabaseLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
     CreateTable, DeferrableInitial, ForeignKeyConstraint, Ident, ObjectName, ReferentialAction,
@@ -63,6 +63,11 @@ fn written_by(
 /// Tables written by live bodies and the foreign key actions they start,
 /// each body's writes kept in the batch cache when `kept`, which the caller
 /// sets only while the cache holds `schema`.
+///
+/// The live bodies are those of the live triggers and of the definer functions
+/// the acting role may execute, every definer function when the translation
+/// names no acting role. A call made outside a body needs the acting role's
+/// `EXECUTE`, and the bodies a body calls count with it.
 fn observed(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
@@ -93,10 +98,17 @@ fn observed(
             include(function, crate::traits::schema::trigger_function(schema, function)?);
         }
     }
+    let mut acting = None;
     for function in schema.functions() {
-        if !definer::returns_trigger(function)
-            && definer::definer_owner(function, schema)?.is_some()
+        if definer::returns_trigger(function) || definer::definer_owner(function, schema)?.is_none()
         {
+            continue;
+        }
+        let role = match acting {
+            Some(role) => role,
+            None => *acting.insert(crate::impls::session_variable::acting_role(schema, options)?),
+        };
+        if role.map_or(Ok(true), |role| function.can_execute(role, schema))? {
             include(&function.name, Some(function));
         }
     }

@@ -449,6 +449,36 @@ fn a_definer_body_checks_keys_whose_policies_call_what_its_owner_may_not() {
 }
 
 #[test]
+fn a_definer_function_the_acting_role_cannot_call_changes_no_statement() {
+    let options = Pg2SqliteOptions::default()
+        .with_deployment(crate::helpers::deployment::deployment(["app"], []))
+        .with_rls_audit_table_name("rls_audit")
+        .with_rls_exemption_function("key_write_exempt")
+        .with_acting_role("app");
+    let schema = "CREATE ROLE app;
+         CREATE ROLE cleaner;
+         CREATE TABLE t (id INT PRIMARY KEY, parent INT REFERENCES t(id));
+         GRANT ALL ON t TO app, cleaner;";
+    let uncallable = format!(
+        "{schema}
+         CREATE FUNCTION clear(target INT) RETURNS void
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+         BEGIN EXECUTE format('DELETE FROM public.t WHERE id = %s', target); END $$;
+         ALTER FUNCTION clear(INT) OWNER TO cleaner;
+         REVOKE EXECUTE ON FUNCTION clear(INT) FROM PUBLIC;"
+    );
+    let translate = |source: &str| {
+        Pg2Sqlite::default()
+            .sql(source)
+            .expect("parse schema")
+            .translate_to_sql(&options)
+            .expect("translate schema")
+            .into_vec()
+    };
+    assert_eq!(translate(&uncallable), translate(schema));
+}
+
+#[test]
 fn an_unrelated_column_update_leaves_the_unchanged_key_to_the_outer_statement() {
     let mut connection = replica(
         "CREATE TABLE p (id INT PRIMARY KEY);

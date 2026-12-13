@@ -33,6 +33,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    /// The names a trigger on `users` records.
+    names (id) {
+        /// Primary key.
+        id -> Text,
+        /// The key into `names` itself.
+        parent -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
     /// The backing table of `nodes`, holding every row the server delivered.
     nodes_rls (id) {
         /// Primary key.
@@ -330,6 +340,36 @@ fn a_key_sharing_an_update_of_trigger_refuses_an_unguardable_insert() {
     );
     let error = Pg2Sqlite::default().sql(&source).unwrap().translate(&options()).unwrap_err();
     assert!(error.to_string().contains("INSERT with non-SELECT source"), "{error}");
+}
+
+#[test]
+fn a_merged_refusal_reading_a_later_table_is_created_once() {
+    let source = "CREATE ROLE app;
+         CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL);
+         ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, UPDATE, DELETE ON users TO app;
+         CREATE POLICY users_select ON users FOR SELECT TO app USING (name = 'visible');
+         CREATE POLICY users_update ON users FOR UPDATE TO app USING (true);
+         CREATE POLICY users_delete ON users FOR DELETE TO app USING (true);
+         CREATE FUNCTION record_name() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO names VALUES (NEW.name, NULL); RETURN NEW; END $$;
+         CREATE TRIGGER record_name AFTER UPDATE ON users
+         FOR EACH ROW EXECUTE FUNCTION record_name();
+         CREATE TABLE memberships (id INT PRIMARY KEY, user_id INT REFERENCES users (id));
+         ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, INSERT, UPDATE, DELETE ON memberships TO app;
+         CREATE POLICY memberships_all ON memberships TO app USING (true) WITH CHECK (true);
+         CREATE TABLE names (id TEXT PRIMARY KEY, parent TEXT REFERENCES names (id));
+         GRANT SELECT, INSERT ON names TO app;";
+    let (mut connection, _) = replica_with(source, &options());
+    connection.batch_execute("INSERT INTO memberships VALUES (1, 1)").expect("membership");
+    assert_eq!(refusal(&mut connection, "UPDATE users SET id = 3 WHERE id = 1"), REFUSAL);
+    connection
+        .batch_execute("UPDATE users SET name = 'visible' WHERE id = 1")
+        .expect("an update keeping the key checks nothing");
+    let recorded: Vec<(String, Option<String>)> =
+        names::table.select((names::id, names::parent)).load(&mut connection).expect("names");
+    assert_eq!(recorded, [("visible".to_owned(), None)]);
 }
 
 #[test]
