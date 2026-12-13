@@ -11,6 +11,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{BinaryOperator, Expr};
+use sqlparser_expr_eval::syntax::boolean_by_construction;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -259,7 +260,7 @@ fn may_hold_an_instant(expr: &Expr) -> bool {
         Expr::Nested(inner) => may_hold_an_instant(inner),
         Expr::BinaryOp { op, .. } => matches!(op, BinaryOperator::Plus | BinaryOperator::Minus),
         Expr::UnaryOp { .. } => false,
-        _ => !crate::impls::translator_impls::expr::is_boolean_by_construction(expr),
+        _ => !boolean_by_construction(expr),
     }
 }
 

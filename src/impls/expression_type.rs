@@ -15,6 +15,7 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
+use sqlparser_expr_eval::syntax::boolean_by_construction;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -27,7 +28,7 @@ use crate::{
             ColumnDeclaration, Combination, combined_in_scope, first_query_output,
             function_arg_expr,
         },
-        translator_impls::{expr::is_boolean_by_construction, postgis},
+        translator_impls::postgis,
     },
 };
 
@@ -63,7 +64,7 @@ pub(crate) fn type_name<'e>(
         Expr::Interval(_) => Some(Cow::Borrowed("interval")),
         Expr::Extract { .. } => Some(Cow::Borrowed("numeric")),
         Expr::Function(call) => call_type_name(call, schema, options)?.map(Cow::Owned),
-        _ if is_boolean_by_construction(expr) => Some(Cow::Borrowed("BOOLEAN")),
+        _ if boolean_by_construction(expr) => Some(Cow::Borrowed("BOOLEAN")),
         Expr::BinaryOp { left, op, right } => {
             if let Some(document) = json_operator_type(left, op, schema, options)? {
                 return Ok(Some(Cow::Borrowed(document)));
