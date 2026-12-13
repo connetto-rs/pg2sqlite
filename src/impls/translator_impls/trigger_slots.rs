@@ -116,7 +116,7 @@ pub(crate) fn folded(name: &ObjectName) -> String {
     last_ident(name).map_or_else(String::new, folded_ident)
 }
 
-fn folded_ident(ident: &Ident) -> String {
+pub(crate) fn folded_ident(ident: &Ident) -> String {
     if ident.quote_style.is_some() { ident.value.clone() } else { ident.value.to_ascii_lowercase() }
 }
 
@@ -193,13 +193,7 @@ pub(crate) fn trigger_key(trigger: &CreateTrigger) -> (TableKey, String) {
 fn is_slotted(trigger: &CreateTrigger) -> bool {
     !trigger.is_constraint
         && Timing::of(trigger.period).is_some()
-        && matches!(
-            trigger.trigger_object,
-            Some(
-                TriggerObjectKind::For(TriggerObject::Row)
-                    | TriggerObjectKind::ForEach(TriggerObject::Row)
-            )
-        )
+        && super::transition_rows::runs_per_row(trigger)
 }
 
 fn slots_of(trigger: &CreateTrigger) -> impl Iterator<Item = SlotKey> + '_ {
