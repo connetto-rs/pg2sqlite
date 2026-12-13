@@ -1369,69 +1369,130 @@ pub(crate) fn is_integral_expression(
     }
 }
 
-/// The scale of `expr` when it is a `NUMERIC` value held as minor units.
+/// The upper bound on the numeric display scale of `expr`.
 pub(crate) fn numeric_scale(
     expr: &Expr,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<u32>, crate::errors::Error> {
-    Ok(numeric_precision_and_scale_of(expr, schema, options)?.map(|(_, scale)| scale))
+    let evaluation = crate::impls::scope_context::expression_evaluation(expr, schema, options)?;
+    Ok(match evaluation.numeric_scale_range().high {
+        core::ops::Bound::Included(scale) => Some(scale),
+        core::ops::Bound::Excluded(scale) => scale.checked_sub(1),
+        core::ops::Bound::Unbounded => None,
+    })
 }
 
-/// The scale of `expr`, with a reference this cannot resolve answering no
-/// scale rather than failing the translation.
-///
-/// Deciding how to scale a value is a question about a type, and a reference
-/// whose relation is not in the translation batch has no answer. The refusal
-/// for a reference that genuinely cannot be translated is raised where the
-/// expression itself is translated, so a probe that failed here would refuse
-/// statements that need no scaling at all, `NEW.col` in a trigger body among
-/// them.
+/// The minor-unit storage scale, leaving plain decimal expressions unscaled.
+#[cfg_attr(feature = "std", recursive::recursive)]
 pub(crate) fn scale_of(
     expr: &Expr,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Option<u32> {
-    numeric_scale(expr, schema, options).ok().flatten()
+    let scale = numeric_scale(expr, schema, options).ok().flatten()?;
+    if scale == 0 {
+        return Some(scale);
+    }
+    let stored = match expr {
+        Expr::Nested(inner)
+        | Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr: inner } => {
+            scale_of(inner, schema, options).is_some()
+        }
+        Expr::Value(ValueWithSpan { value: Value::Number(_, _), .. }) => false,
+        Expr::BinaryOp { left, right, .. } => {
+            [left.as_ref(), right.as_ref()]
+                .into_iter()
+                .any(|operand| scale_of(operand, schema, options).is_some_and(|scale| scale > 0))
+        }
+        Expr::Function(function) => {
+            crate::impls::translator_impls::function::uses_minor_units(function, schema, options)
+        }
+        Expr::Case { conditions, else_result, .. } => {
+            conditions
+                .iter()
+                .map(|condition| &condition.result)
+                .chain(else_result.as_deref())
+                .any(|branch| scale_of(branch, schema, options).is_some_and(|scale| scale > 0))
+        }
+        Expr::Subquery(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let read_expression =
+                |expression: &Expr,
+                 schema: &ParserDB,
+                 options: &crate::options::TranslationContext<'_>| {
+                    Ok(scale_of(expression, schema, options).map(|_| true))
+                };
+            let declared = if let Expr::Subquery(query) = expr {
+                scalar_query_declared(query, schema, options, |_| Some(true), read_expression)
+            } else {
+                declared_in_scope(expr, schema, options, |_| Some(true), read_expression)
+            };
+            declared.ok().flatten().unwrap_or(false)
+        }
+        _ => true,
+    };
+    stored.then_some(scale)
 }
 
-/// The declared precision of `expr`, which D1's multiplication rule needs.
+/// An upper bound on the minor-unit digits needed by `expr`.
 pub(crate) fn declared_numeric_precision(
     expr: &Expr,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<u64>, crate::errors::Error> {
-    Ok(numeric_precision_and_scale_of(expr, schema, options)?.map(|(precision, _)| precision))
+    use sql_values::postgres::BuiltinType;
+    use sqlparser_expr_eval::Type;
+
+    let evaluation = crate::impls::scope_context::expression_evaluation(expr, schema, options)?;
+    let Some(Type::Builtin(BuiltinType::Numeric(modifier))) = evaluation.ty() else {
+        return Ok(None);
+    };
+    if let Some(modifier) = modifier {
+        let integer_padding =
+            u64::from(modifier.scale().unsigned_abs()) * u64::from(modifier.scale() < 0);
+        return Ok(Some(u64::from(modifier.precision()) + integer_padding));
+    }
+    let scale = match evaluation.numeric_scale_range().high {
+        core::ops::Bound::Included(scale) => scale,
+        core::ops::Bound::Excluded(scale) => {
+            let Some(scale) = scale.checked_sub(1) else { return Ok(None) };
+            scale
+        }
+        core::ops::Bound::Unbounded => return Ok(None),
+    };
+    let numbers = evaluation.number_range();
+    Ok(numeric_bound_digits(&numbers.low)
+        .zip(numeric_bound_digits(&numbers.high))
+        .map(|(low, high)| (low.max(high) + u64::from(scale)).max(1)))
 }
 
-/// Calls that answer on their operands' NUMERIC scale.
-///
-/// - `abs`: PostgreSQL preserves the NUMERIC type exactly.
-/// - `avg`: SQLite averages the stored minor units, so the reverse translator
-///   reads a literal beside it at the column's scale. The forward translation
-///   refuses `avg` of a scaled NUMERIC, whose PostgreSQL scale follows the
-///   values.
-/// - `coalesce`, `greatest`, `least`, `max`, `min`, `nullif`, `sum`: return the
-///   common type of their arguments.
-///
-/// `round` is absent because it preserves the scale only when it is asked for
-/// places above zero; `round(v)` and `round(v, 0)` answer a whole number, at
-/// scale 0, which [`rounding_keeps_the_scale`] decides.
+/// The integer digits required by a finite numeric endpoint.
+fn numeric_bound_digits(bound: &core::ops::Bound<sql_values::postgres::PgNumeric>) -> Option<u64> {
+    use core::ops::Bound;
+
+    use sql_values::postgres::PgNumeric;
+
+    let (Bound::Included(value) | Bound::Excluded(value)) = bound else { return None };
+    let rounded = value.to_i64_rounded()?;
+    let magnitude = rounded.unsigned_abs();
+    let mut digits = magnitude.checked_ilog10().map_or(0, |digits| digits + 1);
+    if digits > 0 {
+        let threshold = 10_i64.checked_pow(digits - 1)?;
+        let threshold = PgNumeric::from(if value.is_negative() { -threshold } else { threshold });
+        let ordering = value.cmp(&threshold);
+        if (value.is_negative() && ordering.is_gt())
+            || (!value.is_negative() && ordering.is_lt())
+            || (matches!(bound, Bound::Excluded(_)) && ordering.is_eq())
+        {
+            digits -= 1;
+        }
+    }
+    Some(u64::from(digits))
+}
+
+/// Calls whose translated arguments share a minor-unit representation.
 const SCALE_PRESERVING_CALLS: [&str; 9] =
     ["abs", "avg", "coalesce", "greatest", "least", "max", "min", "nullif", "sum"];
-
-/// Whether a `round` call answers at its operand's scale rather than at scale
-/// 0.
-///
-/// `round(v, 2)` keeps the scale, as PostgreSQL keeps the numeric's.
-/// `round(v)`, `round(v, 0)` and `round(v, -1)` answer a whole number, which
-/// is scale 0 here as it is for `floor`, `ceil` and `trunc`, so a literal
-/// beside one must not be taken onto the column's scale.
-fn rounding_keeps_the_scale(function: &Function) -> bool {
-    let arguments = function_argument_exprs(&function.args);
-    let Some(places) = arguments.get(1) else { return false };
-    crate::impls::function_helpers::integer_literal_value(places).is_none_or(|written| written > 0)
-}
 
 /// True when `function` answers on the scale of its NUMERIC arguments.
 pub(crate) fn is_scale_preserving_call(function: &Function) -> bool {
@@ -1471,107 +1532,6 @@ pub(crate) fn visit_scale_arguments(
         }
     }
     Ok(())
-}
-
-#[cfg_attr(feature = "std", recursive::recursive)]
-fn numeric_precision_and_scale_of(
-    expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Option<(u64, u32)>, Error> {
-    let read = |data_type: &DataType| {
-        let info = crate::impls::translator_impls::data_type::exact_numeric_info(data_type)?;
-        crate::impls::translator_impls::data_type::numeric_precision_and_scale(info).ok()
-    };
-    match expr {
-        Expr::Nested(inner)
-        | Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr: inner } => {
-            numeric_precision_and_scale_of(inner, schema, options)
-        }
-        Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. })
-            if !digits.contains('.') && !digits.contains(['e', 'E']) =>
-        {
-            Ok(u64::try_from(digits.len()).ok().map(|precision| (precision, 0)))
-        }
-        Expr::Cast { data_type, .. } => Ok(read(data_type)),
-        Expr::Function(function)
-            if crate::impls::object_name::last_ident(&function.name)
-                .is_some_and(|name| name.value.eq_ignore_ascii_case("round"))
-                && !rounding_keeps_the_scale(function) =>
-        {
-            Ok(None)
-        }
-        Expr::Function(function)
-            if is_scale_preserving_call(function)
-                || crate::impls::object_name::last_ident(&function.name)
-                    .is_some_and(|name| name.value.eq_ignore_ascii_case("round")) =>
-        {
-            // Widest argument decides; errors from unresolvable refs decide
-            // nothing.
-            let mut widest: Option<(u64, u32)> = None;
-            for argument in function_argument_exprs(&function.args) {
-                if let Ok(Some(found)) = numeric_precision_and_scale_of(argument, schema, options)
-                    && found.1 > 0
-                    && widest.is_none_or(|(_, scale)| found.1 > scale)
-                {
-                    widest = Some(found);
-                }
-            }
-            Ok(widest)
-        }
-        Expr::BinaryOp { left, op: BinaryOperator::Plus | BinaryOperator::Minus, right } => {
-            // `+` and `-` carry the wider of the two operand scales.
-            let lps = numeric_precision_and_scale_of(left, schema, options).ok().flatten();
-            let rps = numeric_precision_and_scale_of(right, schema, options).ok().flatten();
-            Ok(match (lps, rps) {
-                (Some((lp, ls)), Some((rp, rs))) => Some((lp.max(rp), ls.max(rs))),
-                (Some(ps), None) | (None, Some(ps)) => Some(ps),
-                (None, None) => None,
-            })
-        }
-        Expr::BinaryOp { left, op: BinaryOperator::Multiply, right } => {
-            if crate::impls::expression_type::is_interval_typed(expr, schema, options) {
-                // A factor times an interval is an interval, not a NUMERIC.
-                return Ok(None);
-            }
-            // `*` of two NUMERIC values lands at the sum of their scales.
-            let lps = numeric_precision_and_scale_of(left, schema, options).ok().flatten();
-            let rps = numeric_precision_and_scale_of(right, schema, options).ok().flatten();
-            Ok(match (lps, rps) {
-                (Some((lp, ls)), Some((rp, rs))) => Some((lp + rp, ls + rs)),
-                (Some(ps), None) | (None, Some(ps)) => Some(ps),
-                (None, None) => None,
-            })
-        }
-        Expr::Subquery(query) => {
-            // The subquery's own FROM first, its scope errors deciding nothing.
-            if let Ok(Some(found)) = scalar_query_declared(
-                query,
-                schema,
-                options,
-                |column| read(column.data_type()),
-                numeric_precision_and_scale_of,
-            ) {
-                return Ok(Some(found));
-            }
-            let SetExpr::Select(select) = query.body.as_ref() else { return Ok(None) };
-            let inner = match select.projection.as_slice() {
-                [SelectItem::UnnamedExpr(e)] => e,
-                [SelectItem::ExprWithAlias { expr, .. }] => expr,
-                _ => return Ok(None),
-            };
-            Ok(numeric_precision_and_scale_of(inner, schema, options).ok().flatten())
-        }
-        _ => {
-            declared_in_scope(
-                expr,
-                schema,
-                options,
-                |column| read(column.data_type()),
-                numeric_precision_and_scale_of,
-            )
-        }
-    }
 }
 
 /// Rescales minor units, rounding discarded fractions half away from zero.
@@ -3640,6 +3600,19 @@ pub(crate) fn translate_function_arguments<D: TranslationDirection>(
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<FunctionArguments, Error> {
+    translate_function_arguments_with::<D>(args, schema, options, emit, &|expression, emit| {
+        D::translate_expr(expression, schema, options, emit)
+    })
+}
+
+/// Translates argument payloads with `translate`, leaving clauses to `D`.
+pub(crate) fn translate_function_arguments_with<D: TranslationDirection>(
+    args: &FunctionArguments,
+    schema: &ParserDB,
+    options: &D::Options<'_>,
+    emit: crate::warnings::WarningSink<'_>,
+    translate: &impl Fn(&Expr, crate::warnings::WarningSink<'_>) -> Result<Expr, Error>,
+) -> Result<FunctionArguments, Error> {
     match args {
         FunctionArguments::None => Ok(FunctionArguments::None),
         FunctionArguments::Subquery(query) => {
@@ -3651,7 +3624,7 @@ pub(crate) fn translate_function_arguments<D: TranslationDirection>(
             let translated = list
                 .args
                 .iter()
-                .map(|arg| translate_function_arg::<D>(arg, schema, options, emit))
+                .map(|arg| translate_function_arg_with::<D>(arg, schema, options, emit, translate))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(FunctionArguments::List(FunctionArgumentList {
                 duplicate_treatment: list.duplicate_treatment,
@@ -3667,16 +3640,13 @@ pub(crate) fn translate_function_arguments<D: TranslationDirection>(
     }
 }
 
-fn translate_function_arg_expr<D: TranslationDirection>(
+fn translate_function_arg_expr(
     arg: &FunctionArgExpr,
-    schema: &ParserDB,
-    options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
+    translate: &impl Fn(&Expr, crate::warnings::WarningSink<'_>) -> Result<Expr, Error>,
 ) -> Result<FunctionArgExpr, Error> {
     Ok(match arg {
-        FunctionArgExpr::Expr(expr) => {
-            FunctionArgExpr::Expr(D::translate_expr(expr, schema, options, emit)?)
-        }
+        FunctionArgExpr::Expr(expr) => FunctionArgExpr::Expr(translate(expr, emit)?),
         FunctionArgExpr::QualifiedWildcard(name) => {
             FunctionArgExpr::QualifiedWildcard(name.clone())
         }
@@ -3693,23 +3663,35 @@ fn translate_function_arg<D: TranslationDirection>(
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<FunctionArg, Error> {
+    translate_function_arg_with::<D>(arg, schema, options, emit, &|expression, emit| {
+        D::translate_expr(expression, schema, options, emit)
+    })
+}
+
+fn translate_function_arg_with<D: TranslationDirection>(
+    arg: &FunctionArg,
+    schema: &ParserDB,
+    options: &D::Options<'_>,
+    emit: crate::warnings::WarningSink<'_>,
+    translate: &impl Fn(&Expr, crate::warnings::WarningSink<'_>) -> Result<Expr, Error>,
+) -> Result<FunctionArg, Error> {
     Ok(match arg {
         FunctionArg::Named { name, arg, operator } => {
             FunctionArg::Named {
                 name: name.clone(),
-                arg: translate_function_arg_expr::<D>(arg, schema, options, emit)?,
+                arg: translate_function_arg_expr(arg, emit, translate)?,
                 operator: operator.clone(),
             }
         }
         FunctionArg::ExprNamed { name, arg, operator } => {
             FunctionArg::ExprNamed {
                 name: D::translate_expr(name, schema, options, emit)?,
-                arg: translate_function_arg_expr::<D>(arg, schema, options, emit)?,
+                arg: translate_function_arg_expr(arg, emit, translate)?,
                 operator: operator.clone(),
             }
         }
         FunctionArg::Unnamed(arg) => {
-            FunctionArg::Unnamed(translate_function_arg_expr::<D>(arg, schema, options, emit)?)
+            FunctionArg::Unnamed(translate_function_arg_expr(arg, emit, translate)?)
         }
     })
 }

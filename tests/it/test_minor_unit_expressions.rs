@@ -176,7 +176,7 @@ fn the_arithmetic_that_was_already_faithful_stays_faithful() {
     assert_eq!(answer("v * 2"), vec![Some("300".to_string())]);
     assert_eq!(answer("-v"), vec![Some("-150".to_string())]);
     assert_eq!(answer("abs(v)"), vec![Some("150".to_string())]);
-    assert_eq!(answer("round(v, 1)"), vec![Some("150".to_string())]);
+    assert_eq!(answer("round(v, 1)"), vec![Some("15".to_string())]);
     assert_eq!(answer("least(v, 2)"), vec![Some("150".to_string())]);
     assert_eq!(answer("greatest(v, 2)"), vec![Some("200".to_string())]);
     assert_eq!(answer("floor(v)"), vec![Some("1".to_string())]);
@@ -184,4 +184,76 @@ fn the_arithmetic_that_was_already_faithful_stays_faithful() {
     assert_eq!(answer("trunc(v)"), vec![Some("1".to_string())]);
     assert_eq!(answer("sum(v)"), vec![Some("150".to_string())]);
     assert_eq!(answer("v = 1.5"), vec![Some("1".to_string())]);
+}
+
+#[test]
+fn numeric_display_scale_renders_rounding_and_remainders() {
+    for (expression, expected) in [
+        ("round(v, 1)::text", "1.5"),
+        ("round(v, 5)::text", "1.50000"),
+        ("trunc(v, 1)::text", "1.5"),
+        ("trunc(v, 5)::text", "1.50000"),
+        ("trunc(v, -20)::text", "0"),
+        ("mod(v, 2)::text", "1.50"),
+        ("(SELECT round(v, 1))::text", "1.5"),
+        ("(v * 1.5)::text", "2.250"),
+        ("(v + 0.125)::text", "1.625"),
+    ] {
+        assert_eq!(answer(expression), vec![Some(expected.to_string())], "{expression}");
+    }
+}
+
+#[test]
+fn numeric_rounding_keeps_negative_ties_exact() {
+    for (expression, expected) in [("round(v, 1)::text", "-1.6"), ("trunc(v, 1)::text", "-1.5")] {
+        assert_eq!(
+            run_translated_with(
+                &format!(
+                    "CREATE TABLE z (v numeric(10,2));
+                     INSERT INTO z VALUES (-1.55);
+                     SELECT {expression} FROM z;"
+                ),
+                &Pg2SqliteOptions::default(),
+            ),
+            vec![Some(expected.to_string())],
+            "{expression}",
+        );
+    }
+}
+
+#[test]
+fn plain_decimal_expressions_keep_their_value_when_rendered() {
+    assert_eq!(answer("(.5 + .5)::text"), vec![Some("1.0".to_string())]);
+    assert_eq!(answer("(abs(1.50)::text)::double precision"), vec![Some("1.5".to_string())],);
+}
+
+#[test]
+fn finite_numeric_product_precision_includes_an_addition_carry() {
+    let translator = Pg2Sqlite::default()
+        .sql(
+            "SELECT (99999999.99::numeric(10,2) + 99999999.99::numeric(10,2))
+                    * 1::numeric(8,2);",
+        )
+        .expect("parse");
+    let error = translator
+        .translate(&Pg2SqliteOptions::default())
+        .expect_err("nineteen minor-unit digits exceed the declared precision bound");
+    assert!(error.to_string().contains("19 digits"), "{error}");
+}
+
+#[test]
+fn rounded_values_align_before_call_arguments_are_lowered() {
+    assert_eq!(answer("coalesce(round(v, 1), v) = v"), vec![Some("1".to_string())]);
+    assert_eq!(answer("nullif(round(v, 1), v)::text"), vec![None]);
+    assert_eq!(answer("nullif(round(v, 1), v + 0.01)::text"), vec![Some("1.5".to_string())],);
+}
+
+#[test]
+fn numeric_rounding_refuses_an_unrepresentable_display_scale() {
+    for expression in ["round(v, 19)", "trunc(v, 19)"] {
+        let error = refusal(expression);
+        assert!(error.contains("PostgreSQL returns"), "{error}");
+        assert!(error.contains("scale 19"), "{error}");
+        assert!(error.contains("18-digit minor-unit limit"), "{error}");
+    }
 }
