@@ -8,7 +8,11 @@
 //! form to slice, so the date functions read it.
 
 use sql_traits::structs::ParserDB;
-use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, FunctionArguments};
+use sqlparser::ast::{BinaryOperator, DataType, Expr};
+use sqlparser_expr_eval::{
+    Type,
+    sql_values::postgres::{BuiltinType, TimePrecision},
+};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -18,116 +22,39 @@ use crate::{
         datetime_helpers::{canonical_timestamptz_call, promote_date_to_midnight, time_of_day},
         expr_helpers::concat,
         function_helpers::{integer_literal, simple_function_expr, string_literal},
-        object_name::last_ident,
         replay::{is_replayable, reject_duplicated_operand},
-        shared_helpers::{declared_in_scope, is_integral_expression},
+        scope_context::expression_type,
         temporal_arithmetic::trim_trailing_zeros,
         temporal_infinity::{InfiniteAnswer, guard},
-        temporal_literals::{TemporalLiteralKind, temporal_literal_kind},
+        temporal_literals::TemporalLiteralKind,
     },
     warnings::{DowngradeLocation, TranslationWarning, WarningSink},
 };
 
-/// The temporal kind a non-literal cast operand carries, from its own spelling
-/// or from the declared type of the column it names.
-#[cfg_attr(feature = "std", recursive::recursive)]
+/// The temporal kind of a non-literal cast operand, as PostgreSQL types it
+/// over the statement's scope.
 pub(crate) fn cast_source_kind(
     expr: &Expr,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<TemporalLiteralKind>, Error> {
-    Ok(match expr {
-        Expr::Nested(inner) => cast_source_kind(inner, schema, options)?,
-        Expr::TypedString(typed) => temporal_literal_kind(&typed.data_type),
-        Expr::Cast { data_type, .. } => temporal_literal_kind(data_type),
-        Expr::AtTimeZone { timestamp, .. } => {
-            invert_zone(cast_source_kind(timestamp, schema, options)?)
-        }
-        Expr::Function(function) => nullary_kind(function),
-        Expr::Value(value) => options.parameter_type(&value.value).and_then(temporal_literal_kind),
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            declared_in_scope(
-                expr,
-                schema,
-                options,
-                |column| temporal_literal_kind(column.data_type()),
-                cast_source_kind,
-            )?
-        }
-        Expr::BinaryOp { left, op, right } => binary_kind(left, op, right, schema, options)?,
-        _ => None,
-    })
-}
-
-/// The kind `value AT TIME ZONE` answers, which inverts a timestamp's zone and
-/// reads a zoneless time in the named zone.
-fn invert_zone(kind: Option<TemporalLiteralKind>) -> Option<TemporalLiteralKind> {
-    match kind {
-        Some(TemporalLiteralKind::Timestamp { zoned, .. }) => {
-            Some(TemporalLiteralKind::Timestamp { zoned: !zoned, precision: None })
-        }
-        Some(TemporalLiteralKind::Time { zoned: false, .. }) => {
-            Some(TemporalLiteralKind::Time { zoned: true, precision: None })
-        }
-        _ => None,
-    }
-}
-
-/// The kind the clock functions answer, for the argument-free spellings only.
-fn nullary_kind(function: &Function) -> Option<TemporalLiteralKind> {
-    let FunctionArguments::List(list) = &function.args else {
-        return None;
+    // Six digits keep every digit, so only zero to five round.
+    let rounding = |precision: Option<TimePrecision>| {
+        precision.map(TimePrecision::get).filter(|digits| *digits < 6).map(u32::from)
     };
-    if !list.args.is_empty() {
-        return None;
-    }
-    let name = last_ident(&function.name)?;
-    match name.value.to_ascii_lowercase().as_str() {
-        "now" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp" => {
-            Some(TemporalLiteralKind::Timestamp { zoned: true, precision: None })
+    Ok(match expression_type(expr, schema, options)? {
+        Some(Type::Builtin(BuiltinType::Date)) => Some(TemporalLiteralKind::Date),
+        Some(Type::Builtin(BuiltinType::Time(precision))) => {
+            Some(TemporalLiteralKind::Time { zoned: false, precision: rounding(precision) })
         }
-        _ => None,
-    }
-}
-
-/// The kind `left op right` answers, for the shapes this translation lowers.
-fn binary_kind(
-    left: &Expr,
-    op: &BinaryOperator,
-    right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Option<TemporalLiteralKind>, Error> {
-    // `interval + x` translates as `x + interval`, so the interval lands on
-    // the right and the result takes the other operand's kind.
-    let (left, right) = if *op == BinaryOperator::Plus && is_interval_expr(left) {
-        (right, left)
-    } else {
-        (left, right)
-    };
-    if is_interval_expr(right) {
-        let widen_date = |kind: Option<TemporalLiteralKind>| {
-            match kind {
-                Some(TemporalLiteralKind::Date) => {
-                    Some(TemporalLiteralKind::Timestamp { zoned: false, precision: None })
-                }
-                other => other,
-            }
-        };
-        return Ok(widen_date(cast_source_kind(left, schema, options)?));
-    }
-    let left_kind = cast_source_kind(left, schema, options)?;
-    let right_kind = cast_source_kind(right, schema, options)?;
-    Ok(match (left_kind, right_kind) {
-        (Some(kind @ TemporalLiteralKind::Date), None)
-            if is_integral_expression(right, schema, options)? =>
-        {
-            Some(kind)
+        Some(Type::Builtin(BuiltinType::TimeTz(precision))) => {
+            Some(TemporalLiteralKind::Time { zoned: true, precision: rounding(precision) })
         }
-        (None, Some(kind @ TemporalLiteralKind::Date))
-            if *op == BinaryOperator::Plus && is_integral_expression(left, schema, options)? =>
-        {
-            Some(kind)
+        Some(Type::Builtin(BuiltinType::Timestamp(precision))) => {
+            Some(TemporalLiteralKind::Timestamp { zoned: false, precision: rounding(precision) })
+        }
+        Some(Type::Builtin(BuiltinType::TimestampTz(precision))) => {
+            Some(TemporalLiteralKind::Timestamp { zoned: true, precision: rounding(precision) })
         }
         _ => None,
     })
