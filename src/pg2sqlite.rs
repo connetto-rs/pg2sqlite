@@ -638,6 +638,21 @@ impl ColumnChange {
 }
 
 impl PreparedEpoch {
+    fn position<'s, 'c>(
+        &'s self,
+        index: usize,
+        context: &'s TranslationContext<'c>,
+        outline: &history::transactions::Outline,
+    ) -> Position<'s, 'c> {
+        Position {
+            index,
+            schema: &self.schema,
+            binding: self.written(index),
+            context,
+            in_transaction: outline.in_transaction(index),
+        }
+    }
+
     /// Every schema the epoch holds.
     fn schemas(&self) -> impl Iterator<Item = &ParserDB> {
         self.held().map(|schema| &**schema)
@@ -851,6 +866,7 @@ struct PlacedBatch<'b, 'c> {
 /// Where in the batch a statement is translated.
 #[derive(Clone, Copy)]
 struct Position<'s, 'c> {
+    index: usize,
     /// The epoch's schema, which holds the replica's shape.
     schema: &'s ParserDB,
     /// The schema the statement was written against.
@@ -878,6 +894,52 @@ type Reshaped<'s> =
 type ReplicaShape<'s> = (&'s ParserDB, usize, &'s ParserDB);
 
 impl Trackers {
+    fn seeded(
+        initial: Option<&ParserDB>,
+        context: &TranslationContext<'_>,
+    ) -> Result<Self, crate::errors::Error> {
+        Ok(Self {
+            trigger_slots: TriggerSlots::seeded(initial)?,
+            marker_tables: MarkerTables::seeded(initial, context.is_strict_rls_validation())?,
+            attachments: LiveAttachments::seeded(initial, context)?,
+            overlay_mirrors: OverlayMirrors::default(),
+            shape_triggers: Vec::new(),
+        })
+    }
+
+    /// Installs each shared slot in the last unit that contributed a key.
+    fn finish_declarations<'s, 'c: 's>(
+        &mut self,
+        translated: &mut [Vec<Statement>],
+        dispatchers: &mut BTreeSet<ObjectName>,
+        position: impl Fn(usize) -> Position<'s, 'c>,
+    ) -> Result<(), crate::errors::Error> {
+        for (index, slots) in self.trigger_slots.take_pending() {
+            let at = position(index);
+            let written = at.context.with_written_schema(at.binding);
+            let written = written.with_history(StatementHistory {
+                attachments: &self.attachments,
+                in_transaction: at.in_transaction,
+            });
+            let mut emitted = self.trigger_slots.rebuild_keys(slots, at.schema, &written)?;
+            self.follow_generated(&mut emitted, at)?;
+            body_storage::append_dispatchers(&mut emitted, at.context, dispatchers);
+            translated[index].extend(emitted);
+        }
+        Ok(())
+    }
+
+    fn follow_generated(
+        &mut self,
+        emitted: &mut Vec<Statement>,
+        at: Position<'_, '_>,
+    ) -> Result<(), crate::errors::Error> {
+        self.overlay_mirrors.follow(emitted, at.schema, at.context)?;
+        self.marker_tables.create_named(emitted);
+        self.attachments.follow_emitted(emitted);
+        Ok(())
+    }
+
     /// `statement` translated at `at`.
     fn translate(
         &self,
@@ -970,9 +1032,7 @@ impl Trackers {
             shape,
             &at.context.with_written_schema(binding),
         )?;
-        self.overlay_mirrors.follow(&mut reshaped, shape, at.context)?;
-        self.marker_tables.create_named(&mut reshaped);
-        self.attachments.follow_emitted(&reshaped);
+        self.follow_generated(&mut reshaped, at)?;
         Ok(Some((reshaped, (before, held_binding), tables, (held_captures, captures))))
     }
 
@@ -993,7 +1053,8 @@ impl Trackers {
             attachments: &self.attachments,
             in_transaction: at.in_transaction,
         });
-        let rebuilt = self.trigger_slots.apply(statement, emitted, at.schema, &written)?;
+        let rebuilt =
+            self.trigger_slots.apply(statement, at.index, emitted, at.schema, &written)?;
         let named: BTreeSet<String> = emitted
             .iter()
             .filter_map(|emitted| {
@@ -1245,6 +1306,14 @@ fn translate_shaped<'a, 's: 'a>(
     Ok((emitted, rebuilt || own_rebuilt))
 }
 
+fn continues_declarations(statement: &Statement) -> bool {
+    match statement {
+        Statement::CreateTable(table) => table.query.is_none(),
+        Statement::Grant(_) | Statement::Revoke(_) => true,
+        _ => false,
+    }
+}
+
 /// Translates `creations`, which recreate objects `schema` holds, in order as
 /// one batch over `schema`, the way a batch that declares them translates.
 /// Triggers sharing a slot merge into one SQLite trigger, and each trigger on
@@ -1258,20 +1327,15 @@ pub(crate) fn translate_creations(
     schema: &ParserDB,
     context: &TranslationContext<'_>,
 ) -> Result<Vec<Vec<Statement>>, crate::errors::Error> {
-    let mut trackers = Trackers {
-        trigger_slots: TriggerSlots::seeded(None)?,
-        marker_tables: MarkerTables::seeded(None, context.is_strict_rls_validation())?,
-        attachments: LiveAttachments::seeded(None, context)?,
-        overlay_mirrors: OverlayMirrors::default(),
-        shape_triggers: Vec::new(),
-    };
+    let mut trackers = Trackers::seeded(None, context)?;
     let mut live = Vec::new();
     let mut dispatchers = BTreeSet::new();
     let mut translated = Vec::with_capacity(creations.len());
-    for creation in creations {
+    for (index, creation) in creations.iter().enumerate() {
         crate::options::follow_table_triggers(&mut live, creation);
         let context = context.with_table_triggers(&live);
-        let at = Position { schema, binding: schema, context: &context, in_transaction: false };
+        let at =
+            Position { index, schema, binding: schema, context: &context, in_transaction: false };
         let mut emitted = trackers.translate(creation, at, &mut |_| {})?;
         trackers.follow(creation, &mut emitted, at, &[])?;
         crate::impls::translator_impls::body_storage::append_dispatchers(
@@ -1280,6 +1344,11 @@ pub(crate) fn translate_creations(
             &mut dispatchers,
         );
         translated.push(emitted);
+        if !creations.get(index + 1).is_some_and(continues_declarations) {
+            trackers.finish_declarations(&mut translated, &mut dispatchers, |index| {
+                Position { index, ..at }
+            })?;
+        }
     }
     Ok(translated)
 }
@@ -2125,16 +2194,7 @@ impl Pg2Sqlite {
         context: &mut TranslationContext<'_>,
         mut should_translate: impl FnMut(&Statement) -> bool,
     ) -> Result<TranslatedUnits, crate::errors::Error> {
-        let mut trackers = Trackers {
-            trigger_slots: TriggerSlots::seeded(initial_schema)?,
-            marker_tables: MarkerTables::seeded(
-                initial_schema,
-                context.is_strict_rls_validation(),
-            )?,
-            attachments: LiveAttachments::seeded(initial_schema, context)?,
-            overlay_mirrors: OverlayMirrors::default(),
-            shape_triggers: Vec::new(),
-        };
+        let mut trackers = Trackers::seeded(initial_schema, context)?;
         let mut follower = TriggerFollower::seeded(initial_schema);
         let initial_triggers = context.seed_table_triggers(initial_schema);
         if let Some(initial) = initial_schema {
@@ -2163,6 +2223,13 @@ impl Pg2Sqlite {
                 context,
             );
             for (offset, statement) in statements[epoch.start..epoch.end].iter().enumerate() {
+                if !continues_declarations(statement) {
+                    trackers.finish_declarations(
+                        &mut translated,
+                        &mut emitted_dispatchers,
+                        |index| epoch.position(index, context, &outline),
+                    )?;
+                }
                 // A function dropped with `CASCADE` first drops each trigger
                 // running it.
                 let cascaded = follower.cascaded(statement);
@@ -2195,12 +2262,7 @@ impl Pg2Sqlite {
                         translated.push(Vec::new());
                     }
                     Disposition::Translate => {
-                        let at = Position {
-                            schema: &epoch.schema,
-                            binding: epoch.written(index),
-                            context: &*context,
-                            in_transaction: outline.in_transaction(index),
-                        };
+                        let at = epoch.position(index, context, &outline);
                         let sides =
                             event_sides(statement, epochs, (epoch_index, index), final_schema, at);
                         let shape = epoch_shape(statement, epochs, epoch_index, final_schema)
@@ -2229,6 +2291,9 @@ impl Pg2Sqlite {
                     }
                 }
             }
+            trackers.finish_declarations(&mut translated, &mut emitted_dispatchers, |index| {
+                epoch.position(index, context, &outline)
+            })?;
         }
         Ok((translated, rebuilt_triggers, warnings))
     }

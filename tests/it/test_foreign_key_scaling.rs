@@ -9,15 +9,14 @@ use std::{
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::Deployment;
 
-/// A schema of `children` tables with two keys each into a parent hiding rows
-/// from `app`, five children per parent.
-fn schema(children: usize) -> String {
+/// Each child declares two keys into a parent hiding rows from `app`.
+fn schema(children: usize, children_per_parent: usize) -> String {
     let mut sql = String::from(
         "CREATE ROLE app;\nCREATE ROLE authenticator LOGIN;\nGRANT app TO authenticator;\n",
     );
     for index in 0..children {
-        let parent = index / 5;
-        if index % 5 == 0 {
+        let parent = index / children_per_parent;
+        if index % children_per_parent == 0 {
             write!(
                 sql,
                 "CREATE TABLE parent_{parent} (id INTEGER PRIMARY KEY, owner TEXT NOT NULL);\n\
@@ -41,12 +40,49 @@ fn schema(children: usize) -> String {
     sql
 }
 
-fn translation_time(children: usize) -> Duration {
-    let sql = schema(children);
-    let options = Pg2SqliteOptions::default()
+fn options() -> Pg2SqliteOptions {
+    Pg2SqliteOptions::default()
         .with_deployment(Deployment::new("authenticator", ["app"], []).unwrap())
         .with_rls_audit_table_name("rls_audit")
-        .with_acting_role("app");
+        .with_acting_role("app")
+}
+
+#[test]
+fn a_hub_emits_one_merged_trigger_per_event() {
+    let children = 35;
+    let sql = schema(children, children);
+    let script = Pg2Sqlite::default().sql(&sql).unwrap().translate_to_sql(&options()).unwrap();
+    for event in ["update", "delete"] {
+        let prefix = format!("CREATE TRIGGER parent_0_pg2sqlite_after_{event} ");
+        let mut triggers = script.iter().filter(|statement| statement.starts_with(&prefix));
+        let trigger = triggers.next().expect("merged parent trigger");
+        assert!(triggers.next().is_none(), "repeated {event} trigger");
+        for index in 0..children {
+            assert!(trigger.contains(&format!("child_{index} ")), "missing child {index}");
+        }
+    }
+}
+
+#[test]
+fn a_savepoint_separates_parent_trigger_rebuilds() {
+    let source =
+        schema(2, 2).replace("CREATE TABLE child_1", "SAVEPOINT boundary; CREATE TABLE child_1");
+    let sql = format!("BEGIN; {source}RELEASE SAVEPOINT boundary; COMMIT;");
+    let script = Pg2Sqlite::default().sql(&sql).unwrap().translate_to_sql(&options()).unwrap();
+    let statements = script.into_vec();
+    let boundary =
+        statements.iter().position(|statement| statement.starts_with("SAVEPOINT")).unwrap();
+    let (before, after) = statements.split_at(boundary);
+    let prefix = "CREATE TRIGGER parent_0_pg2sqlite_after_delete ";
+    let first = before.iter().find(|statement| statement.starts_with(prefix)).unwrap();
+    assert!(first.contains("child_0 ") && !first.contains("child_1 "));
+    let second = after.iter().find(|statement| statement.starts_with(prefix)).unwrap();
+    assert!(second.contains("child_0 ") && second.contains("child_1 "));
+}
+
+fn translation_time(children: usize) -> Duration {
+    let sql = schema(children, 5);
+    let options = options();
     let translator = Pg2Sqlite::default().sql(&sql).unwrap();
     let start = Instant::now();
     translator.translate(&options).unwrap();
