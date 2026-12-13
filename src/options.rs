@@ -1706,15 +1706,7 @@ fn register_table_trigger(
         table,
         events: trigger.events.clone(),
         period: trigger.period,
-        row_level: matches!(
-            trigger.trigger_object,
-            Some(
-                sqlparser::ast::TriggerObjectKind::For(sqlparser::ast::TriggerObject::Row)
-                    | sqlparser::ast::TriggerObjectKind::ForEach(
-                        sqlparser::ast::TriggerObject::Row
-                    )
-            )
-        ),
+        row_level: crate::impls::translator_impls::transition_rows::runs_per_row(trigger),
         condition: trigger.condition.clone(),
         function: trigger.exec_body.as_ref().map(|body| body.func_desc.name.clone()),
     });

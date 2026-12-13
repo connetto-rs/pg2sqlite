@@ -311,6 +311,9 @@ struct TriggerPart<'a> {
     /// The record table a `RETURN NULL` clears the row's unclaimed records
     /// from.
     skip_clears: Option<ObjectName>,
+    /// The body of a statement trigger reading transition tables, read as the
+    /// body of a row trigger, which stands in for the function's own.
+    per_row_body: Option<&'a sqlparser_plpgsql::embedded::Block>,
 }
 
 /// Translates the trigger function's body into the shape `part` asks for.
@@ -331,7 +334,14 @@ fn generate_standard_trigger_body(
 ) -> Result<Option<sqlparser::ast::BeginEndStatements>, crate::errors::Error> {
     let function_name = &exec_body.func_desc.name;
     let body_schema = body_schema(schema, options);
-    let Some(stored) = body_schema.trigger_function_body(function_name)? else { return Ok(None) };
+    let stored = if let Some(body) = part.per_row_body {
+        body.clone()
+    } else {
+        let Some(stored) = body_schema.trigger_function_body(function_name)? else {
+            return Ok(None);
+        };
+        stored
+    };
     let body = super::plpgsql::raising_unresolved(stored, function_name, table_name, body_schema);
     let facts = super::plpgsql::TriggerFacts {
         events: part.events.to_vec(),
@@ -676,11 +686,15 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
         // PostgreSQL defaults to STATEMENT and SQLite to ROW, so passing it
         // through reverses how often the body runs. Checked before the
         // maintenance-trigger split, which recurses through here.
+        let per_row = super::transition_rows::reads_transition_rows(self);
         match self.trigger_object {
             Some(
                 TriggerObjectKind::For(TriggerObject::Row)
                 | TriggerObjectKind::ForEach(TriggerObject::Row),
             ) => {}
+            // The body reads the transition tables as `OLD` and `NEW`, or the
+            // translation of the body refuses it.
+            _ if per_row => {}
             Some(
                 TriggerObjectKind::For(TriggerObject::Statement)
                 | TriggerObjectKind::ForEach(TriggerObject::Statement),
@@ -706,7 +720,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
         // A transition table hands the body every row the statement touched,
         // which a SQLite row trigger cannot see. PostgreSQL allows the clause
         // on a FOR EACH ROW trigger too, so R27's rejection does not cover it.
-        if let Some(referencing) = self.referencing.first() {
+        if !per_row && let Some(referencing) = self.referencing.first() {
             return Err(crate::errors::Error::forward_refusal(format!(
                 "the transition table `{referencing}` has no SQLite equivalent, since a SQLite \
                  trigger body sees one row at a time through NEW and OLD and never the set of \
@@ -731,6 +745,24 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             options,
         )?;
         normalized_trigger.table_name = normalized_source_table_name;
+        // The conditions every statement of the body filters on move into the
+        // trigger's WHEN.
+        let mut per_row_body = None;
+        if per_row && let Some(exec_body) = &self.exec_body {
+            let function = &exec_body.func_desc.name;
+            if let Some(block) = body_schema(schema, options).trigger_function_body(function)? {
+                let lowered = super::transition_rows::per_row(
+                    block,
+                    function,
+                    &self.referencing,
+                    trigger_table,
+                    schema,
+                )?;
+                normalized_trigger.condition =
+                    merge_conditions(normalized_trigger.condition.take(), lowered.condition);
+                per_row_body = Some(lowered.body);
+            }
+        }
 
         // The sql-traits trigger machinery resolves the table by its declared
         // spelling, so the traits-facing trigger carries the registry name
@@ -776,7 +808,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             events,
             table_name: normalized_source_table_name,
             referenced_table_name,
-            referencing,
+            referencing: _,
             trigger_object,
             period_before_table,
             condition,
@@ -941,6 +973,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
                         && updates
                         && matches!(period, Some(TriggerPeriod::Before)))
                     .then(|| super::reentry::record_table(&source_table_name)),
+                    per_row_body: per_row_body.as_ref(),
                 },
                 (&normalized_source_table_name, source_table),
                 maintenance_refusal.as_ref().and_then(Option::as_ref),
@@ -982,8 +1015,12 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
                     events: part_events,
                     table_name: redirected_table_name.clone(),
                     referenced_table_name: referenced_table_name.clone(),
-                    referencing: referencing.clone(),
-                    trigger_object,
+                    referencing: Vec::new(),
+                    trigger_object: if per_row {
+                        Some(TriggerObjectKind::ForEach(TriggerObject::Row))
+                    } else {
+                        trigger_object
+                    },
                     period_before_table,
                     statements_as,
                     condition,
@@ -1050,13 +1087,7 @@ pub(crate) fn is_plain_row_trigger(
 ) -> Result<bool, crate::errors::Error> {
     if trigger.is_constraint
         || !matches!(trigger.period, Some(TriggerPeriod::Before | TriggerPeriod::After))
-        || !matches!(
-            trigger.trigger_object,
-            Some(
-                TriggerObjectKind::For(TriggerObject::Row)
-                    | TriggerObjectKind::ForEach(TriggerObject::Row)
-            )
-        )
+        || !super::transition_rows::runs_per_row(trigger)
     {
         return Ok(false);
     }

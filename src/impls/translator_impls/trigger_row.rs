@@ -32,14 +32,14 @@ use crate::{
 
 /// Which of a row trigger's two rows a name reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PseudoRow {
+pub(crate) enum PseudoRow {
     New,
     Old,
 }
 
 impl PseudoRow {
     /// The row `name` reads, under PostgreSQL's folding of an identifier.
-    fn named(name: &Ident) -> Option<Self> {
+    pub(crate) fn named(name: &Ident) -> Option<Self> {
         let reads = |row: &str| {
             if name.quote_style.is_some() {
                 name.value == row
@@ -56,7 +56,7 @@ impl PseudoRow {
         }
     }
 
-    const fn keyword(self) -> &'static str {
+    pub(crate) const fn keyword(self) -> &'static str {
         match self {
             Self::New => "NEW",
             Self::Old => "OLD",

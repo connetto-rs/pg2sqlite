@@ -351,6 +351,7 @@ mod test_set_returning_helper_rows;
 mod test_sqlite_keyword_identifiers;
 mod test_sqlitegis_types;
 mod test_sqlparser_ast_compatibility;
+mod test_statement_audit_triggers;
 mod test_statement_filtering;
 mod test_statement_param_conversion;
 mod test_statistical_aggregates;

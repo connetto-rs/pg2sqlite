@@ -195,3 +195,6 @@ mod parity_owner_run_calls;
 
 #[path = "gauntlet/parity_self_referencing_keys.rs"]
 mod parity_self_referencing_keys;
+
+#[path = "gauntlet/parity_statement_audit_triggers.rs"]
+mod parity_statement_audit_triggers;
