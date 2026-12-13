@@ -31,7 +31,7 @@ sqlparser = "0.64"
 # libsqlite3 version, which could otherwise mask or shift dialect
 # behaviour between developers.
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
-libsqlite3-sys = { version = "0.40", features = ["bundled"] }
+libsqlite3-sys = { version = "0.41", features = ["bundled"] }
 
 [profile.release]
 debug = 1
@@ -71,3 +71,5 @@ bench = false
 [patch.crates-io]
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
+# Released diesel caps `libsqlite3-sys` below the 0.41 this crate bundles.
+diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-0-41" }

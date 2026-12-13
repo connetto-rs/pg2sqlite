@@ -5,6 +5,7 @@ pub mod deployment;
 pub mod emitted_corpus;
 pub mod jsonb_functions;
 pub mod postgres;
+pub mod raising;
 pub mod raw_query;
 pub mod replay;
 pub mod rls;

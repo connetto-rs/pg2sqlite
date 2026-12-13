@@ -2,7 +2,7 @@
 //! SQLite refuses to prepare is listed, and nothing SQLite prepares.
 //!
 //! SQLite refuses to expand a `WITH` query in a program already holding
-//! `SQLITE_LIMIT_EXPR_DEPTH` table cursors. A helper PostgreSQL inlines is
+//! `SQLITE_LIMIT_CTES` table cursors. A helper PostgreSQL inlines is
 //! written at each call site as its own copy of the helper's set, so a schema
 //! whose inlined helpers read one another repeatedly loads and then fails on
 //! the first write. A helper PostgreSQL calls is a table-valued function,
@@ -10,7 +10,7 @@
 
 use core::fmt::Write as _;
 
-use diesel::{RunQueryDsl, connection::SimpleConnection};
+use diesel::{ExpressionMethods, RunQueryDsl, connection::SimpleConnection};
 use pg2sqlite::{
     pg2sqlite::Pg2Sqlite,
     prelude::{Error, HelperFunction, Pg2SqliteOptions, Script},
@@ -170,6 +170,7 @@ fn sweep(
         let translated = helpers::translate_script(&script(count), &options())
             .unwrap_or_else(|error| panic!("{count} fails to translate: {error}"));
         let mut connection = loaded(None, &translated);
+        limit_cursors(&mut connection);
         let unprepared =
             unprepared_programs(&mut connection, &translated.functions).expect("the schema reads");
         let listed = unprepared.iter().any(|unprepared| lists(unprepared, program));
@@ -209,6 +210,22 @@ fn loaded(held: Option<&Script<String>>, translated: &Script<String>) -> diesel:
     connection
 }
 
+const CURSOR_LIMIT: i32 = 1000;
+
+/// Makes `connection` refuse a `WITH` query in a program holding
+/// `CURSOR_LIMIT` cursors, which the sweeps cross in a few seconds where
+/// SQLite's default needs scripts fifty times larger.
+fn limit_cursors(connection: &mut diesel::SqliteConnection) {
+    // SAFETY: `handle` is the open connection diesel lends for the call, and
+    // `sqlite3_limit` neither closes nor replaces it nor touches its
+    // statements.
+    unsafe {
+        connection.with_raw_connection(|handle| {
+            libsqlite3_sys::sqlite3_limit(handle, libsqlite3_sys::SQLITE_LIMIT_CTES, CURSOR_LIMIT)
+        })
+    };
+}
+
 /// Whether `unprepared` names `program` among the programs it compiles.
 fn lists(unprepared: &UnpreparedProgram, program: &str) -> bool {
     unprepared.programs.iter().any(|name| name == program)
@@ -239,6 +256,68 @@ fn a_view_is_listed_exactly_when_sqlite_refuses_to_read_it() {
     sweep(reaching_view, 1..=8, "SELECT count(*) FROM reached", "reached");
 }
 
+/// A `parent` hiding rows from `app`, `children` tables each holding two keys
+/// into it, and an `AFTER UPDATE` trigger on it whose body reads a `WITH`
+/// query.
+fn referenced_parent(children: usize) -> String {
+    let mut sql = String::from(
+        "CREATE ROLE app;
+CREATE ROLE authenticator LOGIN;
+GRANT app TO authenticator;
+CREATE TABLE parent (id INTEGER PRIMARY KEY, owner TEXT NOT NULL);
+ALTER TABLE parent ENABLE ROW LEVEL SECURITY;
+CREATE POLICY parent_read ON parent FOR SELECT TO app USING (owner = current_user);
+GRANT SELECT ON parent TO app;
+",
+    );
+    for child in 0..children {
+        writeln!(
+            sql,
+            "CREATE TABLE child_{child} (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent (id) ON DELETE CASCADE, other_id INTEGER REFERENCES parent (id) ON DELETE SET NULL);
+REVOKE ALL ON child_{child} FROM PUBLIC;
+GRANT SELECT, INSERT, UPDATE, DELETE ON child_{child} TO app;"
+        )
+        .expect("writing to a string");
+    }
+    sql.push_str(
+        "CREATE TABLE audit (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+GRANT SELECT, INSERT ON audit TO app;
+CREATE FUNCTION parent_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (n) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT count(*) FROM c; RETURN NULL; END $$;
+CREATE TRIGGER zz_parent_touch AFTER UPDATE ON parent FOR EACH ROW EXECUTE FUNCTION parent_touch();
+",
+    );
+    sql
+}
+
+diesel::table! {
+    parent_rls (id) {
+        id -> Integer,
+        owner -> Text,
+    }
+}
+
+/// The merged `AFTER UPDATE` trigger of a table 560 keys reference passes
+/// 1000 cursors before it expands the `WITH` query of its last member.
+#[test]
+fn a_merged_slot_trigger_past_a_thousand_cursors_prepares() {
+    let deployment =
+        Deployment::new("authenticator", ["app"], core::iter::empty()).expect("a valid deployment");
+    let options = Pg2SqliteOptions::default()
+        .with_rls_audit_table_name("rls_audit")
+        .with_deployment(deployment)
+        .with_acting_role("app");
+    let translated = helpers::translate_script(&referenced_parent(280), &options)
+        .unwrap_or_else(|error| panic!("the schema fails to translate: {error}"));
+    let mut connection = loaded(None, &translated);
+    let unprepared =
+        unprepared_programs(&mut connection, &translated.functions).expect("the schema reads");
+    assert!(unprepared.is_empty(), "{unprepared:?}");
+    diesel::update(parent_rls::table)
+        .set(parent_rls::owner.eq(parent_rls::owner))
+        .execute(&mut connection)
+        .expect("the update prepares and runs");
+}
+
 /// Views `v0` to `v<levels>` over `t`, `v0` reading a `WITH` query and each
 /// next one reading the previous one twice, so SQLite expands `2^levels`
 /// copies of it.
@@ -262,6 +341,7 @@ CREATE VIEW v0 AS WITH c (x) AS (SELECT x FROM t) SELECT x FROM c;
 #[test]
 fn every_refused_program_is_listed_with_the_write_compiling_it() {
     let mut connection = helpers::establish_connection();
+    limit_cursors(&mut connection);
     connection
         .batch_execute(&format!(
             "{}CREATE TABLE a (x);
@@ -316,7 +396,7 @@ CREATE TRIGGER deep_updated INSTEAD OF UPDATE ON deep BEGIN SELECT 1; END;
     for unprepared in &unprepared {
         let shown = unprepared.to_string();
         assert!(
-            shown.contains(&unprepared.statement) && shown.contains("nested too deep"),
+            shown.contains(&unprepared.statement) && shown.contains("too many CTEs"),
             "the statement is shown with SQLite's own refusal: {shown}"
         );
     }
