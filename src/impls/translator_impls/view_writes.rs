@@ -372,7 +372,7 @@ impl Checked<'_> {
                 let held = if core::ptr::eq(role, acting) {
                     RoleTable::acting(table, schema, options)?
                 } else {
-                    RoleTable::of(table, Some(role), schema)?
+                    RoleTable::kept(table, role, schema, options)?
                 };
                 (!needs.held_by(
                     |column| held.inserts(column),

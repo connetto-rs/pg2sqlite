@@ -53,7 +53,7 @@ use crate::{
         query_builder::{make_query, make_simple_select},
         translator_impls::rls::resolve_trigger_table_name,
     },
-    prelude::Pg2SqliteOptions,
+    options::TranslationContext,
 };
 
 /// Information about a vector column in a table.
@@ -292,7 +292,7 @@ fn create_vec0_triggers(
 pub fn generate_vec0_statements(
     create_table: &CreateTable,
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let vector_cols = extract_vector_columns(create_table, schema);
@@ -404,7 +404,7 @@ mod tests {
     };
 
     use super::{find_pk_column, generate_vec0_statements};
-    use crate::prelude::Pg2SqliteOptions;
+    use crate::{options::TranslationContext, prelude::Pg2SqliteOptions};
 
     fn parse_statements(sql: &str) -> Vec<Statement> {
         Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("sql should parse")
@@ -445,8 +445,13 @@ mod tests {
         let create_table = parse_create_table(sql);
         let options = Pg2SqliteOptions::default();
 
-        let statements = generate_vec0_statements(&create_table, &schema, &options, &mut |_| {})
-            .expect("should succeed");
+        let statements = generate_vec0_statements(
+            &create_table,
+            &schema,
+            &TranslationContext::new(&options),
+            &mut |_| {},
+        )
+        .expect("should succeed");
         assert!(
             statements.is_empty(),
             "a dimensionless vector column emits no vec0 statement, got {statements:?}"
@@ -465,8 +470,13 @@ mod tests {
         .expect("schema should build");
         let options = Pg2SqliteOptions::default();
 
-        let err = generate_vec0_statements(&create_table, &schema, &options, &mut |_| {})
-            .expect_err("missing table should error");
+        let err = generate_vec0_statements(
+            &create_table,
+            &schema,
+            &TranslationContext::new(&options),
+            &mut |_| {},
+        )
+        .expect_err("missing table should error");
         assert!(err.to_string().contains("not found in schema"));
     }
 
@@ -478,8 +488,13 @@ mod tests {
         let create_table = parse_create_table(sql);
         let options = Pg2SqliteOptions::default();
 
-        let statements = generate_vec0_statements(&create_table, &schema, &options, &mut |_| {})
-            .expect("quoted identifiers should translate");
+        let statements = generate_vec0_statements(
+            &create_table,
+            &schema,
+            &TranslationContext::new(&options),
+            &mut |_| {},
+        )
+        .expect("quoted identifiers should translate");
         assert!(
             statements.iter().any(|stmt| stmt.to_string().contains("CREATE TRIGGER")),
             "expected vec synchronization triggers"
@@ -494,8 +509,13 @@ mod tests {
         let create_table = parse_create_table(sql);
         let options = Pg2SqliteOptions::default();
 
-        let statements = generate_vec0_statements(&create_table, &schema, &options, &mut |_| {})
-            .expect("should succeed");
+        let statements = generate_vec0_statements(
+            &create_table,
+            &schema,
+            &TranslationContext::new(&options),
+            &mut |_| {},
+        )
+        .expect("should succeed");
         let update_trigger_sql = statements
             .iter()
             .map(ToString::to_string)

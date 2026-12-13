@@ -764,7 +764,7 @@ impl TriggerSlots {
         let mut slots = BTreeSet::new();
         for statement in super::hidden_referenced_rows::triggers_on(None, initial, context)? {
             let Statement::CreateTrigger(part) = statement else { continue };
-            if let Some(slot) = self.record_key(part, initial)? {
+            if let Some(slot) = self.record_key(part, initial, context)? {
                 slots.insert(slot);
             }
         }
@@ -832,8 +832,9 @@ impl TriggerSlots {
         &mut self,
         part: CreateTrigger,
         schema: &ParserDB,
+        context: &TranslationContext<'_>,
     ) -> Result<Option<SlotKey>, Error> {
-        let Some((parent, update, sort)) = key_member(&part.name, schema)? else {
+        let Some((parent, update, sort)) = key_member(&part.name, schema, context)? else {
             return Ok(None);
         };
         let event = if update { Event::Update } else { Event::Delete };
@@ -1040,7 +1041,7 @@ impl TriggerSlots {
             self.delivered.retain(|slot, _| !dropped.contains(&slot.table));
             self.keys.retain(|_, key| !dropped.contains(&key.slot.table));
         }
-        let keyed = self.follow_keys(emitted, schema)?;
+        let keyed = self.follow_keys(emitted, schema, context)?;
         // A merged trigger's name carries its table's.
         if !renamed.is_empty() {
             renamed.extend(keyed);
@@ -1067,7 +1068,7 @@ impl TriggerSlots {
         schema: &ParserDB,
         context: &TranslationContext<'_>,
     ) -> Result<(), Error> {
-        let keyed = self.follow_keys(emitted, schema)?;
+        let keyed = self.follow_keys(emitted, schema, context)?;
         if !keyed.is_empty() {
             emitted.extend(self.rebuild(keyed, None, &mut Vec::new(), schema, context)?);
         }
@@ -1089,6 +1090,7 @@ impl TriggerSlots {
         &mut self,
         emitted: &mut Vec<Statement>,
         schema: &ParserDB,
+        context: &TranslationContext<'_>,
     ) -> Result<BTreeSet<SlotKey>, Error> {
         let mut merged_before = BTreeMap::new();
         let mut followed = Vec::new();
@@ -1097,7 +1099,8 @@ impl TriggerSlots {
                 Statement::CreateTrigger(part)
                     if part.period == Some(TriggerPeriod::After) && is_key_trigger(&part.name) =>
                 {
-                    let Some((parent, update, sort)) = key_member(&part.name, schema)? else {
+                    let Some((parent, update, sort)) = key_member(&part.name, schema, context)?
+                    else {
                         continue;
                     };
                     let event = if update { Event::Update } else { Event::Delete };

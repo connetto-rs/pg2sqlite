@@ -2,6 +2,7 @@
 //! expression of a PL/pgSQL body, names before SQLite, which reads a
 //! double-quoted name no column in scope holds as a string, sees it.
 
+use alloc::rc::Rc;
 use core::{ops::ControlFlow, ptr};
 
 use pg2sqlite_runtime::write_guard::permission_denied;
@@ -896,7 +897,7 @@ fn target<'s>(
 
 /// The acting role's privileges on each table a statement names, read once.
 struct Grants<'s, 'o> {
-    held: Vec<(&'s Table, RoleTable)>,
+    held: Vec<(&'s Table, Rc<RoleTable>)>,
     schema: &'s ParserDB,
     options: &'o TranslationContext<'o>,
 }
@@ -910,7 +911,7 @@ impl<'s> Grants<'s, '_> {
             self.held.push((table, RoleTable::acting(table, self.schema, self.options)?));
             self.held.len() - 1
         };
-        Ok(&self.held[index].1)
+        Ok(&*self.held[index].1)
     }
 }
 

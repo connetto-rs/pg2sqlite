@@ -18,7 +18,7 @@ use alloc::collections::BTreeSet;
 use sql_traits::{structs::ParserDB, traits::DatabaseLike};
 use sqlparser::ast::{CreateTable, ObjectName, ReferentialAction, TriggerEvent, TriggerPeriod};
 
-use super::{Event, Firing, Key, writes_rows, written_by};
+use super::{Event, Firing, Graph, Key, KeyIndex, writes_rows, written_by};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -100,10 +100,6 @@ struct Member {
     key: Option<usize>,
 }
 
-/// A key the schema holds with the table it references and its referenced
-/// columns.
-type Held<'s> = (&'s Key<'s>, &'s CreateTable, Vec<String>);
-
 /// Where the replica runs the part of `key` that `event` of its referenced
 /// table fires, as `schema` holds the key and its siblings.
 ///
@@ -121,21 +117,14 @@ pub(super) fn placement(
     {
         return Ok(Placement::Native);
     }
-    let keys = Key::all(schema)?;
-    let child = folded(&key.table.name);
-    let Some(own) =
-        keys.iter().position(|held| held.name == key.name && folded(&held.table.name) == child)
-    else {
+    let index = KeyIndex::of(schema, options)?;
+    let Some(own) = index.named(&key.table.name, key.name()) else {
         return Ok(Placement::Native);
     };
-    let Some(parent) = keys[own].parent(schema)? else { return Ok(Placement::Native) };
-    let mut held = Vec::with_capacity(keys.len());
-    for key in &keys {
-        if let Some(parent) = key.parent(schema)? {
-            held.push((key, parent, key.referenced_columns(schema)?));
-        }
-    }
-    let members = members(parent, event, &keys, &held, schema, options)?;
+    let graph = index.graph(schema)?;
+    let child = graph.key(own).table;
+    let Some(parent) = graph.key(own).parent(schema)? else { return Ok(Placement::Native) };
+    let members = members(parent, event, &graph, options)?;
     let Some(index) = members.iter().position(|member| member.key == Some(own)) else {
         return Ok(Placement::Native);
     };
@@ -144,9 +133,7 @@ pub(super) fn placement(
         // PostgreSQL checks once the statement wrote every row, a trigger as
         // each row is written, which agree only when the statement removes
         // rows another table references.
-        Role::Check { .. } if event != Event::Delete || core::ptr::eq(parent, keys[own].table) => {
-            false
-        }
+        Role::Check { .. } if event != Event::Delete || core::ptr::eq(parent, child) => false,
         // Run as a trigger, a `RESTRICT` refuses with the SQLSTATE of the
         // server's major.
         Role::Check { restrict: true } if options.get_postgres_major().is_none() => false,
@@ -163,15 +150,14 @@ pub(super) fn placement(
 fn members(
     parent: &CreateTable,
     event: Event,
-    keys: &[Key<'_>],
-    held: &[Held<'_>],
-    schema: &ParserDB,
+    graph: &Graph<'_, '_>,
     options: &TranslationContext<'_>,
 ) -> Result<Vec<Member>, Error> {
+    let schema = graph.schema;
     let mut members = Vec::new();
-    for (position, key) in keys.iter().enumerate() {
-        let Some(referenced) = key.parent(schema)? else { continue };
-        if !core::ptr::eq(referenced, parent) || key.references_withheld(schema, options)? {
+    for &(position, _) in graph.referencing(parent) {
+        let key = graph.key(position);
+        if key.references_withheld(schema, options)? {
             continue;
         }
         let action = match event {
@@ -189,7 +175,7 @@ fn members(
                 )
             }
             written if writes_rows(written) => {
-                (Role::Action, spread(vec![written_by(key, event, written)], held, options))
+                (Role::Action, spread(vec![written_by(&key, event, written)], graph, options))
             }
             _ => continue,
         };
@@ -209,13 +195,7 @@ fn members(
         members.push(Member {
             sort: trigger.folded_name.clone(),
             role: Role::Trigger,
-            touches: trigger_touches(
-                trigger.function.as_ref(),
-                held,
-                schema,
-                options,
-                &mut bodies,
-            )?,
+            touches: trigger_touches(trigger.function.as_ref(), graph, options, &mut bodies)?,
             key: None,
         });
     }
@@ -236,11 +216,11 @@ fn fires_on(trigger: &TableTrigger, event: Event) -> bool {
 /// cannot be read.
 fn trigger_touches(
     function: Option<&ObjectName>,
-    held: &[Held<'_>],
-    schema: &ParserDB,
+    graph: &Graph<'_, '_>,
     options: &TranslationContext<'_>,
     bodies: &mut ReadBodies,
 ) -> Result<Touches, Error> {
+    let schema = graph.schema;
     let Some(function) = function else { return Ok(Touches::Every) };
     let declared = trigger_function(schema, function)?;
     let Some(reach) = body_reach(function, declared, schema, bodies) else {
@@ -252,17 +232,17 @@ fn trigger_touches(
         firings.push(Firing { table, event: Event::Delete, columns: Vec::new() });
         firings.push(Firing { table, event: Event::Update, columns });
     }
-    let Touches::Tables { writes, .. } = spread(firings, held, options) else {
+    let Touches::Tables { writes, .. } = spread(firings, graph, options) else {
         return Ok(Touches::Every);
     };
     Ok(Touches::Tables { reads: reach.relations, writes })
 }
 
 /// The tables the writes `start` stands for reach through the actions of the
-/// keys of `held`, every table once one of them fires a user trigger.
+/// keys of `graph`, every table once one of them fires a user trigger.
 fn spread<'s>(
     start: Vec<Firing<'s>>,
-    held: &[Held<'s>],
+    graph: &Graph<'_, 's>,
     options: &TranslationContext<'_>,
 ) -> Touches {
     let mut seen: Vec<Firing<'s>> = Vec::new();
@@ -276,17 +256,18 @@ fn spread<'s>(
             return Touches::Every;
         }
         tables.insert(folded(&firing.table.name));
-        for (key, parent, referenced) in held {
-            if !firing.acts_on(parent, referenced) {
+        for (position, referenced) in graph.referencing(firing.table) {
+            if !firing.acts_on(firing.table, referenced) {
                 continue;
             }
+            let key = graph.key(*position);
             let action = match firing.event {
                 Event::Delete => key.constraint.on_delete,
                 Event::Update => key.constraint.on_update,
             }
             .unwrap_or(ReferentialAction::NoAction);
             if writes_rows(action) {
-                pending.push(written_by(key, firing.event, action));
+                pending.push(written_by(&key, firing.event, action));
             }
         }
         seen.push(firing);

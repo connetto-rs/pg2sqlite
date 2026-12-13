@@ -60,7 +60,8 @@
 //! would run it out of PostgreSQL's order with the referenced table's other
 //! triggers, as [`firing_order`] decides.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
+use core::cell::OnceCell;
 
 use sql_traits::{
     structs::ParserDB,
@@ -82,6 +83,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        batch_cache::address,
         derived_writes::marked,
         object_name::{
             COLUMN_LOOKUP_CASE, append_suffix, last_ident_value_or_display,
@@ -98,6 +100,7 @@ use crate::{
             off_replica::OffReplica,
             overlay,
             rls::{delivery_condition_expr, hiding_policies},
+            trigger_slots::folded,
             withheld::Withheld,
         },
     },
@@ -169,7 +172,7 @@ fn guards_writes(
         return Ok(true);
     }
     Ok(match session_variable::acting_role(schema, options)? {
-        Some(role) => !RoleTable::of(table, Some(role), schema)?.writes_everything(),
+        Some(role) => !RoleTable::kept(table, role, schema, options)?.writes_everything(),
         None => false,
     })
 }
@@ -281,7 +284,7 @@ pub(crate) fn receives_key_actions(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    for key in Key::of(table, schema)? {
+    for key in Key::of(table, schema, options)? {
         if acts_past_guards(table, key.constraint, schema, options)? {
             return Ok(true);
         }
@@ -318,7 +321,7 @@ pub(crate) fn sqlite_actions(
         })
         && resolve_translation_table(schema, &key.foreign_table)?
             .is_some_and(|parent| core::ptr::eq(parent, child));
-    let ordered = match Key::declaring(child, key, columns, schema)? {
+    let ordered = match Key::declaring(child, key, columns, schema, options)? {
         Some(held) => held.ordered(schema, options)?,
         None => [false; 2],
     };
@@ -379,21 +382,16 @@ pub(crate) fn is_key_trigger(name: &ObjectName) -> bool {
 pub(crate) fn key_member(
     name: &ObjectName,
     schema: &ParserDB,
+    options: &TranslationContext<'_>,
 ) -> Result<Option<(ObjectName, bool, String)>, Error> {
-    let name = last_ident_value_or_display(name);
-    for (position, key) in Key::all(schema)?.iter().enumerate() {
-        let names = key.names(None);
-        for event in [Event::Delete, Event::Update] {
-            if names.trigger(event).eq_ignore_ascii_case(&name) {
-                return Ok(Some((
-                    key.constraint.foreign_table.clone(),
-                    event == Event::Update,
-                    firing_order::key_sort(position),
-                )));
-            }
-        }
-    }
-    Ok(None)
+    let index = KeyIndex::of(schema, options)?;
+    let name = last_ident_value_or_display(name).to_ascii_lowercase();
+    let Some(&(position, update)) = index.triggers.get(&name) else { return Ok(None) };
+    Ok(Some((
+        index.key(schema, position).constraint.foreign_table.clone(),
+        update,
+        firing_order::key_sort(position),
+    )))
 }
 
 /// How many foreign keys `alter_table` adds.
@@ -457,50 +455,130 @@ struct Key<'s> {
     held: &'s ForeignKey,
     /// The key as the table declares it.
     constraint: &'s ForeignKeyConstraint,
+    kept: Rc<KeptKey>,
+}
+
+/// What a foreign key resolves to in the schema at `schema`, each part
+/// worked out once it is first read.
+pub(crate) struct KeptKey {
     /// The name PostgreSQL gives the key, which names every key it holds.
     name: String,
+    schema: usize,
+    /// The position of the referenced table among the schema's tables, or
+    /// `None` when the key references no table.
+    parent: OnceCell<Option<usize>>,
+    /// The referenced columns, the primary key of the referenced table when
+    /// the key names none.
+    referenced: OnceCell<Rc<[String]>>,
 }
 
 impl<'s> Key<'s> {
-    /// Every key `table` holds in `schema`, in the order they were declared.
-    fn of(table: &'s CreateTable, schema: &'s ParserDB) -> Result<Vec<Self>, Error> {
+    /// Every key `table` holds in `schema`, in the order they were declared,
+    /// as `schema` resolves them anew.
+    fn read(table: &'s CreateTable, schema: &'s ParserDB) -> Result<Vec<Self>, Error> {
         let mut keys = Vec::new();
         for held in table.foreign_keys(schema)? {
             let name = held.constraint_name(schema)?.map(Cow::into_owned).unwrap_or_default();
-            keys.push(Self { table, held, constraint: held.attribute(), name });
+            let kept = Rc::new(KeptKey {
+                name,
+                schema: address(schema),
+                parent: OnceCell::new(),
+                referenced: OnceCell::new(),
+            });
+            keys.push(Self { table, held, constraint: held.attribute(), kept });
         }
         Ok(keys)
+    }
+
+    /// Every key `table` holds in `schema`, in the order they were declared,
+    /// kept for the batch `options` translates when it holds `schema`.
+    fn of(
+        table: &'s CreateTable,
+        schema: &'s ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Vec<Self>, Error> {
+        let at = (address(schema), address(table));
+        let cache = options.batch_cache();
+        let kept = cache.borrow().keys.of(at.0, at.1).cloned();
+        let Some(kept) = kept else {
+            let keys = Self::read(table, schema)?;
+            let mut cache = cache.borrow_mut();
+            if cache.holds(at.0) {
+                cache.keys.keep(at.0, at.1, keys.iter().map(|key| Rc::clone(&key.kept)).collect());
+            }
+            return Ok(keys);
+        };
+        Ok(table
+            .foreign_keys(schema)?
+            .zip(kept.iter())
+            .map(|(held, kept)| {
+                Self { table, held, constraint: held.attribute(), kept: Rc::clone(kept) }
+            })
+            .collect())
     }
 
     /// Every key the table `name` names holds in `schema`, none when it holds
     /// no such table.
-    fn of_named(name: &ObjectName, schema: &'s ParserDB) -> Result<Vec<Self>, Error> {
+    fn of_named(
+        name: &ObjectName,
+        schema: &'s ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Vec<Self>, Error> {
         let table = resolve_translation_table(schema, name)?;
-        Ok(table.map(|table| Self::of(table, schema)).transpose()?.unwrap_or_default())
+        Ok(table.map(|table| Self::of(table, schema, options)).transpose()?.unwrap_or_default())
     }
 
     /// Every key `schema` holds.
-    fn all(schema: &'s ParserDB) -> Result<Vec<Self>, Error> {
+    fn all(schema: &'s ParserDB, options: &TranslationContext<'_>) -> Result<Vec<Self>, Error> {
         let mut keys = Vec::new();
         for table in schema.tables() {
-            keys.extend(Self::of(table, schema)?);
+            keys.extend(Self::of(table, schema, options)?);
         }
         Ok(keys)
     }
 
+    /// The name PostgreSQL gives the key.
+    fn name(&self) -> &str {
+        &self.kept.name
+    }
+
     /// The table the key references, as `schema` holds it.
     fn parent(&self, schema: &'s ParserDB) -> Result<Option<&'s CreateTable>, Error> {
-        resolve_translation_table(schema, &self.constraint.foreign_table)
+        let origin = address(schema) == self.kept.schema;
+        if let Some(position) = self.kept.parent.get().filter(|_| origin) {
+            return Ok(position.and_then(|position| schema.table_by_id(position)));
+        }
+        let parent = resolve_translation_table(schema, &self.constraint.foreign_table)?;
+        let position = match parent {
+            Some(parent) => {
+                schema.table_id(parent).filter(|position| {
+                    schema.table_by_id(*position).is_some_and(|table| core::ptr::eq(table, parent))
+                })
+            }
+            None => None,
+        };
+        if origin && (parent.is_none() || position.is_some()) {
+            let _ = self.kept.parent.set(position);
+        }
+        Ok(parent)
     }
 
     /// The referenced columns, the primary key of the referenced table when
     /// the key names none.
-    fn referenced_columns(&self, schema: &ParserDB) -> Result<Vec<String>, Error> {
-        Ok(self
+    fn referenced_columns(&self, schema: &ParserDB) -> Result<Rc<[String]>, Error> {
+        let origin = address(schema) == self.kept.schema;
+        if let Some(referenced) = self.kept.referenced.get().filter(|_| origin) {
+            return Ok(Rc::clone(referenced));
+        }
+        let referenced: Rc<[String]> = self
             .held
             .referenced_columns(schema)?
             .map(|column| column.column_name().to_owned())
-            .collect())
+            .collect();
+        if origin {
+            let _ = self.kept.referenced.set(Rc::clone(&referenced));
+        }
+        Ok(referenced)
     }
 
     /// Each event of the referenced table, with the action the key takes on
@@ -536,7 +614,7 @@ impl<'s> Key<'s> {
     fn names(&self, rename: Option<Rename<'_>>) -> Names {
         let child = last_ident_value_or_display(&renamed(&self.table.name, rename));
         let parent = last_ident_value_or_display(&renamed(&self.constraint.foreign_table, rename));
-        let base = format!("{child}_{}{MARKER}", self.name);
+        let base = format!("{child}_{}{MARKER}", self.name());
         Names { child, parent, base }
     }
 
@@ -578,8 +656,9 @@ impl<'s> Key<'s> {
         key: &ForeignKeyConstraint,
         columns: &[Ident],
         schema: &'s ParserDB,
+        options: &TranslationContext<'_>,
     ) -> Result<Option<Self>, Error> {
-        for held in Self::of(child, schema)? {
+        for held in Self::of(child, schema, options)? {
             if held.constraint == key {
                 return Ok(Some(held));
             }
@@ -653,6 +732,132 @@ impl<'s> Key<'s> {
             || (writes_referencing_rows(self.constraint)
                 && runs_as_triggers(&self.table.name, self.constraint, schema, options)?)
             || self.ordered(schema, options)?.contains(&true))
+    }
+}
+
+/// Where each foreign key a schema holds sits among the keys [`Key::all`]
+/// gives, worked out once for the schema.
+pub(crate) struct KeyIndex {
+    /// Each key, by the position of its table among the schema's tables and
+    /// its position among the table's keys.
+    keys: Vec<(usize, usize, Rc<KeptKey>)>,
+    /// The first key by its table's folded name and its own name.
+    named: BTreeMap<(String, String), usize>,
+    /// The first key a trigger, by its lowercased name, keeps the referenced
+    /// side of, and whether the trigger fires on update.
+    triggers: BTreeMap<String, (usize, bool)>,
+    /// The keys referencing each table, by the table's address, each with its
+    /// referenced columns.
+    referencing: OnceCell<Referencing>,
+}
+
+/// The keys referencing each table, by the table's address, each by its
+/// position in a [`KeyIndex`] and with its referenced columns.
+type Referencing = BTreeMap<usize, Vec<(usize, Rc<[String]>)>>;
+
+impl KeyIndex {
+    /// The index of the keys `schema` holds, kept for the batch `options`
+    /// translates when it holds `schema`.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Key::of`] does.
+    fn of(schema: &ParserDB, options: &TranslationContext<'_>) -> Result<Rc<Self>, Error> {
+        let at = address(schema);
+        let cache = options.batch_cache();
+        if let Some(kept) = cache.borrow().key_indexes.of(at) {
+            return Ok(Rc::clone(kept));
+        }
+        let mut index = Self {
+            keys: Vec::new(),
+            named: BTreeMap::new(),
+            triggers: BTreeMap::new(),
+            referencing: OnceCell::new(),
+        };
+        for (table_position, table) in schema.tables().enumerate() {
+            for (key_position, key) in Key::of(table, schema, options)?.into_iter().enumerate() {
+                let position = index.keys.len();
+                let names = key.names(None);
+                for event in [Event::Delete, Event::Update] {
+                    index
+                        .triggers
+                        .entry(names.trigger(event).to_ascii_lowercase())
+                        .or_insert((position, event == Event::Update));
+                }
+                index.named.entry((folded(&table.name), key.name().to_owned())).or_insert(position);
+                index.keys.push((table_position, key_position, key.kept));
+            }
+        }
+        let index = Rc::new(index);
+        let mut cache = cache.borrow_mut();
+        if cache.holds(at) {
+            cache.key_indexes.keep(at, Rc::clone(&index));
+        }
+        Ok(index)
+    }
+
+    /// The key at `position`, of `schema`, which the index was built from.
+    fn key<'s>(&self, schema: &'s ParserDB, position: usize) -> Key<'s> {
+        Self::held(schema, &self.keys[position])
+    }
+
+    /// The key `entry` places in `schema`, which the index was built from.
+    fn held<'s>(schema: &'s ParserDB, (table, key, kept): &(usize, usize, Rc<KeptKey>)) -> Key<'s> {
+        let table = schema.table_by_id(*table).expect("the index was built from this schema");
+        let held = table
+            .foreign_keys(schema)
+            .ok()
+            .and_then(|mut keys| keys.nth(*key))
+            .expect("the index was built from the table's keys");
+        Key { table, held, constraint: held.attribute(), kept: Rc::clone(kept) }
+    }
+
+    /// The position of the key `name` the table `table` names declares.
+    fn named(&self, table: &ObjectName, name: &str) -> Option<usize> {
+        self.named.get(&(folded(table), name.to_owned())).copied()
+    }
+
+    /// The keys of `schema`, which the index was built from, with the keys
+    /// referencing each table.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a key's referenced table or columns do not resolve.
+    fn graph<'i, 's>(&'i self, schema: &'s ParserDB) -> Result<Graph<'i, 's>, Error> {
+        let referencing = if let Some(referencing) = self.referencing.get() {
+            referencing
+        } else {
+            let mut referencing = Referencing::new();
+            for (position, entry) in self.keys.iter().enumerate() {
+                let key = Self::held(schema, entry);
+                if let Some(parent) = key.parent(schema)? {
+                    let referenced = key.referenced_columns(schema)?;
+                    referencing.entry(address(parent)).or_default().push((position, referenced));
+                }
+            }
+            self.referencing.get_or_init(|| referencing)
+        };
+        Ok(Graph { index: self, schema, referencing })
+    }
+}
+
+/// The keys of a schema with the keys referencing each table.
+struct Graph<'i, 's> {
+    index: &'i KeyIndex,
+    schema: &'s ParserDB,
+    referencing: &'i Referencing,
+}
+
+impl<'s> Graph<'_, 's> {
+    /// The key at `position`.
+    fn key(&self, position: usize) -> Key<'s> {
+        self.index.key(self.schema, position)
+    }
+
+    /// The keys referencing `table`, in the order [`Key::all`] gives them,
+    /// each by its position and with its referenced columns.
+    fn referencing(&self, table: &CreateTable) -> &[(usize, Rc<[String]>)] {
+        self.referencing.get(&address(table)).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -736,7 +941,7 @@ pub(crate) fn declared(
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let written = options.written_schema().unwrap_or(schema);
-    let keys = Key::of_named(table, written)?;
+    let keys = Key::of_named(table, written, options)?;
     let skipped = added.map_or(0, |added| keys.len().saturating_sub(added));
     let mut statements = Vec::new();
     for key in &keys[skipped..] {
@@ -777,7 +982,7 @@ fn referenced_side(
     let names = key.names(rename);
     if let Some((_, policies)) = hidden {
         emit(TranslationWarning::HiddenReferencedRows {
-            name: key.name.clone(),
+            name: key.name().to_owned(),
             table: names.child.clone(),
             referenced: names.parent.clone(),
             policies,
@@ -866,7 +1071,7 @@ fn refusal_message(
              table \"{}\"",
             message_prefix(sqlstate),
             names.parent,
-            key.name,
+            key.name(),
             names.child,
         )
     };
@@ -880,7 +1085,7 @@ fn refusal_message(
                  which refuses its writes as the server does, and PostgreSQL 18 refuses them as \
                  restrict_violation (23001) where earlier majors refuse them as \
                  foreign_key_violation (23503). Name the server's major with with_postgres_major.",
-                key.name,
+                key.name(),
                 names.child,
                 event.keyword(),
             )))
@@ -914,15 +1119,8 @@ fn refuse_cycle(
     options: &TranslationContext<'_>,
 ) -> Result<(), Error> {
     let Some(parent) = key.parent(schema)? else { return Ok(()) };
-    let mut keys = Vec::new();
-    for held in Key::all(schema)? {
-        if OffReplica::of(&held.constraint.foreign_table, schema, options)?.is_some() {
-            continue;
-        }
-        let Some(held_parent) = held.parent(schema)? else { continue };
-        let referenced = held.referenced_columns(schema)?;
-        keys.push((held, held_parent, referenced));
-    }
+    let index = KeyIndex::of(schema, options)?;
+    let graph = index.graph(schema)?;
     let own = |held: &Key<'_>| core::ptr::eq(held.constraint, key.constraint);
     let references_itself = core::ptr::eq(parent, key.table);
     let referenced = key.referenced_columns(schema)?;
@@ -930,7 +1128,7 @@ fn refuse_cycle(
         if !writes_rows(action) {
             continue;
         }
-        let start = Firing { table: parent, event, columns: referenced.clone() };
+        let start = Firing { table: parent, event, columns: referenced.to_vec() };
         let first = written_by(key, event, action);
         let exempt = (references_itself && action == ReferentialAction::Cascade).then_some(event);
         let mut path = vec![
@@ -939,7 +1137,8 @@ fn refuse_cycle(
         ];
         let mut seen = Vec::new();
         let returns = exempt.is_none() && first.fires(&start);
-        if returns || reaches(&first, &start, &keys, &own, exempt, &mut seen, &mut path) {
+        let walk = Walk { graph: &graph, own: &own, exempt, options };
+        if returns || walk.reaches(&first, &start, &mut seen, &mut path)? {
             let child = last_ident_value_or_display(&key.table.name);
             let (reason, remedy) = if options.get_server_derived_write_function().is_some() {
                 ("writes rows the server derives, which the replica marks as it writes them", None)
@@ -963,7 +1162,7 @@ fn refuse_cycle(
                  triggers, and its ON {} action leads back to its own trigger through {}. SQLite \
                  fires a trigger once in a chain, so the replica cannot carry the actions through \
                  as PostgreSQL does. Break the cycle of actions writing rows{remedy}.",
-                key.name,
+                key.name(),
                 event.keyword(),
                 path.join(" -> "),
             )));
@@ -999,44 +1198,63 @@ impl Firing<'_> {
     }
 }
 
-/// Whether the rows the actions of `keys` write from `from` lead back to
-/// `target`, recording the tables passed in `path`.
-///
-/// The key `own` names is skipped on the `exempt` event, which its trigger
-/// carries through every descendant at once.
-fn reaches<'s>(
-    from: &Firing<'s>,
-    target: &Firing<'s>,
-    keys: &[(Key<'s>, &'s CreateTable, Vec<String>)],
-    own: &dyn Fn(&Key<'_>) -> bool,
+/// A walk over the actions writing rows of the keys of `graph` whose
+/// referenced table the replica holds. The key `own` names is skipped on the
+/// `exempt` event, which its trigger carries through every descendant at
+/// once.
+struct Walk<'w, 's, 'o> {
+    graph: &'w Graph<'w, 's>,
+    own: &'w dyn Fn(&Key<'_>) -> bool,
     exempt: Option<Event>,
-    seen: &mut Vec<Firing<'s>>,
-    path: &mut Vec<String>,
-) -> bool {
-    if seen.contains(from) {
-        return false;
+    options: &'w TranslationContext<'o>,
+}
+
+impl<'s> Walk<'_, 's, '_> {
+    /// Whether the rows the actions write from `from` lead back to `target`,
+    /// recording the tables passed in `path`.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`OffReplica::of`] does.
+    fn reaches(
+        &self,
+        from: &Firing<'s>,
+        target: &Firing<'s>,
+        seen: &mut Vec<Firing<'s>>,
+        path: &mut Vec<String>,
+    ) -> Result<bool, Error> {
+        if seen.contains(from) {
+            return Ok(false);
+        }
+        seen.push(from.clone());
+        for (position, referenced) in self.graph.referencing(from.table) {
+            if !from.acts_on(from.table, referenced) {
+                continue;
+            }
+            let held = self.graph.key(*position);
+            if (self.exempt == Some(from.event) && (self.own)(&held))
+                || OffReplica::of(&held.constraint.foreign_table, self.graph.schema, self.options)?
+                    .is_some()
+            {
+                continue;
+            }
+            let action = match from.event {
+                Event::Delete => held.constraint.on_delete,
+                Event::Update => held.constraint.on_update,
+            }
+            .unwrap_or(ReferentialAction::NoAction);
+            if !writes_rows(action) {
+                continue;
+            }
+            let next = written_by(&held, from.event, action);
+            path.push(last_ident_value_or_display(&next.table.name));
+            if next.fires(target) || self.reaches(&next, target, seen, path)? {
+                return Ok(true);
+            }
+            path.pop();
+        }
+        Ok(false)
     }
-    seen.push(from.clone());
-    for (held, parent, referenced) in keys {
-        if !from.acts_on(parent, referenced) || (exempt == Some(from.event) && own(held)) {
-            continue;
-        }
-        let action = match from.event {
-            Event::Delete => held.constraint.on_delete,
-            Event::Update => held.constraint.on_update,
-        }
-        .unwrap_or(ReferentialAction::NoAction);
-        if !writes_rows(action) {
-            continue;
-        }
-        let next = written_by(held, from.event, action);
-        path.push(last_ident_value_or_display(&next.table.name));
-        if next.fires(target) || reaches(&next, target, keys, own, exempt, seen, path) {
-            return true;
-        }
-        path.pop();
-    }
-    false
 }
 
 /// The deferred checks the keys of `table`, as `schema` holds it, queue for
@@ -1051,7 +1269,7 @@ pub(crate) fn deferred_checks(
     options: &TranslationContext<'_>,
 ) -> Result<Vec<DeferredTrigger>, Error> {
     let mut checks = Vec::new();
-    for key in Key::of(table, schema)? {
+    for key in Key::of(table, schema, options)? {
         let events = key.queued_events();
         if events.is_empty()
             || hidden_rows(&key.constraint.foreign_table, schema, options)?.is_none()
@@ -1081,7 +1299,7 @@ pub(crate) fn dropped(
     options: &TranslationContext<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let mut drops = Vec::new();
-    for key in Key::of_named(table, written)? {
+    for key in Key::of_named(table, written, options)? {
         let reads_dropped = |dropped: &[Ident]| {
             key.constraint
                 .columns
@@ -1122,7 +1340,7 @@ pub(crate) fn moved(
 ) -> Result<(Vec<Statement>, Vec<Statement>), Error> {
     let written = options.written_schema().unwrap_or(schema);
     let (mut drops, mut creates) = (Vec::new(), Vec::new());
-    for key in Key::of_named(rename.from, written)? {
+    for key in Key::of_named(rename.from, written, options)? {
         if !key.keeps_triggers(schema, options)? {
             continue;
         }
@@ -1147,7 +1365,7 @@ pub(crate) fn triggers_on(
     options: &TranslationContext<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let mut triggers = Vec::new();
-    for key in Key::all(schema)? {
+    for key in Key::all(schema, options)? {
         for statement in referenced_side(&key, schema, schema, options, None, &mut |_| {})? {
             let Statement::CreateTrigger(trigger) = &statement else { continue };
             let table = last_ident_value_or_display(&trigger.table_name).to_ascii_lowercase();

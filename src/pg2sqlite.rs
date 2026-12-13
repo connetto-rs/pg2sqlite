@@ -2814,7 +2814,7 @@ impl Pg2Sqlite {
             }
 
             let logical = table.table_name().to_string();
-            let physical = resolve_trigger_table_name(&logical, table, schema, options)?;
+            let physical = resolve_trigger_table_name(&logical, table, schema, context)?;
             let wrapper = if table.has_row_level_security(schema)? {
                 WrapperKind::RlsView
             } else {
@@ -2846,7 +2846,7 @@ impl Pg2Sqlite {
             let (overlay, shared_write) =
                 if crate::impls::translator_impls::overlay::is_overlaid(table, options) {
                     let rows =
-                        crate::impls::translator_impls::overlay::rows_name(table, schema, options)?;
+                        crate::impls::translator_impls::overlay::rows_name(table, schema, context)?;
                     (
                         Some(crate::impls::translator_impls::overlay::overlay_name(&rows)),
                         Some(crate::impls::translator_impls::overlay::shared_write_name(&rows)),

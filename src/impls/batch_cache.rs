@@ -17,9 +17,13 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         derived_writes::Chains,
+        privileges::RoleTable,
         translator_impls::{
             HelperQueries,
-            hidden_referenced_rows::body_statement_keys::{BoundKeys, Captures},
+            hidden_referenced_rows::{
+                KeptKey, KeyIndex,
+                body_statement_keys::{BoundKeys, Captures},
+            },
             trigger_slots::TableKey,
         },
     },
@@ -46,6 +50,12 @@ pub(crate) struct BatchCache {
     pub(crate) returned_values: ReturnedValues,
     /// What each trigger function does, read through the helpers it calls.
     pub(crate) chains: Chains,
+    /// What each role holds on each table.
+    pub(crate) role_tables: RoleTables,
+    /// The foreign keys each table declares.
+    pub(crate) keys: KeptKeys,
+    /// Where each schema's foreign keys sit among them.
+    pub(crate) key_indexes: KeyIndexes,
 }
 
 impl BatchCache {
@@ -73,6 +83,9 @@ impl BatchCache {
         RoleIndependent {
             returned_values: core::mem::take(&mut self.returned_values),
             chains: core::mem::take(&mut self.chains),
+            role_tables: core::mem::take(&mut self.role_tables),
+            keys: core::mem::take(&mut self.keys),
+            key_indexes: core::mem::take(&mut self.key_indexes),
         }
     }
 
@@ -81,6 +94,9 @@ impl BatchCache {
     pub(crate) fn adopt(&mut self, kept: RoleIndependent) {
         self.returned_values = kept.returned_values;
         self.chains = kept.chains;
+        self.role_tables = kept.role_tables;
+        self.keys = kept.keys;
+        self.key_indexes = kept.key_indexes;
     }
 }
 
@@ -89,6 +105,61 @@ impl BatchCache {
 pub(crate) struct RoleIndependent {
     returned_values: ReturnedValues,
     chains: Chains,
+    role_tables: RoleTables,
+    keys: KeptKeys,
+    key_indexes: KeyIndexes,
+}
+
+/// What each role holds on each table, by the addresses of the schema, the
+/// table and the role.
+#[derive(Default, Clone)]
+pub(crate) struct RoleTables(BTreeMap<(usize, usize, usize), Rc<RoleTable>>);
+
+impl RoleTables {
+    /// What is kept for the role at `role` on the table at `table` against
+    /// `schema`.
+    pub(crate) fn of(&self, schema: usize, table: usize, role: usize) -> Option<&Rc<RoleTable>> {
+        self.0.get(&(schema, table, role))
+    }
+
+    /// Keeps `held` for the role at `role` on the table at `table` against
+    /// `schema`.
+    pub(crate) fn keep(&mut self, schema: usize, table: usize, role: usize, held: Rc<RoleTable>) {
+        self.0.insert((schema, table, role), held);
+    }
+}
+
+/// The foreign keys each table declares, in declaration order, by the
+/// addresses of the schema and the table.
+#[derive(Default, Clone)]
+pub(crate) struct KeptKeys(BTreeMap<(usize, usize), Rc<[Rc<KeptKey>]>>);
+
+impl KeptKeys {
+    /// What is kept for the table at `table` against `schema`.
+    pub(crate) fn of(&self, schema: usize, table: usize) -> Option<&Rc<[Rc<KeptKey>]>> {
+        self.0.get(&(schema, table))
+    }
+
+    /// Keeps `keys` for the table at `table` against `schema`.
+    pub(crate) fn keep(&mut self, schema: usize, table: usize, keys: Rc<[Rc<KeptKey>]>) {
+        self.0.insert((schema, table), keys);
+    }
+}
+
+/// Where each schema's foreign keys sit among them, by the schema's address.
+#[derive(Default, Clone)]
+pub(crate) struct KeyIndexes(BTreeMap<usize, Rc<KeyIndex>>);
+
+impl KeyIndexes {
+    /// What is kept against `schema`.
+    pub(crate) fn of(&self, schema: usize) -> Option<&Rc<KeyIndex>> {
+        self.0.get(&schema)
+    }
+
+    /// Keeps `index` against `schema`.
+    pub(crate) fn keep(&mut self, schema: usize, index: Rc<KeyIndex>) {
+        self.0.insert(schema, index);
+    }
 }
 
 /// Whether each table receives foreign key actions past its guards, by the

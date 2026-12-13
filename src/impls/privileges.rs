@@ -12,6 +12,8 @@
 mod needs;
 pub(crate) mod statement_refusals;
 
+use alloc::rc::Rc;
+
 pub(crate) use needs::{Checked, unheld_table};
 use sql_traits::{
     structs::ParserDB,
@@ -24,10 +26,11 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        batch_cache::address,
         object_name::{append_suffix, resolve_translation_table, sqlite_unqualified_object_name},
         session_variable,
     },
-    options::{Pg2SqliteOptions, TranslationContext},
+    options::TranslationContext,
 };
 
 /// The privileges the acting role holds on one column.
@@ -113,6 +116,31 @@ impl RoleTable {
         Ok(Self { columns, delete: held.delete, truncate: held.truncate, undrawn })
     }
 
+    /// [`Self::of`] for `role`, kept for the batch `options` translates when
+    /// it holds `schema`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a lookup failure.
+    pub(crate) fn kept<'db>(
+        table: &'db CreateTable,
+        role: &'db <ParserDB as DatabaseLike>::Role,
+        schema: &'db ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Rc<Self>, Error> {
+        let at = (address(schema), address(table), address(role));
+        let cache = options.batch_cache();
+        if let Some(kept) = cache.borrow().role_tables.of(at.0, at.1, at.2) {
+            return Ok(Rc::clone(kept));
+        }
+        let held = Rc::new(Self::of(table, Some(role), schema)?);
+        let mut cache = cache.borrow_mut();
+        if cache.holds(at.0) {
+            cache.role_tables.keep(at.0, at.1, at.2, Rc::clone(&held));
+        }
+        Ok(held)
+    }
+
     /// What `role` holds on `table` of `schema`, an epoch's schema of the
     /// batch `options` translates. A table `role` reads only in a later epoch
     /// holds every column read and none written until then, the shape of a
@@ -126,18 +154,21 @@ impl RoleTable {
         role: Option<&'db <ParserDB as DatabaseLike>::Role>,
         schema: &'db ParserDB,
         options: &TranslationContext<'_>,
-    ) -> Result<Self, Error> {
-        let mut held = Self::of(table, role, schema)?;
-        if role.is_some() && !held.reads_any() && options.is_pending_table(schema, &table.name) {
-            for column in &mut held.columns {
-                column.select = true;
-                column.insert = false;
-                column.update = false;
-            }
-            held.delete = false;
-            held.truncate = false;
+    ) -> Result<Rc<Self>, Error> {
+        let Some(role) = role else { return Ok(Rc::new(Self::of(table, None, schema)?)) };
+        let held = Self::kept(table, role, schema, options)?;
+        if held.reads_any() || !options.is_pending_table(schema, &table.name) {
+            return Ok(held);
         }
-        Ok(held)
+        let mut held = Rc::unwrap_or_clone(held);
+        for column in &mut held.columns {
+            column.select = true;
+            column.insert = false;
+            column.update = false;
+        }
+        held.delete = false;
+        held.truncate = false;
+        Ok(Rc::new(held))
     }
 
     /// What the acting role `options` names holds on `table`, as
@@ -151,7 +182,7 @@ impl RoleTable {
         table: &CreateTable,
         schema: &ParserDB,
         options: &TranslationContext<'_>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Rc<Self>, Error> {
         Self::in_batch(table, session_variable::acting_role(schema, options)?, schema, options)
     }
 
@@ -266,13 +297,13 @@ impl RoleTable {
 pub(crate) fn has_backing_table(
     table: &CreateTable,
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
     if table.has_row_level_security(schema)? {
         return Ok(true);
     }
     match session_variable::acting_role(schema, options)? {
-        Some(role) => Ok(RoleTable::of(table, Some(role), schema)?.needs_view()),
+        Some(role) => Ok(RoleTable::kept(table, role, schema, options)?.needs_view()),
         None => Ok(false),
     }
 }
@@ -286,7 +317,7 @@ pub(crate) fn has_backing_table(
 pub(crate) fn names_table_with_backing(
     schema: &ParserDB,
     name: &ObjectName,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
     match resolve_translation_table(schema, name)? {
         Some(table) => has_backing_table(table, schema, options),
@@ -304,7 +335,7 @@ pub(crate) fn names_table_with_backing(
 pub(crate) fn sqlite_referenced_table(
     schema: &ParserDB,
     name: &ObjectName,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<ObjectName, Error> {
     let referenced = sqlite_unqualified_object_name(name);
     if names_table_with_backing(schema, name, options)? {

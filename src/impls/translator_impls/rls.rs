@@ -65,7 +65,7 @@ use crate::{
         },
         translator_impls::{column::declared_default, reentry::MaintainedEvent},
     },
-    options::Pg2SqliteOptions,
+    options::{Pg2SqliteOptions, TranslationContext},
     traits::translator::TranslatorWithContext,
 };
 
@@ -803,7 +803,7 @@ fn build_write_guard(
 pub(crate) fn table_has_backing(
     table_name: &str,
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
     match schema.table_by_target(TargetName::new(table_name, false), IdentifierCase::AsWritten)? {
         Some(table) => has_backing_table(table, schema, options),
@@ -826,7 +826,7 @@ pub(crate) fn resolve_trigger_table_name(
     base_name: &str,
     table: &CreateTable,
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<String, Error> {
     let rows = if has_backing_table(table, schema, options)? {
         let suffix = options.get_rls_table_suffix();
