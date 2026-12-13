@@ -29,8 +29,8 @@ use crate::{
         shared_helpers::debug_variant_name,
         translator_impls::rls::{ensure_usable_rls_table_suffix, resolve_trigger_table_name},
     },
-    options::ParameterSink,
-    prelude::{Pg2SqliteOptions, ReverseTranslator},
+    options::{ParameterSink, TranslationContext},
+    prelude::ReverseTranslator,
     reversed::ReversedStatement,
 };
 
@@ -60,7 +60,7 @@ struct RlsTableNames<'a> {
 }
 
 impl<'a> RlsTableNames<'a> {
-    fn new(schema: &ParserDB, options: &'a Pg2SqliteOptions) -> Result<Self, Error> {
+    fn new(schema: &ParserDB, options: &'a TranslationContext<'_>) -> Result<Self, Error> {
         ensure_usable_rls_table_suffix(options)?;
         let suffix = options.get_rls_table_suffix();
 

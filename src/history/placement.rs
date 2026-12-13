@@ -186,7 +186,7 @@ pub(crate) fn place<'r>(
         .map(|(source, translated)| (source, translated.as_slice()))
         .chain(sources.iter().zip(emitted.iter().map(Vec::as_slice)))
         .collect();
-    let (homes, logical_storage) = layout(&units, schema, options)?;
+    let (homes, logical_storage) = layout(&units, schema, &TranslationContext::new(options))?;
     drop(units);
     let mut trigger_homes = Homes::new();
     // An earlier trigger keeps the home its object's translation gave it, so
@@ -227,7 +227,7 @@ pub(crate) fn place<'r>(
 fn layout(
     units: &[(&Statement, &[Statement])],
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<(Homes, Homes), Error> {
     let storage = match options.get_attached_tables() {
         Some(attached) => attached_storage(units, attached, schema, options)?,
@@ -337,7 +337,7 @@ fn rebuilt_earlier<'r>(
         if done.contains(&name) {
             continue;
         }
-        let source = earlier_creation(earlier, &name, options)?;
+        let source = earlier_creation(earlier, &name, &context)?;
         done.insert(name);
         let Some(source) = source else { continue };
         let translated = source.translate_with_warnings(earlier, &context, &mut |_| {})?;
@@ -544,7 +544,7 @@ fn add_reached_names(statement: &Statement, names: &mut Vec<String>) {
 fn earlier_creation(
     earlier: &ParserDB,
     name: &str,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<Option<Statement>, Error> {
     if let Some(table) = earlier
         .tables()
@@ -614,7 +614,7 @@ fn attached_storage(
     units: &[(&Statement, &[Statement])],
     attached: &AttachedTables,
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<BTreeSet<String>, Error> {
     let name = attached.schema();
     if name.is_empty() || name.eq_ignore_ascii_case("main") || name.eq_ignore_ascii_case("temp") {

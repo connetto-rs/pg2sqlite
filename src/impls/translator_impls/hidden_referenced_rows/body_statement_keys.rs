@@ -177,8 +177,11 @@ impl BoundKeys {
     ///
     /// Fails when the schema cannot resolve a foreign key.
     pub(crate) fn of(schema: &ParserDB) -> Result<Self, Error> {
-        Key::all(schema)?
-            .into_iter()
+        let mut keys = Vec::new();
+        for table in schema.tables() {
+            keys.extend(Key::read(table, schema)?);
+        }
+        keys.into_iter()
             .map(|key| {
                 let parent = key.parent(schema)?;
                 Ok(BoundKey {
@@ -191,12 +194,12 @@ impl BoundKeys {
                         schema,
                         &key.constraint.foreign_table,
                     )?,
-                    referenced_columns: key.referenced_columns(schema)?,
+                    referenced_columns: key.referenced_columns(schema)?.to_vec(),
                     identity: identity(key.table, schema)?,
                     parent: parent.map(|parent| parent.name.clone()),
                     parent_identity: parent.map_or(Ok(None), |parent| identity(parent, schema))?,
                     constraint: key.constraint.clone(),
-                    name: key.name,
+                    name: key.name().to_owned(),
                 })
             })
             .collect::<Result<_, Error>>()
@@ -274,7 +277,7 @@ impl Capture {
             position,
             referenced_table: parent.name.clone(),
             temporary: key.table.temporary,
-            name: key.name.clone(),
+            name: key.name().to_owned(),
             names,
             on_delete,
             on_update,
@@ -689,7 +692,7 @@ impl Captures {
         };
         let mut captures = Vec::new();
         for table in written.tables() {
-            for (position, key) in Key::of(table, written)?.iter().enumerate() {
+            for (position, key) in Key::of(table, written, options)?.iter().enumerate() {
                 captures.extend(Capture::of(
                     (key, position),
                     written,
@@ -769,7 +772,7 @@ pub(crate) fn declared(
     let written = options.body_key_schema().unwrap_or(schema);
     let Some(declared) = resolve_translation_table(written, table)? else { return Ok(Vec::new()) };
     let skipped = match added {
-        Some(added) => Key::of(declared, written)?.len().saturating_sub(added),
+        Some(added) => Key::of(declared, written, options)?.len().saturating_sub(added),
         None => 0,
     };
     let mut statements = Vec::new();
@@ -821,7 +824,7 @@ pub(crate) fn dropped(
     let captures = Captures::of(schema, options)?;
     let written = options.body_key_schema().unwrap_or(schema);
     let Some(declared) = resolve_translation_table(written, table)? else { return Ok(Vec::new()) };
-    let keys = Key::of(declared, written)?;
+    let keys = Key::of(declared, written, options)?;
     let mut statements = Vec::new();
     for capture in captures.of_table(declared) {
         if columns.is_some_and(|columns| {
@@ -853,7 +856,7 @@ pub(crate) fn moved(
     let options = options.declaring();
     let observed = observed(schema, &options, false)?;
     let written = options.body_key_schema().unwrap_or(schema);
-    for (position, key) in Key::of_named(rename.from, written)?.iter().enumerate() {
+    for (position, key) in Key::of_named(rename.from, written, &options)?.iter().enumerate() {
         let at = (key, position);
         let mut no_key = |table: &ObjectName| no_sqlite_key(table, schema, &options);
         let Some(held) =

@@ -173,7 +173,7 @@ pub(crate) fn record_overlaid_tables<'t>(
 pub(crate) fn rows_name(
     table: &CreateTable,
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<String, Error> {
     let name = table.table_name();
     Ok(if has_backing_table(table, schema, options)? {
@@ -197,7 +197,7 @@ pub(crate) fn storage_name(rows: &str) -> String {
 pub(crate) fn storage_suffix(
     table: &CreateTable,
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<String, Error> {
     let backing = if has_backing_table(table, schema, options)? {
         options.get_rls_table_suffix()
@@ -867,7 +867,7 @@ impl OverlayMirrors {
         &mut self,
         emitted: &mut Vec<Statement>,
         schema: &ParserDB,
-        options: &Pg2SqliteOptions,
+        options: &TranslationContext<'_>,
     ) -> Result<(), Error> {
         let configured = options.get_attached_tables().is_some()
             && options.get_server_derived_write_function().is_some();
@@ -959,7 +959,7 @@ fn folded(name: &ObjectName) -> String {
 /// Every overlaid table of `schema`, by its folded storage name.
 fn mirrored_tables(
     schema: &ParserDB,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_>,
 ) -> Result<BTreeMap<String, Mirrored>, Error> {
     let mut tables = BTreeMap::new();
     for table in schema.tables() {

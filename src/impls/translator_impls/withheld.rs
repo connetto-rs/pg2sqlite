@@ -97,7 +97,8 @@ impl Withheld {
         {
             return Ok(Self(Vec::new()));
         }
-        Self::of(table, schema, &RoleTable::acting(table, schema, options)?)
+        let grants = RoleTable::acting(table, schema, options)?;
+        Self::of(table, schema, &grants)
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
