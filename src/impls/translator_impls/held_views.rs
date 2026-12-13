@@ -70,9 +70,12 @@ pub(crate) fn hold_forward_views(
 ) -> Result<Vec<bool>, Error> {
     let suffix = backing_suffix.to_ascii_lowercase();
     let creations = creations(translated);
+    let altering = altering_units(translated);
+    let declarations = declarations(sources);
     let own_lengths: Vec<usize> = translated.iter().map(Vec::len).collect();
     let mut live = Live::seeded(initial_schema, &suffix)?;
     let mut moved = vec![false; translated.len()];
+    let mut naming = None;
     // Holding a view writes into later units, so each unit is reached by index.
     for index in 0..sources.len() {
         for statement in &translated[index] {
@@ -100,17 +103,18 @@ pub(crate) fn hold_forward_views(
             let relations: Vec<Vec<String>> = window.iter().map(relation_names).collect();
             let epoch = &translated[..epoch_end(shape)];
             let created = live.columns.get(&backing_key).cloned().unwrap_or_default();
-            let changes = column_changes(epoch, index, &backing_key, &created);
-            let foreign =
-                foreign_changes(epoch, index, window, &relations, &live, &view_key, &suffix);
+            let later = |name: &str, now: &_| column_changes(epoch, &altering, index, name, now);
+            let changes = later(&backing_key, &created);
+            let foreign = foreign_changes(later, window, &relations, &live, &view_key, &suffix);
             let forward = relations.iter().filter_map(|names| created_later(names)).max();
             let Some(ready) =
                 forward.into_iter().chain(changes.units.last().copied()).chain(foreign.last).max()
             else {
                 continue;
             };
-            let declared = declaration(&sources[..=index], initial_schema, &view_key)
+            let declared = declaration(&declarations, index, initial_schema, &view_key)
                 .expect("a generated view stands for a declared table");
+            let naming = naming.get_or_insert_with(|| NamingUnits::of(translated));
             let mut emitted = core::mem::take(&mut translated[index]);
             let tail = emitted.split_off(end);
             let window = emitted.split_off(start);
@@ -132,7 +136,7 @@ pub(crate) fn hold_forward_views(
             }
             let names_view = |statement: &Statement| relation_names(statement).contains(&view_key);
             let stand_in = kept.iter().chain(&tail).any(names_view)
-                || translated[index + 1..=ready].iter().flatten().any(names_view);
+                || naming.names_between(&view_key, index, ready);
             if stand_in {
                 let at = view_position.unwrap_or(kept.len());
                 kept.splice(at..at, pass_through(shape, shape, declared)?);
@@ -140,19 +144,25 @@ pub(crate) fn hold_forward_views(
                 // leaves before each change and comes back as the change leaves
                 // the table.
                 for &unit in &changes.units {
-                    translated[unit].insert(0, ast_builder::drop_view(view.clone(), false));
+                    let drop = ast_builder::drop_view(view.clone(), false);
+                    naming.join(unit, core::slice::from_ref(&drop));
+                    translated[unit].insert(0, drop);
                     if unit != ready {
                         let rebuilt = pass_through(shape, unit, declared)?;
+                        naming.join(unit, &rebuilt);
                         translated[unit].extend(rebuilt);
                     }
                 }
                 if changes.units.last() != Some(&ready) {
-                    translated[ready].push(ast_builder::drop_view(view, false));
+                    let drop = ast_builder::drop_view(view, false);
+                    naming.join(ready, core::slice::from_ref(&drop));
+                    translated[ready].push(drop);
                 }
             }
             emitted.extend(kept);
             emitted.extend(tail);
             translated[index] = emitted;
+            naming.join(ready, &held);
             translated[ready].extend(held);
             moved[index] = true;
             moved[ready] = true;
@@ -162,6 +172,35 @@ pub(crate) fn hold_forward_views(
         }
     }
     Ok(moved)
+}
+
+/// The units naming each relation, as [`relation_names`] reads the names of
+/// their statements, kept in step as statements join a unit. A unit whose
+/// statements move out stays recorded under what they named, since a query
+/// only asks about the units after the one moving them.
+struct NamingUnits(BTreeMap<String, BTreeSet<usize>>);
+
+impl NamingUnits {
+    /// The units of `translated` naming each relation.
+    fn of(translated: &[Vec<Statement>]) -> Self {
+        let mut naming = Self(BTreeMap::new());
+        for (unit, statements) in translated.iter().enumerate() {
+            naming.join(unit, statements);
+        }
+        naming
+    }
+
+    /// Whether a unit after `after` and up to `through` names `relation`.
+    fn names_between(&self, relation: &str, after: usize, through: usize) -> bool {
+        self.0.get(relation).is_some_and(|units| units.range(after + 1..=through).next().is_some())
+    }
+
+    /// Records that `statements` join unit `unit`.
+    fn join(&mut self, unit: usize, statements: &[Statement]) {
+        for name in statements.iter().flat_map(relation_names) {
+            self.0.entry(name).or_default().insert(unit);
+        }
+    }
 }
 
 /// Each generated view `emitted` creates, a view whose backing table, named
@@ -191,25 +230,56 @@ fn generated_views(
     views.iter().zip(ends).map(|((start, view), end)| ((*view).clone(), *start, end)).collect()
 }
 
+/// Each `CREATE TABLE` of `sources`, by the name SQLite files the table
+/// under, with its position, in source order.
+fn declarations(sources: &[Statement]) -> BTreeMap<String, Vec<(usize, &CreateTable)>> {
+    let mut declarations: BTreeMap<String, Vec<(usize, &CreateTable)>> = BTreeMap::new();
+    for (position, source) in sources.iter().enumerate() {
+        if let Statement::CreateTable(create) = source {
+            declarations.entry(key(&create.name)).or_default().push((position, create));
+        }
+    }
+    declarations
+}
+
 /// The declaration of the table SQLite files under `table`, the last of
-/// `sources` creating it or else the one `initial_schema` holds.
+/// `declarations` creating it at or before `index` or else the one
+/// `initial_schema` holds.
 fn declaration<'a>(
-    sources: &'a [Statement],
+    declarations: &BTreeMap<String, Vec<(usize, &'a CreateTable)>>,
+    index: usize,
     initial_schema: Option<&'a ParserDB>,
     table: &str,
 ) -> Option<&'a CreateTable> {
-    let declared = |create: &&CreateTable| key(&create.name) == table;
-    sources
-        .iter()
-        .rev()
-        .filter_map(|source| {
-            match source {
-                Statement::CreateTable(create) => Some(create),
-                _ => None,
-            }
+    declarations
+        .get(table)
+        .and_then(|declared| {
+            declared[..declared.partition_point(|(position, _)| *position <= index)].last()
         })
-        .find(declared)
-        .or_else(|| initial_schema?.tables().find(declared))
+        .map(|(_, create)| *create)
+        .or_else(|| initial_schema?.tables().find(|create| key(&create.name) == table))
+}
+
+/// The units of `translated` holding a statement that drops a table or alters
+/// one, by the name SQLite files the table under, in order.
+fn altering_units(translated: &[Vec<Statement>]) -> BTreeMap<String, Vec<usize>> {
+    let mut altering: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (unit, statements) in translated.iter().enumerate() {
+        for statement in statements {
+            let names: &[ObjectName] = match statement {
+                Statement::Drop { object_type: ObjectType::Table, names, .. } => names,
+                Statement::AlterTable(alter) => core::slice::from_ref(&alter.name),
+                _ => continue,
+            };
+            for name in names {
+                let units = altering.entry(key(name)).or_default();
+                if units.last() != Some(&unit) {
+                    units.push(unit);
+                }
+            }
+        }
+    }
+    altering
 }
 
 /// Whether `statement` creates an object of the schema.
@@ -247,18 +317,22 @@ struct ColumnChanges {
 /// run, up to the end of `translated` or the unit dropping the backing table,
 /// where the columns end as the generated view holds them. A unit changing
 /// them leaves the backing table or finds it with columns other than those,
-/// so the view disagrees with it there.
+/// so the view disagrees with it there. `altering` names the units that can
+/// change a table, as [`altering_units`] finds them.
 fn column_changes(
     translated: &[Vec<Statement>],
+    altering: &BTreeMap<String, Vec<usize>>,
     index: usize,
     backing_key: &str,
     created: &BTreeSet<String>,
 ) -> ColumnChanges {
     let mut columns = created.clone();
     let mut units = Vec::new();
-    'units: for (unit, statements) in translated.iter().enumerate().skip(index + 1) {
+    let candidates = altering.get(backing_key).map_or(&[][..], Vec::as_slice);
+    let first = candidates.partition_point(|unit| *unit <= index);
+    'units: for &unit in candidates[first..].iter().take_while(|unit| **unit < translated.len()) {
         let before = columns.clone();
-        for statement in statements {
+        for statement in &translated[unit] {
             match statement {
                 Statement::Drop { object_type: ObjectType::Table, names, .. }
                     if names.iter().any(|name| key(name) == backing_key) =>
@@ -288,14 +362,13 @@ struct ForeignChanges {
 }
 
 /// The columns that the relations `window` reads, other than `table` and its
-/// backing table, gain after unit `index` up to the end of `epoch`, in the
-/// relation or in its backing table named with `suffix`, counting only the
-/// relations whose gained columns `window` reads. `relations` holds the
-/// relations each statement of `window` names, and `live` what the script
-/// holds after unit `index`.
+/// backing table, gain later, in the relation or in its backing table named
+/// with `suffix`, counting only the relations whose gained columns `window`
+/// reads. `later` finds the later changes to a stored relation from the
+/// columns it holds now, `relations` holds the relations each statement of
+/// `window` names, and `live` what the script holds now.
 fn foreign_changes(
-    epoch: &[Vec<Statement>],
-    index: usize,
+    later: impl Fn(&str, &BTreeSet<String>) -> ColumnChanges,
     window: &[Statement],
     relations: &[Vec<String>],
     live: &Live,
@@ -312,7 +385,7 @@ fn foreign_changes(
     let mut foreign = ForeignChanges { last: None, read: BTreeSet::new() };
     for stored in others.into_iter().flat_map(|name| [name.to_owned(), format!("{name}{suffix}")]) {
         let current = live.columns.get(&stored).cloned().unwrap_or_default();
-        let changes = column_changes(epoch, index, &stored, &current);
+        let changes = later(&stored, &current);
         if !changes.read.is_empty()
             && window.iter().any(|statement| reads(statement, &changes.read))
         {
@@ -477,4 +550,60 @@ fn belongs_to_view(statement: &Statement, view: &str) -> bool {
 /// The name SQLite files `name` under.
 fn key(name: &ObjectName) -> String {
     last_ident_value_or_display(name).to_ascii_lowercase()
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use sqlparser::{ast::Statement, dialect::SQLiteDialect, parser::Parser};
+
+    use super::hold_forward_views;
+
+    fn parsed(sql: &str) -> Vec<Statement> {
+        Parser::parse_sql(&SQLiteDialect {}, sql).expect("the statements parse")
+    }
+
+    /// The time `hold_forward_views` takes on `tables` tables under row-level
+    /// security, each holding its generated view until a column the batch
+    /// adds to its backing table after every table is created.
+    fn holding_time(tables: usize) -> Duration {
+        let mut sources = Vec::new();
+        let mut translated = Vec::new();
+        for index in 0..tables {
+            sources.extend(parsed(&format!("CREATE TABLE t_{index} (id INTEGER, owner TEXT)")));
+            translated.push(parsed(&format!(
+                "CREATE TABLE t_{index}_rls (id INTEGER, owner TEXT); \
+                 CREATE VIEW t_{index} AS SELECT id, owner FROM t_{index}_rls"
+            )));
+        }
+        for index in 0..tables {
+            sources.extend(parsed(&format!("ALTER TABLE t_{index} ADD COLUMN note TEXT")));
+            translated.push(parsed(&format!("ALTER TABLE t_{index}_rls ADD COLUMN note TEXT")));
+        }
+        let units = translated.len();
+        let start = Instant::now();
+        let moved = hold_forward_views(
+            &sources,
+            &mut translated,
+            None,
+            "_rls",
+            |_| units,
+            |index| index,
+            |_, _, _| Ok(Vec::new()),
+        )
+        .expect("the views are held");
+        let elapsed = start.elapsed();
+        assert!(moved[..tables].iter().all(|moved| *moved), "every view waits for its column");
+        elapsed
+    }
+
+    #[test]
+    fn holding_views_takes_time_about_linear_in_the_tables() {
+        let small = (0..5).map(|_| holding_time(500)).min().unwrap();
+        let large = (0..5).map(|_| holding_time(2000)).min().unwrap();
+        let ratio = large.as_secs_f64() / small.as_secs_f64();
+        eprintln!("500 tables {small:?}, 2000 tables {large:?}, ratio {ratio:.1}");
+        assert!(ratio < 10.0, "four times the tables took {ratio:.1} times as long");
+    }
 }
