@@ -81,8 +81,8 @@ fn diesel_compound_queries_preserve_pagination_and_bind_identity() {
         .reverse_sql(&translated, &schema, &Pg2SqliteOptions::default())
         .unwrap()
         .into_iter()
-        .find_map(|statement| {
-            match statement {
+        .find_map(|reversed| {
+            match reversed.statement {
                 Statement::Query(query) => Some(query.to_string()),
                 _ => None,
             }

@@ -270,6 +270,7 @@ mod test_reverse_limit_comma;
 mod test_reverse_numeric_unscale;
 mod test_reverse_or_replace;
 mod test_reverse_output_is_valid_postgres;
+mod test_reverse_parameter_types;
 mod test_reverse_placeholders;
 mod test_reverse_query;
 mod test_reverse_reserved_idents;

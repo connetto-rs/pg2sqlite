@@ -14,7 +14,7 @@ use sqlparser_expr_eval::syntax::unnest;
 use super::{
     function::reverse_translate_function,
     helpers::{Reverse, unscale_integer_literal},
-    storage_shape::retype_against_peer,
+    storage_shape::{bind_placeholder, retype_against_peer},
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -297,6 +297,10 @@ fn reverse_pseudo_expression_name(
 /// A storage wrapper carries no column of its own, so the type it has to match
 /// is the one on the other side: `u = unhex(...)` reverses against the `uuid`
 /// column `u`, and `json_array(...) = xs` against the array column `xs`.
+///
+/// A placeholder takes the other side's type only in a comparison, since an
+/// arithmetic operand such as the factor in `balance * ?` is no value of that
+/// column.
 fn retype_binary_operands(
     reversed: Expr,
     left: &Expr,
@@ -307,10 +311,26 @@ fn retype_binary_operands(
     let Expr::BinaryOp { left: reversed_left, op, right: reversed_right } = reversed else {
         return Ok(reversed);
     };
-    Ok(Expr::BinaryOp {
-        left: Box::new(retype_against_peer(*reversed_left, right, schema, options)?),
+    let compares = matches!(
         op,
-        right: Box::new(retype_against_peer(*reversed_right, left, schema, options)?),
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    );
+    let retype = |value: Expr, peer: &Expr| {
+        if compares || bind_placeholder(&value).is_none() {
+            retype_against_peer(value, peer, schema, options)
+        } else {
+            Ok(value)
+        }
+    };
+    Ok(Expr::BinaryOp {
+        left: Box::new(retype(*reversed_left, right)?),
+        op,
+        right: Box::new(retype(*reversed_right, left)?),
     })
 }
 

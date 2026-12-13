@@ -30,6 +30,7 @@ pub mod parity;
 pub mod pg2sqlite;
 #[cfg(feature = "diesel")]
 pub mod programs;
+pub mod reversed;
 pub mod script;
 pub mod sqlstate;
 pub mod traits;
@@ -49,6 +50,7 @@ pub mod prelude {
         },
         options::{AttachedTables, Pg2SqliteOptions, TranslationContext},
         pg2sqlite::Pg2Sqlite,
+        reversed::{ParameterType, ReversedStatement},
         script::{FreshFiles, HelperFunction, Script},
         sqlstate::{PostgresError, SqlState, postgres_error},
         traits::{

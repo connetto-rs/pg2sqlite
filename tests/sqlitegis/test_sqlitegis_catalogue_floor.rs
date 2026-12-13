@@ -55,7 +55,12 @@ fn call(connection: &mut SqliteConnection, source: &str, reverse: bool) {
     let statements = if reverse {
         let translator = Pg2Sqlite::default();
         let schema = translator.build_schema().expect("empty source schema");
-        translator.reverse_sql(source, &schema, &options).expect("reverse native helper")
+        translator
+            .reverse_sql(source, &schema, &options)
+            .expect("reverse native helper")
+            .into_iter()
+            .map(|reversed| reversed.statement)
+            .collect()
     } else {
         Pg2Sqlite::default()
             .sql(source)

@@ -55,6 +55,7 @@ use crate::{
     },
     options::{Declaration, Pg2SqliteOptions, TranslationContext},
     prelude::ReverseTranslator,
+    reversed::ReversedStatement,
     script::{HelperFunction, Script},
     traits::translator::TranslatorWithContext,
 };
@@ -2882,7 +2883,8 @@ impl Pg2Sqlite {
         Ok(TranslationManifest { tables: entries, helpers })
     }
 
-    /// Reverse translates a single SQLite DML statement to PostgreSQL.
+    /// Reverse translates a single SQLite DML statement to PostgreSQL, with
+    /// the type each of its parameters takes.
     ///
     /// Carries the same case-sensitive-matching requirement as
     /// [`Pg2Sqlite::reverse_sql`], which states it in full: the statement must
@@ -2899,24 +2901,28 @@ impl Pg2Sqlite {
     /// # Example
     ///
     /// ```
-    /// # use pg2sqlite::pg2sqlite::Pg2Sqlite;
-    /// # use pg2sqlite::options::Pg2SqliteOptions;
-    /// # use sqlparser::{dialect::SQLiteDialect, parser::Parser};
+    /// # use pg2sqlite::prelude::{ColumnStorage, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+    /// # use sqlparser::{ast::DataType, dialect::SQLiteDialect, parser::Parser};
     /// let translator =
     ///     Pg2Sqlite::default().sql("CREATE TABLE users (id UUID PRIMARY KEY, name TEXT);").unwrap();
     /// let schema = translator.build_schema().unwrap();
-    /// let options = Pg2SqliteOptions::default();
+    /// let options = Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob);
     ///
-    /// let sqlite_stmt =
-    ///     Parser::parse_sql(&SQLiteDialect {}, "SELECT * FROM users").unwrap().pop().unwrap();
-    /// let pg_stmt = translator.reverse_translate(&sqlite_stmt, &schema, &options).unwrap();
+    /// let sqlite_stmt = Parser::parse_sql(&SQLiteDialect {}, "SELECT name FROM users WHERE id = ?")
+    ///     .unwrap()
+    ///     .pop()
+    ///     .unwrap();
+    /// let reversed = translator.reverse_translate(&sqlite_stmt, &schema, &options).unwrap();
+    /// assert_eq!(reversed.statement.to_string(), "SELECT name FROM users WHERE id = $1");
+    /// assert_eq!(reversed.parameters[&1].data_type, DataType::Uuid);
+    /// assert_eq!(reversed.parameters[&1].storage, ColumnStorage::UuidBlob);
     /// ```
     pub fn reverse_translate(
         &self,
         sqlite_stmt: &Statement,
         schema: &ParserDB,
         options: &Pg2SqliteOptions,
-    ) -> Result<Statement, crate::errors::Error> {
+    ) -> Result<ReversedStatement, crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
             let context = TranslationContext::new(options);
             sqlite_stmt.reverse_translate(schema, &context)
@@ -3008,7 +3014,7 @@ impl Pg2Sqlite {
         sqlite_sql: &str,
         schema: &ParserDB,
         options: &Pg2SqliteOptions,
-    ) -> Result<Vec<Statement>, crate::errors::Error> {
+    ) -> Result<Vec<ReversedStatement>, crate::errors::Error> {
         let stmts =
             sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, sqlite_sql)
                 .map_err(|source| {

@@ -445,7 +445,15 @@ pub struct TranslationContext<'a> {
     /// What answers the sets of helper calls against the schemas the
     /// translation holds alive.
     helper_sets: Option<&'a dyn HelperSets>,
+    /// Where the statement being reversed collects the type each placeholder
+    /// position fixes, by the placeholder's source location.
+    parameter_sink: Option<&'a ParameterSink>,
 }
+
+/// The types placeholder positions fix, each by the placeholder's source
+/// location.
+pub(crate) type ParameterSink =
+    core::cell::RefCell<Vec<(sqlparser::tokenizer::Location, crate::reversed::ParameterType)>>;
 
 /// A declaration whose expressions a translation reads.
 #[derive(Clone, Copy)]
@@ -515,6 +523,7 @@ struct ContextFields<'a> {
     declaration: Option<Declaration<'a>>,
     inserting_into: Option<&'a str>,
     helper_sets: Option<&'a dyn HelperSets>,
+    parameter_sink: Option<&'a ParameterSink>,
 }
 
 impl<'a> ContextFields<'a> {
@@ -541,6 +550,7 @@ impl<'a> ContextFields<'a> {
             declaration: context.declaration,
             inserting_into: context.inserting_into,
             helper_sets: context.helper_sets,
+            parameter_sink: context.parameter_sink,
         }
     }
 
@@ -575,6 +585,7 @@ impl<'a> ContextFields<'a> {
             declaration: self.declaration,
             inserting_into: self.inserting_into,
             helper_sets: self.helper_sets,
+            parameter_sink: self.parameter_sink,
         }
     }
 }
@@ -608,6 +619,7 @@ impl<'a> TranslationContext<'a> {
             declaration: None,
             inserting_into: None,
             helper_sets: None,
+            parameter_sink: None,
         }
     }
     pub(crate) fn with_complete_schema(options: &'a Pg2SqliteOptions) -> Self {
@@ -626,6 +638,20 @@ impl<'a> TranslationContext<'a> {
     /// translation holds alive, where it has one.
     pub(crate) fn helper_sets(&self) -> Option<&'a dyn HelperSets> {
         self.helper_sets
+    }
+
+    /// The same context collecting placeholder types into `sink`.
+    pub(crate) fn with_parameter_sink<'s>(
+        &'s self,
+        sink: &'s ParameterSink,
+    ) -> TranslationContext<'s> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.parameter_sink = Some(sink);
+        fields.into_context(self.scope, self.outer)
+    }
+
+    pub(crate) fn parameter_sink(&self) -> Option<&'a ParameterSink> {
+        self.parameter_sink
     }
 
     #[cfg(test)]
@@ -654,6 +680,7 @@ impl<'a> TranslationContext<'a> {
             declaration: None,
             inserting_into: None,
             helper_sets: None,
+            parameter_sink: None,
         }
     }
 
@@ -969,6 +996,7 @@ impl<'a> TranslationContext<'a> {
             declaration: None,
             inserting_into: self.inserting_into,
             helper_sets: self.helper_sets,
+            parameter_sink: None,
         })
     }
 

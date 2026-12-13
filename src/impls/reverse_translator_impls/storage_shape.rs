@@ -19,9 +19,12 @@
 //! know.
 
 use sql_traits::structs::ParserDB;
-use sqlparser::ast::{
-    Assignment, AssignmentTarget, CastKind, DataType, Expr, FunctionArguments, Ident, ObjectName,
-    ObjectNamePart, Value, ValueWithSpan,
+use sqlparser::{
+    ast::{
+        Assignment, AssignmentTarget, CastKind, DataType, Expr, FunctionArguments, Ident,
+        ObjectName, ObjectNamePart, Value, ValueWithSpan,
+    },
+    tokenizer::Location,
 };
 
 use super::helpers::unscale_integer_literal;
@@ -31,8 +34,9 @@ use crate::{
     errors::Error,
     impls::{
         object_name::last_ident,
-        shared_helpers::{declared_in_scope, scale_of},
+        shared_helpers::{column_storage, declared_in_scope, scale_of},
     },
+    reversed::ParameterType,
 };
 
 /// The PostgreSQL type `expr` is declared with, when the schema names one.
@@ -108,7 +112,8 @@ pub(crate) fn retype_for_declared(
     }
 }
 
-/// Reads the declared type of `peer` and retypes `value` for it.
+/// Reads the declared type of `peer` and retypes `value` for it, or notes it
+/// as the type a placeholder `value` takes.
 ///
 /// The type is read only for a value whose meaning depends on it, so a
 /// reference the scope cannot answer costs nothing where the answer would
@@ -116,15 +121,20 @@ pub(crate) fn retype_for_declared(
 ///
 /// # Errors
 ///
-/// Propagates the refusal [`retype_for_declared`] makes, and the unresolved
+/// Propagates the refusal [`retype_for_declared`] makes, the unresolved
 /// reference [`declared_data_type`] answers for a value that does depend on
-/// the declaration.
+/// the declaration, and the refusal [`column_storage`] makes for the type a
+/// placeholder takes.
 pub(crate) fn retype_against_peer(
     value: Expr,
     peer: &Expr,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Expr, Error> {
+    if let Some(location) = bind_placeholder(&value) {
+        note_parameter_type(location, peer, schema, options)?;
+        return Ok(value);
+    }
     if !needs_declared_type(&value) {
         return Ok(value);
     }
@@ -132,6 +142,32 @@ pub(crate) fn retype_against_peer(
         Some(declared) => retype_for_declared(value, &declared, options),
         None => Ok(value),
     }
+}
+
+/// The source location of `value` when it is a bind placeholder.
+pub(crate) fn bind_placeholder(value: &Expr) -> Option<Location> {
+    match value {
+        Expr::Value(ValueWithSpan { value: Value::Placeholder(_), span }) => Some(span.start),
+        _ => None,
+    }
+}
+
+/// Notes the declared type of `peer` as the one the placeholder at `location`
+/// takes.
+///
+/// A reference the scope cannot answer notes nothing, leaving the server to
+/// type the parameter.
+fn note_parameter_type(
+    location: Location,
+    peer: &Expr,
+    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_>,
+) -> Result<(), Error> {
+    let Some(sink) = options.parameter_sink() else { return Ok(()) };
+    let Ok(Some(data_type)) = declared_data_type(peer, schema, options) else { return Ok(()) };
+    let storage = column_storage(&data_type, schema, options)?;
+    sink.borrow_mut().push((location, ParameterType { data_type, storage }));
+    Ok(())
 }
 
 /// Undoes the storage shape of `value`, written into the column `column`
