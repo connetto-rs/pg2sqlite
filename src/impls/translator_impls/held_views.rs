@@ -115,7 +115,9 @@ pub(crate) fn hold_forward_views(
             let mut emitted = core::mem::take(&mut translated[index]);
             let tail = emitted.split_off(end);
             let window = emitted.split_off(start);
-            let stale = superseded_triggers(&window, &tail, &translated[index + 1..=ready]);
+            let stale = superseded_triggers(&window, &tail, |trigger| {
+                naming.names_trigger_between(trigger, index, ready)
+            });
             let (mut held, mut kept) = (Vec::new(), Vec::new());
             let mut view_position = None;
             for ((statement, names), stale) in window.into_iter().zip(relations).zip(stale) {
@@ -174,20 +176,19 @@ pub(crate) fn hold_forward_views(
 }
 
 /// Whether a later statement drops or creates again the trigger each of
-/// `window` creates, among the rest of `window`, `tail` and the `later` units,
-/// which then replaces it.
+/// `window` creates, among the rest of `window`, `tail` and the later units
+/// `named_later` says name a trigger, which then replaces it.
 fn superseded_triggers(
     window: &[Statement],
     tail: &[Statement],
-    later: &[Vec<Statement>],
+    named_later: impl Fn(&str) -> bool,
 ) -> Vec<bool> {
-    let mut named: BTreeSet<String> =
-        tail.iter().chain(later.iter().flatten()).filter_map(trigger_name).collect();
+    let mut named: BTreeSet<String> = tail.iter().filter_map(trigger_name).collect();
     let mut superseded = vec![false; window.len()];
     for (position, statement) in window.iter().enumerate().rev() {
         let Some(name) = trigger_name(statement) else { continue };
-        superseded[position] =
-            matches!(statement, Statement::CreateTrigger(_)) && named.contains(&name);
+        superseded[position] = matches!(statement, Statement::CreateTrigger(_))
+            && (named.contains(&name) || named_later(&name));
         named.insert(name);
     }
     superseded
@@ -203,15 +204,19 @@ fn trigger_name(statement: &Statement) -> Option<String> {
 }
 
 /// The units naming each relation, as [`relation_names`] reads the names of
-/// their statements, kept in step as statements join a unit. A unit whose
-/// statements move out stays recorded under what they named, since a query
-/// only asks about the units after the one moving them.
-struct NamingUnits(BTreeMap<String, BTreeSet<usize>>);
+/// their statements, and the units creating or dropping each trigger, kept in
+/// step as statements join a unit. A unit whose statements move out stays
+/// recorded under what they named, since a query only asks about the units
+/// after the one moving them.
+struct NamingUnits {
+    relations: BTreeMap<String, BTreeSet<usize>>,
+    triggers: BTreeMap<String, BTreeSet<usize>>,
+}
 
 impl NamingUnits {
-    /// The units of `translated` naming each relation.
+    /// The units of `translated` naming each relation and each trigger.
     fn of(translated: &[Vec<Statement>]) -> Self {
-        let mut naming = Self(BTreeMap::new());
+        let mut naming = Self { relations: BTreeMap::new(), triggers: BTreeMap::new() };
         for (unit, statements) in translated.iter().enumerate() {
             naming.join(unit, statements);
         }
@@ -220,13 +225,33 @@ impl NamingUnits {
 
     /// Whether a unit after `after` and up to `through` names `relation`.
     fn names_between(&self, relation: &str, after: usize, through: usize) -> bool {
-        self.0.get(relation).is_some_and(|units| units.range(after + 1..=through).next().is_some())
+        Self::between(&self.relations, relation, after, through)
+    }
+
+    /// Whether a unit after `after` and up to `through` creates or drops the
+    /// trigger SQLite files under `trigger`.
+    fn names_trigger_between(&self, trigger: &str, after: usize, through: usize) -> bool {
+        Self::between(&self.triggers, trigger, after, through)
+    }
+
+    /// Whether `units` records a unit after `after` and up to `through` under
+    /// `name`.
+    fn between(
+        units: &BTreeMap<String, BTreeSet<usize>>,
+        name: &str,
+        after: usize,
+        through: usize,
+    ) -> bool {
+        units.get(name).is_some_and(|units| units.range(after + 1..=through).next().is_some())
     }
 
     /// Records that `statements` join unit `unit`.
     fn join(&mut self, unit: usize, statements: &[Statement]) {
         for name in statements.iter().flat_map(relation_names) {
-            self.0.entry(name).or_default().insert(unit);
+            self.relations.entry(name).or_default().insert(unit);
+        }
+        for name in statements.iter().filter_map(trigger_name) {
+            self.triggers.entry(name).or_default().insert(unit);
         }
     }
 }
