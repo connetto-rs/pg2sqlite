@@ -3955,9 +3955,9 @@ fn translate_binary_op(
     // `100.00 || 'x'` answered `10000x`. Two numeric operands are refused,
     // because PostgreSQL has no `numeric || numeric` operator at all.
     if *op == BinaryOperator::StringConcat {
-        let left_scale = scale_of(left, schema, options).filter(|scale| *scale > 0);
-        let right_scale = scale_of(right, schema, options).filter(|scale| *scale > 0);
-        if left_scale.is_some() && right_scale.is_some() {
+        let left_text = crate::impls::shared_helpers::NumericText::of(left, schema, options);
+        let right_text = crate::impls::shared_helpers::NumericText::of(right, schema, options);
+        if left_text.is_some() && right_text.is_some() {
             return Err(crate::errors::Error::forward_refusal(
                 "|| over two NUMERIC values has no PostgreSQL counterpart: the server answers \
                  `operator does not exist: numeric || numeric`, so the replica must not answer \
@@ -3965,23 +3965,24 @@ fn translate_binary_op(
                     .to_string(),
             ));
         }
-        if left_scale.is_some() || right_scale.is_some() {
-            let mut rendered =
-                |side: &Expr, scale: Option<u32>| -> Result<Expr, crate::errors::Error> {
-                    let translated = side.translate_with_warnings(schema, options, emit)?;
-                    let Some(scale) = scale else { return Ok(translated) };
-                    if !crate::impls::replay::is_replayable(&translated, options) {
-                        return Err(crate::impls::replay::reject_duplicated_operand(
-                            "|| over a NUMERIC value",
-                            &translated,
-                        ));
-                    }
-                    Ok(crate::impls::shared_helpers::render_minor_units_as_text(&translated, scale))
-                };
+        if left_text.is_some() || right_text.is_some() {
+            let mut rendered = |side: &Expr,
+                                text: Option<crate::impls::shared_helpers::NumericText>|
+             -> Result<Expr, crate::errors::Error> {
+                let translated = side.translate_with_warnings(schema, options, emit)?;
+                let Some(text) = text else { return Ok(translated) };
+                if !crate::impls::replay::is_replayable(&translated, options) {
+                    return Err(crate::impls::replay::reject_duplicated_operand(
+                        "|| over a NUMERIC value",
+                        &translated,
+                    ));
+                }
+                Ok(text.render(&translated))
+            };
             return Ok(Expr::BinaryOp {
-                left: Box::new(rendered(left, left_scale)?),
+                left: Box::new(rendered(left, left_text)?),
                 op: BinaryOperator::StringConcat,
-                right: Box::new(rendered(right, right_scale)?),
+                right: Box::new(rendered(right, right_text)?),
             });
         }
     }
@@ -4968,11 +4969,12 @@ impl TranslateUnfinished for Expr {
                     }
                     let translated_type =
                         data_type.translate_with_warnings(schema, options, emit)?;
-                    // A NUMERIC column cast to text must render the decimal
-                    // PostgreSQL renders, not the stored
-                    // minor-unit integer.
+                    // A NUMERIC value cast to text must render the decimal
+                    // PostgreSQL renders, not the stored minor-unit integer
+                    // nor SQLite's shortest text of a float.
                     if matches!(translated_type, sqlparser::ast::DataType::Text)
-                        && let Some(scale) = scale_of(expr, schema, options).filter(|s| *s > 0)
+                        && let Some(text) =
+                            crate::impls::shared_helpers::NumericText::of(expr, schema, options)
                     {
                         let translated_expr =
                             expr.translate_with_warnings(schema, options, emit)?;
@@ -4982,10 +4984,7 @@ impl TranslateUnfinished for Expr {
                                 &translated_expr,
                             ));
                         }
-                        return Ok(crate::impls::shared_helpers::render_minor_units_as_text(
-                            &translated_expr,
-                            scale,
-                        ));
+                        return Ok(text.render(&translated_expr));
                     }
                     // A value held as minor units cast to an integer type
                     // is the value rounded, which is what PostgreSQL's
