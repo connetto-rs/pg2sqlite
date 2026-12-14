@@ -72,4 +72,4 @@ bench = false
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 # Released diesel caps `libsqlite3-sys` below the 0.41 this crate bundles.
-diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-0-41" }
+diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
