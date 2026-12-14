@@ -107,6 +107,7 @@ impl TranslatorWithContext for CreateView {
             to: None,
             params: None,
             with_no_schema_binding: false,
+            check_option: None,
         })
     }
 }

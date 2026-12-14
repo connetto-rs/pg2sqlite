@@ -829,5 +829,6 @@ pub(crate) fn creation(view: &View) -> Statement {
         to: None,
         params: None,
         copy_grants: false,
+        check_option: None,
     })
 }
