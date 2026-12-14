@@ -15,13 +15,13 @@
 //!     "CREATE TABLE t (x);
 //!      CREATE VIEW v0 AS WITH c (x) AS (SELECT x FROM t) SELECT x FROM c;",
 //! );
-//! for level in 1..=10 {
+//! for level in 1..=16 {
 //!     let previous = level - 1;
 //!     script.push_str(&format!(
 //!         "CREATE VIEW v{level} AS SELECT x FROM v{previous} UNION ALL SELECT x FROM v{previous};"
 //!     ));
 //! }
-//! script.push_str("CREATE TRIGGER t_deleted AFTER DELETE ON t BEGIN SELECT x FROM v10; END;");
+//! script.push_str("CREATE TRIGGER t_deleted AFTER DELETE ON t BEGIN SELECT x FROM v16; END;");
 //! connection.batch_execute(&script)?;
 //! let helper = HelperFunction {
 //!     name: "missing_rows".to_owned(),
@@ -32,7 +32,7 @@
 //! helper.register(&mut connection)?;
 //! let unprepared = unprepared_programs(&mut connection, &[helper])?;
 //! assert!(unprepared.iter().any(|program| program.programs == ["t_deleted"]));
-//! assert!(unprepared.iter().any(|program| program.programs == ["v10"]));
+//! assert!(unprepared.iter().any(|program| program.programs == ["v16"]));
 //! assert!(unprepared.iter().any(|program| program.programs == ["missing_rows"]));
 //! assert!(unprepared.iter().all(|program| program.programs != ["v1"]));
 //! # Ok::<(), Box<dyn std::error::Error>>(())

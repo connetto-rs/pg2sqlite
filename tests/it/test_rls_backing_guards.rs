@@ -749,7 +749,7 @@ fn innocuous_nondeterministic_exemption_works_with_trusted_schema_off() {
 
 #[test]
 fn null_and_error_exemption_results_abort_writes() {
-    use rusqlite::{Connection, Error, functions::FunctionFlags};
+    use helpers::raising::{Raised, Raising};
 
     let translated = rendered_translation(ZERO_POLICY_SCHEMA, &exemption_opts());
     let mut null_connection = SqliteConnection::establish(":memory:").expect("open");
@@ -770,21 +770,22 @@ fn null_and_error_exemption_results_abort_writes() {
         .is_err()
     );
 
-    let error_conn = Connection::open_in_memory().expect("open");
-    error_conn
-        .create_scalar_function(
+    let mut error_connection = SqliteConnection::establish(":memory:").expect("open");
+    error_connection
+        .register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
             "write_is_exempt",
-            0,
-            FunctionFlags::SQLITE_UTF8,
-            |_| -> rusqlite::Result<bool> {
-                Err(Error::UserFunctionError(Box::new(std::io::Error::other("exemption failed"))))
-            },
+            diesel::sqlite::SqliteFunctionBehavior::empty(),
+            || Raising::<bool>(Err(Raised("exemption failed".to_owned()))),
         )
         .expect("register failing exemption");
-    for statement in &translated {
-        error_conn.execute_batch(statement).expect("apply translated statement");
-    }
-    assert!(error_conn.execute("INSERT INTO posts_rls (body) VALUES ('blocked')", []).is_err());
+    apply_rendered(&mut error_connection, &translated);
+    let error = raw_query::execute(
+        &mut error_connection,
+        "INSERT INTO posts_rls (body) VALUES ('blocked')",
+        [],
+    )
+    .expect_err("a raising exemption aborts the write");
+    assert!(error.to_string().contains("exemption failed"), "{error}");
 }
 
 #[test]
