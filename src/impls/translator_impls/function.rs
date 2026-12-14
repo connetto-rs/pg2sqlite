@@ -479,13 +479,13 @@ fn concatenated_operand(
         return Ok(text);
     }
     let translated = expr.translate_with_warnings(schema, options, emit)?;
-    let Some(scale) = scale_of(expr, schema, options).filter(|scale| *scale > 0) else {
+    let Some(text) = crate::impls::shared_helpers::NumericText::of(expr, schema, options) else {
         return Ok(translated);
     };
     if !is_replayable(&translated, options) {
         return Err(reject_duplicated_operand("concat over a NUMERIC value", &translated));
     }
-    Ok(crate::impls::shared_helpers::render_minor_units_as_text(&translated, scale))
+    Ok(text.render(&translated))
 }
 
 /// `floor` of a value held as minor units, using only integer arithmetic.

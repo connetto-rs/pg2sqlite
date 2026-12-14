@@ -3012,6 +3012,71 @@ fn expand_hex_to_bits(hex: &str) -> Result<String, Error> {
     Ok(bits)
 }
 
+/// How the text PostgreSQL prints for a `NUMERIC` expression is written, where
+/// SQLite's own text of the held value differs.
+#[derive(Clone, Copy)]
+pub(crate) enum NumericText {
+    /// Minor units at their scale, see [`render_minor_units_as_text`].
+    MinorUnits(u32),
+    /// A plain decimal SQLite holds as a float, whose every value prints at
+    /// this one display scale, as `abs(1.50)` prints `1.50` where SQLite
+    /// prints `1.5`.
+    Decimal(u32),
+}
+
+impl NumericText {
+    /// The text form of `expr`, or `None` where SQLite's text already reads
+    /// as PostgreSQL's or the display scale is not one value.
+    pub(crate) fn of(
+        expr: &Expr,
+        schema: &ParserDB,
+        options: &crate::options::TranslationContext<'_>,
+    ) -> Option<Self> {
+        if let Some(scale) = scale_of(expr, schema, options).filter(|scale| *scale > 0) {
+            return Some(Self::MinorUnits(scale));
+        }
+        let evaluation =
+            crate::impls::scope_context::expression_evaluation(expr, schema, options).ok()?;
+        // SQLite prints an infinite float as `Inf`, PostgreSQL as `Infinity`.
+        if evaluation.may_be_infinite() {
+            return None;
+        }
+        match *evaluation.numeric_scale_range() {
+            sqlparser_expr_eval::Interval {
+                low: core::ops::Bound::Included(low),
+                high: core::ops::Bound::Included(high),
+            } if low == high && low > 0 => Some(Self::Decimal(low)),
+            _ => None,
+        }
+    }
+
+    /// The text of `value`, the translated expression, which is written
+    /// twice, so a caller checks it is replayable first.
+    #[must_use]
+    pub(crate) fn render(self, value: &Expr) -> Expr {
+        use crate::impls::{
+            expr_helpers::case_when,
+            function_helpers::{simple_function_expr, string_literal},
+        };
+
+        match self {
+            Self::MinorUnits(scale) => render_minor_units_as_text(value, scale),
+            // `printf` answers a NULL as `0.00`, so the `CASE` keeps it.
+            Self::Decimal(scale) => {
+                case_when(
+                    is_null(value.clone()),
+                    Expr::Value(Value::Null.with_empty_span()),
+                    Some(simple_function_expr(
+                        "printf",
+                        vec![string_literal(&format!("%.{scale}f")), value.clone()],
+                        None,
+                    )),
+                )
+            }
+        }
+    }
+}
+
 /// The text PostgreSQL prints for a value held as minor units.
 ///
 /// `printf('%s%d.%0<s>d', sign, whole, fraction)` over integer arithmetic
