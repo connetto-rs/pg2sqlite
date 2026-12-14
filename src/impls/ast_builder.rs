@@ -271,6 +271,7 @@ pub(crate) fn create_view(
         copy_grants: false,
         to: None,
         params: None,
+        check_option: None,
     })
 }
 

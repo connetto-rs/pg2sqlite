@@ -572,6 +572,66 @@ fn local_over_a_checked_or_unfiltered_view_checks_the_outer_condition() {
     }
 }
 
+/// The trailing `WITH [ CASCADED | LOCAL ] CHECK OPTION` translates as the
+/// `check_option` option of the same level, a bare `WITH CHECK OPTION` as
+/// `cascaded`. `LOCAL` over an unchecked filtering view is refused where
+/// `CASCADED` is not, so the two levels are told apart.
+#[test]
+fn the_trailing_check_option_translates_as_the_option() {
+    let translated = |outer: &str, check: &str| {
+        pg2sqlite::prelude::Pg2Sqlite::default()
+            .sql(&format!(
+                "CREATE ROLE app;
+                 CREATE TABLE items (id INT PRIMARY KEY, parent_id INT);
+                 GRANT SELECT ON items TO app;
+                 CREATE VIEW positive_items AS SELECT id, parent_id FROM items WHERE parent_id > 0;
+                 CREATE VIEW small_items {outer} AS
+                   SELECT id, parent_id FROM positive_items WHERE parent_id < 10 {check};
+                 GRANT SELECT, UPDATE ON small_items TO app;"
+            ))
+            .expect("parse")
+            .translate_to_sql(&acting())
+            .map_err(|error| error.to_string())
+    };
+    for (check, level) in [
+        ("WITH LOCAL CHECK OPTION", "local"),
+        ("WITH CASCADED CHECK OPTION", "cascaded"),
+        ("WITH CHECK OPTION", "cascaded"),
+    ] {
+        assert_eq!(
+            translated("", check),
+            translated(&format!("WITH (check_option = {level})"), ""),
+            "{check}"
+        );
+    }
+    assert!(translated("", "WITH LOCAL CHECK OPTION").is_err());
+    assert!(translated("", "WITH CHECK OPTION").is_ok());
+}
+
+/// A write through a view declared with the trailing clause that moves the row
+/// out of the view is refused, as PostgreSQL refuses it.
+#[test]
+fn a_move_out_of_a_view_with_a_trailing_check_option_is_refused() {
+    for check in ["WITH LOCAL CHECK OPTION", "WITH CASCADED CHECK OPTION", "WITH CHECK OPTION"] {
+        let mut connection = items_replica(
+            &format!(
+                "CREATE VIEW item_moves AS
+                   SELECT id AS item, parent_id FROM items WHERE parent_id > 0 {check};
+                 GRANT SELECT, UPDATE ON item_moves TO app;"
+            ),
+            &acting(),
+        );
+        let mut move_to = |parent: i32| {
+            diesel::update(item_moves::table.filter(item_moves::item.eq(1)))
+                .set(item_moves::parent_id.eq(parent))
+                .execute(&mut connection)
+        };
+        move_to(5).unwrap_or_else(|error| panic!("{check}: the move runs: {error}"));
+        assert_eq!(refusal(move_to(-1)), pg::WITH_CHECK_OPTION_VIOLATION, "{check}");
+        assert_eq!(item(&mut connection, 1), Some((Some(5), Some("fresh".to_owned()))), "{check}");
+    }
+}
+
 /// `curator` owns a checked view over `mover`'s view and writes it with its
 /// own privileges on that view, which lack `DELETE`.
 #[test]
