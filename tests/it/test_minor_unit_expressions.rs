@@ -52,6 +52,14 @@ fn concatenation_reads_the_value_rather_than_the_stored_count() {
     assert_eq!(answer("concat(v, w)"), vec![Some("1.500.50".to_string())]);
 }
 
+/// The text of a value held as minor units names it in several places, so an
+/// operand that may answer differently on each read is refused.
+#[test]
+fn concatenating_a_volatile_numeric_is_refused() {
+    let message = refusal("(v + (random() < 2)::int) || 'x'");
+    assert!(message.contains("|| over a NUMERIC value"), "{message}");
+}
+
 #[test]
 fn concatenating_two_numerics_is_refused_as_postgresql_refuses_it() {
     // PostgreSQL: operator does not exist: numeric || numeric.
