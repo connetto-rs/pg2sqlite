@@ -116,6 +116,21 @@ fn date_plus_null_integer_is_null() {
     assert_eq!(eval("d1 + n", 2), None);
 }
 
+/// The day count may be computed. For n = 7 PostgreSQL 18 answers 2026-08-02,
+/// 2026-08-08, 2026-07-31 and 2026-08-02, and NULL for the NULL row.
+#[test]
+fn date_plus_a_computed_integer_moves_by_its_value() {
+    for (expression, expected) in [
+        ("d1 + (n % 3)", "2026-08-02"),
+        ("d1 + abs(n)", "2026-08-08"),
+        ("d1 - (n % 3)", "2026-07-31"),
+        ("d1 + (SELECT 1)", "2026-08-02"),
+    ] {
+        assert_eq!(eval(expression, 1).as_deref(), Some(expected), "{expression}");
+        assert_eq!(eval(expression, 2), None, "{expression}");
+    }
+}
+
 /// A cast names the type just as a column declaration does. PostgreSQL
 /// `CAST('2026-08-01' AS DATE) + 1` = 2026-08-02.
 #[test]
@@ -180,10 +195,11 @@ fn date_plus_time_is_refused() {
 
 /// PostgreSQL would accept an integer, a time or an interval on the right of a
 /// date, and the three translate differently, so an operand whose type cannot
-/// be resolved is refused rather than guessed.
+/// be resolved is refused rather than guessed. PostgreSQL 18 refuses
+/// `date + NULL` as `operator is not unique` too.
 #[test]
 fn date_plus_an_unresolvable_operand_is_refused() {
-    let message = refusal("d1 + (SELECT 1)");
+    let message = refusal("d1 + NULL");
     assert!(
         message.contains("whole number of days"),
         "the message should say what is missing: {message}"

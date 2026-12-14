@@ -1362,12 +1362,19 @@ pub(crate) fn is_integral_expression(
             ))
         }
         _ => {
-            declared_type_matches(expr, schema, options, |declared| {
+            Ok(declared_type_matches(expr, schema, options, |declared| {
                 let lowered = declared.to_ascii_lowercase();
                 ["int", "smallint", "bigint", "serial"]
                     .iter()
                     .any(|integral| lowered.starts_with(integral))
-            })
+            })? || matches!(
+                crate::impls::scope_context::expression_type(expr, schema, options),
+                Ok(Some(sqlparser_expr_eval::Type::Builtin(
+                    sql_values::postgres::BuiltinType::Smallint
+                        | sql_values::postgres::BuiltinType::Integer
+                        | sql_values::postgres::BuiltinType::Bigint
+                )))
+            ))
         }
     }
 }
