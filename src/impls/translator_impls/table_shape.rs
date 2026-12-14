@@ -34,10 +34,12 @@
 //! it.
 
 use alloc::collections::BTreeSet;
+use core::ops::ControlFlow;
 
 use sql_traits::{
     structs::{IdentifierCase, ParserDB, View},
     traits::{DatabaseLike, TableLike, ViewLike},
+    utils::walk::walk_relations,
 };
 use sqlparser::ast::{
     AlterTableOperation, ColumnOption, CreateTable, CreateTableOptions, CreateView, DropTrigger,
@@ -156,6 +158,19 @@ fn dropped_names(drop: &Statement) -> impl Iterator<Item = String> + '_ {
         _ => (None, &[][..]),
     };
     trigger.into_iter().chain(names).map(fold)
+}
+
+/// Whether `statement`, a trigger, reads one of `relations`, folded.
+fn reads_any(statement: &Statement, relations: &[String]) -> bool {
+    matches!(statement, Statement::CreateTrigger(_))
+        && walk_relations(statement, |relation| {
+            if relations.contains(&fold(relation)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
 }
 
 /// The refusal for `created`, which a reshaped table no longer emits and
@@ -526,9 +541,8 @@ fn change<'s>(
     for warning in warnings.into_iter().filter(|warning| !held_warnings.contains(warning)) {
         emit(warning);
     }
-    let dropped: Vec<Statement> =
+    let mut dropped: Vec<Statement> =
         held.iter().filter(|statement| !generated.contains(statement)).cloned().collect();
-    // Dropping a view takes its triggers, changed or not.
     let dropped_views: Vec<String> = dropped
         .iter()
         .filter_map(|statement| {
@@ -538,10 +552,21 @@ fn change<'s>(
             }
         })
         .collect();
+    // A trigger reading a dropped view would fail SQLite's schema check on
+    // the next table alteration, so it goes with the view, changed or not.
+    dropped.extend(
+        held.iter()
+            .filter(|statement| {
+                generated.contains(statement) && reads_any(statement, &dropped_views)
+            })
+            .cloned(),
+    );
+    // Dropping a view takes its triggers, changed or not.
     let created = generated.iter().filter(|statement| {
         !held.contains(statement)
             || matches!(statement, Statement::CreateTrigger(trigger)
                 if dropped_views.contains(&fold(&trigger.table_name)))
+            || reads_any(statement, &dropped_views)
     });
     Ok(Some(Change {
         table: declared,

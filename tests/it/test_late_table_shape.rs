@@ -331,6 +331,15 @@ fn a_late_column_reaches_the_view() {
 }
 
 #[test]
+fn a_late_column_rename_reaches_the_view() {
+    let rows = "INSERT INTO notes VALUES (1, 'app', 'a'), (2, 'other', 'b');";
+    assert_late_event_matches(
+        &format!("{THREE_COLUMNS}{rows}{SECURED}"),
+        "ALTER TABLE notes RENAME COLUMN label TO title;",
+    );
+}
+
+#[test]
 fn rows_written_before_a_column_of_the_same_epoch_stay() {
     let column = "ALTER TABLE notes ADD COLUMN body TEXT;";
     let rows = "INSERT INTO notes (id, owner) VALUES (1, 'app'), (2, 'other'), (3, 'app');";
