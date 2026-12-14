@@ -1100,3 +1100,59 @@ fn a_trigger_writing_a_later_table_keeps_the_keys_joining_it() {
         Ok(vec!["c".to_owned()])
     );
 }
+
+#[test]
+fn a_migration_policy_keeps_reading_an_initial_table_renamed_away() {
+    let earlier = format!(
+        "{TABLE}INSERT INTO notes VALUES (1, 'app'), (2, 'app'), (3, 'app');{ALLOWED}\
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;"
+    );
+    let migration = format!(
+        "{ALLOWED_POLICY}INSERT INTO notes VALUES (4, 'app');\
+         ALTER TABLE allowed RENAME TO allowed_old;\
+         CREATE TABLE allowed (id INTEGER PRIMARY KEY);\
+         GRANT SELECT ON allowed TO app;\
+         INSERT INTO allowed VALUES (3);"
+    );
+    let (mut connection, exempt) = migrated(&earlier, &migration);
+    let app = |id: i32| (id, "app".to_owned());
+    assert_eq!(
+        notes_rows(&mut connection, &exempt),
+        [vec![app(1), app(2)], vec![app(1), app(2), app(3), app(4)]]
+    );
+}
+
+#[test]
+fn a_write_opening_a_migration_that_secures_the_table_lands_before_its_later_column() {
+    let migration = format!(
+        "INSERT INTO notes VALUES (4, 'app');{SECURED}ALTER TABLE notes ADD COLUMN body TEXT;"
+    );
+    let (mut connection, exempt) = migrated(HEAD, &migration);
+    let row = |id: i32, owner: &str| (id, owner.to_owned());
+    assert_eq!(
+        notes_rows(&mut connection, &exempt),
+        [
+            vec![row(1, "app"), row(3, "app"), row(4, "app")],
+            vec![row(1, "app"), row(2, "other"), row(3, "app"), row(4, "app")]
+        ]
+    );
+}
+
+#[test]
+fn a_trigger_dropped_before_the_table_it_writes_stays_dropped() {
+    let (mut connection, exempt) = loaded(&LATE_SLOT.replace(
+        "CREATE TABLE kinds",
+        "DROP TRIGGER label_account ON accounts;\nCREATE TABLE kinds",
+    ));
+    exempt.store(false, Ordering::Relaxed);
+    let refusal = diesel::update(accounts::table.filter(accounts::id.eq("a")))
+        .set(accounts::id.eq("z"))
+        .execute(&mut connection)
+        .expect_err("a session still references the account");
+    assert!(refusal.to_string().contains("violates foreign key constraint"), "{refusal}");
+    diesel::update(accounts::table.filter(accounts::id.eq("b")))
+        .set(accounts::id.eq("c"))
+        .execute(&mut connection)
+        .expect("no session references the account");
+    assert_eq!(labels::table.select(labels::kind).load::<String>(&mut connection), Ok(vec![]));
+}
