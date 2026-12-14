@@ -3,8 +3,9 @@
 //! `to_jsonb(NEW)`, `to_json(NEW)` and `row_to_json(NEW)` make a JSON object of
 //! every column of the firing table, each value converted as its type converts
 //! to JSON. `OLD IS DISTINCT FROM NEW` compares the two rows column by column,
-//! in a trigger's `WHEN` and in its body. The same writes run on both engines
-//! and the audit rows the triggers leave are compared.
+//! in a trigger's `WHEN` and in its body, and so does a `WHEN` comparing the
+//! two objects with keys removed by `- text` and `- text[]`. The same writes
+//! run on both engines and the audit rows the triggers leave are compared.
 //!
 //! JSON is compared through PostgreSQL's `jsonb`, since the engines lay out
 //! whitespace differently. The `json` column holds the column-ordered object
@@ -104,6 +105,25 @@ BEGIN
 END $$;
 CREATE TRIGGER watched_updated AFTER UPDATE ON watched
     FOR EACH ROW EXECUTE FUNCTION watched_updated();
+
+CREATE FUNCTION watched_beyond_label() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO audit (source, op) VALUES ('watched', 'beyond label');
+    RETURN NULL;
+END $$;
+CREATE TRIGGER watched_beyond_label AFTER UPDATE ON watched
+    FOR EACH ROW WHEN (to_jsonb(OLD) - 'label' IS DISTINCT FROM to_jsonb(NEW) - 'label')
+    EXECUTE FUNCTION watched_beyond_label();
+
+CREATE FUNCTION watched_beyond_label_doc() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO audit (source, op) VALUES ('watched', 'beyond label and doc');
+    RETURN NULL;
+END $$;
+CREATE TRIGGER watched_beyond_label_doc AFTER UPDATE ON watched
+    FOR EACH ROW
+    WHEN (to_jsonb(OLD) - ARRAY['label', 'doc'] IS DISTINCT FROM to_jsonb(NEW) - ARRAY['label', 'doc'])
+    EXECUTE FUNCTION watched_beyond_label_doc();
 
 CREATE TABLE logged (
     id     UUID PRIMARY KEY,
@@ -313,13 +333,19 @@ fn whole_rows_convert_and_compare_as_postgresql_does() {
             "same",
             "same",
             "changed",
+            "beyond label",
+            "beyond label and doc",
             "changed",
+            "beyond label",
+            "beyond label and doc",
             "changed",
+            "beyond label",
             "changed",
             "DELETE distinct",
             "DELETE",
         ],
-        "the writes fire what the comparisons say, the update changing nothing included",
+        "the writes fire what the comparisons say, the update changing nothing and the \
+         updates changing only removed keys included",
     );
     let actual = compared(&mut pg, sqlite_rows());
     assert_eq!(actual, expected);

@@ -3441,10 +3441,8 @@ fn is_document_merge(
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<bool, crate::errors::Error> {
     let is_jsonb = |side: &Expr| crate::impls::jsonb::is_jsonb_typed(side, schema, options);
-    let is_document = |side: &Expr| -> Result<bool, crate::errors::Error> {
-        Ok(is_jsonb(side)
-            || crate::impls::translator_impls::function::carries_json(side, schema, options)?)
-    };
+    let is_document =
+        |side: &Expr| crate::impls::translator_impls::function::carries_json(side, schema, options);
     let is_untyped = |side: &Expr| {
         crate::impls::shared_helpers::is_bound_parameter(side)
             || matches!(side, Expr::Value(ValueWithSpan { value, .. })

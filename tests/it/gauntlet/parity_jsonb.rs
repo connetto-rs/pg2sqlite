@@ -286,6 +286,8 @@ fn computed_values_are_canonical() {
             "SELECT to_jsonb(raw)::text AS value FROM docs",
             "SELECT to_jsonb(n)::text AS value FROM docs",
             "SELECT (body - 'a')::text AS value FROM docs",
+            "SELECT (to_jsonb(body) - 'a')::text AS value FROM docs",
+            "SELECT (jsonb_build_object('b', 2, 'a', 1) - ARRAY['a', 'b'])::text AS value FROM docs",
             "SELECT (body #- '{b,x}')::text AS value FROM docs",
             "SELECT (body -> 'b')::text AS value FROM docs",
             "SELECT (body #> '{b,x}')::text AS value FROM docs",

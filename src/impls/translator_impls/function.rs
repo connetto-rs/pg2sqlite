@@ -32,8 +32,9 @@ use crate::{
         session_variable,
         shared_helpers::{
             GENERATE_SERIES_UNSUPPORTED_MESSAGE, declared_in_scope, declared_type_matches,
-            function_argument_exprs, is_scale_preserving_call, rescale_minor_units, scale_of,
-            translate_function_arguments, translate_function_arguments_with,
+            function_argument_exprs, is_scale_preserving_call, referenced_column_name,
+            rescale_minor_units, scale_of, translate_function_arguments,
+            translate_function_arguments_with,
         },
         temporal_arithmetic::{
             TemporalKind, epoch_of_temporal_difference, subsecond_timestamp_from_epoch,
@@ -1441,8 +1442,9 @@ fn resolves_to_non_textual_column(
     })
 }
 
-/// True when `expr` carries a JSON document, either by its shape or by the
-/// declared type of the column it names.
+/// True when `expr` carries a JSON document, by its shape, by the declared
+/// type of the column it names, or by the `jsonb` type PostgreSQL settles for
+/// anything else, such as a call to `to_jsonb`.
 ///
 /// A `json` or `jsonb` column becomes TEXT in SQLite, and an array column
 /// under the JSON representation does too, so the declared type is the only
@@ -1458,14 +1460,19 @@ pub(crate) fn carries_json(
     if is_already_json(expr) {
         return Ok(true);
     }
-    Ok(declared_in_scope(
-        expr,
-        schema,
-        options,
-        |column| is_json_document_type(column.data_type(), options).then_some(()),
-        |expression, schema, options| Ok(carries_json(expression, schema, options)?.then_some(())),
-    )?
-    .is_some())
+    if referenced_column_name(expr).is_some() {
+        return Ok(declared_in_scope(
+            expr,
+            schema,
+            options,
+            |column| is_json_document_type(column.data_type(), options).then_some(()),
+            |expression, schema, options| {
+                Ok(carries_json(expression, schema, options)?.then_some(()))
+            },
+        )?
+        .is_some());
+    }
+    Ok(crate::impls::jsonb::is_jsonb_typed(expr, schema, options))
 }
 
 /// Whether a declared type holds a JSON document once translated.

@@ -331,7 +331,9 @@ pub(crate) fn bare_identifier_name(expr: &Expr) -> Option<&str> {
 /// shadows only the bare name, so a qualified reference is the relation's
 /// column and is read as one. Declining `t.amount` because a variable named
 /// `amount` is in scope skipped the column's own numeric scale, which emits a
-/// comparison against major units where the column holds minor ones.
+/// comparison against major units where the column holds minor ones. A bare
+/// `NEW` or `OLD` a row trigger reads whole names the row itself, which has
+/// no column declaration.
 pub(crate) fn scope_declines_column(
     reference: &Expr,
     column_name: &str,
@@ -340,6 +342,7 @@ pub(crate) fn scope_declines_column(
     column_name.eq_ignore_ascii_case("rowid")
         || column_name == crate::impls::translator_impls::plpgsql::VARIABLE_VALUE_COLUMN
         || (bare_identifier_name(reference).is_some() && options.is_variable(column_name))
+        || options.trigger_row(reference).is_some()
 }
 
 /// The declaration a bare reference to a PL/pgSQL variable reads, as a
