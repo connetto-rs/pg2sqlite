@@ -148,7 +148,7 @@ jobs:
           RUSTFLAGS: -D warnings
 
       - name: Check the runtime registers on WebAssembly
-        run: cargo check -p pg2sqlite-runtime --features diesel --target wasm32-unknown-unknown
+        run: cargo check -p pg2sqlite-runtime --features diesel --target wasm32-unknown-unknown --lib --tests
         env:
           RUSTFLAGS: -D warnings
 

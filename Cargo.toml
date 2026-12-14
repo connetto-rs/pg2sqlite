@@ -52,7 +52,7 @@ arbitrary = { version = "1", features = ["derive"], optional = true }
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 diesel = { version = "2.3.9", features = ["postgres", "sqlite"] }
-diesel-dynamic-schema = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-0-41", features = ["sqlite"] }
+diesel-dynamic-schema = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration", features = ["sqlite"] }
 half = "2.7"
 insta = "1.47.2"
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "postgres", "sqlite"] }
@@ -139,11 +139,11 @@ parity = ["std", "diesel", "sql-traits/parity-fixtures"]
 [patch.crates-io]
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 
-# The stack of diesel#5441, diesel#5445 and diesel#5448 on a diesel main admitting `libsqlite3-sys` 0.41.
-diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-0-41" }
+# The branch of diesel#5448, stacked on diesel#5441 and diesel#5445 over diesel main.
+diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 # Follows diesel's patch, so the `SqlState` the decoder returns is the type
 # diesel reports a PostgreSQL error's code as.
-sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-0-41" }
+sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 # sql-values 0.9, which the requirements above and `sqlparser-expr-eval` main
 # build against, is on sql-values main and absent from its releases.
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }

@@ -27,7 +27,7 @@ optional = true
 
 [dependencies.diesel-dynamic-schema]
 git = "https://github.com/diesel-rs/diesel"
-branch = "upstream/sqlite-table-function-0-41"
+branch = "upstream/sqlite-table-function-registration"
 default-features = false
 features = ["sqlite"]
 optional = true
@@ -36,6 +36,10 @@ optional = true
 diesel = { version = "2.4", features = ["sqlite"] }
 # The doctests and tests register the functions through `diesel`.
 pg2sqlite-runtime = { path = ".", features = ["diesel"] }
+
+# Diesel leaves the WebAssembly SQLite build to the application, and the tests choose the bundled one.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+sqlite-wasm-rs = "0.7"
 
 [features]
 # Derives `Arbitrary` on `JsonbFunctions` and `CaseFoldFunctions`.
