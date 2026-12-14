@@ -354,11 +354,12 @@ struct ColumnChanges {
 
 /// The units of `translated` after `index` changing the columns of the
 /// backing table `backing_key`, which holds `created` once unit `index` has
-/// run, up to the end of `translated` or the unit dropping the backing table,
-/// where the columns end as the generated view holds them. A unit changing
-/// them leaves the backing table or finds it with columns other than those,
-/// so the view disagrees with it there. `altering` names the units that can
-/// change a table, as [`altering_units`] finds them.
+/// run, up to the end of `translated` or the unit dropping the backing table
+/// without building it again. A unit building it again, as a rebuild does,
+/// leaves it with the columns of the new table. A unit changing them leaves
+/// the backing table or finds it with columns other than those the view
+/// holds, so the view disagrees with it there. `altering` names the units
+/// that can change a table, as [`altering_units`] finds them.
 fn column_changes(
     translated: &[Vec<Statement>],
     altering: &BTreeMap<String, Vec<usize>>,
@@ -370,23 +371,18 @@ fn column_changes(
     let mut units = Vec::new();
     let candidates = altering.get(backing_key).map_or(&[][..], Vec::as_slice);
     let first = candidates.partition_point(|unit| *unit <= index);
-    'units: for &unit in candidates[first..].iter().take_while(|unit| **unit < translated.len()) {
-        let before = columns.clone();
+    for &unit in candidates[first..].iter().take_while(|unit| **unit < translated.len()) {
+        let mut table = Live {
+            relations: BTreeSet::new(),
+            columns: BTreeMap::from([(backing_key.to_owned(), columns.clone())]),
+        };
         for statement in &translated[unit] {
-            match statement {
-                Statement::Drop { object_type: ObjectType::Table, names, .. }
-                    if names.iter().any(|name| key(name) == backing_key) =>
-                {
-                    break 'units;
-                }
-                Statement::AlterTable(alter) if key(&alter.name) == backing_key => {
-                    alter.operations.iter().for_each(|operation| change(&mut columns, operation));
-                }
-                _ => {}
-            }
+            table.follow(statement);
         }
-        if columns != before {
+        let Some(after) = table.columns.remove(backing_key) else { break };
+        if after != columns {
             units.push(unit);
+            columns = after;
         }
     }
     ColumnChanges { units, read: columns.difference(created).cloned().collect() }

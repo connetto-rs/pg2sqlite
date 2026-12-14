@@ -1139,6 +1139,21 @@ fn a_write_opening_a_migration_that_secures_the_table_lands_before_its_later_col
 }
 
 #[test]
+fn rows_written_around_a_rebuilding_column_drop_before_a_later_column_stay() {
+    let unique = THREE_COLUMNS.replace("label TEXT", "label TEXT UNIQUE");
+    let drop = "ALTER TABLE notes DROP COLUMN label;";
+    let add = "ALTER TABLE notes ADD COLUMN body TEXT;";
+    let rows = "INSERT INTO notes (id, owner) VALUES (1, 'app'), (2, 'other'), (3, 'app');";
+    assert_same_replica(
+        loaded(&format!(
+            "{unique}{SECURED}INSERT INTO notes (id, owner) VALUES (1, 'app'), (2, 'other');{drop}\
+             INSERT INTO notes (id, owner) VALUES (3, 'app');{add}"
+        )),
+        loaded(&format!("{unique}{SECURED}{drop}{add}{rows}")),
+    );
+}
+
+#[test]
 fn a_trigger_dropped_before_the_table_it_writes_stays_dropped() {
     let (mut connection, exempt) = loaded(&LATE_SLOT.replace(
         "CREATE TABLE kinds",
