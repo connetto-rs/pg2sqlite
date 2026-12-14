@@ -55,8 +55,6 @@ use crate::{
 /// into a unit stay where they landed, reading the stand-in. `epoch_end`
 /// gives the end of the epoch holding a statement, and `shape_start` the
 /// first statement of the epoch whose shape a unit leaves the replica in.
-/// A trigger that a later unit drops before the moved statements land is
-/// not moved, since that unit drops it and emits what stands in its place.
 ///
 /// Answers, for each unit, whether this moved statements out of it or into it.
 ///
@@ -75,7 +73,6 @@ pub(crate) fn hold_forward_views(
     let suffix = backing_suffix.to_ascii_lowercase();
     let creations = creations(translated);
     let altering = altering_units(translated);
-    let trigger_drops = trigger_drops(translated);
     let declarations = declarations(sources);
     let own_lengths: Vec<usize> = translated.iter().map(Vec::len).collect();
     let mut live = Live::seeded(initial_schema, &suffix)?;
@@ -134,7 +131,6 @@ pub(crate) fn hold_forward_views(
                     kept.push(statement);
                 }
             }
-            held.retain(|statement| !superseded(statement, &trigger_drops, index, ready));
             let names_view = |statement: &Statement| relation_names(statement).contains(&view_key);
             let stand_in = kept.iter().chain(&tail).any(names_view)
                 || naming.names_between(&view_key, index, ready);
@@ -329,36 +325,6 @@ fn created_after(
         .max()
 }
 
-/// The units of `translated` holding a statement that drops a trigger, by the
-/// name SQLite files the trigger under, in order.
-fn trigger_drops(translated: &[Vec<Statement>]) -> BTreeMap<String, Vec<usize>> {
-    let mut drops: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (unit, statements) in translated.iter().enumerate() {
-        for statement in statements {
-            if let Statement::DropTrigger(drop) = statement {
-                let units = drops.entry(key(&drop.trigger_name)).or_default();
-                if units.last() != Some(&unit) {
-                    units.push(unit);
-                }
-            }
-        }
-    }
-    drops
-}
-
-/// Whether `statement` creates a trigger that a unit after `index` and up to
-/// `ready` drops, as `drops` records the units dropping each trigger.
-fn superseded(
-    statement: &Statement,
-    drops: &BTreeMap<String, Vec<usize>>,
-    index: usize,
-    ready: usize,
-) -> bool {
-    let Statement::CreateTrigger(trigger) = statement else { return false };
-    let units = drops.get(&key(&trigger.name)).map_or(&[][..], Vec::as_slice);
-    units.get(units.partition_point(|unit| *unit <= index)).is_some_and(|unit| *unit <= ready)
-}
-
 /// The units of `translated` holding a statement that drops a table or alters
 /// one, by the name SQLite files the table under, in order.
 fn altering_units(translated: &[Vec<Statement>]) -> BTreeMap<String, Vec<usize>> {
@@ -413,11 +379,12 @@ struct ColumnChanges {
 
 /// The units of `translated` after `index` changing the columns of the
 /// backing table `backing_key`, which holds `created` once unit `index` has
-/// run, up to the end of `translated` or the unit dropping the backing table,
-/// where the columns end as the generated view holds them. A unit changing
-/// them leaves the backing table or finds it with columns other than those,
-/// so the view disagrees with it there. `altering` names the units that can
-/// change a table, as [`altering_units`] finds them.
+/// run, up to the end of `translated` or the unit dropping the backing table
+/// without building it again. A unit building it again, as a rebuild does,
+/// leaves it with the columns of the new table. A unit changing them leaves
+/// the backing table or finds it with columns other than those the view
+/// holds, so the view disagrees with it there. `altering` names the units
+/// that can change a table, as [`altering_units`] finds them.
 fn column_changes(
     translated: &[Vec<Statement>],
     altering: &BTreeMap<String, Vec<usize>>,
@@ -429,23 +396,18 @@ fn column_changes(
     let mut units = Vec::new();
     let candidates = altering.get(backing_key).map_or(&[][..], Vec::as_slice);
     let first = candidates.partition_point(|unit| *unit <= index);
-    'units: for &unit in candidates[first..].iter().take_while(|unit| **unit < translated.len()) {
-        let before = columns.clone();
+    for &unit in candidates[first..].iter().take_while(|unit| **unit < translated.len()) {
+        let mut table = Live {
+            relations: BTreeSet::new(),
+            columns: BTreeMap::from([(backing_key.to_owned(), columns.clone())]),
+        };
         for statement in &translated[unit] {
-            match statement {
-                Statement::Drop { object_type: ObjectType::Table, names, .. }
-                    if names.iter().any(|name| key(name) == backing_key) =>
-                {
-                    break 'units;
-                }
-                Statement::AlterTable(alter) if key(&alter.name) == backing_key => {
-                    alter.operations.iter().for_each(|operation| change(&mut columns, operation));
-                }
-                _ => {}
-            }
+            table.follow(statement);
         }
-        if columns != before {
+        let Some(after) = table.columns.remove(backing_key) else { break };
+        if after != columns {
             units.push(unit);
+            columns = after;
         }
     }
     ColumnChanges { units, read: columns.difference(created).cloned().collect() }
