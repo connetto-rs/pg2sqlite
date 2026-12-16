@@ -3235,7 +3235,7 @@ pub(crate) fn shifted_interval_target(
     let operation = format!("{left} {op} {right}");
     let target = left.translate_with_warnings(schema, options, emit)?;
     if let Some(literal) = single_quoted_literal(&target)
-        && let Some(year) = shift.year_after(literal)
+        && let Some(year) = shift.year_after(literal)?
         && !(1..=9999).contains(&year)
     {
         return Err(crate::impls::temporal_literals::arithmetic_outside_four_digit_years(

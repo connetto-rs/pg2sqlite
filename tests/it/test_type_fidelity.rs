@@ -1192,11 +1192,11 @@ fn temporal_refusal(kind: &str, literal: &str) -> String {
 }
 
 #[test]
-fn an_offset_in_a_column_without_a_zone_is_refused() {
-    // Stored as text, the offset would be kept where PostgreSQL drops it,
-    // so the two databases would disagree about the instant.
-    let message = temporal_refusal("timestamp", "2024-01-02 03:04:05+02");
-    assert!(message.contains("no time zone"), "{message}");
+fn an_offset_in_a_timestamp_without_a_zone_is_ignored() {
+    assert_eq!(
+        query_rows("SELECT TIMESTAMP '2024-01-02 03:04:05+02';", &default_opts()),
+        [Some("2024-01-02 03:04:05".to_string())]
+    );
 }
 
 #[test]
@@ -1226,20 +1226,29 @@ fn an_impossible_offset_is_refused() {
     // PostgreSQL's offsets run to ±15:59; anything past that is not a zone.
     let message = temporal_refusal("timestamptz", "2024-01-02 03:04:05+20");
     assert!(message.contains("out of range"), "{message}");
-    let too_many = temporal_refusal("timestamptz", "2024-01-02 03:04:05+02:00:00");
-    assert!(too_many.contains("too many parts"), "{too_many}");
+    assert_eq!(
+        query_rows("SELECT TIMESTAMPTZ '2024-01-02 03:04:05+02:00:00';", &default_opts()),
+        [Some("2024-01-02 01:04:05.000000+00:00".to_string())]
+    );
 }
 
 #[test]
-fn the_other_locale_dependent_forms_are_refused() {
-    for literal in ["Jan 2 2024", "2 January 2024"] {
-        let message = temporal_refusal("date", literal);
-        assert!(message.contains("locale"), "{literal}: {message}");
+fn state_independent_temporal_forms_are_normalized() {
+    for (literal, expected) in [
+        ("DATE 'Jan 2 2024'", "2024-01-02"),
+        ("DATE '2 January 2024'", "2024-01-02"),
+        ("TIME '12:00:00 PM'", "12:00:00"),
+        ("TIMESTAMP 'epoch'", "1970-01-01 00:00:00"),
+        ("TIME 'allballs'", "00:00:00"),
+        ("TIME '23:59:60'", "24:00:00"),
+        ("TIME '12:00:00.'", "12:00:00"),
+    ] {
+        assert_eq!(
+            query_rows(&format!("SELECT {literal};"), &default_opts()),
+            [Some(expected.to_string())],
+            "{literal}"
+        );
     }
-    let clock = temporal_refusal("time", "12:00:00 PM");
-    assert!(clock.contains("12-hour"), "{clock}");
-    let keyword = temporal_refusal("timestamp", "epoch");
-    assert!(keyword.contains("keyword"), "{keyword}");
 }
 
 #[test]
@@ -1252,12 +1261,10 @@ fn a_date_of_the_wrong_shape_is_refused() {
 
 #[test]
 fn a_time_of_the_wrong_shape_is_refused() {
-    for literal in ["12", "12:00:00:00", "12:60:00", "12:00:00."] {
+    for literal in ["12", "12:00:00:00", "12:60:00"] {
         let message = temporal_refusal("time", literal);
         assert!(message.contains(literal), "{literal}: {message}");
     }
-    let leap = temporal_refusal("time", "23:59:60");
-    assert!(leap.contains("second=60"), "{leap}");
 }
 
 #[test]
@@ -1579,9 +1586,11 @@ fn a_zoned_time_column_refuses_what_it_cannot_read() {
 }
 
 #[test]
-fn a_month_name_in_a_timestamp_is_refused() {
-    let message = temporal_refusal("timestamp", "Jan 2 2024 10:00");
-    assert!(message.contains("locale"), "{message}");
+fn a_month_name_in_a_timestamp_is_normalized() {
+    assert_eq!(
+        query_rows("SELECT TIMESTAMP 'Jan 2 2024 10:00';", &default_opts()),
+        [Some("2024-01-02 10:00:00".to_string())]
+    );
 }
 
 #[test]

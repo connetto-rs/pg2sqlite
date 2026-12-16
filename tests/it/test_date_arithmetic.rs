@@ -14,6 +14,25 @@ use crate::helpers::{
     run_translated as run_translated_helper,
 };
 
+#[test]
+fn literal_interval_shift_outside_postgres_range_is_refused() {
+    for expression in [
+        "TIMESTAMP '2024-01-01' + INTERVAL '300000 years'",
+        "TIMESTAMP '0001-01-01' - INTERVAL '10000 years'",
+    ] {
+        let error = refusal(expression);
+        assert!(error.contains("out of range"), "{error}");
+    }
+}
+
+#[test]
+fn literal_interval_shift_clamps_to_month_end() {
+    assert_eq!(
+        eval("TIMESTAMP '2000-01-31' + INTERVAL '1 month'", 1).as_deref(),
+        Some("2000-02-29 00:00:00")
+    );
+}
+
 const DDL: &str = "CREATE TABLE dt (id INT PRIMARY KEY, d1 DATE, d2 DATE, ts1 TIMESTAMP, \
                    ts2 TIMESTAMP, tm1 TIME, tm2 TIME, n INT, s TEXT);";
 

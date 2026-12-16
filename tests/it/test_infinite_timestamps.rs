@@ -342,8 +342,11 @@ fn infinite_literals_are_read_as_postgresql_reads_them() {
 
 #[test]
 fn a_time_of_day_has_no_infinity() {
-    assert_refused("SELECT 'infinity'::time;", "a time of day has no infinite value");
-    assert_refused("SELECT 'infinity'::timetz;", "a time of day has no infinite value");
+    assert_refused("SELECT 'infinity'::time;", "invalid input syntax for type time");
+    assert_refused(
+        "SELECT 'infinity'::timetz;",
+        "invalid input syntax for type time with time zone",
+    );
 }
 
 #[test]

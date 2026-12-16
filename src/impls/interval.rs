@@ -146,10 +146,9 @@ impl IntervalShift {
         }
     }
 
-    /// The year a date or timestamp literal in the replica's stored text
-    /// lands in after this shift, `None` where PostgreSQL refuses the shift.
-    pub(crate) fn year_after(&self, literal: &str) -> Option<i64> {
-        let interval = self.signed().ok()?;
+    /// The year after this shift, or `None` for infinity.
+    pub(crate) fn year_after(&self, literal: &str) -> Result<Option<i64>, Error> {
+        let interval = self.signed()?;
         crate::impls::temporal_literals::year_after_shift(
             literal,
             i64::from(interval.months),

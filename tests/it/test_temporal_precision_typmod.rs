@@ -37,6 +37,27 @@ fn run(pg: &str) -> Vec<String> {
     rows.into_iter().map(|row| row.expect("the probe must not answer NULL")).collect()
 }
 
+#[test]
+fn timestamp_literal_rounds_away_from_postgres_epoch() {
+    assert_eq!(
+        run("SELECT CAST('1999-12-31 23:59:59.5' AS timestamp(0));"),
+        ["1999-12-31 23:59:59"]
+    );
+}
+
+#[test]
+fn timestamptz_literal_rounds_away_from_postgres_epoch() {
+    assert_eq!(
+        run("SELECT CAST('1999-12-31 23:59:59.5+00' AS timestamp(0) with time zone);"),
+        ["1999-12-31 23:59:59.000000+00:00"]
+    );
+}
+
+#[test]
+fn date_epoch_literal_is_stored_as_calendar_date() {
+    assert_eq!(run("SELECT DATE 'epoch';"), ["1970-01-01"]);
+}
+
 // ── literals written into precision columns ────────────────────────────────
 
 /// INSERT rounds each column's literal to its precision. PostgreSQL prints

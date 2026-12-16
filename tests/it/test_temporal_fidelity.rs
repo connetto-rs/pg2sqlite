@@ -14,15 +14,6 @@ use crate::helpers::{
     run_translated as run_translated_helper,
 };
 
-fn translate_err(pg: &str) -> String {
-    Pg2Sqlite::default()
-        .sql(pg)
-        .unwrap()
-        .translate_to_sql(&Pg2SqliteOptions::default())
-        .expect_err("expected a translation refusal")
-        .to_string()
-}
-
 // ── Finding 1: TIMESTAMPTZ minute-less offsets (±HH → ±HH:MM) ─────────────
 //
 // PostgreSQL accepts '+02' offsets; SQLite date functions return NULL for them.
@@ -220,28 +211,19 @@ fn cast_date_to_timestamp_adds_midnight() {
     assert_eq!(result, "2024-12-31 00:00:00", "date cast to timestamp must be midnight");
 }
 
-// ── Finding 5: Leap-second TIME literal ────────────────────────────────────
-//
-// PostgreSQL normalises time '23:59:60' to 24:00:00; SQLite cannot represent
-// that boundary. The fix refuses the literal at translation time.
-
-/// time '23:59:60' TypedString form is refused.
 #[test]
-fn leap_second_typed_string_is_refused() {
-    let err = translate_err("SELECT time '23:59:60';");
-    assert!(
-        err.contains("leap second") || err.contains("second=60"),
-        "refusal must mention leap second, got: {err}"
+fn leap_second_typed_string_is_normalized() {
+    assert_eq!(
+        run_translated_with("SELECT time '23:59:60';", &Pg2SqliteOptions::default()),
+        [Some("24:00:00".to_string())]
     );
 }
 
-/// CAST('23:59:60' AS TIME) is refused.
 #[test]
-fn leap_second_cast_is_refused() {
-    let err = translate_err("SELECT CAST('23:59:60' AS TIME);");
-    assert!(
-        err.contains("leap second") || err.contains("second=60"),
-        "refusal must mention leap second, got: {err}"
+fn leap_second_cast_is_normalized() {
+    assert_eq!(
+        run_translated_with("SELECT CAST('23:59:60' AS TIME);", &Pg2SqliteOptions::default()),
+        [Some("24:00:00".to_string())]
     );
 }
 
