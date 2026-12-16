@@ -180,11 +180,12 @@ pub(crate) fn try_map_expr_children<E>(
                 })
             })?
         }
-        Expr::Like { negated, any, expr: inner, pattern, escape_char } => {
+        Expr::Like { negated, any, kind, expr: inner, pattern, escape_char } => {
             rebuild(|| {
                 Ok(Expr::Like {
                     negated: *negated,
                     any: *any,
+                    kind: *kind,
                     expr: Box::new(f(inner)?),
                     pattern: Box::new(f(pattern)?),
                     escape_char: escape_char.clone(),
