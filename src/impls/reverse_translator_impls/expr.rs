@@ -4,8 +4,9 @@
 use sql_traits::structs::ParserDB;
 use sqlparser::{
     ast::{
-        BinaryOperator, CaseWhen, DataType, Expr, Ident, InTarget, ObjectName, ObjectNamePart,
-        UnaryOperator, Value, ValueWithSpan, helpers::attached_token::AttachedToken,
+        BinaryOperator, CaseWhen, DataType, Expr, Ident, InTarget, LikeKind, ObjectName,
+        ObjectNamePart, UnaryOperator, Value, ValueWithSpan,
+        helpers::attached_token::AttachedToken,
     },
     tokenizer::Span,
 };
@@ -119,6 +120,7 @@ fn translate_glob_to_like(
     Ok(Expr::Like {
         negated,
         any: false,
+        kind: LikeKind::Like,
         expr: Box::new(translated_expr),
         pattern: Box::new(Expr::Value(ValueWithSpan {
             value: Value::SingleQuotedString(like_pat),
@@ -478,7 +480,7 @@ impl ReverseTranslator for Expr {
                 reverse_pseudo_expression_name(self, ident, schema, options)
             }
 
-            Expr::Like { negated, any, expr, pattern, escape_char }
+            Expr::Like { negated, any, kind: LikeKind::Like, expr, pattern, escape_char }
                 if escape_char.as_ref().is_none_or(|escape| is_backslash_escape(escape)) =>
             {
                 reverse_like(self, *negated, *any, expr, pattern, schema, options)

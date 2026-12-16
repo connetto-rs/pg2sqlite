@@ -34,9 +34,9 @@ use core::ops::ControlFlow;
 use sql_traits::{structs::ParserDB, utils::walk::walk_expressions};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
-    FunctionArguments, Ident, InTarget, ObjectName, OrderByExpr, OrderByOptions, Query, SelectItem,
-    SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, TableWithJoins, Value,
-    ValueWithSpan,
+    FunctionArguments, Ident, InTarget, LikeKind, ObjectName, OrderByExpr, OrderByOptions, Query,
+    SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, TableWithJoins,
+    Value, ValueWithSpan,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -293,6 +293,7 @@ pub(crate) fn pattern_matches_any_element(
     let matches_element = Expr::Like {
         negated,
         any: false,
+        kind: LikeKind::Like,
         expr: Box::new(subject),
         pattern: Box::new(json_each_column(VALUE_COLUMN)),
         escape_char,
@@ -317,6 +318,7 @@ pub(crate) fn pattern_matches_any_element_folded(
     let matches_element = Expr::Like {
         negated,
         any: false,
+        kind: LikeKind::Like,
         expr: Box::new(subject),
         pattern: Box::new(element),
         escape_char,

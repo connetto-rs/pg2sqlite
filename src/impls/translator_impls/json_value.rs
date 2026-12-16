@@ -8,7 +8,8 @@
 use sql_traits::structs::ParserDB;
 use sql_values::postgres::PgNumeric;
 use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, Expr, TimezoneInfo, UnaryOperator, Value, ValueWithSpan,
+    BinaryOperator, CastKind, DataType, Expr, LikeKind, TimezoneInfo, UnaryOperator, Value,
+    ValueWithSpan,
 };
 
 #[cfg(not(feature = "std"))]
@@ -421,6 +422,7 @@ fn like(value: &Expr, pattern: &str) -> Expr {
     Expr::Like {
         negated: false,
         any: false,
+        kind: LikeKind::Like,
         expr: Box::new(value.clone()),
         pattern: Box::new(string_literal(pattern)),
         escape_char: None,

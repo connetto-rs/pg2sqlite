@@ -10,9 +10,9 @@ use sqlparser::{
     ast::{
         AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, DataType,
         DateTimeField, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr, Ident,
-        InTarget, Interval, JsonKeyUniqueness, JsonPredicateType, ObjectName, ObjectNamePart,
-        Query, SelectItem, SetExpr, Subscript, TableAlias, TableFactor, UnaryOperator, Value,
-        ValueWithSpan, helpers::attached_token::AttachedToken,
+        InTarget, Interval, JsonKeyUniqueness, JsonPredicateType, LikeKind, ObjectName,
+        ObjectNamePart, Query, SelectItem, SetExpr, Subscript, TableAlias, TableFactor,
+        UnaryOperator, Value, ValueWithSpan, helpers::attached_token::AttachedToken,
     },
     tokenizer::Span,
 };
@@ -5063,7 +5063,7 @@ impl TranslateUnfinished for Expr {
                 }
                 translate_distinct_comparison(left, right, is_not_distinct, schema, options, emit)?
             }
-            Expr::Like { negated, any, expr, pattern, escape_char } => {
+            Expr::Like { negated, any, kind: LikeKind::Like, expr, pattern, escape_char } => {
                 rebuild(|| -> Result<Expr, crate::errors::Error> {
                     let translated_escape = escape_char
                         .as_deref()
@@ -5080,6 +5080,7 @@ impl TranslateUnfinished for Expr {
                     Ok(Expr::Like {
                         negated: *negated,
                         any: *any,
+                        kind: LikeKind::Like,
                         expr: Box::new(expr.translate_with_warnings(schema, options, emit)?),
                         pattern: Box::new(pattern.translate_with_warnings(schema, options, emit)?),
                         escape_char: escape,
@@ -5113,6 +5114,7 @@ impl TranslateUnfinished for Expr {
                     Ok(Expr::Like {
                         negated: *negated,
                         any: false,
+                        kind: LikeKind::Like,
                         expr: Box::new(subject),
                         pattern: Box::new(simple_function_expr(
                             fold,
