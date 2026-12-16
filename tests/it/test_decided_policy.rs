@@ -191,6 +191,16 @@ fn the_branch_the_acting_role_keeps_still_decides() {
     assert_eq!(parents(&mut connection), [Some(1); 3]);
 }
 
+/// `keeper` may not read `blocks`, so `authz.unblocked()` raises, and
+/// PostgreSQL may run either operand of `OR` first, so the branch stays.
+#[test]
+fn a_branch_calling_a_helper_that_may_raise_stays() {
+    let script = script(UNBLOCKED, "app, bot")
+        .replace("GRANT SELECT ON blocks TO app, keeper;", "GRANT SELECT ON blocks TO app;");
+    let detail = refusal(&script, "bot");
+    assert!(detail.contains("unblocked") && detail.contains("blocks"), "{detail}");
+}
+
 /// PostgreSQL checks `EXECUTE` on every function a statement calls before
 /// running any branch of it.
 #[test]

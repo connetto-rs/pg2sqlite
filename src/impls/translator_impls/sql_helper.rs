@@ -34,8 +34,9 @@ use core::{borrow::Borrow, convert::Infallible, ops::ControlFlow};
 use sql_traits::{
     errors::LookupError,
     structs::{
-        ColumnDefinition, Deployment, ExpressionContext, ExpressionScope, FunctionKind,
-        IdentifierCase, ParserDB, ReturnedOutput, ReturnedValue, TargetName, UnqualifiedName,
+        Assumption, ColumnDefinition, Deployment, ExpressionContext, ExpressionScope, FunctionKind,
+        IdentifierCase, ParserDB, Raising, ReturnedOutput, ReturnedValue, TargetName,
+        UnqualifiedName,
     },
     traits::{ColumnLike, DatabaseLike, FunctionLike, RoleLike, SchemaLike, TableLike},
     utils::{
@@ -383,7 +384,9 @@ fn expanded_expression<'s>(
 /// Writes each condition `body` decides as its value and drops the branches
 /// it rules out, checking that `role` may make every call those branches
 /// make, where the stand-in at index `n` reads `values[n]`, then writes each
-/// stand-in left back as `written[n]`.
+/// stand-in left back as `written[n]`. A condition is decided before its
+/// operands, so an operand written as its value never hides from its
+/// condition that PostgreSQL computes it at run time.
 fn fold_stood_in<V: Borrow<Expr>>(
     body: &mut Expr,
     values: &[V],
@@ -400,10 +403,9 @@ fn fold_stood_in<V: Borrow<Expr>>(
             _ => Ok(()),
         }
     };
-    let flow = walk_expressions_mut(&mut *body, |expr| {
-        decider.fold(expr, &mut check).map_or_else(ControlFlow::Break, ControlFlow::Continue)
-    });
-    if let ControlFlow::Break(error) = flow {
+    if let ControlFlow::Break(error) =
+        walk_mut(&mut *body, &mut Folding { decider: &decider, check: &mut check })
+    {
         return Err(error);
     }
     let _: ControlFlow<()> = walk_expressions_mut(body, |expr| {
@@ -413,6 +415,20 @@ fn fold_stood_in<V: Borrow<Expr>>(
         ControlFlow::Continue(())
     });
     Ok(())
+}
+
+/// Folds each expression the walk meets before its subexpressions.
+struct Folding<'f, 'd, 'o> {
+    decider: &'f Decider<'d, 'o>,
+    check: &'f mut dyn FnMut(&Function) -> Result<(), Error>,
+}
+
+impl VisitorMut for Folding<'_, '_, '_> {
+    type Break = Error;
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Error> {
+        self.decider.fold(expr, self.check).map_or_else(ControlFlow::Break, ControlFlow::Continue)
+    }
 }
 
 /// The role a call in the statement being translated runs as: the owner of
@@ -1257,6 +1273,33 @@ pub(crate) fn owner<'s>(
              call with_schema_owner_role with the role that runs the schema",
         )
     })
+}
+
+/// Whether a call to `helper`, named `name`, never raises whatever its
+/// arguments, as sql-traits reads the call with each parameter bound to its
+/// own `$n`. The body runs as the owner of a `SECURITY DEFINER` helper and
+/// as any acting role of the deployment otherwise, each table it reads
+/// needing that role's `SELECT` and policies that never raise. A failed
+/// lookup answers `false`.
+pub(crate) fn never_raises(
+    name: &ObjectName,
+    helper: &CreateFunction,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> bool {
+    let inputs = helper.argument_modes().filter(|mode| !matches!(mode, ArgMode::Out)).count();
+    let parameters = (1..=inputs).map(|position| format!("${position}")).collect::<Vec<_>>();
+    let Ok(call) = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(&format!("{name}({})", parameters.join(", ")))
+        .and_then(|mut parser| parser.parse_expr())
+    else {
+        return false;
+    };
+    let scope = ExpressionScope::FunctionBody(helper);
+    let deployment = options.get_deployment().map(Assumption::Deployment);
+    ExpressionContext::for_expression(&call, &scope, schema, IdentifierCase::AsWritten)
+        .and_then(|context| context.truth_under(&call, deployment.as_slice()))
+        .is_ok_and(|truth| truth.raising == Raising::Never)
 }
 
 /// The prefix of the `WITH` query holding the arguments of a call to a body

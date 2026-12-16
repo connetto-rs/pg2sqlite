@@ -2,16 +2,12 @@
 //! PostgreSQL plans a statement for them: the body of a helper, naming no
 //! relation, for the arguments it is called with, and a policy's condition.
 //!
-//! A comparison of literals and of the session reads the replica answers with
-//! a literal, as `current_setting('role')` answers the acting role, is
-//! decided, and so are the `NOT`, `AND`, `OR`, `IN` and `CASE` over decided
-//! operands and a subquery selecting a decided value from nothing. A
-//! parameter reads the argument bound to it, and a call in a policy's
-//! condition to a helper whose body reads no relation reads the expression it
-//! expands to. A branch a decided condition rules out is dropped before any
-//! call in it is expanded or refused. `AND` and `OR` are decided left to
-//! right, the order PostgreSQL evaluates them in, so an operand left of the
-//! deciding one stays. An `AND` or `OR` whose decided operand leaves it the
+//! A condition is decided where expr-eval reads it as one boolean on every
+//! request, never `NULL` and never raising, in the scope
+//! [`DecidingContext`] reads it in. A call in a policy's condition to a
+//! helper whose body reads no relation reads the expression it expands to. A
+//! branch a decided condition rules out is dropped before any call in it is
+//! expanded or refused. An `AND` or `OR` whose decided operand leaves it the
 //! value of its other operand, a boolean, is written as that operand. A
 //! `CASE` is decided only where the branch left has the type its branches
 //! share.
@@ -24,9 +20,14 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{structs::ParserDB, utils::walk::walk_expressions};
-use sqlparser::ast::{
-    BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, InTarget, UnaryOperator, Value,
-    helpers::attached_token::AttachedToken,
+use sqlparser::{
+    ast::{
+        BinaryOperator, CaseWhen, Expr, Function, Value, helpers::attached_token::AttachedToken,
+    },
+    dialect::PostgreSqlDialect,
+};
+use sqlparser_expr_eval::{
+    Evaluation, Guarantees, evaluate, evaluate_comparison, sql_values::postgres::PgValue,
 };
 
 #[cfg(not(feature = "std"))]
@@ -35,18 +36,10 @@ use crate::{
     errors::Error,
     impls::{
         expression_type::{common_type, type_name},
-        function_helpers::{scalar_subquery_projection, string_literal_text},
-        session_variable,
+        scope_context::DecidingContext,
     },
     options::TranslationContext,
 };
-
-/// A value the translation knows on every request it serves.
-#[derive(PartialEq, Eq)]
-enum Known {
-    Text(String),
-    Bool(bool),
-}
 
 /// What decides the conditions of one helper's body or one policy's
 /// condition.
@@ -58,7 +51,7 @@ pub(crate) struct Decider<'d, 'o> {
     pub(crate) bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
 }
 
-impl Decider<'_, '_> {
+impl<'d, 'o> Decider<'d, 'o> {
     /// Writes `expr` as its value when it is a decided condition, as the arms
     /// its decided conditions leave when it is a `CASE`, and as its boolean
     /// operand when it is an `AND` or `OR` whose other operand is decided and
@@ -84,13 +77,12 @@ impl Decider<'_, '_> {
         if is_boolean_literal(expr) {
             return Ok(());
         }
-        match self.known(expr) {
-            Some(Known::Bool(value)) => {
+        match self.truth(expr) {
+            Some(value) => {
                 check_calls(expr, check)?;
                 *expr = Expr::Value(Value::Boolean(value).into());
                 Ok(())
             }
-            Some(Known::Text(_)) => Ok(()),
             None => self.fold_neutral(expr, check),
         }
     }
@@ -105,13 +97,13 @@ impl Decider<'_, '_> {
     ) -> Result<(), Error> {
         let Expr::BinaryOp { left, op, right } = expr else { return Ok(()) };
         let neutral = match op {
-            BinaryOperator::And => Known::Bool(true),
-            BinaryOperator::Or => Known::Bool(false),
+            BinaryOperator::And => true,
+            BinaryOperator::Or => false,
             _ => return Ok(()),
         };
-        let (dropped, kept) = if self.known(left).as_ref() == Some(&neutral) {
+        let (dropped, kept) = if self.truth(left) == Some(neutral) {
             (left, right)
-        } else if self.known(right).as_ref() == Some(&neutral) {
+        } else if self.truth(right) == Some(neutral) {
             (right, left)
         } else {
             return Ok(());
@@ -146,22 +138,10 @@ impl Decider<'_, '_> {
         else_result: Option<&Expr>,
         check: &mut dyn FnMut(&Function) -> Result<(), Error>,
     ) -> Result<Option<Expr>, Error> {
-        let operand_value = match operand {
-            Some(operand) => {
-                match self.known(operand) {
-                    Some(value) => Some(value),
-                    None => return Ok(None),
-                }
-            }
-            None => None,
-        };
         let selects = |arm: &CaseWhen| {
-            let value = self.known(&arm.condition)?;
-            match (&operand_value, value) {
-                (None, Known::Bool(selected)) => Some(selected),
-                (Some(Known::Text(operand)), Known::Text(value)) => Some(*operand == value),
-                (Some(Known::Bool(operand)), Known::Bool(value)) => Some(*operand == value),
-                _ => None,
+            match operand {
+                Some(operand) => self.equality(operand, &arm.condition),
+                None => self.truth(&arm.condition),
             }
         };
         let mut kept = Vec::new();
@@ -213,85 +193,38 @@ impl Decider<'_, '_> {
         Ok(Some(folded))
     }
 
-    /// The value `expr` has on every request, when the translation knows it.
-    fn known(&self, expr: &Expr) -> Option<Known> {
-        let truth = |expr: &Expr| {
-            match self.known(expr)? {
-                Known::Bool(value) => Some(value),
-                Known::Text(_) => None,
-            }
-        };
-        let text = |expr: &Expr| {
-            match self.known(expr)? {
-                Known::Text(value) => Some(value),
-                Known::Bool(_) => None,
-            }
-        };
-        if let Some(argument) = (self.bound)(expr) {
-            return self.known(argument);
-        }
-        match expr {
-            Expr::Nested(inner) => self.known(inner),
-            Expr::Subquery(_) => self.known(scalar_subquery_projection(expr)?),
-            Expr::Value(value) => {
-                match &value.value {
-                    Value::Boolean(value) => Some(Known::Bool(*value)),
-                    other => string_literal_text(other).map(|text| Known::Text(text.to_owned())),
-                }
-            }
-            Expr::Cast {
-                kind: CastKind::Cast | CastKind::DoubleColon,
-                expr,
-                data_type: DataType::Text,
-                format: None,
-            } => text(expr).map(Known::Text),
-            Expr::Function(_) => {
-                let read = session_variable::session_read(expr)?;
-                // A read the replica cannot answer stays, and its translation
-                // refuses it.
-                let Expr::Value(answer) =
-                    session_variable::translate_session_read(&read, self.schema, self.options)
-                        .ok()?
-                else {
-                    return None;
-                };
-                string_literal_text(&answer.value).map(|text| Known::Text(text.to_owned()))
-            }
-            Expr::BinaryOp {
-                left,
-                op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq),
-                right,
-            } => {
-                let equal = text(left)? == text(right)?;
-                Some(Known::Bool(equal == (*op == BinaryOperator::Eq)))
-            }
-            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
-                if truth(left)? {
-                    truth(right).map(Known::Bool)
-                } else {
-                    Some(Known::Bool(false))
-                }
-            }
-            Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
-                if truth(left)? {
-                    Some(Known::Bool(true))
-                } else {
-                    truth(right).map(Known::Bool)
-                }
-            }
-            Expr::UnaryOp { op: UnaryOperator::Not, expr } => {
-                truth(expr).map(|value| Known::Bool(!value))
-            }
-            Expr::In { expr, target: InTarget::List(list), negated, .. } => {
-                let operand = text(expr)?;
-                let mut found = false;
-                for item in list {
-                    found |= text(item)? == operand;
-                }
-                Some(Known::Bool(found != *negated))
-            }
-            _ => None,
-        }
+    /// The scope a condition is decided in.
+    fn context(&self) -> DecidingContext<'d, 'o> {
+        DecidingContext::new(self.schema, self.options, self.bound)
+    }
+
+    /// The boolean `expr` answers on every request, when it is one.
+    fn truth(&self, expr: &Expr) -> Option<bool> {
+        let evaluation =
+            evaluate(expr, &PostgreSqlDialect {}, &mut self.context(), &Guarantees::new());
+        constant_boolean(&evaluation.ok()?)
+    }
+
+    /// The boolean `operand = value` answers on every request, when it is
+    /// one, as a simple `CASE` compares its operand with an arm's value.
+    fn equality(&self, operand: &Expr, value: &Expr) -> Option<bool> {
+        let evaluation = evaluate_comparison(
+            operand,
+            value,
+            None,
+            &PostgreSqlDialect {},
+            &mut self.context(),
+            &Guarantees::new(),
+        );
+        constant_boolean(&evaluation.ok()?)
+    }
+}
+
+/// The boolean `evaluation` always is, never `NULL` and never raising.
+fn constant_boolean(evaluation: &Evaluation) -> Option<bool> {
+    match evaluation.constant()? {
+        PgValue::Boolean(value) => Some(*value),
+        _ => None,
     }
 }
 
