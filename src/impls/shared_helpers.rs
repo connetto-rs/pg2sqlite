@@ -12,6 +12,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, TableLike},
     utils::walk::{walk, walk_expressions},
 };
+use sql_values::postgres::{CastValue, PgNumeric, number_constant};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, CastKind, ColumnOption, Cte, CteAsMaterialized,
     DataType, Expr, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, FromTable, Function,
@@ -1582,50 +1583,53 @@ pub(crate) fn rescale_minor_units(value: Expr, from: u32, to: u32) -> Expr {
     }))
 }
 
-/// Rewrite a decimal literal as the integer count of minor units at `scale`.
-///
-/// The digits are moved rather than multiplied as a float, so `19.99` at scale
-/// 2 is 1999 and not 1998.9999999999998. A literal finer than the column is
-/// refused rather than rounded.
-pub(crate) fn scale_decimal_literal(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error> {
-    let (negated, digits) = match expr {
-        Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. }) => (false, digits),
+/// Reads a numeric token or quoted numeric input.
+pub(crate) fn numeric_literal_value(expr: &Expr) -> Option<PgNumeric> {
+    let (negated, value) = match unnest(expr) {
+        Expr::Value(value) => (false, &value.value),
         Expr::UnaryOp { op: op @ (UnaryOperator::Minus | UnaryOperator::Plus), expr } => {
-            match expr.as_ref() {
-                Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. }) => {
-                    (matches!(op, UnaryOperator::Minus), digits)
+            match unnest(expr) {
+                Expr::Value(value) if matches!(value.value, Value::Number(..)) => {
+                    (matches!(op, UnaryOperator::Minus), &value.value)
                 }
-                _ => return Ok(None),
+                _ => return None,
             }
         }
-        _ => return Ok(None),
+        _ => return None,
     };
+    let number = match value {
+        Value::Number(digits, _) => {
+            match number_constant(digits).ok()? {
+                CastValue::Integer(number) => PgNumeric::from(number),
+                CastValue::Bigint(number) => PgNumeric::from(number),
+                CastValue::Numeric(number) => number,
+                _ => return None,
+            }
+        }
+        Value::SingleQuotedString(text) => PgNumeric::parse(text).ok()?,
+        _ => return None,
+    };
+    Some(if negated { -number } else { number })
+}
 
-    if digits.contains(['e', 'E']) {
+/// Emits exact integer minor units, refusing values finer than `scale`.
+pub(crate) fn scale_decimal_literal(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error> {
+    let Some(number) = numeric_literal_value(expr) else { return Ok(None) };
+    let multiplier = 10_i64.checked_pow(scale).map(PgNumeric::from).ok_or_else(|| {
+        Error::forward_refusal(format!("numeric scale {scale} exceeds integer minor units."))
+    })?;
+    let scaled = number
+        .checked_mul(&multiplier)
+        .map_err(|error| Error::forward_refusal(error.to_string()))?;
+    if !scaled.is_integral() {
         return Err(Error::forward_refusal(format!(
-            "the literal {digits} is in exponent notation, which this translator does not scale \
-             onto a NUMERIC column. Write it in full."
+            "the literal {expr} cannot be represented exactly at the column's scale {scale}."
         )));
     }
-
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits.as_str(), ""));
-    let fraction_digits = u32::try_from(fraction.len()).unwrap_or(u32::MAX);
-    if fraction_digits > scale {
-        return Err(Error::forward_refusal(format!(
-            "the literal {digits} has {fraction_digits} decimal places and the column holds \
-             {scale}. PostgreSQL would round it, which silently changes the value, so write it \
-             at the column's scale instead."
-        )));
-    }
-
-    // Provably in range: `fraction_digits <= scale` was just checked, and a
-    // scale is at most MAX_NUMERIC_PRECISION.
-    let padding = "0".repeat(usize::try_from(scale - fraction_digits).unwrap_or(0));
-    let minor_units = format!("{}{whole}{fraction}{padding}", if negated { "-" } else { "" });
-    Ok(Some(Expr::Value(ValueWithSpan {
-        value: Value::Number(minor_units, false),
-        span: sqlparser::tokenizer::Span::empty(),
-    })))
+    let minor_units = scaled.to_i64_rounded().ok_or_else(|| {
+        Error::forward_refusal(format!("the literal {expr} exceeds integer minor units."))
+    })?;
+    Ok(Some(crate::impls::function_helpers::number_literal(&minor_units.to_string())))
 }
 
 /// The minor-unit scale of a declared type, or `None` when it is not a
@@ -2231,25 +2235,13 @@ pub(crate) fn typed_text_literal(data_type: &DataType, expr: &Expr) -> Result<Op
     Ok(None)
 }
 
-/// Reads a quoted decimal, `'1.50'` or `' -2.5 '`, back as the number literal
-/// it coerces to, or `None` when the text is not one number.
+/// Reads quoted numeric input as a finite number literal.
 pub(crate) fn quoted_decimal_as_number(text: &str) -> Option<Expr> {
-    let trimmed = text.trim();
-    let unsigned = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
-    let shape_holds = !unsigned.is_empty()
-        && unsigned.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && unsigned.chars().filter(|c| *c == '.').count() <= 1
-        && unsigned.chars().any(|c| c.is_ascii_digit());
-    if !shape_holds {
+    let number = PgNumeric::parse(text).ok()?;
+    if number.is_nan() || number.is_infinite() {
         return None;
     }
-
-    let digits =
-        if trimmed.starts_with('-') { format!("-{unsigned}") } else { unsigned.to_string() };
-    Some(Expr::Value(ValueWithSpan {
-        value: Value::Number(digits, false),
-        span: sqlparser::tokenizer::Span::empty(),
-    }))
+    Some(crate::impls::function_helpers::number_literal(&number.to_string()))
 }
 
 fn numeric_text_literal(expr: &Expr) -> Result<Option<Expr>, Error> {
