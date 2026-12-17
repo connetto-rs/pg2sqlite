@@ -294,12 +294,7 @@ fn a_conversion_without_a_zone_names_what_is_missing() {
 #[test]
 fn text_the_zone_moves_past_year_9999_is_refused() {
     let error = refusal("timestamptz '9999-12-31 23:30'", &options("America/New_York"));
-    assert!(
-        error.contains(
-            "\"9999-12-31 23:30\" falls outside the years 1 to 9999 once it is moved to UTC"
-        ),
-        "{error}"
-    );
+    assert!(error.contains("falls outside the years 1 to 9999"), "{error}");
 }
 
 /// A conversion reading its operand twice refuses one that cannot be

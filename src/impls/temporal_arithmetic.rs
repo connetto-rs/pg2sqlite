@@ -253,8 +253,8 @@ fn shift_date(
     let count = integer_literal_value(&days);
     if let (Some(literal), Some(count)) = (single_quoted_literal(&date), count) {
         let count = if *op == BinaryOperator::Minus { count.checked_neg() } else { Some(count) };
-        if let Some(year) =
-            count.and_then(|count| temporal_literals::year_after_shift(literal, 0, count, 0))
+        if let Some(count) = count
+            && let Some(year) = temporal_literals::year_after_shift(literal, 0, count, 0)?
             && !(1..=9999).contains(&year)
         {
             return Err(temporal_literals::arithmetic_outside_four_digit_years(&operation, year));

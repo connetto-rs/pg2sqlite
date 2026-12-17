@@ -37,6 +37,49 @@ fn run(pg: &str) -> Vec<String> {
     rows.into_iter().map(|row| row.expect("the probe must not answer NULL")).collect()
 }
 
+#[test]
+fn timestamp_literal_rounds_away_from_postgres_epoch() {
+    assert_eq!(
+        run("SELECT CAST('1999-12-31 23:59:59.5' AS timestamp(0));"),
+        ["1999-12-31 23:59:59"]
+    );
+}
+
+#[test]
+fn timestamptz_literal_rounds_away_from_postgres_epoch() {
+    assert_eq!(
+        run("SELECT CAST('1999-12-31 23:59:59.5+00' AS timestamp(0) with time zone);"),
+        ["1999-12-31 23:59:59.000000+00:00"]
+    );
+}
+
+#[test]
+fn date_epoch_literal_is_stored_as_calendar_date() {
+    assert_eq!(run("SELECT DATE 'epoch';"), ["1970-01-01"]);
+}
+
+#[test]
+fn timetz_offset_seconds_are_refused() {
+    let error = Pg2Sqlite::default()
+        .sql("SELECT TIMETZ '12:00:00+01:02:03';")
+        .unwrap()
+        .translate(&Pg2SqliteOptions::default())
+        .expect_err("offset seconds cannot be stored")
+        .to_string();
+    assert!(error.contains("offset seconds"), "{error}");
+}
+
+#[test]
+fn rounding_past_the_postgres_timestamp_range_is_refused() {
+    let error = Pg2Sqlite::default()
+        .sql("SELECT CAST('294276-12-31 23:59:59.9+00' AS TIMESTAMPTZ(0));")
+        .unwrap()
+        .translate(&Pg2SqliteOptions::default())
+        .expect_err("the rounded timestamp cannot be stored")
+        .to_string();
+    assert!(error.contains("outside the years 1 to 9999"), "{error}");
+}
+
 // ── literals written into precision columns ────────────────────────────────
 
 /// INSERT rounds each column's literal to its precision. PostgreSQL prints
