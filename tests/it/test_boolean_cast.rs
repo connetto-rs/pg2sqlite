@@ -178,7 +178,7 @@ fn an_operator_read_as_a_boolean_keeps_its_grouping() {
     .expect("translate");
     let script = format!("{};", statements.join(";\n"));
     let database = ParseOptions::default()
-        .parse::<SQLiteDialect>(&script)
+        .parse(&SQLiteDialect {}, &script)
         .expect("the translation parses as SQLite");
     let findings: Vec<String> = DefaultConstrainer::<ParserDB>::default()
         .diagnostics(&database)

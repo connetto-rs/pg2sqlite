@@ -1429,7 +1429,7 @@ impl Pg2Sqlite {
             Some(zone) => options.with_session_time_zone(zone)?,
             None => options,
         };
-        Ok(options.ingestor::<PostgreSqlDialect>("translation_db".to_owned()))
+        Ok(options.ingestor(&PostgreSqlDialect {}, "translation_db".to_owned()))
     }
 
     fn build_translation_schema(

@@ -248,7 +248,7 @@ fn sqlippy_finds_no_shared_filter_in_the_body_of_merged_refusals() {
     let statements = helpers::translate_pg(&two_keys(), &options()).expect("translate");
     let database = ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(&format!("{};", statements.join(";\n")))
+        .parse(&SQLiteDialect {}, &format!("{};", statements.join(";\n")))
         .expect("the translation parses as SQLite");
     let mut constrainer = DefaultConstrainer::<ParserDB>::default();
     constrainer.set_group_level(LintGroup::Perf, Level::Warn);

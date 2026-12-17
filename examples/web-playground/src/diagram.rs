@@ -201,7 +201,7 @@ fn sqlite_schema(
     statements: Vec<Statement>,
     connection: &mut SqliteConnection,
 ) -> Result<ParserDB, DiagramError> {
-    let mut ingestor = ParserDBIngestor::new::<SQLiteDialect>("main".to_owned());
+    let mut ingestor = ParserDBIngestor::new(&SQLiteDialect {}, "main".to_owned());
     for statement in statements {
         ingestor = match &statement {
             Statement::CreateVirtualTable { name, .. } => {

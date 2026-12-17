@@ -13,8 +13,8 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
-    Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult,
-    PostgreSqlOptions, Resolved, Type, Volatility, builtin_type, evaluate,
+    Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult, Resolved,
+    Type, Volatility, builtin_type, evaluate,
 };
 
 #[cfg(not(feature = "std"))]
@@ -60,13 +60,7 @@ pub(crate) fn expression_evaluation(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Evaluation, Error> {
-    evaluate(
-        expr,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut ScopeContext { schema, options },
-        &Guarantees::new(),
-    )
+    evaluate(expr, &PostgreSqlDialect {}, &mut ScopeContext { schema, options }, &Guarantees::new())
 }
 
 /// Whether `expr` may hold an infinity once SQLite's date functions read it.

@@ -198,7 +198,7 @@ fn the_filter_every_statement_tests_is_the_trigger_condition() {
     let script = format!("{};", statements.join(";\n"));
     let replica = ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(&script)
+        .parse(&SQLiteDialect {}, &script)
         .expect("the translation parses as SQLite");
     let constrainer: GenericConstrainer<ParserDB> = TriggerFilterInBody::default().into();
     assert!(constrainer.validate_schema(&replica).is_ok(), "{script}");
