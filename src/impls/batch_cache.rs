@@ -41,6 +41,8 @@ pub(crate) struct BatchCache {
     pub(crate) helper_queries: HelperQueries,
     /// Whether each table receives foreign key actions past its guards.
     pub(crate) key_action_receivers: KeyActionReceivers,
+    /// The classes of the keys schemas bind bodies against.
+    pub(crate) key_classes: KeyClasses,
     /// The captures each state of the replica keeps for body statements.
     pub(crate) body_captures: BodyCaptures,
     /// Why the replica leaves each trigger to the server, by its confined
@@ -86,6 +88,7 @@ impl BatchCache {
             role_tables: core::mem::take(&mut self.role_tables),
             keys: core::mem::take(&mut self.keys),
             key_indexes: core::mem::take(&mut self.key_indexes),
+            key_classes: core::mem::take(&mut self.key_classes),
         }
     }
 
@@ -97,6 +100,7 @@ impl BatchCache {
         self.role_tables = kept.role_tables;
         self.keys = kept.keys;
         self.key_indexes = kept.key_indexes;
+        self.key_classes = kept.key_classes;
     }
 }
 
@@ -108,6 +112,46 @@ pub(crate) struct RoleIndependent {
     role_tables: RoleTables,
     keys: KeptKeys,
     key_indexes: KeyIndexes,
+    key_classes: KeyClasses,
+}
+
+impl RoleIndependent {
+    /// The classes of the keys schemas bind bodies against, which preparing
+    /// a batch fills before any translation reads them.
+    pub(crate) const fn key_classes(&mut self) -> &mut KeyClasses {
+        &mut self.key_classes
+    }
+}
+
+/// The class of the keys each schema bodies bind against binds, by the
+/// schema's address, schemas binding equal keys sharing one.
+#[derive(Default, Clone)]
+pub(crate) struct KeyClasses {
+    classes: BTreeMap<usize, usize>,
+    /// The keys each class binds.
+    bound: Vec<BoundKeys>,
+}
+
+impl KeyClasses {
+    /// The class of the keys the schema at `written` binds, when known.
+    pub(crate) fn class(&self, written: usize) -> Option<usize> {
+        self.classes.get(&written).copied()
+    }
+
+    /// The keys `class` binds.
+    pub(crate) fn bound(&self, class: usize) -> &BoundKeys {
+        &self.bound[class]
+    }
+
+    /// Classes the schema at `written`, which binds `keys`.
+    pub(crate) fn classify(&mut self, written: usize, keys: BoundKeys) -> usize {
+        let class = self.bound.iter().position(|bound| *bound == keys).unwrap_or_else(|| {
+            self.bound.push(keys);
+            self.bound.len() - 1
+        });
+        self.classes.insert(written, class);
+        class
+    }
 }
 
 /// What each role holds on each table, by the addresses of the schema, the
@@ -203,11 +247,6 @@ impl KeyActionReceivers {
 /// schemas they read it from.
 #[derive(Default, Clone)]
 pub(crate) struct BodyCaptures {
-    /// The class of the keys each schema bodies bind against binds, by the
-    /// schema's address, schemas binding equal keys sharing one.
-    classes: BTreeMap<usize, usize>,
-    /// The keys each class binds.
-    bound: Vec<BoundKeys>,
     /// The tables live bodies write, by the replica's address and the
     /// functions, folded, its live triggers run.
     observed: BTreeMap<usize, BTreeMap<Vec<String>, Rc<BTreeSet<String>>>>,
@@ -217,8 +256,9 @@ pub(crate) struct BodyCaptures {
     /// Whether SQLite keeps no key into each table, folded, by the replica's
     /// address, with the triggers the batch leaves.
     no_keys: BTreeMap<usize, Vec<NoKeys>>,
-    /// The captures, by the replica's address and the class of the keys, with
-    /// the tables live bodies write and the triggers the batch leaves.
+    /// The captures, by the replica's address and the [`KeyClasses`] class of
+    /// the keys, with the tables live bodies write and the triggers the batch
+    /// leaves.
     captures: BTreeMap<(usize, usize), Vec<KeptCaptures>>,
 }
 
@@ -235,21 +275,6 @@ type NoKeys = (Vec<TableTrigger>, BTreeMap<String, bool>);
 pub(crate) type BodyKey = (usize, Option<usize>, String);
 
 impl BodyCaptures {
-    /// The class of the keys the schema at `written` binds, when known.
-    pub(crate) fn class(&self, written: usize) -> Option<usize> {
-        self.classes.get(&written).copied()
-    }
-
-    /// Classes the schema at `written`, which binds `keys`.
-    pub(crate) fn classify(&mut self, written: usize, keys: BoundKeys) -> usize {
-        let class = self.bound.iter().position(|bound| *bound == keys).unwrap_or_else(|| {
-            self.bound.push(keys);
-            self.bound.len() - 1
-        });
-        self.classes.insert(written, class);
-        class
-    }
-
     /// The tables live bodies running `functions` write in the replica at
     /// `replica`, when kept.
     pub(crate) fn observed(
