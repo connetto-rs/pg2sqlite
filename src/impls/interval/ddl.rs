@@ -16,7 +16,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        object_name::{COLUMN_LOOKUP_CASE, last_ident, quoted_ident, resolve_translation_table},
+        object_name::{COLUMN_LOOKUP_CASE, last_ident, quoted_ident, resolve_key_parent},
         translator_impls::{insert::postgres_constraint_name, off_replica::OffReplica},
     },
     options::TranslationContext,
@@ -183,14 +183,14 @@ fn reject_foreign_key(
     options: &TranslationContext<'_>,
 ) -> Result<(), Error> {
     if options.is_foreign_keys_omitted()
-        || OffReplica::of(&fk.foreign_table, schema, options)?.is_some()
+        || OffReplica::referenced_by(fk, schema, options)?.is_some()
     {
         return Ok(());
     }
     if fk.columns.iter().any(|column| column_named(interval_columns, &column.value)) {
         return Err(foreign_key_refusal());
     }
-    if let Ok(Some(foreign)) = resolve_translation_table(schema, &fk.foreign_table) {
+    if let Ok(Some(foreign)) = resolve_key_parent(schema, fk) {
         for referenced in &fk.referred_columns {
             // sql-traits refuses a reference to a missing column before this
             // runs, so only the referenced column's type is in question.

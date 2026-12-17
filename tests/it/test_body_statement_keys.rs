@@ -859,6 +859,23 @@ fn a_body_naming_a_later_table_gets_its_keys_checks() {
 }
 
 #[test]
+fn a_temporary_table_shadowing_a_parent_keeps_its_keys_checks() {
+    let shadow = "CREATE TEMP TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (3)";
+    for body in [
+        "UPDATE t SET parent = 3;",
+        "UPDATE t SET parent = 3; UPDATE t SET parent = 1;",
+        "DELETE FROM public.p WHERE id = NEW.id; DELETE FROM t;",
+    ] {
+        let mut connection = migrated_replica(&schema("", false), body, shadow);
+        assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION, "{body}");
+        let mut connection = replica(&format!("{}{shadow};", schema("", false)), body);
+        assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION, "{body}");
+    }
+    let mut connection = migrated_replica(&schema("", false), "UPDATE t SET parent = 1;", shadow);
+    connection.batch_execute("INSERT INTO requests VALUES (1)").unwrap();
+}
+
+#[test]
 fn body_frames_preserve_generated_values_shared_by_statements() {
     let source = "CREATE TABLE p (id UUID PRIMARY KEY);
          CREATE TABLE t (id UUID PRIMARY KEY REFERENCES p(id));

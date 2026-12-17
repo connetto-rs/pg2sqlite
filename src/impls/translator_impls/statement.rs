@@ -1092,7 +1092,7 @@ fn translate_alter_table_operation(
         AlterTableOperation::AddConstraint {
             constraint: sqlparser::ast::TableConstraint::ForeignKey(key),
             ..
-        } if OffReplica::of(&key.foreign_table, schema, options)?.is_some()
+        } if OffReplica::referenced_by(key, schema, options)?.is_some()
             || foreign_key_left_to_server(
                 key,
                 None,
@@ -1102,8 +1102,7 @@ fn translate_alter_table_operation(
                 options,
                 emit,
             )?
-            || hidden_referenced_rows::hidden_rows(&key.foreign_table, schema, options)?
-                .is_some()
+            || hidden_referenced_rows::hidden_rows(key, schema, options)?.is_some()
             || added_key_check_left_to_server(key, &alter_table.name, schema, options, emit)? =>
         {
             Ok(None)

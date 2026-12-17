@@ -224,7 +224,7 @@ fn omitted_writes(
             let constraint = key.attribute();
             let on_delete = action_writes_rows(constraint.on_delete);
             if (on_delete.is_none() && action_writes_rows(constraint.on_update).is_none())
-                || OffReplica::of(&constraint.foreign_table, schema, options)?.is_some()
+                || OffReplica::referenced_by(constraint, schema, options)?.is_some()
                 || (!options.is_foreign_keys_omitted()
                     && runs_actions(table, constraint, schema, options)?)
             {
@@ -403,7 +403,7 @@ fn table_readers(
         let constraint = key.attribute();
         let mut ignored = |_| {};
         // A key into a table left off the replica leaves with it.
-        if OffReplica::of(&constraint.foreign_table, schema, options)?.is_some()
+        if OffReplica::referenced_by(constraint, schema, options)?.is_some()
             || foreign_key_left_to_server(
                 constraint,
                 None,
@@ -429,7 +429,7 @@ fn table_readers(
         }];
         // A key into rows the acting role may not read keeps only its
         // referenced side, which reads the referencing rows.
-        if !no_sqlite_key(&constraint.foreign_table, schema, options)? {
+        if !no_sqlite_key(constraint, schema, options)? {
             reads.push(Read {
                 relation: key.referenced_table(schema)?.stored_table_name().into_owned(),
                 columns: Columns::Named(

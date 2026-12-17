@@ -70,8 +70,8 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable, DeferrableInitial,
-        DropTrigger, ForeignKeyConstraint, Ident, ObjectName, ReferentialAction, Statement,
-        TableConstraint, TriggerEvent, TriggerPeriod,
+        DropTrigger, ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, ReferentialAction,
+        Statement, TableConstraint, TriggerEvent, TriggerPeriod,
     },
     dialect::SQLiteDialect,
     parser::{Parser, ParserError},
@@ -87,10 +87,12 @@ use crate::{
         derived_writes::marked,
         object_name::{
             COLUMN_LOOKUP_CASE, append_suffix, last_ident_value_or_display,
-            normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
-            resolve_translation_table, same_identifier,
+            normalize_schema_qualified_object_name_for_sqlite, quoted_ident, resolve_key_parent,
+            resolve_translation_table, same_identifier, sqlite_table_name,
         },
-        privileges::{RoleTable, has_backing_table, names_table_with_backing},
+        privileges::{
+            RoleTable, has_backing_table, names_table_with_backing, references_table_with_backing,
+        },
         session_variable,
         translator_impls::{
             column_option::parenthesize_default,
@@ -118,43 +120,46 @@ type ForeignKey = <ParserDB as DatabaseLike>::ForeignKey;
 /// What every object keeping a referenced side carries in its name.
 const MARKER: &str = "_pg2sqlite_key";
 
-/// The policies on the table `foreign_table` names that may hide its rows from
+/// The policies on the table `key` references that may hide its rows from
 /// the acting role, with the table, or `None` when no acting role is named,
-/// the replica leaves every foreign key to the server, the name is no table,
-/// the table is left off the replica, or the role reads every row of it.
+/// the replica leaves every foreign key to the server, the key references no
+/// table, the table is left off the replica, or the role reads every row of
+/// it.
 ///
 /// # Errors
 ///
 /// Fails as [`OffReplica::of`] and [`hiding_policies`] do.
 pub(crate) fn hidden_rows<'s>(
-    foreign_table: &ObjectName,
+    key: &ForeignKeyConstraint,
     schema: &'s ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Option<(&'s CreateTable, Vec<String>)>, Error> {
     if options.is_foreign_keys_omitted()
         || session_variable::acting_role(schema, options)?.is_none()
-        || OffReplica::of(foreign_table, schema, options)?.is_some()
     {
         return Ok(None);
     }
-    let Some(table) = resolve_translation_table(schema, foreign_table)? else { return Ok(None) };
+    let Some(table) = resolve_key_parent(schema, key)? else { return Ok(None) };
+    if OffReplica::of_table(table, schema, options)?.is_some() {
+        return Ok(None);
+    }
     Ok(hiding_policies(table, schema, options)?.map(|policies| (table, policies)))
 }
 
-/// Whether a key into the table `foreign_table` names emits no SQLite foreign
-/// key, since the table is left off the replica or a policy may hide its rows
-/// from the acting role.
+/// Whether `key` emits no SQLite foreign key, since the table it references
+/// is left off the replica or a policy may hide its rows from the acting
+/// role.
 ///
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
 pub(crate) fn no_sqlite_key(
-    foreign_table: &ObjectName,
+    key: &ForeignKeyConstraint,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    Ok(OffReplica::of(foreign_table, schema, options)?.is_some()
-        || hidden_rows(foreign_table, schema, options)?.is_some())
+    Ok(OffReplica::referenced_by(key, schema, options)?.is_some()
+        || hidden_rows(key, schema, options)?.is_some())
 }
 
 /// Whether the replica guards the writes reaching `table`, as it does for a
@@ -238,13 +243,14 @@ fn runs_as_triggers(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    if hidden_rows(&key.foreign_table, schema, options)?.is_some() {
+    if hidden_rows(key, schema, options)?.is_some() {
         return Ok(true);
     }
     Ok(!options.is_foreign_keys_omitted()
-        && OffReplica::of(&key.foreign_table, schema, options)?.is_none()
+        && OffReplica::referenced_by(key, schema, options)?.is_none()
         && !overlay::names_overlaid_table(schema, child, options)?
-        && !overlay::names_overlaid_table(schema, &key.foreign_table, options)?)
+        && !resolve_key_parent(schema, key)?
+            .is_some_and(|parent| overlay::is_overlaid(parent, options)))
 }
 
 /// Whether the actions of `key` writing rows of `child` fire an invoker
@@ -319,8 +325,7 @@ pub(crate) fn sqlite_actions(
         && key.characteristics.is_none_or(|characteristics| {
             characteristics.initially != Some(DeferrableInitial::Deferred)
         })
-        && resolve_translation_table(schema, &key.foreign_table)?
-            .is_some_and(|parent| core::ptr::eq(parent, child));
+        && resolve_key_parent(schema, key)?.is_some_and(|parent| core::ptr::eq(parent, child));
     let ordered = match Key::declaring(child, key, columns, schema, options)? {
         Some(held) => held.ordered(schema, options)?,
         None => [false; 2],
@@ -416,6 +421,100 @@ pub(crate) fn keys_added_by(alter_table: &AlterTable) -> usize {
             }
         })
         .sum()
+}
+
+/// Whether `statement` declares a foreign key.
+pub(crate) fn declares_keys(statement: &Statement) -> bool {
+    match statement {
+        Statement::CreateTable(create) => {
+            create
+                .columns
+                .iter()
+                .flat_map(|column| &column.options)
+                .any(|option| matches!(option.option, ColumnOption::ForeignKey(_)))
+                || create
+                    .constraints
+                    .iter()
+                    .any(|constraint| matches!(constraint, TableConstraint::ForeignKey(_)))
+        }
+        Statement::AlterTable(alter_table) => keys_added_by(alter_table) > 0,
+        _ => false,
+    }
+}
+
+/// The foreign keys `statement` declares.
+fn declared_keys_mut(statement: &mut Statement) -> Vec<&mut ForeignKeyConstraint> {
+    fn column_keys(column: &mut ColumnDef) -> impl Iterator<Item = &mut ForeignKeyConstraint> {
+        column.options.iter_mut().filter_map(|option| {
+            match &mut option.option {
+                ColumnOption::ForeignKey(key) => Some(key),
+                _ => None,
+            }
+        })
+    }
+    match statement {
+        Statement::CreateTable(create) => {
+            create
+                .columns
+                .iter_mut()
+                .flat_map(column_keys)
+                .chain(create.constraints.iter_mut().filter_map(|constraint| {
+                    match constraint {
+                        TableConstraint::ForeignKey(key) => Some(key),
+                        _ => None,
+                    }
+                }))
+                .collect()
+        }
+        Statement::AlterTable(alter_table) => {
+            alter_table
+                .operations
+                .iter_mut()
+                .flat_map(|operation| {
+                    let (column, constraint) = match operation {
+                        AlterTableOperation::AddColumn { column_def, .. } => {
+                            (Some(column_def), None)
+                        }
+                        AlterTableOperation::AddConstraint {
+                            constraint: TableConstraint::ForeignKey(key),
+                            ..
+                        } => (None, Some(key)),
+                        _ => (None, None),
+                    };
+                    column.into_iter().flat_map(column_keys).chain(constraint)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `statement` with each unqualified foreign key target that reaches a
+/// temporary table in `schema`, the catalog once the statement has run,
+/// qualified with `pg_temp`, as PostgreSQL binds a key when it is declared
+/// and [`resolve_key_parent`] reads an unqualified target as permanent.
+/// `None` when no target reaches a temporary table.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+pub(crate) fn bind_declared_keys(
+    statement: &Statement,
+    schema: &ParserDB,
+) -> Result<Option<Statement>, Error> {
+    let mut bound = statement.clone();
+    let mut changed = false;
+    for key in declared_keys_mut(&mut bound) {
+        if let [ObjectNamePart::Identifier(name)] = key.foreign_table.0.as_slice()
+            && schema
+                .resolve_table_object_name_on_search_path(&key.foreign_table)?
+                .is_some_and(|table| table.temporary)
+        {
+            key.foreign_table = ObjectName::from(vec![Ident::new("pg_temp"), name.clone()]);
+            changed = true;
+        }
+    }
+    Ok(changed.then_some(bound))
 }
 
 /// A table rename, from the name the schema holds to the one it takes.
@@ -548,7 +647,7 @@ impl<'s> Key<'s> {
         if let Some(position) = self.kept.parent.get().filter(|_| origin) {
             return Ok(position.and_then(|position| schema.table_by_id(position)));
         }
-        let parent = resolve_translation_table(schema, &self.constraint.foreign_table)?;
+        let parent = resolve_key_parent(schema, self.constraint)?;
         let position = match parent {
             Some(parent) => {
                 schema.table_id(parent).filter(|position| {
@@ -709,7 +808,7 @@ impl<'s> Key<'s> {
         if self.references_withheld(schema, options)? {
             return Ok(false);
         }
-        if hidden_rows(&self.constraint.foreign_table, schema, options)?.is_some() {
+        if hidden_rows(self.constraint, schema, options)?.is_some() {
             return Ok(true);
         }
         let runs = match resolve_translation_table(schema, &self.table.name)? {
@@ -728,7 +827,7 @@ impl<'s> Key<'s> {
         schema: &ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<bool, Error> {
-        Ok(hidden_rows(&self.constraint.foreign_table, schema, options)?.is_some()
+        Ok(hidden_rows(self.constraint, schema, options)?.is_some()
             || (writes_referencing_rows(self.constraint)
                 && runs_as_triggers(&self.table.name, self.constraint, schema, options)?)
             || self.ordered(schema, options)?.contains(&true))
@@ -964,7 +1063,7 @@ fn referenced_side(
     rename: Option<Rename<'_>>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    let hidden = hidden_rows(&key.constraint.foreign_table, schema, options)?;
+    let hidden = hidden_rows(key.constraint, schema, options)?;
     let hides = hidden.is_some();
     let (runs, past_guards) = match resolve_translation_table(schema, &key.table.name)? {
         Some(child) => {
@@ -989,8 +1088,7 @@ fn referenced_side(
         });
     }
     refuse_cycle(key, hides, past_guards, schema, options)?;
-    let parent_backed =
-        hides || names_table_with_backing(schema, &key.constraint.foreign_table, options)?;
+    let parent_backed = hides || references_table_with_backing(schema, key.constraint, options)?;
     let parts = Parts::of(key, written, written, parent_backed, options, rename)?;
     let derived = options.get_server_derived_write_function();
     let mut statements = Vec::new();
@@ -1233,7 +1331,7 @@ impl<'s> Walk<'_, 's, '_> {
             }
             let held = self.graph.key(*position);
             if (self.exempt == Some(from.event) && (self.own)(&held))
-                || OffReplica::of(&held.constraint.foreign_table, self.graph.schema, self.options)?
+                || OffReplica::referenced_by(held.constraint, self.graph.schema, self.options)?
                     .is_some()
             {
                 continue;
@@ -1272,7 +1370,7 @@ pub(crate) fn deferred_checks(
     for key in Key::of(table, schema, options)? {
         let events = key.queued_events();
         if events.is_empty()
-            || hidden_rows(&key.constraint.foreign_table, schema, options)?.is_none()
+            || hidden_rows(key.constraint, schema, options)?.is_none()
             || key.references_withheld(schema, options)?
         {
             continue;
@@ -1383,8 +1481,11 @@ pub(crate) fn triggers_on(
 struct Parts {
     /// The table holding the referencing rows.
     referencing: String,
-    /// The backing table holding the referenced rows.
+    /// The backing table holding the referenced rows, qualified with `main`
+    /// when a temporary table shadows it.
     referenced: ObjectName,
+    /// Whether the key references its own table.
+    itself: bool,
     /// The referencing columns, as declared.
     names: Vec<String>,
     /// The referencing columns.
@@ -1414,13 +1515,8 @@ impl Parts {
         if names_table_with_backing(replica, table, options)? {
             referencing = append_suffix(&referencing, options.get_rls_table_suffix());
         }
-        let mut referenced_name = renamed(
-            &normalize_schema_qualified_object_name_for_sqlite(
-                written,
-                &key.constraint.foreign_table,
-            )?,
-            rename,
-        );
+        let parent = key.held.referenced_table(written)?;
+        let mut referenced_name = renamed(&sqlite_table_name(replica, parent)?, rename);
         if parent_backed {
             referenced_name = append_suffix(&referenced_name, options.get_rls_table_suffix());
         }
@@ -1428,11 +1524,18 @@ impl Parts {
             key.constraint.columns.iter().map(|column| column.value.clone()).collect();
         let referenced_columns: Vec<Ident> =
             key.referenced_columns(written)?.iter().map(|column| quoted_ident(column)).collect();
-        let fired =
-            update_of(&referenced_columns, key.held.referenced_table(written)?, written, options)?;
+        let fired = update_of(&referenced_columns, parent, written, options)?;
         Ok(Self {
             referencing: quoted_name(&referencing),
-            referenced: plain_name(&last_ident_value_or_display(&referenced_name)),
+            referenced: ObjectName::from(
+                referenced_name
+                    .0
+                    .iter()
+                    .filter_map(ObjectNamePart::as_ident)
+                    .map(|part| quoted_ident(&part.value))
+                    .collect::<Vec<_>>(),
+            ),
+            itself: core::ptr::eq(parent, key.table),
             columns: names.iter().map(|name| quoted_ident(name).to_string()).collect(),
             names,
             referenced_columns,
@@ -1441,8 +1544,8 @@ impl Parts {
     }
 
     /// Whether the referencing rows sit in the referenced table.
-    fn references_itself(&self) -> bool {
-        self.referencing == self.referenced.to_string()
+    const fn references_itself(&self) -> bool {
+        self.itself
     }
 
     /// The referencing rows of the referenced row as it stood, `OLD`.

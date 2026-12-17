@@ -172,17 +172,19 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                     },
                 }))
             }
-            ColumnOption::ForeignKey(ForeignKeyConstraint {
-                name,
-                index_name,
-                columns,
-                match_kind,
-                foreign_table,
-                referred_columns,
-                on_delete,
-                on_update,
-                characteristics,
-            }) => {
+            ColumnOption::ForeignKey(
+                key @ ForeignKeyConstraint {
+                    name,
+                    index_name,
+                    columns,
+                    match_kind,
+                    foreign_table: _,
+                    referred_columns,
+                    on_delete,
+                    on_update,
+                    characteristics,
+                },
+            ) => {
                 // A column-level foreign key is single-column by
                 // construction, so MATCH FULL reads the same as the default
                 // MATCH SIMPLE and needs no guard. MATCH PARTIAL is refused
@@ -193,11 +195,10 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                 // A key into a table left off the replica leaves with it, and
                 // a key into rows the acting role may not read leaves its
                 // referencing check to the server.
-                if no_sqlite_key(foreign_table, schema, options)? {
+                if no_sqlite_key(key, schema, options)? {
                     return Ok(None);
                 }
-                let updated_foreign_table =
-                    sqlite_referenced_table(schema, foreign_table, options)?;
+                let updated_foreign_table = sqlite_referenced_table(schema, key, options)?;
 
                 Ok(Some(Self {
                     name: self.name.clone(),

@@ -113,7 +113,7 @@ pub(super) fn placement(
     options: &TranslationContext<'_>,
 ) -> Result<Placement, Error> {
     if options.is_foreign_keys_omitted()
-        || OffReplica::of(&key.constraint.foreign_table, schema, options)?.is_some()
+        || OffReplica::referenced_by(key.constraint, schema, options)?.is_some()
     {
         return Ok(Placement::Native);
     }

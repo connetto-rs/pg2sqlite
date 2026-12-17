@@ -1,3 +1,5 @@
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+
 use crate::helpers::run_translated::run_translated_default;
 
 #[test]
@@ -441,7 +443,7 @@ fn temp_shadows_foreign_keys_keep_their_qualified_parent() {
             format!("{permanent} {temporary}")
         };
         for (storage, parent, identifier) in
-            [("", "public.scratch", 10), ("TEMP", "pg_temp.scratch", 20)]
+            [("", "public.scratch", 10), ("TEMP", "pg_temp.scratch", 20), ("TEMP", "scratch", 20)]
         {
             for columns in [
                 format!("id INTEGER REFERENCES {parent}(id)"),
@@ -459,6 +461,38 @@ fn temp_shadows_foreign_keys_keep_their_qualified_parent() {
             }
         }
     }
+}
+
+#[test]
+fn foreign_keys_keep_the_parent_their_name_reached_when_declared() {
+    let emitted = Pg2Sqlite::default()
+        .sql(
+            "CREATE TABLE p (id INT PRIMARY KEY);
+             ALTER TABLE p ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY everyone ON p USING (true);
+             GRANT ALL ON p TO PUBLIC;
+             CREATE TABLE t (id INT PRIMARY KEY, parent INT REFERENCES p(id));
+             CREATE TEMP TABLE p (id INT PRIMARY KEY);
+             CREATE TEMP TABLE c (id INT PRIMARY KEY, parent INT REFERENCES p(id));",
+        )
+        .unwrap()
+        .translate_to_sql(&Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"))
+        .unwrap()
+        .into_vec();
+    let references = |table: &str| {
+        emitted
+            .iter()
+            .find_map(|statement| {
+                statement
+                    .strip_prefix(table)
+                    .and_then(|rest| rest.split_once("REFERENCES "))
+                    .and_then(|(_, parent)| parent.split_once(' '))
+                    .map(|(parent, _)| parent.to_owned())
+            })
+            .unwrap()
+    };
+    assert_eq!(references("CREATE TABLE t "), "p_rls");
+    assert_eq!(references("CREATE TEMPORARY TABLE c "), "p");
 }
 
 #[test]

@@ -19,7 +19,7 @@ use sql_traits::{
     structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, SequenceLike, TableLike},
 };
-use sqlparser::ast::{CreateTable, ObjectName};
+use sqlparser::ast::{CreateTable, ForeignKeyConstraint, ObjectName};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -27,7 +27,10 @@ use crate::{
     errors::Error,
     impls::{
         batch_cache::address,
-        object_name::{append_suffix, resolve_translation_table, sqlite_unqualified_object_name},
+        object_name::{
+            append_suffix, resolve_key_parent, resolve_translation_table,
+            sqlite_unqualified_object_name,
+        },
         session_variable,
     },
     options::TranslationContext,
@@ -325,20 +328,37 @@ pub(crate) fn names_table_with_backing(
     }
 }
 
-/// The table a SQLite foreign key into `name` references. SQLite looks a key's
-/// parent up in the child's own database, so the name carries no qualifier,
-/// and a table with a backing table is referenced through it.
+/// [`has_backing_table`] for the table `key` references, `false` when it
+/// references no table.
+///
+/// # Errors
+///
+/// As [`has_backing_table`].
+pub(crate) fn references_table_with_backing(
+    schema: &ParserDB,
+    key: &ForeignKeyConstraint,
+    options: &TranslationContext<'_>,
+) -> Result<bool, Error> {
+    match resolve_key_parent(schema, key)? {
+        Some(table) => has_backing_table(table, schema, options),
+        None => Ok(false),
+    }
+}
+
+/// The table the SQLite foreign key of `key` references. SQLite looks a
+/// key's parent up in the child's own database, so the name carries no
+/// qualifier, and a table with a backing table is referenced through it.
 ///
 /// # Errors
 ///
 /// As [`has_backing_table`].
 pub(crate) fn sqlite_referenced_table(
     schema: &ParserDB,
-    name: &ObjectName,
+    key: &ForeignKeyConstraint,
     options: &TranslationContext<'_>,
 ) -> Result<ObjectName, Error> {
-    let referenced = sqlite_unqualified_object_name(name);
-    if names_table_with_backing(schema, name, options)? {
+    let referenced = sqlite_unqualified_object_name(&key.foreign_table);
+    if references_table_with_backing(schema, key, options)? {
         return Ok(append_suffix(&referenced, options.get_rls_table_suffix()));
     }
     Ok(referenced)
