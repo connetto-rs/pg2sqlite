@@ -43,12 +43,11 @@ impl crate::traits::translator::TranslatorWithContext for TableConstraint {
                 translate_check_constraint(check_constraint, schema, options, emit)
             }
             Self::ForeignKey(fk_constraint) => {
-                if no_sqlite_key(&fk_constraint.foreign_table, schema, options)? {
+                if no_sqlite_key(fk_constraint, schema, options)? {
                     return Ok(match_full_guard(fk_constraint)?.into_iter().collect());
                 }
                 let mut updated_fk = fk_constraint.clone();
-                updated_fk.foreign_table =
-                    sqlite_referenced_table(schema, &fk_constraint.foreign_table, options)?;
+                updated_fk.foreign_table = sqlite_referenced_table(schema, fk_constraint, options)?;
 
                 updated_fk.on_delete = fk_constraint
                     .on_delete

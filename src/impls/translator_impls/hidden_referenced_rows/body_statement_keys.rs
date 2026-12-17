@@ -21,9 +21,9 @@ use crate::{
         batch_cache::address,
         object_name::{
             last_ident_value_or_display, normalize_schema_qualified_object_name_for_sqlite,
-            quoted_ident, resolve_translation_table,
+            quoted_ident, resolve_stored_table, resolve_translation_table,
         },
-        privileges::names_table_with_backing,
+        privileges::references_table_with_backing,
         translator_impls::{definer, off_replica::OffReplica},
     },
     options::TranslationContext,
@@ -240,14 +240,15 @@ struct Capture {
     records: String,
 }
 
-/// Whether SQLite keeps no key into a table, as [`no_sqlite_key`] answers.
-type NoKey<'n> = dyn FnMut(&ObjectName) -> Result<bool, Error> + 'n;
+/// Whether SQLite keeps no key for a foreign key, as [`no_sqlite_key`]
+/// answers.
+type NoKey<'n> = dyn FnMut(&ForeignKeyConstraint) -> Result<bool, Error> + 'n;
 
 impl Capture {
     /// The capture of `key`, the key at `position` of its table, absent when
     /// no body statement records its events. `options` is the context its
     /// table is declared in, `observed` the tables live bodies write and
-    /// `no_key` whether SQLite keeps no key into a table.
+    /// `no_key` whether SQLite keeps no key for a foreign key.
     fn of(
         (key, position): (&Key<'_>, usize),
         schema: &ParserDB,
@@ -265,8 +266,11 @@ impl Capture {
             || key.constraint.characteristics.is_some_and(|characteristics| {
                 characteristics.initially == Some(DeferrableInitial::Deferred)
             })
-            || OffReplica::of(&key.table.name, replica, options)?.is_some()
-            || no_key(&key.constraint.foreign_table)?
+            || match resolve_stored_table(replica, &key.table.name)? {
+                Some(child) => OffReplica::of_table(child, replica, options)?.is_some(),
+                None => false,
+            }
+            || no_key(key.constraint)?
             || key.references_withheld(replica, options)?
         {
             return Ok(None);
@@ -277,7 +281,7 @@ impl Capture {
             key,
             schema,
             replica,
-            names_table_with_backing(replica, &parent.name, options)?,
+            references_table_with_backing(replica, key.constraint, options)?,
             options,
             rename,
         )?;
@@ -584,7 +588,7 @@ impl Capture {
 
     fn observers(&self) -> Result<Vec<Statement>, Error> {
         let mut observers = String::new();
-        let parent = quoted_name(&self.parts.referenced);
+        let parent = self.parts.referenced.to_string();
         for (side, table) in [("child", &self.parts.referencing), ("parent", &parent)] {
             for (label, event) in [
                 ("insert", TriggerEvent::Insert),
@@ -690,13 +694,13 @@ impl Captures {
         let batch = options.batch_triggers();
         let cache = options.batch_cache();
         let held = cache.borrow().holds(replica);
-        let mut no_key = |table: &ObjectName| {
-            let name = super::super::trigger_slots::folded(table);
+        let mut no_key = |key: &ForeignKeyConstraint| {
+            let name = super::super::trigger_slots::table_key(&key.foreign_table);
             let kept = held.then(|| cache.borrow().body_captures.no_key(replica, batch, &name));
             if let Some(Some(answer)) = kept {
                 return Ok(answer);
             }
-            let answer = no_sqlite_key(table, schema, options)?;
+            let answer = no_sqlite_key(key, schema, options)?;
             if held {
                 cache.borrow_mut().body_captures.keep_no_key(replica, batch, name, answer);
             }
@@ -870,7 +874,7 @@ pub(crate) fn moved(
     let written = options.body_key_schema().unwrap_or(schema);
     for (position, key) in Key::of_named(rename.from, written, &options)?.iter().enumerate() {
         let at = (key, position);
-        let mut no_key = |table: &ObjectName| no_sqlite_key(table, schema, &options);
+        let mut no_key = |key: &ForeignKeyConstraint| no_sqlite_key(key, schema, &options);
         let Some(held) =
             Capture::of(at, written, schema, &options, None, (&observed, &mut no_key))?
         else {

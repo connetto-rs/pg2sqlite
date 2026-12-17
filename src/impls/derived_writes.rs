@@ -38,7 +38,7 @@ use crate::{
     errors::Error,
     impls::{
         batch_cache,
-        object_name::{last_ident_value_or_display, resolve_translation_table},
+        object_name::{last_ident_value_or_display, resolve_key_parent, resolve_translation_table},
         session_variable::acting_role_and_deployment,
         translator_impls::{
             hidden_referenced_rows::runs_actions, off_replica::OffReplica, overlay,
@@ -592,7 +592,8 @@ pub(crate) fn foreign_key_left_to_server(
     let reason = match reason_left_to_server(options) {
         Some(reason) => reason,
         None if overlay::names_overlaid_table(schema, table, options)?
-            || overlay::names_overlaid_table(schema, &key.foreign_table, options)? =>
+            || resolve_key_parent(schema, key)?
+                .is_some_and(|parent| overlay::is_overlaid(parent, options)) =>
         {
             "it joins a table whose server-derived rows each connection keeps in its own \
              overlay, where SQLite cannot check a key across the merged rows"
@@ -612,7 +613,7 @@ pub(crate) fn foreign_key_left_to_server(
             )
         }
     };
-    if OffReplica::of(&key.foreign_table, schema, options)?.is_some() {
+    if OffReplica::referenced_by(key, schema, options)?.is_some() {
         return Ok(false);
     }
     let name = key_name(key, name, columns);

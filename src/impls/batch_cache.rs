@@ -253,8 +253,8 @@ pub(crate) struct BodyCaptures {
     /// The tables each body writes, by the replica's address, the address of
     /// the function declaring it and its folded name.
     written_by: BTreeMap<BodyKey, Rc<BTreeSet<String>>>,
-    /// Whether SQLite keeps no key into each table, folded, by the replica's
-    /// address, with the triggers the batch leaves.
+    /// Whether SQLite keeps no key into each table a key is bound to, by the
+    /// replica's address, with the triggers the batch leaves.
     no_keys: BTreeMap<usize, Vec<NoKeys>>,
     /// The captures, by the replica's address and the [`KeyClasses`] class of
     /// the keys, with the tables live bodies write and the triggers the batch
@@ -266,9 +266,9 @@ pub(crate) struct BodyCaptures {
 /// leaves when they were decided.
 type KeptCaptures = (Rc<BTreeSet<String>>, Vec<TableTrigger>, Rc<Captures>);
 
-/// Whether SQLite keeps no key into each table, folded, with the triggers the
-/// batch leaves when it was answered.
-type NoKeys = (Vec<TableTrigger>, BTreeMap<String, bool>);
+/// Whether SQLite keeps no key into each table a key is bound to, with the
+/// triggers the batch leaves when it was answered.
+type NoKeys = (Vec<TableTrigger>, BTreeMap<TableKey, bool>);
 
 /// A body, by the replica's address, the address of the function declaring
 /// it when the replica has one, and its folded name.
@@ -311,7 +311,7 @@ impl BodyCaptures {
         &self,
         replica: usize,
         batch: &[TableTrigger],
-        table: &str,
+        table: &TableKey,
     ) -> Option<bool> {
         self.no_keys
             .get(&replica)?
@@ -327,7 +327,7 @@ impl BodyCaptures {
         &mut self,
         replica: usize,
         batch: &[TableTrigger],
-        table: String,
+        table: TableKey,
         answer: bool,
     ) {
         let kept = self.no_keys.entry(replica).or_default();

@@ -27,8 +27,8 @@ use sql_traits::{
     utils::identifier_resolution::identifiers_match,
 };
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, ObjectName, ObjectType, OnConflictAction, OnInsert,
-    ReferentialAction, Statement, TableFactor, TableObject, TriggerEvent,
+    Assignment, AssignmentTarget, ForeignKeyConstraint, ObjectName, ObjectType, OnConflictAction,
+    OnInsert, ReferentialAction, Statement, TableFactor, TableObject, TriggerEvent,
 };
 
 #[cfg(not(feature = "std"))]
@@ -37,7 +37,9 @@ use crate::{
     errors::Error,
     impls::{
         derived_writes::trigger_writes,
-        object_name::{last_ident, last_ident_value_or_display, resolve_translation_table},
+        object_name::{
+            last_ident, last_ident_value_or_display, resolve_key_parent, resolve_translation_table,
+        },
         privileges::RoleTable,
         session_variable,
     },
@@ -140,6 +142,46 @@ impl<'s> OffReplica<'s> {
     ) -> Result<Option<Self>, Error> {
         let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
         let Some(table) = resolve_translation_table(schema, name)? else { return Ok(None) };
+        Self::unread(table, role, schema, options)
+    }
+
+    /// The table `key` references, as [`resolve_key_parent`] binds it, when
+    /// the acting role holds no privilege on it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::of`] does.
+    pub(crate) fn referenced_by(
+        key: &ForeignKeyConstraint,
+        schema: &'s ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Option<Self>, Error> {
+        let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+        let Some(table) = resolve_key_parent(schema, key)? else { return Ok(None) };
+        Self::unread(table, role, schema, options)
+    }
+
+    /// `table` when the acting role holds no privilege on it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::of`] does.
+    pub(crate) fn of_table(
+        table: &'s Table,
+        schema: &'s ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Option<Self>, Error> {
+        let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+        Self::unread(table, role, schema, options)
+    }
+
+    /// `table` when `role` holds no privilege on it.
+    fn unread(
+        table: &'s Table,
+        role: &'s Role,
+        schema: &'s ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Option<Self>, Error> {
         let hidden = !RoleTable::in_batch(table, Some(role), schema, options)?.reads_any();
         Ok(hidden.then_some(Self { table, role }))
     }

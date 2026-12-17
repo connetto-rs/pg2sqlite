@@ -36,8 +36,8 @@ use crate::{
         ast_builder,
         expr_helpers::{is_not_null, is_null},
         object_name::{
-            declared_column_ident, quoted_ident, reads_column, resolve_translation_table,
-            same_identifier,
+            declared_column_ident, quoted_ident, reads_column, resolve_key_parent,
+            resolve_translation_table, same_identifier,
         },
         privileges::{RoleTable, has_backing_table},
         session_variable,
@@ -89,9 +89,23 @@ impl Withheld {
         schema: &ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<Self, Error> {
-        let Some(table) = resolve_translation_table(schema, name)? else {
-            return Ok(Self(Vec::new()));
-        };
+        match resolve_translation_table(schema, name)? {
+            Some(table) => Self::of_table(table, schema, options),
+            None => Ok(Self(Vec::new())),
+        }
+    }
+
+    /// The columns the acting role cannot read of `table`, empty unless the
+    /// table has a backing table.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::of_named`] does.
+    fn of_table(
+        table: &CreateTable,
+        schema: &ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<Self, Error> {
         if session_variable::acting_role(schema, options)?.is_none()
             || !has_backing_table(table, schema, options)?
         {
@@ -121,7 +135,8 @@ impl Withheld {
         if key.referred_columns.is_empty() {
             return Ok(Vec::new());
         }
-        let withheld = Self::of_named(&key.foreign_table, schema, options)?;
+        let Some(parent) = resolve_key_parent(schema, key)? else { return Ok(Vec::new()) };
+        let withheld = Self::of_table(parent, schema, options)?;
         Ok(key.referred_columns.iter().filter(|column| withheld.holds(column)).cloned().collect())
     }
 

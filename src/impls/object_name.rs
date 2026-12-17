@@ -11,7 +11,9 @@ use sql_traits::{
         walk::{WalkMut, walk_expressions, walk_expressions_mut},
     },
 };
-use sqlparser::ast::{CreateTable, Expr, Ident, ObjectName, ObjectNamePart, TriggerEvent};
+use sqlparser::ast::{
+    CreateTable, Expr, ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, TriggerEvent,
+};
 
 use crate::errors::Error;
 #[cfg(not(feature = "std"))]
@@ -275,6 +277,19 @@ pub(crate) fn normalize_declared_relation_name_for_sqlite(
     normalize_relation_name_for_sqlite(schema, name, !temporary)
 }
 
+/// The name SQLite reaches `table` under, qualified with `main` when a
+/// temporary relation of `schema` shadows it.
+pub(crate) fn sqlite_table_name(
+    schema: &ParserDB,
+    table: &CreateTable,
+) -> Result<ObjectName, Error> {
+    normalize_declared_relation_name_for_sqlite(
+        schema,
+        &sqlite_unqualified_object_name(&table.name),
+        table.temporary,
+    )
+}
+
 fn normalize_relation_name_for_sqlite(
     schema: &ParserDB,
     name: &ObjectName,
@@ -336,6 +351,27 @@ pub(crate) fn resolve_translation_table<'a>(
 ) -> Result<Option<&'a <ParserDB as DatabaseLike>::Table>, Error> {
     validate_schema_qualified_object_name_for_sqlite(schema, name)?;
     Ok(schema.resolve_table_object_name_on_search_path(name)?)
+}
+
+/// The table `key` references, the one its name reached when the key was
+/// declared, so no later temporary table or search path moves it, `None`
+/// when `schema` holds no such table.
+pub(crate) fn resolve_key_parent<'a>(
+    schema: &'a ParserDB,
+    key: &ForeignKeyConstraint,
+) -> Result<Option<&'a CreateTable>, Error> {
+    resolve_stored_table(schema, &key.foreign_table)
+}
+
+/// The table `name` names as `schema` stores it, a table's own name or the
+/// table a foreign key was bound to, without walking the search path.
+pub(crate) fn resolve_stored_table<'a>(
+    schema: &'a ParserDB,
+    name: &ObjectName,
+) -> Result<Option<&'a CreateTable>, Error> {
+    validate_schema_qualified_object_name_for_sqlite(schema, name)?;
+    let Some(target) = crate::traits::schema::lookup_target(name) else { return Ok(None) };
+    Ok(schema.table_by_target(target, schema.identifier_case())?)
 }
 
 /// Resolves a table declaration to the catalogue node for its stored owner.
