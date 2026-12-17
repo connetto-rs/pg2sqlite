@@ -99,7 +99,7 @@ struct Change<'s> {
 
 /// Splits a table's translation into its storage and the objects generated
 /// beside it.
-fn split(statements: Vec<Statement>) -> (Option<CreateTable>, Vec<Statement>) {
+pub(super) fn split(statements: Vec<Statement>) -> (Option<CreateTable>, Vec<Statement>) {
     let mut storage = None;
     let mut generated = Vec::with_capacity(statements.len());
     for statement in statements {
@@ -231,6 +231,9 @@ pub(crate) struct Touched {
     replaced: Vec<String>,
     /// The tables the run renames, folded as before it, with the name after.
     renamed: Vec<(String, ObjectName)>,
+    /// The tables, folded, the run drops with `CASCADE`, whose drop has taken
+    /// the keys into them off the other tables.
+    cut: Vec<String>,
     /// A change to a trigger, a table owner or a table's name, which can move
     /// whom the triggers a foreign key action fires run as, and so which keys
     /// SQLite keeps and every guard's list of roles. The batch's trigger
@@ -315,6 +318,9 @@ impl Touched {
                 if *object_type == ObjectType::Table {
                     for name in names {
                         self.replace(name);
+                        if *cascade {
+                            self.cut.push(fold(name));
+                        }
                     }
                 }
             }
@@ -433,6 +439,22 @@ pub(super) fn foreign_keys(table: &CreateTable) -> impl Iterator<Item = &Foreign
     inline.chain(declared)
 }
 
+/// Removes the foreign keys of `table` into the tables `cut` names, folded.
+fn drop_keys_into(table: &mut CreateTable, cut: &[String]) {
+    if cut.is_empty() {
+        return;
+    }
+    let into_cut = |key: &ForeignKeyConstraint| cut.contains(&fold(&key.foreign_table));
+    for column in &mut table.columns {
+        column.options.retain(
+            |option| !matches!(&option.option, ColumnOption::ForeignKey(key) if into_cut(key)),
+        );
+    }
+    table.constraints.retain(
+        |constraint| !matches!(constraint, TableConstraint::ForeignKey(key) if into_cut(key)),
+    );
+}
+
 /// Points each foreign key of `table` into a table the run renames, as
 /// `renamed` lists them, at its new name.
 fn retarget_keys(table: &mut CreateTable, renamed: &[(String, ObjectName)]) {
@@ -462,7 +484,8 @@ fn retarget_keys(table: &mut CreateTable, renamed: &[(String, ObjectName)]) {
 /// `boundary`, the statements the epoch-ending statement emitted, drops and
 /// creates, and the one against `after`, absent when it does not. A key into
 /// a table the run renames, as `renamed` lists them, references it under
-/// its new name against `after`.
+/// its new name against `after`, and one into a table it drops with
+/// `CASCADE`, as `cut` lists them, is gone from both.
 ///
 /// # Errors
 ///
@@ -470,12 +493,13 @@ fn retarget_keys(table: &mut CreateTable, renamed: &[(String, ObjectName)]) {
 fn change<'s>(
     (table, renamed_to): (&CreateTable, Option<&ObjectName>),
     (before, after): (&ParserDB, &'s ParserDB),
-    renamed: &[(String, ObjectName)],
+    (renamed, cut): (&[(String, ObjectName)], &[String]),
     boundary: &[Statement],
     translate: &mut Translate<'_>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Change<'s>>, Error> {
-    let source = drop_column_rebuild::as_declared(table, before)?;
+    let mut source = drop_column_rebuild::as_declared(table, before)?;
+    drop_keys_into(&mut source, cut);
     let mut target = source.clone();
     // Columns the old name qualifies stay the table's own under the new one.
     unqualify_own_columns(&mut target.columns, &source.name);
@@ -602,8 +626,8 @@ pub(crate) fn reshaped(
         reshaped_views((before, after), boundary, options, translate, &mut *emit)?;
     let mut changes = Vec::new();
     for reached in touched.reached((before, after))? {
-        let renamed = &touched.renamed;
-        changes.extend(change(reached, (before, after), renamed, boundary, translate, &mut *emit)?);
+        let names = (touched.renamed.as_slice(), touched.cut.as_slice());
+        changes.extend(change(reached, (before, after), names, boundary, translate, &mut *emit)?);
     }
     if changes.is_empty() {
         let mut statements = view_drops;

@@ -1009,3 +1009,37 @@ fn a_deferred_check_reads_the_rows_another_key_action_wrote() {
         assert_eq!(memberships(&mut connection), rows, "{action}");
     }
 }
+
+/// `DROP TABLE ... CASCADE` of the referenced table takes the key, kept by
+/// triggers, off the referencing table, which keeps its rows.
+#[test]
+fn dropping_the_referenced_table_with_cascade_takes_the_key() {
+    for key in ["REFERENCES users (id)", "REFERENCES users (id) ON DELETE CASCADE"] {
+        let pg = script_with("name = 'visible'", key, "DROP TABLE users CASCADE;");
+        let statements = Pg2Sqlite::default()
+            .sql(&pg)
+            .expect("parse")
+            .translate_to_sql(&options())
+            .expect("translate");
+        let mut connection = SqliteConnection::establish(":memory:").expect("open");
+        key_write_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
+            .expect("register the exemption");
+        derived_utils::register_nondeterministic_impl(&mut connection, |step: i32| step)
+            .expect("register derived");
+        statements.register_functions(&mut connection).expect("register the helper functions");
+        for statement in statements.into_vec() {
+            connection
+                .batch_execute(&statement)
+                .unwrap_or_else(|error| panic!("{key}: {error}\n{statement}"));
+        }
+        diesel::insert_into(memberships::table)
+            .values((memberships::id.eq(1), memberships::user_id.eq(999)))
+            .execute(&mut connection)
+            .unwrap_or_else(|error| panic!("{key}: {error}"));
+        diesel::update(memberships::table)
+            .set(memberships::user_id.eq(998))
+            .execute(&mut connection)
+            .unwrap_or_else(|error| panic!("{key}: {error}"));
+        assert_eq!(memberships(&mut connection), [(1, Some(998))], "{key}");
+    }
+}
