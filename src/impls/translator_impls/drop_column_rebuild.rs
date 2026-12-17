@@ -622,10 +622,11 @@ pub(crate) fn cut_keys(
     let mut statements = Vec::new();
     for holder in holders {
         let Some(kept) = resolve_declared_table(&after, holder)? else { continue };
-        let (Some(previous), held) = split(translation(holder, written, options)?) else {
-            continue;
-        };
-        let (Some(created), generated) = split(translation(kept, &after, options)?) else {
+        // A table off the replica has no storage to rebuild.
+        let ((Some(previous), held), (Some(created), generated)) = (
+            split(translation(holder, written, options)?),
+            split(translation(kept, &after, options)?),
+        ) else {
             continue;
         };
         let owner = fold(&previous.name);
