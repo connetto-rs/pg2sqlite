@@ -3,8 +3,9 @@
 //! translators to reduce boilerplate.
 
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    ObjectName, ObjectNamePart, UnaryOperator, Value, ValueWithSpan, WindowType,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
+    GroupByExpr, Ident, ObjectName, ObjectNamePart, UnaryOperator, Value, ValueWithSpan,
+    WindowType,
 };
 
 use crate::errors::Error;
@@ -117,7 +118,11 @@ pub(crate) fn query_projection(query: &sqlparser::ast::Query) -> Option<&Expr> {
         return None;
     }
     let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else { return None };
-    if !select.from.is_empty() || select.selection.is_some() || select.having.is_some() {
+    let grouped = !matches!(
+        &select.group_by,
+        GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty()
+    );
+    if !select.from.is_empty() || select.selection.is_some() || select.having.is_some() || grouped {
         return None;
     }
     match select.projection.as_slice() {

@@ -3,18 +3,22 @@
 //! It resolves a column, a variable or a parameter from the statement's scope,
 //! and a call or a scalar subquery from the types the statement settles, and
 //! leaves operators, casts and the built-in calls to expr-eval's PostgreSQL
-//! rules.
+//! rules. [`DecidingContext`] extends it for a condition the acting role
+//! decides.
 
-use core::convert::Infallible;
+use core::{convert::Infallible, ops::ControlFlow};
 
-use sql_traits::structs::ParserDB;
+use sql_traits::{structs::ParserDB, traits::FunctionLike, utils::walk::walk_expressions};
 use sqlparser::{
-    ast::{Expr, Function},
+    ast::{Expr, Function, InTarget, Query},
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
-    Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult, Resolved,
-    Type, Volatility, builtin_type, evaluate,
+    Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult, Planning,
+    QueryEvaluation, Raises, Resolved, Rows, TextRules, Type, Volatility, builtin_type, evaluate,
+    function_volatility,
+    sql_values::postgres::{BuiltinType, PgValue},
+    syntax::is_reference,
 };
 
 #[cfg(not(feature = "std"))]
@@ -23,7 +27,11 @@ use crate::{
     errors::Error,
     impls::{
         expression_type::{call_type_name, parse_type_name},
+        function_helpers::{query_projection, string_literal_text},
+        server_settings::readable_by_every_role,
+        session_variable::{self, SessionRead},
         shared_helpers::{declared_in_scope, scalar_query_declared},
+        translator_impls::sql_helper::{declared_helper, never_raises},
     },
     options::TranslationContext,
 };
@@ -103,6 +111,194 @@ pub(crate) fn may_hold_infinity(
 fn builtin(function: &Function) -> Option<Builtin> {
     let name = crate::impls::object_name::postgres_catalog_function_name(&function.name)?;
     Builtin::from_postgres_name(&name)
+}
+
+/// The scope a condition the acting role decides is read in, the
+/// translation's scope where a node standing for a parameter or a call reads
+/// what `bound` answers, a session read the replica answers with a literal
+/// reads that literal, and a subquery selecting from nothing returns its one
+/// row.
+pub(crate) struct DecidingContext<'d, 'c> {
+    scope: ScopeContext<'d, 'd, 'c>,
+    bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
+}
+
+impl<'d, 'c> DecidingContext<'d, 'c> {
+    /// The deciding scope of `schema` under `options`, where `bound` answers
+    /// what a node standing for a parameter or a call reads.
+    pub(crate) fn new(
+        schema: &'d ParserDB,
+        options: &'d TranslationContext<'c>,
+        bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
+    ) -> Self {
+        Self { scope: ScopeContext { schema, options }, bound }
+    }
+
+    /// What `node`, which stands for `read`, evaluates to, `read` cast to the
+    /// type `node` casts to as PostgreSQL converts an argument to its
+    /// parameter's type.
+    fn bound_evaluation(&mut self, node: &Expr, read: &Expr) -> Result<Evaluation, Error> {
+        let converted;
+        let read = match node {
+            Expr::Cast { kind, data_type, format, .. } => {
+                converted = Expr::Cast {
+                    kind: kind.clone(),
+                    expr: Box::new(read.clone()),
+                    data_type: data_type.clone(),
+                    format: format.clone(),
+                };
+                &converted
+            }
+            _ => read,
+        };
+        evaluate(read, &PostgreSqlDialect {}, self, &Guarantees::new())
+    }
+
+    /// The literal the session read `node` answers on every request the
+    /// replica serves, and a text never `NULL` and never raising for a read
+    /// of PostgreSQL's own setting every role reads.
+    fn session_answer(&self, node: &Expr) -> Option<Evaluation> {
+        let read = session_variable::session_read(node)?;
+        // A read the replica cannot answer stays, and its translation refuses
+        // it.
+        let Ok(Expr::Value(answer)) =
+            session_variable::translate_session_read(&read, self.scope.schema, self.scope.options)
+        else {
+            return match read {
+                SessionRead::ServerSetting(name) if readable_by_every_role(&name) => {
+                    Some(
+                        Evaluation::unknown(Type::Builtin(BuiltinType::Text))
+                            .with_null(false)
+                            .with_raises(Raises::Never),
+                    )
+                }
+                _ => None,
+            };
+        };
+        let text = PgValue::Text(string_literal_text(&answer.value)?.to_owned());
+        Some(match read {
+            SessionRead::ActingRole(_) | SessionRead::LoginRole => {
+                Evaluation::known(text, Type::Builtin(BuiltinType::Name))
+                    .with_collation(TextRules::C)
+            }
+            SessionRead::SelectedRole | SessionRead::Setting(_) | SessionRead::ServerSetting(_) => {
+                Evaluation::known(text, Type::Builtin(BuiltinType::Text))
+            }
+        })
+    }
+
+    /// How PostgreSQL plans `argument` where an inlined helper reads it, as a
+    /// constant when it is built of literals and immutable calls alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal resolving a call in `argument` raises.
+    fn argument_planning(&mut self, argument: &Expr) -> Result<Planning, Error> {
+        let opaque = walk_expressions(argument, |node| {
+            if is_reference(node)
+                || matches!(
+                    node,
+                    Expr::Subquery(_)
+                        | Expr::Exists { .. }
+                        | Expr::In { target: InTarget::Subquery(_) | InTarget::Table { .. }, .. }
+                )
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break();
+        if opaque {
+            return Ok(Planning::RunTime);
+        }
+        let volatility = function_volatility(argument, &PostgreSqlDialect {}, self)?;
+        Ok(if volatility == Volatility::Immutable { Planning::Constant } else { Planning::RunTime })
+    }
+
+    /// Whether `expr` calls a function that is neither a built-in expr-eval
+    /// reads, a session read nor a declared function returning one row, so
+    /// may return a set of rows.
+    fn may_return_set(&self, expr: &Expr) -> bool {
+        walk_expressions(expr, |node| {
+            match node {
+                Expr::Function(call)
+                    if builtin(call).is_none()
+                        && session_variable::session_read_of_function(call).is_none()
+                        && !matches!(
+                            declared_helper(&call.name, self.scope.schema, self.scope.options),
+                            Ok(Some(helper)) if !helper.returns_set()
+                        ) =>
+                {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        })
+        .is_break()
+    }
+}
+
+impl Context for DecidingContext<'_, '_> {
+    type Reference = String;
+    type Type = Infallible;
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+    type Error = Error;
+
+    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<String>>, Error> {
+        self.scope.reference(expression)
+    }
+
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Error> {
+        let mut callees = self.scope.callees(call)?;
+        let (schema, options) = (self.scope.schema, self.scope.options);
+        if let Ok(Some(helper)) = declared_helper(&call.name, schema, options)
+            && never_raises(&call.name, helper, schema, options)
+        {
+            for callee in &mut callees {
+                callee.error = false;
+            }
+        }
+        Ok(callees)
+    }
+
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Error> {
+        if let Some(read) = (self.bound)(expression) {
+            return self.bound_evaluation(expression, read).map(Some);
+        }
+        Ok(self.session_answer(expression))
+    }
+
+    fn planning(&mut self, expression: &Expr) -> Result<Planning, Error> {
+        if let Some(argument) = (self.bound)(expression) {
+            return self.argument_planning(argument);
+        }
+        Ok(match expression {
+            // A statement parameter, which a custom plan binds as a constant
+            // and a generic plan reads at run time.
+            Expr::Value(_) => Planning::MaybeConstant,
+            // A column, and a session read, which is stable.
+            _ => Planning::RunTime,
+        })
+    }
+
+    fn query(
+        &mut self,
+        query: &Query,
+        guarantees: &Guarantees<String>,
+    ) -> Result<QueryEvaluation, Error> {
+        let Some(projected) =
+            query_projection(query).filter(|projected| !self.may_return_set(projected))
+        else {
+            return Ok(QueryEvaluation::unknown());
+        };
+        let column = evaluate(projected, &PostgreSqlDialect {}, self, guarantees)?;
+        let error = column.may_raise();
+        Ok(QueryEvaluation::new(Rows::ONE, Some(vec![column]), error))
+    }
 }
 
 impl Context for ScopeContext<'_, '_, '_> {

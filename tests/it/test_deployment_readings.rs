@@ -388,6 +388,11 @@ fn the_selected_role_passed_through_a_set_wrapper_as_the_login_role_is_refused()
 /// A schema whose `wrapped()`, owned by `bob`, passes the selected role to a
 /// helper only `bob` may call, whose body is `body`.
 fn wrapped(body: &str) -> String {
+    wrapped_over("current_setting('role')", body)
+}
+
+/// [`wrapped`] where the definer passes `argument` to `kind`.
+fn wrapped_over(argument: &str, body: &str) -> String {
     format!(
         "CREATE FUNCTION locked() RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT TRUE $$; \
          REVOKE EXECUTE ON FUNCTION locked() FROM PUBLIC; \
@@ -396,7 +401,7 @@ fn wrapped(body: &str) -> String {
          REVOKE EXECUTE ON FUNCTION kind(TEXT) FROM PUBLIC; \
          GRANT EXECUTE ON FUNCTION kind(TEXT) TO bob; \
          CREATE FUNCTION wrapped() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER \
-           AS $$ SELECT public.kind(current_setting('role')) $$; \
+           AS $$ SELECT public.kind({argument}) $$; \
          ALTER FUNCTION wrapped() OWNER TO bob; \
          SELECT owner FROM t WHERE wrapped();"
     )
@@ -411,15 +416,27 @@ fn a_branch_the_selected_role_rules_out_is_never_translated() {
     .expect("alice never reads work_mem");
 }
 
-/// `AND` runs its operands left to right, so the one before the operand
-/// deciding it still runs.
+/// `data_directory` raises for a role without `pg_read_all_settings`, and
+/// PostgreSQL may run either operand of `AND` first, so the branch stays.
 #[test]
-fn an_operand_before_the_deciding_one_is_still_translated() {
+fn a_branch_reading_a_setting_the_role_may_not_read_stays() {
     let error = refusal(
-        &wrapped("SELECT current_setting('work_mem') = '4MB' AND caller_kind = 'bob'"),
+        &wrapped("SELECT caller_kind = 'bob' AND current_setting('data_directory') = '/x'"),
         &options(),
     );
-    assert!(error.to_string().contains("work_mem"), "{error}");
+    assert!(error.to_string().contains("data_directory"), "{error}");
+}
+
+/// `work_mem` reads for every role without raising, so the `AND` is false
+/// whichever operand PostgreSQL runs first.
+#[test]
+fn an_operand_before_the_deciding_one_that_never_raises_is_dropped() {
+    let translated = translate(
+        &wrapped("SELECT current_setting('work_mem') = '4MB' AND caller_kind = 'bob'"),
+        &options(),
+    )
+    .expect("translates");
+    assert_eq!(translated, "SELECT owner FROM t WHERE false");
 }
 
 /// PostgreSQL checks `EXECUTE` on every function a statement calls before
@@ -504,6 +521,61 @@ fn a_case_whose_type_the_dropped_arm_decides_is_kept() {
 fn a_condition_on_a_request_setting_keeps_its_branch() {
     let error = refusal(&guarded("current_setting('app.user_id', true) = 'x'"), &options());
     assert!(error.to_string().contains("work_mem"), "{error}");
+}
+
+/// The `work_mem` reading the translation refuses, read unless `condition`
+/// is true.
+fn unless(condition: &str) -> String {
+    wrapped(&format!(
+        "SELECT CASE WHEN {condition} THEN TRUE ELSE current_setting('work_mem') = '4MB' END"
+    ))
+}
+
+/// A subquery selecting from nothing decides the condition it stands in.
+#[test]
+fn a_subquery_answering_one_row_decides_its_condition() {
+    translate(&unless("'a' = (SELECT 'a')"), &options()).expect("alice never reads work_mem");
+}
+
+/// PostgreSQL raises on a scalar subquery answering more than one row and
+/// reads one answering no row as `NULL`, so neither selects its branch.
+#[test]
+fn a_subquery_answering_other_than_one_row_decides_nothing() {
+    for condition in [
+        "'a' = (SELECT 'a' GROUP BY GROUPING SETS ((), ()))",
+        "'a' = (SELECT 'a' UNION ALL SELECT 'a')",
+        "(SELECT unnest(ARRAY['a', 'b']) IS NULL IS NOT NULL)",
+        "'a' = (SELECT 'a' LIMIT 0)",
+        "'a' = (SELECT 'a' OFFSET 1)",
+    ] {
+        translate(&unless(condition), &options()).expect_err(condition);
+    }
+}
+
+/// The selected role reaches `kind` as a call PostgreSQL runs with the
+/// statement, so the setting read before it still raises.
+#[test]
+fn an_operand_before_one_deciding_from_the_session_still_raises() {
+    let error = refusal(
+        &wrapped("SELECT current_setting('app.missing') = 'a' AND caller_kind = 'bob'"),
+        &options(),
+    );
+    assert!(error.to_string().contains("app.missing"), "{error}");
+}
+
+/// A literal argument is a constant PostgreSQL folds the inlined body over,
+/// so the setting read before the deciding operand never runs.
+#[test]
+fn an_operand_before_one_deciding_from_a_literal_never_runs() {
+    let translated = translate(
+        &wrapped_over(
+            "'alice'",
+            "SELECT current_setting('app.missing') = 'a' AND caller_kind = 'bob'",
+        ),
+        &options(),
+    )
+    .expect("translates");
+    assert_eq!(translated, "SELECT owner FROM t WHERE false");
 }
 
 /// A decided operand that leaves its `AND` or `OR` the value of the other
