@@ -2064,12 +2064,11 @@ impl Pg2Sqlite {
                 }
                 input = input.apply_statement(applied)?;
                 *current = None;
-                if crate::impls::translator_impls::hidden_referenced_rows::declares_keys(statement)
-                    && let Some(bound) =
-                        crate::impls::translator_impls::hidden_referenced_rows::bind_declared_keys(
-                            &sources[start + index],
-                            &shared_snapshot(&input, current),
-                        )?
+                if let Some(bound) =
+                    crate::impls::translator_impls::hidden_referenced_rows::bind_declared_keys(
+                        &sources[start + index],
+                        || shared_snapshot(&input, current),
+                    )?
                 {
                     sources.to_mut()[start + index] = bound;
                 }

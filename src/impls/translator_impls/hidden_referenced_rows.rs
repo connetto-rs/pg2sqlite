@@ -423,88 +423,67 @@ pub(crate) fn keys_added_by(alter_table: &AlterTable) -> usize {
         .sum()
 }
 
-/// Whether `statement` declares a foreign key.
-pub(crate) fn declares_keys(statement: &Statement) -> bool {
-    match statement {
-        Statement::CreateTable(create) => {
-            create
-                .columns
-                .iter()
-                .flat_map(|column| &column.options)
-                .any(|option| matches!(option.option, ColumnOption::ForeignKey(_)))
-                || create
-                    .constraints
-                    .iter()
-                    .any(|constraint| matches!(constraint, TableConstraint::ForeignKey(_)))
-        }
-        Statement::AlterTable(alter_table) => keys_added_by(alter_table) > 0,
-        _ => false,
-    }
+/// Whether `create` declares a foreign key.
+fn declares_keys(create: &CreateTable) -> bool {
+    create
+        .columns
+        .iter()
+        .flat_map(|column| &column.options)
+        .any(|option| matches!(option.option, ColumnOption::ForeignKey(_)))
+        || create
+            .constraints
+            .iter()
+            .any(|constraint| matches!(constraint, TableConstraint::ForeignKey(_)))
 }
 
-/// The foreign keys `statement` declares.
-fn declared_keys_mut(statement: &mut Statement) -> Vec<&mut ForeignKeyConstraint> {
-    fn column_keys(column: &mut ColumnDef) -> impl Iterator<Item = &mut ForeignKeyConstraint> {
-        column.options.iter_mut().filter_map(|option| {
-            match &mut option.option {
-                ColumnOption::ForeignKey(key) => Some(key),
+/// The foreign keys `column` declares.
+fn column_keys(column: &mut ColumnDef) -> impl Iterator<Item = &mut ForeignKeyConstraint> {
+    column.options.iter_mut().filter_map(|option| {
+        match &mut option.option {
+            ColumnOption::ForeignKey(key) => Some(key),
+            _ => None,
+        }
+    })
+}
+
+/// The foreign keys `create` declares.
+fn create_table_keys(create: &mut CreateTable) -> impl Iterator<Item = &mut ForeignKeyConstraint> {
+    create.columns.iter_mut().flat_map(column_keys).chain(create.constraints.iter_mut().filter_map(
+        |constraint| {
+            match constraint {
+                TableConstraint::ForeignKey(key) => Some(key),
                 _ => None,
             }
-        })
-    }
-    match statement {
-        Statement::CreateTable(create) => {
-            create
-                .columns
-                .iter_mut()
-                .flat_map(column_keys)
-                .chain(create.constraints.iter_mut().filter_map(|constraint| {
-                    match constraint {
-                        TableConstraint::ForeignKey(key) => Some(key),
-                        _ => None,
-                    }
-                }))
-                .collect()
-        }
-        Statement::AlterTable(alter_table) => {
-            alter_table
-                .operations
-                .iter_mut()
-                .flat_map(|operation| {
-                    let (column, constraint) = match operation {
-                        AlterTableOperation::AddColumn { column_def, .. } => {
-                            (Some(column_def), None)
-                        }
-                        AlterTableOperation::AddConstraint {
-                            constraint: TableConstraint::ForeignKey(key),
-                            ..
-                        } => (None, Some(key)),
-                        _ => (None, None),
-                    };
-                    column.into_iter().flat_map(column_keys).chain(constraint)
-                })
-                .collect()
-        }
-        _ => Vec::new(),
-    }
+        },
+    ))
 }
 
-/// `statement` with each unqualified foreign key target that reaches a
-/// temporary table in `schema`, the catalog once the statement has run,
-/// qualified with `pg_temp`, as PostgreSQL binds a key when it is declared
-/// and [`resolve_key_parent`] reads an unqualified target as permanent.
-/// `None` when no target reaches a temporary table.
-///
-/// # Errors
-///
-/// Propagates a lookup failure.
-pub(crate) fn bind_declared_keys(
-    statement: &Statement,
+/// The foreign keys `alter_table` adds.
+fn alter_table_keys(alter_table: &mut AlterTable) -> Vec<&mut ForeignKeyConstraint> {
+    let mut keys = Vec::new();
+    for operation in &mut alter_table.operations {
+        match operation {
+            AlterTableOperation::AddColumn { column_def, .. } => {
+                keys.extend(column_keys(column_def));
+            }
+            AlterTableOperation::AddConstraint {
+                constraint: TableConstraint::ForeignKey(key),
+                ..
+            } => keys.push(key),
+            _ => {}
+        }
+    }
+    keys
+}
+
+/// Qualifies with `pg_temp` each unqualified target of `keys` that reaches a
+/// temporary table in `schema`, answering whether any did.
+fn bind_keys<'k>(
+    keys: impl IntoIterator<Item = &'k mut ForeignKeyConstraint>,
     schema: &ParserDB,
-) -> Result<Option<Statement>, Error> {
-    let mut bound = statement.clone();
+) -> Result<bool, Error> {
     let mut changed = false;
-    for key in declared_keys_mut(&mut bound) {
+    for key in keys {
         if let [ObjectNamePart::Identifier(name)] = key.foreign_table.0.as_slice()
             && schema
                 .resolve_table_object_name_on_search_path(&key.foreign_table)?
@@ -514,7 +493,36 @@ pub(crate) fn bind_declared_keys(
             changed = true;
         }
     }
-    Ok(changed.then_some(bound))
+    Ok(changed)
+}
+
+/// `statement` with each unqualified foreign key target that reaches a
+/// temporary table qualified with `pg_temp`, as PostgreSQL binds a key when
+/// it is declared and [`resolve_key_parent`] reads an unqualified target as
+/// permanent. `schema` gives the catalog once the statement has run, and is
+/// called only when the statement declares a key. `None` when no target
+/// reaches a temporary table.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+pub(crate) fn bind_declared_keys(
+    statement: &Statement,
+    schema: impl FnOnce() -> Rc<ParserDB>,
+) -> Result<Option<Statement>, Error> {
+    match statement {
+        Statement::CreateTable(create) if declares_keys(create) => {
+            let mut create = create.clone();
+            let changed = bind_keys(create_table_keys(&mut create), &schema())?;
+            Ok(changed.then_some(Statement::CreateTable(create)))
+        }
+        Statement::AlterTable(alter_table) if keys_added_by(alter_table) > 0 => {
+            let mut alter_table = alter_table.clone();
+            let changed = bind_keys(alter_table_keys(&mut alter_table), &schema())?;
+            Ok(changed.then_some(Statement::AlterTable(alter_table)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// A table rename, from the name the schema holds to the one it takes.

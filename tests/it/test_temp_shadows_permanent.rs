@@ -473,7 +473,9 @@ fn foreign_keys_keep_the_parent_their_name_reached_when_declared() {
              GRANT ALL ON p TO PUBLIC;
              CREATE TABLE t (id INT PRIMARY KEY, parent INT REFERENCES p(id));
              CREATE TEMP TABLE p (id INT PRIMARY KEY);
-             CREATE TEMP TABLE c (id INT PRIMARY KEY, parent INT REFERENCES p(id));",
+             CREATE TEMP TABLE c (id INT PRIMARY KEY, parent INT REFERENCES p(id));
+             CREATE TEMP TABLE d (id INT PRIMARY KEY, parent INT);
+             ALTER TABLE d DROP COLUMN parent, ADD COLUMN parent INT REFERENCES p(id);",
         )
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"))
@@ -493,6 +495,7 @@ fn foreign_keys_keep_the_parent_their_name_reached_when_declared() {
     };
     assert_eq!(references("CREATE TABLE t "), "p_rls");
     assert_eq!(references("CREATE TEMPORARY TABLE c "), "p");
+    assert_eq!(references("ALTER TABLE d ADD COLUMN "), "p");
 }
 
 #[test]

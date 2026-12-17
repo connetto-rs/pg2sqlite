@@ -266,10 +266,9 @@ impl Capture {
             || key.constraint.characteristics.is_some_and(|characteristics| {
                 characteristics.initially == Some(DeferrableInitial::Deferred)
             })
-            || match resolve_stored_table(replica, &key.table.name)? {
-                Some(child) => OffReplica::of_table(child, replica, options)?.is_some(),
-                None => false,
-            }
+            || resolve_stored_table(replica, &key.table.name)?
+                .map_or(Ok(None), |child| OffReplica::of_table(child, replica, options))?
+                .is_some()
             || no_key(key.constraint)?
             || key.references_withheld(replica, options)?
         {

@@ -339,10 +339,8 @@ pub(crate) fn references_table_with_backing(
     key: &ForeignKeyConstraint,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    match resolve_key_parent(schema, key)? {
-        Some(table) => has_backing_table(table, schema, options),
-        None => Ok(false),
-    }
+    resolve_key_parent(schema, key)?
+        .map_or(Ok(false), |table| has_backing_table(table, schema, options))
 }
 
 /// The table the SQLite foreign key of `key` references. SQLite looks a
