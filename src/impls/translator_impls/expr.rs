@@ -5840,7 +5840,8 @@ mod tests {
     fn translate_extract_trim_any_and_unimplemented_branches() {
         // An unsettled operand reads as a timestamptz, which needs the
         // request's zone, so the request logs in as `app` on a UTC server.
-        let schema = sql_traits::structs::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let schema = sql_traits::structs::ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             "CREATE ROLE app;",
         )
         .expect("the role parses");

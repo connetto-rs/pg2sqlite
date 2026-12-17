@@ -425,7 +425,7 @@ mod common_typing {
 
     #[test]
     fn postgresql_casts_settle_mixed_integer_widths() {
-        let schema = ParserDB::parse::<PostgreSqlDialect>("").unwrap();
+        let schema = ParserDB::parse(&PostgreSqlDialect {}, "").unwrap();
         let types: Vec<Option<String>> =
             MIXED_INTEGER_WIDTHS.iter().map(|expr| unscoped_type_name(expr, &schema)).collect();
         assert_eq!(

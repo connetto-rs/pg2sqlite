@@ -618,7 +618,7 @@ fn an_earlier_native_sqlite_trigger_keeps_firing() {
     let held = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
                 CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW
                 BEGIN UPDATE t SET a = 'stamped' WHERE id = NEW.id; END;";
-    let schema = ParserDB::parse::<SQLiteDialect>(held).expect("SQLite schema");
+    let schema = ParserDB::parse(&SQLiteDialect {}, held).expect("SQLite schema");
     let report = Pg2Sqlite::default()
         .sql("INSERT INTO t (id, a) VALUES (1, 'input');")
         .expect("parse")

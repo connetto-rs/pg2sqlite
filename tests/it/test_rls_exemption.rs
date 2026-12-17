@@ -1243,7 +1243,7 @@ fn a_constant_policy_leaves_the_exemption_nothing_to_decide() {
     let statements: Vec<String> = script.iter().map(ToString::to_string).collect();
     let script = format!("{};", statements.join(";\n"));
     let database = ParseOptions::default()
-        .parse::<SQLiteDialect>(&script)
+        .parse(&SQLiteDialect {}, &script)
         .expect("the translation parses as SQLite");
     let redundant: Vec<String> = DefaultConstrainer::<ParserDB>::default()
         .diagnostics(&database)

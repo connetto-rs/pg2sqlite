@@ -516,7 +516,7 @@ impl Error {
     /// use sql_traits::structs::ParserDB;
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
-    /// let schema = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE docs (id INT);")?;
+    /// let schema = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE docs (id INT);")?;
     /// let error = Pg2Sqlite::default()
     ///     .sql(r#"SELECT "nosuch" FROM docs"#)?
     ///     .translate_with_schema(&schema, &Pg2SqliteOptions::default())

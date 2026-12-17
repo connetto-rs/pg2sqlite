@@ -7094,7 +7094,8 @@ mod tests {
             traits::DatabaseLike,
         };
 
-        let schema = ParserDB::parse::<PostgreSqlDialect>(
+        let schema = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE t (x INT8);
              CREATE FUNCTION f(x INT8) RETURNS INT8 LANGUAGE sql AS 'SELECT x';",
         )
@@ -7161,7 +7162,8 @@ mod tests {
             traits::DatabaseLike,
         };
 
-        let schema = ParserDB::parse::<PostgreSqlDialect>(
+        let schema = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE t (x INT8);
              CREATE FUNCTION f(p INT8) RETURNS INT8 LANGUAGE sql AS 'SELECT p';",
         )
@@ -7267,7 +7269,8 @@ mod tests {
             Ok(None)
         }
 
-        let schema = ParserDB::parse::<PostgreSqlDialect>(
+        let schema = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE t (tags TEXT[]);
              CREATE FUNCTION f() RETURNS INT8 LANGUAGE sql AS 'SELECT 1';",
         )
@@ -7341,7 +7344,8 @@ mod tests {
             traits::{DatabaseLike, FunctionLike},
         };
 
-        let schema = ParserDB::parse::<PostgreSqlDialect>(
+        let schema = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE t (name TEXT);
              CREATE FUNCTION f(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
              DECLARE r t%ROWTYPE;

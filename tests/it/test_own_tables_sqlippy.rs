@@ -98,7 +98,7 @@ fn sqlippy_reports_nothing_on_the_tables_the_translation_adds() {
     // SQLite compares names case-insensitively and never clips them.
     let database = ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(&script)
+        .parse(&SQLiteDialect {}, &script)
         .expect("the translation parses as SQLite");
 
     let mut own: Vec<&str> =
