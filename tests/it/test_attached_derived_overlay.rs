@@ -664,6 +664,53 @@ fn a_landed_update_writes_the_shared_row_its_policy_judges() {
     );
 }
 
+/// The view of an overlaid table refuses an insert its `INSERT` policies
+/// refuse, a table with none of them refusing every insert.
+#[test]
+fn an_overlaid_table_refuses_an_insert_its_policies_refuse() {
+    let options = Pg2SqliteOptions::default()
+        .with_server_derived_write_function("derived")
+        .with_attached_tables("shared", ["documents"])
+        .with_rls_audit_table_name("_rls_audit");
+    let violation = "new row violates row-level security policy";
+    for (index, policy, refusal) in [
+        (0, "FOR INSERT WITH CHECK (title <> 'draft')", violation),
+        (1, "FOR INSERT WITH CHECK (false)", violation),
+        (2, "FOR DELETE USING (true)", "permission denied: no INSERT policy on documents"),
+    ] {
+        let pg = format!(
+            "CREATE TABLE sources (id INTEGER PRIMARY KEY);
+             CREATE TABLE documents (id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+               body TEXT NOT NULL);
+             CREATE FUNCTION draft_documents() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               INSERT INTO documents VALUES (NEW.id + 100, 'derived', 'derived');
+               RETURN NULL;
+             END
+             $$;
+             CREATE TRIGGER sources_draft AFTER INSERT ON sources
+               FOR EACH ROW EXECUTE FUNCTION draft_documents();
+             ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY documents_read ON documents FOR SELECT USING (true);
+             CREATE POLICY documents_write ON documents {policy};"
+        );
+        let script = translate(&pg, &options).expect("translate");
+        let files = Files::new(&format!("overlaid-insert-policy-{index}"));
+        let mut alice = files.open(&files.alice, &script);
+        run(&mut alice, script.initialize(FreshFiles::Both).expect("initialize both"));
+        let error = diesel::insert_into(documents::table)
+            .values((
+                documents::id.eq(1),
+                documents::title.eq("draft"),
+                documents::body.eq("draft"),
+            ))
+            .execute(&mut alice)
+            .expect_err("the policies refuse the insert");
+        assert_eq!(error.to_string(), refusal, "{policy}");
+        assert_eq!(documents_seen(&mut alice), [], "{policy}");
+    }
+}
+
 #[test]
 fn a_landed_delete_and_insert_replace_the_shared_row() {
     let (_files, mut alice, mut bob) = drafted("landed-replace");
