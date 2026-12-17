@@ -175,10 +175,7 @@ fn scaled_default(column: &ColumnDef, expr: &Expr) -> Result<Expr, Error> {
 /// Rounds literal defaults of scale-zero numeric columns.
 fn round_scale_zero_default(data_type: &DataType, expr: &Expr) -> Result<Expr, Error> {
     let Some(info) = exact_numeric_info(data_type) else { return Ok(expr.clone()) };
-    let Ok((_, scale)) = numeric_precision_and_scale(info) else { return Ok(expr.clone()) };
-    if scale != 0 {
-        return Ok(expr.clone());
-    }
+    let Ok(_) = numeric_precision_and_scale(info) else { return Ok(expr.clone()) };
     let peeled = unnest(expr);
     let Some(number) = numeric_literal_value(peeled) else { return Ok(peeled.clone()) };
     let rounded = number.to_i64_rounded().ok_or_else(|| {

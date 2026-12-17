@@ -12,7 +12,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, TableLike},
     utils::walk::{walk, walk_expressions},
 };
-use sql_values::postgres::{CastValue, PgNumeric, number_constant};
+use sql_values::postgres::{CastValue, PgNumeric, PgValue, number_constant};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, CastKind, ColumnOption, Cte, CteAsMaterialized,
     DataType, Expr, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, FromTable, Function,
@@ -1600,10 +1600,10 @@ pub(crate) fn numeric_literal_value(expr: &Expr) -> Option<PgNumeric> {
     let number = match value {
         Value::Number(digits, _) => {
             match number_constant(digits).ok()? {
-                CastValue::Integer(number) => PgNumeric::from(number),
-                CastValue::Bigint(number) => PgNumeric::from(number),
                 CastValue::Numeric(number) => number,
-                _ => return None,
+                integer => {
+                    PgValue::from(integer).as_numeric().expect("number constants are numeric")
+                }
             }
         }
         Value::SingleQuotedString(text) => PgNumeric::parse(text).ok()?,
