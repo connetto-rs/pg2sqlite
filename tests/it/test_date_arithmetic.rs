@@ -26,6 +26,18 @@ fn literal_interval_shift_outside_postgres_range_is_refused() {
 }
 
 #[test]
+fn invalid_interval_shift_operand_is_refused() {
+    let error = refusal("'not a timestamp' + INTERVAL '1 day'");
+    assert!(error.contains("invalid"), "{error}");
+}
+
+#[test]
+fn literal_interval_shift_outside_replica_years_is_refused() {
+    let error = refusal("TIMESTAMP '9999-12-31' + INTERVAL '1 day'");
+    assert!(error.contains("year 10000"), "{error}");
+}
+
+#[test]
 fn literal_interval_shift_clamps_to_month_end() {
     assert_eq!(
         eval("TIMESTAMP '2000-01-31' + INTERVAL '1 month'", 1).as_deref(),

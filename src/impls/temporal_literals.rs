@@ -80,8 +80,7 @@ pub(crate) fn normalize_temporal_literal(
             let time = match PgTimeTz::parse(text, context) {
                 Ok(time) => time.adjust_for_typmod(precision),
                 Err(DateTimeError::NeedsCurrentTime) => {
-                    let utc = PgTimeZone::parse("UTC")
-                        .map_err(|error| Error::forward_refusal(error.to_string()))?;
+                    let utc = PgTimeZone::parse("UTC").expect("UTC is a valid time zone");
                     let time =
                         PgTimeTz::parse(text, context.with_time_zone(&utc)).map_err(refusal)?;
                     // The caller supplies the session offset for an unzoned
@@ -110,15 +109,8 @@ pub(crate) fn normalize_temporal_literal(
                     let local = PgTimestamp::parse(text, context).map_err(refusal)?;
                     check_year(local.date(), text)?;
                     let offset = offset_of(&local.to_string())?;
-                    local
-                        .pg_micros()
-                        .checked_sub(
-                            offset
-                                .checked_mul(1_000_000)
-                                .ok_or_else(|| outside_four_digit_years(text))?,
-                        )
-                        .and_then(PgTimestampTz::from_pg_micros)
-                        .ok_or_else(|| outside_four_digit_years(text))?
+                    PgTimestampTz::from_pg_micros(local.pg_micros() - offset * 1_000_000)
+                        .expect("a four-digit year with a zone offset fits PostgreSQL timestamps")
                 }
                 Err(error) => return Err(refusal(error)),
             }
@@ -161,7 +153,7 @@ pub(crate) fn year_after_shift(
     micros: i64,
 ) -> Result<Option<i64>, Error> {
     let timestamp = PgTimestamp::parse(literal, InputContext::new())
-        .map_err(|error| Error::forward_refusal(error.to_string()))?;
+        .expect("translated temporal literals are valid timestamps");
     let interval = PgInterval {
         months: months.try_into().map_err(|_| Error::forward_refusal("interval out of range"))?,
         days: days.try_into().map_err(|_| Error::forward_refusal("interval out of range"))?,

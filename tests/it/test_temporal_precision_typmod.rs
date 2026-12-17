@@ -58,6 +58,28 @@ fn date_epoch_literal_is_stored_as_calendar_date() {
     assert_eq!(run("SELECT DATE 'epoch';"), ["1970-01-01"]);
 }
 
+#[test]
+fn timetz_offset_seconds_are_refused() {
+    let error = Pg2Sqlite::default()
+        .sql("SELECT TIMETZ '12:00:00+01:02:03';")
+        .unwrap()
+        .translate(&Pg2SqliteOptions::default())
+        .expect_err("offset seconds cannot be stored")
+        .to_string();
+    assert!(error.contains("offset seconds"), "{error}");
+}
+
+#[test]
+fn rounding_past_the_postgres_timestamp_range_is_refused() {
+    let error = Pg2Sqlite::default()
+        .sql("SELECT CAST('294276-12-31 23:59:59.9+00' AS TIMESTAMPTZ(0));")
+        .unwrap()
+        .translate(&Pg2SqliteOptions::default())
+        .expect_err("the rounded timestamp cannot be stored")
+        .to_string();
+    assert!(error.contains("outside the years 1 to 9999"), "{error}");
+}
+
 // ── literals written into precision columns ────────────────────────────────
 
 /// INSERT rounds each column's literal to its precision. PostgreSQL prints
