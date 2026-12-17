@@ -31,6 +31,112 @@ fn refuse(pg: &str) -> String {
 }
 
 #[test]
+fn hexadecimal_default_emits_decimal_minor_units() {
+    let sql = translate_default("CREATE TABLE t (x numeric(5,2) DEFAULT 0x1);");
+    assert!(sql.contains("DEFAULT 100"), "{sql}");
+    assert_eq!(
+        run_translated_with(
+            "CREATE TABLE t (x numeric(5,2) DEFAULT 0x1);
+             INSERT INTO t DEFAULT VALUES;
+             SELECT x FROM t;",
+            &Pg2SqliteOptions::default(),
+        ),
+        [Some("100".to_string())]
+    );
+}
+
+#[test]
+fn exponent_default_rounds_at_scale_zero() {
+    for (literal, expected) in [("1.5e0", "2"), ("-1.5e0", "-2")] {
+        let sql = translate_default(&format!("CREATE TABLE t (y numeric(5,0) DEFAULT {literal});"));
+        assert!(sql.contains(&format!("DEFAULT {expected}")), "{sql}");
+        assert_eq!(
+            run_translated_with(
+                &format!(
+                    "CREATE TABLE t (y numeric(5,0) DEFAULT {literal});
+                     INSERT INTO t DEFAULT VALUES;
+                     SELECT y FROM t;"
+                ),
+                &Pg2SqliteOptions::default(),
+            ),
+            [Some(expected.to_string())]
+        );
+    }
+}
+
+#[test]
+fn quoted_exponent_default_emits_minor_units() {
+    let sql = translate_default("CREATE TABLE t (x numeric(5,2) DEFAULT '1e-2');");
+    assert!(sql.contains("DEFAULT 1"), "{sql}");
+    assert_eq!(
+        run_translated_with(
+            "CREATE TABLE t (x numeric(5,2) DEFAULT '1e-2');
+             INSERT INTO t DEFAULT VALUES;
+             SELECT x FROM t;",
+            &Pg2SqliteOptions::default(),
+        ),
+        [Some("1".to_string())]
+    );
+}
+
+#[test]
+fn bigint_default_emits_minor_units() {
+    assert_eq!(
+        run_translated_with(
+            "CREATE TABLE t (x numeric(12,2) DEFAULT 2147483648);
+             INSERT INTO t DEFAULT VALUES;
+             SELECT x FROM t;",
+            &Pg2SqliteOptions::default(),
+        ),
+        [Some("214748364800".to_string())]
+    );
+}
+
+#[test]
+fn negated_computed_default_is_refused() {
+    let error = refuse("CREATE TABLE t (x numeric(5,2) DEFAULT -(1 + 2));");
+    assert!(error.contains("DEFAULT"), "{error}");
+}
+
+#[test]
+fn overflowing_minor_unit_default_is_refused() {
+    let error = refuse("CREATE TABLE t (x numeric(18,2) DEFAULT 92233720368547759);");
+    assert!(error.contains("exceeds integer minor units"), "{error}");
+}
+
+#[test]
+fn overflowing_scale_zero_default_is_refused() {
+    let error = refuse("CREATE TABLE t (x numeric(18,0) DEFAULT 9223372036854775808);");
+    assert!(error.contains("exceeds an integer"), "{error}");
+}
+
+#[test]
+fn overflowing_numeric_product_default_is_refused() {
+    let error = refuse("CREATE TABLE t (x numeric(18,2) DEFAULT 1e131071);");
+    assert!(error.contains("overflow"), "{error}");
+}
+
+#[test]
+fn excessively_fine_literal_multiplier_is_refused() {
+    let error =
+        refuse("CREATE TABLE t (x numeric(18,1)); SELECT x * 0.0000000000000000001 FROM t;");
+    assert!(error.contains("scale"), "{error}");
+}
+
+#[test]
+fn quoted_exponent_insert_emits_minor_units() {
+    assert_eq!(
+        run_translated_with(
+            "CREATE TABLE t (x numeric(5,2));
+             INSERT INTO t VALUES ('1e-2');
+             SELECT x FROM t;",
+            &Pg2SqliteOptions::default(),
+        ),
+        [Some("1".to_string())]
+    );
+}
+
+#[test]
 fn products_without_typmods_refuse_unrepresentable_storage_scales() {
     for expression in
         ["(abs(value) * abs(value))::text", "(abs(value) * abs(value) * abs(value))::text"]

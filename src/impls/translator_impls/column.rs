@@ -4,7 +4,7 @@
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident, IndexColumn,
-    ObjectName, PrimaryKeyConstraint, TimezoneInfo, UnaryOperator, Value, ValueWithSpan,
+    ObjectName, PrimaryKeyConstraint, TimezoneInfo, Value, ValueWithSpan,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -16,7 +16,7 @@ use crate::{
         derived_writes::column_without_keys_left_to_server,
         object_name::last_ident_value_or_display,
         shared_helpers::{
-            declares_identity, minor_unit_scale, quoted_decimal_as_number, scale_decimal_literal,
+            declares_identity, minor_unit_scale, numeric_literal_value, scale_decimal_literal,
             typed_text_literal,
         },
         translator_impls::{
@@ -40,17 +40,7 @@ use crate::{
     traits::translator::TranslatorWithContext,
 };
 
-/// Rewrites a scaled `NUMERIC` column's declared `DEFAULT` as minor units, or
-/// answers `None` for a default that cannot land as one number at the
-/// column's scale.
-///
-/// PostgreSQL coerces the default to the column's type when the table is
-/// created, so a bare number, a quoted number, and a parenthesised number are
-/// all the same literal, measured on PostgreSQL 16 where `DEFAULT '1.50'`
-/// reads back 1.50. `NULL` survives untouched, since an absent value has no
-/// scale. Anything else, arithmetic or a function call, would need evaluating
-/// at translate time, and PostgreSQL itself rejects a malformed string here
-/// with `invalid input syntax for type numeric`.
+/// Rewrites a literal default as minor units, preserving `NULL`.
 fn scaled_numeric_default(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error> {
     let peeled = unnest(expr);
 
@@ -60,12 +50,6 @@ fn scaled_numeric_default(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error
 
     match peeled {
         Expr::Value(ValueWithSpan { value: Value::Null, .. }) => Ok(Some(peeled.clone())),
-        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), .. }) => {
-            match quoted_decimal_as_number(text) {
-                Some(number) => scale_decimal_literal(&number, scale),
-                None => Ok(None),
-            }
-        }
         _ => Ok(None),
     }
 }
@@ -175,9 +159,7 @@ fn scaled_default(column: &ColumnDef, expr: &Expr) -> Result<Expr, Error> {
         if let Some(boolean) = typed_text_literal(&column.data_type, expr)? {
             return Ok(boolean);
         }
-        // For NUMERIC(p,0), round fractional literal defaults at translation
-        // time.
-        return Ok(round_scale_zero_default(&column.data_type, expr));
+        return round_scale_zero_default(&column.data_type, expr);
     };
     scaled_numeric_default(expr, scale)?.ok_or_else(|| {
         Error::forward_refusal(format!(
@@ -190,56 +172,16 @@ fn scaled_default(column: &ColumnDef, expr: &Expr) -> Result<Expr, Error> {
     })
 }
 
-/// Rounds a NUMERIC(p,0) column's DEFAULT to an integer when it is a fractional
-/// literal, applying PostgreSQL's half-away-from-zero rule. Non-NUMERIC types
-/// and non-literal defaults are returned unchanged.
-fn round_scale_zero_default(data_type: &DataType, expr: &Expr) -> Expr {
-    let Some(info) = exact_numeric_info(data_type) else { return expr.clone() };
-    let Ok((_, scale)) = numeric_precision_and_scale(info) else { return expr.clone() };
-    if scale != 0 {
-        return expr.clone();
-    }
+/// Rounds literal defaults of scale-zero numeric columns.
+fn round_scale_zero_default(data_type: &DataType, expr: &Expr) -> Result<Expr, Error> {
+    let Some(info) = exact_numeric_info(data_type) else { return Ok(expr.clone()) };
+    let Ok(_) = numeric_precision_and_scale(info) else { return Ok(expr.clone()) };
     let peeled = unnest(expr);
-    round_literal_to_integer(peeled).unwrap_or_else(|| peeled.clone())
-}
-
-/// Rounds a plain or negated number literal to the nearest integer using
-/// PostgreSQL's half-away-from-zero rule. Returns `None` when `expr` is not a
-/// simple number literal that can be rounded.
-fn round_literal_to_integer(expr: &Expr) -> Option<Expr> {
-    let (negated, digits) = match expr {
-        Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. }) => (false, digits),
-        Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } => {
-            match inner.as_ref() {
-                Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. }) => {
-                    (true, digits)
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    if digits.contains(['e', 'E']) {
-        return None;
-    }
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits.as_str(), ""));
-    // If the fractional part is entirely zeros the literal is already integral.
-    if fraction.chars().all(|c| c == '0') {
-        let result = format!("{}{whole}", if negated { "-" } else { "" });
-        return Some(Expr::Value(ValueWithSpan {
-            value: Value::Number(result, false),
-            span: sqlparser::tokenizer::Span::empty(),
-        }));
-    }
-    // Half-away-from-zero: round up when the first fractional digit is >= 5.
-    let round_up = fraction.chars().next().is_some_and(|c| c >= '5');
-    let whole_val: i64 = whole.parse().ok()?;
-    let rounded = if round_up { whole_val + 1 } else { whole_val };
-    let result = if negated { format!("-{rounded}") } else { rounded.to_string() };
-    Some(Expr::Value(ValueWithSpan {
-        value: Value::Number(result, false),
-        span: sqlparser::tokenizer::Span::empty(),
-    }))
+    let Some(number) = numeric_literal_value(peeled) else { return Ok(peeled.clone()) };
+    let rounded = number.to_i64_rounded().ok_or_else(|| {
+        Error::forward_refusal(format!("the numeric default {expr} exceeds an integer."))
+    })?;
+    Ok(crate::impls::function_helpers::number_literal(&rounded.to_string()))
 }
 
 /// The `COLLATE` a `jsonb` column of `table` declares, comparing its canonical
