@@ -800,6 +800,18 @@ fn a_replaced_body_gets_the_current_keys_checks() {
 }
 
 #[test]
+fn a_dropped_policy_keeps_existing_body_checks() {
+    let mut connection = migrated_replica(
+        &format!("{}CREATE POLICY p_note ON p FOR SELECT USING (true);", schema("", false)),
+        "PERFORM 1;",
+        "DROP POLICY p_note ON p;
+         CREATE OR REPLACE FUNCTION migrate_body() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN DELETE FROM p WHERE id = NEW.id; DELETE FROM t; RETURN NEW; END $$",
+    );
+    assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION);
+}
+
+#[test]
 fn dropping_the_last_body_removes_its_capture_storage() {
     for migration in
         ["DROP TRIGGER migrate_body ON commands", "DROP FUNCTION migrate_body() CASCADE"]

@@ -12,8 +12,9 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        AlterTableOperation, CreateIndex, CreateTrigger, DropTrigger, Ident, IndexType, ObjectName,
-        ObjectNamePart, ObjectType, RenameTableNameKind, Statement, TriggerEvent, Value,
+        AlterFunction, AlterFunctionOperation, AlterTableOperation, CascadeOption, CreateIndex,
+        CreateTrigger, DropBehavior, DropTrigger, Ident, IndexType, ObjectName, ObjectNamePart,
+        ObjectType, ReferentialAction, RenameTableNameKind, Statement, TriggerEvent, Value,
         ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
@@ -26,7 +27,7 @@ use crate::no_std::prelude::*;
 use crate::{
     history,
     impls::{
-        batch_cache::RoleIndependent,
+        batch_cache::{KeyClasses, RoleIndependent, address},
         column_access,
         emitted_namespace::{Source, reject_name_collisions, sourced},
         object_name::last_ident_value_or_display,
@@ -706,29 +707,42 @@ impl PreparedEpoch {
         }
     }
 
-    /// Settles [`Self::key_bindings`] once every event is known.
+    /// Settles [`Self::key_bindings`] once every event is known, reading the
+    /// keys of a snapshot only past a statement of `statements`, the batch,
+    /// that can change them, and classing in `classes` each snapshot that
+    /// starts a run of equal keys.
     ///
     /// # Errors
     ///
     /// Fails when a snapshot cannot resolve a foreign key.
-    fn settle_key_bindings(&mut self) -> Result<(), crate::errors::Error> {
+    fn settle_key_bindings(
+        &mut self,
+        statements: &[Statement],
+        classes: &mut KeyClasses,
+    ) -> Result<(), crate::errors::Error> {
         let mut settled: Vec<Rc<ParserDB>> = Vec::with_capacity(2 * self.events.len());
-        let mut bound = None;
-        for snapshot in self.events.iter().flat_map(|event| [&event.before, &event.after]) {
-            let shared = match settled.last() {
-                Some(last) if Rc::ptr_eq(last, snapshot) => Rc::clone(last),
+        // The last settled snapshot with the class of its keys, and how many
+        // statements of the batch the last snapshot holds.
+        let mut bound: Option<(Rc<ParserDB>, usize)> = None;
+        let mut held = 0;
+        let sides = self
+            .events
+            .iter()
+            .flat_map(|event| [(event.index, &event.before), (event.index + 1, &event.after)]);
+        for (holds, snapshot) in sides {
+            let since = core::mem::replace(&mut held, holds);
+            let shared = match bound.take() {
+                Some(last) if statements[since..holds].iter().all(keeps_bound_keys) => last,
                 last => {
                     let keys = BoundKeys::of(snapshot)?;
                     match last {
-                        Some(last) if bound.as_ref() == Some(&keys) => Rc::clone(last),
-                        _ => {
-                            bound = Some(keys);
-                            Rc::clone(snapshot)
-                        }
+                        Some((last, class)) if *classes.bound(class) == keys => (last, class),
+                        _ => (Rc::clone(snapshot), classes.classify(address(snapshot), keys)),
                     }
                 }
             };
-            settled.push(shared);
+            settled.push(Rc::clone(&shared.0));
+            bound = Some(shared);
         }
         let mut sides = settled.into_iter();
         self.key_bindings = core::iter::from_fn(|| Some((sides.next()?, sides.next()?))).collect();
@@ -739,6 +753,44 @@ impl PreparedEpoch {
     /// depend on it.
     fn event(&self, index: usize) -> Option<&EventSnapshots> {
         self.events.iter().find(|event| event.index == index)
+    }
+}
+
+/// Whether applying `statement` leaves the foreign keys every schema binds
+/// bodies against as they were, judged by its kind alone. Every kind not
+/// named here, and every `CASCADE`, counts as changing them.
+fn keeps_bound_keys(statement: &Statement) -> bool {
+    match statement {
+        Statement::CreateTrigger(_)
+        | Statement::CreateFunction(_)
+        | Statement::CreatePolicy(_)
+        | Statement::AlterPolicy(_)
+        | Statement::CreateRole(_)
+        | Statement::AlterRole { .. }
+        | Statement::GrantRole(_)
+        | Statement::Grant(_)
+        | Statement::Comment { .. }
+        | Statement::AlterFunction(AlterFunction {
+            operation: AlterFunctionOperation::OwnerTo(_) | AlterFunctionOperation::Actions { .. },
+            ..
+        }) => true,
+        Statement::DropTrigger(drop) => drop.option != Some(ReferentialAction::Cascade),
+        Statement::DropPolicy(drop) => drop.drop_behavior != Some(DropBehavior::Cascade),
+        Statement::Revoke(revoke) => revoke.cascade != Some(CascadeOption::Cascade),
+        Statement::RevokeRole(revoke) => revoke.cascade != Some(CascadeOption::Cascade),
+        Statement::AlterTable(alter_table) => {
+            alter_table.operations.iter().all(|operation| {
+                matches!(
+                    operation,
+                    AlterTableOperation::EnableRowLevelSecurity
+                        | AlterTableOperation::DisableRowLevelSecurity
+                        | AlterTableOperation::ForceRowLevelSecurity
+                        | AlterTableOperation::NoForceRowLevelSecurity
+                        | AlterTableOperation::OwnerTo { .. }
+                )
+            })
+        }
+        _ => false,
     }
 }
 
@@ -1354,6 +1406,24 @@ pub(crate) fn translate_creations(
 }
 
 impl Pg2Sqlite {
+    /// Refuses the first `ALTER VIEW ... AS` of `statements`.
+    fn reject_alter_view_as(statements: &[Statement]) -> Result<(), crate::errors::Error> {
+        match statements.iter().find(|statement| {
+            matches!(
+                statement,
+                Statement::AlterView(sqlparser::ast::AlterView {
+                    operation: sqlparser::ast::AlterViewOperation::As { .. },
+                    ..
+                })
+            )
+        }) {
+            Some(alter_view_as) => {
+                Err(crate::impls::shared_helpers::alter_view_as_refusal(alter_view_as))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Refuses a table that is both renamed and placed under row level
     /// security.
     ///
@@ -1772,10 +1842,13 @@ impl Pg2Sqlite {
         Self::ups(temp_dir.path())
     }
 
+    /// The schemas the batch builds under `options` from `initial_schema`,
+    /// with the key classes they bind left in `shared`.
     fn prepare_schema(
         &self,
         options: &Pg2SqliteOptions,
         initial_schema: Option<&ParserDB>,
+        shared: &mut RoleIndependent,
     ) -> Result<PreparedSchema<'_>, crate::errors::Error> {
         use sql_traits::traits::DatabaseLike;
 
@@ -1783,17 +1856,7 @@ impl Pg2Sqlite {
         crate::impls::translator_impls::rls::ensure_usable_rls_table_suffix(options)?;
         crate::impls::session_variable::check_mappings(options)?;
         Self::reject_rename_of_secured_table(statements)?;
-        if let Some(alter_view_as) = statements.iter().find(|statement| {
-            matches!(
-                statement,
-                Statement::AlterView(sqlparser::ast::AlterView {
-                    operation: sqlparser::ast::AlterViewOperation::As { .. },
-                    ..
-                })
-            )
-        }) {
-            return Err(crate::impls::shared_helpers::alter_view_as_refusal(alter_view_as));
-        }
+        Self::reject_alter_view_as(statements)?;
         let dispositions = crate::impls::transaction_blocks::analyse(statements)?;
 
         let mut options = options.clone();
@@ -1871,6 +1934,9 @@ impl Pg2Sqlite {
         };
 
         record_overlaid_tables(&mut options, initial_namespace.as_ref(), &sources, &epochs)?;
+        for epoch in &mut epochs {
+            epoch.settle_key_bindings(statements, shared.key_classes())?;
+        }
         Ok(PreparedSchema {
             sources,
             schema,
@@ -2078,14 +2144,13 @@ impl Pg2Sqlite {
             sources,
             schema,
             options,
-            mut epochs,
+            epochs,
             had_rls_tables,
             complete: _,
             dispositions,
             initial_schema,
         } = prepared;
         let statements = &*sources;
-        epochs.iter_mut().try_for_each(PreparedEpoch::settle_key_bindings)?;
         register_pending_tables(statements, &epochs, context)?;
         // The translation reads again what registering the triggers left to
         // the server proved against the same schemas. The schemas stay alive
@@ -2319,8 +2384,9 @@ impl Pg2Sqlite {
         initial_schema: Option<&ParserDB>,
         read: impl FnOnce(&PlacedBatch<'_, '_>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
-        let prepared = self.prepare_schema(options, initial_schema)?;
-        self.translate_schema(prepared, initial_schema, &mut RoleIndependent::default(), read)
+        let mut shared = RoleIndependent::default();
+        let prepared = self.prepare_schema(options, initial_schema, &mut shared)?;
+        self.translate_schema(prepared, initial_schema, &mut shared, read)
     }
 
     /// The translation of the batch `prepared` holds, starting from
@@ -2625,28 +2691,25 @@ impl Pg2Sqlite {
         crate::errors::Error,
     > {
         crate::impls::stack_headroom::on_deep_stack(|| {
-            let prepared = self.prepare_schema(options, None)?;
             let mut shared = RoleIndependent::default();
+            let prepared = self.prepare_schema(options, None, &mut shared)?;
             roles
                 .into_iter()
                 .map(|role| {
-                    let (PreparedTranslation { script, warnings }, manifest) = match prepared
-                        .acting_as(role)
-                    {
-                        Some(acting) => {
+                    let (PreparedTranslation { script, warnings }, manifest) =
+                        if let Some(acting) = prepared.acting_as(role) {
                             self.translate_schema(acting, None, &mut shared, Self::manifest)?
-                        }
-                        // Each preparation builds its own schemas, which
-                        // the results kept for another's do not name.
-                        None => {
-                            self.translate_schema(
-                                self.prepare_schema(&options.clone().with_acting_role(role), None)?,
+                        } else {
+                            // Each preparation builds its own schemas, which
+                            // the results kept for another's do not name.
+                            let mut own = RoleIndependent::default();
+                            let prepared = self.prepare_schema(
+                                &options.clone().with_acting_role(role),
                                 None,
-                                &mut RoleIndependent::default(),
-                                Self::manifest,
-                            )?
-                        }
-                    };
+                                &mut own,
+                            )?;
+                            self.translate_schema(prepared, None, &mut own, Self::manifest)?
+                        };
                     Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
                 })
                 .collect()
@@ -2822,9 +2885,11 @@ impl Pg2Sqlite {
         &self,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
-        let prepared = self.prepare_schema(options, None)?;
+        let mut shared = RoleIndependent::default();
+        let prepared = self.prepare_schema(options, None, &mut shared)?;
         let recorded = prepared.options.clone();
         let mut context = prepared.context(&recorded);
+        context.batch_cache().borrow_mut().adopt(shared);
         let PreparedStatements { sources, schema, mut statements, prelude, .. } =
             Self::translate_prepared(
                 prepared,

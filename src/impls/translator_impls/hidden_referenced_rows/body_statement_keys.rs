@@ -643,12 +643,12 @@ impl Captures {
             let observed = observed(schema, &options, false)?;
             return Ok(Rc::new(Self::decided(schema, written, &options, &observed)?));
         }
-        let class = cache.borrow().body_captures.class(bound);
+        let class = cache.borrow().key_classes.class(bound);
         let class = if let Some(class) = class {
             class
         } else {
             let keys = BoundKeys::of(written)?;
-            cache.borrow_mut().body_captures.classify(bound, keys)
+            cache.borrow_mut().key_classes.classify(bound, keys)
         };
         let functions = live_functions(&options);
         let kept = cache.borrow().body_captures.observed(replica, &functions);
