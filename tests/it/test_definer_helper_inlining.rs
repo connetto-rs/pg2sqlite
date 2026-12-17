@@ -799,7 +799,7 @@ fn a_table_helper_uniting_labelled_arms_is_read_by_key_and_by_row() {
         ),
         &options(),
     );
-    let trigger = statement(&script, "share_grants_insert_trigger");
+    let trigger = statement(&script, "share_grants_rls_insert_check");
     assert!(
         helpers::unhashed(trigger).contains(
             "(NEW.resource_id, NEW.role) IN (SELECT share.resource_id, share.role FROM (SELECT \

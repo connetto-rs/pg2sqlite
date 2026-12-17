@@ -2669,36 +2669,40 @@ fn generate_insert_trigger_sql(
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    let (ctx, rows) =
-        write_trigger_prologue(table, schema, RowStatement::Insert { returning: false }, options)?;
+    let ctx = RlsTriggerContext::new(table, options);
     let table_name = ctx.table_name;
-    let WriteGuard { columns, check, .. } =
-        build_write_guard(&rows, GuardKind::Insert, table, schema, options, Some(grants), emit)?;
-    let guard = if rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted) {
-        Some(ast_builder::raise_statement(
-            "ABORT",
-            Some(&no_policy(WriteCommand::Insert, table_name)),
-            write_guard_condition_expr(None, options),
-        ))
+    let (columns, guard) = if view_checks_new_row(table, options) {
+        let rows = row_security(table, schema, RowStatement::Insert { returning: false }, options)?;
+        let WriteGuard { columns, check, .. } = build_write_guard(
+            &rows,
+            GuardKind::Insert,
+            table,
+            schema,
+            options,
+            Some(grants),
+            emit,
+        )?;
+        let violation = if rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted) {
+            Some((no_policy(WriteCommand::Insert, table_name), None))
+        } else {
+            match check {
+                PolicyPredicate::DenyAll => Some((RLS_VIOLATION.to_owned(), None)),
+                PolicyPredicate::AllowAll => None,
+                PolicyPredicate::Expr(predicate) => {
+                    Some((RLS_VIOLATION.to_owned(), Some(policy_violation(*predicate))))
+                }
+            }
+        };
+        let guard = violation.map(|(message, violation)| {
+            ast_builder::raise_statement(
+                "ABORT",
+                Some(&message),
+                write_guard_condition_expr(violation, options),
+            )
+        });
+        (columns, guard)
     } else {
-        match check {
-            PolicyPredicate::DenyAll => {
-                Some(ast_builder::raise_statement(
-                    "ABORT",
-                    Some(RLS_VIOLATION),
-                    write_guard_condition_expr(None, options),
-                ))
-            }
-            PolicyPredicate::AllowAll => None,
-            PolicyPredicate::Expr(predicate) => {
-                let violation = Expr::IsNotTrue(Box::new(Expr::Nested(predicate)));
-                Some(ast_builder::raise_statement(
-                    "ABORT",
-                    Some(RLS_VIOLATION),
-                    write_guard_condition_expr(Some(violation), options),
-                ))
-            }
-        }
+        (trigger_columns(table, schema, options, Some(grants))?, None)
     };
 
     // PostgreSQL checks privileges before policies, and draws the defaults
@@ -2749,6 +2753,13 @@ fn generate_insert_trigger_sql(
             marked(skipping),
         ),
     ])
+}
+
+/// Whether the view holds a written row to `WITH CHECK` before the table's
+/// `BEFORE` triggers, which only an overlay, whose `TEMP` triggers fire oldest
+/// first, needs.
+fn view_checks_new_row(table: &CreateTable, options: &Pg2SqliteOptions) -> bool {
+    super::overlay::is_overlaid(table, options)
 }
 
 /// A call of the caller-registered boolean function `name`, quoted as given.
@@ -3357,8 +3368,9 @@ fn update_body(
             body
         }
     } else {
-        // The updated row has to pass `WITH CHECK` and the `SELECT` policies.
-        let mut body = new_row_guard(check, read_back, using_predicate, options)
+        let mut body = view_checks_new_row(table, options)
+            .then(|| new_row_guard(check, read_back, using_predicate, options))
+            .flatten()
             .into_iter()
             .collect::<Vec<_>>();
         body.extend(forwarded);
@@ -4726,7 +4738,6 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<String>();
         assert!(insert_trigger_sql.contains("docs_insert_trigger"));
-        assert!(insert_trigger_sql.contains("RAISE(ABORT"));
 
         let update_trigger_sql =
             generate_update_trigger_sql(table, &schema, &options, &grants, &mut |_| {})?

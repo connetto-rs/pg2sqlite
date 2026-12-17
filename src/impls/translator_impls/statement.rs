@@ -585,12 +585,20 @@ fn build_create_table_statements(
     refuse_overlaid_stored_judgement(create_table, &enforced, schema, options)?;
     let enforcing_triggers = enforced.into_triggers(&emitted_table.name, options);
     let referenced_sides = declared(&create_table.name, None, schema, options, emit)?;
+    let overlaid = resolve_declared_table(schema, create_table)?
+        .is_some_and(|table| overlay::is_overlaid(table, options));
 
     let mut statements = vec![Statement::CreateTable(emitted_table)];
-    statements.extend(rls_statements.into_iter().flatten());
+    // SQLite fires TEMP triggers oldest first, other triggers newest first.
+    if overlaid {
+        statements.extend(rls_statements.into_iter().flatten());
+        statements.extend(enforcing_triggers);
+    } else {
+        statements.extend(enforcing_triggers);
+        statements.extend(rls_statements.into_iter().flatten());
+    }
     statements.extend(companions);
     statements.extend(interval_companions);
-    statements.extend(enforcing_triggers);
     statements.extend(referenced_sides);
     append_vec0_statements_if_needed(&mut statements, create_table, schema, options, emit)?;
     overlay_if_derived(&mut statements, create_table, schema, options, emit)?;
