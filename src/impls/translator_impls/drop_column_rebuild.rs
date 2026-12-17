@@ -599,9 +599,6 @@ pub(crate) fn cut_keys(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    if options.is_foreign_keys_omitted() {
-        return Ok(Vec::new());
-    }
     let written = options.written_schema().unwrap_or(schema);
     let mut doomed = Vec::with_capacity(dropped.len());
     for name in dropped {

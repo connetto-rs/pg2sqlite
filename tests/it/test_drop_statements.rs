@@ -744,25 +744,11 @@ fn drop_table_cascade_in_a_later_session() {
         .expect_err("the unique index outlives the drop");
 }
 
-/// A later policy changing how the referencing table keeps its other keys
-/// rebuilds it without the dropped key.
-#[test]
-fn drop_table_cascade_before_a_policy_on_another_referenced_table() {
+/// The translation of `source` for the acting role `app`, applied to a
+/// SQLite connection.
+fn app_replica(source: &str) -> SqliteConnection {
     let statements = Pg2Sqlite::default()
-        .sql(
-            "CREATE ROLE app;
-             CREATE TABLE parents (id INT PRIMARY KEY);
-             CREATE TABLE others (id INT PRIMARY KEY);
-             CREATE TABLE cousins (id INT PRIMARY KEY, parent INT REFERENCES parents(id), \
-             other INT REFERENCES others(id));
-             GRANT ALL ON parents, others, cousins TO app;
-             INSERT INTO parents VALUES (1);
-             INSERT INTO others VALUES (1);
-             INSERT INTO cousins VALUES (2, 1, 1);
-             DROP TABLE parents CASCADE;
-             ALTER TABLE others ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY visible ON others USING (id > 0);",
-        )
+        .sql(source)
         .unwrap()
         .translate_to_sql(
             &Pg2SqliteOptions::default()
@@ -776,6 +762,27 @@ fn drop_table_cascade_before_a_policy_on_another_referenced_table() {
     for statement in &statements {
         connection.batch_execute(statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
+    connection
+}
+
+/// A later policy changing how the referencing table keeps its other keys
+/// rebuilds it without the dropped key.
+#[test]
+fn drop_table_cascade_before_a_policy_on_another_referenced_table() {
+    let mut connection = app_replica(
+        "CREATE ROLE app;
+         CREATE TABLE parents (id INT PRIMARY KEY);
+         CREATE TABLE others (id INT PRIMARY KEY);
+         CREATE TABLE cousins (id INT PRIMARY KEY, parent INT, other INT REFERENCES others(id), \
+         CONSTRAINT cousins_parent FOREIGN KEY (parent) REFERENCES parents (id));
+         GRANT ALL ON parents, others, cousins TO app;
+         INSERT INTO parents VALUES (1);
+         INSERT INTO others VALUES (1);
+         INSERT INTO cousins VALUES (2, 1, 1);
+         DROP TABLE parents CASCADE;
+         ALTER TABLE others ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY visible ON others USING (id > 0);",
+    );
     diesel::insert_into(cousins::table)
         .values((cousins::id.eq(3), cousins::parent.eq(999), cousins::other.eq(1)))
         .execute(&mut connection)
@@ -783,6 +790,45 @@ fn drop_table_cascade_before_a_policy_on_another_referenced_table() {
     let rows: Vec<(i32, Option<i32>, Option<i32>)> =
         cousins::table.order(cousins::id).load(&mut connection).unwrap();
     assert_eq!(rows, [(2, Some(1), Some(1)), (3, Some(999), Some(1))]);
+}
+
+/// A referencing table under row-level security keeps its policies through the
+/// rebuild.
+#[test]
+fn drop_table_cascade_rebuilds_a_table_under_row_level_security() {
+    let mut connection = app_replica(
+        "CREATE ROLE app;
+         CREATE TABLE parents (id INT PRIMARY KEY);
+         CREATE TABLE children (id INT PRIMARY KEY, parent INT REFERENCES parents(id));
+         ALTER TABLE children ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY small ON children USING (true) WITH CHECK (id < 100);
+         GRANT ALL ON parents, children TO app;
+         DROP TABLE parents CASCADE;",
+    );
+    diesel::insert_into(children::table)
+        .values((children::id.eq(3), children::parent.eq(999)))
+        .execute(&mut connection)
+        .unwrap();
+    diesel::insert_into(children::table)
+        .values((children::id.eq(100), children::parent.eq(999)))
+        .execute(&mut connection)
+        .expect_err("the policy outlives the rebuild");
+    let rows: Vec<(i32, Option<i32>)> =
+        children::table.order(children::id).load(&mut connection).unwrap();
+    assert_eq!(rows, [(3, Some(999))]);
+}
+
+/// A referencing table the acting role cannot read stays off the replica.
+#[test]
+fn drop_table_cascade_leaves_a_referencing_table_off_the_replica_alone() {
+    let mut connection = app_replica(
+        "CREATE ROLE app;
+         CREATE TABLE parents (id INT PRIMARY KEY);
+         CREATE TABLE children (id INT PRIMARY KEY, parent INT REFERENCES parents(id));
+         GRANT ALL ON parents TO app;
+         DROP TABLE parents CASCADE;",
+    );
+    children::table.count().get_result::<i64>(&mut connection).expect_err("children is off");
 }
 
 /// Inside a transaction SQLite keeps foreign keys on, so the rebuild of a table
