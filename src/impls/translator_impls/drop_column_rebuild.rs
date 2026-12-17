@@ -8,6 +8,9 @@
 //! Dropping the aside takes every index and trigger of the table with it, so
 //! each one live at the statement is created again.
 //!
+//! `DROP TABLE ... CASCADE` drops the foreign keys other tables declare into
+//! the dropped ones, so [`cut_keys`] rebuilds each such table before the drop.
+//!
 //! The rename runs under `legacy_alter_table`, so views and the triggers of
 //! other tables keep naming the table. A foreign key of another table follows
 //! a rename unless foreign keys are off, and SQLite ignores turning them off
@@ -42,6 +45,7 @@ use sqlparser::{
 use super::{
     create_trigger::{TriggerRelation, trigger_relation},
     hidden_referenced_rows,
+    table_shape::split,
     trigger_slots::TriggerSlots,
 };
 #[cfg(not(feature = "std"))]
@@ -50,7 +54,8 @@ use crate::{
     errors::Error,
     impls::object_name::{
         COLUMN_LOOKUP_CASE, append_suffix, last_ident_value_or_display, reads_column,
-        resolve_translation_table, same_identifier, sqlite_unqualified_object_name,
+        resolve_declared_table, resolve_translation_table, same_identifier,
+        sqlite_unqualified_object_name,
     },
     options::TranslationContext,
     traits::translator::TranslatorWithContext,
@@ -411,6 +416,15 @@ fn translated_table(
     let Some(table) = resolve_translation_table(schema, &alter_table.name)? else {
         return Ok(Vec::new());
     };
+    translation(table, schema, options)
+}
+
+/// The translation of `table`, as `schema` holds it.
+fn translation(
+    table: &CreateTable,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Vec<Statement>, Error> {
     Statement::CreateTable(as_declared(table, schema)?).translate_with_warnings(
         schema,
         &options.with_written_schema(schema),
@@ -568,6 +582,103 @@ pub(crate) fn rebuild(
         )
     });
     rebuild_rows(target, previous, created, message.as_deref(), attachments).map(Some)
+}
+
+/// The statements taking off every other table the foreign keys into the
+/// tables `drop_table`, a `DROP TABLE ... CASCADE` of `dropped`, drops with
+/// them, to run before the drop.
+///
+/// # Errors
+///
+/// Returns the refusal for a rebuild inside a transaction of a table another
+/// table's key references, and for an index or trigger the rebuild cannot
+/// create again.
+pub(crate) fn cut_keys(
+    drop_table: &Statement,
+    dropped: &[ObjectName],
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Vec<Statement>, Error> {
+    if options.is_foreign_keys_omitted() {
+        return Ok(Vec::new());
+    }
+    let written = options.written_schema().unwrap_or(schema);
+    let mut doomed = Vec::with_capacity(dropped.len());
+    for name in dropped {
+        doomed.extend(resolve_translation_table(written, name)?);
+    }
+    let is_doomed = |table: &CreateTable| doomed.iter().any(|gone| core::ptr::eq(*gone, table));
+    let mut holders = Vec::new();
+    for table in written.tables().filter(|table| !is_doomed(table)) {
+        for key in table.foreign_keys(written)? {
+            if is_doomed(key.referenced_table(written)?) {
+                holders.push(table);
+                break;
+            }
+        }
+    }
+    if holders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let after = written.clone().into_ingestor().apply_statement(drop_table.clone())?.finish();
+    let in_transaction = options.history().is_some_and(|history| history.in_transaction);
+    let mut statements = Vec::new();
+    for holder in holders {
+        let Some(kept) = resolve_declared_table(&after, holder)? else { continue };
+        let (Some(previous), held) = split(translation(holder, written, options)?) else {
+            continue;
+        };
+        let (Some(created), generated) = split(translation(kept, &after, options)?) else {
+            continue;
+        };
+        let owner = fold(&previous.name);
+        let gone: Vec<&Statement> = held
+            .iter()
+            .filter(|statement| {
+                !generated.contains(statement) && attached_to(statement, &owner).is_some()
+            })
+            .collect();
+        let companions: Vec<Statement> = generated
+            .into_iter()
+            .filter(|statement| attached_to(statement, &owner).is_some())
+            .collect();
+        if previous == created
+            && gone.is_empty()
+            && companions.iter().all(|statement| held.contains(statement))
+        {
+            continue;
+        }
+        let referenced = referencing_table(written, holder, options)?;
+        if let (Some(referencing), true) = (referenced, in_transaction) {
+            return Err(Error::forward_refusal(format!(
+                "DROP TABLE ... CASCADE rebuilds {table} without its foreign key into a dropped \
+                 table, and the foreign key of {other} referencing {table} would follow the \
+                 rebuild unless foreign keys are off, which SQLite ignores inside a transaction. \
+                 Move the DROP TABLE out of the transaction block.",
+                table = holder.table_name(),
+                other = referencing.table_name(),
+            )));
+        }
+        let mut skipped: Vec<(String, bool)> =
+            gone.iter().filter_map(|statement| attached_to(statement, &owner)).collect();
+        skipped.extend(companions.iter().filter_map(|statement| attached_to(statement, &owner)));
+        let mut attachments = companions;
+        attachments.extend(recreated(&owner, &[], &skipped, written, &after, options)?);
+        let message = referenced.map(|_| {
+            format!(
+                "rebuilding {owner} to drop its foreign key needs foreign keys off, which SQLite \
+                 ignores inside a transaction"
+            )
+        });
+        statements.extend(rebuild_rows(
+            &previous.name,
+            &previous,
+            &created,
+            message.as_deref(),
+            attachments,
+        )?);
+    }
+    Ok(statements)
 }
 
 /// A table whose storage a later change rebuilds.

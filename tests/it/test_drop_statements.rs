@@ -28,6 +28,46 @@ diesel::table! {
 }
 
 diesel::table! {
+    /// A table a cascading drop takes along with the keys into it.
+    parents (id) {
+        /// Row ID.
+        id -> Integer,
+    }
+}
+
+diesel::table! {
+    /// A table whose key into `parents` a cascading drop of `parents` takes.
+    children (id) {
+        /// Row ID.
+        id -> Integer,
+        /// The referenced parent.
+        parent -> Nullable<Integer>,
+    }
+}
+
+diesel::table! {
+    /// A table whose key into `children` outlives a cascading drop of `parents`.
+    grandchildren (id) {
+        /// Row ID.
+        id -> Integer,
+        /// The referenced child.
+        child -> Nullable<Integer>,
+    }
+}
+
+diesel::table! {
+    /// A table with a key into `parents` and one into `others`.
+    cousins (id) {
+        /// Row ID.
+        id -> Integer,
+        /// The referenced parent.
+        parent -> Nullable<Integer>,
+        /// The referenced other.
+        other -> Nullable<Integer>,
+    }
+}
+
+diesel::table! {
     /// Test table for audit log.
     audit_log (id) {
         /// Log entry ID.
@@ -583,6 +623,186 @@ fn test_drop_trigger_snapshot() -> Result<(), Box<dyn std::error::Error>> {
     insta::assert_snapshot!("drop_trigger", translated_sql);
 
     Ok(())
+}
+
+/// The translation of `source` applied to a SQLite connection with foreign
+/// keys on.
+fn cascade_replica(source: &str) -> SqliteConnection {
+    let statements = Pg2Sqlite::default()
+        .sql(source)
+        .unwrap()
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .unwrap()
+        .into_vec();
+    let mut connection = SqliteConnection::establish(":memory:").unwrap();
+    connection.batch_execute("PRAGMA foreign_keys = ON;").unwrap();
+    for statement in &statements {
+        connection
+            .batch_execute(statement)
+            .unwrap_or_else(|error| panic!("{source}\n{error}\n{statement}"));
+    }
+    connection
+}
+
+/// `DROP TABLE ... CASCADE` takes the foreign keys of other tables into the
+/// table and keeps those tables with their rows, whatever the key does on
+/// delete.
+#[test]
+fn drop_table_cascade_takes_the_keys_into_it() {
+    for action in ["", "ON DELETE CASCADE", "ON DELETE SET NULL", "DEFERRABLE INITIALLY DEFERRED"] {
+        for later in ["", "CREATE TABLE parents (id INT PRIMARY KEY);"] {
+            let mut connection = cascade_replica(&format!(
+                "CREATE TABLE parents (id INT PRIMARY KEY);
+                 CREATE TABLE children (id INT PRIMARY KEY, parent INT REFERENCES parents(id) \
+                 {action});
+                 INSERT INTO parents VALUES (1);
+                 INSERT INTO children VALUES (2, 1);
+                 DROP TABLE parents CASCADE;
+                 {later}"
+            ));
+            diesel::insert_into(children::table)
+                .values((children::id.eq(3), children::parent.eq(999)))
+                .execute(&mut connection)
+                .unwrap_or_else(|error| panic!("{action} {later}: {error}"));
+            let rows: Vec<(i32, Option<i32>)> =
+                children::table.order(children::id).load(&mut connection).unwrap();
+            assert_eq!(rows, [(2, Some(1)), (3, Some(999))], "{action} {later}");
+        }
+    }
+}
+
+/// The table losing its key keeps its indexes and the keys into it.
+#[test]
+fn drop_table_cascade_keeps_the_rest_of_the_referencing_table() {
+    let mut connection = cascade_replica(
+        "CREATE TABLE parents (id INT PRIMARY KEY);
+         CREATE TABLE children (id INT PRIMARY KEY, parent INT REFERENCES parents(id));
+         CREATE UNIQUE INDEX children_parent ON children (parent);
+         CREATE TABLE grandchildren (id INT PRIMARY KEY, child INT REFERENCES children(id));
+         INSERT INTO parents VALUES (1);
+         INSERT INTO children VALUES (2, 1);
+         INSERT INTO grandchildren VALUES (3, 2);
+         DROP TABLE parents CASCADE;",
+    );
+    diesel::insert_into(children::table)
+        .values((children::id.eq(4), children::parent.eq(1)))
+        .execute(&mut connection)
+        .expect_err("the unique index outlives the drop");
+    diesel::insert_into(grandchildren::table)
+        .values((grandchildren::id.eq(5), grandchildren::child.eq(999)))
+        .execute(&mut connection)
+        .expect_err("the key into children outlives the drop");
+    let rows: Vec<(i32, Option<i32>)> =
+        grandchildren::table.order(grandchildren::id).load(&mut connection).unwrap();
+    assert_eq!(rows, [(3, Some(2))]);
+}
+
+/// A drop of both sides of a key drops the referencing table first.
+#[test]
+fn drop_table_cascade_of_both_sides_of_a_key() {
+    let connection = &mut cascade_replica(
+        "CREATE TABLE parents (id INT PRIMARY KEY);
+         CREATE TABLE children (id INT PRIMARY KEY, parent INT REFERENCES parents(id));
+         CREATE TABLE others (id INT PRIMARY KEY);
+         INSERT INTO parents VALUES (1);
+         INSERT INTO children VALUES (2, 1);
+         DROP TABLE others, parents, children CASCADE;",
+    );
+    children::table.count().get_result::<i64>(connection).expect_err("children is dropped");
+}
+
+/// A drop translated in a later session, against the schema an earlier one
+/// built, takes the keys into the table as well.
+#[test]
+fn drop_table_cascade_in_a_later_session() {
+    let schema = "CREATE TABLE parents (id INT PRIMARY KEY);
+                  CREATE TABLE children (id INT PRIMARY KEY, parent INT REFERENCES parents(id));
+                  CREATE UNIQUE INDEX children_parent ON children (parent);";
+    let mut connection = cascade_replica(schema);
+    diesel::insert_into(parents::table).values(parents::id.eq(1)).execute(&mut connection).unwrap();
+    diesel::insert_into(children::table)
+        .values((children::id.eq(2), children::parent.eq(1)))
+        .execute(&mut connection)
+        .unwrap();
+    let initial = Pg2Sqlite::default().sql(schema).unwrap().build_schema().unwrap();
+    for statement in Pg2Sqlite::default()
+        .sql("DROP TABLE parents CASCADE;")
+        .unwrap()
+        .translate_to_sql_with_schema(&initial, &Pg2SqliteOptions::default())
+        .unwrap()
+        .into_vec()
+    {
+        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    diesel::insert_into(children::table)
+        .values((children::id.eq(3), children::parent.eq(999)))
+        .execute(&mut connection)
+        .unwrap();
+    diesel::insert_into(children::table)
+        .values((children::id.eq(4), children::parent.eq(1)))
+        .execute(&mut connection)
+        .expect_err("the unique index outlives the drop");
+}
+
+/// A later policy changing how the referencing table keeps its other keys
+/// rebuilds it without the dropped key.
+#[test]
+fn drop_table_cascade_before_a_policy_on_another_referenced_table() {
+    let statements = Pg2Sqlite::default()
+        .sql(
+            "CREATE ROLE app;
+             CREATE TABLE parents (id INT PRIMARY KEY);
+             CREATE TABLE others (id INT PRIMARY KEY);
+             CREATE TABLE cousins (id INT PRIMARY KEY, parent INT REFERENCES parents(id), \
+             other INT REFERENCES others(id));
+             GRANT ALL ON parents, others, cousins TO app;
+             INSERT INTO parents VALUES (1);
+             INSERT INTO others VALUES (1);
+             INSERT INTO cousins VALUES (2, 1, 1);
+             DROP TABLE parents CASCADE;
+             ALTER TABLE others ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY visible ON others USING (id > 0);",
+        )
+        .unwrap()
+        .translate_to_sql(
+            &Pg2SqliteOptions::default()
+                .with_rls_audit_table_name("rls_audit")
+                .with_deployment(helpers::deployment::deployment(["app"], []))
+                .with_acting_role("app"),
+        )
+        .unwrap()
+        .into_vec();
+    let mut connection = helpers::establish_connection();
+    for statement in &statements {
+        connection.batch_execute(statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    diesel::insert_into(cousins::table)
+        .values((cousins::id.eq(3), cousins::parent.eq(999), cousins::other.eq(1)))
+        .execute(&mut connection)
+        .unwrap();
+    let rows: Vec<(i32, Option<i32>, Option<i32>)> =
+        cousins::table.order(cousins::id).load(&mut connection).unwrap();
+    assert_eq!(rows, [(2, Some(1), Some(1)), (3, Some(999), Some(1))]);
+}
+
+/// Inside a transaction SQLite keeps foreign keys on, so the rebuild of a table
+/// another key references is refused.
+#[test]
+fn drop_table_cascade_in_a_transaction_refuses_a_referenced_rebuild() {
+    let error = Pg2Sqlite::default()
+        .sql(
+            "CREATE TABLE parents (id INT PRIMARY KEY);
+             CREATE TABLE children (id INT PRIMARY KEY, parent INT REFERENCES parents(id));
+             CREATE TABLE grandchildren (id INT PRIMARY KEY, child INT REFERENCES children(id));
+             BEGIN;
+             DROP TABLE parents CASCADE;
+             COMMIT;",
+        )
+        .unwrap()
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("grandchildren"), "{error}");
 }
 
 /// A function dropped with `CASCADE` while a view calls it is refused, naming

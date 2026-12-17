@@ -877,6 +877,45 @@ fn translate_alter_table(
     Ok(statements)
 }
 
+/// Orders `names`, tables `written` holds, so each comes before the tables its
+/// foreign keys reference, which SQLite refuses to drop while a row points in.
+fn referencing_first(names: &mut Cow<'_, [ObjectName]>, written: &ParserDB) -> Result<(), Error> {
+    if names.len() < 2 {
+        return Ok(());
+    }
+    let mut tables = Vec::with_capacity(names.len());
+    for name in names.iter() {
+        tables.push(resolve_translation_table(written, name)?);
+    }
+    // `targets[from]` lists the positions of the tables `from` references.
+    let mut targets = vec![Vec::new(); tables.len()];
+    for (from, table) in tables.iter().enumerate() {
+        let Some(table) = table else { continue };
+        for key in table.foreign_keys(written)? {
+            let referenced = key.referenced_table(written)?;
+            targets[from].extend(tables.iter().enumerate().filter_map(|(to, other)| {
+                (to != from && other.is_some_and(|other| core::ptr::eq(other, referenced)))
+                    .then_some(to)
+            }));
+        }
+    }
+    let mut left: Vec<usize> = (0..names.len()).collect();
+    let mut order = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        // A cycle, which only a key the replica leaves out closes, keeps its
+        // written order.
+        let next = left
+            .iter()
+            .position(|&to| !left.iter().any(|&from| targets[from].contains(&to)))
+            .unwrap_or(0);
+        order.push(left.remove(next));
+    }
+    if order.iter().enumerate().any(|(position, &index)| position != index) {
+        *names = Cow::Owned(order.into_iter().map(|index| names[index].clone()).collect());
+    }
+    Ok(())
+}
+
 /// Drops of the indexes of `table` that read one of `columns`, which
 /// PostgreSQL drops along with the column, translated as a `DROP INDEX`.
 fn dropped_column_indexes(
@@ -2371,7 +2410,8 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                 ));
             }
             // DROP TABLE/VIEW/INDEX - translate to SQLite (strip
-            // CASCADE/RESTRICT)
+            // CASCADE/RESTRICT, after rebuilding the tables whose keys a
+            // CASCADE drops)
             Self::Drop { object_type, if_exists, names, cascade, .. } => {
                 match object_type {
                     // SQLite supports these object types
@@ -2395,6 +2435,14 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                         }
                         // SQLite drops one object per statement.
                         let mut statements = Vec::with_capacity(kept.len());
+                        if *object_type == ObjectType::Table {
+                            referencing_first(&mut kept, written)?;
+                            if *cascade {
+                                statements.extend(drop_column_rebuild::cut_keys(
+                                    self, names, schema, options,
+                                )?);
+                            }
+                        }
                         for name in kept.iter() {
                             let view = match object_type {
                                 ObjectType::View => super::view_writes::resolve_view(name, schema)?,
