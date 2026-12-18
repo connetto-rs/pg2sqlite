@@ -10,7 +10,7 @@ use core::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{structs::ParserDB, traits::FunctionLike, utils::walk::walk_expressions};
 use sqlparser::{
-    ast::{Expr, Function, InTarget, Query},
+    ast::{BinaryOperator, Expr, Function, InTarget, Query},
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
@@ -18,7 +18,7 @@ use sqlparser_expr_eval::{
     QueryEvaluation, Raises, Resolved, Rows, TextRules, Type, Volatility, builtin_type, evaluate,
     function_volatility,
     sql_values::postgres::{BuiltinType, PgValue},
-    syntax::is_reference,
+    syntax::{and_or_terms, is_reference},
 };
 
 #[cfg(not(feature = "std"))]
@@ -116,8 +116,8 @@ fn builtin(function: &Function) -> Option<Builtin> {
 /// The scope a condition the acting role decides is read in, the
 /// translation's scope where a node standing for a parameter or a call reads
 /// what `bound` answers, a session read the replica answers with a literal
-/// reads that literal, and a subquery selecting from nothing returns its one
-/// row.
+/// reads that literal, a subquery selecting from nothing returns its one
+/// row, and an `OR` stops at its first `TRUE` term.
 pub(crate) struct DecidingContext<'d, 'c> {
     scope: ScopeContext<'d, 'd, 'c>,
     bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
@@ -185,6 +185,27 @@ impl<'d, 'c> DecidingContext<'d, 'c> {
                 Evaluation::known(text, Type::Builtin(BuiltinType::Text))
             }
         })
+    }
+
+    /// `TRUE` for the `OR` chain of `left` and `right` when a term is `TRUE`
+    /// and none left of it may raise, as PostgreSQL runs the terms left to
+    /// right up to the first `TRUE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal resolving a call in a term raises.
+    fn disjunction(&mut self, left: &Expr, right: &Expr) -> Result<Option<Evaluation>, Error> {
+        for term in and_or_terms(left, right, false) {
+            let evaluation = evaluate(term, &PostgreSqlDialect {}, self, &Guarantees::new())?;
+            if evaluation.constant() == Some(&PgValue::Boolean(true)) {
+                let boolean = Type::Builtin(BuiltinType::Boolean);
+                return Ok(Some(Evaluation::known(PgValue::Boolean(true), boolean)));
+            }
+            if evaluation.may_raise() {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     /// How PostgreSQL plans `argument` where an inlined helper reads it, as a
@@ -268,6 +289,9 @@ impl Context for DecidingContext<'_, '_> {
     fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Error> {
         if let Some(read) = (self.bound)(expression) {
             return self.bound_evaluation(expression, read).map(Some);
+        }
+        if let Expr::BinaryOp { left, op: BinaryOperator::Or, right } = expression {
+            return self.disjunction(left, right);
         }
         Ok(self.session_answer(expression))
     }

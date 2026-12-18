@@ -191,12 +191,30 @@ fn the_branch_the_acting_role_keeps_still_decides() {
     assert_eq!(parents(&mut connection), [Some(1); 3]);
 }
 
-/// `keeper` may not read `blocks`, so `authz.unblocked()` raises, and
-/// PostgreSQL may run either operand of `OR` first, so the branch stays.
+/// [`script`] where `keeper` may not read `blocks`, so `authz.unblocked()`
+/// raises.
+fn raising_script(condition: &str) -> String {
+    script(condition, "app, bot")
+        .replace("GRANT SELECT ON blocks TO app, keeper;", "GRANT SELECT ON blocks TO app;")
+}
+
+/// PostgreSQL runs the terms of `OR` left to right up to the first `TRUE`.
 #[test]
-fn a_branch_calling_a_helper_that_may_raise_stays() {
-    let script = script(UNBLOCKED, "app, bot")
-        .replace("GRANT SELECT ON blocks TO app, keeper;", "GRANT SELECT ON blocks TO app;");
+fn a_helper_that_may_raise_after_a_decided_true_term_is_dropped() {
+    let after_a_false_term = format!("(SELECT authz.caller_kind()) = 'app' OR {UNBLOCKED}");
+    for condition in [UNBLOCKED, after_a_false_term.as_str()] {
+        let mut connection = replica(&raising_script(condition), "bot", None);
+        assert_eq!(shown(&mut connection), (vec![1, 2, 3], vec![1, 2, 3]), "{condition}");
+        move_to(&mut connection, 2, 3).expect("the move runs");
+        assert_eq!(parents(&mut connection), [Some(1), Some(3), Some(1)], "{condition}");
+    }
+}
+
+/// A term that may raise left of the decided one still runs.
+#[test]
+fn a_helper_that_may_raise_before_a_decided_true_term_stays() {
+    let script =
+        raising_script("(SELECT authz.unblocked()) OR (SELECT authz.caller_kind()) NOT IN ('app')");
     let detail = refusal(&script, "bot");
     assert!(detail.contains("unblocked") && detail.contains("blocks"), "{detail}");
 }
