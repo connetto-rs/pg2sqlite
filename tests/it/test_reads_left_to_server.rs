@@ -129,6 +129,7 @@ fn a_policy_reading_the_column_through_a_helper_is_named() {
 fn a_trigger_whose_function_is_renamed_is_named_as_before() {
     let pg = format!(
         "{INVITATIONS}
+GRANT UPDATE (email) ON invitations TO app;
 CREATE FUNCTION refuse_reaccepting() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF OLD.accepted_by_id IS NOT NULL THEN
@@ -261,6 +262,7 @@ CREATE TRIGGER invitation_emails_readdress INSTEAD OF UPDATE ON invitation_email
 fn a_trigger_reading_the_stored_row_through_the_function_label_is_named() {
     let pg = format!(
         "{INVITATIONS}
+GRANT UPDATE (email) ON invitations TO app;
 CREATE FUNCTION refuse_reaccepting() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF refuse_reaccepting.old.accepted_by_id IS NOT NULL THEN
@@ -366,6 +368,7 @@ CREATE UNIQUE INDEX invitations_acceptor ON invitations (accepted_by_id);
 fn a_trigger_reading_the_stored_row_is_named_and_one_reading_an_inserted_row_is_not() {
     let pg = format!(
         "{INVITATIONS}
+GRANT INSERT, UPDATE (email) ON invitations TO app;
 CREATE FUNCTION refuse_reaccepting() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF OLD.accepted_by_id IS NOT NULL THEN
@@ -538,6 +541,7 @@ fn a_translation_bringing_the_writer_names_the_readers_already_there() {
 fn a_trigger_reading_the_stored_row_through_a_quoted_record_is_named() {
     let pg = format!(
         "{INVITATIONS}
+GRANT UPDATE (email) ON invitations TO app;
 CREATE FUNCTION refuse_reaccepting() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF \"old\".accepted_by_id IS NOT NULL THEN

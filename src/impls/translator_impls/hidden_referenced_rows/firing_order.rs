@@ -188,7 +188,7 @@ fn members(
             || !trigger.row_level
             || trigger.period != Some(TriggerPeriod::After)
             || !fires_on(trigger, event)
-            || options.is_left_out_trigger_name(&trigger.name)
+            || options.is_left_out_trigger(&trigger.name, &trigger.table, &trigger.folded_name)
         {
             continue;
         }
@@ -281,6 +281,6 @@ fn fires_user_trigger(table: &CreateTable, event: Event, options: &TranslationCo
     options.batch_triggers().iter().any(|trigger| {
         trigger.table == table
             && fires_on(trigger, event)
-            && !options.is_left_out_trigger_name(&trigger.name)
+            && !options.is_left_out_trigger(&trigger.name, &trigger.table, &trigger.folded_name)
     })
 }

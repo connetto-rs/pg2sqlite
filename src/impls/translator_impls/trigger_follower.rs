@@ -486,17 +486,18 @@ impl TriggerFollower {
         Ok(reemissions)
     }
 
-    /// The live triggers on `tables`, or every live trigger when the
-    /// `captures` body statements keep move, whose translation changes as
-    /// those tables take a new replica shape, a seeded trigger compared with
-    /// what `translate_seeded` gives on the schema it came from.
+    /// The live triggers on `tables`, each of `flipped` by its table and
+    /// folded name, or every live trigger when the `captures` body statements
+    /// keep move, whose translation changes as those tables take a new
+    /// replica shape, a seeded trigger compared with what `translate_seeded`
+    /// gives on the schema it came from.
     ///
     /// # Errors
     ///
     /// Returns the error a trigger's translation on either side returns.
     pub(crate) fn reshaped(
         &mut self,
-        tables: &[ObjectName],
+        (tables, flipped): (&[ObjectName], &BTreeSet<&(TableKey, String)>),
         captures: (&Rc<Captures>, &Rc<Captures>),
         translate_seeded: &mut Translate<'_>,
         translate_after: &mut Translate<'_>,
@@ -505,7 +506,11 @@ impl TriggerFollower {
         let tables: BTreeSet<TableKey> = tables.iter().map(table_key).collect();
         let mut reemissions = Vec::new();
         for followed in &mut self.live {
-            if every || tables.contains(&table_key(&followed.create.table_name)) {
+            let table = table_key(&followed.create.table_name);
+            if every
+                || tables.contains(&table)
+                || flipped.contains(&(table, folded(&followed.create.name)))
+            {
                 reemissions.extend(followed.reemission(None, translate_seeded, translate_after)?);
             }
         }

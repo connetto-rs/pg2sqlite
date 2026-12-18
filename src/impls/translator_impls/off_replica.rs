@@ -380,7 +380,7 @@ fn path(reached: &[Reached<'_>], mut index: usize) -> Vec<String> {
 
 /// The clause and action by which `key` changes its referencing rows when a
 /// write of any kind deletes or updates the rows it references.
-fn any_write_referential_action(
+pub(crate) fn any_write_referential_action(
     key: &<ParserDB as DatabaseLike>::ForeignKey,
     schema: &ParserDB,
 ) -> Option<(&'static str, ReferentialAction)> {

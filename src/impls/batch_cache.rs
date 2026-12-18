@@ -25,6 +25,7 @@ use crate::{
                 body_statement_keys::{BoundKeys, Captures},
             },
             trigger_slots::TableKey,
+            unfired::Unfired,
         },
     },
     options::TableTrigger,
@@ -54,6 +55,9 @@ pub(crate) struct BatchCache {
     pub(crate) chains: Chains,
     /// What each role holds on each table.
     pub(crate) role_tables: RoleTables,
+    /// The triggers the acting role never fires, by the address of the
+    /// schema.
+    pub(crate) unfired_triggers: BTreeMap<usize, Rc<Unfired>>,
     /// The foreign keys each table declares.
     pub(crate) keys: KeptKeys,
     /// Where each schema's foreign keys sit among them.

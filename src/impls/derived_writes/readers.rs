@@ -41,6 +41,7 @@ use crate::{
             off_replica::OffReplica,
             plpgsql::{expand_relation, fold},
             rls::{EnforcedClause, enforced_policy_clauses},
+            unfired::is_unfired,
         },
     },
     options::TranslationContext,
@@ -98,7 +99,9 @@ fn read_triggers<'a>(
 ) -> Result<Vec<ReadTrigger<'a>>, Error> {
     let mut read = Vec::new();
     for trigger in triggers {
-        if OffReplica::of(&trigger.table_name, schema, options)?.is_some() {
+        if OffReplica::of(&trigger.table_name, schema, options)?.is_some()
+            || is_unfired(trigger, schema, options)?
+        {
             continue;
         }
         read.push(ReadTrigger {

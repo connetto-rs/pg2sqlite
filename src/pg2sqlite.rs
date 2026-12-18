@@ -240,6 +240,61 @@ fn register_left_out_triggers(
     }
 }
 
+/// Registers the triggers the acting role never fires, each read in every
+/// schema holding it, the schema the batch starts from and each epoch's,
+/// which holds those live at its start and those it creates. One the role
+/// fires in no such schema is left off for the whole batch, so no deferred
+/// check is queued for one and it shares no slot, and a `DROP TRIGGER` of
+/// one the role fires in none of some schema tolerates its absence. A schema
+/// whose reading fails fires every trigger it holds.
+fn register_unfired_triggers(
+    statements: &[Statement],
+    epochs: &[PreparedEpoch],
+    initial_schema: Option<&ParserDB>,
+    context: &mut TranslationContext<'_>,
+) {
+    use sql_traits::traits::DatabaseLike;
+
+    use crate::{
+        impls::translator_impls::unfired::unfired,
+        options::{TableTrigger, follow_table_triggers, table_trigger},
+    };
+
+    context.record_every_trigger(statements, initial_schema);
+    let (mut ever, mut fired) = (BTreeSet::new(), BTreeSet::new());
+    let mut read = |triggers: &[TableTrigger], schema: &ParserDB| {
+        if triggers.is_empty() {
+            return;
+        }
+        let unfired = unfired(schema, context).ok();
+        for trigger in triggers {
+            let key = (trigger.table.clone(), trigger.folded_name.clone());
+            if unfired.as_ref().is_some_and(|unfired| unfired.holds(&key.0, &key.1)) {
+                ever.insert(key);
+            } else {
+                fired.insert(key);
+            }
+        }
+    };
+    let mut live: Vec<TableTrigger> =
+        initial_schema.into_iter().flat_map(ParserDB::triggers).map(table_trigger).collect();
+    if let Some(schema) = initial_schema {
+        read(&live, schema);
+    }
+    for epoch in epochs {
+        let mut held = live.clone();
+        for statement in &statements[epoch.start..epoch.end] {
+            follow_table_triggers(&mut live, statement);
+            if let Statement::CreateTrigger(trigger) = statement {
+                held.push(table_trigger(trigger));
+            }
+        }
+        read(&held, &epoch.schema);
+    }
+    let always = ever.difference(&fired).cloned().collect();
+    context.set_unfired_triggers(always, ever);
+}
+
 fn populate_prewalk_catalogs(
     statements: &[Statement],
     epochs: &[PreparedEpoch],
@@ -255,7 +310,7 @@ fn populate_prewalk_catalogs(
         schema.triggers()
     }) {
         if let Some(deferred) = DeferredTrigger::of(trigger)
-            && !context.is_left_out_trigger_name(&last_ident_value_or_display(&trigger.name))
+            && !context.leaves_out_trigger(trigger)
         {
             context.add_deferred_trigger(deferred);
         }
@@ -275,7 +330,7 @@ fn populate_prewalk_catalogs(
 
             use crate::impls::translator_impls::reentry::MaintainedEvent;
             if let Some(deferred) = DeferredTrigger::of(trigger)
-                && !context.is_left_out_trigger_name(&last_ident_value_or_display(&trigger.name))
+                && !context.leaves_out_trigger(trigger)
             {
                 context.add_deferred_trigger(deferred);
             }
@@ -328,7 +383,7 @@ fn populate_prewalk_catalogs(
     let shared = crate::impls::translator_impls::trigger_slots::shared_slot_triggers(
         initial_triggers,
         statements,
-        |trigger| !context.is_left_out_trigger_name(&last_ident_value_or_display(&trigger.name)),
+        |trigger| !context.leaves_out_trigger(trigger),
         |trigger| maintainers.iter().any(|maintainer| core::ptr::eq(*maintainer, trigger)),
     );
     context.set_shared_slot_triggers(shared);
@@ -1247,7 +1302,15 @@ fn reshape_followed<'a, 's: 'a>(
     else {
         return Ok(Vec::new());
     };
-    if tables.is_empty() || follower.is_empty() {
+    if follower.is_empty() {
+        return Ok(emitted);
+    }
+    // A grant or revoke between the two shapes changes which triggers the
+    // acting role fires, and so which the replica holds.
+    let unfired = |schema| crate::impls::translator_impls::unfired::unfired(schema, at.context);
+    let (unfired_before, unfired_after) = (unfired(held)?, unfired(shape.0)?);
+    let flipped: BTreeSet<_> = unfired_before.flipped(&unfired_after).collect();
+    if tables.is_empty() && flipped.is_empty() {
         return Ok(emitted);
     }
     let before_context = at.context.with_body_key_schema(held_binding);
@@ -1261,7 +1324,7 @@ fn reshape_followed<'a, 's: 'a>(
         Position { schema: initial, binding: initial, context: &seeded_context, ..before }
     });
     let reemissions = follower.reshaped(
-        &tables,
+        (&tables, &flipped),
         (&captures.0, &captures.1),
         &mut |source, sink| trackers.translate(source, seeded, sink),
         &mut |source, sink| trackers.translate(source, after, sink),
@@ -2171,6 +2234,7 @@ impl Pg2Sqlite {
                 .chain(epochs.iter().flat_map(PreparedEpoch::schemas)),
         );
         register_left_out_triggers(statements, &epochs, initial_schema.as_ref(), context);
+        register_unfired_triggers(statements, &epochs, initial_schema.as_ref(), context);
         populate_prewalk_catalogs(statements, &epochs, initial_schema.as_ref(), context);
         let units = register_deferred_key_checks(
             initial_schema.iter().chain(epochs.iter().map(|epoch| &*epoch.schema)),

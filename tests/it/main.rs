@@ -403,6 +403,7 @@ mod test_truncate_past_guards;
 mod test_truncate_refusals;
 mod test_type_fidelity;
 mod test_typed_text_checks;
+mod test_unfired_triggers;
 mod test_unknown_functions;
 mod test_unprepared_programs;
 mod test_untyped_array_assignment;
