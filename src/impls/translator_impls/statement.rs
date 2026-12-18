@@ -82,6 +82,7 @@ use crate::{
                 generate_view_statements, rename_table_for_rls, validate_table_policies,
                 write_guard_condition_expr,
             },
+            unfired::is_unfired,
             vector::{generate_vec0_statements, has_vector_columns},
             view_table::{self, ViewForm, ViewTable},
         },
@@ -124,10 +125,11 @@ fn append_guarded_statements(
     Ok(())
 }
 
-/// Translates `create_trigger`, or leaves it to the server when a definer
-/// body it runs reads rows the acting role may not, which the replica lacks.
-/// A replacing trigger left out still drops the trigger it replaces, which
-/// may have been kept.
+/// Translates `create_trigger`, or leaves it off the replica, to the server
+/// when a definer body it runs reads rows the acting role may not, which the
+/// replica lacks, or since the acting role never fires it. A replacing
+/// trigger left out still drops the trigger it replaces, which may have been
+/// kept.
 fn append_translated_create_trigger_statements(
     statements: &mut Vec<Statement>,
     create_trigger: &sqlparser::ast::CreateTrigger,
@@ -137,8 +139,12 @@ fn append_translated_create_trigger_statements(
 ) -> Result<(), Error> {
     use crate::traits::translator::TranslatorWithContext;
 
-    if let Some(reason) = definer_hidden_read(create_trigger, schema, options)? {
+    let left_to_server = definer_hidden_read(create_trigger, schema, options)?;
+    let left_out = left_to_server.is_some() || is_unfired(create_trigger, schema, options)?;
+    if let Some(reason) = left_to_server {
         emit(trigger_left_to_server(create_trigger, reason));
+    }
+    if left_out {
         if create_trigger.or_replace {
             let replaced = Statement::DropTrigger(sqlparser::ast::DropTrigger {
                 if_exists: true,
@@ -2576,8 +2582,10 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                 if let Some(deferred) = deferred {
                     return Ok(deferred.drop_statements(drop_trigger.if_exists));
                 }
-                let left_out = last_ident(&drop_trigger.trigger_name)
-                    .is_some_and(|name| options.is_left_out_trigger_name(&name.value));
+                let left_out = options.may_lack_trigger(
+                    &drop_trigger.trigger_name,
+                    drop_trigger.table_name.as_ref().map(super::trigger_slots::table_key).as_ref(),
+                );
                 vec![Statement::DropTrigger(sqlparser::ast::DropTrigger {
                     if_exists: drop_trigger.if_exists || left_out,
                     trigger_name: match &drop_trigger.table_name {

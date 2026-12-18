@@ -262,6 +262,12 @@ pub(crate) struct PrewalkCatalogs {
     /// The names of the triggers the replica leaves to the server, which
     /// never reach SQLite.
     left_out_trigger_names: Vec<String>,
+    /// The triggers, by table and folded name, the acting role fires in no
+    /// schema of the batch holding them.
+    unfired_triggers: BTreeSet<(TableKey, String)>,
+    /// The triggers, as [`Self::unfired_triggers`] keys them, the acting role
+    /// fires in none of some schema of the batch holding them.
+    ever_unfired_triggers: BTreeSet<(TableKey, String)>,
     /// The folded table and trigger names of the row triggers sharing a
     /// table, timing and event with another, whose `WHEN` moves into the body
     /// so the slot can run them as one SQLite trigger.
@@ -289,6 +295,10 @@ pub(crate) struct PrewalkCatalogs {
     /// The tables the batch renames, in its order, each from its name to the
     /// new one.
     batch_renames: Vec<(TableKey, TableKey)>,
+    /// Every trigger a schema of the batch holds, those of the schema it
+    /// starts from and each version of one the batch creates, on the table
+    /// it is created on.
+    every_trigger: Vec<TableTrigger>,
     /// The deferred constraint triggers the translation unit creates.
     deferred_triggers: Vec<crate::impls::translator_impls::deferred_constraint::DeferredTrigger>,
     /// The request's zone, resolved the first time an operation needs it.
@@ -323,6 +333,16 @@ pub(crate) struct TableTrigger {
     pub(crate) condition: Option<sqlparser::ast::Expr>,
     /// The function the trigger runs.
     pub(crate) function: Option<sqlparser::ast::ObjectName>,
+}
+
+/// Why the replica leaves a trigger off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeftOut {
+    /// A definer body it runs reads rows the acting role may not, so the
+    /// server runs it and its writes arrive from there.
+    ToServer,
+    /// The acting role never fires it.
+    Unfired,
 }
 
 #[derive(Clone, Copy)]
@@ -1330,11 +1350,74 @@ impl<'a> TranslationContext<'a> {
         self.catalogs.to_mut().left_out_trigger_names.push(name.to_owned());
     }
 
-    /// Returns whether the replica leaves the trigger named `name`, the last
-    /// part of its name as written, to the server.
+    /// Registers the triggers the acting role never fires, `always` those it
+    /// fires in no schema of the batch holding them and `ever` those it fires
+    /// in none of some schema, each by table and folded name.
+    pub(crate) fn set_unfired_triggers(
+        &mut self,
+        always: BTreeSet<(TableKey, String)>,
+        ever: BTreeSet<(TableKey, String)>,
+    ) {
+        let catalogs = self.catalogs.to_mut();
+        catalogs.unfired_triggers = always;
+        catalogs.ever_unfired_triggers = ever;
+    }
+
+    /// Returns whether the replica leaves the trigger `name`, the last part
+    /// of its name as written, on `table` off, `folded` being the name
+    /// PostgreSQL stores.
     #[must_use]
-    pub(crate) fn is_left_out_trigger_name(&self, name: &str) -> bool {
-        self.catalogs.left_out_trigger_names.iter().any(|left| left == name)
+    pub(crate) fn is_left_out_trigger(&self, name: &str, table: &TableKey, folded: &str) -> bool {
+        self.left_out_trigger(name, table, folded).is_some()
+    }
+
+    /// Whether the replica leaves off the trigger `trigger` creates, as
+    /// [`Self::is_left_out_trigger`] reads it.
+    #[must_use]
+    pub(crate) fn leaves_out_trigger(&self, trigger: &sqlparser::ast::CreateTrigger) -> bool {
+        let (table, folded) = crate::impls::translator_impls::trigger_slots::trigger_key(trigger);
+        let name = crate::impls::object_name::last_ident_value_or_display(&trigger.name);
+        self.is_left_out_trigger(&name, &table, &folded)
+    }
+
+    /// Why the replica leaves the trigger `name` on `table` off, as
+    /// [`Self::is_left_out_trigger`] reads its arguments, to the server where
+    /// it does so for any schema of the batch, and since the acting role
+    /// never fires it where it fires it in no schema holding it.
+    #[must_use]
+    pub(crate) fn left_out_trigger(
+        &self,
+        name: &str,
+        table: &TableKey,
+        folded: &str,
+    ) -> Option<LeftOut> {
+        let catalogs = &self.catalogs;
+        if catalogs.left_out_trigger_names.iter().any(|left| left == name) {
+            Some(LeftOut::ToServer)
+        } else if catalogs.unfired_triggers.iter().any(|(on, held)| on == table && held == folded) {
+            Some(LeftOut::Unfired)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the replica may lack the trigger `name` on `table`, or on any
+    /// table when `None`, since it leaves it to the server or the acting role
+    /// fires it in none of some schema of the batch.
+    #[must_use]
+    pub(crate) fn may_lack_trigger(
+        &self,
+        name: &sqlparser::ast::ObjectName,
+        table: Option<&TableKey>,
+    ) -> bool {
+        let as_written = crate::impls::object_name::last_ident_value_or_display(name);
+        let folded = crate::impls::translator_impls::trigger_slots::folded(name);
+        self.catalogs.left_out_trigger_names.contains(&as_written)
+            || self
+                .catalogs
+                .ever_unfired_triggers
+                .iter()
+                .any(|(on, held)| *held == folded && table.is_none_or(|table| on == table))
     }
 
     /// Records `pending`, each epoch's schema with the folded names of the
@@ -1436,6 +1519,34 @@ impl<'a> TranslationContext<'a> {
         catalogs.batch_renames = renames;
     }
 
+    /// Records every trigger of `seeded`, the schema the batch starts from,
+    /// and each one `statements` create.
+    pub(crate) fn record_every_trigger(
+        &mut self,
+        statements: &[sqlparser::ast::Statement],
+        seeded: Option<&ParserDB>,
+    ) {
+        use sql_traits::traits::DatabaseLike;
+        let created = statements.iter().filter_map(|statement| {
+            match statement {
+                sqlparser::ast::Statement::CreateTrigger(trigger) => Some(trigger),
+                _ => None,
+            }
+        });
+        self.catalogs.to_mut().every_trigger = seeded
+            .into_iter()
+            .flat_map(ParserDB::triggers)
+            .chain(created)
+            .map(table_trigger)
+            .collect();
+    }
+
+    /// Every trigger a schema of the batch holds, as
+    /// [`record_every_trigger`](Self::record_every_trigger) records them.
+    pub(crate) fn every_trigger(&self) -> &[TableTrigger] {
+        &self.catalogs.every_trigger
+    }
+
     /// The identity `table`, as a statement of the batch names it, holds once
     /// the batch has run, which keys the triggers of
     /// [`batch_triggers`](Self::batch_triggers). A table created under a name
@@ -1488,7 +1599,9 @@ impl<'a> TranslationContext<'a> {
     }
 
     /// The triggers `table` carries that fire on an event `fires` accepts,
-    /// among those the replica does not leave to the server.
+    /// among those the replica does not leave to the server. Those the
+    /// acting role never fires count, since a write reaching the table fires
+    /// them.
     pub(crate) fn triggers_firing(
         &self,
         table: TableKey,
@@ -1497,7 +1610,8 @@ impl<'a> TranslationContext<'a> {
         self.catalogs.table_triggers.iter().filter(move |trigger| {
             trigger.table == table
                 && trigger.events.iter().any(&fires)
-                && !self.is_left_out_trigger_name(&trigger.name)
+                && self.left_out_trigger(&trigger.name, &trigger.table, &trigger.folded_name)
+                    != Some(LeftOut::ToServer)
         })
     }
 
@@ -1696,20 +1810,25 @@ fn register_table_trigger(
     triggers: &mut Vec<TableTrigger>,
     trigger: &sqlparser::ast::CreateTrigger,
 ) {
-    use crate::impls::object_name::last_ident_value_or_display;
-    let name = last_ident_value_or_display(&trigger.name);
-    let table = table_key(&trigger.table_name);
-    triggers.retain(|kept| kept.table != table || !kept.name.eq_ignore_ascii_case(&name));
-    triggers.push(TableTrigger {
+    let registered = table_trigger(trigger);
+    triggers.retain(|kept| {
+        kept.table != registered.table || !kept.name.eq_ignore_ascii_case(&registered.name)
+    });
+    triggers.push(registered);
+}
+
+/// What `trigger` keeps of the trigger it creates.
+pub(crate) fn table_trigger(trigger: &sqlparser::ast::CreateTrigger) -> TableTrigger {
+    TableTrigger {
         folded_name: crate::impls::translator_impls::trigger_slots::folded(&trigger.name),
-        name,
-        table,
+        name: crate::impls::object_name::last_ident_value_or_display(&trigger.name),
+        table: table_key(&trigger.table_name),
         events: trigger.events.clone(),
         period: trigger.period,
         row_level: crate::impls::translator_impls::transition_rows::runs_per_row(trigger),
         condition: trigger.condition.clone(),
         function: trigger.exec_body.as_ref().map(|body| body.func_desc.name.clone()),
-    });
+    }
 }
 
 /// The scope over one declared table's columns, `None` when the table does

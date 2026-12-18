@@ -46,7 +46,7 @@ use crate::{
         },
         unlabelled_body::unlabelled_body,
     },
-    options::{TableTrigger, TranslationContext},
+    options::{LeftOut, TableTrigger, TranslationContext},
     traits::schema::trigger_function,
     warnings::{TranslationWarning, WarningSink},
 };
@@ -184,6 +184,20 @@ pub(crate) fn trigger_writes(
     options: &TranslationContext<'_>,
 ) -> Result<Option<BTreeSet<String>>, Error> {
     let Some(function) = trigger_function(schema, function)? else { return Ok(None) };
+    function_writes(function, schema, options)
+}
+
+/// The tables `function` writes, folded, read through every helper it calls,
+/// or `None` when a chain cannot be read and so may write any table.
+///
+/// # Errors
+///
+/// Fails as [`chain::read`] does.
+pub(crate) fn function_writes(
+    function: &CreateFunction,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+) -> Result<Option<BTreeSet<String>>, Error> {
     let chain = chain::read(function, schema, options)?;
     Ok(chain.unreadable.is_none().then(|| chain.written.clone()))
 }
@@ -459,7 +473,7 @@ pub(crate) fn replica_filled<'o>(
 
 /// The `BEFORE` row triggers the batch leaves on `table` that assign fields
 /// of `NEW`, those the replica leaves to the server when `left_out` and those
-/// it runs otherwise.
+/// it runs otherwise. One the acting role never fires is neither.
 fn fillers<'o>(
     table: &CreateTable,
     schema: &ParserDB,
@@ -477,7 +491,11 @@ fn fillers<'o>(
             || trigger.period != Some(TriggerPeriod::Before)
             || !trigger.row_level
             || !writes_row
-            || options.is_left_out_trigger_name(&trigger.name) != left_out
+            || match options.left_out_trigger(&trigger.name, &trigger.table, &trigger.folded_name) {
+                None => left_out,
+                Some(LeftOut::ToServer) => !left_out,
+                Some(LeftOut::Unfired) => true,
+            }
         {
             continue;
         }
