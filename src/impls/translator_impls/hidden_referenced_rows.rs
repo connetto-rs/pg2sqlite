@@ -24,7 +24,8 @@
 //! check for the commit, as a deferred constraint trigger does.
 //!
 //! SQLite fires a trigger once in a chain of triggers, so a key referencing
-//! its own table cascades a delete through a recursive query, and a key whose
+//! its own table cascades a delete through a recursive query following every
+//! key of the table into itself that cascades a delete, and a key whose
 //! actions lead back to its own trigger through other keys is refused.
 //!
 //! The triggers are named after the referencing table and PostgreSQL's name
@@ -1208,7 +1209,8 @@ struct Firing<'s> {
 /// referencing table's guards, from one running in PostgreSQL's order.
 ///
 /// A key referencing its own table is exempt on each event its `CASCADE`
-/// action takes, whose trigger carries it through every descendant itself.
+/// action takes, whose trigger carries it through every descendant itself,
+/// on a delete through every key of the table into itself that cascades one.
 fn refuse_cycle(
     key: &Key<'_>,
     hides: bool,
@@ -1219,7 +1221,6 @@ fn refuse_cycle(
     let Some(parent) = key.parent(schema)? else { return Ok(()) };
     let index = KeyIndex::of(schema, options)?;
     let graph = index.graph(schema)?;
-    let own = |held: &Key<'_>| core::ptr::eq(held.constraint, key.constraint);
     let references_itself = core::ptr::eq(parent, key.table);
     let referenced = key.referenced_columns(schema)?;
     for (event, action) in key.actions() {
@@ -1228,14 +1229,26 @@ fn refuse_cycle(
         }
         let start = Firing { table: parent, event, columns: referenced.to_vec() };
         let first = written_by(key, event, action);
-        let exempt = (references_itself && action == ReferentialAction::Cascade).then_some(event);
+        let cascades_itself = references_itself && action == ReferentialAction::Cascade;
+        let carried = |from: &Firing<'_>, held: &Key<'_>| {
+            cascades_itself
+                && from.event == event
+                && match event {
+                    Event::Delete => {
+                        core::ptr::eq(from.table, key.table)
+                            && core::ptr::eq(held.table, key.table)
+                            && held.constraint.on_delete == Some(ReferentialAction::Cascade)
+                    }
+                    Event::Update => core::ptr::eq(held.constraint, key.constraint),
+                }
+        };
         let mut path = vec![
             last_ident_value_or_display(&parent.name),
             last_ident_value_or_display(&first.table.name),
         ];
         let mut seen = Vec::new();
-        let returns = exempt.is_none() && first.fires(&start);
-        let walk = Walk { graph: &graph, own: &own, exempt, options };
+        let returns = !cascades_itself && first.fires(&start);
+        let walk = Walk { graph: &graph, carried: &carried, options };
         if returns || walk.reaches(&first, &start, &mut seen, &mut path)? {
             let child = last_ident_value_or_display(&key.table.name);
             let (reason, remedy) = if options.get_server_derived_write_function().is_some() {
@@ -1297,13 +1310,12 @@ impl Firing<'_> {
 }
 
 /// A walk over the actions writing rows of the keys of `graph` whose
-/// referenced table the replica holds. The key `own` names is skipped on the
-/// `exempt` event, which its trigger carries through every descendant at
-/// once.
+/// referenced table the replica holds. A key is skipped where `carried`
+/// answers true for it on the rows written, since the trigger the walk starts
+/// from carries it through every descendant at once.
 struct Walk<'w, 's, 'o> {
     graph: &'w Graph<'w, 's>,
-    own: &'w dyn Fn(&Key<'_>) -> bool,
-    exempt: Option<Event>,
+    carried: &'w dyn Fn(&Firing<'_>, &Key<'_>) -> bool,
     options: &'w TranslationContext<'o>,
 }
 
@@ -1330,7 +1342,7 @@ impl<'s> Walk<'_, 's, '_> {
                 continue;
             }
             let held = self.graph.key(*position);
-            if (self.exempt == Some(from.event) && (self.own)(&held))
+            if (self.carried)(from, &held)
                 || OffReplica::referenced_by(held.constraint, self.graph.schema, self.options)?
                     .is_some()
             {
@@ -1486,6 +1498,10 @@ struct Parts {
     referenced: ObjectName,
     /// Whether the key references its own table.
     itself: bool,
+    /// The referencing and referenced columns of each key of the referencing
+    /// table into itself whose `ON DELETE CASCADE` deletes rows, empty when
+    /// the key references another table.
+    deleting_keys: Vec<(Vec<String>, Vec<Ident>)>,
     /// The referencing columns, as declared.
     names: Vec<String>,
     /// The referencing columns.
@@ -1525,6 +1541,28 @@ impl Parts {
         let referenced_columns: Vec<Ident> =
             key.referenced_columns(written)?.iter().map(|column| quoted_ident(column)).collect();
         let fired = update_of(&referenced_columns, parent, written, options)?;
+        let itself = core::ptr::eq(parent, key.table);
+        let mut deleting_keys = Vec::new();
+        if itself {
+            for held in Key::of(key.table, written, options)? {
+                if held.constraint.on_delete == Some(ReferentialAction::Cascade)
+                    && held.parent(written)?.is_some_and(|parent| core::ptr::eq(parent, key.table))
+                {
+                    let columns = held
+                        .constraint
+                        .columns
+                        .iter()
+                        .map(|column| quoted_ident(&column.value).to_string())
+                        .collect();
+                    let referenced = held
+                        .referenced_columns(written)?
+                        .iter()
+                        .map(|column| quoted_ident(column))
+                        .collect();
+                    deleting_keys.push((columns, referenced));
+                }
+            }
+        }
         Ok(Self {
             referencing: quoted_name(&referencing),
             referenced: ObjectName::from(
@@ -1535,7 +1573,8 @@ impl Parts {
                     .map(|part| quoted_ident(&part.value))
                     .collect::<Vec<_>>(),
             ),
-            itself: core::ptr::eq(parent, key.table),
+            itself,
+            deleting_keys,
             columns: names.iter().map(|name| quoted_ident(name).to_string()).collect(),
             names,
             referenced_columns,
@@ -1675,34 +1714,72 @@ impl Parts {
         )
     }
 
-    /// Deletes the referencing rows of `OLD` and, row by row, theirs.
+    /// Deletes the referencing rows of `OLD` and, row by row, the rows
+    /// referencing theirs through any of the deleting keys.
+    ///
+    /// A row is matched by the referencing columns of the key it reaches a
+    /// deleted row through, since its own referenced columns may be `NULL`.
     fn delete_descendants(&self) -> String {
-        let keys = self.referenced_columns.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let keys = keys.join(", ");
-        let outputs: Vec<String> = (1..=self.referenced_columns.len())
-            .map(|position| format!("pg2sqlite_key_{position}"))
-            .collect();
+        let mut carried: Vec<&Ident> = Vec::new();
+        for column in self.deleting_keys.iter().flat_map(|(_, referenced)| referenced) {
+            if !carried.iter().any(|held| held.value.eq_ignore_ascii_case(&column.value)) {
+                carried.push(column);
+            }
+        }
+        let outputs: Vec<String> =
+            (1..=carried.len()).map(|position| format!("pg2sqlite_key_{position}")).collect();
+        let output = |column: &Ident| {
+            carried
+                .iter()
+                .zip(&outputs)
+                .find(|(held, _)| held.value.eq_ignore_ascii_case(&column.value))
+                .map(|(_, output)| output.as_str())
+                .expect("every referenced column is carried")
+        };
+        let row = |row: &str| {
+            carried.iter().map(|column| format!("{row}{column}")).collect::<Vec<_>>().join(", ")
+        };
         let joined = self
-            .columns
+            .deleting_keys
             .iter()
-            .zip(&outputs)
-            .map(|(column, output)| format!("child.{column} = doomed.{output}"))
+            .map(|(columns, referenced)| {
+                let matched = columns
+                    .iter()
+                    .zip(referenced)
+                    .map(|(column, referenced)| {
+                        format!("child.{column} = doomed.{}", output(referenced))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                format!("({matched})")
+            })
             .collect::<Vec<_>>()
-            .join(" AND ");
-        let child_keys = self
-            .referenced_columns
+            .join(" OR ");
+        let tuple = |items: &[String]| {
+            if items.len() == 1 { items.concat() } else { format!("({})", items.join(", ")) }
+        };
+        let reached = self
+            .deleting_keys
             .iter()
-            .map(|column| format!("child.{column}"))
+            .map(|(columns, referenced)| {
+                format!(
+                    "{} IN (WITH RECURSIVE doomed({outputs}) AS (SELECT {keys} FROM {table} \
+                     WHERE {old} UNION SELECT {child_keys} FROM {table} AS child JOIN doomed ON \
+                     {joined}) SELECT {} FROM doomed)",
+                    tuple(columns),
+                    referenced.iter().map(output).collect::<Vec<_>>().join(", "),
+                    outputs = outputs.join(", "),
+                    keys = row(""),
+                    table = self.referencing,
+                    old = self.referencing_old(),
+                    child_keys = row("child."),
+                )
+            })
             .collect::<Vec<_>>()
-            .join(", ");
-        let target =
-            if self.referenced_columns.len() == 1 { keys.clone() } else { format!("({keys})") };
+            .join(" OR ");
         format!(
-            "DELETE FROM {table} WHERE {target} IN (WITH RECURSIVE doomed({outputs}) AS (SELECT \
-             {keys} FROM {table} WHERE {old} UNION SELECT {child_keys} FROM {table} AS child \
-             JOIN doomed ON {joined}) SELECT {outputs} FROM doomed);",
+            "DELETE FROM {table} WHERE {old} OR {reached};",
             table = self.referencing,
-            outputs = outputs.join(", "),
             old = self.referencing_old(),
         )
     }
