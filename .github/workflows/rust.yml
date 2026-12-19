@@ -80,7 +80,7 @@ jobs:
 
       # Instrumenting doctests needs a nightly toolchain, so they run uninstrumented.
       - name: Run doc tests
-        run: cargo test --doc --all-features --workspace
+        run: cargo test --doc --release --all-features --workspace
 
   fmt:
     name: Formatting
