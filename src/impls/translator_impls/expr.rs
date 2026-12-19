@@ -943,12 +943,19 @@ pub(crate) fn numeric_json_path_element(construct: &str, element: &str) -> crate
 }
 
 /// Convert a SQLite JSON path `$.a."b.c"` to a PostgreSQL text-array path
-/// `{a,"b.c"}`.
+/// `{a,"b.c"}`, or `None` where [`sqlite_json_path_keys`] reads no keys.
+pub(crate) fn sqlite_json_path_to_pg_text_path(s: &str) -> Option<String> {
+    let keys = sqlite_json_path_keys(s)?.into_iter().map(|key| Some(PgValue::Text(key)));
+    Some(PgArray::new(keys.collect()).to_string())
+}
+
+/// The object keys a SQLite JSON path `$.a."b.c"` steps through, `a` and
+/// `b.c`.
 ///
 /// SQLite reads a quoted label as a JSON string and a bare one up to the next
 /// `.` or `[`. Returns `None` for an array step, the bare `$`, and a label it
 /// cannot read.
-pub(crate) fn sqlite_json_path_to_pg_text_path(s: &str) -> Option<String> {
+pub(crate) fn sqlite_json_path_keys(s: &str) -> Option<Vec<String>> {
     let mut rest = s.strip_prefix('$')?;
     let mut keys = Vec::new();
     while let Some(label) = rest.strip_prefix('.') {
@@ -961,10 +968,10 @@ pub(crate) fn sqlite_json_path_to_pg_text_path(s: &str) -> Option<String> {
             }
             (label[..end].to_string(), &label[end..])
         };
-        keys.push(Some(PgValue::Text(key)));
+        keys.push(key);
         rest = after;
     }
-    (rest.is_empty() && !keys.is_empty()).then(|| PgArray::new(keys).to_string())
+    (rest.is_empty() && !keys.is_empty()).then_some(keys)
 }
 
 /// The JSON string a quoted path label holds, decoded, and the path after its

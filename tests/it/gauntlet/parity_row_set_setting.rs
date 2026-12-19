@@ -26,7 +26,7 @@ const OWNER: &str = "CREATE ROLE row_set_owner NOLOGIN BYPASSRLS;";
 
 /// [`OWNER`] for PostgreSQL, where roles outlive the database a case makes.
 const PG_OWNER: &str = "DO $$ BEGIN CREATE ROLE row_set_owner NOLOGIN BYPASSRLS; \
-                        EXCEPTION WHEN duplicate_object THEN NULL; END $$;";
+                        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;";
 
 const SCHEMA: &str = "
 CREATE TABLE docs (id TEXT PRIMARY KEY);
@@ -318,4 +318,65 @@ fn a_set_of_rows_keeps_the_rows_postgresql_keeps() {
         }
         assert!(kept_any && raised_any, "{case} never keeps a row or never raises");
     }
+}
+
+const REPLICA_READ: &str = "SELECT doc_id FROM share_links WHERE (namespace_id, id) IN (\
+    SELECT unhex(replace(replace(replace(json_extract(value, '$.namespace_id'), '-', ''), '{', ''), '}', '')), \
+    unhex(replace(replace(replace(json_extract(value, '$.id'), '-', ''), '{', ''), '}', '')) \
+    FROM json_each(app_link_ids())) ORDER BY doc_id";
+
+#[derive(QueryableByName)]
+struct LinkedDoc {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    doc_id: String,
+}
+
+fn linked_docs<C>(connection: &mut C, sql: &str) -> QueryResult<Vec<String>>
+where
+    C: diesel::connection::LoadConnection,
+    C::Backend: 'static,
+    LinkedDoc: QueryableByName<C::Backend>,
+    diesel::query_builder::SqlQuery: diesel::query_builder::QueryFragment<C::Backend>,
+{
+    // The statement under test is the translator's text, which no typed DSL
+    // form names.
+    diesel::sql_query(sql)
+        .load::<LinkedDoc>(connection)
+        .map(|rows| rows.into_iter().map(|row| row.doc_id).collect())
+}
+
+/// Wherever PostgreSQL answers, it keeps the links the replica keeps for the
+/// same pairs.
+#[test]
+fn a_replica_read_of_the_presented_pairs_reverses_to_the_links_postgresql_keeps() {
+    let schema = Pg2Sqlite::default()
+        .sql(&format!("{OWNER}{SCHEMA}"))
+        .expect("parse")
+        .build_schema()
+        .expect("the schema builds");
+    let reversed = Pg2Sqlite::default()
+        .reverse_sql(REPLICA_READ, &schema, &link_set_options())
+        .unwrap_or_else(|error| panic!("pg2sqlite refused to reverse {REPLICA_READ}: {error}"))
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut source = postgres("true");
+    let current = Arc::new(Mutex::new(None));
+    let mut replica = sqlite("true", &current);
+    let mut kept_any = false;
+    for links in REQUESTS {
+        diesel::select(set_config("app.link_ids", links, false))
+            .execute(&mut source)
+            .unwrap_or_else(|error| panic!("set app.link_ids: {error}"));
+        *current.lock().expect("the request lock") = Some(links);
+        let Ok(expected) = linked_docs(&mut source, &reversed) else { continue };
+        kept_any |= !expected.is_empty();
+        let answered = linked_docs(&mut replica, REPLICA_READ);
+        assert!(
+            answered.as_ref().is_ok_and(|rows| *rows == expected),
+            "under {links}: SQLite {answered:?}, PostgreSQL {expected:?} for {reversed}"
+        );
+    }
+    assert!(kept_any, "no request keeps a link");
 }

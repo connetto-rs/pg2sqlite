@@ -1,7 +1,7 @@
 //! Deployments the tests translate against.
 
 use pg2sqlite::prelude::Pg2SqliteOptions;
-use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
+use sql_traits::structs::{Deployment, RowField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::{ast::DataType, dialect::PostgreSqlDialect, parser::Parser};
 
 /// The PostgreSQL type `spelling` names.
@@ -56,6 +56,18 @@ pub fn principal(name: &str, kind: &str, pg_type: &str) -> SessionSetting {
 #[must_use]
 pub fn set(name: &str, element: &str, packing: SetPacking) -> SessionSetting {
     may_be_unset(name, SettingValue::Set { element: pg_type(element), packing })
+}
+
+/// The setting `name` holding a set of rows packed as a JSON array of objects,
+/// each holding the `(key, pg_type)` fields of `fields`, which a request may
+/// leave unset.
+#[must_use]
+pub fn rows(name: &str, fields: &[(&str, &str)]) -> SessionSetting {
+    let fields = fields
+        .iter()
+        .map(|&(key, spelling)| RowField { name: key.to_owned(), data_type: pg_type(spelling) })
+        .collect();
+    may_be_unset(name, SettingValue::RowSet { fields })
 }
 
 /// The setting `name` holding text values joined by `delimiter`, which a

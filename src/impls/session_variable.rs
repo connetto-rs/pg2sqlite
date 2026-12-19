@@ -1529,6 +1529,48 @@ pub(crate) fn reverse_expression(
     })
 }
 
+/// A set of rows a replica `json_each` walks, read from the paired function's
+/// setting.
+pub(crate) struct ReversedRowSet<'o> {
+    /// The setting as messages name it.
+    pub(crate) pattern: String,
+    /// The fields each row holds.
+    pub(crate) fields: &'o [RowField],
+    /// The PostgreSQL `jsonb` document holding the rows.
+    pub(crate) document: Expr,
+}
+
+/// The set of rows `mapping` pairs, its document read as none when empty
+/// where `empty_is_null`.
+///
+/// # Errors
+///
+/// Refuses a setting the deployment declares as anything but a set of rows.
+pub(crate) fn reverse_row_set<'o>(
+    mapping: &SessionVariableMapping,
+    empty_is_null: bool,
+    options: &'o Pg2SqliteOptions,
+) -> Result<ReversedRowSet<'o>, Error> {
+    let setting = setting(&mapping.setting, options)?;
+    let pattern = setting.pattern();
+    let fields = match setting.declared.content() {
+        SettingContent::Value(value) => row_fields(&pattern, value)?,
+        SettingContent::Json(fields) => return Err(whole_document(setting, fields)),
+    };
+    let text = if empty_is_null {
+        simple_function_expr("nullif", vec![reverse_pattern(setting), string_literal("")], None)
+    } else {
+        reverse_pattern(setting)
+    };
+    let document = Expr::Cast {
+        expr: Box::new(text),
+        data_type: DataType::JSONB,
+        format: None,
+        kind: CastKind::DoubleColon,
+    };
+    Ok(ReversedRowSet { pattern, fields, document })
+}
+
 /// The setting a reversed `instr()` search splits on `written`, which the
 /// forward direction emits only for a set of text joined by it.
 pub(crate) fn reverse_delimited_set(
