@@ -168,6 +168,9 @@ impl ReverseTranslator for Query {
     ) -> Result<Self::PostgresEntry, Error> {
         let restored = restore_distinct_on(self);
         let query = restored.as_ref().unwrap_or(self);
+        let presented = super::json_each_rows::presented_order_by(query, schema, options)?
+            .map(|order_by| Query { order_by: Some(order_by), ..query.clone() });
+        let query = presented.as_ref().unwrap_or(query);
         // The relations this query exposes decide which column a reference
         // names, which is what separates a json column from a jsonb one when
         // choosing the PostgreSQL spelling of a function.

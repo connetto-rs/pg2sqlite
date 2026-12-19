@@ -5489,22 +5489,8 @@ pub(crate) fn translate_query_shared<D: TranslationDirection>(
         sqlparser::ast::SetExpr::Select(select) => Some(select.projection.as_slice()),
         _ => None,
     };
-    let presented_order_by = if D::IS_FORWARD {
-        None
-    } else {
-        crate::impls::reverse_translator_impls::json_each_rows::presented_order_by(
-            query,
-            schema,
-            D::config(options),
-        )?
-    };
-    let order_by = translate_order_by_clause::<D>(
-        presented_order_by.as_ref().or(query.order_by.as_ref()),
-        projection,
-        schema,
-        options,
-        emit,
-    )?;
+    let order_by =
+        translate_order_by_clause::<D>(query.order_by.as_ref(), projection, schema, options, emit)?;
     let settings = translate_query_settings::<D>(query.settings.as_ref(), schema, options, emit)?;
     let pipe_operators =
         translate_pipe_operators::<D>(&query.pipe_operators, schema, options, emit)?;
