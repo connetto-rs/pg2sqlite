@@ -160,3 +160,78 @@ fn outer_only_column_is_still_prefixed() {
         .expect("carol row must exist");
     assert_eq!(carol_owner, "carol", "carol's backing row must be unchanged");
 }
+
+mod check_schema {
+    diesel::table! {
+        shares (id) {
+            id -> Integer,
+            link_namespace_id -> Integer,
+            link_id -> Integer,
+        }
+    }
+
+    diesel::table! {
+        tags (tag) {
+            tag -> Text,
+            member -> Integer,
+        }
+    }
+}
+
+/// Inserts a `shares` row through the view, its `WITH CHECK` judging it.
+fn insert_share(
+    conn: &mut SqliteConnection,
+    id: i32,
+    link_namespace_id: i32,
+    link_id: i32,
+) -> QueryResult<usize> {
+    use check_schema::shares;
+    diesel::insert_into(shares::table)
+        .values((
+            shares::id.eq(id),
+            shares::link_namespace_id.eq(link_namespace_id),
+            shares::link_id.eq(link_id),
+        ))
+        .execute(conn)
+}
+
+/// Whether `result` is the refusal a `WITH CHECK` raises.
+fn refused(result: QueryResult<usize>) -> bool {
+    result.is_err_and(|error| {
+        error.to_string().contains("new row violates row-level security policy")
+    })
+}
+
+/// `id` in the innermost subquery is a column of `members`, the source of the
+/// subquery enclosing it, which PostgreSQL binds before the new row's `id`.
+#[test]
+fn a_check_reads_an_enclosing_subquery_column_before_the_new_row() {
+    const SQL: &str = "
+        CREATE TABLE shares (id INT PRIMARY KEY, link_namespace_id INT NOT NULL, link_id INT NOT NULL);
+        CREATE TABLE members (id INT PRIMARY KEY, doc_owner TEXT);
+        CREATE TABLE tags (tag TEXT PRIMARY KEY, member INT);
+        ALTER TABLE shares ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY shares_read ON shares FOR SELECT USING (true);
+        CREATE POLICY shares_insert ON shares FOR INSERT WITH CHECK (
+            EXISTS (
+                SELECT 1 FROM members
+                WHERE members.id = link_id
+                  AND EXISTS (SELECT 1 FROM tags WHERE tags.member = id AND tags.tag = 'linked')
+            )
+        );
+    ";
+    let mut conn = apply_with_seed(SQL, |conn| {
+        use check_schema::tags;
+        diesel::insert_into(members::table)
+            .values((members::id.eq(7), members::doc_owner.eq("alice")))
+            .execute(conn)
+            .expect("seed members");
+        diesel::insert_into(tags::table)
+            .values((tags::tag.eq("linked"), tags::member.eq(7)))
+            .execute(conn)
+            .expect("seed tags");
+    });
+
+    insert_share(&mut conn, 2, 1, 7).expect("member 7 is tagged");
+    assert!(refused(insert_share(&mut conn, 7, 1, 8)), "no member 8 exists");
+}

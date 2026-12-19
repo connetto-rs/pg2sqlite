@@ -16,6 +16,9 @@ mod reverse;
 #[path = "gauntlet/parity_rls.rs"]
 mod parity_rls;
 
+#[path = "gauntlet/parity_check_subquery_scope.rs"]
+mod parity_check_subquery_scope;
+
 #[path = "gauntlet/parity_grants.rs"]
 mod parity_grants;
 

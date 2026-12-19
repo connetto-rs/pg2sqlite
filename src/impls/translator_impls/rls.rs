@@ -22,11 +22,11 @@ use pg2sqlite_runtime::write_guard::{
 use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{
-        ActingRole, GateTerm, GatedCommand, IdentifierCase, ParserDB, RowGate, RowSecurity,
-        RowStatement, RowVersion, TargetName,
+        ActingRole, ExpressionContext, ExpressionScope, GateTerm, GatedCommand, IdentifierCase,
+        ParserDB, RowGate, RowSecurity, RowStatement, RowVersion, TargetName,
     },
     traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike, TriggerLike},
-    utils::walk::{walk, walk_mut},
+    utils::walk::{walk, walk_expressions, walk_mut},
 };
 use sqlparser::{
     ast::{
@@ -236,6 +236,85 @@ impl VisitorMut for GuardFolder<'_> {
     }
 }
 
+/// Qualifies with `prefix` every bare column name in `expression` that reads
+/// the row of `table` a policy or a generation expression judges.
+///
+/// A name binds as PostgreSQL binds it, to the innermost relation holding it,
+/// so a name a subquery's own `FROM` item exposes, a table, a derived table,
+/// a function's column definition list, keeps reading that item.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving the names runs into.
+fn qualify_row_columns(
+    expression: &mut Expr,
+    prefix: &str,
+    table: &CreateTable,
+    schema: &ParserDB,
+) -> Result<(), Error> {
+    let row_reads = {
+        let context = ExpressionContext::for_expression(
+            &*expression,
+            &ExpressionScope::Table(table),
+            schema,
+            IdentifierCase::AsWritten,
+        )?;
+        let mut row_reads = Vec::new();
+        let mut failure = None;
+        let _ = walk_expressions(&*expression, |node| {
+            if !matches!(node, Expr::Identifier(_)) {
+                return ControlFlow::Continue(());
+            }
+            match context.reference(node) {
+                // Under a table's scope the table is the one relation a name
+                // reaches with no `FROM` item.
+                Ok(Some((_, binding)))
+                    if binding.entry().is_none() && binding.relation().is_some() =>
+                {
+                    row_reads.push(core::ptr::from_ref(node).addr());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    failure = Some(error);
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        row_reads
+    };
+    if row_reads.is_empty() {
+        return Ok(());
+    }
+    let _: ControlFlow<()> = walk_mut(expression, &mut RowQualifier { prefix, row_reads });
+    Ok(())
+}
+
+/// Qualifies the bare names at the addresses [`qualify_row_columns`] bound to
+/// the judged row.
+struct RowQualifier<'a> {
+    prefix: &'a str,
+    row_reads: Vec<usize>,
+}
+
+impl VisitorMut for RowQualifier<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        let address = core::ptr::from_ref(&*expr).addr();
+        if let Expr::Identifier(name) = expr
+            && self.row_reads.contains(&address)
+        {
+            let name = core::mem::replace(name, Ident::new(""));
+            *expr = Expr::CompoundIdentifier(vec![Ident::new(self.prefix), name]);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 fn fold_guard(expr: &mut Expr, prefix: &str, substitutions: &[GuardSubstitution]) {
     if substitutions.is_empty() {
         return;
@@ -290,9 +369,6 @@ fn guard_substitutions(
     };
 
     let ctx = RlsTriggerContext::new(table, options);
-    let lowercased_columns: Vec<String> =
-        table.columns(schema)?.map(|c| c.column_name().to_lowercase()).collect();
-    let facts = ResolvedSchemaFacts { lowercased_columns: &lowercased_columns };
 
     let mut substitutions = supplied.clone();
     for column in columns.iter().filter(|column| column.is_generated()) {
@@ -306,8 +382,10 @@ fn guard_substitutions(
             schema,
             Some("NEW"),
             Some(ctx.as_rename_tuple()),
-            facts,
         );
+        // A generation expression holds no subquery, so every bare name in it
+        // still reads the row once the qualified ones are renamed.
+        qualify_row_columns(&mut computed, "NEW", table, schema)?;
         fold_guard(&mut computed, "NEW", &supplied);
         substitutions.push((column.name.clone(), Expr::Nested(Box::new(computed))));
     }
@@ -460,13 +538,6 @@ fn combine_policy_predicates(
     let ctx = RlsTriggerContext::new(table, options);
     let table_rename = Some(ctx.as_rename_tuple());
 
-    // Both sets are resolved once here rather than inside the recursive
-    // transformer, which keeps that transformer total and avoids re-querying
-    // the schema at every node it visits.
-    let lowercased_columns: Vec<String> =
-        table.columns(schema)?.map(|c| c.column_name().to_lowercase()).collect();
-    let facts = ResolvedSchemaFacts { lowercased_columns: &lowercased_columns };
-
     let mut permissive = Vec::new();
     let mut restrictive = Vec::new();
     let mut permissive_always_true = false;
@@ -478,9 +549,11 @@ fn combine_policy_predicates(
         .map(|term| (false, term))
         .chain(gate.restrictive().iter().map(|term| (true, term)));
     for (is_restrictive, term) in terms {
-        let expr = decided_term(term, table, schema, options)?;
-        let mut transformed =
-            transform_expr(&expr, options, table, schema, prefix, table_rename, facts);
+        let mut expr = decided_term(term, table, schema, options)?;
+        if let Some(prefix) = prefix {
+            qualify_row_columns(expr.to_mut(), prefix, table, schema)?;
+        }
+        let mut transformed = transform_expr(&expr, options, table, schema, prefix, table_rename);
         // Folded before translation so a substituted default lands as the same
         // SQL the backing table declares.
         if let Some(prefix) = prefix {
@@ -1291,56 +1364,26 @@ fn unreadable_clause(table_name: &str, error: LookupError) -> Error {
     ))
 }
 
-/// Schema facts the expression transformer needs, resolved once by the caller.
+/// How qualified column references are rewritten during expression
+/// transformation.
 ///
-/// Grouped so the transformer entry points take one reference rather than two
-/// parallel slices that must always travel together.
-#[derive(Clone, Copy)]
-struct ResolvedSchemaFacts<'a> {
-    /// The host table's column names, folded to lower case.
-    lowercased_columns: &'a [String],
-}
-
-/// How column references are rewritten during expression transformation.
-///
-/// `prefix` qualifies bare column references, typically with `NEW` or `OLD`
-/// depending on which row the surrounding trigger clause constrains. `None`
-/// leaves them bare. `table_rename` rewrites a qualified reference to the
-/// renamed backing table.
-///
-/// `lowercased_columns` holds the table's column names, folded to lower case
-/// once by the caller. Resolving them up front keeps the recursive transformer
-/// infallible and total, and avoids rescanning the table's columns at every
-/// identifier node.
+/// `prefix` replaces the guarded table's name in a reference qualified by it,
+/// with `NEW` or `OLD` depending on which row the surrounding trigger clause
+/// constrains. `table_rename` rewrites such a reference to the renamed backing
+/// table when there is no prefix. A bare reference to the guarded row is
+/// qualified before the transformation, by [`qualify_row_columns`].
 struct ColumnRefStrategy<'a> {
     prefix: Option<&'a str>,
     table_rename: Option<(&'a str, &'a str)>,
-    lowercased_columns: &'a [String],
-    /// Columns the subquery's own FROM relations declare; bare identifiers
-    /// matching these belong to the inner scope and must not receive the
-    /// prefix.
-    inner_scope_columns: &'a [String],
 }
 
-impl<'a> ColumnRefStrategy<'a> {
+impl ColumnRefStrategy<'_> {
     fn table_rename(&self) -> Option<(&str, &str)> {
         self.table_rename
     }
 
     fn subquery_prefix(&self) -> Option<&str> {
         self.prefix
-    }
-
-    fn facts(&self) -> ResolvedSchemaFacts<'a> {
-        ResolvedSchemaFacts { lowercased_columns: self.lowercased_columns }
-    }
-
-    fn has_column(&self, lowercased_name: &str) -> bool {
-        self.lowercased_columns.iter().any(|column| column == lowercased_name)
-    }
-
-    fn is_inner_scope(&self, lowercased_name: &str) -> bool {
-        self.inner_scope_columns.iter().any(|col| col == lowercased_name)
     }
 }
 
@@ -1467,7 +1510,6 @@ fn transform_expr_generic(
                         schema,
                         strategy.subquery_prefix(),
                         strategy.table_rename(),
-                        strategy.facts(),
                     )))
                 }
                 FunctionArguments::None => FunctionArguments::None,
@@ -1546,19 +1588,6 @@ fn transform_expr_generic(
             })
         }
 
-        Expr::Identifier(ident) => {
-            let ident_lower = ident.value.to_lowercase();
-
-            if let Some(pfx) = strategy.prefix
-                && strategy.has_column(&ident_lower)
-                && !strategy.is_inner_scope(&ident_lower)
-            {
-                return Expr::CompoundIdentifier(vec![Ident::new(pfx), ident.clone()]);
-            }
-
-            Expr::Identifier(ident.clone())
-        }
-
         // Handle already-qualified identifiers (e.g., table.column)
         Expr::CompoundIdentifier(idents) => {
             if let Some((old_name, new_name)) = strategy.table_rename()
@@ -1582,7 +1611,6 @@ fn transform_expr_generic(
                     schema,
                     strategy.subquery_prefix(),
                     strategy.table_rename(),
-                    strategy.facts(),
                 )),
                 negated: *negated,
             }
@@ -1596,7 +1624,6 @@ fn transform_expr_generic(
                 schema,
                 strategy.subquery_prefix(),
                 strategy.table_rename(),
-                strategy.facts(),
             )))
         }
 
@@ -1610,7 +1637,6 @@ fn transform_expr_generic(
                     schema,
                     strategy.subquery_prefix(),
                     strategy.table_rename(),
-                    strategy.facts(),
                 ))),
                 negated: *negated,
                 global: *global,
@@ -1630,19 +1656,13 @@ fn transform_expr(
     schema: &ParserDB,
     prefix: Option<&str>,
     table_rename: Option<(&str, &str)>,
-    facts: ResolvedSchemaFacts<'_>,
 ) -> Expr {
     transform_expr_generic(
         expr,
         options,
         table,
         schema,
-        &ColumnRefStrategy {
-            prefix,
-            table_rename,
-            lowercased_columns: facts.lowercased_columns,
-            inner_scope_columns: &[],
-        },
+        &ColumnRefStrategy { prefix, table_rename },
     )
 }
 
@@ -1653,17 +1673,9 @@ fn transform_query(
     schema: &ParserDB,
     prefix: Option<&str>,
     outer_table: Option<(&str, &str)>,
-    facts: ResolvedSchemaFacts<'_>,
 ) -> sqlparser::ast::Query {
     let mut transformed = query.clone();
-    let context = SubqueryTransformContext {
-        options,
-        table,
-        schema,
-        prefix,
-        outer_table,
-        lowercased_columns: facts.lowercased_columns,
-    };
+    let context = SubqueryTransformContext { options, table, schema, prefix, outer_table };
 
     *transformed.body = transform_set_expr(&query.body, &context);
 
@@ -1782,7 +1794,6 @@ fn transform_set_expr(
                 context.schema,
                 context.prefix,
                 context.outer_table,
-                context.facts(),
             )))
         }
 
@@ -1797,7 +1808,6 @@ fn transform_subquery_expression(
 ) -> Expr {
     let (options, table, schema, prefix) =
         (context.options, context.table, context.schema, context.prefix);
-    let facts = context.facts();
     let mut transformed = expr.clone();
 
     if let Some((outer_table_name, renamed_table_name)) = context.outer_table {
@@ -1820,36 +1830,15 @@ fn transform_subquery_expression(
             schema,
             None,
             Some((old_name.as_str(), new_name.as_str())),
-            facts,
         );
     }
-
-    // Collect columns declared by the subquery's own named FROM tables. A bare
-    // identifier the inner scope declares must not receive the outer prefix.
-    let inner_scope_columns: Vec<String> = subquery_table_renames
-        .iter()
-        .flat_map(|(table_name, _)| {
-            schema
-                .tables()
-                .find(|t| t.table_name().eq_ignore_ascii_case(table_name))
-                .into_iter()
-                .flat_map(|t| {
-                    t.columns(schema).into_iter().flatten().map(|c| c.column_name().to_lowercase())
-                })
-        })
-        .collect();
 
     transform_expr_generic(
         &transformed,
         options,
         table,
         schema,
-        &ColumnRefStrategy {
-            prefix,
-            table_rename: None,
-            lowercased_columns: facts.lowercased_columns,
-            inner_scope_columns: &inner_scope_columns,
-        },
+        &ColumnRefStrategy { prefix, table_rename: None },
     )
 }
 
@@ -1859,14 +1848,6 @@ struct SubqueryTransformContext<'a> {
     schema: &'a ParserDB,
     prefix: Option<&'a str>,
     outer_table: Option<(&'a str, &'a str)>,
-    /// The host table's column names, lower-cased once by the caller.
-    lowercased_columns: &'a [String],
-}
-
-impl<'a> SubqueryTransformContext<'a> {
-    fn facts(&self) -> ResolvedSchemaFacts<'a> {
-        ResolvedSchemaFacts { lowercased_columns: self.lowercased_columns }
-    }
 }
 
 fn transform_table_with_joins_for_subquery(
@@ -1916,7 +1897,6 @@ fn transform_table_factor_for_subquery(
                 context.schema,
                 context.prefix,
                 context.outer_table,
-                context.facts(),
             );
         }
         TableFactor::NestedJoin { table_with_joins, .. } => {
@@ -4137,17 +4117,8 @@ pub fn generate_rls_audit_table(audit_table_name: &str) -> Statement {
 mod tests {
     use sql_traits::{
         structs::{IdentifierCase, ParserDB, TargetName},
-        traits::{ColumnLike, DatabaseLike, TableLike},
+        traits::DatabaseLike,
     };
-
-    /// Resolves the column set the transformer needs, exactly as production
-    /// callers do, so these tests exercise the same shapes.
-    fn resolved_sets(table: &<ParserDB as DatabaseLike>::Table, schema: &ParserDB) -> Vec<String> {
-        TableLike::columns(table, schema)
-            .expect("columns must resolve")
-            .map(|c| c.column_name().to_lowercase())
-            .collect()
-    }
     use sqlparser::{
         ast::{
             Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator,
@@ -4159,12 +4130,12 @@ mod tests {
     };
 
     use super::{
-        ResolvedSchemaFacts, RoleTable, SubqueryTransformContext, generate_delete_trigger_sql,
+        RoleTable, SubqueryTransformContext, generate_delete_trigger_sql,
         generate_insert_trigger_sql, generate_rls_audit_table, generate_rls_statements,
         generate_rls_validation_statements, generate_update_trigger_sql, generate_view_statements,
-        rename_table_for_rls, transform_expr, transform_join_operator_for_subquery,
-        transform_query, transform_table_factor_for_subquery, validate_session_variables,
-        validate_table_policies,
+        qualify_row_columns, rename_table_for_rls, transform_expr,
+        transform_join_operator_for_subquery, transform_query, transform_table_factor_for_subquery,
+        validate_session_variables, validate_table_policies,
     };
     use crate::{
         impls::{
@@ -4191,6 +4162,21 @@ mod tests {
             .table_by_target(TargetName::new(name, false), IdentifierCase::AsWritten)
             .expect("table lookup should succeed")
             .expect("table should exist")
+    }
+
+    /// `expr` as a guard reads it, its bare names of `table`'s row qualified
+    /// by `prefix` and then transformed, as `combine_policy_predicates` does.
+    fn guarded(
+        expr: &Expr,
+        options: &crate::options::TranslationContext<'_>,
+        table: &<ParserDB as DatabaseLike>::Table,
+        schema: &ParserDB,
+        prefix: &str,
+        table_rename: Option<(&str, &str)>,
+    ) -> Expr {
+        let mut qualified = expr.clone();
+        qualify_row_columns(&mut qualified, prefix, table, schema).expect("names resolve");
+        transform_expr(&qualified, options, table, schema, Some(prefix), table_rename)
     }
 
     #[test]
@@ -4287,18 +4273,8 @@ mod tests {
         );
         let table = policy_table(&schema, "docs");
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let lowercased_columns = resolved_sets(table, &schema);
-        let facts = ResolvedSchemaFacts { lowercased_columns: &lowercased_columns };
 
-        let keyword = transform_expr(
-            &parse_expr("current_user"),
-            &options,
-            table,
-            &schema,
-            Some("NEW"),
-            None,
-            facts,
-        );
+        let keyword = guarded(&parse_expr("current_user"), &options, table, &schema, "NEW", None);
         assert_eq!(
             keyword.to_string(),
             "current_user",
@@ -4308,26 +4284,12 @@ mod tests {
         // PostgreSQL reads a quoted `"current_user"` as a column name, so the
         // transformer must not mistake it for the keyword. It is not a column
         // of this table, so it takes no prefix either.
-        let quoted = transform_expr(
-            &parse_expr("\"current_user\""),
-            &options,
-            table,
-            &schema,
-            Some("NEW"),
-            None,
-            facts,
-        );
+        let quoted =
+            guarded(&parse_expr("\"current_user\""), &options, table, &schema, "NEW", None);
         assert_eq!(quoted.to_string(), "\"current_user\"");
 
-        let transformed_cast = transform_expr(
-            &parse_expr("owner_id::INT"),
-            &options,
-            table,
-            &schema,
-            Some("NEW"),
-            None,
-            facts,
-        );
+        let transformed_cast =
+            guarded(&parse_expr("owner_id::INT"), &options, table, &schema, "NEW", None);
         assert!(transformed_cast.to_string().contains("NEW.owner_id"));
 
         let renamed = transform_expr(
@@ -4337,19 +4299,11 @@ mod tests {
             &schema,
             None,
             Some(("docs", "docs_rls")),
-            facts,
         );
         assert_eq!(renamed.to_string(), "docs_rls.owner_id");
 
-        let prefixed_identifier = transform_expr(
-            &parse_expr("owner_id"),
-            &options,
-            table,
-            &schema,
-            Some("NEW"),
-            None,
-            facts,
-        );
+        let prefixed_identifier =
+            guarded(&parse_expr("owner_id"), &options, table, &schema, "NEW", None);
         assert_eq!(prefixed_identifier.to_string(), "NEW.owner_id");
     }
 
@@ -4360,8 +4314,6 @@ mod tests {
         );
         let table = policy_table(&schema, "reports");
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let lowercased_columns = resolved_sets(table, &schema);
-        let facts = ResolvedSchemaFacts { lowercased_columns: &lowercased_columns };
 
         let call = Expr::Function(Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("quantile"))]),
@@ -4387,7 +4339,7 @@ mod tests {
             within_group: vec![],
         });
 
-        let transformed = transform_expr(&call, &options, table, &schema, Some("NEW"), None, facts);
+        let transformed = guarded(&call, &options, table, &schema, "NEW", None);
         assert_eq!(transformed.to_string(), "quantile(NEW.weight)(NEW.amount)");
     }
 
@@ -4403,8 +4355,6 @@ mod tests {
         );
         let table = policy_table(&schema, "docs");
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let lowercased_columns = resolved_sets(table, &schema);
-        let facts = ResolvedSchemaFacts { lowercased_columns: &lowercased_columns };
 
         let mut wildcard_query = parse_query("SELECT * FROM docs");
         let SetExpr::Select(select) = wildcard_query.body.as_mut() else {
@@ -4418,7 +4368,6 @@ mod tests {
             &schema,
             Some("NEW"),
             Some(("docs", "docs_rls")),
-            facts,
         );
         assert!(transformed.to_string().contains("QUALIFY"));
 
@@ -4428,7 +4377,6 @@ mod tests {
             schema: &schema,
             prefix: Some("NEW"),
             outer_table: Some(("docs", "docs_rls")),
-            lowercased_columns: &lowercased_columns,
         };
 
         let mut rename_pairs = Vec::new();
@@ -4499,14 +4447,12 @@ mod tests {
         );
         let table = policy_table(&schema, "docs");
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let lowercased_columns = resolved_sets(table, &schema);
         let context = SubqueryTransformContext {
             options: &options,
             table,
             schema: &schema,
             prefix: Some("NEW"),
             outer_table: Some(("docs", "docs_rls")),
-            lowercased_columns: &lowercased_columns,
         };
 
         let mut rename_pairs = Vec::new();
@@ -4543,19 +4489,10 @@ mod tests {
         );
         let table = policy_table(&schema, "docs");
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let lowercased_columns = resolved_sets(table, &schema);
-        let facts = ResolvedSchemaFacts { lowercased_columns: &lowercased_columns };
 
         // Bare identifier, prefix applied.
-        let prefixed_ident = transform_expr(
-            &parse_expr("owner_id"),
-            &options,
-            table,
-            &schema,
-            Some("NEW"),
-            None,
-            facts,
-        );
+        let prefixed_ident =
+            guarded(&parse_expr("owner_id"), &options, table, &schema, "NEW", None);
         assert_eq!(prefixed_ident.to_string(), "NEW.owner_id");
 
         // Qualified identifier, rename applied with no prefix.
@@ -4566,7 +4503,6 @@ mod tests {
             &schema,
             None,
             Some(("docs", "docs_inner")),
-            facts,
         );
         assert_eq!(renamed_compound.to_string(), "docs_inner.owner_id");
 
@@ -4580,7 +4516,6 @@ mod tests {
             &schema,
             Some("NEW"),
             Some(("docs", "docs_inner")),
-            facts,
         );
         assert_eq!(prefixed_over_rename.to_string(), "NEW.owner_id");
     }
@@ -4592,17 +4527,14 @@ mod tests {
         );
         let table = policy_table(&schema, "docs");
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let lowercased_columns = resolved_sets(table, &schema);
-        let facts = ResolvedSchemaFacts { lowercased_columns: &lowercased_columns };
 
-        let prefixed_identifier = transform_expr(
+        let prefixed_identifier = guarded(
             &Expr::Identifier(Ident::new("owner_id")),
             &options,
             table,
             &schema,
-            Some("OLD"),
+            "OLD",
             None,
-            facts,
         );
         assert_eq!(prefixed_identifier.to_string(), "OLD.owner_id");
 
@@ -4613,7 +4545,6 @@ mod tests {
             &schema,
             None,
             Some(("docs", "docs_inner")),
-            facts,
         );
         assert_eq!(renamed_compound.to_string(), "docs_inner.owner_id");
 
@@ -4624,7 +4555,6 @@ mod tests {
             &schema,
             Some("OLD"),
             Some(("docs", "docs_inner")),
-            facts,
         );
         assert_eq!(prefixed_compound.to_string(), "OLD.owner_id");
     }
@@ -4711,8 +4641,6 @@ mod tests {
                 .with_rls_audit_table_name("rls_audit")
                 .with_strict_rls_validation(),
         );
-        let lowercased_columns = resolved_sets(table, &schema);
-        let facts = ResolvedSchemaFacts { lowercased_columns: &lowercased_columns };
 
         let transformed_query = transform_query(
             &parse_query(
@@ -4728,7 +4656,6 @@ mod tests {
             &schema,
             Some("NEW"),
             Some(("docs", "docs_rls")),
-            facts,
         );
         let transformed_sql = transformed_query.to_string();
         assert!(transformed_sql.contains("NEW.owner_id"));
