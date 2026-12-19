@@ -33,6 +33,14 @@ CREATE POLICY grants_insert ON grants FOR INSERT WITH CHECK (
         )
     )
 );
+CREATE TABLE pins (id INT PRIMARY KEY, member_id INT NOT NULL);
+ALTER TABLE pins ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pins_read ON pins FOR SELECT USING (true);
+CREATE POLICY pins_insert ON pins FOR INSERT WITH CHECK (
+    NOT EXISTS (
+        SELECT 1 FROM (pins JOIN members ON members.id = pins.member_id) WHERE pins.member_id = 8
+    )
+);
 ";
 
 const SEED: &str = "
@@ -58,7 +66,7 @@ fn postgres() -> PgConnection {
         ("seed", SEED),
         (
             "grants",
-            "GRANT SELECT ON members, tags TO app; GRANT SELECT, INSERT ON shares, grants TO app;",
+            "GRANT SELECT ON members, tags TO app; GRANT SELECT, INSERT ON shares, grants, pins TO app;",
         ),
     ] {
         postgres_harness::apply(&mut connection, sql)
@@ -123,4 +131,11 @@ fn a_check_binds_its_table_name_to_the_subquery_exposing_it() {
 #[test]
 fn a_check_reads_the_new_row_through_nested_subqueries() {
     assert_parity!("grants", "member_id", [(1, 7, true), (2, 8, false)]);
+}
+
+/// `pins.member_id` inside a parenthesized join holding `pins` reads the
+/// joined rows.
+#[test]
+fn a_check_binds_its_table_name_inside_a_nested_join() {
+    assert_parity!("pins", "member_id", [(1, 8, true), (2, 7, false)]);
 }
