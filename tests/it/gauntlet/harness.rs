@@ -8,9 +8,9 @@ use alloc::sync::Arc;
 use std::sync::Mutex;
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 use postgres_harness::{FIXTURES, apply, fixture_source, fresh_database, read_every_table};
-use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
+use sql_traits::structs::{Deployment, RowField, SessionSetting, SettingValue};
 use sqlparser::ast::{DataType, Statement};
 
 use crate::helpers::postgres as postgres_harness;
@@ -28,6 +28,26 @@ extern "SQL" {
     ) -> diesel::sql_types::Text;
     /// The replica's stand-in for `current_setting('app.user_id', true)`.
     fn app_user_id() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
+
+/// The options of a replica whose `app.link_ids` setting, read through
+/// `app_link_ids`, holds a set of share links, each a namespace and an `id`,
+/// both `uuid` stored as their 16 bytes.
+pub fn link_set_options() -> Pg2SqliteOptions {
+    let field = |name: &str| RowField { name: name.into(), data_type: DataType::Uuid };
+    let links = SessionSetting::value(
+        "app.link_ids",
+        SettingValue::RowSet { fields: vec![field("namespace_id"), field("id")] },
+    )
+    .expect("a custom setting name")
+    .may_be_unset();
+    Pg2SqliteOptions::default()
+        .with_uuid_representation(UuidRepresentation::Blob)
+        .with_rls_audit_table_name("rls_audit")
+        .with_session_variable(SessionVariableMapping::new("app.link_ids", "app_link_ids"))
+        .with_deployment(
+            Deployment::new("authenticator", ["app"], [links]).expect("a valid deployment"),
+        )
 }
 
 /// Executes every statement of `statements` on `connection`, panicking with

@@ -16,12 +16,10 @@ use alloc::sync::Arc;
 use std::sync::Mutex;
 
 use diesel::{data_types::PgTimestamp, pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::Pg2Sqlite;
 use rosetta_uuid::Uuid;
-use sql_traits::structs::{Deployment, RowField, SessionSetting, SettingValue};
-use sqlparser::ast::DataType;
 
-use super::harness::apply_with_seed;
+use super::harness::{apply_with_seed, link_set_options};
 use crate::helpers::postgres as postgres_harness;
 
 const OWNER: &str = "CREATE ROLE row_set_owner NOLOGIN BYPASSRLS;";
@@ -248,23 +246,6 @@ where
     docs::table.select(docs::id).order(docs::id).load(connection)
 }
 
-fn options() -> Pg2SqliteOptions {
-    let field = |name: &str| RowField { name: name.into(), data_type: DataType::Uuid };
-    let links = SessionSetting::value(
-        "app.link_ids",
-        SettingValue::RowSet { fields: vec![field("namespace_id"), field("id")] },
-    )
-    .expect("a custom setting name")
-    .may_be_unset();
-    Pg2SqliteOptions::default()
-        .with_uuid_representation(UuidRepresentation::Blob)
-        .with_rls_audit_table_name("rls_audit")
-        .with_session_variable(SessionVariableMapping::new("app.link_ids", "app_link_ids"))
-        .with_deployment(
-            Deployment::new("authenticator", ["app"], [links]).expect("a valid deployment"),
-        )
-}
-
 fn policy(predicate: &str) -> String {
     format!("CREATE POLICY docs_read ON docs FOR SELECT USING ({predicate});")
 }
@@ -287,7 +268,7 @@ fn sqlite(predicate: &str, links: &Arc<Mutex<Option<&'static str>>>) -> SqliteCo
     let translated = Pg2Sqlite::default()
         .sql(&format!("{OWNER}{SCHEMA}{}", policy(predicate)))
         .expect("parse")
-        .translate(&options())
+        .translate(&link_set_options())
         .unwrap_or_else(|error| panic!("pg2sqlite refused {predicate}: {error}"));
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
