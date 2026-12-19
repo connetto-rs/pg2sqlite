@@ -51,7 +51,7 @@ use crate::{
             rls::generate_rls_audit_table,
             statement::is_data_movement_statement,
             table_shape,
-            trigger_follower::TriggerFollower,
+            trigger_follower::{Reemission, TriggerFollower},
             trigger_slots::{TriggerSlots, folded},
             truncation,
         },
@@ -1244,6 +1244,43 @@ impl Trackers {
         Ok(Some((reshaped, (before, held_binding), tables, (held_captures, captures))))
     }
 
+    /// The statements taking each of `reemissions` off at `before`, every
+    /// drop followed before any create, as the drops run first.
+    fn drop_reemitted(
+        &mut self,
+        reemissions: &[Reemission],
+        before: Position<'_, '_>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Vec<Statement>, crate::errors::Error> {
+        let mut statements = Vec::new();
+        for reemission in reemissions {
+            let mut dropped = self.translate(&reemission.drop, before, &mut *emit)?;
+            self.follow(&reemission.drop, &mut dropped, before, &reemission.created)?;
+            statements.append(&mut dropped);
+        }
+        Ok(statements)
+    }
+
+    /// The statements creating each of `reemissions` again at `after`, with
+    /// the warnings their translations reported sent to `emit`.
+    fn create_reemitted(
+        &mut self,
+        reemissions: Vec<Reemission>,
+        after: Position<'_, '_>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Vec<Statement>, crate::errors::Error> {
+        let mut statements = Vec::new();
+        for reemission in reemissions {
+            for warning in reemission.warnings {
+                emit(warning);
+            }
+            let mut created = reemission.rendered;
+            self.follow(&reemission.create, &mut created, after, &[])?;
+            statements.append(&mut created);
+        }
+        Ok(statements)
+    }
+
     /// Follows `emitted`, `statement`'s translation, and answers whether
     /// merging slots rewrote it or it drops one of `superseded`.
     ///
@@ -1331,14 +1368,10 @@ fn translate_followed(
         }
         _ => Vec::new(),
     };
-    let mut emitted = Vec::new();
-    if let Some((before, _)) = sides {
-        for reemission in &reemissions {
-            let mut dropped = trackers.translate(&reemission.drop, before, &mut *emit)?;
-            trackers.follow(&reemission.drop, &mut dropped, before, &reemission.created)?;
-            emitted.append(&mut dropped);
-        }
-    }
+    let mut emitted = match sides {
+        Some((before, _)) => trackers.drop_reemitted(&reemissions, before, &mut *emit)?,
+        None => Vec::new(),
+    };
     // A dropped or replaced trigger takes every SQLite trigger it created.
     let replaced = match statement {
         Statement::DropTrigger(drop) => Some((&drop.trigger_name, drop.table_name.as_ref())),
@@ -1365,15 +1398,8 @@ fn translate_followed(
     follower.follow(statement, &rendered);
     emitted.append(&mut own);
     if let Some((_, after)) = sides {
-        for reemission in reemissions {
-            for warning in reemission.warnings {
-                emit(warning);
-            }
-            let mut created = reemission.rendered;
-            trackers.follow(&reemission.create, &mut created, after, &[])?;
-            emitted.append(&mut created);
-            rebuilt = true;
-        }
+        rebuilt |= !reemissions.is_empty();
+        emitted.append(&mut trackers.create_reemitted(reemissions, after, emit)?);
     }
     Ok((emitted, rebuilt))
 }
@@ -1446,21 +1472,8 @@ fn reshape_followed<'a, 's: 'a>(
                 if followed_names.contains(&folded(&trigger.name)))
         });
     }
-    // The slots follow every drop before any create, as the drops run first.
-    let mut before_changes = Vec::new();
-    for reemission in &reemissions {
-        let mut dropped = trackers.translate(&reemission.drop, before, &mut *emit)?;
-        trackers.follow(&reemission.drop, &mut dropped, before, &reemission.created)?;
-        before_changes.append(&mut dropped);
-    }
-    for reemission in reemissions {
-        for warning in reemission.warnings {
-            emit(warning);
-        }
-        let mut created = reemission.rendered;
-        trackers.follow(&reemission.create, &mut created, after, &[])?;
-        emitted.append(&mut created);
-    }
+    let mut before_changes = trackers.drop_reemitted(&reemissions, before, &mut *emit)?;
+    emitted.append(&mut trackers.create_reemitted(reemissions, after, emit)?);
     if before_changes.is_empty() {
         return Ok(emitted);
     }
