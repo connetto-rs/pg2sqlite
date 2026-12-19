@@ -3,12 +3,10 @@
 //! name to the row source, the innermost relation holding it.
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::Pg2Sqlite;
 use rosetta_uuid::Uuid;
-use sql_traits::structs::{Deployment, RowField, SessionSetting, SettingValue};
-use sqlparser::ast::DataType;
 
-use super::harness::apply_with_seed;
+use super::harness::{apply_with_seed, link_set_options};
 use crate::helpers::postgres as postgres_harness;
 
 const SCHEMA: &str = "
@@ -54,23 +52,6 @@ extern "SQL" {
     fn app_link_ids() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
 }
 
-fn options() -> Pg2SqliteOptions {
-    let field = |name: &str| RowField { name: name.into(), data_type: DataType::Uuid };
-    let links = SessionSetting::value(
-        "app.link_ids",
-        SettingValue::RowSet { fields: vec![field("namespace_id"), field("id")] },
-    )
-    .expect("a custom setting name")
-    .may_be_unset();
-    Pg2SqliteOptions::default()
-        .with_uuid_representation(UuidRepresentation::Blob)
-        .with_rls_audit_table_name("rls_audit")
-        .with_session_variable(SessionVariableMapping::new("app.link_ids", "app_link_ids"))
-        .with_deployment(
-            Deployment::new("authenticator", ["app"], [links]).expect("a valid deployment"),
-        )
-}
-
 /// A session of the `app` role holding [`LINKS`].
 fn postgres() -> PgConnection {
     let mut connection = postgres_harness::fresh_database();
@@ -91,7 +72,7 @@ fn sqlite() -> SqliteConnection {
     let translated = Pg2Sqlite::default()
         .sql(SCHEMA)
         .expect("parse")
-        .translate(&options())
+        .translate(&link_set_options())
         .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"));
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
