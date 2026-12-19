@@ -282,6 +282,7 @@ macro_rules! alter_in_place_patterns {
 macro_rules! database_level_patterns {
     () => {
         Statement::CreateDatabase { .. }
+            | Statement::AlterDatabase(_)
             | Statement::AttachDuckDBDatabase { .. }
             | Statement::DetachDuckDBDatabase { .. }
     };

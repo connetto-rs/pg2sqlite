@@ -370,6 +370,13 @@ const CASES: &[Case] = &[
     rejected("ALTER VIEW IF EXISTS v RENAME TO w"),
     // Rejected: database-level statements.
     rejected("CREATE DATABASE d"),
+    rejected("ALTER DATABASE d RENAME TO e"),
+    rejected("ALTER DATABASE d SET search_path = public"),
+    rejected("ALTER DATABASE d RESET ALL"),
+    rejected("ALTER DATABASE d OWNER TO r"),
+    rejected("ALTER DATABASE d SET TABLESPACE ts"),
+    rejected("ALTER DATABASE d REFRESH COLLATION VERSION"),
+    rejected("ALTER DATABASE d WITH CONNECTION LIMIT 5"),
     rejected("DROP DATABASE d"),
     rejected("DROP SCHEMA s CASCADE"),
     rejected("DROP MATERIALIZED VIEW mv"),
