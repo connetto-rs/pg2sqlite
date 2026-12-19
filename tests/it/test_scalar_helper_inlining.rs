@@ -518,6 +518,16 @@ const OWNS: &str = "CREATE FUNCTION authz.owns(v UUID) RETURNS BOOLEAN LANGUAGE 
   AS $$ SELECT v = authz.caller_id() $$;";
 
 #[test]
+fn a_strict_function_tests_a_quoted_parameter_apart_from_its_folded_spelling() {
+    let view = policy_view(
+        "CREATE FUNCTION authz.owns_quoted(owner UUID, \"Owner\" UUID) RETURNS BOOLEAN
+  LANGUAGE sql STABLE STRICT AS $$ SELECT \"Owner\" = authz.caller_id() $$;",
+        "authz.owns_quoted(id, owner_id)",
+    );
+    assert!(view.contains("owner_id IS NULL") && view.contains("id IS NULL"), "{view}");
+}
+
+#[test]
 fn a_parameter_other_than_in_is_refused() {
     assert_refused(
         "CREATE FUNCTION authz.echo(INOUT v UUID) RETURNS UUID LANGUAGE sql STABLE

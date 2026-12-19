@@ -403,9 +403,7 @@ fn conversion_of_type(
         {
             Conversion::Geometry(data_type.to_string())
         }
-        TypeKind::Named(_) | TypeKind::Vector(_) if translates_to_blob(data_type, schema) => {
-            Conversion::Unrenderable(data_type.to_string())
-        }
+        ref kind if translates_to_blob(kind) => Conversion::Unrenderable(data_type.to_string()),
         _ => {
             Conversion::Stored(
                 minor_unit_scale(data_type, schema).map_or(Stored::Native, Stored::MinorUnits),

@@ -355,10 +355,10 @@ pub(crate) fn is_serial_type(data_type: &DataType, schema: &ParserDB) -> bool {
 
 /// True when a value of a type outside PostgreSQL's built-in set is stored as
 /// a BLOB.
-pub(crate) fn translates_to_blob(data_type: &DataType, schema: &ParserDB) -> bool {
-    match TypeKind::of(data_type, schema) {
+pub(crate) fn translates_to_blob(kind: &TypeKind<'_>) -> bool {
+    match kind {
         TypeKind::Vector(vector) => super::vector::UnstoredVector::of(vector.kind()).is_none(),
-        TypeKind::Named(name) => matches!(translate_named_type(&name), Ok(DataType::Blob(_))),
+        TypeKind::Named(name) => matches!(translate_named_type(name), Ok(DataType::Blob(_))),
         _ => false,
     }
 }
