@@ -235,3 +235,29 @@ fn a_check_reads_an_enclosing_subquery_column_before_the_new_row() {
     insert_share(&mut conn, 2, 1, 7).expect("member 7 is tagged");
     assert!(refused(insert_share(&mut conn, 7, 1, 8)), "no member 8 exists");
 }
+
+/// A bare name two relations of a policy subquery both hold is one
+/// PostgreSQL refuses as ambiguous, and so does the translator.
+#[test]
+fn a_check_naming_a_column_two_subquery_relations_hold_is_refused() {
+    const SQL: &str = "
+        CREATE TABLE shares (id INT PRIMARY KEY, link_namespace_id INT NOT NULL, link_id INT NOT NULL);
+        CREATE TABLE members (id INT PRIMARY KEY, doc_owner TEXT);
+        CREATE TABLE tags (tag TEXT PRIMARY KEY, member INT, doc_owner TEXT);
+        ALTER TABLE shares ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY shares_read ON shares FOR SELECT USING (true);
+        CREATE POLICY shares_insert ON shares FOR INSERT WITH CHECK (
+            EXISTS (
+                SELECT 1 FROM members JOIN tags ON tags.member = members.id
+                WHERE members.id = link_id AND doc_owner = 'alice'
+            )
+        );
+    ";
+    let error = Pg2Sqlite::default()
+        .sql(SQL)
+        .expect("parse")
+        .translate(&Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"))
+        .expect_err("an ambiguous name is refused");
+    let refused = error.postgres_error().unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(refused.sqlstate(), sqlstate::pg::AMBIGUOUS_COLUMN);
+}
