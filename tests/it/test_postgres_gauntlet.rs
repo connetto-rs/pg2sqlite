@@ -19,6 +19,9 @@ mod parity_rls;
 #[path = "gauntlet/parity_check_subquery_scope.rs"]
 mod parity_check_subquery_scope;
 
+#[path = "gauntlet/parity_check_subquery_self_reference.rs"]
+mod parity_check_subquery_self_reference;
+
 #[path = "gauntlet/parity_grants.rs"]
 mod parity_grants;
 

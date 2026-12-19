@@ -48,6 +48,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        column_access::{from_names, holds},
         expr_helpers::{concat, for_each_child_expr, is_not_null, is_null, map_expr_children},
         function_helpers::{
             integer_literal, scalar_subquery_projection, simple_function_expr, string_literal,
@@ -1679,9 +1680,12 @@ fn transform_query(
 
     *transformed.body = transform_set_expr(&query.body, &context);
 
-    // ORDER BY, LIMIT and FETCH sit at the query level, outside any SELECT's
-    // scope, so an outer reference there needs the same rewrite.
-    let Some((outer_name, renamed)) = outer_table else { return transformed };
+    // ORDER BY, LIMIT and FETCH sit outside the body's expressions.
+    let scope = match query.body.as_ref() {
+        sqlparser::ast::SetExpr::Select(select) => context.within(&select.from),
+        _ => context,
+    };
+    let Some((outer_name, renamed)) = scope.outer_table else { return transformed };
     let rewrite = |expr: &Expr| transform_outer_table_refs(expr, outer_name, prefix, Some(renamed));
 
     if let Some(order_by) = &mut transformed.order_by
@@ -1734,17 +1738,12 @@ fn transform_set_expr(
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
             let mut transformed = select.as_ref().clone();
-            let mut subquery_table_renames: Vec<(String, String)> = Vec::new();
+            let inner = context.within(&select.from);
             for table_with_joins in &mut transformed.from {
-                transform_table_with_joins_for_subquery(
-                    table_with_joins,
-                    context,
-                    &mut subquery_table_renames,
-                );
+                transform_table_with_joins_for_subquery(table_with_joins, context, &inner);
             }
 
-            let rewrite_expr =
-                |expr: &Expr| transform_subquery_expression(expr, context, &subquery_table_renames);
+            let rewrite_expr = |expr: &Expr| transform_subquery_expression(expr, &inner);
 
             if let Some(selection) = &mut transformed.selection {
                 *selection = rewrite_expr(selection);
@@ -1801,110 +1800,78 @@ fn transform_set_expr(
     }
 }
 
-fn transform_subquery_expression(
-    expr: &Expr,
-    context: &SubqueryTransformContext<'_>,
-    subquery_table_renames: &[(String, String)],
-) -> Expr {
-    let (options, table, schema, prefix) =
-        (context.options, context.table, context.schema, context.prefix);
-    let mut transformed = expr.clone();
-
-    if let Some((outer_table_name, renamed_table_name)) = context.outer_table {
-        transformed = transform_outer_table_refs(
-            &transformed,
-            outer_table_name,
-            prefix,
-            Some(renamed_table_name),
-        );
-    }
-
-    // Subquery table renames only rewrite table-name qualifiers; applying the
-    // outer prefix here would turn `members.col` into `NEW.col`, which is
-    // wrong when `members` is the subquery's own FROM table.
-    for (old_name, new_name) in subquery_table_renames {
-        transformed = transform_expr(
-            &transformed,
-            options,
-            table,
-            schema,
-            None,
-            Some((old_name.as_str(), new_name.as_str())),
-        );
-    }
-
+fn transform_subquery_expression(expr: &Expr, context: &SubqueryTransformContext<'_>) -> Expr {
     transform_expr_generic(
-        &transformed,
-        options,
-        table,
-        schema,
-        &ColumnRefStrategy { prefix, table_rename: None },
+        expr,
+        context.options,
+        context.table,
+        context.schema,
+        &ColumnRefStrategy { prefix: context.prefix, table_rename: context.outer_table },
     )
 }
 
+#[derive(Clone, Copy)]
 struct SubqueryTransformContext<'a> {
     options: &'a crate::options::TranslationContext<'a>,
     table: &'a CreateTable,
     schema: &'a ParserDB,
     prefix: Option<&'a str>,
+    /// The guarded table's name and its backing table's, `None` once a `FROM`
+    /// item in scope exposes the name and so shadows the guarded row.
     outer_table: Option<(&'a str, &'a str)>,
 }
 
+impl SubqueryTransformContext<'_> {
+    /// The context of the expressions a `SELECT` reading `from` holds.
+    fn within(&self, from: &[sqlparser::ast::TableWithJoins]) -> Self {
+        let Some((outer_name, _)) = self.outer_table else { return *self };
+        let mut names = Vec::new();
+        for item in from {
+            from_names(item, &mut names);
+        }
+        if holds(&names, &Ident::new(outer_name)) {
+            Self { outer_table: None, ..*self }
+        } else {
+            *self
+        }
+    }
+}
+
+/// Transforms the items of `table_with_joins`, whose `FROM` list `inner` is
+/// the scope of and `context` the enclosing one.
 fn transform_table_with_joins_for_subquery(
     table_with_joins: &mut sqlparser::ast::TableWithJoins,
     context: &SubqueryTransformContext<'_>,
-    subquery_table_renames: &mut Vec<(String, String)>,
+    inner: &SubqueryTransformContext<'_>,
 ) {
-    transform_table_factor_for_subquery(
-        &mut table_with_joins.relation,
-        context,
-        subquery_table_renames,
-    );
+    transform_table_factor_for_subquery(&mut table_with_joins.relation, context, inner);
 
     for join in &mut table_with_joins.joins {
-        transform_table_factor_for_subquery(&mut join.relation, context, subquery_table_renames);
-        transform_join_operator_for_subquery(
-            &mut join.join_operator,
-            context,
-            subquery_table_renames,
-        );
+        transform_table_factor_for_subquery(&mut join.relation, context, inner);
+        transform_join_operator_for_subquery(&mut join.join_operator, inner);
     }
 }
 
 fn transform_table_factor_for_subquery(
     factor: &mut TableFactor,
     context: &SubqueryTransformContext<'_>,
-    subquery_table_renames: &mut Vec<(String, String)>,
+    inner: &SubqueryTransformContext<'_>,
 ) {
     match factor {
-        TableFactor::Table { name, .. } => {
-            let old_name =
-                last_ident(name).map_or_else(|| name.to_string(), |ident| ident.value.clone());
-            // Every reference keeps the name the policy wrote, so a second
-            // guarded table is read through its view and its own policy filters
-            // what this subquery sees, which is how PostgreSQL evaluates it.
-            // Reading the backing table instead would bypass that policy, and
-            // whether the reference carries an alias cannot be what decides it.
-            // The rename entry is an identity so the qualifier rewrite in
-            // `transform_subquery_expression` leaves the reference alone.
-            subquery_table_renames.push((old_name.clone(), old_name));
-        }
-        TableFactor::Derived { subquery, .. } => {
+        TableFactor::Derived { lateral, subquery, .. } => {
+            // Only a `LATERAL` derived table sees its sibling `FROM` items.
+            let scope = if *lateral { inner } else { context };
             **subquery = transform_query(
                 subquery,
-                context.options,
-                context.table,
-                context.schema,
-                context.prefix,
-                context.outer_table,
+                scope.options,
+                scope.table,
+                scope.schema,
+                scope.prefix,
+                scope.outer_table,
             );
         }
         TableFactor::NestedJoin { table_with_joins, .. } => {
-            transform_table_with_joins_for_subquery(
-                table_with_joins,
-                context,
-                subquery_table_renames,
-            );
+            transform_table_with_joins_for_subquery(table_with_joins, context, inner);
         }
         _ => {}
     }
@@ -1913,21 +1880,13 @@ fn transform_table_factor_for_subquery(
 fn transform_join_operator_for_subquery(
     join_operator: &mut JoinOperator,
     context: &SubqueryTransformContext<'_>,
-    subquery_table_renames: &[(String, String)],
 ) {
-    let rewrite_constraint = |constraint: &mut JoinConstraint| {
-        if let JoinConstraint::On(expr) = constraint {
-            *expr = transform_subquery_expression(expr, context, subquery_table_renames);
-        }
-    };
-
-    if let Some(constraint) = join_constraint_mut(join_operator) {
-        rewrite_constraint(constraint);
+    if let Some(JoinConstraint::On(expr)) = join_constraint_mut(join_operator) {
+        *expr = transform_subquery_expression(expr, context);
     }
 
     if let JoinOperator::AsOf { match_condition, .. } = join_operator {
-        *match_condition =
-            transform_subquery_expression(match_condition, context, subquery_table_renames);
+        *match_condition = transform_subquery_expression(match_condition, context);
     }
 }
 
@@ -4379,26 +4338,9 @@ mod tests {
             outer_table: Some(("docs", "docs_rls")),
         };
 
-        let mut rename_pairs = Vec::new();
-        let mut already_suffixed = TableFactor::Table {
-            name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("docs_rls"))]),
-            alias: None,
-            args: None,
-            with_hints: vec![],
-            version: None,
-            with_ordinality: false,
-            partitions: vec![],
-            json_path: None,
-            sample: None,
-            index_directives: vec![],
-            inheritance: None,
-        };
-        transform_table_factor_for_subquery(&mut already_suffixed, &context, &mut rename_pairs);
-        assert_eq!(rename_pairs, vec![("docs_rls".to_string(), "docs_rls".to_string())]);
-
         let mut table_function =
             TableFactor::TableFunction { expr: parse_expr("generate_series(1, 2)"), alias: None };
-        transform_table_factor_for_subquery(&mut table_function, &context, &mut rename_pairs);
+        transform_table_factor_for_subquery(&mut table_function, &context, &context);
         assert!(matches!(table_function, TableFactor::TableFunction { .. }));
 
         let on_constraint = JoinConstraint::On(parse_expr("docs.id = teams.id"));
@@ -4420,66 +4362,20 @@ mod tests {
             JoinOperator::StraightJoin(on_constraint.clone()),
         ];
         for join_op in &mut join_variants {
-            transform_join_operator_for_subquery(join_op, &context, &rename_pairs);
+            transform_join_operator_for_subquery(join_op, &context);
         }
 
         let mut as_of = JoinOperator::AsOf {
             constraint: on_constraint.clone(),
             match_condition: parse_expr("docs.id > teams.id"),
         };
-        transform_join_operator_for_subquery(&mut as_of, &context, &rename_pairs);
+        transform_join_operator_for_subquery(&mut as_of, &context);
         assert!(matches!(as_of, JoinOperator::AsOf { .. }));
 
         let mut cross_apply = JoinOperator::CrossApply;
-        transform_join_operator_for_subquery(&mut cross_apply, &context, &rename_pairs);
+        transform_join_operator_for_subquery(&mut cross_apply, &context);
         let mut outer_apply = JoinOperator::OuterApply;
-        transform_join_operator_for_subquery(&mut outer_apply, &context, &rename_pairs);
-    }
-
-    #[test]
-    fn transform_table_factor_for_subquery_does_not_downgrade_three_part_names() {
-        let schema = schema_from_sql(
-            r#"
-            CREATE TABLE docs(id INTEGER PRIMARY KEY, owner_id INTEGER);
-            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-            CREATE POLICY docs_select ON docs FOR SELECT USING (owner_id > 0);
-            "#,
-        );
-        let table = policy_table(&schema, "docs");
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let context = SubqueryTransformContext {
-            options: &options,
-            table,
-            schema: &schema,
-            prefix: Some("NEW"),
-            outer_table: Some(("docs", "docs_rls")),
-        };
-
-        let mut rename_pairs = Vec::new();
-        let mut three_part = TableFactor::Table {
-            name: ObjectName(vec![
-                ObjectNamePart::Identifier(Ident::new("catalog")),
-                ObjectNamePart::Identifier(Ident::new("public")),
-                ObjectNamePart::Identifier(Ident::new("docs")),
-            ]),
-            alias: None,
-            args: None,
-            with_hints: vec![],
-            version: None,
-            with_ordinality: false,
-            partitions: vec![],
-            json_path: None,
-            sample: None,
-            index_directives: vec![],
-            inheritance: None,
-        };
-        transform_table_factor_for_subquery(&mut three_part, &context, &mut rename_pairs);
-
-        let TableFactor::Table { name, .. } = three_part else {
-            panic!("expected Table variant");
-        };
-        assert_eq!(name.to_string(), "catalog.public.docs");
-        assert_eq!(rename_pairs, vec![("docs".to_string(), "docs".to_string())]);
+        transform_join_operator_for_subquery(&mut outer_apply, &context);
     }
 
     #[test]
@@ -4645,7 +4541,7 @@ mod tests {
         let transformed_query = transform_query(
             &parse_query(
                 "SELECT docs.owner_id + 1 AS owner_plus \
-                 FROM docs INNER JOIN teams ON docs.owner_id = teams.owner_id \
+                 FROM docs AS d INNER JOIN teams ON d.owner_id = teams.owner_id \
                  WHERE docs.owner_id > 0 \
                  GROUP BY docs.owner_id \
                  HAVING docs.owner_id > 1 \
