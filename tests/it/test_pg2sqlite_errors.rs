@@ -108,23 +108,6 @@ fn build_schema_and_translate_match_for_non_public_create_table() {
 }
 
 #[test]
-fn statement_builder_is_chainable() {
-    // Verify that .statement() returns Self and can be chained
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY);";
-    let stmts =
-        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
-            .unwrap();
-    let stmt = stmts.into_iter().next().unwrap();
-
-    let translator = Pg2Sqlite::default().statement(stmt);
-    let result =
-        translator.translate(&Pg2SqliteOptions::default()).map(pg2sqlite::script::Script::into_vec);
-    assert!(result.is_ok());
-    let statements = result.unwrap();
-    assert_ne!(statements.len(), 0, "statement() translation must produce at least one statement");
-}
-
-#[test]
 fn translate_with_empty_statements_returns_empty() {
     let translator = Pg2Sqlite::default();
     let result = translator.translate(&Pg2SqliteOptions::default()).unwrap().into_vec();

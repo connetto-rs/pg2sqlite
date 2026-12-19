@@ -1,6 +1,6 @@
 //! Submodule defining the main translator struct.
 
-use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
+use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc, sync::Arc};
 #[cfg(feature = "std")]
 use std::path::PathBuf;
 
@@ -18,6 +18,8 @@ use sqlparser::{
         ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
+    parser::{Parser, ParserError},
+    tokenizer::{Location, Token},
 };
 #[cfg(feature = "git")]
 use tempfile::TempDir;
@@ -611,8 +613,99 @@ fn register_declared_object_name(statement: &Statement, context: &mut Translatio
 pub struct Pg2Sqlite {
     /// The set of `PostgreSQL` statements to be translated.
     pg_statements: Vec<Statement>,
+    /// The text each of `pg_statements` was written as, at the same index.
+    statement_texts: Vec<StatementText>,
     /// The helper functions the statements the database holds may call.
     starting_functions: Vec<HelperFunction>,
+}
+
+/// Where a statement's text sits in the source text it was parsed from.
+#[derive(Debug, Clone)]
+struct StatementText {
+    source: Arc<str>,
+    start: usize,
+    end: usize,
+}
+
+/// A statement of the batch together with the source text it was parsed
+/// from, as [`Pg2Sqlite::source_statements`] yields it.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceStatement<'a> {
+    statement: &'a Statement,
+    source: &'a str,
+    start: usize,
+    end: usize,
+}
+
+impl<'a> SourceStatement<'a> {
+    /// The parsed statement.
+    #[must_use]
+    pub fn statement(&self) -> &'a Statement {
+        self.statement
+    }
+
+    /// The statement as written, from its first token to its last, without
+    /// the semicolon ending it.
+    #[must_use]
+    pub fn text(&self) -> &'a str {
+        &self.source[self.start..self.end]
+    }
+
+    /// The whole text passed to the [`Pg2Sqlite::sql`] call that parsed the
+    /// statement, which the line and column spans of its syntax tree count
+    /// in.
+    #[must_use]
+    pub fn source(&self) -> &'a str {
+        self.source
+    }
+
+    /// The byte offset of [`Self::text`] in [`Self::source`].
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.start
+    }
+}
+
+/// Parses `sql` as PostgreSQL as [`Parser::parse_sql`] does, along with the
+/// byte range of each statement's text in `sql`.
+fn parse_with_ranges(sql: &str) -> Result<Vec<(Statement, usize, usize)>, ParserError> {
+    let dialect = PostgreSqlDialect {};
+    let mut parser = Parser::new(&dialect).try_with_sql(sql)?;
+    let line_starts: Vec<usize> = core::iter::once(0)
+        .chain(sql.match_indices('\n').map(|(newline, _)| newline + 1))
+        .collect();
+    let mut parsed = Vec::new();
+    let mut expecting_statement_delimiter = false;
+    loop {
+        while parser.consume_token(&Token::SemiColon) {
+            expecting_statement_delimiter = false;
+        }
+        let next = parser.peek_token_ref();
+        if next.token == Token::EOF {
+            break;
+        }
+        if expecting_statement_delimiter {
+            return parser.expected_ref("end of statement", next);
+        }
+        let start = byte_offset(sql, &line_starts, next.span.start);
+        let statement = parser.parse_statement()?;
+        let end = byte_offset(sql, &line_starts, parser.get_current_token().span.end);
+        parsed.push((statement, start, end));
+        expecting_statement_delimiter = true;
+    }
+    Ok(parsed)
+}
+
+/// The byte offset in `text` of `location`, whose line counts from 1 among
+/// the lines starting at `line_starts` and whose column counts characters
+/// from 1.
+fn byte_offset(text: &str, line_starts: &[usize], location: Location) -> usize {
+    let index = |position: u64| usize::try_from(position.saturating_sub(1)).unwrap_or(usize::MAX);
+    let Some(&line_start) = line_starts.get(index(location.line)) else { return text.len() };
+    text[line_start..]
+        .char_indices()
+        .nth(index(location.column))
+        .map_or(text.len(), |(offset, _)| line_start + offset)
 }
 
 #[derive(Clone)]
@@ -1660,32 +1753,33 @@ impl Pg2Sqlite {
         ) && !is_data_movement_statement(statement)
     }
 
-    /// Adds a new SQL statement to the set of `PostgreSQL` statements to be
-    /// translated.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use pg2sqlite::pg2sqlite::Pg2Sqlite;
-    /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    ///
-    /// let sql = "CREATE TABLE t (a INT);";
-    /// let statement = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().pop().unwrap();
-    /// let translator = Pg2Sqlite::default().statement(statement);
-    /// ```
-    #[must_use]
-    pub fn statement(mut self, statement: Statement) -> Self {
-        self.pg_statements.push(statement);
-        self
-    }
-
     /// The PostgreSQL statements added so far.
     #[cfg(feature = "parity")]
     pub(crate) fn statements(&self) -> &[Statement] {
         &self.pg_statements
     }
 
-    /// Parses `sql` as PostgreSQL and appends the resulting statements.
+    /// The PostgreSQL statements added so far, each with the source text it
+    /// was parsed from.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pg2sqlite::pg2sqlite::Pg2Sqlite;
+    /// let translator =
+    ///     Pg2Sqlite::default().sql("CREATE TABLE t (a INT); CREATE INDEX i ON t (a);")?;
+    /// let texts: Vec<_> = translator.source_statements().map(|statement| statement.text()).collect();
+    /// assert_eq!(texts, ["CREATE TABLE t (a INT)", "CREATE INDEX i ON t (a)"]);
+    /// # Ok::<(), pg2sqlite::errors::Error>(())
+    /// ```
+    pub fn source_statements(&self) -> impl Iterator<Item = SourceStatement<'_>> {
+        self.pg_statements.iter().zip(&self.statement_texts).map(|(statement, text)| {
+            SourceStatement { statement, source: &text.source, start: text.start, end: text.end }
+        })
+    }
+
+    /// Parses `sql` as PostgreSQL and appends the resulting statements, each
+    /// keeping `sql` as the source text [`Self::source_statements`] yields.
     ///
     /// # Errors
     ///
@@ -1706,16 +1800,15 @@ impl Pg2Sqlite {
                  of ending the quote. Remove the byte from the source.",
             ));
         }
-        let stmt =
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
-                .map_err(|source| {
-                    crate::errors::Error::from(crate::errors::SqlParseError::new(
-                        sql.to_owned(),
-                        source,
-                    ))
-                })?;
-        for statement in stmt {
-            self = self.statement(statement);
+        let parsed = parse_with_ranges(sql).map_err(|source| {
+            crate::errors::Error::from(crate::errors::SqlParseError::new(sql.to_owned(), source))
+        })?;
+        let source: Arc<str> = Arc::from(sql);
+        self.pg_statements.reserve(parsed.len());
+        self.statement_texts.reserve(parsed.len());
+        for (statement, start, end) in parsed {
+            self.pg_statements.push(statement);
+            self.statement_texts.push(StatementText { source: Arc::clone(&source), start, end });
         }
         Ok(self)
     }
