@@ -2883,7 +2883,7 @@ impl PlPgSqlTranslator {
         options: &crate::options::TranslationContext<'_>,
     ) -> Result<Expr, Error> {
         let Some(declaration) = declaration else { return Ok(value) };
-        if let Some(scale) = minor_unit_scale(&declaration.data_type)
+        if let Some(scale) = minor_unit_scale(&declaration.data_type, schema)
             && let Some(scaled) = scale_decimal_literal(&value, scale)?
         {
             return Ok(scaled);
@@ -2904,7 +2904,7 @@ impl PlPgSqlTranslator {
             type_name(&value, schema, options),
             Ok(Some(found)) if !found.eq_ignore_ascii_case(&declared)
         );
-        let off_scale = minor_unit_scale(data_type).is_some_and(|scale| {
+        let off_scale = minor_unit_scale(data_type, schema).is_some_and(|scale| {
             scale_of(&value, schema, options).is_some_and(|held| held != scale)
         });
         if off_type || off_scale {

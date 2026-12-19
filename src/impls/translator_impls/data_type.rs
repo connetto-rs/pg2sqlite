@@ -1,17 +1,18 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `DataType` type.
 
+use sql_traits::{structs::ParserDB, traits::CharacterLengthUnit};
 use sqlparser::{
-    ast::{
-        ArrayElemTypeDef, BinaryOperator, CharLengthUnits, CharacterLength, DataType,
-        ExactNumberInfo, Expr, Ident, Value, ValueWithSpan,
-    },
+    ast::{BinaryOperator, DataType, Expr, Ident, Value, ValueWithSpan},
     tokenizer::Span,
 };
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
-use crate::{impls::function_helpers::simple_function_expr, traits::UuidRepresentation};
+use crate::{
+    impls::{function_helpers::simple_function_expr, type_kind::TypeKind},
+    traits::UuidRepresentation,
+};
 
 /// The largest precision a scaled integer can hold.
 ///
@@ -29,30 +30,22 @@ pub(crate) const MAX_NUMERIC_PRECISION_EXPONENT: u32 = 18;
 /// `VARCHAR(MAX)` is T-SQL and bounds nothing. A length in octets is refused:
 /// SQLite's `length()` counts characters, so it would enforce the wrong thing,
 /// and PostgreSQL answers `syntax error at or near "OCTETS"` anyway.
-pub(crate) fn character_length(data_type: &DataType) -> Result<Option<u64>, crate::errors::Error> {
-    let (DataType::Char(declared)
-    | DataType::Character(declared)
-    | DataType::Varchar(declared)
-    | DataType::CharacterVarying(declared)) = data_type
+pub(crate) fn character_length(
+    data_type: &DataType,
+    schema: &ParserDB,
+) -> Result<Option<u64>, crate::errors::Error> {
+    let (TypeKind::Char { length, unit } | TypeKind::VarChar { length, unit }) =
+        TypeKind::of(data_type, schema)
     else {
         return Ok(None);
     };
-
-    match declared {
-        None | Some(CharacterLength::Max) => Ok(None),
-        Some(CharacterLength::IntegerLength { length, unit }) => {
-            match unit {
-                None | Some(CharLengthUnits::Characters) => Ok(Some(*length)),
-                Some(other) => {
-                    Err(crate::errors::Error::forward_refusal(format!(
-                        "{data_type} declares its length in {other}, and SQLite's length() counts \
-                         characters, so the bound would measure the wrong thing. Declare the \
-                         length in characters."
-                    )))
-                }
-            }
-        }
+    if unit.is_some_and(|unit| unit != CharacterLengthUnit::Characters) {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "{data_type} declares its length in OCTETS, and SQLite's length() counts characters, \
+             so the bound would measure the wrong thing. Declare the length in characters."
+        )));
     }
+    Ok(length)
 }
 
 /// `length(<col>) <= n`, the bound PostgreSQL enforces on a declared character
@@ -73,48 +66,48 @@ pub(crate) fn character_length_bound_expr(column_name: &Ident, length: u64) -> E
     }
 }
 
-/// The precision carrier shared by `NUMERIC`, `DECIMAL`, and `DEC`, one type
-/// under three standard spellings in PostgreSQL.
+/// The precision and scale of `data_type` as a scaled integer, or `None` for
+/// a type that is no `numeric`.
 ///
-/// Every expression-position site that treats a declared type as a scaled
-/// integer resolves the spelling through this, so an alias added upstream is
-/// added once here. The dispatch arm in the `DataType` translation below
-/// spells the same three variants in its pattern and must stay in step.
-pub(crate) fn exact_numeric_info(data_type: &DataType) -> Option<&ExactNumberInfo> {
-    match data_type {
-        DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => Some(info),
-        _ => None,
-    }
+/// Every site that treats a type as a scaled integer reads it through this.
+///
+/// # Errors
+///
+/// Refuses as [`numeric_precision_and_scale`] does.
+pub(crate) fn scaled_numeric(
+    data_type: &DataType,
+    schema: &ParserDB,
+) -> Option<Result<(u64, u32), crate::errors::Error>> {
+    let TypeKind::Numeric { precision, scale } = TypeKind::of(data_type, schema) else {
+        return None;
+    };
+    Some(numeric_precision_and_scale(precision, scale))
 }
 
-/// The precision and scale of a `NUMERIC` or `DECIMAL` declaration, refusing
-/// the two shapes that cannot be a scaled integer.
+/// The precision and scale of a `numeric` declaring `precision` and `scale`,
+/// refusing the two shapes that cannot be a scaled integer.
 ///
 /// Bare `NUMERIC` has arbitrary unconstrained scale, so there is no `10^s` to
 /// scale by, and picking one would corrupt data. `NUMERIC(p)` is scale 0 in
 /// PostgreSQL, which is already a plain integer.
 pub(crate) fn numeric_precision_and_scale(
-    info: &ExactNumberInfo,
+    precision: Option<u64>,
+    scale: Option<i64>,
 ) -> Result<(u64, u32), crate::errors::Error> {
-    let (precision, scale) = match info {
-        ExactNumberInfo::None => {
-            return Err(crate::errors::Error::forward_refusal(
-                "NUMERIC and DECIMAL without a precision and scale have no SQLite form: the \
-             column is emitted as an INTEGER holding minor units, which needs a fixed scale \
-             to multiply by. Declare one, as NUMERIC(10,2)."
-                    .to_string(),
-            ));
-        }
-        ExactNumberInfo::Precision(precision) => (*precision, 0),
-        ExactNumberInfo::PrecisionAndScale(precision, scale) => {
-            let Ok(scale) = u32::try_from(*scale) else {
-                return Err(crate::errors::Error::forward_refusal(format!(
-                    "NUMERIC({precision},{scale}) has a negative scale, which cannot be a count \
-                     of minor units."
-                )));
-            };
-            (*precision, scale)
-        }
+    let Some(precision) = precision else {
+        return Err(crate::errors::Error::forward_refusal(
+            "NUMERIC and DECIMAL without a precision and scale have no SQLite form: the column is \
+             emitted as an INTEGER holding minor units, which needs a fixed scale to multiply by. \
+             Declare one, as NUMERIC(10,2)."
+                .to_string(),
+        ));
+    };
+    let scale = scale.unwrap_or_default();
+    let Ok(scale) = u32::try_from(scale) else {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "NUMERIC({precision},{scale}) has a negative scale, which cannot be a count of minor \
+             units."
+        )));
     };
 
     if precision > MAX_NUMERIC_PRECISION {
@@ -163,10 +156,10 @@ pub(crate) fn numeric_precision_bound_expr(column_name: &Ident, precision: u64) 
 
 /// The declared bit count and whether it is exact (`BIT(n)`) or a maximum
 /// (`BIT VARYING(n)`), or `None` when the type is not a bit type.
-pub(crate) fn bit_length(data_type: &DataType) -> Option<(bool, Option<u64>)> {
-    match data_type {
-        DataType::Bit(n) => Some((true, *n)),
-        DataType::BitVarying(n) | DataType::VarBit(n) => Some((false, *n)),
+pub(crate) fn bit_length(data_type: &DataType, schema: &ParserDB) -> Option<(bool, Option<u64>)> {
+    match TypeKind::of(data_type, schema) {
+        TypeKind::Bit { length } => Some((true, length)),
+        TypeKind::VarBit { length } => Some((false, length)),
         _ => None,
     }
 }
@@ -254,261 +247,190 @@ impl crate::traits::translator::TranslatorWithContext for DataType {
 
     fn translate_with_warnings(
         &self,
-        schema: &sql_traits::structs::ParserDB,
+        schema: &ParserDB,
         options: &crate::options::TranslationContext<'_>,
         _emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
-        match self {
-DataType::Text | DataType::Integer(None) | DataType::Real | DataType::Blob(None) => {
-    Ok(self.clone())
-}
-// BLOB with a precision (e.g. BLOB(50)) → drop the precision, map to plain BLOB.
-// Bytea and binary aliases use the same storage class.
-DataType::Blob(Some(_))
-| DataType::Bytea
-| DataType::Binary(_)
-| DataType::Varbinary(_) => Ok(DataType::Blob(None)),
-// Integer types with optional display-width precision (e.g. INT(11) in MySQL).
-// The precision is a display hint only; drop it and map to SQLite INTEGER.
-DataType::SmallInt(_)
-| DataType::Int(_)
-| DataType::Integer(Some(_))
-| DataType::Boolean
-| DataType::Bool
-| DataType::BigInt(_)
-| DataType::Int8(_)
-| DataType::Int4(_)
-| DataType::Int2(_)
-| DataType::TinyInt(_)
-// INT64 is a BigQuery-specific alias for 64-bit integer
-| DataType::Int64 => Ok(DataType::Integer(None)),
-// PostgreSQL resolves FLOAT(p) to real up to p of 24 and to double
-// precision above it, and refuses p of 54 or more. SQLite has one
-// floating type, so the width carries nothing across.
-DataType::Float(_)
-| DataType::Double(_)
-| DataType::DoublePrecision
-| DataType::Float8
-| DataType::Float4 => Ok(DataType::Real),
-// NUMERIC, DECIMAL, and DEC become an INTEGER holding minor units, scaled
-// by 10^s, which is the only representation SQLite has that keeps
-// decimal arithmetic exact. REAL does not: measured, `sum` over
-// 0.10 and 0.20 answers 0.30000000000000004 and `0.1 + 0.2 = 0.3`
-// is FALSE. See decision D1.
-DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
-    numeric_precision_and_scale(info)?;
-    Ok(DataType::Integer(None))
-}
-// A declared length becomes a column CHECK rather than vanishing,
-// and the blank padding CHAR carries is reported. Both live in
-// `column.rs`, which is where a column constraint can be attached,
-// so all this arm does is refuse a length it could not enforce.
-DataType::Char(_)
-| DataType::Character(_)
-| DataType::Varchar(_)
-| DataType::CharacterVarying(_) => {
-    character_length(self)?;
-    Ok(DataType::Text)
-}
-// JSON/JSONB, text aliases, and temporal types are stored as TEXT in SQLite.
-DataType::JSON
-| DataType::JSONB
-| DataType::Clob(_)
-| DataType::Nvarchar(_)
-| DataType::Enum(_, _)
-| DataType::TsVector
-| DataType::TsQuery
-| DataType::Timestamp(_, _)
-| DataType::Date
-| DataType::Datetime(_)
-| DataType::Time(_, _)
-| DataType::Interval { .. } => Ok(DataType::Text),
-// BIT strings map to TEXT so distinct strings remain distinct. Leading
-// zeros collapse when stored as INTEGER, so '010' and '10' compare equal.
-// Length enforcement lives in column.rs as a CHECK, like CHAR(n).
-DataType::Bit(_) | DataType::BitVarying(_) | DataType::VarBit(_) => {
-    Ok(DataType::Text)
-}
-// NUMERIC(p,s)[] cannot use minor-unit storage: array elements have no
-// per-element scale context, so a scalar column and its array twin would
-// hold different representations and comparisons would silently fail.
-DataType::Array(_) => {
-    let inner = array_element_type(self);
-    if let Some(inner) = inner
-        && let Some(info) = exact_numeric_info(inner)
-        && let Ok((_, scale)) = numeric_precision_and_scale(info)
-        && scale > 0
-    {
-        return Err(crate::errors::Error::forward_refusal(format!(
-            "NUMERIC(p,{scale})[] cannot be translated: the scalar column stores minor units \
-             (D1) but array elements have no scale context. Store values as scaled integers in \
-             a separate table."
-        )));
-    }
-    if !super::array::is_json_array_representation(options) {
-        return Err(super::array::representation_required(&format!("The array type {self}")));
-    }
-    if let Some(inner) = inner
-        && super::array::stored_as_blob(inner, schema, options)
-    {
-        return Err(super::array::blob_element_refusal(inner));
-    }
-    Ok(DataType::Text)
-}
-DataType::Uuid => {
-    match options.get_uuid_representation() {
-        Some(UuidRepresentation::Blob) => Ok(DataType::Blob(None)),
-        Some(UuidRepresentation::Text) => Ok(DataType::Text),
-        None => {
-            Err(crate::errors::Error::forward_refusal("UUID translation requires specifying a representation (TEXT or BLOB)"
-                .to_string()))
+        match TypeKind::of(self, schema) {
+            TypeKind::Integer(_)
+            | TypeKind::ForeignInteger
+            | TypeKind::Serial(_)
+            | TypeKind::Boolean => Ok(DataType::Integer(None)),
+            TypeKind::Float(_) => Ok(DataType::Real),
+            TypeKind::Bytea | TypeKind::ForeignBinary => Ok(DataType::Blob(None)),
+            // An INTEGER of minor units is the one SQLite form keeping decimal
+            // arithmetic exact (D1).
+            TypeKind::Numeric { precision, scale } => {
+                numeric_precision_and_scale(precision, scale)?;
+                Ok(DataType::Integer(None))
+            }
+            // The declared length becomes a column CHECK in `column.rs`.
+            TypeKind::Char { .. } | TypeKind::VarChar { .. } => {
+                character_length(self, schema)?;
+                Ok(DataType::Text)
+            }
+            TypeKind::Text
+            | TypeKind::ForeignText
+            | TypeKind::Json
+            | TypeKind::Jsonb
+            | TypeKind::Enum
+            | TypeKind::TsVector
+            | TypeKind::TsQuery
+            | TypeKind::Date
+            | TypeKind::Datetime
+            | TypeKind::Time { .. }
+            | TypeKind::Timestamp { .. }
+            | TypeKind::Interval
+            | TypeKind::Bit { .. }
+            | TypeKind::VarBit { .. } => Ok(DataType::Text),
+            TypeKind::Array(inner) => {
+                // Array elements carry no scale, so a scaled element would
+                // differ from its scalar twin.
+                if let Some(inner) = inner
+                    && let Some(Ok((_, scale))) = scaled_numeric(inner, schema)
+                    && scale > 0
+                {
+                    return Err(crate::errors::Error::forward_refusal(format!(
+                        "NUMERIC(p,{scale})[] cannot be translated: the scalar column stores \
+                         minor units (D1) but array elements have no scale context. Store values \
+                         as scaled integers in a separate table."
+                    )));
+                }
+                if !super::array::is_json_array_representation(options) {
+                    return Err(super::array::representation_required(&format!(
+                        "The array type {self}"
+                    )));
+                }
+                if let Some(inner) = inner
+                    && super::array::stored_as_blob(inner, schema, options)
+                {
+                    return Err(super::array::blob_element_refusal(inner, schema));
+                }
+                Ok(DataType::Text)
+            }
+            TypeKind::Uuid => {
+                match options.get_uuid_representation() {
+                    Some(UuidRepresentation::Blob) => Ok(DataType::Blob(None)),
+                    Some(UuidRepresentation::Text) => Ok(DataType::Text),
+                    None => {
+                        Err(crate::errors::Error::forward_refusal(
+                            "UUID translation requires specifying a representation (TEXT or BLOB)"
+                                .to_string(),
+                        ))
+                    }
+                }
+            }
+            TypeKind::Vector(_) => {
+                super::vector::stored_vector(self, schema)?;
+                Ok(DataType::Blob(None))
+            }
+            TypeKind::Named(name) => translate_named_type(&name),
         }
     }
 }
-DataType::Custom(name, ..) => translate_custom_type(self, name, schema),
-unsupported => {
-    Err(crate::errors::Error::forward_refusal(format!(
-        "The data type {unsupported:?} is not supported"
-    )))
-}
-}
-    }
-}
 
-/// The element type an array type declares, or `None` for a bare `ARRAY` and
-/// for every type that is not an array.
-pub(crate) fn array_element_type(data_type: &DataType) -> Option<&DataType> {
-    let DataType::Array(element) = data_type else { return None };
-    match element {
-        ArrayElemTypeDef::SquareBracket(t, _)
-        | ArrayElemTypeDef::AngleBracket(t)
-        | ArrayElemTypeDef::Qualified(t, _)
-        | ArrayElemTypeDef::Parenthesis(t)
-        | ArrayElemTypeDef::ParenthesisNotNull(t) => Some(t),
-        ArrayElemTypeDef::None => None,
-    }
+/// The element type an array type declares, through nested arrays, or `None`
+/// for a bare `ARRAY` and for every type that is not an array.
+pub(crate) fn array_element_type<'t>(
+    data_type: &'t DataType,
+    schema: &'t ParserDB,
+) -> Option<&'t DataType> {
+    let TypeKind::Array(element) = TypeKind::of(data_type, schema) else { return None };
+    element
 }
 
 /// True for the character types, the ones a `text` value is assigned to.
-pub(crate) fn is_string_type(data_type: &DataType) -> bool {
+pub(crate) fn is_string_type(data_type: &DataType, schema: &ParserDB) -> bool {
     matches!(
-        data_type,
-        DataType::Character(_)
-            | DataType::Char(_)
-            | DataType::CharacterVarying(_)
-            | DataType::CharVarying(_)
-            | DataType::Varchar(_)
-            | DataType::Nvarchar(_)
-            | DataType::CharacterLargeObject(_)
-            | DataType::CharLargeObject(_)
-            | DataType::Clob(_)
-            | DataType::Text
-            | DataType::TinyText
-            | DataType::MediumText
-            | DataType::LongText
-            | DataType::String(_)
-            | DataType::FixedString(_)
+        TypeKind::of(data_type, schema),
+        TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Char { .. } | TypeKind::ForeignText
     )
 }
 
-/// True when `data_type` is one of PostgreSQL's serial pseudo-types.
-///
-/// They reach the parser as a custom name rather than a `DataType` variant, so
-/// they are recognised by the same name lookup that maps them onto `INTEGER`.
-/// Each is shorthand for `integer NOT NULL DEFAULT nextval('...')`, which is
-/// why a serial column needs a value source and not merely a type.
-pub(crate) fn is_serial_type(data_type: &DataType) -> bool {
-    let DataType::Custom(name, _) = data_type else { return false };
-    crate::impls::object_name::last_catalog_name(name).is_some_and(|name| {
-        matches!(name.as_str(), "serial" | "smallserial" | "bigserial" | "largeserial")
-    })
+/// True when `data_type` is one of PostgreSQL's serial pseudo-types, each
+/// shorthand for `integer NOT NULL DEFAULT nextval('...')`.
+pub(crate) fn is_serial_type(data_type: &DataType, schema: &ParserDB) -> bool {
+    matches!(TypeKind::of(data_type, schema), TypeKind::Serial(_))
 }
 
-/// True when a type that reaches the parser as a custom name is stored as a
-/// BLOB.
-pub(crate) fn translates_to_blob(
-    data_type: &DataType,
-    schema: &sql_traits::structs::ParserDB,
-) -> bool {
-    matches!(
-        data_type,
-        DataType::Custom(name, ..)
-            if matches!(translate_custom_type(data_type, name, schema), Ok(DataType::Blob(_)))
-    )
+/// True when a value of a type outside PostgreSQL's built-in set is stored as
+/// a BLOB.
+pub(crate) fn translates_to_blob(data_type: &DataType, schema: &ParserDB) -> bool {
+    match TypeKind::of(data_type, schema) {
+        TypeKind::Vector(vector) => super::vector::UnstoredVector::of(vector.kind()).is_none(),
+        TypeKind::Named(name) => matches!(translate_named_type(&name), Ok(DataType::Blob(_))),
+        _ => false,
+    }
 }
 
-/// Maps PostgreSQL and extension types that reach the parser as a custom name.
-///
-/// `vector` and `halfvec` are pgvector's only where the schema installs the
-/// extension, and are otherwise the schema's own types like any other name.
-fn translate_custom_type(
-    data_type: &DataType,
-    name: &sqlparser::ast::ObjectName,
-    schema: &sql_traits::structs::ParserDB,
-) -> Result<DataType, crate::errors::Error> {
-    if super::vector::stored_vector(data_type, schema)?.is_some() {
-        return Ok(DataType::Blob(None));
-    }
-    if crate::impls::enum_type::is_enum(data_type, schema) {
-        return Ok(DataType::Text);
-    }
-    let custom_type_name = crate::impls::object_name::last_catalog_name(name);
+/// The unqualified name of the type `name` declares, without its modifiers.
+pub(crate) fn bare_type_name(name: &str) -> &str {
+    let name = name.split_once('(').map_or(name, |(bare, _)| bare.trim_end());
+    name.rsplit('.').next().unwrap_or(name)
+}
 
-    match custom_type_name.as_deref() {
-        Some("serial" | "smallserial" | "bigserial" | "largeserial") => Ok(DataType::Integer(None)),
-        Some("countrycode") => Ok(DataType::Text),
-        Some("geometry" | "geography" | "cas" | "molecularformula" | "mediatype") => {
-            Ok(DataType::Blob(None))
-        }
-        _ => {
-            // Distinguish built-in PostgreSQL types (wrong storage, not
-            // obscure) from user-defined names (enum, domain,
-            // extension type) so the message is honest.
-            const POSTGRES_BUILTINS: &[&str] = &[
-                "money",
-                "oid",
-                "xid",
-                "cid",
-                "tid",
-                "inet",
-                "cidr",
-                "macaddr",
-                "macaddr8",
-                "xml",
-                "citext",
-                "hstore",
-                "int4range",
-                "int8range",
-                "numrange",
-                "tsrange",
-                "tstzrange",
-                "daterange",
-                "int4multirange",
-                "int8multirange",
-                "nummultirange",
-                "tsmultirange",
-                "tstzmultirange",
-                "datemultirange",
-                "txid_snapshot",
-                "pg_lsn",
-                "aclitem",
-                "ltree",
-                "lquery",
-                "ltxtquery",
-            ];
-            let type_name = custom_type_name.as_deref().unwrap_or_default();
-            if POSTGRES_BUILTINS.contains(&type_name) {
-                Err(crate::errors::Error::forward_refusal(format!(
-                    "{name} is a PostgreSQL built-in type with no SQLite equivalent. \
-                     Remap the column to a supported type before translating."
-                )))
-            } else {
-                Err(crate::errors::Error::forward_refusal(format!(
-                    "{name} has no SQLite equivalent. If this is a domain, remap it to its base \
-                     type before translating."
-                )))
-            }
-        }
+/// Maps the extension and other types no [`TypeKind`] variant classifies.
+fn translate_named_type(name: &str) -> Result<DataType, crate::errors::Error> {
+    const POSTGRES_BUILTINS: &[&str] = &[
+        "money",
+        "oid",
+        "xid",
+        "cid",
+        "tid",
+        "inet",
+        "cidr",
+        "macaddr",
+        "macaddr8",
+        "xml",
+        "citext",
+        "hstore",
+        "int4range",
+        "int8range",
+        "numrange",
+        "tsrange",
+        "tstzrange",
+        "daterange",
+        "int4multirange",
+        "int8multirange",
+        "nummultirange",
+        "tsmultirange",
+        "tstzmultirange",
+        "datemultirange",
+        "txid_snapshot",
+        "pg_lsn",
+        "aclitem",
+        "ltree",
+        "lquery",
+        "ltxtquery",
+        "point",
+        "line",
+        "lseg",
+        "box",
+        "path",
+        "polygon",
+        "circle",
+        "regclass",
+        "name",
+    ];
+    let name = name.split_once('(').map_or(name, |(bare, _)| bare.trim_end());
+    let type_name = bare_type_name(name);
+    let named = |candidates: &[&str]| {
+        candidates.iter().any(|candidate| type_name.eq_ignore_ascii_case(candidate))
+    };
+    if named(&["countrycode"]) {
+        Ok(DataType::Text)
+    } else if named(&["geometry", "geography", "cas", "molecularformula", "mediatype"]) {
+        Ok(DataType::Blob(None))
+    } else if named(POSTGRES_BUILTINS) {
+        Err(crate::errors::Error::forward_refusal(format!(
+            "{name} is a PostgreSQL built-in type with no SQLite equivalent. Remap the column to \
+             a supported type before translating."
+        )))
+    } else {
+        Err(crate::errors::Error::forward_refusal(format!(
+            "{name} has no SQLite equivalent. If this is a domain, remap it to its base type \
+             before translating."
+        )))
     }
 }
 

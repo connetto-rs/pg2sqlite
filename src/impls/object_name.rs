@@ -71,12 +71,6 @@ pub(crate) fn catalog_name(ident: &Ident) -> Option<String> {
     Some(lowered)
 }
 
-/// The catalogue name the last segment of `name` can name.
-#[must_use]
-pub(crate) fn last_catalog_name(name: &ObjectName) -> Option<String> {
-    last_ident(name).and_then(catalog_name)
-}
-
 /// The PostgreSQL catalogue function name named by an unqualified call or an
 /// explicit `pg_catalog` call.
 #[must_use]

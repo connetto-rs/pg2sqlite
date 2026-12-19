@@ -9,10 +9,10 @@ use sql_values::postgres::{BuiltinType, PgArray, PgValue};
 use sqlparser::{
     ast::{
         AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, DataType,
-        DateTimeField, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr, Ident,
-        InTarget, Interval, JsonKeyUniqueness, JsonPredicateType, LikeKind, ObjectName,
-        ObjectNamePart, Query, SelectItem, SetExpr, Subscript, TableAlias, TableFactor,
-        UnaryOperator, Value, ValueWithSpan, helpers::attached_token::AttachedToken,
+        DateTimeField, Expr, Function, FunctionArg, FunctionArgExpr, Ident, InTarget, Interval,
+        JsonKeyUniqueness, JsonPredicateType, LikeKind, ObjectName, ObjectNamePart, Query,
+        SelectItem, SetExpr, Subscript, TableAlias, TableFactor, UnaryOperator, Value,
+        ValueWithSpan, helpers::attached_token::AttachedToken,
     },
     tokenizer::Span,
 };
@@ -69,13 +69,14 @@ use crate::{
             },
             case_fold, collation,
             create_index::FtsKey,
-            data_type::{MAX_NUMERIC_PRECISION, exact_numeric_info, numeric_precision_and_scale},
+            data_type::{MAX_NUMERIC_PRECISION, scaled_numeric},
             definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
             helpers::Forward,
             uuid::uuid_as_text,
             vector::{UnstoredVector, is_vector_data_type},
         },
+        type_kind::TypeKind,
         zone_clock::{RegisteredClock, ZoneClock, zone_clock},
     },
     traits::translator::TranslatorWithContext,
@@ -485,9 +486,7 @@ pub(crate) fn is_boolean_expression(
 ) -> Result<bool, crate::errors::Error> {
     Ok(match expr {
         Expr::Nested(inner) => is_boolean_expression(inner, schema, options)?,
-        Expr::Cast { data_type, .. } => {
-            matches!(data_type, DataType::Boolean | DataType::Bool)
-        }
+        Expr::Cast { data_type, .. } => TypeKind::of(data_type, schema) == TypeKind::Boolean,
         _ if boolean_by_construction(expr) => true,
         _ => {
             declared_type_matches(expr, schema, options, |declared| {
@@ -1533,12 +1532,11 @@ fn normalize_at_time_zone_modifier(value: &str) -> Option<String> {
 /// representation rather than truncating it into a bare INTEGER.
 fn translate_numeric_cast(
     expr: &Expr,
-    info: &ExactNumberInfo,
+    target_scale: u32,
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
-    let (_, target_scale) = numeric_precision_and_scale(info)?;
     let translated = expr.translate_with_warnings(schema, options, emit)?;
 
     if let Some(source_scale) = scale_of(expr, schema, options) {
@@ -1749,11 +1747,11 @@ fn quantifier_elements(right: &Expr) -> Option<&[Expr]> {
 
 /// The right side of an interval quantifier comparison with a cast to an
 /// interval array peeled, and whether that cast types the elements.
-fn interval_array_cast(right: &Expr) -> (&Expr, bool) {
+fn interval_array_cast<'e>(right: &'e Expr, schema: &ParserDB) -> (&'e Expr, bool) {
     let Expr::Cast { expr, data_type, .. } = right else {
         return (right, false);
     };
-    if crate::impls::interval::is_interval_array_data_type(data_type) {
+    if crate::impls::interval::is_interval_array_data_type(data_type, schema) {
         return (expr.as_ref(), true);
     }
     (right, false)
@@ -1762,10 +1760,11 @@ fn interval_array_cast(right: &Expr) -> (&Expr, bool) {
 /// The elements an interval quantifier comparison reads on its right side,
 /// with the cast to an interval array that types them peeled, and how a
 /// string literal the statement does not type is read among them.
-fn interval_quantifier_elements(
-    right: &Expr,
-) -> Option<(&[Expr], crate::impls::interval::keys::BareLiterals)> {
-    let (inner, cast) = interval_array_cast(right);
+fn interval_quantifier_elements<'e>(
+    right: &'e Expr,
+    schema: &ParserDB,
+) -> Option<(&'e [Expr], crate::impls::interval::keys::BareLiterals)> {
+    let (inner, cast) = interval_array_cast(right, schema);
     let bare_literals = if cast {
         crate::impls::interval::keys::BareLiterals::AsInterval
     } else {
@@ -1901,6 +1900,7 @@ fn translate_delimited_membership(
                 empty_is_null,
                 element_cast,
                 negated,
+                schema,
                 options,
             )
             .map(Some)
@@ -1937,6 +1937,7 @@ fn string_to_array_call(expr: &Expr) -> Option<(&[FunctionArg], Option<&DataType
 pub(crate) fn delimited_setting_rows(
     array: &Expr,
     column: Ident,
+    schema: &ParserDB,
     options: &crate::options::Pg2SqliteOptions,
 ) -> Option<Result<Query, crate::errors::Error>> {
     let (arguments, element_cast) = string_to_array_call(array)?;
@@ -1949,7 +1950,14 @@ pub(crate) fn delimited_setting_rows(
                 .to_string(),
         )));
     };
-    Some(session_variable::delimited_set_rows(&name, written, element_cast, column, options))
+    Some(session_variable::delimited_set_rows(
+        &name,
+        written,
+        element_cast,
+        column,
+        schema,
+        options,
+    ))
 }
 
 /// What a membership test over `string_to_array` splits.
@@ -1969,8 +1977,9 @@ fn interval_quantifier_elements_or_refusal<'e>(
     right: &'e Expr,
     operators: &str,
     container: &str,
+    schema: &ParserDB,
 ) -> Result<(&'e [Expr], crate::impls::interval::keys::BareLiterals), crate::errors::Error> {
-    let Some((elements, bare_literals)) = interval_quantifier_elements(right) else {
+    let Some((elements, bare_literals)) = interval_quantifier_elements(right, schema) else {
         return Err(crate::errors::Error::forward_refusal(format!(
             "{operators} over an interval with a subquery or an array column cannot be \
              translated: the comparison runs on the comparison key, and the right side's \
@@ -2000,8 +2009,12 @@ fn interval_any_all(
 ) -> Result<Expr, crate::errors::Error> {
     use crate::impls::interval::keys;
     let operator = if negated { "<>" } else { "=" };
-    let (elements, bare_literals) =
-        interval_quantifier_elements_or_refusal(right, "= ANY and <> ALL", "in an IN list")?;
+    let (elements, bare_literals) = interval_quantifier_elements_or_refusal(
+        right,
+        "= ANY and <> ALL",
+        "in an IN list",
+        schema,
+    )?;
     let operand_key =
         keys::operand_key(left, operator, left, bare_literals, schema, options, emit)?;
     let key = |element: &Expr| {
@@ -2042,6 +2055,7 @@ fn interval_ordered_any_all(
         right,
         &format!("{operator} ANY and {operator} ALL"),
         "in an array",
+        schema,
     )?;
     let (fold_op, empty_value) = match quantifier {
         Quantifier::Any => (BinaryOperator::Or, false),
@@ -2097,6 +2111,7 @@ fn translate_any_all_to_in(
             || left.translate_with_warnings(schema, options, emit),
             query,
             negated,
+            schema,
             options,
         )?
     {
@@ -2792,17 +2807,18 @@ fn convert_beside_column_expr(
         // A comparison widens the zoneless column to an instant rather than
         // narrowing the instant.
         Some(dt)
-            if crate::impls::temporal_literals::temporal_literal_kind(&dt).is_some_and(
-                |kind| {
-                    !matches!(
-                        kind,
-                        crate::impls::temporal_literals::TemporalLiteralKind::Timestamp {
-                            zoned: true,
-                            ..
-                        },
-                    )
-                },
-            ) && crate::impls::datetime_helpers::is_canonical_timestamptz_call(&value) =>
+            if crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(
+                &dt, schema,
+            ))
+            .is_some_and(|kind| {
+                !matches!(
+                    kind,
+                    crate::impls::temporal_literals::TemporalLiteralKind::Timestamp {
+                        zoned: true,
+                        ..
+                    },
+                )
+            }) && crate::impls::datetime_helpers::is_canonical_timestamptz_call(&value) =>
         {
             Ok(value)
         }
@@ -2810,6 +2826,7 @@ fn convert_beside_column_expr(
             crate::impls::shared_helpers::temporal_precision_replay_refusal(
                 source_value,
                 &dt,
+                schema,
                 options,
             )?;
             convert_value_for_column_type(
@@ -3669,8 +3686,8 @@ fn translate_binary_op(
                     |column| {
                         let dt = column.data_type();
                         if is_vector_data_type(dt, schema)
-                            || matches!(dt, DataType::Array(_))
-                            || (crate::impls::shared_helpers::literal_checks_apply(dt)
+                            || matches!(TypeKind::of(dt, schema), TypeKind::Array(_))
+                            || (crate::impls::shared_helpers::literal_checks_apply(dt, schema)
                                 && matches!(sibling, Expr::Value(_)))
                         {
                             Some(())
@@ -4044,12 +4061,14 @@ fn translate_binary_op(
             loop {
                 match literal {
                     Expr::Nested(inner) => literal = inner,
-                    Expr::Cast {
-                        expr,
-                        data_type:
-                            sqlparser::ast::DataType::Text | sqlparser::ast::DataType::Varchar(None),
-                        ..
-                    } => literal = expr,
+                    Expr::Cast { expr, data_type, .. }
+                        if matches!(
+                            TypeKind::of(data_type, schema),
+                            TypeKind::Text | TypeKind::VarChar { length: None, .. }
+                        ) =>
+                    {
+                        literal = expr;
+                    }
                     _ => break,
                 }
             }
@@ -4703,11 +4722,12 @@ impl TranslateUnfinished for Expr {
                     // and numeric paths, since the pattern decides the shape
                     // rather than the type written over it.
                     if let Some(paired) =
-                        session_variable::translate_cast(expr, data_type, options)?
+                        session_variable::translate_cast(expr, data_type, schema, options)?
                     {
                         return Ok(paired);
                     }
-                    if matches!(data_type, DataType::JSONB) && format.is_none() {
+                    let type_kind = TypeKind::of(data_type, schema);
+                    if type_kind == TypeKind::Jsonb && format.is_none() {
                         return crate::impls::jsonb::cast_operand(expr, || {
                             expr.translate_with_warnings(schema, options, emit)
                         });
@@ -4715,7 +4735,7 @@ impl TranslateUnfinished for Expr {
                     if format.is_none()
                         && let Some(distributed) =
                             crate::impls::translator_impls::array::distribute_array_cast(
-                                expr, data_type,
+                                expr, data_type, schema,
                             )
                     {
                         return distributed.translate_with_warnings(schema, options, emit);
@@ -4731,7 +4751,7 @@ impl TranslateUnfinished for Expr {
                     // wraps. Without this branch the cast
                     // would emit invalid `'...'::BLOB`
                     // SQLite syntax via the generic Cast path.
-                    if matches!(data_type, sqlparser::ast::DataType::Uuid)
+                    if type_kind == TypeKind::Uuid
                         && crate::impls::translator_impls::uuid::is_blob_uuid_representation(
                             options,
                         )
@@ -4766,17 +4786,17 @@ impl TranslateUnfinished for Expr {
                     // answered 5C7830306666 where the server answers 00FF.
                     // The literal decodes here, the same way it does at a
                     // bytea column position.
-                    if matches!(data_type, DataType::Bytea) {
+                    if type_kind == TypeKind::Bytea {
                         let translated = expr.translate_with_warnings(schema, options, emit)?;
                         return crate::impls::shared_helpers::convert_bytea_hex_literal(translated);
                     }
                     // SQLite's CAST('Infinity' AS REAL) answers 0.0.
                     if let Some(special) =
-                        crate::impls::shared_helpers::float_special_value(data_type, expr)
+                        crate::impls::shared_helpers::float_special_value(data_type, schema, expr)
                     {
                         return special;
                     }
-                    if let DataType::Interval { fields, precision } = data_type
+                    if type_kind == TypeKind::Interval
                         && matches!(
                             expr.as_ref(),
                             Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_), .. })
@@ -4784,14 +4804,14 @@ impl TranslateUnfinished for Expr {
                     {
                         return crate::impls::shared_helpers::normalize_interval_literal_expr(
                             expr.as_ref().clone(),
-                            fields.as_ref(),
-                            *precision,
+                            data_type,
+                            schema,
                         );
                     }
                     // A temporal literal is validated and normalised where it
                     // is written, since the column holds the text itself.
                     if let Some(kind) =
-                        crate::impls::temporal_literals::temporal_literal_kind(data_type)
+                        crate::impls::temporal_literals::temporal_literal_kind(&type_kind)
                         && matches!(
                             expr.as_ref(),
                             Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_), .. })
@@ -4809,7 +4829,7 @@ impl TranslateUnfinished for Expr {
                     // syntax in the JSON column; every
                     // later json_extract then errors with
                     // "malformed JSON". Use an ARRAY[...] constructor instead.
-                    if matches!(data_type, DataType::Array(_))
+                    if matches!(type_kind, TypeKind::Array(_))
                         && single_quoted_literal(expr).is_some()
                     {
                         return Err(crate::errors::Error::forward_refusal(format!(
@@ -4820,7 +4840,7 @@ impl TranslateUnfinished for Expr {
                     }
                     // '...'::uuid under Text representation: validate and
                     // canonicalize.
-                    if matches!(data_type, DataType::Uuid)
+                    if type_kind == TypeKind::Uuid
                         && matches!(
                             options.get_uuid_representation(),
                             Some(crate::traits::UuidRepresentation::Text)
@@ -4839,20 +4859,18 @@ impl TranslateUnfinished for Expr {
                                      printf() instead."
                         )));
                     }
-                    if matches!(
-                        data_type,
-                        sqlparser::ast::DataType::Boolean | sqlparser::ast::DataType::Bool
-                    ) {
+                    if type_kind == TypeKind::Boolean {
                         return translate_boolean_cast(expr, schema, options, emit);
                     }
-                    if let Some(info) = exact_numeric_info(data_type) {
-                        return translate_numeric_cast(expr, info, schema, options, emit);
+                    if let Some(scaled) = scaled_numeric(data_type, schema) {
+                        let (_, scale) = scaled?;
+                        return translate_numeric_cast(expr, scale, schema, options, emit);
                     }
                     // A cast to a temporal type or to text answers the text
                     // PostgreSQL answers for the pair.
                     let temporal_target =
-                        crate::impls::temporal_literals::temporal_literal_kind(data_type);
-                    let text_target = matches!(data_type, sqlparser::ast::DataType::Text);
+                        crate::impls::temporal_literals::temporal_literal_kind(&type_kind);
+                    let text_target = type_kind == TypeKind::Text;
                     if temporal_target.is_some() || text_target {
                         use crate::impls::temporal_casts as casts;
                         let source_kind =
@@ -4871,7 +4889,7 @@ impl TranslateUnfinished for Expr {
                         }
                         if let Some(kind) = temporal_target {
                             crate::impls::shared_helpers::temporal_precision_replay_refusal(
-                                expr, data_type, options,
+                                expr, data_type, schema, options,
                             )?;
                             if source_kind.is_none()
                                 && awareness.is_none()
@@ -5169,7 +5187,8 @@ impl TranslateUnfinished for Expr {
             }
             Expr::TypedString(typed_string) => {
                 rebuild(|| -> Result<Expr, crate::errors::Error> {
-                    if matches!(typed_string.data_type, DataType::JSONB)
+                    let type_kind = TypeKind::of(&typed_string.data_type, schema);
+                    if type_kind == TypeKind::Jsonb
                         && let Some(document) =
                             crate::impls::jsonb::document_literal(&typed_string.value.value)
                     {
@@ -5177,9 +5196,9 @@ impl TranslateUnfinished for Expr {
                     }
                     // A literal of a named temporal type is the type's own
                     // value, so it takes the column-write normalisation.
-                    if let Some(kind) = crate::impls::temporal_literals::temporal_literal_kind(
-                        &typed_string.data_type,
-                    ) {
+                    if let Some(kind) =
+                        crate::impls::temporal_literals::temporal_literal_kind(&type_kind)
+                    {
                         return crate::impls::shared_helpers::normalize_temporal_literal_expr(
                             kind,
                             Expr::Value(typed_string.value.clone()),
@@ -5320,6 +5339,7 @@ impl TranslateUnfinished for Expr {
                     || operand.translate_with_warnings(schema, options, emit),
                     subquery,
                     *negated,
+                    schema,
                     options,
                 )? {
                     return Ok(membership);

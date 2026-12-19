@@ -5,7 +5,7 @@
 //! live here rather than in either direction.
 
 use sql_traits::structs::ParserDB;
-use sqlparser::ast::{DataType, Expr, TimezoneInfo, Value, ValueWithSpan};
+use sqlparser::ast::{DataType, Expr, Value, ValueWithSpan};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -96,20 +96,21 @@ pub(crate) fn timestamp_awareness(
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<TimestampAwareness>, crate::errors::Error> {
-    fn from_data_type(data_type: &DataType) -> Option<TimestampAwareness> {
-        match data_type {
-            DataType::Timestamp(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => {
-                Some(TimestampAwareness::Aware)
+    fn from_data_type(data_type: &DataType, schema: &ParserDB) -> Option<TimestampAwareness> {
+        use crate::impls::type_kind::TypeKind;
+        match TypeKind::of(data_type, schema) {
+            TypeKind::Timestamp { zoned: true, .. } => Some(TimestampAwareness::Aware),
+            TypeKind::Timestamp { zoned: false, .. } | TypeKind::Date => {
+                Some(TimestampAwareness::Naive)
             }
-            DataType::Timestamp(_, _) | DataType::Date => Some(TimestampAwareness::Naive),
             _ => None,
         }
     }
 
     Ok(match expr {
         Expr::Nested(inner) => timestamp_awareness(inner, schema, options)?,
-        Expr::TypedString(typed) => from_data_type(&typed.data_type),
-        Expr::Cast { data_type, .. } => from_data_type(data_type),
+        Expr::TypedString(typed) => from_data_type(&typed.data_type, schema),
+        Expr::Cast { data_type, .. } => from_data_type(data_type, schema),
         // `AT TIME ZONE` inverts what it is given, so a nested one resolves.
         // Measured with `pg_typeof` on PostgreSQL 16: a bare timestamp answers
         // `timestamp with time zone` and a timestamptz answers `timestamp
@@ -139,14 +140,16 @@ pub(crate) fn timestamp_awareness(
             Some(TimestampAwareness::Aware)
         }
         Expr::Value(value) if options.parameter_type(&value.value).is_some() => {
-            options.parameter_type(&value.value).and_then(from_data_type)
+            options
+                .parameter_type(&value.value)
+                .and_then(|data_type| from_data_type(data_type, schema))
         }
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             declared_in_scope(
                 expr,
                 schema,
                 options,
-                |column| from_data_type(column.data_type()),
+                |column| from_data_type(column.data_type(), schema),
                 timestamp_awareness,
             )?
         }

@@ -4,11 +4,10 @@ use sql_values::postgres::{
     DateTimeError, InputContext, PgDate, PgInterval, PgTime, PgTimeTz, PgTimeZone, PgTimestamp,
     PgTimestampTz,
 };
-use sqlparser::ast::{DataType, TimezoneInfo};
 
-use crate::errors::Error;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
+use crate::{errors::Error, impls::type_kind::TypeKind};
 
 /// The temporal type a literal is being written into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,23 +28,17 @@ impl TemporalLiteralKind {
     }
 }
 
-/// The temporal literal kind of `data_type`.
+/// The temporal literal kind of a type of `kind`.
 #[must_use]
-pub(crate) fn temporal_literal_kind(data_type: &DataType) -> Option<TemporalLiteralKind> {
-    let zoned = |info: &TimezoneInfo| matches!(info, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone);
-    let typmod = |declared: &Option<u64>| {
-        declared
-            .map(|declared| declared.min(6))
-            .filter(|precision| *precision < 6)
-            .and_then(|precision| precision.try_into().ok())
-    };
-    match data_type {
-        DataType::Date => Some(TemporalLiteralKind::Date),
-        DataType::Time(declared, info) => {
-            Some(TemporalLiteralKind::Time { zoned: zoned(info), precision: typmod(declared) })
+pub(crate) fn temporal_literal_kind(kind: &TypeKind<'_>) -> Option<TemporalLiteralKind> {
+    let typmod = |precision: Option<u64>| precision.and_then(|precision| precision.try_into().ok());
+    match *kind {
+        TypeKind::Date => Some(TemporalLiteralKind::Date),
+        TypeKind::Time { zoned, precision } => {
+            Some(TemporalLiteralKind::Time { zoned, precision: typmod(precision) })
         }
-        DataType::Timestamp(declared, info) => {
-            Some(TemporalLiteralKind::Timestamp { zoned: zoned(info), precision: typmod(declared) })
+        TypeKind::Timestamp { zoned, precision } => {
+            Some(TemporalLiteralKind::Timestamp { zoned, precision: typmod(precision) })
         }
         _ => None,
     }

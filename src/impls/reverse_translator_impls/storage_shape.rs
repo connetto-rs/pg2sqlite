@@ -35,6 +35,7 @@ use crate::{
     impls::{
         object_name::last_ident,
         shared_helpers::{column_storage, declared_in_scope, scale_of},
+        type_kind::TypeKind,
     },
     reversed::ParameterType,
 };
@@ -102,12 +103,13 @@ fn is_json_array_construction(value: &Expr) -> bool {
 pub(crate) fn retype_for_declared(
     value: Expr,
     declared: &DataType,
+    schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Expr, Error> {
-    match declared {
-        DataType::Uuid => retype_blob_as_uuid(value, options),
-        DataType::Bytea => Ok(retype_blob_literal_as_bytea(value)),
-        DataType::Array(_) => Ok(retype_json_array_as_array(value, declared)),
+    match TypeKind::of(declared, schema) {
+        TypeKind::Uuid => retype_blob_as_uuid(value, options),
+        TypeKind::Bytea => Ok(retype_blob_literal_as_bytea(value)),
+        TypeKind::Array(_) => Ok(retype_json_array_as_array(value, declared)),
         _ => Ok(value),
     }
 }
@@ -139,7 +141,7 @@ pub(crate) fn retype_against_peer(
         return Ok(value);
     }
     match declared_data_type(peer, schema, options)? {
-        Some(declared) => retype_for_declared(value, &declared, options),
+        Some(declared) => retype_for_declared(value, &declared, schema, options),
         None => Ok(value),
     }
 }
@@ -404,6 +406,6 @@ fn function_is_named(function: &sqlparser::ast::Function, name: &str) -> bool {
 
 /// True when `declared` is an array type, whose length PostgreSQL reads with
 /// `array_length` rather than a JSON function.
-pub(crate) fn is_array_type(declared: &DataType) -> bool {
-    matches!(declared, DataType::Array(_))
+pub(crate) fn is_array_type(declared: &DataType, schema: &ParserDB) -> bool {
+    matches!(TypeKind::of(declared, schema), TypeKind::Array(_))
 }

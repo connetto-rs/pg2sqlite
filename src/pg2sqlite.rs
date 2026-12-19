@@ -66,14 +66,18 @@ use crate::{
 /// Registers a GIN / GiST FTS index so the `@@ to_tsquery` rewrite can gate on
 /// a declared index. Without the catalog the rewrite referenced an undeclared
 /// `<table>_fts` virtual table, causing a runtime error.
-fn register_fts_index(create_index: &CreateIndex, context: &mut TranslationContext<'_>) {
+fn register_fts_index(
+    create_index: &CreateIndex,
+    schema: &ParserDB,
+    context: &mut TranslationContext<'_>,
+) {
     if !matches!(
         create_index.using,
         Some(sqlparser::ast::IndexType::GIN | sqlparser::ast::IndexType::GiST)
     ) {
         return;
     }
-    let FtsTranslation::Fts5 { columns, .. } = analyze_fts_index(create_index) else {
+    let FtsTranslation::Fts5 { columns, .. } = analyze_fts_index(create_index, schema) else {
         return;
     };
     let table_name = last_ident_value_or_display(&create_index.table_name);
@@ -321,12 +325,16 @@ fn populate_prewalk_catalogs(
                 .add_trigger_function_name(last_ident_value_or_display(&exec_body.func_desc.name));
         }
     }
+    for epoch in epochs {
+        for statement in &statements[epoch.start..epoch.end] {
+            if let Statement::CreateIndex(create_index) = statement {
+                register_fts_index(create_index, &epoch.schema, context);
+            }
+        }
+    }
     for statement in statements {
         register_declared_object_name(statement, context);
         context.carry_trigger_functions(statement);
-        if let Statement::CreateIndex(create_index) = statement {
-            register_fts_index(create_index, context);
-        }
         if let Statement::CreateTrigger(trigger) = statement {
             use sqlparser::ast::TriggerPeriod;
 

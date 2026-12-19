@@ -4,7 +4,7 @@
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident, IndexColumn,
-    ObjectName, PrimaryKeyConstraint, TimezoneInfo, Value, ValueWithSpan,
+    ObjectName, PrimaryKeyConstraint, Value, ValueWithSpan,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -23,9 +23,8 @@ use crate::{
             data_type::{
                 bit_binary_digits_check_expr, bit_exact_length_check_expr, bit_length,
                 bit_max_length_check_expr, character_length, character_length_bound_expr,
-                exact_numeric_info, is_serial_type, numeric_precision_and_scale,
-                numeric_precision_bound_expr, regular_int_range_bound_expr,
-                small_int_range_bound_expr,
+                is_serial_type, numeric_precision_bound_expr, regular_int_range_bound_expr,
+                scaled_numeric, small_int_range_bound_expr,
             },
             hidden_referenced_rows::native_actions,
             plpgsql::fold,
@@ -35,6 +34,7 @@ use crate::{
                 wrap_uuid_column_default,
             },
         },
+        type_kind::{IntegerWidth, TypeKind},
     },
     prelude::Pg2SqliteOptions,
     traits::translator::TranslatorWithContext,
@@ -71,8 +71,10 @@ fn scaled_numeric_default(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error
 /// column's default is a text literal that is not a valid UUID.
 pub(crate) fn declared_default(
     column: &ColumnDef,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
+    let kind = TypeKind::of(&column.data_type, schema);
     column
         .options
         .iter()
@@ -83,12 +85,10 @@ pub(crate) fn declared_default(
             }
         })
         .map(|expr| {
-            let scaled = scaled_default(column, expr)?;
-            if is_uuid_data_type(&column.data_type) && is_blob_uuid_representation(options) {
+            let scaled = scaled_default(column, expr, schema)?;
+            if kind == TypeKind::Uuid && is_blob_uuid_representation(options) {
                 wrap_uuid_column_default(&column.name, scaled, options)
-            } else if crate::impls::temporal_literals::temporal_literal_kind(&column.data_type)
-                .is_some()
-            {
+            } else if crate::impls::temporal_literals::temporal_literal_kind(&kind).is_some() {
                 // PostgreSQL casts a default to the column type, which a
                 // trigger spells out.
                 Ok(Expr::Cast {
@@ -107,8 +107,8 @@ pub(crate) fn declared_default(
 /// `expr` cast to `jsonb`, as PostgreSQL assigns a computed value to a `jsonb`
 /// column, or `None` for a literal, which the column's own conversion reads,
 /// and for any other column.
-fn jsonb_assignment(column: &ColumnDef, expr: &Expr) -> Option<Expr> {
-    (matches!(column.data_type, DataType::JSONB) && !matches!(expr, Expr::Value(_))).then(|| {
+fn jsonb_assignment(column: &ColumnDef, expr: &Expr, schema: &ParserDB) -> Option<Expr> {
+    (is_jsonb(column, schema) && !matches!(expr, Expr::Value(_))).then(|| {
         Expr::Cast {
             kind: sqlparser::ast::CastKind::Cast,
             expr: Box::new(expr.clone()),
@@ -118,9 +118,18 @@ fn jsonb_assignment(column: &ColumnDef, expr: &Expr) -> Option<Expr> {
     })
 }
 
+/// Whether `column` is declared `jsonb`.
+fn is_jsonb(column: &ColumnDef, schema: &ParserDB) -> bool {
+    TypeKind::of(&column.data_type, schema) == TypeKind::Jsonb
+}
+
 /// `option` with its generation expression cast as [`jsonb_assignment`] casts
 /// it, or `None` when it is no generated column or needs no cast.
-fn jsonb_generated(column: &ColumnDef, option: &ColumnOptionDef) -> Option<ColumnOptionDef> {
+fn jsonb_generated(
+    column: &ColumnDef,
+    option: &ColumnOptionDef,
+    schema: &ParserDB,
+) -> Option<ColumnOptionDef> {
     let ColumnOption::Generated {
         generated_as,
         sequence_options,
@@ -131,7 +140,7 @@ fn jsonb_generated(column: &ColumnDef, option: &ColumnOptionDef) -> Option<Colum
     else {
         return None;
     };
-    let assigned = jsonb_assignment(column, expr)?;
+    let assigned = jsonb_assignment(column, expr, schema)?;
     Some(ColumnOptionDef {
         name: option.name.clone(),
         option: ColumnOption::Generated {
@@ -145,21 +154,21 @@ fn jsonb_generated(column: &ColumnDef, option: &ColumnOptionDef) -> Option<Colum
 }
 
 /// A declared default in the units the translated column stores.
-fn scaled_default(column: &ColumnDef, expr: &Expr) -> Result<Expr, Error> {
-    if matches!(column.data_type, DataType::JSONB)
+fn scaled_default(column: &ColumnDef, expr: &Expr, schema: &ParserDB) -> Result<Expr, Error> {
+    if is_jsonb(column, schema)
         && let Expr::Value(literal) = expr
         && let Some(document) = crate::impls::jsonb::document_literal(&literal.value)
     {
         return document;
     }
-    if let Some(assigned) = jsonb_assignment(column, expr) {
+    if let Some(assigned) = jsonb_assignment(column, expr, schema) {
         return Ok(assigned);
     }
-    let Some(scale) = minor_unit_scale(&column.data_type) else {
-        if let Some(boolean) = typed_text_literal(&column.data_type, expr)? {
+    let Some(scale) = minor_unit_scale(&column.data_type, schema) else {
+        if let Some(boolean) = typed_text_literal(&column.data_type, schema, expr)? {
             return Ok(boolean);
         }
-        return round_scale_zero_default(&column.data_type, expr);
+        return round_scale_zero_default(&column.data_type, expr, schema);
     };
     scaled_numeric_default(expr, scale)?.ok_or_else(|| {
         Error::forward_refusal(format!(
@@ -173,9 +182,12 @@ fn scaled_default(column: &ColumnDef, expr: &Expr) -> Result<Expr, Error> {
 }
 
 /// Rounds literal defaults of scale-zero numeric columns.
-fn round_scale_zero_default(data_type: &DataType, expr: &Expr) -> Result<Expr, Error> {
-    let Some(info) = exact_numeric_info(data_type) else { return Ok(expr.clone()) };
-    let Ok(_) = numeric_precision_and_scale(info) else { return Ok(expr.clone()) };
+fn round_scale_zero_default(
+    data_type: &DataType,
+    expr: &Expr,
+    schema: &ParserDB,
+) -> Result<Expr, Error> {
+    let Some(Ok(_)) = scaled_numeric(data_type, schema) else { return Ok(expr.clone()) };
     let peeled = unnest(expr);
     let Some(number) = numeric_literal_value(peeled) else { return Ok(peeled.clone()) };
     let rounded = number.to_i64_rounded().ok_or_else(|| {
@@ -193,9 +205,10 @@ fn round_scale_zero_default(data_type: &DataType, expr: &Expr) -> Result<Expr, E
 fn jsonb_collation(
     column: &ColumnDef,
     table: &ObjectName,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<ColumnOptionDef>, crate::errors::Error> {
-    if !matches!(column.data_type, DataType::JSONB) {
+    if !is_jsonb(column, schema) {
         return Ok(None);
     }
     let functions = crate::impls::jsonb::functions(
@@ -243,7 +256,7 @@ pub(crate) fn translate_column_def(
     // it does only through the rowid alias, so both need the translated type
     // and the table's key before anything else is decided.
     let has_identity = declares_identity(&column.options);
-    let is_serial = is_serial_type(&column.data_type);
+    let is_serial = is_serial_type(&column.data_type, schema);
 
     if has_identity || is_serial {
         let translated_type = column.data_type.translate_with_warnings(schema, options, emit)?;
@@ -269,7 +282,7 @@ pub(crate) fn translate_column_def(
                 translated_options.push(autoincrement_option());
             }
         }
-        if let Some(folded) = folded_primary_key(column, table_primary_key) {
+        if let Some(folded) = folded_primary_key(column, table_primary_key, schema) {
             translated_options.push(folded);
             translated_options.push(autoincrement_option());
         }
@@ -289,19 +302,20 @@ pub(crate) fn translate_column_def(
         .iter()
         .map(|o| {
             let ColumnOption::Default(expr) = &o.option else {
-                let generated = jsonb_generated(column, o);
+                let generated = jsonb_generated(column, o, schema);
                 return generated
                     .as_ref()
                     .unwrap_or(o)
                     .translate_with_warnings(schema, options, emit);
             };
-            let scaled = scaled_default(column, expr)?;
-            let default_expr =
-                if is_uuid_data_type(&column.data_type) && is_blob_uuid_representation(options) {
-                    wrap_uuid_column_default(&column.name, scaled, options)?
-                } else {
-                    scaled
-                };
+            let scaled = scaled_default(column, expr, schema)?;
+            let default_expr = if is_uuid_data_type(&column.data_type, schema)
+                && is_blob_uuid_representation(options)
+            {
+                wrap_uuid_column_default(&column.name, scaled, options)?
+            } else {
+                scaled
+            };
             let translated = ColumnOptionDef {
                 name: o.name.clone(),
                 option: ColumnOption::Default(default_expr),
@@ -312,6 +326,7 @@ pub(crate) fn translate_column_def(
             crate::impls::shared_helpers::temporal_precision_replay_refusal(
                 expr,
                 &column.data_type,
+                schema,
                 options,
             )?;
             temporal_default(&column.data_type, translated, source, expr, schema, options)
@@ -321,7 +336,7 @@ pub(crate) fn translate_column_def(
         .flatten()
         .collect();
 
-    translated_options.extend(jsonb_collation(column, table, options)?);
+    translated_options.extend(jsonb_collation(column, table, schema, options)?);
 
     for bound in declared_bound_checks(column, schema, options)? {
         translated_options.push(ColumnOptionDef {
@@ -336,7 +351,7 @@ pub(crate) fn translate_column_def(
         });
     }
 
-    report_column_downgrades(column, table, options, emit);
+    report_column_downgrades(column, table, schema, options, emit);
 
     Ok(ColumnDef {
         name: column.name.clone(),
@@ -356,7 +371,9 @@ fn temporal_default(
     schema: &sql_traits::structs::ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<Option<ColumnOptionDef>, Error> {
-    let Some(kind) = crate::impls::temporal_literals::temporal_literal_kind(data_type) else {
+    let Some(kind) =
+        crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(data_type, schema))
+    else {
         return Ok(option);
     };
     let Some(ColumnOptionDef { name, option: ColumnOption::Default(mut value) }) = option else {
@@ -409,21 +426,21 @@ fn declared_bound_checks(
     {
         bounds.push(labels);
     }
-    if is_uuid_data_type(&column.data_type) && is_blob_uuid_representation(options) {
+    if is_uuid_data_type(&column.data_type, schema) && is_blob_uuid_representation(options) {
         bounds.push(uuid_blob_length_check_expr(&column.name));
     }
-    bounds.extend(stored_text_check(&column.name, &column.data_type, options));
-    if let Some(info) = exact_numeric_info(&column.data_type) {
-        let (precision, _) = numeric_precision_and_scale(info)?;
+    bounds.extend(stored_text_check(&column.name, &column.data_type, schema, options));
+    if let Some(scaled) = scaled_numeric(&column.data_type, schema) {
+        let (precision, _) = scaled?;
         bounds.push(numeric_precision_bound_expr(&column.name, precision));
     }
-    if let Some(bound) = integer_range_bound(column) {
+    if let Some(bound) = integer_range_bound(column, schema) {
         bounds.push(bound);
     }
-    if let Some(length) = character_length(&column.data_type)? {
+    if let Some(length) = character_length(&column.data_type, schema)? {
         bounds.push(character_length_bound_expr(&column.name, length));
     }
-    if let Some((fixed, declared)) = bit_length(&column.data_type) {
+    if let Some((fixed, declared)) = bit_length(&column.data_type, schema) {
         if let Some(n) = declared {
             bounds.push(if fixed {
                 bit_exact_length_check_expr(&column.name, n)
@@ -441,10 +458,10 @@ fn declared_bound_checks(
 /// SQLite's `INTEGER` is 64 bits, so a `smallint` or an `integer` column
 /// would hold values PostgreSQL refuses outright, and a replica that then
 /// replayed the row against the server would fail there instead.
-fn integer_range_bound(column: &ColumnDef) -> Option<Expr> {
-    match column.data_type {
-        DataType::SmallInt(_) | DataType::Int2(_) => Some(small_int_range_bound_expr(&column.name)),
-        DataType::Int(_) | DataType::Integer(_) | DataType::Int4(_) => {
+fn integer_range_bound(column: &ColumnDef, schema: &ParserDB) -> Option<Expr> {
+    match TypeKind::of(&column.data_type, schema) {
+        TypeKind::Integer(IntegerWidth::Small) => Some(small_int_range_bound_expr(&column.name)),
+        TypeKind::Integer(IntegerWidth::Regular) => {
             Some(regular_int_range_bound_expr(&column.name))
         }
         _ => None,
@@ -571,9 +588,10 @@ fn report_rowid_sequence_divergence(
 pub(crate) fn folded_primary_key(
     column: &ColumnDef,
     table_primary_key: &[&PrimaryKeyConstraint],
+    schema: &ParserDB,
 ) -> Option<ColumnOptionDef> {
     let [primary_key] = table_primary_key else { return None };
-    if !(is_serial_type(&column.data_type) || declares_identity(&column.options)) {
+    if !(is_serial_type(&column.data_type, schema) || declares_identity(&column.options)) {
         return None;
     }
     if column.options.iter().any(|o| matches!(o.option, ColumnOption::PrimaryKey(_))) {
@@ -627,13 +645,15 @@ fn no_value_source(column: &Ident, is_serial: bool) -> Error {
 fn report_column_downgrades(
     column: &ColumnDef,
     table: &ObjectName,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
     emit: crate::warnings::WarningSink<'_>,
 ) {
     let location = || column_location(column, table);
+    let kind = TypeKind::of(&column.data_type, schema);
 
     // CHAR pads to its declared width and TEXT stores what it is given.
-    if matches!(column.data_type, DataType::Char(_) | DataType::Character(_)) {
+    if matches!(kind, TypeKind::Char { .. }) {
         emit(crate::warnings::TranslationWarning::LossyDowngrade {
             construct: "CHAR".to_string(),
             from: column.data_type.to_string(),
@@ -648,10 +668,8 @@ fn report_column_downgrades(
     // SQLite has no zone-aware temporal type, so the value is stored as text
     // and compares as text. The stored-text CHECK holds a timestamptz to one
     // fixed-width UTC spelling per instant, whose text order is instant order.
-    let zone_loss = match column.data_type {
-        DataType::Timestamp(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone)
-            if options.is_stored_text_checks_omitted() =>
-        {
+    let zone_loss = match kind {
+        TypeKind::Timestamp { zoned: true, .. } if options.is_stored_text_checks_omitted() => {
             Some(
                 "SQLite has no zone-aware temporal type, so the value is stored as text and \
                  compares as text. The translation writes a timestamptz as UTC text with a \
@@ -660,7 +678,7 @@ fn report_column_downgrades(
                  (+02:00 vs +00:00) compare unequal.",
             )
         }
-        DataType::Time(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => {
+        TypeKind::Time { zoned: true, .. } => {
             Some(
                 "SQLite has no zone-aware temporal type, so a time with time zone is stored as \
                  text with the offset it was written with and compares as text, and \
@@ -681,7 +699,7 @@ fn report_column_downgrades(
 
     // A jsonb value is stored as the text PostgreSQL prints for it and compared
     // under the replica's collation, which orders strings bytewise.
-    if matches!(column.data_type, DataType::JSONB) {
+    if kind == TypeKind::Jsonb {
         emit(crate::warnings::TranslationWarning::LossyDowngrade {
             construct: "JSONB".to_string(),
             from: "JSONB".to_string(),
@@ -696,7 +714,7 @@ fn report_column_downgrades(
 
     // tsvector parses input into sorted, deduplicated lexemes; TEXT stores the
     // raw string.
-    if matches!(column.data_type, DataType::TsVector) {
+    if kind == TypeKind::TsVector {
         emit(crate::warnings::TranslationWarning::LossyDowngrade {
             construct: "TSVECTOR".to_string(),
             from: "TSVECTOR".to_string(),

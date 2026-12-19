@@ -376,6 +376,7 @@ impl ToSql<Text, Sqlite> for Stored {
 /// the replica runs it once per setting.
 fn stored_settings(
     connection: &mut SqliteConnection,
+    schema: &ParserDB,
     owner: &Pg2SqliteOptions,
     settings: &BTreeMap<String, String>,
     role: &str,
@@ -383,9 +384,10 @@ fn stored_settings(
     let mut stored = BTreeMap::new();
     for mapping in owner.get_session_variables() {
         let Some(text) = settings.get(&mapping.setting) else { continue };
-        let answer = crate::impls::session_variable::paired_answer(mapping, text, owner).map_err(
-            |source| ParityError::Translation { role: role.to_owned(), source: Box::new(source) },
-        )?;
+        let answer = crate::impls::session_variable::paired_answer(mapping, text, schema, owner)
+            .map_err(|source| {
+                ParityError::Translation { role: role.to_owned(), source: Box::new(source) }
+            })?;
         // The case's setting is runtime fixture data, as pg2sqlite converted
         // it.
         let value = diesel::select(diesel::dsl::sql::<Nullable<Text>>(&answer.to_string()))
@@ -472,7 +474,7 @@ impl Replica {
             .config
             .callers
             .iter()
-            .map(|caller| stored_settings(&mut connection, owner, &caller.settings, role))
+            .map(|caller| stored_settings(&mut connection, &schema, owner, &caller.settings, role))
             .collect::<Result<_, _>>()?;
         let session = Arc::new(Session {
             callers,

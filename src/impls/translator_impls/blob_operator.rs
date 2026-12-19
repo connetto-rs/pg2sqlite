@@ -21,6 +21,7 @@ use crate::{
         replay::is_replayable,
         shared_helpers::{convert_bytea_hex_literal, is_bound_parameter},
         translator_impls::vector::{UnstoredVector, is_vector_data_type},
+        type_kind::TypeKind,
     },
     traits::translator::TranslatorWithContext,
 };
@@ -80,7 +81,7 @@ fn operand(
 }
 
 fn family(data_type: &DataType, schema: &ParserDB) -> Option<Family> {
-    if matches!(data_type, DataType::Bytea) {
+    if TypeKind::of(data_type, schema) == TypeKind::Bytea {
         Some(Family::Bytea)
     } else if is_vector_data_type(data_type, schema) {
         Some(Family::Vector)
@@ -90,15 +91,10 @@ fn family(data_type: &DataType, schema: &ParserDB) -> Option<Family> {
 }
 
 /// True for the types PostgreSQL's `anynonarray || text` takes as text.
-fn is_text(data_type: &DataType) -> bool {
+fn is_text(data_type: &DataType, schema: &ParserDB) -> bool {
     matches!(
-        data_type,
-        DataType::Text
-            | DataType::Varchar(_)
-            | DataType::CharacterVarying(_)
-            | DataType::CharVarying(_)
-            | DataType::Char(_)
-            | DataType::Character(_)
+        TypeKind::of(data_type, schema),
+        TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Char { .. }
     )
 }
 
@@ -156,7 +152,7 @@ pub(crate) fn result_type(
     let string = |side: &Operand| {
         match side {
             Operand::Untyped => true,
-            Operand::Typed(data_type) => is_text(data_type),
+            Operand::Typed(data_type) => is_text(data_type, schema),
             Operand::Unresolved => false,
         }
     };
@@ -238,7 +234,7 @@ fn resolve_operands(
         (Family::Bytea, BinaryOperator::StringConcat) if other_family == Some(Family::Bytea) => {
             Lowering::BlobConcat(Family::Bytea)
         }
-        (Family::Bytea, BinaryOperator::StringConcat) if matches!(other, Operand::Typed(data_type) if is_text(data_type)) =>
+        (Family::Bytea, BinaryOperator::StringConcat) if matches!(other, Operand::Typed(data_type) if is_text(data_type, schema)) =>
         {
             return Ok(Some(BlobOperator {
                 lowering: Lowering::ByteaText { bytea_on_left: blob_on_left },

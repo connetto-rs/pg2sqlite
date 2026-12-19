@@ -609,7 +609,7 @@ fn rewrite_conflict_interval_columns(
         .map(|column| {
             let is_interval =
                 table.column(&column.value, schema, COLUMN_LOOKUP_CASE)?.is_some_and(|found| {
-                    crate::impls::interval::is_interval_data_type(&found.attribute().data_type)
+                    crate::impls::interval::is_interval_data_type(found.data_type(schema), schema)
                 });
             if !is_interval {
                 return Ok(column.clone());
@@ -1052,7 +1052,7 @@ fn assign_insert_values(
     let scoped = scope.as_ref().map(|scope| options.with_scope(scope));
     let context = scoped.as_ref().unwrap_or(options);
     for_each_insert_position(source.body.as_mut(), &column_names, &mut |column, expr| {
-        rewrites.reject_untyped_array(column, &expr)?;
+        rewrites.reject_untyped_array(column, &expr, schema)?;
         Ok(rewrites.column_cast(column, &expr, schema, context)?.unwrap_or(expr))
     })
 }

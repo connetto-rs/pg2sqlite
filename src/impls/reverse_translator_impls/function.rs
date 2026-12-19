@@ -34,6 +34,7 @@ use crate::{
         sqlite_functions::classify,
         timezone::{at_time_zone_for_modifier, normalize_timezone_modifier_for_postgres},
         translator_impls::{expr::sqlite_json_path_to_pg_text_path, postgis},
+        type_kind::TypeKind,
     },
     traits::SessionVariableMapping,
 };
@@ -1482,7 +1483,7 @@ pub fn reverse_translate_function(
             };
             if let Some(argument) = arg
                 && let Some(declared) = declared.as_ref()
-                && is_array_type(declared)
+                && is_array_type(declared, schema)
             {
                 let inner = crate::prelude::ReverseTranslator::reverse_translate(
                     argument, schema, options,
@@ -1553,7 +1554,8 @@ pub fn reverse_translate_function(
             // measured, both engines answer
             // 550E8400E29B41D4A716446655440000. The server refuses the bytea
             // cast outright with `cannot cast type uuid to bytea`.
-            if matches!(declared, Some(DataType::Uuid))
+            let declared_kind = declared.as_ref().map(|declared| TypeKind::of(declared, schema));
+            if declared_kind == Some(TypeKind::Uuid)
                 && matches!(
                     options.get_uuid_representation(),
                     Some(crate::prelude::UuidRepresentation::Blob)
@@ -1577,8 +1579,8 @@ pub fn reverse_translate_function(
             // reaches through text rather than through a direct cast: measured
             // on a uuid held as text, both answer
             // 35353065383430302D...343030.
-            let castable = match &declared {
-                Some(DataType::Bytea) | None => inner,
+            let castable = match declared_kind {
+                Some(TypeKind::Bytea) | None => inner,
                 Some(_) => {
                     Expr::Cast {
                         expr: Box::new(inner),
@@ -1651,7 +1653,7 @@ pub fn reverse_translate_function(
             })
         }
         FunctionReversal::ToSessionVariable(mapping) => {
-            session_variable::reverse_expression(&mapping, options)
+            session_variable::reverse_expression(&mapping, schema, options)
         }
         FunctionReversal::ToCast(data_type) => {
             let name = session_variable::function_name_lower(&func.name);

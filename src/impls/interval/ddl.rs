@@ -135,7 +135,7 @@ pub(crate) fn companions(
     let interval_columns: Vec<String> = create_table
         .columns
         .iter()
-        .filter(|column| is_interval_data_type(&column.data_type))
+        .filter(|column| is_interval_data_type(&column.data_type, schema))
         .map(|column| column.name.value.clone())
         .collect();
     reject_foreign_keys_over_intervals(create_table, schema, &interval_columns, options)?;
@@ -144,7 +144,7 @@ pub(crate) fn companions(
     }
     let refs = IntervalRefs::of(interval_columns, create_table);
     let mut companions = Vec::new();
-    add_column_key_companions(create_table, &refs, &mut companions, options)?;
+    add_column_key_companions(create_table, &refs, &mut companions, schema, options)?;
     add_table_key_companions(create_table, &refs, &mut companions, options)?;
     validate_constraint_expressions(create_table, &refs)?;
     Ok(companions)
@@ -195,7 +195,8 @@ fn reject_foreign_key(
             // sql-traits refuses a reference to a missing column before this
             // runs, so only the referenced column's type is in question.
             let referenced = foreign.column(&referenced.value, schema, COLUMN_LOOKUP_CASE)?;
-            if referenced.is_some_and(|column| is_interval_data_type(&column.attribute().data_type))
+            if referenced
+                .is_some_and(|column| is_interval_data_type(&column.attribute().data_type, schema))
             {
                 return Err(foreign_key_refusal());
             }
@@ -232,10 +233,11 @@ fn add_column_key_companions(
     table: &CreateTable,
     refs: &IntervalRefs,
     companions: &mut Vec<CompanionIndex>,
+    schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<(), Error> {
     for column in &table.columns {
-        if !is_interval_data_type(&column.data_type) {
+        if !is_interval_data_type(&column.data_type, schema) {
             continue;
         }
         for option in &column.options {

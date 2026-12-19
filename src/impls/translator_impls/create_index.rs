@@ -35,11 +35,12 @@ use crate::{
         },
         shared_helpers::{ColumnReferences, extract_columns_from_expr},
         translator_impls::{
-            data_type::{is_serial_type, is_string_type},
+            data_type::is_string_type,
             nulls_not_distinct::companion_index,
             postgis,
             rls::{generated_key_column, generated_table_column, resolve_trigger_table_name},
         },
+        type_kind::TypeKind,
     },
 };
 
@@ -86,21 +87,23 @@ fn lower_argument(function: &Function) -> Option<&Expr> {
 }
 
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn is_reproducible_fts_document(expr: &Expr) -> bool {
+fn is_reproducible_fts_document(expr: &Expr, schema: &ParserDB) -> bool {
     match expr {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-        Expr::Nested(inner) => is_reproducible_fts_document(inner),
+        Expr::Nested(inner) => is_reproducible_fts_document(inner, schema),
         Expr::Cast { expr, data_type, .. } => {
-            is_string_type(data_type) && is_reproducible_fts_document(expr)
+            is_string_type(data_type, schema) && is_reproducible_fts_document(expr, schema)
         }
         Expr::BinaryOp { left, op: BinaryOperator::StringConcat, right } => {
-            is_reproducible_fts_document(left) && is_reproducible_fts_document(right)
+            is_reproducible_fts_document(left, schema)
+                && is_reproducible_fts_document(right, schema)
         }
         Expr::Value(value) => {
             matches!(&value.value, Value::SingleQuotedString(text) if text.chars().all(char::is_whitespace))
         }
         Expr::Function(function) => {
-            lower_argument(function).is_some_and(is_reproducible_fts_document)
+            lower_argument(function)
+                .is_some_and(|argument| is_reproducible_fts_document(argument, schema))
         }
         _ => false,
     }
@@ -108,7 +111,7 @@ fn is_reproducible_fts_document(expr: &Expr) -> bool {
 
 /// Returns the columns in a `to_tsvector` document that FTS5 can reproduce.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn analyze_fts_expression(expr: &Expr) -> Option<Vec<String>> {
+fn analyze_fts_expression(expr: &Expr, schema: &ParserDB) -> Option<Vec<String>> {
     match expr {
         Expr::Function(function) => {
             if postgres_catalog_function_name(&function.name)
@@ -117,7 +120,7 @@ fn analyze_fts_expression(expr: &Expr) -> Option<Vec<String>> {
                 return None;
             }
             let document = tsvector_document(function)?;
-            if !is_reproducible_fts_document(document) {
+            if !is_reproducible_fts_document(document, schema) {
                 return None;
             }
             match extract_columns_from_expr(document) {
@@ -125,13 +128,13 @@ fn analyze_fts_expression(expr: &Expr) -> Option<Vec<String>> {
                 ColumnReferences::Complete(_) | ColumnReferences::Unknown => None,
             }
         }
-        Expr::Nested(inner) => analyze_fts_expression(inner),
+        Expr::Nested(inner) => analyze_fts_expression(inner, schema),
         _ => None,
     }
 }
 
 /// Analyze a GIN/GiST index and return how to translate it as FTS5.
-pub(crate) fn analyze_fts_index(create_index: &CreateIndex) -> FtsTranslation {
+pub(crate) fn analyze_fts_index(create_index: &CreateIndex, schema: &ParserDB) -> FtsTranslation {
     let table_name = create_index.table_name.clone();
     let index_type = match create_index.using {
         Some(IndexType::GIN) => "GIN",
@@ -143,7 +146,7 @@ pub(crate) fn analyze_fts_index(create_index: &CreateIndex) -> FtsTranslation {
     let mut fts_columns: Vec<String> = Vec::new();
 
     for index_col in &create_index.columns {
-        if let Some(cols) = analyze_fts_expression(&index_col.column.expr) {
+        if let Some(cols) = analyze_fts_expression(&index_col.column.expr, schema) {
             fts_columns.extend(cols);
         } else {
             // If any column is not a to_tsvector expression, we can't translate
@@ -214,7 +217,7 @@ impl<'db> FtsKey<'db> {
                      Declare a primary key."
                 )))
             }
-            [column] if is_rowid_type(&column.attribute().data_type) => {
+            [column] if is_rowid_type(column.data_type(schema), schema) => {
                 Ok(Self::Rowid(column.column_name()))
             }
             _ => {
@@ -366,17 +369,8 @@ impl<'db> FtsKey<'db> {
 
 /// True when every value of `data_type` is an integer, which a single key
 /// column needs to be the FTS5 rowid.
-fn is_rowid_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::SmallInt(_)
-            | DataType::Int(_)
-            | DataType::Integer(_)
-            | DataType::BigInt(_)
-            | DataType::Int2(_)
-            | DataType::Int4(_)
-            | DataType::Int8(_)
-    ) || is_serial_type(data_type)
+fn is_rowid_type(data_type: &DataType, schema: &ParserDB) -> bool {
+    matches!(TypeKind::of(data_type, schema), TypeKind::Integer(_) | TypeKind::Serial(_))
 }
 
 fn plain_name(value: &str) -> ObjectName {
@@ -713,7 +707,7 @@ fn translate_full_text_index(
     options: &crate::options::TranslationContext<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    let (table_name, columns) = match analyze_fts_index(index) {
+    let (table_name, columns) = match analyze_fts_index(index, schema) {
         FtsTranslation::Fts5 { table_name, columns } => (table_name, columns),
         FtsTranslation::Unsupported(reason) => return Err(Error::forward_refusal(reason)),
     };
@@ -882,6 +876,7 @@ mod tests {
 
     #[test]
     fn create_index_helpers_cover_named_wildcard_and_non_tsvector_paths() {
+        let schema = crate::impls::test_fixtures::empty_schema();
         let mut idx =
             parse_create_index("CREATE INDEX idx_docs ON docs USING GIN (to_tsvector(title))");
         let Expr::Function(func) = &mut idx.columns[0].column.expr else {
@@ -907,7 +902,7 @@ mod tests {
         assert_eq!(columns, ColumnReferences::Complete(vec!["title".to_string()]));
 
         let nested = Expr::Nested(Box::new(idx.columns[0].column.expr.clone()));
-        assert!(analyze_fts_expression(&nested).is_none());
+        assert!(analyze_fts_expression(&nested, &schema).is_none());
 
         if let Expr::Function(func) = &mut idx.columns[0].column.expr {
             func.args = FunctionArguments::None;
@@ -925,10 +920,12 @@ mod tests {
                     Ident::new("lower"),
                 )]);
         }
-        assert!(analyze_fts_expression(&idx_non_tsvector.columns[0].column.expr).is_none());
+        assert!(
+            analyze_fts_expression(&idx_non_tsvector.columns[0].column.expr, &schema).is_none()
+        );
 
         let regular = parse_create_index("CREATE INDEX idx_plain ON docs (title)");
-        let analysis = analyze_fts_index(&regular);
+        let analysis = analyze_fts_index(&regular, &schema);
         assert!(matches!(analysis, super::FtsTranslation::Unsupported(_)));
     }
 
@@ -956,6 +953,7 @@ mod tests {
 
     #[test]
     fn analyze_fts_expression_refuses_named_arguments() {
+        let schema = crate::impls::test_fixtures::empty_schema();
         let mut idx =
             parse_create_index("CREATE INDEX idx_docs ON docs USING GIN (to_tsvector(title))");
         let Expr::Function(func) = &mut idx.columns[0].column.expr else {
@@ -981,6 +979,6 @@ mod tests {
             clauses: vec![],
         });
 
-        assert!(analyze_fts_expression(&idx.columns[0].column.expr).is_none());
+        assert!(analyze_fts_expression(&idx.columns[0].column.expr, &schema).is_none());
     }
 }

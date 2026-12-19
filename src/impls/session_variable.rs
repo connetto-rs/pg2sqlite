@@ -22,8 +22,8 @@ use sql_traits::{
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, Ident, InTarget, ObjectName, Query, Select,
-    SelectItem, SetExpr, Subscript, TableAlias, TableFactor, TableWithJoins, TimezoneInfo, Value,
-    ValueWithSpan, WildcardAdditionalOptions,
+    SelectItem, SetExpr, Subscript, TableAlias, TableFactor, TableWithJoins, Value, ValueWithSpan,
+    WildcardAdditionalOptions,
 };
 
 #[cfg(not(feature = "std"))]
@@ -38,6 +38,7 @@ use crate::{
         query_builder::{
             from_relation, make_query, make_simple_select, single_expr_query, table_function_factor,
         },
+        type_kind::TypeKind,
     },
     options::Pg2SqliteOptions,
     traits::SessionVariableMapping,
@@ -292,10 +293,10 @@ impl<'o> Setting<'o> {
     /// What the setting holds read as one value, `cast` being the type the
     /// statement casts it to, refusing a set read other than as its joined
     /// text.
-    fn one_value(self, cast: Option<&DataType>) -> Result<OneValue<'o>, Error> {
+    fn one_value(self, cast: Option<&DataType>, schema: &ParserDB) -> Result<OneValue<'o>, Error> {
         match self.declared.content() {
             SettingContent::Value(value) => {
-                one_value_type(&self.pattern(), value, cast).map(OneValue::Typed)
+                one_value_type(&self.pattern(), value, cast, schema).map(OneValue::Typed)
             }
             SettingContent::Json(fields) => Ok(OneValue::Document(fields)),
         }
@@ -328,13 +329,14 @@ fn one_value_type<'v>(
     pattern: &str,
     value: &'v SettingValue,
     cast: Option<&DataType>,
+    schema: &ParserDB,
 ) -> Result<&'v DataType, Error> {
     let packing = match value {
         SettingValue::Caller(declared)
         | SettingValue::Principal { identity: declared, .. }
         | SettingValue::Scalar(declared) => return Ok(declared),
         SettingValue::Set { packing: SetPacking::Delimited(_), .. }
-            if cast.is_none_or(|cast| same_postgres_type(cast, &JOINED_TEXT)) =>
+            if cast.is_none_or(|cast| same_postgres_type(cast, &JOINED_TEXT, schema)) =>
         {
             return Ok(&JOINED_TEXT);
         }
@@ -503,7 +505,7 @@ pub(crate) fn translate_session_read(
         SessionRead::ServerSetting(name) => return server_setting(name, "").map(string_literal),
     };
     let setting = setting(name, options)?;
-    match setting.one_value(None)? {
+    match setting.one_value(None, schema)? {
         OneValue::Typed(_) => Ok(setting.call()),
         OneValue::Document(fields) => Err(whole_document(setting, fields)),
     }
@@ -520,7 +522,7 @@ pub(crate) fn translate_expr_read(
         return translate_session_read(&read, schema, options).map(Some);
     }
     match json_read(expr) {
-        Some(read) => translate_json_read(&read?, None, options).map(Some),
+        Some(read) => translate_json_read(&read?, None, schema, options).map(Some),
         None => Ok(None),
     }
 }
@@ -530,18 +532,19 @@ pub(crate) fn translate_expr_read(
 pub(crate) fn translate_cast(
     inner: &Expr,
     data_type: &DataType,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     if let Some(read) = json_read(inner) {
-        return translate_json_read(&read?, Some(data_type), options).map(Some);
+        return translate_json_read(&read?, Some(data_type), schema, options).map(Some);
     }
     let Expr::Function(func) = inner else { return Ok(None) };
     let Some(SessionRead::Setting(name)) = session_read_of_function(func) else {
         return Ok(None);
     };
     let setting = setting(&name, options)?;
-    match setting.one_value(Some(data_type))? {
-        OneValue::Typed(declared) if same_postgres_type(declared, data_type) => {
+    match setting.one_value(Some(data_type), schema)? {
+        OneValue::Typed(declared) if same_postgres_type(declared, data_type, schema) => {
             Ok(Some(setting.call()))
         }
         OneValue::Typed(declared) => {
@@ -742,12 +745,13 @@ fn json_operator(document: Expr, op: BinaryOperator, path: &str) -> Expr {
 pub(crate) fn translate_json_read(
     read: &JsonRead,
     cast: Option<&DataType>,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(&read.name, options)?;
     let field = declared_field(setting, &read.path)?;
     let pattern = read.pattern();
-    let declared = one_value_type(&pattern, field.value(), cast)?;
+    let declared = one_value_type(&pattern, field.value(), cast, schema)?;
     if !read.text {
         return Err(Error::forward_refusal(format!(
             "{pattern} answers the field as jsonb, which compares as a document rather than as \
@@ -760,7 +764,7 @@ pub(crate) fn translate_json_read(
         &sqlite_json_path(&pattern, &read.path)?,
     );
     let text = crate::impls::jsonb::extracted_text(json, options, &pattern)?;
-    typed_reading(&pattern, declared, cast, text, options)
+    typed_reading(&pattern, declared, cast, text, schema, options)
 }
 
 /// The stored form of a text the statement reads as `declared`, `cast` being
@@ -770,18 +774,19 @@ fn typed_reading(
     declared: &DataType,
     cast: Option<&DataType>,
     text: Expr,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     match cast {
-        Some(written) if !same_postgres_type(declared, written) => {
+        Some(written) if !same_postgres_type(declared, written, schema) => {
             Err(Error::SessionVariableTypeDisagrees {
                 pattern: pattern.to_string(),
                 declared: declared.to_string(),
                 written: written.to_string(),
             })
         }
-        Some(_) => stored_value(pattern, declared, text, options),
-        None if is_text_type(declared) => Ok(text),
+        Some(_) => stored_value(pattern, declared, text, schema, options),
+        None if is_text_type(declared, schema) => Ok(text),
         None => {
             Err(Error::SessionVariableCastMissing {
                 pattern: pattern.to_string(),
@@ -792,8 +797,8 @@ fn typed_reading(
 }
 
 /// Whether `data_type` is stored as the text that renders it.
-fn is_text_type(data_type: &DataType) -> bool {
-    matches!(canonical(data_type), DataType::Text | DataType::Varchar(_))
+fn is_text_type(data_type: &DataType, schema: &ParserDB) -> bool {
+    matches!(TypeKind::of(data_type, schema), TypeKind::Text | TypeKind::VarChar { .. })
 }
 
 /// How the replica stores a value of `declared` from the canonical
@@ -802,17 +807,18 @@ pub(crate) fn stored_value(
     pattern: &str,
     declared: &DataType,
     text: Expr,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     use crate::impls::translator_impls::uuid::{
         is_blob_uuid_representation, make_uuid_conversion_call,
     };
-    match canonical(declared) {
-        DataType::Uuid if is_blob_uuid_representation(options) => {
+    match TypeKind::of(declared, schema) {
+        TypeKind::Uuid if is_blob_uuid_representation(options) => {
             Ok(make_uuid_conversion_call(text, options))
         }
-        DataType::Text | DataType::Varchar(_) | DataType::Uuid => Ok(text),
-        DataType::SmallInt(_) | DataType::Integer(_) | DataType::BigInt(_) => {
+        TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Uuid => Ok(text),
+        TypeKind::Integer(_) => {
             Ok(Expr::Cast {
                 kind: CastKind::Cast,
                 expr: Box::new(text),
@@ -820,7 +826,7 @@ pub(crate) fn stored_value(
                 format: None,
             })
         }
-        DataType::Boolean => Ok(crate::impls::translator_impls::expr::boolean_from_text(text)),
+        TypeKind::Boolean => Ok(crate::impls::translator_impls::expr::boolean_from_text(text)),
         _ => {
             Err(Error::SessionVariableTypeUnreadable {
                 pattern: pattern.to_string(),
@@ -838,6 +844,7 @@ pub(crate) fn stored_value(
 pub(crate) fn paired_answer(
     mapping: &SessionVariableMapping,
     text: &str,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(&mapping.setting, options)?;
@@ -847,7 +854,7 @@ pub(crate) fn paired_answer(
             SettingValue::Caller(declared)
             | SettingValue::Principal { identity: declared, .. }
             | SettingValue::Scalar(declared),
-        ) => stored_value(&setting.pattern(), declared, text, options),
+        ) => stored_value(&setting.pattern(), declared, text, schema, options),
         SettingContent::Value(SettingValue::Set { .. } | SettingValue::RowSet { .. })
         | SettingContent::Json(_) => Ok(text),
     }
@@ -1115,10 +1122,11 @@ pub(crate) fn json_set_membership(
     translated_left: impl FnOnce() -> Result<Expr, Error>,
     query: &Query,
     negated: bool,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     let Some(SetSubquery { document, cast }) = set_subquery(query) else {
-        return json_rows_membership(translated_left, query, negated, options);
+        return json_rows_membership(translated_left, query, negated, schema, options);
     };
     let Some(set) = json_set(document, options) else { return Ok(None) };
     let JsonSet { array, element, pattern } = set?;
@@ -1127,6 +1135,7 @@ pub(crate) fn json_set_membership(
         element,
         cast,
         Expr::Identifier(Ident::new("value")),
+        schema,
         options,
     )?;
     let each = table_function_factor("json_each", vec![array], None, false);
@@ -1146,12 +1155,13 @@ fn json_rows_membership(
     translated_left: impl FnOnce() -> Result<Expr, Error>,
     query: &Query,
     negated: bool,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     let Some(rows) = rows_subquery(query) else { return Ok(None) };
     let Some((root, steps)) = document_spine(rows.document) else { return Ok(None) };
     let projected = rows.projected.iter().map(|&position| (position, None));
-    let rows = json_rows(&root, &steps, &rows.definitions, projected, options)?;
+    let rows = json_rows(&root, &steps, &rows.definitions, projected, schema, options)?;
     Ok(Some(Expr::In {
         expr: Box::new(translated_left()?),
         target: InTarget::Subquery(Box::new(rows)),
@@ -1172,6 +1182,7 @@ fn json_rows_membership(
 pub(crate) fn json_rows_relation(
     arguments: &[FunctionArg],
     alias: Option<&TableAlias>,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Option<Result<Query, Error>> {
     let (root, steps) = document_spine(sole_argument(arguments)?)?;
@@ -1195,6 +1206,7 @@ pub(crate) fn json_rows_relation(
         &steps,
         &definitions,
         projected.map(|(at, name)| (at, Some(name))),
+        schema,
         options,
     ))
 }
@@ -1214,6 +1226,7 @@ fn json_rows<'n>(
     steps: &[Step<'_>],
     definitions: &[(String, &DataType)],
     projected: impl IntoIterator<Item = (usize, Option<&'n Ident>)>,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Query, Error> {
     let (value, array, pattern) = json_document(root, steps, options)?;
@@ -1231,7 +1244,7 @@ fn json_rows<'n>(
                     .join(", "),
             }
         })?;
-        if !same_postgres_type(&field.data_type, written) {
+        if !same_postgres_type(&field.data_type, written, schema) {
             return Err(Error::SessionVariableTypeDisagrees {
                 pattern: field_pattern(key),
                 declared: field.data_type.to_string(),
@@ -1248,7 +1261,7 @@ fn json_rows<'n>(
                 BinaryOperator::LongArrow,
                 &sqlite_json_path(&pattern, core::slice::from_ref(key))?,
             );
-            let value = stored_value(&field_pattern(key), data_type, text, options)?;
+            let value = stored_value(&field_pattern(key), data_type, text, schema, options)?;
             Ok(match name {
                 Some(alias) => SelectItem::ExprWithAlias { expr: value, alias: alias.clone() },
                 None => SelectItem::UnnamedExpr(value),
@@ -1286,6 +1299,10 @@ fn json_rows<'n>(
 ///
 /// A set of text split on one character keeps the `instr()` search, and
 /// anything else splits the setting into rows with [`split_membership`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The membership test needs its operand, the setting split and the schema typing it."
+)]
 pub(crate) fn delimited_set_membership(
     translated_left: Expr,
     name: &str,
@@ -1293,6 +1310,7 @@ pub(crate) fn delimited_set_membership(
     empty_is_null: bool,
     cast: Option<&DataType>,
     negated: bool,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(name, options)?;
@@ -1304,10 +1322,10 @@ pub(crate) fn delimited_set_membership(
     } else {
         setting.call()
     };
-    if is_text_type(element)
+    if is_text_type(element, schema)
         && let Some(delimiter) = crate::impls::idioms::single_character(written)
     {
-        typed_reading(&elements, element, cast, setting.call(), options)?;
+        typed_reading(&elements, element, cast, setting.call(), schema, options)?;
         return Ok(crate::impls::idioms::delimited_membership(
             translated_left,
             text,
@@ -1320,6 +1338,7 @@ pub(crate) fn delimited_set_membership(
         element,
         cast,
         Expr::Identifier(sqlparser::ast::Ident::new(SPLIT_ELEMENT)),
+        schema,
         options,
     )?;
     Ok(split_membership(translated_left, text, written, value, negated))
@@ -1341,6 +1360,7 @@ pub(crate) fn delimited_set_rows(
     written: &str,
     cast: Option<&DataType>,
     column: Ident,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Query, Error> {
     let setting = setting(name, options)?;
@@ -1350,6 +1370,7 @@ pub(crate) fn delimited_set_rows(
         element,
         cast,
         Expr::Identifier(Ident::new(SPLIT_ELEMENT)),
+        schema,
         options,
     )?;
     Ok(split_rows(
@@ -1487,6 +1508,7 @@ pub(crate) fn reverse_pattern(setting: Setting<'_>) -> Expr {
 /// set joined by a delimiter reads, or to `jsonb` for a document.
 pub(crate) fn reverse_expression(
     mapping: &SessionVariableMapping,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(&mapping.setting, options)?;
@@ -1498,8 +1520,10 @@ pub(crate) fn reverse_expression(
             kind: CastKind::DoubleColon,
         }
     };
-    Ok(match setting.one_value(None)? {
-        OneValue::Typed(DataType::Text) => reverse_pattern(setting),
+    Ok(match setting.one_value(None, schema)? {
+        OneValue::Typed(declared) if TypeKind::of(declared, schema) == TypeKind::Text => {
+            reverse_pattern(setting)
+        }
         OneValue::Typed(declared) => cast(declared.clone()),
         OneValue::Document(_) => cast(DataType::JSONB),
     })
@@ -1510,11 +1534,12 @@ pub(crate) fn reverse_expression(
 pub(crate) fn reverse_delimited_set(
     mapping: &SessionVariableMapping,
     written: char,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(&mapping.setting, options)?;
     let element = setting.delimited_set(&written.to_string())?;
-    if is_text_type(element) {
+    if is_text_type(element, schema) {
         Ok(reverse_pattern(setting))
     } else {
         Err(Error::SessionVariableCastMissing {
@@ -1557,8 +1582,14 @@ pub(crate) fn call_has_no_arguments(args: &FunctionArguments) -> bool {
 /// is what lets a statement keep its own spelling while the deployment
 /// declares another.
 #[must_use]
-pub(crate) fn same_postgres_type(left: &DataType, right: &DataType) -> bool {
-    canonical(left) == canonical(right)
+pub(crate) fn same_postgres_type(left: &DataType, right: &DataType, schema: &ParserDB) -> bool {
+    match (TypeKind::of(left, schema), TypeKind::of(right, schema)) {
+        (TypeKind::Array(Some(left)), TypeKind::Array(Some(right))) => {
+            same_postgres_type(left, right, schema)
+        }
+        (TypeKind::Named(left), TypeKind::Named(right)) => left.eq_ignore_ascii_case(&right),
+        (left, right) => left == right,
+    }
 }
 
 /// `expr` without the parentheses and plain casts to `text` over it, which
@@ -1579,67 +1610,10 @@ pub(crate) fn setting_operand(expr: &Expr) -> &Expr {
     }
 }
 
-/// One representative per set of PostgreSQL aliases, parameters kept.
-fn canonical(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::Int(width) | DataType::Integer(width) | DataType::Int4(width) => {
-            DataType::Integer(*width)
-        }
-        DataType::SmallInt(width) | DataType::Int2(width) => DataType::SmallInt(*width),
-        DataType::BigInt(width) | DataType::Int8(width) => DataType::BigInt(*width),
-        DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
-            DataType::Numeric(*info)
-        }
-        DataType::Real | DataType::Float4 => DataType::Real,
-        DataType::DoublePrecision | DataType::Float8 => DataType::DoublePrecision,
-        DataType::Varchar(length) | DataType::CharacterVarying(length) => {
-            DataType::Varchar(*length)
-        }
-        DataType::Char(length) | DataType::Character(length) => DataType::Char(*length),
-        DataType::Bool | DataType::Boolean => DataType::Boolean,
-        DataType::VarBit(length) | DataType::BitVarying(length) => DataType::BitVarying(*length),
-        DataType::Timestamp(precision, TimezoneInfo::Tz) => {
-            DataType::Timestamp(*precision, TimezoneInfo::WithTimeZone)
-        }
-        DataType::Time(precision, TimezoneInfo::Tz) => {
-            DataType::Time(*precision, TimezoneInfo::WithTimeZone)
-        }
-        DataType::Array(sqlparser::ast::ArrayElemTypeDef::SquareBracket(element, size)) => {
-            DataType::Array(sqlparser::ast::ArrayElemTypeDef::SquareBracket(
-                Box::new(canonical(element)),
-                *size,
-            ))
-        }
-        DataType::Custom(name, modifiers) => {
-            DataType::Custom(
-                ObjectName(
-                    name.0
-                        .iter()
-                        .map(|part| {
-                            part.as_ident().map_or_else(
-                                || part.clone(),
-                                |ident| {
-                                    sqlparser::ast::ObjectNamePart::Identifier(
-                                        sqlparser::ast::Ident {
-                                            value: ident.value.to_ascii_lowercase(),
-                                            ..ident.clone()
-                                        },
-                                    )
-                                },
-                            )
-                        })
-                        .collect(),
-                ),
-                modifiers.clone(),
-            )
-        }
-        other => other.clone(),
-    }
-}
-
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+    use crate::impls::test_fixtures::empty_schema;
 
     fn parse_type(spelling: &str) -> DataType {
         sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
@@ -1665,7 +1639,7 @@ mod tests {
             ("CITEXT", "citext"),
         ] {
             assert!(
-                same_postgres_type(&parse_type(left), &parse_type(right)),
+                same_postgres_type(&parse_type(left), &parse_type(right), &empty_schema()),
                 "{left} and {right} are one PostgreSQL type"
             );
         }
@@ -1682,7 +1656,7 @@ mod tests {
             ("citext", "text"),
         ] {
             assert!(
-                !same_postgres_type(&parse_type(left), &parse_type(right)),
+                !same_postgres_type(&parse_type(left), &parse_type(right), &empty_schema()),
                 "{left} and {right} are different PostgreSQL types"
             );
         }

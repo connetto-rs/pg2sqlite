@@ -492,7 +492,7 @@ impl<'s> Inliner<'s, '_> {
         }
         let returned = returned_type(name, helper)?;
         check_volatility(name, helper)?;
-        let mut arguments = Arguments::of(call, helper)?;
+        let mut arguments = Arguments::of(call, helper, self.schema)?;
         self.expand_arguments(&mut arguments, caller)?;
         let mut body = match body_shape(name, helper, self.schema)? {
             BodyShape::Expression(body) => body.into_owned(),
@@ -529,7 +529,7 @@ impl<'s> Inliner<'s, '_> {
         let query = (helper.security_mode() == FunctionSecurity::Definer)
             .then(|| Box::new(select_of(body.clone())));
         body = arguments.null_on_null(helper, body, Bound::reference);
-        body = cast_to(body, returned);
+        body = cast_to(body, returned, self.schema);
         let parameters = Parameters::of_expression(&body, helper, self.schema, arguments.len())?;
         arguments.bind(name, &mut body, &parameters, self.options)?;
 
@@ -654,7 +654,9 @@ impl<'s> Inliner<'s, '_> {
         })?;
         let Some(outputs) = returned
             .iter()
-            .map(|value| output_type(validator, value.name()).map(|declared| (value, declared)))
+            .map(|value| {
+                output_type(validator, self.schema, value.name()).map(|declared| (value, declared))
+            })
             .collect::<Option<Vec<_>>>()
         else {
             return Ok(None);
@@ -664,6 +666,7 @@ impl<'s> Inliner<'s, '_> {
             row_name,
             outputs: &outputs,
             selected: vec![false; outputs.len()],
+            schema: self.schema,
         };
         match walk_mut(&mut body, &mut substitution) {
             ControlFlow::Continue(()) => {}
@@ -705,7 +708,7 @@ impl<'s> Inliner<'s, '_> {
             check_privileges(name, helper, role, self.schema)?;
         }
         check_volatility(name, helper)?;
-        let mut arguments = Arguments::of_list(name, arguments, helper)?;
+        let mut arguments = Arguments::of_list(name, arguments, helper, self.schema)?;
         self.expand_arguments(&mut arguments, caller)?;
         let query = body_query(name, helper, self.schema)?;
         self.rows(name, helper, caller, &arguments, query, Answer::Rows(columns))
@@ -868,7 +871,7 @@ impl<'s> Inliner<'s, '_> {
         let answered = match answer {
             Answer::Value(returned) => {
                 let projection = arguments.null_on_null(helper, Expr::Subquery(query), reference);
-                Answered::Value(cast_to(projection, returned))
+                Answered::Value(cast_to(projection, returned, self.schema))
             }
             Answer::Rows(columns) => {
                 if !arguments.bound.is_empty() {
@@ -1138,13 +1141,20 @@ fn selects_one_row(select: &Select) -> bool {
 
 /// The declared type of the output parameter of `function` PostgreSQL
 /// stores as `stored`.
-fn output_type<'f>(function: &'f CreateFunction, stored: &str) -> Option<&'f DataType> {
-    function.args.iter().flatten().find_map(|argument| {
-        let output = matches!(argument.mode, Some(ArgMode::Out | ArgMode::InOut));
-        let written = argument.name.as_ref()?;
-        (output && identifiers_match(stored, true, &written.value, written.quote_style.is_some()))
-            .then_some(&argument.data_type)
-    })
+fn output_type<'f>(
+    function: &'f CreateFunction,
+    schema: &'f ParserDB,
+    stored: &str,
+) -> Option<&'f DataType> {
+    function
+        .argument_modes()
+        .zip(function.argument_names(schema).zip(function.argument_types(schema)))
+        .find_map(|(mode, (written, data_type))| {
+            let written = written?;
+            (matches!(mode, ArgMode::Out | ArgMode::InOut)
+                && identifiers_match(stored, true, written.name(), written.name_is_quoted()))
+            .then_some(data_type)
+        })
 }
 
 /// Replaces each column of the row a call hands its `FROM`, bare or
@@ -1157,6 +1167,7 @@ struct OutputSubstitution<'o> {
     row_name: &'o Ident,
     outputs: &'o [(&'o ReturnedValue, &'o DataType)],
     selected: Vec<bool>,
+    schema: &'o ParserDB,
 }
 
 impl VisitorMut for OutputSubstitution<'_> {
@@ -1194,7 +1205,7 @@ impl VisitorMut for OutputSubstitution<'_> {
             }
         };
         self.selected[position] = true;
-        *expr = cast_to(held, declared);
+        *expr = cast_to(held, declared, self.schema);
         ControlFlow::Continue(())
     }
 }
@@ -2509,13 +2520,13 @@ fn declared_kind(call: &Function, schema: &ParserDB) -> Result<Option<FunctionKi
 
 /// `body` as the declared return type, as PostgreSQL coerces what a SQL
 /// function selects.
-fn cast_to(body: Expr, returned: &DataType) -> Expr {
+fn cast_to(body: Expr, returned: &DataType, schema: &ParserDB) -> Expr {
     let mut written = body;
     while let Expr::Nested(inner) = written {
         written = *inner;
     }
     let keeps = plain_cast_type(&written)
-        .is_some_and(|data_type| session_variable::same_postgres_type(data_type, returned));
+        .is_some_and(|data_type| session_variable::same_postgres_type(data_type, returned, schema));
     match written {
         Expr::Cast { expr, data_type, .. } if keeps => {
             Expr::Cast { kind: CastKind::Cast, expr, data_type, format: None }
@@ -2619,10 +2630,19 @@ fn check_session_reads<'f, N: Walk>(
     Ok(())
 }
 
+/// The identifier a parameter declared as `name` is referenced by.
+fn identifier(name: &TargetName<'_>) -> Ident {
+    if name.name_is_quoted() {
+        Ident::with_quote('"', name.name())
+    } else {
+        Ident::new(name.name())
+    }
+}
+
 /// One parameter of a call, with the argument bound to it.
 struct Bound<'f> {
     /// The parameter's declared name, `None` for one only `$n` reaches.
-    name: Option<&'f Ident>,
+    name: Option<Ident>,
     /// The parameter's declared type.
     data_type: &'f DataType,
     /// The argument as written, or the declared default.
@@ -2635,7 +2655,7 @@ impl Bound<'_> {
     /// The reference a body reading no relation makes to the parameter at
     /// `position`, its name or `$n`.
     fn reference(position: usize, bound: &Self) -> Expr {
-        match bound.name {
+        match &bound.name {
             Some(name) => Expr::Identifier(name.clone()),
             None => Expr::Value(Value::Placeholder(format!("${}", position + 1)).into()),
         }
@@ -2689,12 +2709,16 @@ impl<'f> Arguments<'f> {
     ///
     /// Refuses named arguments, a parameter other than `IN`, and an argument
     /// count the declaration does not take.
-    pub(crate) fn of(call: &Function, helper: &'f CreateFunction) -> Result<Self, Error> {
+    pub(crate) fn of(
+        call: &Function,
+        helper: &'f CreateFunction,
+        schema: &'f ParserDB,
+    ) -> Result<Self, Error> {
         match &call.args {
             FunctionArguments::List(list)
                 if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
             {
-                Self::of_list(&call.name, &list.args, helper)
+                Self::of_list(&call.name, &list.args, helper, schema)
             }
             other => Err(positional_only(&call.name, other)),
         }
@@ -2710,6 +2734,7 @@ impl<'f> Arguments<'f> {
         name: &ObjectName,
         list: &[FunctionArg],
         helper: &'f CreateFunction,
+        schema: &'f ParserDB,
     ) -> Result<Self, Error> {
         let written: Vec<&Expr> = list
             .iter()
@@ -2720,36 +2745,40 @@ impl<'f> Arguments<'f> {
                 }
             })
             .collect::<Result<_, _>>()?;
-        let parameters = helper.args.as_deref().unwrap_or_default();
-        if let Some(parameter) =
-            parameters.iter().find(|parameter| !matches!(parameter.mode, None | Some(ArgMode::In)))
+        if let Some((mode, (parameter, data_type))) = helper
+            .argument_modes()
+            .zip(helper.argument_names(schema).zip(helper.argument_types(schema)))
+            .find(|(mode, _)| *mode != ArgMode::In)
         {
+            let parameter = parameter.map(|parameter| format!(" {}", identifier(&parameter)));
             return Err(refusal(
                 name,
                 &format!(
-                    "declares the parameter {parameter}, and only IN parameters bind to a call's \
-                     arguments"
+                    "declares the parameter {mode}{} {data_type}, and only IN parameters bind to \
+                     a call's arguments",
+                    parameter.unwrap_or_default()
                 ),
             ));
         }
-        if written.len() > parameters.len() {
+        if written.len() > helper.argument_types(schema).count() {
             return Err(refusal(name, "is passed more arguments than it declares"));
         }
-        let bound = parameters
-            .iter()
+        let bound = helper
+            .argument_names(schema)
+            .zip(helper.argument_types(schema))
+            .zip(helper.argument_defaults())
             .enumerate()
-            .map(|(position, parameter)| {
+            .map(|(position, ((parameter, data_type), default))| {
                 let written = match written.get(position) {
                     Some(argument) => (*argument).clone(),
                     None => {
-                        parameter.default_expr.clone().ok_or_else(|| {
+                        default.cloned().ok_or_else(|| {
                             refusal(name, "is passed fewer arguments than it declares")
                         })?
                     }
                 };
-                let data_type = &parameter.data_type;
                 let value = parameter_value(&written, data_type);
-                Ok(Bound { name: parameter.name.as_ref(), data_type, written, value })
+                Ok(Bound { name: parameter.as_ref().map(identifier), data_type, written, value })
             })
             .collect::<Result<_, Error>>()?;
         Ok(Self { bound })
@@ -2780,7 +2809,7 @@ impl<'f> Arguments<'f> {
     /// Each parameter's name and type with its written argument.
     pub(crate) fn into_parameters(
         self,
-    ) -> impl Iterator<Item = (Option<&'f Ident>, &'f DataType, Expr)> {
+    ) -> impl Iterator<Item = (Option<Ident>, &'f DataType, Expr)> {
         self.bound.into_iter().map(|bound| (bound.name, bound.data_type, bound.written))
     }
 
