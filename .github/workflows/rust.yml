@@ -69,9 +69,7 @@ jobs:
           tool: cargo-llvm-cov
 
       - name: Run tests under coverage
-        run: |
-          command -v /usr/bin/time || sudo apt-get install -y time
-          /usr/bin/time -v cargo llvm-cov --release --all-features --workspace --lcov --output-path lcov.info
+        run: cargo llvm-cov --release --all-features --workspace --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
