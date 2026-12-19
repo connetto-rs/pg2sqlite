@@ -784,6 +784,39 @@ fn a_late_enable_keeps_the_index_and_trigger_on_the_table() {
     }
 }
 
+/// Two triggers sharing `notes`'s `AFTER INSERT` both run once each after a
+/// late enable moves the table to its secured shape.
+#[test]
+fn a_late_enable_keeps_two_triggers_sharing_an_event() {
+    let stamped = "
+CREATE FUNCTION stamp_note() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO audit VALUES (NEW.id * 10);
+  RETURN NEW;
+END $$;
+CREATE TRIGGER notes_stamp AFTER INSERT ON notes FOR EACH ROW EXECUTE FUNCTION stamp_note();
+";
+    let (mut late, late_exempt) = loaded(&format!("{HEAD}{ATTACHED}{stamped}{BOUNDARY}{SECURED}"));
+    let (mut early, early_exempt) =
+        loaded(&format!("{HEAD}{ATTACHED}{stamped}{SECURED}{BOUNDARY}"));
+    assert_same_objects(&mut late, &mut early);
+    for (connection, exempt) in [(&mut late, &late_exempt), (&mut early, &early_exempt)] {
+        exempt.store(false, Ordering::Relaxed);
+        diesel::insert_into(notes::table)
+            .values((notes::id.eq(4), notes::owner.eq("app")))
+            .execute(connection)
+            .expect("insert a note of the role's own");
+        assert_eq!(
+            audit::table
+                .select(audit::note)
+                .order(audit::note)
+                .load::<i32>(connection)
+                .expect("read audit"),
+            [4, 40]
+        );
+    }
+}
+
 #[test]
 fn a_migration_enabling_row_security_secures_the_table() {
     assert_same_replica(migrated(HEAD, SECURED), loaded(&format!("{HEAD}{SECURED}")));

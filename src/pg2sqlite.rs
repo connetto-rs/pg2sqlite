@@ -1446,11 +1446,14 @@ fn reshape_followed<'a, 's: 'a>(
                 if followed_names.contains(&folded(&trigger.name)))
         });
     }
+    // The slots follow every drop before any create, as the drops run first.
     let mut before_changes = Vec::new();
-    for reemission in reemissions {
+    for reemission in &reemissions {
         let mut dropped = trackers.translate(&reemission.drop, before, &mut *emit)?;
         trackers.follow(&reemission.drop, &mut dropped, before, &reemission.created)?;
         before_changes.append(&mut dropped);
+    }
+    for reemission in reemissions {
         for warning in reemission.warnings {
             emit(warning);
         }
