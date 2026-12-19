@@ -13,7 +13,7 @@ name = "pg2sqlite-web-playground"
 path = "src/main.rs"
 
 [dependencies]
-# `default-features = false` drops git2/tempfile/std::fs, letting the crate build for wasm32.
+# `default-features = false` drops `std::fs`, letting the crate build for wasm32.
 # `diesel` registers the replica functions on the in-page connection.
 pg2sqlite = { path = "../..", default-features = false, features = ["diesel"] }
 

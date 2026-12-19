@@ -378,7 +378,6 @@ mod test_transaction_blocks;
 mod test_transaction_control;
 mod test_translate_as_roles;
 mod test_translation_warnings;
-mod test_translator;
 mod test_translator_branch_coverage;
 mod test_translator_stack_depth;
 mod test_trigger_assignment_evaluation;

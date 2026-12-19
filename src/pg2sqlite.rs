@@ -4,8 +4,6 @@ use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc, sync::Arc};
 #[cfg(feature = "std")]
 use std::path::PathBuf;
 
-#[cfg(feature = "git")]
-use git2::Repository;
 use sql_traits::{
     structs::{AccessResolution, Deployment, ParseOptions, ParserDB, ParserDBIngestor},
     utils::walk::walk_relations,
@@ -21,8 +19,6 @@ use sqlparser::{
     parser::{Parser, ParserError},
     tokenizer::{Location, Token},
 };
-#[cfg(feature = "git")]
-use tempfile::TempDir;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -2004,22 +2000,6 @@ impl Pg2Sqlite {
             }
         }
         Ok(())
-    }
-
-    /// Clones the git repository at `url` and loads its migrations.
-    ///
-    /// Only available with the `git` feature.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the repository cannot be cloned or migrations cannot
-    /// be read.
-    #[cfg(feature = "git")]
-    pub fn from_git(url: &str) -> Result<Self, crate::errors::Error> {
-        let temp_dir = TempDir::new()?;
-        Repository::clone(url, temp_dir.path())
-            .map_err(|e| crate::errors::Error::GitError(e.to_string()))?;
-        Self::ups(temp_dir.path())
     }
 
     /// The schemas the batch builds under `options` from `initial_schema`,

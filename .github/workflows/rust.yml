@@ -220,12 +220,6 @@ jobs:
           cargo check --lib --features arbitrary
           cargo check --lib --features parity
 
-      - name: Check std leaves out libgit2
-        shell: bash
-        run: |
-          cargo tree --no-default-features --features std -e normal --prefix none --format '{p}' > std-deps.txt
-          ! grep -E '^(git2|libgit2-sys) ' std-deps.txt
-
   coverage:
     name: Code Coverage
     runs-on: ubuntu-26.04
