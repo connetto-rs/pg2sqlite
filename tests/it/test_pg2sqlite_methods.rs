@@ -34,6 +34,14 @@ fn statements_keep_their_source_text() {
         ]
     );
     assert!(retained[1].0.ends_with("END;\n$$"));
+    for statement in translator.source_statements() {
+        let reparsed = sqlparser::parser::Parser::parse_sql(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            statement.text(),
+        )
+        .unwrap();
+        assert_eq!(reparsed.iter().collect::<Vec<_>>(), [statement.statement()]);
+    }
 }
 
 #[test]
