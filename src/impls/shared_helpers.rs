@@ -55,6 +55,7 @@ use crate::{
                 vector_columns_of_table,
             },
         },
+        type_kind::TypeKind,
     },
     prelude::Pg2SqliteOptions,
 };
@@ -1350,16 +1351,8 @@ pub(crate) fn is_integral_expression(
         }
         Expr::Cast { data_type, .. } => {
             Ok(matches!(
-                data_type,
-                DataType::Integer(_)
-                    | DataType::Int(_)
-                    | DataType::SmallInt(_)
-                    | DataType::BigInt(_)
-                    | DataType::Int2(_)
-                    | DataType::Int4(_)
-                    | DataType::Int8(_)
-                    | DataType::TinyInt(_)
-                    | DataType::Int64
+                TypeKind::of(data_type, schema),
+                TypeKind::Integer(_) | TypeKind::ForeignInteger
             ))
         }
         _ => {
@@ -1634,10 +1627,9 @@ pub(crate) fn scale_decimal_literal(expr: &Expr, scale: u32) -> Result<Option<Ex
 
 /// The minor-unit scale of a declared type, or `None` when it is not a
 /// `NUMERIC` that carries one.
-pub(crate) fn minor_unit_scale(data_type: &DataType) -> Option<u32> {
-    let info = crate::impls::translator_impls::data_type::exact_numeric_info(data_type)?;
+pub(crate) fn minor_unit_scale(data_type: &DataType, schema: &ParserDB) -> Option<u32> {
     let (_, scale) =
-        crate::impls::translator_impls::data_type::numeric_precision_and_scale(info).ok()?;
+        crate::impls::translator_impls::data_type::scaled_numeric(data_type, schema)?.ok()?;
     (scale > 0).then_some(scale)
 }
 
@@ -1653,7 +1645,7 @@ pub(crate) fn numeric_minor_unit_scales_of_table(
     let Ok(columns) = table.columns(schema) else { return Vec::new() };
     columns
         .filter_map(|column| {
-            minor_unit_scale(&column.attribute().data_type)
+            minor_unit_scale(column.data_type(schema), schema)
                 .map(|scale| (column.column_name().to_string(), scale))
         })
         .collect()
@@ -1694,7 +1686,9 @@ impl ColumnRewrites {
                     .columns(schema)
                     .into_iter()
                     .flatten()
-                    .filter(|col| matches!(col.attribute().data_type, DataType::Array(_)))
+                    .filter(|col| {
+                        matches!(TypeKind::of(col.data_type(schema), schema), TypeKind::Array(_))
+                    })
                     .map(|col| col.column_name().to_string())
                     .collect()
             } else {
@@ -1704,8 +1698,8 @@ impl ColumnRewrites {
             .columns(schema)
             .into_iter()
             .flatten()
-            .filter(|col| literal_checks_apply(&col.attribute().data_type))
-            .map(|col| (col.column_name().to_string(), col.attribute().data_type.clone()))
+            .filter(|col| literal_checks_apply(col.data_type(schema), schema))
+            .map(|col| (col.column_name().to_string(), col.data_type(schema).clone()))
             .collect();
         Self {
             vector_cols: vector_columns_of_table(table, schema).unwrap_or_default(),
@@ -1721,15 +1715,15 @@ impl ColumnRewrites {
                 .columns(schema)
                 .into_iter()
                 .flatten()
-                .filter(|col| reads_typed_text(&col.attribute().data_type))
-                .map(|col| (col.column_name().to_string(), col.attribute().data_type.clone()))
+                .filter(|col| reads_typed_text(col.data_type(schema), schema))
+                .map(|col| (col.column_name().to_string(), col.data_type(schema).clone()))
                 .collect(),
             number_cols: table
                 .columns(schema)
                 .into_iter()
                 .flatten()
-                .filter(|col| number_target(&col.attribute().data_type).is_some())
-                .map(|col| (col.column_name().to_string(), col.attribute().data_type.clone()))
+                .filter(|col| number_target(col.data_type(schema), schema).is_some())
+                .map(|col| (col.column_name().to_string(), col.data_type(schema).clone()))
                 .collect(),
         }
     }
@@ -1807,7 +1801,7 @@ impl ColumnRewrites {
         } else {
             if let Some((_, data_type)) =
                 self.typed_text_cols.iter().find(|(name, _)| name.eq_ignore_ascii_case(column))
-                && let Some(literal) = typed_text_literal(data_type, &value)?
+                && let Some(literal) = typed_text_literal(data_type, schema, &value)?
             {
                 value = literal;
             }
@@ -1868,13 +1862,18 @@ impl ColumnRewrites {
 
     /// Refuses `value` written into `column` where PostgreSQL refuses it,
     /// which is decided on the value as written, before translation.
-    pub(crate) fn reject_untyped_array(&self, column: &str, value: &Expr) -> Result<(), Error> {
+    pub(crate) fn reject_untyped_array(
+        &self,
+        column: &str,
+        value: &Expr,
+        schema: &ParserDB,
+    ) -> Result<(), Error> {
         let Some((name, data_type)) =
             self.literal_checked_cols.iter().find(|(name, _)| name.eq_ignore_ascii_case(column))
         else {
             return Ok(());
         };
-        untyped_array_refusal(name, data_type, value).map_or(Ok(()), Err)
+        untyped_array_refusal(name, data_type, value, schema).map_or(Ok(()), Err)
     }
 
     /// [`Self::reject_untyped_array`] for every column an assignment writes,
@@ -1884,10 +1883,11 @@ impl ColumnRewrites {
         &self,
         target: &AssignmentTarget,
         value: &Expr,
+        schema: &ParserDB,
     ) -> Result<(), Error> {
         let reject = |name: &ObjectName, value: &Expr| {
             last_ident(name)
-                .map_or(Ok(()), |column| self.reject_untyped_array(&column.value, value))
+                .map_or(Ok(()), |column| self.reject_untyped_array(&column.value, value, schema))
         };
         let names = match target {
             AssignmentTarget::ColumnName(name) => return reject(name, value),
@@ -1948,10 +1948,10 @@ impl ColumnRewrites {
         else {
             return Ok(None);
         };
-        if matches!(data_type, DataType::JSONB) {
+        if TypeKind::of(data_type, schema) == TypeKind::Jsonb {
             return Ok(crate::impls::jsonb::assignment_cast(value, schema, context));
         }
-        temporal_precision_replay_refusal(value, data_type, context)?;
+        temporal_precision_replay_refusal(value, data_type, schema, context)?;
         Ok(temporal_assignment_cast(value, data_type, schema, context))
     }
 
@@ -1975,7 +1975,7 @@ impl ColumnRewrites {
             return None;
         }
         let held = scale_of(value, schema, context);
-        let converts = match number_target(data_type)? {
+        let converts = match number_target(data_type, schema)? {
             NumberTarget::Scaled(scale) => {
                 held.map_or_else(
                     || {
@@ -2008,32 +2008,21 @@ enum NumberTarget {
 
 /// How a column of `data_type` holds an assigned number, or `None` for a type
 /// no number is assigned to by a cast that changes the replica's value.
-fn number_target(data_type: &DataType) -> Option<NumberTarget> {
-    if let Some(info) = crate::impls::translator_impls::data_type::exact_numeric_info(data_type) {
-        let (_, scale) =
-            crate::impls::translator_impls::data_type::numeric_precision_and_scale(info).ok()?;
-        return Some(NumberTarget::Scaled(scale));
+fn number_target(data_type: &DataType, schema: &ParserDB) -> Option<NumberTarget> {
+    match TypeKind::of(data_type, schema) {
+        TypeKind::Numeric { precision, scale } => {
+            let (_, scale) =
+                crate::impls::translator_impls::data_type::numeric_precision_and_scale(
+                    precision, scale,
+                )
+                .ok()?;
+            Some(NumberTarget::Scaled(scale))
+        }
+        TypeKind::Integer(_) | TypeKind::Float(_) | TypeKind::Text | TypeKind::VarChar { .. } => {
+            Some(NumberTarget::Unscaled)
+        }
+        _ => None,
     }
-    let unscaled = matches!(
-        data_type,
-        DataType::Int(_)
-            | DataType::Integer(_)
-            | DataType::SmallInt(_)
-            | DataType::BigInt(_)
-            | DataType::Int2(_)
-            | DataType::Int4(_)
-            | DataType::Int8(_)
-            | DataType::Real
-            | DataType::Float(_)
-            | DataType::Double(_)
-            | DataType::DoublePrecision
-            | DataType::Float4
-            | DataType::Float8
-            | DataType::Text
-            | DataType::Varchar(_)
-            | DataType::CharacterVarying(_)
-    );
-    unscaled.then_some(NumberTarget::Unscaled)
 }
 
 /// True when `expr` is a number literal, signed or not.
@@ -2052,9 +2041,12 @@ fn is_number_literal(expr: &Expr) -> bool {
 pub(crate) fn temporal_precision_replay_refusal(
     value: &Expr,
     data_type: &DataType,
+    schema: &ParserDB,
     context: &crate::options::TranslationContext<'_>,
 ) -> Result<(), Error> {
-    let Some(kind) = crate::impls::temporal_literals::temporal_literal_kind(data_type) else {
+    let Some(kind) =
+        crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(data_type, schema))
+    else {
         return Ok(());
     };
     if kind.rounding_precision().is_none() {
@@ -2085,7 +2077,8 @@ pub(crate) fn temporal_assignment_cast(
     context: &crate::options::TranslationContext<'_>,
 ) -> Option<Expr> {
     use crate::impls::{temporal_literals::TemporalLiteralKind, timezone::TimestampAwareness};
-    let kind = crate::impls::temporal_literals::temporal_literal_kind(data_type)?;
+    let kind =
+        crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(data_type, schema))?;
     // A value whose zone cannot be read keeps the column's own conversion.
     let awareness =
         crate::impls::timezone::timestamp_awareness(value, schema, context).ok().flatten()?;
@@ -2139,8 +2132,9 @@ pub(crate) fn convert_value_for_column_type(
     options: &Pg2SqliteOptions,
     site: Option<ZoneSite<'_, '_>>,
 ) -> Result<Expr, Error> {
-    let expr = typed_text_literal(data_type, &expr)?.unwrap_or(expr);
-    if let Some(scale) = minor_unit_scale(data_type) {
+    let kind = TypeKind::of(data_type, schema);
+    let expr = typed_text_literal(data_type, schema, &expr)?.unwrap_or(expr);
+    if let Some(scale) = minor_unit_scale(data_type, schema) {
         if is_bound_parameter(&expr) {
             return Ok(scale_parameter(expr, scale));
         }
@@ -2149,7 +2143,7 @@ pub(crate) fn convert_value_for_column_type(
         }
         return Ok(expr);
     }
-    if matches!(data_type, DataType::Uuid) {
+    if kind == TypeKind::Uuid {
         match options.get_uuid_representation() {
             Some(crate::traits::UuidRepresentation::Blob) => {
                 if is_bound_parameter(&expr) {
@@ -2177,7 +2171,7 @@ pub(crate) fn convert_value_for_column_type(
         }
         return Ok(maybe_wrap_text_vector_literal(expr));
     }
-    if matches!(data_type, DataType::Array(_)) && is_bound_parameter(&expr) {
+    if matches!(kind, TypeKind::Array(_)) && is_bound_parameter(&expr) {
         return Err(Error::forward_refusal(
             "a bound parameter in an array position cannot be translated: SQLite stores arrays \
              as JSON and has no way to parse PostgreSQL array text at run time. Bind JSON text \
@@ -2185,36 +2179,37 @@ pub(crate) fn convert_value_for_column_type(
                 .to_string(),
         ));
     }
-    if let Some(special) = float_special_value(data_type, &expr) {
+    if let Some(special) = float_special_value(data_type, schema, &expr) {
         return special;
     }
-    if matches!(data_type, DataType::Array(_))
+    if matches!(kind, TypeKind::Array(_))
         && crate::impls::function_helpers::single_quoted_literal(&expr).is_some()
     {
         return Err(array_text_literal_refusal(data_type));
     }
-    if matches!(data_type, DataType::Bytea) {
+    if kind == TypeKind::Bytea {
         return convert_bytea_hex_literal(expr);
     }
-    if crate::impls::translator_impls::data_type::bit_length(data_type).is_some() {
+    if matches!(kind, TypeKind::Bit { .. } | TypeKind::VarBit { .. }) {
         return convert_bit_literal(expr);
     }
-    if let Some(kind) = crate::impls::temporal_literals::temporal_literal_kind(data_type) {
-        return convert_temporal_value(kind, expr, None, None, None, None, site);
+    if let Some(temporal) = crate::impls::temporal_literals::temporal_literal_kind(&kind) {
+        return convert_temporal_value(temporal, expr, None, None, None, None, site);
     }
-    if let DataType::Interval { fields, precision } = data_type {
-        return normalize_interval_literal_expr(expr, fields.as_ref(), *precision);
+    if kind == TypeKind::Interval {
+        return normalize_interval_literal_expr(expr, data_type, schema);
     }
-    if matches!(data_type, DataType::JSON | DataType::JSONB) {
-        return check_json_document_literal(data_type, expr, options);
+    if matches!(kind, TypeKind::Json | TypeKind::Jsonb) {
+        return check_json_document_literal(data_type, kind == TypeKind::Jsonb, expr, options);
     }
     Ok(expr)
 }
 
 /// Whether a string literal written into a column of this type stands for a
 /// boolean or a number, which the column stores as an integer.
-pub(crate) fn reads_typed_text(data_type: &DataType) -> bool {
-    minor_unit_scale(data_type).is_some() || matches!(data_type, DataType::Bool | DataType::Boolean)
+pub(crate) fn reads_typed_text(data_type: &DataType, schema: &ParserDB) -> bool {
+    minor_unit_scale(data_type, schema).is_some()
+        || TypeKind::of(data_type, schema) == TypeKind::Boolean
 }
 
 /// The literal a string written into a boolean or scaled `NUMERIC` column
@@ -2225,11 +2220,15 @@ pub(crate) fn reads_typed_text(data_type: &DataType) -> bool {
 ///
 /// Returns [`Error::TranslationRefusal`] for text the input function rejects,
 /// and for `NaN` and the infinities, which a column of minor units cannot hold.
-pub(crate) fn typed_text_literal(data_type: &DataType, expr: &Expr) -> Result<Option<Expr>, Error> {
-    if minor_unit_scale(data_type).is_some() {
+pub(crate) fn typed_text_literal(
+    data_type: &DataType,
+    schema: &ParserDB,
+    expr: &Expr,
+) -> Result<Option<Expr>, Error> {
+    if minor_unit_scale(data_type, schema).is_some() {
         return numeric_text_literal(expr);
     }
-    if matches!(data_type, DataType::Bool | DataType::Boolean) {
+    if TypeKind::of(data_type, schema) == TypeKind::Boolean {
         return boolean_text_literal(expr);
     }
     Ok(None)
@@ -2320,17 +2319,18 @@ pub(crate) fn convert_bytea_hex_literal(expr: Expr) -> Result<Expr, Error> {
 /// integer`, where the replica's `TEXT` column would take the number.
 pub(crate) fn check_json_document_literal(
     data_type: &DataType,
+    jsonb: bool,
     expr: Expr,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let Expr::Value(ValueWithSpan { value, .. }) = &expr else { return Ok(expr) };
     match value {
-        Value::SingleQuotedString(text) if matches!(data_type, DataType::JSONB) => {
+        Value::SingleQuotedString(text) if jsonb => {
             Ok(crate::impls::function_helpers::string_literal(
                 &crate::impls::jsonb::canonical_text(text)?,
             ))
         }
-        Value::Placeholder(_) if matches!(data_type, DataType::JSONB) => {
+        Value::Placeholder(_) if jsonb => {
             let functions =
                 crate::impls::jsonb::functions(options, &format!("the parameter {expr}"))?;
             Ok(crate::impls::function_helpers::simple_function_expr(
@@ -2366,13 +2366,15 @@ pub(crate) fn alter_view_as_refusal(statement: &Statement) -> Error {
 /// text PostgreSQL stores for that type, or refuses what PostgreSQL refuses.
 pub(crate) fn normalize_interval_literal_expr(
     expr: Expr,
-    fields: Option<&sqlparser::ast::IntervalFields>,
-    precision: Option<u64>,
+    data_type: &DataType,
+    schema: &ParserDB,
 ) -> Result<Expr, Error> {
     let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), span }) = &expr else {
         return Ok(expr);
     };
-    let normalized = crate::impls::interval::normalize_interval_literal(text, fields, precision)?;
+    let typmod =
+        crate::impls::interval::interval_data_type_typmod(data_type, schema)?.unwrap_or_default();
+    let normalized = crate::impls::interval::normalize_interval_literal(text, typmod)?;
     Ok(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(normalized), span: *span }))
 }
 
@@ -2795,12 +2797,13 @@ pub(crate) fn column_storage(
 ) -> Result<crate::manifest::ColumnStorage, Error> {
     use crate::manifest::{ColumnStorage, VectorElement};
 
-    if let Some(info) = crate::impls::translator_impls::data_type::exact_numeric_info(data_type) {
-        let (_, scale) =
-            crate::impls::translator_impls::data_type::numeric_precision_and_scale(info)?;
+    if let Some(scaled) =
+        crate::impls::translator_impls::data_type::scaled_numeric(data_type, schema)
+    {
+        let (_, scale) = scaled?;
         return Ok(ColumnStorage::MinorUnits { scale });
     }
-    if crate::impls::translator_impls::uuid::is_uuid_data_type(data_type) {
+    if crate::impls::translator_impls::uuid::is_uuid_data_type(data_type, schema) {
         return Ok(match options.get_uuid_representation() {
             Some(crate::traits::UuidRepresentation::Blob) => ColumnStorage::UuidBlob,
             Some(crate::traits::UuidRepresentation::Text) => ColumnStorage::UuidText,
@@ -2815,7 +2818,7 @@ pub(crate) fn column_storage(
             element: VectorElement::Float32,
         });
     }
-    if matches!(data_type, DataType::Array(_))
+    if matches!(TypeKind::of(data_type, schema), TypeKind::Array(_))
         && crate::impls::translator_impls::array::is_json_array_representation(options)
     {
         return Ok(ColumnStorage::JsonArray);
@@ -2831,22 +2834,21 @@ pub(crate) fn column_storage(
 /// normalise. An array column joins them because PostgreSQL array text lands
 /// in a column holding JSON.
 #[must_use]
-pub(crate) fn literal_checks_apply(data_type: &DataType) -> bool {
+pub(crate) fn literal_checks_apply(data_type: &DataType, schema: &ParserDB) -> bool {
     matches!(
-        data_type,
-        DataType::Real
-            | DataType::Float(_)
-            | DataType::Double(_)
-            | DataType::DoublePrecision
-            | DataType::Float4
-            | DataType::Float8
-            | DataType::Array(_)
-            | DataType::Interval { .. }
-            | DataType::JSON
-            | DataType::JSONB
-            | DataType::Bytea
-    ) || crate::impls::translator_impls::data_type::bit_length(data_type).is_some()
-        || crate::impls::temporal_literals::temporal_literal_kind(data_type).is_some()
+        TypeKind::of(data_type, schema),
+        TypeKind::Float(_)
+            | TypeKind::Array(_)
+            | TypeKind::Interval
+            | TypeKind::Json
+            | TypeKind::Jsonb
+            | TypeKind::Bytea
+            | TypeKind::Bit { .. }
+            | TypeKind::VarBit { .. }
+            | TypeKind::Date
+            | TypeKind::Time { .. }
+            | TypeKind::Timestamp { .. }
+    )
 }
 
 /// The value a non-finite float literal stands for in the replica, or `None`
@@ -2856,17 +2858,10 @@ pub(crate) fn literal_checks_apply(data_type: &DataType) -> bool {
 /// `CAST('NaN' AS REAL)` is `0.0`, which silently matches `WHERE col = 0`.
 pub(crate) fn float_special_value(
     data_type: &DataType,
+    schema: &ParserDB,
     expr: &Expr,
 ) -> Option<Result<Expr, Error>> {
-    if !matches!(
-        data_type,
-        DataType::Real
-            | DataType::Float(_)
-            | DataType::Double(_)
-            | DataType::DoublePrecision
-            | DataType::Float4
-            | DataType::Float8
-    ) {
+    if !matches!(TypeKind::of(data_type, schema), TypeKind::Float(_)) {
         return None;
     }
     let text = crate::impls::function_helpers::single_quoted_literal(expr)?;
@@ -2916,15 +2911,19 @@ pub(crate) fn untyped_array_refusal(
     column: &str,
     data_type: &DataType,
     value: &Expr,
+    schema: &ParserDB,
 ) -> Option<Error> {
-    use crate::impls::translator_impls::data_type::{array_element_type, is_string_type};
-    let mut element = array_element_type(data_type)?;
-    while let Some(inner) = array_element_type(element) {
-        element = inner;
-    }
-    if is_string_type(element)
-        || matches!(element, DataType::Custom(..))
-        || !is_untyped_array(value)
+    let element = crate::impls::translator_impls::data_type::array_element_type(data_type, schema)?;
+    if matches!(
+        TypeKind::of(element, schema),
+        TypeKind::Text
+            | TypeKind::VarChar { .. }
+            | TypeKind::Char { .. }
+            | TypeKind::ForeignText
+            | TypeKind::Named(_)
+            | TypeKind::Enum
+            | TypeKind::Vector(_)
+    ) || !is_untyped_array(value)
     {
         return None;
     }
@@ -3189,7 +3188,7 @@ fn translate_column_assignment<D: TranslationDirection>(
     rewrites: &ColumnRewrites,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Assignment, Error> {
-    rewrites.reject_untyped_array_assignment(target, source)?;
+    rewrites.reject_untyped_array_assignment(target, source, schema)?;
     let cast = rewrites.assignment_cast(target, source, schema, D::forward_context(options))?;
     let value = D::translate_expr(cast.as_ref().unwrap_or(source), schema, options, emit)?;
     Ok(Assignment {
@@ -5440,7 +5439,8 @@ pub(crate) fn set_branch_output_carries_interval(
                 schema,
                 options,
                 |column| {
-                    crate::impls::interval::is_interval_data_type(column.data_type()).then_some(())
+                    crate::impls::interval::is_interval_data_type(column.data_type(), schema)
+                        .then_some(())
                 },
                 |expr, schema, options| {
                     Ok(crate::impls::expression_type::is_interval_typed(expr, schema, options)
@@ -7040,7 +7040,8 @@ mod tests {
                 &schema,
                 &options,
                 |column| {
-                    crate::impls::interval::is_interval_data_type(column.data_type()).then_some(())
+                    crate::impls::interval::is_interval_data_type(column.data_type(), &schema)
+                        .then_some(())
                 },
                 |expr, schema, options| {
                     Ok(crate::impls::expression_type::is_interval_typed(expr, schema, options)

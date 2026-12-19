@@ -754,7 +754,9 @@ fn reverse_delimited_membership(
         }
     }
     let text = match paired_setting(text, options) {
-        Some(mapping) => session_variable::reverse_delimited_set(mapping, delimiter, options)?,
+        Some(mapping) => {
+            session_variable::reverse_delimited_set(mapping, delimiter, schema, options)?
+        }
         None => text.reverse_translate(schema, options)?,
     };
     let split = simple_function_expr(

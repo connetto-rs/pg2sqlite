@@ -146,8 +146,8 @@ pub(crate) fn stored_as_blob(
 /// The replica builds every array with `json_array` or `json_group_array`, and
 /// both answer `JSON cannot hold BLOB values` at run time for a BLOB argument.
 #[must_use]
-pub(crate) fn blob_element_refusal(element: &DataType) -> Error {
-    let uuid_hint = if super::uuid::is_uuid_data_type(element) {
+pub(crate) fn blob_element_refusal(element: &DataType, schema: &ParserDB) -> Error {
+    let uuid_hint = if super::uuid::is_uuid_data_type(element, schema) {
         ", or store UUIDs as text with UuidRepresentation::Text"
     } else {
         ""
@@ -176,7 +176,7 @@ pub(crate) fn refuse_blob_element(
         return Ok(());
     };
     if stored_as_blob(&element_type, schema, options) {
-        return Err(blob_element_refusal(&element_type));
+        return Err(blob_element_refusal(&element_type, schema));
     }
     Ok(())
 }
@@ -435,17 +435,16 @@ fn json_array_length_call(array: Expr) -> Expr {
 /// constructor takes the whole array type even where `data_type` declares one
 /// dimension.
 #[must_use]
-pub(crate) fn distribute_array_cast(expr: &Expr, data_type: &DataType) -> Option<Expr> {
-    let element_type = super::data_type::array_element_type(data_type)?;
+pub(crate) fn distribute_array_cast(
+    expr: &Expr,
+    data_type: &DataType,
+    schema: &ParserDB,
+) -> Option<Expr> {
+    let element_type = super::data_type::array_element_type(data_type, schema)?;
     let peeled = unnest(expr);
     let Expr::Array(array) = peeled else { return None };
     let cast = |element: &Expr| {
-        let target =
-            if matches!(element, Expr::Array(_)) && !matches!(element_type, DataType::Array(_)) {
-                data_type
-            } else {
-                element_type
-            };
+        let target = if matches!(element, Expr::Array(_)) { data_type } else { element_type };
         Expr::Cast {
             kind: CastKind::Cast,
             expr: Box::new(element.clone()),
@@ -954,8 +953,12 @@ pub(crate) fn translate_unnest_factor(
     if let [array_expr] = array_exprs
         && !with_offset
         && !with_ordinality
-        && let Some(elements) =
-            super::expr::delimited_setting_rows(array_expr, Ident::new(element_name), options)
+        && let Some(elements) = super::expr::delimited_setting_rows(
+            array_expr,
+            Ident::new(element_name),
+            schema,
+            options,
+        )
     {
         return Ok(derived_relation(elements?, table_name));
     }
@@ -1271,7 +1274,8 @@ pub(crate) fn translate_set_returning_factor(
         .unwrap_or_default();
 
     if lowered == "jsonb_to_recordset"
-        && let Some(rows) = crate::impls::session_variable::json_rows_relation(args, alias, options)
+        && let Some(rows) =
+            crate::impls::session_variable::json_rows_relation(args, alias, schema, options)
     {
         let name = alias.map_or(lowered.as_str(), |alias| alias.name.value.as_str());
         return Ok(derived_relation(rows?, name));

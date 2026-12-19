@@ -514,8 +514,10 @@ impl PlPgSqlTranslator {
         emit: WarningSink<'_>,
     ) -> Result<(Vec<String>, Vec<Statement>), Error> {
         let name = &call.name;
-        let arguments: Vec<_> = Arguments::of(call, helper)?.into_parameters().collect();
-        callee.reserve_names(arguments.iter().filter_map(|(parameter, _, _)| parameter.map(fold)));
+        let arguments: Vec<_> = Arguments::of(call, helper, schema)?.into_parameters().collect();
+        callee.reserve_names(
+            arguments.iter().filter_map(|(parameter, _, _)| parameter.as_ref().map(fold)),
+        );
         let mut prerequisites = Vec::new();
         let mut parameters = Vec::new();
         for (parameter, data_type, written) in arguments {
@@ -556,7 +558,7 @@ impl PlPgSqlTranslator {
                     scope,
                 )?
             };
-            let parameter = fold(parameter);
+            let parameter = fold(&parameter);
             callee.declare(&parameter, Some(data_type.clone()));
             callee.bind_persistent(Binding {
                 name: parameter.clone(),

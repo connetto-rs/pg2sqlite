@@ -44,9 +44,6 @@ pub(crate) fn labels<'a>(
     data_type: &'a DataType,
     schema: &'a ParserDB,
 ) -> Option<impl Iterator<Item = &'a str>> {
-    if !matches!(data_type, DataType::Custom(..)) {
-        return None;
-    }
     let enumeration = data_type.enumeration(schema)?;
     (enumeration.kind() == EnumerationKind::Enum)
         .then(|| enumeration.into_members().map(EnumerationMember::label))

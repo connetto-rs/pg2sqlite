@@ -40,6 +40,7 @@ use crate::{
         scoped_relations::relation_occurrences,
         session_variable,
         shared_helpers::column_storage,
+        type_kind::{IntegerWidth, TypeKind},
     },
     manifest::{ColumnManifestEntry, Placement, TableManifestEntry, WrapperKind},
     options::{Pg2SqliteOptions, TranslationContext},
@@ -611,7 +612,7 @@ fn column(
             matches!(&option.option, ColumnOption::Default(default) if is_nextval(default))
         });
         let data_type =
-            if drawn { serial_of(&declared.data_type) } else { declared.data_type.clone() };
+            if drawn { serial_of(&declared.data_type, schema) } else { declared.data_type.clone() };
         let options = declared
             .options
             .iter()
@@ -646,10 +647,10 @@ fn is_nextval(default: &Expr) -> bool {
 }
 
 /// The serial type of the width of the integer type `data_type`.
-fn serial_of(data_type: &DataType) -> DataType {
-    let serial = match data_type {
-        DataType::SmallInt(_) | DataType::Int2(_) => "smallserial",
-        DataType::BigInt(_) | DataType::Int8(_) => "bigserial",
+fn serial_of(data_type: &DataType, schema: &ParserDB) -> DataType {
+    let serial = match TypeKind::of(data_type, schema) {
+        TypeKind::Integer(IntegerWidth::Small) => "smallserial",
+        TypeKind::Integer(IntegerWidth::Big) => "bigserial",
         _ => "serial",
     };
     DataType::Custom(ObjectName::from(vec![Ident::new(serial)]), Vec::new())

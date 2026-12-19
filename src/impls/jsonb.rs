@@ -202,7 +202,7 @@ pub(crate) fn finish(
     }
     if !is_jsonb_typed(source, schema, options) {
         if let Expr::Cast { expr: inner, data_type, .. } = source
-            && is_text_type(data_type)
+            && is_text_type(data_type, schema)
             && is_jsonb_typed(inner, schema, options)
             && !is_collated(&translated, BINARY)
         {
@@ -233,15 +233,13 @@ pub(crate) fn finish(
 
 /// Whether a cast to `data_type` answers text, which compares bytewise in
 /// PostgreSQL.
-fn is_text_type(data_type: &DataType) -> bool {
+fn is_text_type(data_type: &DataType, schema: &ParserDB) -> bool {
     matches!(
-        data_type,
-        DataType::Text
-            | DataType::Varchar(_)
-            | DataType::CharacterVarying(_)
-            | DataType::Char(_)
-            | DataType::Character(_)
-            | DataType::JSON
+        crate::impls::type_kind::TypeKind::of(data_type, schema),
+        crate::impls::type_kind::TypeKind::Text
+            | crate::impls::type_kind::TypeKind::VarChar { .. }
+            | crate::impls::type_kind::TypeKind::Char { .. }
+            | crate::impls::type_kind::TypeKind::Json
     )
 }
 

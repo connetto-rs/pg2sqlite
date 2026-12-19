@@ -159,11 +159,14 @@ pub(super) fn trigger_columns(
             });
             // A serial's stored default draws its sequence, which the rowid
             // alias answers for.
-            let declared =
-                if column.is_serial(schema) { None } else { declared_default(attribute, options)? };
+            let declared = if column.is_serial(schema) {
+                None
+            } else {
+                declared_default(attribute, schema, options)?
+            };
             // The guard path scales a NUMERIC default itself, so it takes the
             // raw one.
-            let guard_default = if minor_unit_scale(&attribute.data_type).is_some() {
+            let guard_default = if minor_unit_scale(&attribute.data_type, schema).is_some() {
                 raw_column_default(attribute)
             } else {
                 declared.clone()

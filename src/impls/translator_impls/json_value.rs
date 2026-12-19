@@ -8,8 +8,7 @@
 use sql_traits::structs::ParserDB;
 use sql_values::postgres::PgNumeric;
 use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, Expr, LikeKind, TimezoneInfo, UnaryOperator, Value,
-    ValueWithSpan,
+    BinaryOperator, CastKind, DataType, Expr, LikeKind, UnaryOperator, Value, ValueWithSpan,
 };
 
 #[cfg(not(feature = "std"))]
@@ -20,7 +19,7 @@ use crate::{
         bind_once::bind_once,
         expr_helpers::{case_when, is_not_null},
         function_helpers::{number_literal, simple_function_expr, string_literal},
-        object_name::{last_catalog_name, last_ident},
+        object_name::last_ident,
         shared_helpers::{
             declared_in_scope, minor_unit_scale, numeric_scale, referenced_column_name,
             render_minor_units_as_text, scalar_query_declared, scope_declines_column,
@@ -29,11 +28,12 @@ use crate::{
         temporal_arithmetic::{TemporalKind, temporal_kind, trim_trailing_zeros},
         translator_impls::{
             array::is_json_array_representation,
-            data_type::translates_to_blob,
+            data_type::{bare_type_name, translates_to_blob},
             expr::{is_boolean_expression, render_boolean_as_text},
             function::is_already_json,
             uuid::is_blob_uuid_representation,
         },
+        type_kind::TypeKind,
     },
     options::TranslationContext,
     prelude::Pg2SqliteOptions,
@@ -298,7 +298,7 @@ fn conversion_of(
         }
         // A computed `jsonb` value reaches SQLite as the canonical text the
         // replica's function answers, which carries no JSON subtype.
-        _ if is_already_json(expr)
+        _ if is_already_json(expr, schema)
             || crate::impls::jsonb::is_jsonb_typed(expr, schema, options) =>
         {
             Conversion::Stored(Stored::Document)
@@ -379,32 +379,34 @@ fn conversion_of_type(
     schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Conversion {
-    match data_type {
-        DataType::JSON | DataType::JSONB => Conversion::Stored(Stored::Document),
-        DataType::Array(_) if is_json_array_representation(options) => {
+    match TypeKind::of(data_type, schema) {
+        TypeKind::Json | TypeKind::Jsonb => Conversion::Stored(Stored::Document),
+        TypeKind::Array(_) if is_json_array_representation(options) => {
             Conversion::Stored(Stored::Document)
         }
-        DataType::Boolean | DataType::Bool => Conversion::Boolean,
-        DataType::Bytea | DataType::Blob(_) | DataType::Binary(_) | DataType::Varbinary(_) => {
-            Conversion::Stored(Stored::Bytea)
-        }
-        DataType::Uuid if is_blob_uuid_representation(options) => {
+        TypeKind::Boolean => Conversion::Boolean,
+        TypeKind::Bytea | TypeKind::ForeignBinary => Conversion::Stored(Stored::Bytea),
+        TypeKind::Uuid if is_blob_uuid_representation(options) => {
             Conversion::Stored(Stored::UuidBlob)
         }
-        DataType::Timestamp(_, _) | DataType::Datetime(_) => Conversion::Stored(Stored::Timestamp),
-        DataType::Time(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => {
-            Conversion::Stored(Stored::TimeWithTimeZone)
+        TypeKind::Timestamp { .. } | TypeKind::Datetime => Conversion::Stored(Stored::Timestamp),
+        TypeKind::Time { zoned: true, .. } => Conversion::Stored(Stored::TimeWithTimeZone),
+        TypeKind::Named(name)
+            if options.is_sqlitegis_enabled()
+                && bare_type_name(&name).eq_ignore_ascii_case("geography") =>
+        {
+            Conversion::Stored(Stored::Geography)
         }
-        DataType::Custom(name, ..) if translates_to_blob(data_type, schema) => {
-            match last_catalog_name(name).as_deref().filter(|_| options.is_sqlitegis_enabled()) {
-                Some("geography") => Conversion::Stored(Stored::Geography),
-                Some("geometry") => Conversion::Geometry(data_type.to_string()),
-                _ => Conversion::Unrenderable(data_type.to_string()),
-            }
+        TypeKind::Named(name)
+            if options.is_sqlitegis_enabled()
+                && bare_type_name(&name).eq_ignore_ascii_case("geometry") =>
+        {
+            Conversion::Geometry(data_type.to_string())
         }
+        ref kind if translates_to_blob(kind) => Conversion::Unrenderable(data_type.to_string()),
         _ => {
             Conversion::Stored(
-                minor_unit_scale(data_type).map_or(Stored::Native, Stored::MinorUnits),
+                minor_unit_scale(data_type, schema).map_or(Stored::Native, Stored::MinorUnits),
             )
         }
     }

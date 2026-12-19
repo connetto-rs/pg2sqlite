@@ -1347,7 +1347,7 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
 /// Recognised syntactically, so a column's document is found by `json_value`
 /// from its type.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn is_already_json(expr: &Expr) -> bool {
+pub(crate) fn is_already_json(expr: &Expr, schema: &ParserDB) -> bool {
     const JSON_VALUED: [&str; 10] = [
         "json",
         "jsonb",
@@ -1367,14 +1367,17 @@ pub(crate) fn is_already_json(expr: &Expr) -> bool {
         // and reading it as text made `d - 1` subtract and `d || d` glue two
         // documents together.
         Expr::Cast { data_type, .. } => {
-            matches!(data_type, sqlparser::ast::DataType::JSON | sqlparser::ast::DataType::JSONB)
+            matches!(
+                crate::impls::type_kind::TypeKind::of(data_type, schema),
+                crate::impls::type_kind::TypeKind::Json | crate::impls::type_kind::TypeKind::Jsonb
+            )
         }
         Expr::Function(func) => {
             func.name.0.last().and_then(ObjectNamePart::as_ident).is_some_and(|name| {
                 JSON_VALUED.iter().any(|json| name.value.eq_ignore_ascii_case(json))
             })
         }
-        Expr::Nested(inner) => is_already_json(inner),
+        Expr::Nested(inner) => is_already_json(inner, schema),
         _ => false,
     }
 }
@@ -1457,7 +1460,7 @@ pub(crate) fn carries_json(
     schema: &ParserDB,
     options: &crate::options::TranslationContext<'_>,
 ) -> Result<bool, crate::errors::Error> {
-    if is_already_json(expr) {
+    if is_already_json(expr, schema) {
         return Ok(true);
     }
     if referenced_column_name(expr).is_some() {
@@ -1465,7 +1468,7 @@ pub(crate) fn carries_json(
             expr,
             schema,
             options,
-            |column| is_json_document_type(column.data_type(), options).then_some(()),
+            |column| is_json_document_type(column.data_type(), schema, options).then_some(()),
             |expression, schema, options| {
                 Ok(carries_json(expression, schema, options)?.then_some(()))
             },
@@ -1476,10 +1479,15 @@ pub(crate) fn carries_json(
 }
 
 /// Whether a declared type holds a JSON document once translated.
-fn is_json_document_type(data_type: &sqlparser::ast::DataType, options: &Pg2SqliteOptions) -> bool {
-    match data_type {
-        sqlparser::ast::DataType::JSON | sqlparser::ast::DataType::JSONB => true,
-        sqlparser::ast::DataType::Array(_) => array::is_json_array_representation(options),
+fn is_json_document_type(
+    data_type: &sqlparser::ast::DataType,
+    schema: &ParserDB,
+    options: &Pg2SqliteOptions,
+) -> bool {
+    use crate::impls::type_kind::TypeKind;
+    match TypeKind::of(data_type, schema) {
+        TypeKind::Json | TypeKind::Jsonb => true,
+        TypeKind::Array(_) => array::is_json_array_representation(options),
         _ => false,
     }
 }

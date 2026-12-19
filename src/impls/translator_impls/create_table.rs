@@ -257,7 +257,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
         let folded_key = self
             .columns
             .iter()
-            .any(|column| folded_primary_key(column, &table_primary_key).is_some());
+            .any(|column| folded_primary_key(column, &table_primary_key, schema).is_some());
 
         reject_case_colliding_columns(&self.columns)?;
         // `blank_create_table` names every field, so a field added upstream

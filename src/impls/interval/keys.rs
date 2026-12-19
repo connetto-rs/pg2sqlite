@@ -139,8 +139,8 @@ pub(super) fn interval_side(
             };
             Ok(IntervalSide::TypedLiteral { text, typmod: qualifier_typmod(interval)? })
         }
-        Expr::Cast { expr, data_type, .. } if is_interval_data_type(data_type) => {
-            interval_side_cast(expr, data_type)
+        Expr::Cast { expr, data_type, .. } if is_interval_data_type(data_type, schema) => {
+            interval_side_cast(expr, data_type, schema)
         }
         _ => {
             Ok(if is_interval_typed(side, schema, options) {
@@ -160,6 +160,7 @@ pub(super) fn interval_side(
 fn interval_side_cast(
     expr: &Expr,
     data_type: &sqlparser::ast::DataType,
+    schema: &ParserDB,
 ) -> Result<IntervalSide, Error> {
     match value_of(expr) {
         Some(Value::Null) => Ok(IntervalSide::Null),
@@ -168,7 +169,7 @@ fn interval_side_cast(
             let Some(text) = value_of(expr).and_then(string_literal_text).map(str::to_owned) else {
                 return Err(cast_spelling_refusal());
             };
-            let typmod = interval_data_type_typmod(data_type)?.unwrap_or_default();
+            let typmod = interval_data_type_typmod(data_type, schema)?.unwrap_or_default();
             Ok(IntervalSide::TypedLiteral { text, typmod })
         }
     }
@@ -568,7 +569,7 @@ pub(crate) fn distinct_select(
                     &query,
                     schema,
                     options,
-                    |column| is_interval_data_type(column.data_type()).then_some(()),
+                    |column| is_interval_data_type(column.data_type(), schema).then_some(()),
                     |expr, schema, o| Ok(is_interval_typed(expr, schema, o).then_some(())),
                 )?;
                 // A derived relation's outputs do not always expand under a

@@ -246,7 +246,7 @@ fn arms(
         let first = declared.next()??;
         for other in declared {
             if !first.iter().zip(&other?).all(|(first, other)| {
-                session_variable::same_postgres_type(&first.data_type, &other.data_type)
+                session_variable::same_postgres_type(&first.data_type, &other.data_type, schema)
                     && collation(first) == collation(other)
             }) {
                 return None;

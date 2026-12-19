@@ -15,6 +15,7 @@ mod fields_templates;
 pub(crate) mod keys;
 mod keys_templates;
 
+use sql_traits::structs::ParserDB;
 use sql_values::postgres::{
     BuiltinType, IntervalError, IntervalTypmod, PgInterval, parse_interval_typmod,
 };
@@ -25,7 +26,10 @@ use sqlparser_expr_eval::{builtin_type, interval_literal_type};
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::function_helpers::{integer_literal, single_quoted_literal, string_literal},
+    impls::{
+        function_helpers::{integer_literal, single_quoted_literal, string_literal},
+        type_kind::TypeKind,
+    },
 };
 
 const MICROS_PER_HOUR: i64 = 3_600_000_000;
@@ -235,10 +239,8 @@ fn time_modifier(micros: i64) -> String {
 /// An interval column is stored as `TEXT`, so the text is the value.
 pub(crate) fn normalize_interval_literal(
     text: &str,
-    fields: Option<&IntervalFields>,
-    precision: Option<u64>,
+    typmod: IntervalTypmod,
 ) -> Result<String, Error> {
-    let typmod = data_type_typmod(fields, precision)?;
     Ok(finite_interval(text, typmod)?.to_string())
 }
 
@@ -281,39 +283,32 @@ pub(crate) fn literal_text(text: &str, typmod: IntervalTypmod) -> Result<String,
 }
 
 /// Whether a data type declares an interval value, typmod or no.
-pub(crate) fn is_interval_data_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Interval { .. })
+pub(crate) fn is_interval_data_type(data_type: &DataType, schema: &ParserDB) -> bool {
+    TypeKind::of(data_type, schema) == TypeKind::Interval
 }
 
 /// Whether a data type declares an array of interval values, any element
-/// spelling.
-pub(crate) fn is_interval_array_data_type(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Array(element) => {
-            match element {
-                sqlparser::ast::ArrayElemTypeDef::None => false,
-                sqlparser::ast::ArrayElemTypeDef::AngleBracket(element)
-                | sqlparser::ast::ArrayElemTypeDef::SquareBracket(element, _)
-                | sqlparser::ast::ArrayElemTypeDef::Parenthesis(element)
-                | sqlparser::ast::ArrayElemTypeDef::ParenthesisNotNull(element)
-                | sqlparser::ast::ArrayElemTypeDef::Qualified(element, _) => {
-                    is_interval_data_type(element)
-                }
-            }
-        }
-        _ => false,
-    }
+/// spelling and any dimensions.
+pub(crate) fn is_interval_array_data_type(data_type: &DataType, schema: &ParserDB) -> bool {
+    crate::impls::translator_impls::data_type::array_element_type(data_type, schema)
+        .is_some_and(|element| is_interval_data_type(element, schema))
 }
 
 /// The typmod an `interval` data type declaration keeps, or `None` for any
 /// other type.
+///
+/// The fields and precision are read as written, since PostgreSQL refuses
+/// a declaration such as `interval year(2)` that the resolved type no longer
+/// tells apart from a valid one.
 pub(crate) fn interval_data_type_typmod(
     data_type: &DataType,
+    schema: &ParserDB,
 ) -> Result<Option<IntervalTypmod>, Error> {
     match data_type {
         DataType::Interval { fields, precision } => {
             data_type_typmod(fields.as_ref(), *precision).map(Some)
         }
+        _ if is_interval_data_type(data_type, schema) => data_type_typmod(None, None).map(Some),
         _ => Ok(None),
     }
 }
@@ -393,13 +388,15 @@ mod data_type_readers {
     /// arrays.
     #[test]
     fn types_without_an_interval_element_are_not_interval_arrays() {
-        assert!(!is_interval_array_data_type(&DataType::Array(ArrayElemTypeDef::None)));
-        assert!(!is_interval_array_data_type(&DataType::Text));
+        let schema = crate::impls::test_fixtures::empty_schema();
+        assert!(!is_interval_array_data_type(&DataType::Array(ArrayElemTypeDef::None), &schema));
+        assert!(!is_interval_array_data_type(&DataType::Text, &schema));
     }
 
     /// A non-interval type carries no typmod.
     #[test]
     fn a_non_interval_type_carries_no_typmod() {
-        assert_eq!(interval_data_type_typmod(&DataType::Text).unwrap(), None);
+        let schema = crate::impls::test_fixtures::empty_schema();
+        assert_eq!(interval_data_type_typmod(&DataType::Text, &schema).unwrap(), None);
     }
 }

@@ -39,8 +39,9 @@ use crate::{
 
 /// True when the data type is the PostgreSQL `UUID` builtin.
 #[must_use]
-pub(crate) fn is_uuid_data_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Uuid)
+pub(crate) fn is_uuid_data_type(data_type: &DataType, schema: &ParserDB) -> bool {
+    crate::impls::type_kind::TypeKind::of(data_type, schema)
+        == crate::impls::type_kind::TypeKind::Uuid
 }
 
 /// True when the configured representation maps a UUID column to a
@@ -59,10 +60,8 @@ pub(crate) fn uuid_columns_of_table(
 ) -> Result<Vec<String>, LookupError> {
     Ok(table
         .columns(schema)?
-        .filter_map(|col| {
-            let dt = &col.attribute().data_type;
-            if is_uuid_data_type(dt) { Some(col.column_name().to_string()) } else { None }
-        })
+        .filter(|column| is_uuid_data_type(column.data_type(schema), schema))
+        .map(|column| column.column_name().to_string())
         .collect())
 }
 

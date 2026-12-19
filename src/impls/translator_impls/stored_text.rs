@@ -30,7 +30,7 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::utils::walk::walk_mut;
+use sql_traits::{structs::ParserDB, utils::walk::walk_mut};
 use sqlparser::{
     ast::{DataType, Expr, Ident, VisitorMut},
     dialect::SQLiteDialect,
@@ -40,7 +40,7 @@ use sqlparser::{
 use crate::{
     impls::{
         temporal_literals::{TemporalLiteralKind, temporal_literal_kind},
-        translator_impls::uuid::is_uuid_data_type,
+        type_kind::TypeKind,
     },
     options::Pg2SqliteOptions,
     traits::UuidRepresentation,
@@ -70,21 +70,22 @@ const JSON: &str = "json_valid(pg2sqlite_stored_text)";
 pub(crate) fn stored_text_check(
     column: &Ident,
     data_type: &DataType,
+    schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Option<Expr> {
     if options.is_stored_text_checks_omitted() {
         return None;
     }
-    let template = match (temporal_literal_kind(data_type), data_type) {
+    let kind = TypeKind::of(data_type, schema);
+    let template = match (temporal_literal_kind(&kind), kind) {
         (Some(TemporalLiteralKind::Timestamp { zoned: true, .. }), _) => TIMESTAMPTZ,
         (Some(TemporalLiteralKind::Timestamp { zoned: false, .. }), _) => TIMESTAMP,
         (Some(TemporalLiteralKind::Date), _) => DATE,
         (Some(TemporalLiteralKind::Time { zoned: false, .. }), _) => TIME,
         (Some(TemporalLiteralKind::Time { zoned: true, .. }), _) => TIMETZ,
-        (None, DataType::JSON | DataType::JSONB) => JSON,
-        (None, data_type)
-            if is_uuid_data_type(data_type)
-                && matches!(options.get_uuid_representation(), Some(UuidRepresentation::Text)) =>
+        (None, TypeKind::Json | TypeKind::Jsonb) => JSON,
+        (None, TypeKind::Uuid)
+            if matches!(options.get_uuid_representation(), Some(UuidRepresentation::Text)) =>
         {
             UUID
         }
