@@ -101,9 +101,12 @@ impl<'d, 'o> Decider<'d, 'o> {
             BinaryOperator::Or => false,
             _ => return Ok(()),
         };
-        let (dropped, kept) = if self.truth(left) == Some(neutral) {
+        let decide = |operand: &Expr| {
+            if neutral { self.truth(operand) } else { self.disjunct_truth(operand) }
+        };
+        let (dropped, kept) = if decide(left) == Some(neutral) {
             (left, right)
-        } else if self.truth(right) == Some(neutral) {
+        } else if decide(right) == Some(neutral) {
             (right, left)
         } else {
             return Ok(());
@@ -203,6 +206,12 @@ impl<'d, 'o> Decider<'d, 'o> {
         let evaluation =
             evaluate(expr, &PostgreSqlDialect {}, &mut self.context(), &Guarantees::new());
         constant_boolean(&evaluation.ok()?)
+    }
+
+    /// The boolean `term` answers on every request as a term of an `OR`,
+    /// when it is one.
+    fn disjunct_truth(&self, term: &Expr) -> Option<bool> {
+        constant_boolean(&self.context().disjunct(term).ok()?)
     }
 
     /// The boolean `operand = value` answers on every request, when it is

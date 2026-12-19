@@ -18,7 +18,7 @@ use sqlparser_expr_eval::{
     QueryEvaluation, Raises, Resolved, Rows, TextRules, Type, Volatility, builtin_type, evaluate,
     function_volatility,
     sql_values::postgres::{BuiltinType, PgValue},
-    syntax::{and_or_terms, is_reference},
+    syntax::{and_or_terms, is_reference, unnest},
 };
 
 #[cfg(not(feature = "std"))]
@@ -107,6 +107,11 @@ pub(crate) fn may_hold_infinity(
     !evaluation.is_always_null() && (!modelled || evaluation.may_be_infinite())
 }
 
+/// Always `value`.
+fn boolean(value: bool) -> Evaluation {
+    Evaluation::known(PgValue::Boolean(value), Type::Builtin(BuiltinType::Boolean))
+}
+
 /// The evaluator builtin named by a call.
 fn builtin(function: &Function) -> Option<Builtin> {
     let name = crate::impls::object_name::postgres_catalog_function_name(&function.name)?;
@@ -117,7 +122,7 @@ fn builtin(function: &Function) -> Option<Builtin> {
 /// translation's scope where a node standing for a parameter or a call reads
 /// what `bound` answers, a session read the replica answers with a literal
 /// reads that literal, a subquery selecting from nothing returns its one
-/// row, and an `OR` stops at its first `TRUE` term.
+/// row, and an `OR` and each `AND` term of it run left to right.
 pub(crate) struct DecidingContext<'d, 'c> {
     scope: ScopeContext<'d, 'd, 'c>,
     bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
@@ -187,25 +192,55 @@ impl<'d, 'c> DecidingContext<'d, 'c> {
         })
     }
 
-    /// `TRUE` for the `OR` chain of `left` and `right` when a term is `TRUE`
-    /// and none left of it may raise, as PostgreSQL runs the terms left to
-    /// right up to the first `TRUE`.
+    /// The boolean the `AND` chain of `left` and `right` answers, or the `OR`
+    /// chain when `and` is `false`, as PostgreSQL runs the terms left to
+    /// right up to the first deciding one. That is the deciding boolean once
+    /// a term answers it and no term left of it may raise, and the other one
+    /// once every term answers the other one.
     ///
     /// # Errors
     ///
     /// Returns the refusal resolving a call in a term raises.
-    fn disjunction(&mut self, left: &Expr, right: &Expr) -> Result<Option<Evaluation>, Error> {
-        for term in and_or_terms(left, right, false) {
-            let evaluation = evaluate(term, &PostgreSqlDialect {}, self, &Guarantees::new())?;
-            if evaluation.constant() == Some(&PgValue::Boolean(true)) {
-                let boolean = Type::Builtin(BuiltinType::Boolean);
-                return Ok(Some(Evaluation::known(PgValue::Boolean(true), boolean)));
-            }
-            if evaluation.may_raise() {
-                break;
+    fn ordered_chain(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        and: bool,
+    ) -> Result<Option<Evaluation>, Error> {
+        let deciding = !and;
+        let mut undecided = false;
+        for term in and_or_terms(left, right, and) {
+            let evaluation = if and {
+                evaluate(term, &PostgreSqlDialect {}, self, &Guarantees::new())?
+            } else {
+                self.disjunct(term)?
+            };
+            match evaluation.constant() {
+                Some(&PgValue::Boolean(value)) if value == deciding => {
+                    return Ok(Some(boolean(deciding)));
+                }
+                Some(&PgValue::Boolean(_)) => {}
+                _ if evaluation.may_raise() => return Ok(None),
+                _ => undecided = true,
             }
         }
-        Ok(None)
+        Ok((!undecided).then(|| boolean(!deciding)))
+    }
+
+    /// What `term` of an `OR` evaluates to. PostgreSQL splits only an `AND`
+    /// at the top of a condition into quals it orders by cost, so an `AND`
+    /// term runs left to right.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal resolving a call in `term` raises.
+    pub(crate) fn disjunct(&mut self, term: &Expr) -> Result<Evaluation, Error> {
+        if let Expr::BinaryOp { left, op: BinaryOperator::And, right } = unnest(term)
+            && let Some(evaluation) = self.ordered_chain(left, right, true)?
+        {
+            return Ok(evaluation);
+        }
+        evaluate(term, &PostgreSqlDialect {}, self, &Guarantees::new())
     }
 
     /// How PostgreSQL plans `argument` where an inlined helper reads it, as a
@@ -291,7 +326,7 @@ impl Context for DecidingContext<'_, '_> {
             return self.bound_evaluation(expression, read).map(Some);
         }
         if let Expr::BinaryOp { left, op: BinaryOperator::Or, right } = expression {
-            return self.disjunction(left, right);
+            return self.ordered_chain(left, right, false);
         }
         Ok(self.session_answer(expression))
     }

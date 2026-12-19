@@ -156,6 +156,18 @@ fn parents(connection: &mut SqliteConnection) -> Vec<Option<i32>> {
         .expect("the storage reads")
 }
 
+/// The statements translating `script` for `role` emits.
+fn translated(script: &str, role: &str) -> Vec<String> {
+    Pg2Sqlite::default()
+        .sql(script)
+        .expect("parse")
+        .translate_to_sql(&options(role))
+        .expect("the script translates")
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// The refusal translating `script` for `role` meets.
 fn refusal(script: &str, role: &str) -> String {
     match Pg2Sqlite::default().sql(script).expect("parse").translate_to_sql(&options(role)) {
@@ -208,6 +220,33 @@ fn a_helper_that_may_raise_after_a_decided_true_term_is_dropped() {
         move_to(&mut connection, 2, 3).expect("the move runs");
         assert_eq!(parents(&mut connection), [Some(1), Some(3), Some(1)], "{condition}");
     }
+}
+
+/// PostgreSQL runs an `AND` term of an `OR` left to right up to the first
+/// `FALSE`, so a conjunct the acting role decides `FALSE` drops its term.
+#[test]
+fn a_term_a_decided_false_conjunct_rules_out_is_dropped() {
+    let alone = translated(&raising_script("parent_id > 0"), "bot");
+    for term in [
+        "(SELECT authz.caller_kind()) = 'app' AND id > 1 AND parent_id = 1",
+        "(SELECT authz.caller_kind()) = 'app' AND (SELECT authz.unblocked())",
+    ] {
+        for condition in
+            [format!("parent_id > 0 OR ({term})"), format!("({term}) OR parent_id > 0")]
+        {
+            assert_eq!(translated(&raising_script(&condition), "bot"), alone, "{condition}");
+        }
+    }
+}
+
+/// A conjunct that may raise left of the decided one still runs.
+#[test]
+fn a_helper_that_may_raise_before_a_decided_false_conjunct_stays() {
+    let script = raising_script(
+        "parent_id > 0 OR ((SELECT authz.unblocked()) AND (SELECT authz.caller_kind()) = 'app')",
+    );
+    let detail = refusal(&script, "bot");
+    assert!(detail.contains("unblocked") && detail.contains("blocks"), "{detail}");
 }
 
 /// A term that may raise left of the decided one still runs.

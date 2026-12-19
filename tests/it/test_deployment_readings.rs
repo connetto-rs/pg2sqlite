@@ -594,6 +594,7 @@ fn a_decided_operand_neutral_to_its_connective_is_dropped() {
             format!("SELECT caller_kind = 'alice' AND {request}"),
             format!("SELECT {request} AND caller_kind = 'alice'"),
             format!("SELECT (caller_kind NOT IN ('alice', 'bob')) OR {request}"),
+            format!("SELECT {request} OR (caller_kind = 'bob' AND {request})"),
         ] {
             let translated = translate(&wrapped(&body), &options()).expect("translates");
             assert_eq!(translated, alone, "{body}");
