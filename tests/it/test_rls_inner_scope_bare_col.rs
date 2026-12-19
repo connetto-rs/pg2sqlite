@@ -261,3 +261,33 @@ fn a_check_naming_a_column_two_subquery_relations_hold_is_refused() {
     let refused = error.postgres_error().unwrap_or_else(|| panic!("{error}"));
     assert_eq!(refused.sqlstate(), sqlstate::pg::AMBIGUOUS_COLUMN);
 }
+
+/// A derived table in a policy subquery's `FROM` keeps its own scope, so the
+/// subquery's bare `link_id` still reads the new row.
+#[test]
+fn a_check_reads_the_new_row_beside_a_derived_table() {
+    const SQL: &str = "
+        CREATE TABLE shares (id INT PRIMARY KEY, link_namespace_id INT NOT NULL, link_id INT NOT NULL);
+        CREATE TABLE members (id INT PRIMARY KEY, doc_owner TEXT);
+        ALTER TABLE shares ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY shares_read ON shares FOR SELECT USING (true);
+        CREATE POLICY shares_insert ON shares FOR INSERT WITH CHECK (
+            EXISTS (
+                SELECT 1 FROM (SELECT id FROM members WHERE doc_owner = 'alice') AS owned
+                WHERE owned.id = link_id
+            )
+        );
+    ";
+    let mut conn = apply_with_seed(SQL, |conn| {
+        diesel::insert_into(members::table)
+            .values(vec![
+                (members::id.eq(7), members::doc_owner.eq("alice")),
+                (members::id.eq(8), members::doc_owner.eq("bob")),
+            ])
+            .execute(conn)
+            .expect("seed members");
+    });
+
+    insert_share(&mut conn, 2, 1, 7).expect("member 7 belongs to alice");
+    assert!(refused(insert_share(&mut conn, 3, 1, 8)), "member 8 belongs to bob");
+}
