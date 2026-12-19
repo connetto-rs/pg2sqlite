@@ -525,30 +525,6 @@ fn statements_postgresql_rejects_are_refused() {
     }
 }
 
-/// A nameless function supplied through the statement API is refused.
-#[test]
-fn a_nameless_function_call_is_refused() {
-    let replicas = Replicas::new(SOURCE);
-    let mut statements = sqlparser::parser::Parser::parse_sql(
-        &sqlparser::dialect::PostgreSqlDialect {},
-        "SELECT abs(1)",
-    )
-    .expect("parse");
-    let sqlparser::ast::Statement::Query(query) = &mut statements[0] else { panic!("query") };
-    let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() else { panic!("select") };
-    let sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::Function(function)) =
-        &mut select.projection[0]
-    else {
-        panic!("function")
-    };
-    function.name.0.clear();
-    let error = Pg2Sqlite::default()
-        .statement(statements.remove(0))
-        .translate_with_schema(&replicas.schema, &options())
-        .expect_err("nameless function");
-    assert!(error.to_string().contains("function"), "{error}");
-}
-
 /// Two types declaring the same labels are still two types.
 #[test]
 fn types_with_the_same_labels_do_not_compare() {

@@ -10,23 +10,38 @@ use std::io::Write;
 use pg2sqlite::{options::Pg2SqliteOptions, pg2sqlite::Pg2Sqlite};
 use tempfile::{NamedTempFile, TempDir};
 
+/// Each statement keeps the exact text it was written as and its byte offset
+/// in the text of the `sql` call that parsed it, past multi-byte characters
+/// and across the lines of a dollar-quoted body.
 #[test]
-fn test_statement() {
-    let sql = "CREATE TABLE test_statement (id INT);";
-    let statement =
-        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
-            .unwrap()
-            .pop()
-            .unwrap();
+fn statements_keep_their_source_text() {
+    let first = "CREATE TABLE t (name TEXT DEFAULT 'é'); CREATE FUNCTION f() RETURNS int\n\
+                 LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN 1;\nEND;\n$$ ;";
+    let second = "-- 'ü'\n  CREATE INDEX t_name ON t (name)";
+    let translator = Pg2Sqlite::default().sql(first).unwrap().sql(second).unwrap();
 
-    let translator = Pg2Sqlite::default().statement(statement);
-    let result = translator.translate(&Pg2SqliteOptions::default()).unwrap().into_vec();
-    assert_eq!(result.len(), 2, "the script leads with the dialect pragma");
-    assert!(result[0].to_string().contains("case_sensitive_like"));
-    assert!(result[1].to_string().contains("CREATE TABLE test_statement"));
-    // Execute to prove real SQLite accepts the translated DDL.
-    let sqls: Vec<String> = result.iter().map(ToString::to_string).collect();
-    crate::helpers::apply_bare_statements(&sqls);
+    let retained: Vec<(&str, usize, &str)> = translator
+        .source_statements()
+        .map(|statement| (statement.text(), statement.offset(), statement.source()))
+        .collect();
+    let function_start = first.find("CREATE FUNCTION").unwrap();
+    assert_eq!(
+        retained,
+        [
+            ("CREATE TABLE t (name TEXT DEFAULT 'é')", 0, first),
+            (&first[function_start..first.len() - 2], function_start, first),
+            ("CREATE INDEX t_name ON t (name)", second.find("CREATE").unwrap(), second),
+        ]
+    );
+    assert!(retained[1].0.ends_with("END;\n$$"));
+    for statement in translator.source_statements() {
+        let reparsed = sqlparser::parser::Parser::parse_sql(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            statement.text(),
+        )
+        .unwrap();
+        assert_eq!(reparsed.iter().collect::<Vec<_>>(), [statement.statement()]);
+    }
 }
 
 #[test]

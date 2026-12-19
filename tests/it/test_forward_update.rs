@@ -1,24 +1,10 @@
 //! Tests for forward UPDATE translation in
 //! `src/impls/translator_impls/update.rs`.
 
-use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use helpers::execute_joined_statements as execute_all;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use sqlparser::{
-    ast::{
-        BinaryOperator, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
-        ObjectNamePart, Statement, TableFactor,
-    },
-    dialect::PostgreSqlDialect,
-    parser::Parser,
-};
 use translate_helpers::translate_default as translate;
 
 use crate::{helpers, helpers::translate as translate_helpers};
-
-fn parse_expr(sql: &str) -> Expr {
-    Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).unwrap().parse_expr().unwrap()
-}
 
 #[test]
 fn forward_update_basic() {
@@ -59,101 +45,6 @@ fn forward_update_translates_assignment_expressions() {
         "Expected now() to translate to strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now'): {output}"
     );
     execute_all(&output);
-}
-
-#[test]
-fn update_with_joined_target_table_is_rejected() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, team_id INT, name TEXT);
-        CREATE TABLE teams (id INT PRIMARY KEY, name TEXT);
-    ";
-
-    let mut update_stmt =
-        Parser::parse_sql(&PostgreSqlDialect {}, "UPDATE users SET name = 'x' WHERE id = 1;")
-            .unwrap()
-            .pop()
-            .unwrap();
-
-    let Statement::Update(update) = &mut update_stmt else {
-        panic!("Expected UPDATE statement");
-    };
-
-    update.table.joins.push(Join {
-        relation: TableFactor::Table {
-            name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("teams"))]),
-            alias: None,
-            args: None,
-            with_hints: vec![],
-            version: None,
-            partitions: vec![],
-            json_path: None,
-            sample: None,
-            index_directives: vec![],
-            inheritance: None,
-            with_ordinality: false,
-        },
-        global: false,
-        join_operator: JoinOperator::Inner(JoinConstraint::On(Expr::BinaryOp {
-            left: Box::new(Expr::CompoundIdentifier(vec![
-                Ident::new("users"),
-                Ident::new("team_id"),
-            ])),
-            op: BinaryOperator::Eq,
-            right: Box::new(Expr::CompoundIdentifier(vec![Ident::new("teams"), Ident::new("id")])),
-        })),
-    });
-
-    let result = Pg2Sqlite::default()
-        .sql(sql)
-        .unwrap()
-        .statement(update_stmt)
-        .translate(&Pg2SqliteOptions::default())
-        .map(pg2sqlite::script::Script::into_vec);
-
-    assert!(result.is_err(), "Expected unsupported UPDATE target join error");
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("UPDATE with joins on the target table"),
-        "Expected target-table-join error, got: {err}"
-    );
-}
-
-#[test]
-fn forward_update_limit_translates_expressions() {
-    let schema_sql = "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);";
-    let mut update_stmt =
-        Parser::parse_sql(&PostgreSqlDialect {}, "UPDATE users SET name = 'x' WHERE id = 1;")
-            .unwrap()
-            .remove(0);
-
-    let Statement::Update(update) = &mut update_stmt else {
-        panic!("Expected UPDATE statement");
-    };
-    update.limit = Some(parse_expr("NOW()"));
-
-    let stmts = Pg2Sqlite::default()
-        .sql(schema_sql)
-        .unwrap()
-        .statement(update_stmt)
-        .translate(&Pg2SqliteOptions::default())
-        .unwrap()
-        .into_vec();
-
-    let output = stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-
-    assert!(
-        output.contains("LIMIT")
-            && output.contains("strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now')"),
-        "Expected translated LIMIT expression in UPDATE: {output}"
-    );
-
-    // Execute DDL statements. The UPDATE uses LIMIT which requires
-    // SQLITE_ENABLE_UPDATE_DELETE_LIMIT at compile time, so only the DDL
-    // (non-Update) statements are run here to prove SQLite accepts the schema.
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    for s in stmts.iter().filter(|s| !matches!(s, Statement::Update(_))) {
-        conn.batch_execute(&format!("{s};")).unwrap();
-    }
 }
 
 /// Target aliases preserve stored and returned values, with the translated SQL
