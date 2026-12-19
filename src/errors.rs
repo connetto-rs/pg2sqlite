@@ -123,15 +123,11 @@ pub enum Error {
     /// Error that may occur during the reading of a file.
     ///
     /// Only available with the `std` feature; produced by the
-    /// filesystem-backed loaders on `Pg2Sqlite` (`file`, `ups`, `ups_until`,
-    /// `from_git`), which are themselves `std`-gated.
+    /// filesystem-backed loaders on `Pg2Sqlite` (`file`, `ups`, `ups_until`),
+    /// which are themselves `std`-gated.
     #[cfg(feature = "std")]
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
-    /// Error that may occur during git operations.
-    #[cfg(feature = "git")]
-    #[error("Git error: {0}")]
-    GitError(String),
     /// Translation cannot preserve the source construct.
     #[error(transparent)]
     TranslationRefusal(#[from] TranslationRefusal),
