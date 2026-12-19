@@ -468,6 +468,32 @@ fn an_ordering_over_a_declared_field_reads_the_recordset_column() {
     );
 }
 
+/// A nested query that does not read the rows leaves later field reads
+/// rewritten.
+#[test]
+fn a_field_read_after_an_unrelated_subquery_reads_the_recordset_column() {
+    let id = stored_uuid("json_extract(value, '$.id')");
+    let postgres = reverse(
+        &members_in(&format!(
+            "SELECT {}, {id} FROM json_each(current_link_ids()) \
+             WHERE EXISTS (SELECT 1 FROM members) AND {id} IS NOT NULL",
+            stored_uuid("json_extract(value, '$.namespace_id')")
+        )),
+        &links_paired(),
+    )
+    .expect("the subquery reads no field and the later read is declared");
+
+    assert_eq!(
+        postgres,
+        members_in(
+            "SELECT json_each.namespace_id, json_each.id FROM \
+             jsonb_to_recordset(current_setting('app.link_ids', true)::JSONB) \
+             AS json_each (namespace_id UUID, id UUID) \
+             WHERE EXISTS (SELECT 1 FROM members) AND json_each.id IS NOT NULL"
+        )
+    );
+}
+
 /// Only the paired function, bare or under `nullif(..., '')`, names the rows.
 #[test]
 fn json_each_over_another_document_keeps_the_row_source_refusal() {
