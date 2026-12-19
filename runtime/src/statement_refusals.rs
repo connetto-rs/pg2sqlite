@@ -260,26 +260,29 @@ mod with_diesel {
 
         /// Installs the authorizer on `connection`, replacing the one it had,
         /// and removes that one when nothing is refused.
+        ///
+        /// A connection whose own authorizer judges other contexts too calls
+        /// [`Self::decide`] from it instead.
         pub fn install(&self, connection: &mut SqliteConnection) {
             if self.refusals.is_empty() {
                 connection.remove_authorizer();
                 return;
             }
-            let refusals = Arc::clone(&self.refusals);
-            let refused = Arc::clone(&self.refused);
-            connection.on_authorize(move |context| {
-                let Some(write) = written(&context) else {
-                    return AuthorizerDecision::Allow;
-                };
-                match refusals.refusal(write) {
-                    Some(message) => {
-                        *refused.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(message.to_owned());
-                        AuthorizerDecision::Deny
-                    }
-                    None => AuthorizerDecision::Allow,
-                }
-            });
+            let authorizer =
+                Self { refusals: Arc::clone(&self.refusals), refused: Arc::clone(&self.refused) };
+            connection.on_authorize(move |context| authorizer.decide(&context));
+        }
+
+        /// Denies `context` when it is a write the refusals refuse, keeping
+        /// the message [`Self::refusal`] answers, and allows any other.
+        #[must_use]
+        pub fn decide(&self, context: &AuthorizerContext<'_>) -> AuthorizerDecision {
+            let Some(message) = written(context).and_then(|write| self.refusals.refusal(write))
+            else {
+                return AuthorizerDecision::Allow;
+            };
+            *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.to_owned());
+            AuthorizerDecision::Deny
         }
 
         /// The message PostgreSQL refuses the statement `error` reports with,

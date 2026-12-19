@@ -15,7 +15,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use diesel::{connection::SimpleConnection, prelude::*};
+use diesel::{
+    connection::SimpleConnection,
+    prelude::*,
+    sqlite::{AuthorizerContext, AuthorizerDecision},
+};
 use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, postgres_error};
 use pg2sqlite_runtime::statement_refusals::{Authorizer, TABLE};
 use sql_traits::structs::ParserDB;
@@ -266,6 +270,26 @@ fn the_deployments_own_writes_run_with_the_authorizer_removed() {
     exempt.store(false, Ordering::Relaxed);
     authorizer.install(&mut connection);
     assert_refused(&mut connection, &authorizer, "DELETE FROM items WHERE false", "table items");
+}
+
+/// A connection's own authorizer judging each statement through
+/// `Authorizer::decide` refuses what `install` refuses, with PostgreSQL's
+/// message, and a statement it denies itself carries no refusal.
+#[test]
+fn a_connections_own_authorizer_judges_through_decide() {
+    let (mut connection, _, authorizer) = authorized_replica();
+    let authorizer = Arc::new(authorizer);
+    let judge = Arc::clone(&authorizer);
+    connection.on_authorize(move |context| {
+        match context {
+            AuthorizerContext::Pragma(_) => AuthorizerDecision::Deny,
+            _ => judge.decide(&context),
+        }
+    });
+    assert_refused(&mut connection, &authorizer, "DELETE FROM listed WHERE false", "view listed");
+    connection.batch_execute("UPDATE item_view SET parent_id = 2 WHERE id = 1").unwrap();
+    let error = connection.batch_execute("PRAGMA user_version").unwrap_err();
+    assert_eq!(authorizer.refusal(&error), None);
 }
 
 /// With `items` in an attached database, every view reading it lives in the
