@@ -14,13 +14,13 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     structs::ParserDB,
-    traits::{ColumnLike, TableLike},
+    traits::{ColumnLike, TableLike, TriggerLike},
     utils::walk::{walk, walk_mut, walk_relations},
 };
 use sqlparser::ast::{
-    BinaryOperator, CreateTable, CreateTrigger, Expr, GroupByExpr, Ident, Insert, JoinConstraint,
-    JoinOperator, ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    Statement, TableFactor, TableWithJoins, TriggerObject, TriggerObjectKind, TriggerReferencing,
+    BinaryOperator, CreateTable, Expr, GroupByExpr, Ident, Insert, JoinConstraint, JoinOperator,
+    ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
+    TableFactor, TableWithJoins, TriggerObject, TriggerObjectKind, TriggerReferencing,
     TriggerReferencingType, Visitor, VisitorMut,
 };
 use sqlparser_plpgsql::embedded::{Block, NodeKind};
@@ -33,18 +33,18 @@ use crate::{errors::Error, impls::object_name::last_ident};
 /// Whether `trigger` fires once per row on SQLite, which a row trigger does
 /// and a statement trigger reading transition tables does through
 /// [`per_row`].
-pub(crate) fn runs_per_row(trigger: &CreateTrigger) -> bool {
+pub(crate) fn runs_per_row(trigger: &impl TriggerLike) -> bool {
     is_row_trigger(trigger) || reads_transition_rows(trigger)
 }
 
 /// Whether `trigger` is a statement trigger reading transition tables.
-pub(crate) fn reads_transition_rows(trigger: &CreateTrigger) -> bool {
-    !trigger.referencing.is_empty() && !is_row_trigger(trigger)
+pub(crate) fn reads_transition_rows(trigger: &impl TriggerLike) -> bool {
+    trigger.transition_tables().next().is_some() && !is_row_trigger(trigger)
 }
 
-fn is_row_trigger(trigger: &CreateTrigger) -> bool {
+fn is_row_trigger(trigger: &impl TriggerLike) -> bool {
     matches!(
-        trigger.trigger_object,
+        trigger.orientation(),
         Some(
             TriggerObjectKind::For(TriggerObject::Row)
                 | TriggerObjectKind::ForEach(TriggerObject::Row)

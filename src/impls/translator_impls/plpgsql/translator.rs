@@ -1585,12 +1585,13 @@ impl PlPgSqlTranslator {
 
         use crate::{
             impls::{
+                derived_writes::written_trigger_function,
                 translator_impls::create_trigger::{
                     body_schema, maintained_value, maintenance_facts, without_undeclared,
                 },
                 unlabelled_body::{folded_namespace, signature, unlabelled_value},
             },
-            traits::schema::{Schema, trigger_function},
+            traits::schema::Schema,
         };
         let source_schema = body_schema(schema, options);
         let assignments: Vec<_> = trigger
@@ -1604,7 +1605,13 @@ impl PlPgSqlTranslator {
             .maintenance_undeclared_fields(source_schema)?
             .map(|field| (field.row().name(), stored_ident_name(field.field()).into_owned()))
             .collect();
-        let namespace = folded_namespace(trigger, source_schema)?;
+        let function = written_trigger_function(trigger, source_schema)?;
+        let name = trigger.exec_body.as_ref().map(|execution| &execution.func_desc.name);
+        let block = name.map(|name| source_schema.trigger_function_body(name)).transpose()?;
+        let body = function.zip(block.flatten());
+        let namespace = body
+            .as_ref()
+            .and_then(|(function, block)| folded_namespace(function, block, source_schema));
         let normalize = |value| {
             Self::fold_trigger_specials_in(
                 without_undeclared(&unlabelled_value(value, namespace.as_ref()), &undeclared),
@@ -1617,10 +1624,7 @@ impl PlPgSqlTranslator {
             .iter()
             .map(|(column, _, value)| (column.clone(), value.clone()))
             .collect::<Vec<_>>();
-        if let Some(execution) = &trigger.exec_body
-            && let Some(function) = trigger_function(source_schema, &execution.func_desc.name)?
-            && let Some(block) = source_schema.trigger_function_body(&execution.func_desc.name)?
-        {
+        if let Some((function, block)) = body {
             Self::open_body(&block, &mut scope, options)?;
             let columns = crate::impls::object_name::resolve_translation_table(
                 source_schema,

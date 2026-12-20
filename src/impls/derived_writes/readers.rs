@@ -28,7 +28,7 @@ use super::{
     columns::{Columns, columns_read, row_columns_read},
     definer_hidden_read,
     firing::live_triggers,
-    foreign_key_left_to_server, key_name, trigger_chain,
+    foreign_key_left_to_server, key_name, trigger_chain, written_trigger_function,
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -104,10 +104,11 @@ fn read_triggers<'a>(
         {
             continue;
         }
+        let function = written_trigger_function(trigger, schema)?;
         read.push(ReadTrigger {
             trigger,
-            run: trigger_chain(trigger, schema, options)?,
-            left_out: definer_hidden_read(trigger, schema, options)?.is_some(),
+            run: trigger_chain(function, schema, options)?,
+            left_out: definer_hidden_read(trigger, || Ok(function), schema, options)?.is_some(),
         });
     }
     Ok(read)

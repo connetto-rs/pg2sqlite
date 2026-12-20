@@ -436,8 +436,12 @@ pub(crate) fn stored_table_name(table: &<ParserDB as DatabaseLike>::Table) -> Ob
 
 /// A column's name, quoted where the schema quotes it.
 pub(crate) fn declared_column_ident(column: &<ParserDB as DatabaseLike>::Column) -> Ident {
-    let name = column.column_name();
-    if column.column_name_is_quoted() { Ident::with_quote('"', name) } else { Ident::new(name) }
+    written_ident(column.column_name(), column.column_name_is_quoted())
+}
+
+/// `value` as a statement writes it, quoted when PostgreSQL stores it so.
+pub(crate) fn written_ident(value: &str, quoted: bool) -> Ident {
+    if quoted { Ident::with_quote('"', value) } else { Ident::new(value) }
 }
 
 #[cfg(all(test, feature = "std"))]

@@ -22,6 +22,17 @@ pub(crate) enum IntegerWidth {
     Big,
 }
 
+impl IntegerWidth {
+    /// The largest value the type holds.
+    pub(crate) fn max(self) -> i64 {
+        match self {
+            Self::Small => i64::from(i16::MAX),
+            Self::Regular => i64::from(i32::MAX),
+            Self::Big => i64::MAX,
+        }
+    }
+}
+
 /// The width of one of PostgreSQL's floating-point types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FloatWidth {

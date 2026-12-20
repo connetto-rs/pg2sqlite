@@ -157,21 +157,28 @@ fn register_left_out_triggers(
     initial_schema: Option<&ParserDB>,
     context: &mut TranslationContext<'_>,
 ) {
-    use sql_traits::traits::DatabaseLike;
+    use sql_traits::traits::{DatabaseLike, TriggerLike};
 
-    use crate::impls::derived_writes::definer_hidden_read;
+    use crate::impls::derived_writes::{definer_hidden_read, written_trigger_function};
 
     let mut left_out = Vec::new();
     if let Some(schema) = initial_schema {
         for trigger in schema.triggers() {
-            if let Ok(Some(_)) = definer_hidden_read(trigger, schema, context) {
-                left_out.push(last_ident_value_or_display(&trigger.name));
+            if let Ok(Some(_)) =
+                definer_hidden_read(trigger, || Ok(trigger.function(schema)), schema, context)
+            {
+                left_out.push(trigger.name().to_owned());
             }
         }
     }
     for statement in statements {
         if let Statement::CreateTrigger(trigger) = statement
-            && let Ok(Some(_)) = definer_hidden_read(trigger, &snapshots.schema, context)
+            && let Ok(Some(_)) = definer_hidden_read(
+                trigger,
+                || written_trigger_function(trigger, &snapshots.schema),
+                &snapshots.schema,
+                context,
+            )
         {
             left_out.push(last_ident_value_or_display(&trigger.name));
         }
@@ -198,7 +205,9 @@ fn register_unfired_triggers(
 
     use crate::{
         impls::translator_impls::unfired::unfired,
-        options::{TableTrigger, follow_table_triggers, table_trigger},
+        options::{
+            TableTrigger, follow_table_triggers, stored_table_trigger, written_table_trigger,
+        },
     };
 
     context.record_every_trigger(statements, initial_schema);
@@ -217,8 +226,10 @@ fn register_unfired_triggers(
             }
         }
     };
-    let mut live: Vec<TableTrigger> =
-        initial_schema.into_iter().flat_map(ParserDB::triggers).map(table_trigger).collect();
+    let mut live: Vec<TableTrigger> = initial_schema
+        .into_iter()
+        .flat_map(|schema| schema.triggers().map(|trigger| stored_table_trigger(trigger, schema)))
+        .collect();
     if let Some(schema) = initial_schema {
         read(&live, schema);
     }
@@ -226,7 +237,7 @@ fn register_unfired_triggers(
     for statement in statements {
         follow_table_triggers(&mut live, statement);
         if let Statement::CreateTrigger(trigger) = statement {
-            held.push(table_trigger(trigger));
+            held.push(written_table_trigger(trigger));
         }
     }
     read(&held, &snapshots.schema);
@@ -248,14 +259,15 @@ fn populate_prewalk_catalogs(
         use sql_traits::traits::DatabaseLike;
         schema.triggers()
     }) {
+        use sql_traits::traits::TriggerLike;
+
         if let Some(deferred) = DeferredTrigger::of(trigger)
             && !context.leaves_out_trigger(trigger)
         {
             context.add_deferred_trigger(deferred);
         }
-        if let Some(exec_body) = &trigger.exec_body {
-            context
-                .add_trigger_function_name(last_ident_value_or_display(&exec_body.func_desc.name));
+        if let Some(function) = trigger.function_name() {
+            context.add_trigger_function_name(function);
         }
     }
     for statement in statements {

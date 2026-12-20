@@ -16,7 +16,7 @@ use sql_traits::{
     traits::{FunctionLike, RoleLike},
 };
 use sqlparser::{
-    ast::{ArgMode, CreateFunction, Ident, Statement},
+    ast::{ArgMode, CreateFunction, Statement},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -25,7 +25,11 @@ use sqlparser::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::{Error, SqlParseError},
-    impls::{column_access, object_name::target_object_name, session_variable},
+    impls::{
+        column_access,
+        object_name::{target_object_name, written_ident},
+        session_variable,
+    },
     options::{Declaration, TranslationContext},
     script::HelperFunction,
     traits::TranslatorWithContext,
@@ -139,11 +143,6 @@ fn client_function(
 /// The name PostgreSQL stores `target` under, folded unless quoted.
 fn stored(target: &TargetName<'_>) -> String {
     IdentifierCase::AsWritten.compared_form(target.name(), target.name_is_quoted()).into_owned()
-}
-
-/// `value` as a statement writes it, quoted when PostgreSQL stores it so.
-fn written_ident(value: &str, quoted: bool) -> Ident {
-    if quoted { Ident::with_quote('"', value) } else { Ident::new(value) }
 }
 
 /// `function` as PostgreSQL names it in a message, `api.search(text)`.

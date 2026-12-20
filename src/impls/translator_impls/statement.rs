@@ -137,7 +137,8 @@ fn append_translated_create_trigger_statements(
 ) -> Result<(), Error> {
     use crate::traits::translator::TranslatorWithContext;
 
-    let left_to_server = definer_hidden_read(create_trigger, schema, options)?;
+    let written = || crate::impls::derived_writes::written_trigger_function(create_trigger, schema);
+    let left_to_server = definer_hidden_read(create_trigger, written, schema, options)?;
     let left_out = left_to_server.is_some() || is_unfired(create_trigger, schema, options)?;
     if let Some(reason) = left_to_server {
         emit(trigger_left_to_server(create_trigger, reason));

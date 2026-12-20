@@ -325,6 +325,74 @@ fn a_trigger_added_against_an_earlier_session_is_refused() {
     );
 }
 
+diesel::table! {
+    stamped_log (seq) {
+        seq -> Integer,
+        marker -> Text,
+    }
+}
+
+const MERGED_TRIGGERS_SCHEMA: &str = "
+    CREATE TABLE stamped (id INT PRIMARY KEY, tag TEXT NOT NULL, n INT NOT NULL);
+    CREATE TABLE stamped_log (seq SERIAL PRIMARY KEY, marker TEXT NOT NULL);
+    CREATE FUNCTION bump_stamped() RETURNS trigger AS $$
+    BEGIN NEW.tag := NEW.tag || '!'; RETURN NEW; END;
+    $$ LANGUAGE plpgsql;
+    CREATE FUNCTION log_stamped_tag() RETURNS trigger AS $$
+    BEGIN INSERT INTO stamped_log (marker) VALUES (NEW.tag); RETURN NULL; END;
+    $$ LANGUAGE plpgsql;
+    CREATE FUNCTION log_stamped_a() RETURNS trigger AS $$
+    BEGIN INSERT INTO stamped_log (marker) VALUES ('a'); RETURN NULL; END;
+    $$ LANGUAGE plpgsql;
+    CREATE FUNCTION log_stamped_b() RETURNS trigger AS $$
+    BEGIN INSERT INTO stamped_log (marker) VALUES ('b'); RETURN NULL; END;
+    $$ LANGUAGE plpgsql;
+    CREATE TRIGGER stamped_bump BEFORE UPDATE ON stamped
+        FOR EACH ROW EXECUTE FUNCTION bump_stamped();
+    CREATE TRIGGER stamped_inserted AFTER INSERT ON stamped
+        FOR EACH ROW EXECUTE FUNCTION log_stamped_tag();
+    CREATE TRIGGER stamped_counted AFTER UPDATE OF n ON stamped
+        FOR EACH ROW EXECUTE FUNCTION log_stamped_tag();
+    CREATE TRIGGER stamped_gone_b AFTER DELETE ON stamped
+        FOR EACH ROW EXECUTE FUNCTION log_stamped_b();
+    CREATE TRIGGER stamped_gone_a AFTER DELETE ON stamped
+        FOR EACH ROW EXECUTE FUNCTION log_stamped_a();
+";
+
+/// A batch against an earlier session's schema fires the triggers that
+/// session shares out over SQLite triggers, in name order, an `AFTER` one
+/// seeing what a `BEFORE` one assigned.
+#[test]
+fn a_batch_against_an_earlier_session_fires_its_shared_triggers() {
+    use diesel::connection::SimpleConnection;
+
+    let initial = Pg2Sqlite::default()
+        .sql(MERGED_TRIGGERS_SCHEMA)
+        .expect("parse")
+        .build_schema()
+        .expect("the earlier session builds");
+    let mut conn = apply_schema(MERGED_TRIGGERS_SCHEMA);
+    let batch = Pg2Sqlite::default()
+        .sql(
+            "INSERT INTO stamped (id, tag, n) VALUES (1, 'x', 0);
+             UPDATE stamped SET tag = 'y', n = 1 WHERE id = 1;
+             UPDATE stamped SET tag = 'z' WHERE id = 1;
+             DELETE FROM stamped WHERE id = 1;",
+        )
+        .expect("parse")
+        .translate_to_sql_with_schema(&initial, &Pg2SqliteOptions::default())
+        .expect("the batch translates");
+    for statement in batch.into_vec() {
+        conn.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    let markers: Vec<String> = stamped_log::table
+        .select(stamped_log::marker)
+        .order(stamped_log::seq.asc())
+        .load(&mut conn)
+        .expect("read log");
+    assert_eq!(markers, ["x", "y!", "a", "b"]);
+}
+
 /// Replacing a member's function checks the pair again against its new body.
 #[test]
 fn a_replaced_function_reading_an_assigned_field_is_refused() {
