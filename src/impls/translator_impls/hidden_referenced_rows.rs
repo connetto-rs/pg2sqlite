@@ -739,8 +739,8 @@ impl<'s> Key<'s> {
     }
 }
 
-/// Where each foreign key a schema holds sits among the keys [`Key::all`]
-/// gives, worked out once for the schema.
+/// Where each foreign key a schema holds sits among the keys of its tables in
+/// schema order, worked out once for the schema.
 pub(crate) struct KeyIndex {
     /// Each key, by the position of its table among the schema's tables and
     /// its position among the table's keys.
@@ -858,7 +858,7 @@ impl<'s> Graph<'_, 's> {
         self.index.key(self.schema, position)
     }
 
-    /// The keys referencing `table`, in the order [`Key::all`] gives them,
+    /// The keys referencing `table`, in the schema order of their tables,
     /// each by its position and with its referenced columns.
     fn referencing(&self, table: &CreateTable) -> &[(usize, Rc<[String]>)] {
         self.referencing.get(&address(table)).map_or(&[], Vec::as_slice)
