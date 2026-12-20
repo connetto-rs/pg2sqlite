@@ -280,7 +280,8 @@ const CAPPED_BY_BYPASSING_OWNER: Scenario = Scenario {
 
 /// A founding log the owner appends to, whose own trigger records the founder
 /// in `founder_grants`, running as whoever wrote the log row. PostgreSQL finds
-/// `founder_grants` when the trigger runs, so a later migration may create it.
+/// `founder_grants` when the trigger runs, so the batch may create it after
+/// the trigger.
 const FOUNDING_THROUGH_LOG: &str = "
 CREATE TABLE founding_log (organization_id TEXT NOT NULL, founder TEXT NOT NULL);
 CREATE FUNCTION authz.log_founding() RETURNS trigger
@@ -303,11 +304,9 @@ CREATE TRIGGER founding_log_grant AFTER INSERT ON founding_log
   FOR EACH ROW EXECUTE FUNCTION authz.grant_founder();
 ";
 
-/// A later migration, past a dropped draft table, adding `founder_grants`
-/// under row-level security that refuses every caller's insert.
+/// `founder_grants`, created after the triggers writing it, under row-level
+/// security that refuses every caller's insert.
 const LATE_FOUNDER_GRANTS: &str = "
-CREATE TABLE organization_drafts (id TEXT PRIMARY KEY);
-DROP TABLE organization_drafts;
 CREATE TABLE founder_grants (organization_id TEXT PRIMARY KEY, founder TEXT NOT NULL);
 ALTER TABLE founder_grants ENABLE ROW LEVEL SECURITY;
 CREATE POLICY founder_grants_insert ON founder_grants FOR INSERT WITH CHECK (false);
@@ -505,29 +504,24 @@ fn an_owner_the_policies_bind_founds_nothing() {
     );
 }
 
-/// Handing the founding function to an owner the policies bind in a later
-/// batch reaches the trigger already installed, which PostgreSQL then runs as
-/// that owner, so the change is refused as it is in one batch.
+/// Handing the founding function to an owner the policies bind after the
+/// policies reaches the trigger already installed, which PostgreSQL then runs
+/// as that owner, so the batch is refused.
 #[test]
-fn a_later_owner_change_reaches_the_installed_trigger() {
-    let installed = Pg2Sqlite::default()
-        .sql(&[BOUND_OWNER, &FOUNDED_BY_BYPASSING_OWNER.source()].concat())
-        .expect("parse")
-        .build_schema()
-        .expect("schema");
-    let message = Pg2Sqlite::default()
-        .sql(&FOUNDED_BY_BOUND_OWNER.ownership())
-        .expect("parse")
-        .translate_to_sql_with_schema(&installed, &options())
-        .expect_err("SQLite cannot apply the new owner's policies")
-        .to_string();
+fn an_owner_change_reaches_the_installed_trigger() {
+    let message = translate(
+        &[BOUND_OWNER, &FOUNDED_BY_BYPASSING_OWNER.source(), &FOUNDED_BY_BOUND_OWNER.ownership()]
+            .concat(),
+    )
+    .expect_err("SQLite cannot apply the new owner's policies")
+    .to_string();
     assert!(
         message.contains("trigger_bound_owner") && message.contains("organization_grants"),
         "{message}"
     );
 }
 
-/// Row-level security on a table that a later migration adds, which the
+/// Row-level security on a table created after the triggers, which the
 /// definer body never names, still exempts its owner, and the log trigger
 /// the body fires runs as that owner, so the founder's grant is stored.
 #[test]

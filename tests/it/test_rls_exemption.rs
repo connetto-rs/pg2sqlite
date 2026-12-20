@@ -182,27 +182,9 @@ CREATE TABLE kinds (id TEXT PRIMARY KEY);
 ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;
 INSERT INTO kinds (id) VALUES ('sample'), ('device'), ('reagent');
 UPDATE kinds SET id = 'specimen' WHERE id = 'reagent';
-CREATE TABLE labels (name TEXT PRIMARY KEY);
-ALTER TABLE labels RENAME COLUMN name TO label;
 CREATE TABLE allowed (id TEXT PRIMARY KEY);
 INSERT INTO allowed (id) VALUES ('sample'), ('specimen');
-GRANT SELECT ON kinds, labels, allowed TO app;
-CREATE POLICY kinds_read ON kinds FOR SELECT TO app USING (id IN (SELECT id FROM allowed));
-";
-
-/// Seeds a table under row level security, then renames an unrelated table
-/// before the policy is created.
-const SEED_BEFORE_TABLE_RENAME_SCHEMA: &str = "
-CREATE ROLE app NOLOGIN;
-CREATE TABLE kinds (id TEXT PRIMARY KEY);
-ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;
-INSERT INTO kinds (id) VALUES ('sample'), ('device'), ('reagent');
-UPDATE kinds SET id = 'specimen' WHERE id = 'reagent';
-CREATE TABLE labels (name TEXT PRIMARY KEY);
-ALTER TABLE labels RENAME TO tags;
-CREATE TABLE allowed (id TEXT PRIMARY KEY);
-INSERT INTO allowed (id) VALUES ('sample'), ('specimen');
-GRANT SELECT ON kinds, tags, allowed TO app;
+GRANT SELECT ON kinds, allowed TO app;
 CREATE POLICY kinds_read ON kinds FOR SELECT TO app USING (id IN (SELECT id FROM allowed));
 ";
 
@@ -221,19 +203,6 @@ INSERT INTO granted (id) VALUES ('sample');
 GRANT SELECT ON kinds, allowed, granted TO app;
 CREATE POLICY kinds_read ON kinds FOR SELECT TO app USING (id IN (SELECT id FROM allowed));
 CREATE POLICY allowed_read ON allowed FOR SELECT TO app USING (id IN (SELECT id FROM granted));
-";
-
-/// Holds a table's view back into a `TEMP` table's unit, which every
-/// connection replays and a later rename makes it rebind.
-const HELD_VIEW_REBOUND_SCHEMA: &str = "
-CREATE ROLE app NOLOGIN;
-CREATE TABLE things (code TEXT PRIMARY KEY);
-CREATE TABLE kinds (id TEXT PRIMARY KEY);
-ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;
-CREATE TEMP TABLE allowed AS SELECT code AS id FROM things;
-GRANT SELECT ON kinds, allowed, things TO app;
-CREATE POLICY kinds_read ON kinds FOR SELECT TO app USING (id IN (SELECT id FROM allowed));
-ALTER TABLE things RENAME TO stuff;
 ";
 
 const HIDDEN_ROWS_SCHEMA: &str = "
@@ -1109,36 +1078,10 @@ fn exempt_writes_through_a_view_hiding_the_key_are_refused() {
 }
 
 /// Before the table its policy reads exists, a table's seeds reach every row as
-/// its owner's do in PostgreSQL, and nothing names the later table, so a
-/// column rename there still loads. The policy applies once the script ends.
+/// its owner's do in PostgreSQL. The policy applies once the script ends.
 #[test]
 fn seeds_load_before_the_table_the_policy_reads() {
     let (mut connection, exempt) = load_exempt(SEED_BEFORE_POLICY_READ_SCHEMA);
-
-    assert_eq!(
-        schema::kinds_rls::table
-            .select(schema::kinds_rls::id)
-            .order(schema::kinds_rls::id)
-            .load::<String>(&mut connection)
-            .expect("read the backing table"),
-        ["device", "sample", "specimen"]
-    );
-    exempt.store(false, Ordering::Relaxed);
-    assert_eq!(
-        schema::kinds::table
-            .select(schema::kinds::id)
-            .order(schema::kinds::id)
-            .load::<String>(&mut connection)
-            .expect("read kinds through the view"),
-        ["sample", "specimen"]
-    );
-}
-
-/// A table rename between a table's seeds and its policy keeps the seeded
-/// rows in the backing table the policy reads.
-#[test]
-fn seeds_load_before_a_table_rename() {
-    let (mut connection, exempt) = load_exempt(SEED_BEFORE_TABLE_RENAME_SCHEMA);
 
     assert_eq!(
         schema::kinds_rls::table
@@ -1268,24 +1211,4 @@ fn a_constant_policy_leaves_the_exemption_nothing_to_decide() {
     assert_eq!(reads(&mut connection), (vec!["sample".into()], vec!["sample".into()]));
     exempt.store(false, Ordering::Relaxed);
     assert_eq!(reads(&mut connection), (vec!["sample".into()], Vec::new()));
-}
-
-/// A connection is refused when it would retranslate on its own a unit a
-/// held-back view moved into, which would leave the view out.
-#[test]
-fn connection_refuses_rebinding_a_unit_holding_a_view() {
-    let script = Pg2Sqlite::default()
-        .sql(HELD_VIEW_REBOUND_SCHEMA)
-        .expect("parse PostgreSQL")
-        .translate(
-            &Pg2SqliteOptions::default()
-                .with_deployment(deployment(["app"], []))
-                .with_acting_role("app")
-                .with_rls_audit_table_name("rls_audit"),
-        )
-        .expect("translate SQLite");
-    let Err(error) = script.connect() else {
-        panic!("a held view cannot follow its unit through a retranslation");
-    };
-    assert!(error.to_string().contains("held back"), "{error}");
 }

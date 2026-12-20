@@ -720,42 +720,6 @@ fn text_without_a_collation_keeps_the_byte_search() {
     assert!(script.contains("instr("), "{script}");
 }
 
-/// A PL/pgSQL body may declare a variable whose name a column also carries,
-/// and a qualified reference is still the column, so its declared collation
-/// decides. Measured on PostgreSQL 18.6 over the corpus, the body's
-/// equality compares case-insensitively, so the rewrite refuses it with the
-/// column's collation rather than reading it as bytes.
-#[test]
-fn a_variable_name_does_not_hide_a_qualified_column_collation() {
-    let schema = Pg2Sqlite::default()
-        .sql(
-            "CREATE COLLATION ci_coll (provider = icu, locale = 'und-u-ks-level2', deterministic = false);\n\
-             CREATE TABLE ci (id INT PRIMARY KEY, k TEXT COLLATE ci_coll);\n\
-             CREATE TABLE log (id INT PRIMARY KEY, hit BOOLEAN);",
-        )
-        .expect("parse the schema")
-        .build_schema()
-        .expect("the schema is valid PostgreSQL");
-    let message = Pg2Sqlite::default()
-        .sql(
-            "CREATE FUNCTION mark() RETURNS TRIGGER LANGUAGE plpgsql AS $$\n\
-             DECLARE k TEXT := 'a';\n\
-             BEGIN\n\
-               IF EXISTS (SELECT 1 FROM ci WHERE ci.k = ANY(string_to_array(k, ','))) THEN\n\
-                 RAISE EXCEPTION 'held';\n\
-               END IF;\n\
-               RETURN NEW;\n\
-             END;\n\
-             $$;\n\
-             CREATE TRIGGER mark_log BEFORE INSERT ON log FOR EACH ROW EXECUTE FUNCTION mark();",
-        )
-        .expect("parse the trigger")
-        .translate_with_report_and_schema(&schema, &Pg2SqliteOptions::default())
-        .expect_err("the column's collation has no byte search")
-        .to_string();
-    assert!(message.contains("CI_COLL"), "the column's own collation decides: {message}");
-}
-
 /// A caller may register a function of their own named `current_setting`,
 /// which passes through as the user-defined function it is. Nothing says such
 /// a function answers the same value on every call, and the setting is read

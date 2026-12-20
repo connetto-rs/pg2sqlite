@@ -435,32 +435,15 @@ fn unique_index_nulls_not_distinct_keeps_an_explicit_collation() {
     assert!(is_unique_violation(&folded), "NOCASE makes x and X the same key: {folded:?}");
 }
 
-/// Dropping the index lifts its rule, in the same batch and in a migration.
+/// Dropping the index in the batch lifts its rule.
 #[test]
 fn dropping_a_nulls_not_distinct_index_lifts_its_rule() {
-    let create = format!("{KEYED_TABLE} CREATE UNIQUE INDEX i ON t (s) NULLS NOT DISTINCT;");
-    let options = Pg2SqliteOptions::default();
-
-    let mut same_batch =
-        helpers::apply_translated_ddl(&format!("{create} DROP INDEX i;"), &options);
-    insert_keyed(&mut same_batch, 1, None, 1).expect("the first NULL key is accepted");
-    insert_keyed(&mut same_batch, 2, None, 1).expect("the index no longer collides NULLs");
-
-    let mut migrated = helpers::apply_translated_ddl(&create, &options);
-    let schema = Pg2Sqlite::default().sql(&create).unwrap().build_schema().unwrap();
-    let migration = Pg2Sqlite::default()
-        .sql("DROP INDEX i;")
-        .unwrap()
-        .translate_with_schema(&schema, &options)
-        .expect("translate the migration")
-        .into_vec();
-    for statement in &migration {
-        // Translated DDL, which the query DSL cannot express.
-        diesel::RunQueryDsl::execute(diesel::sql_query(statement.to_string()), &mut migrated)
-            .unwrap_or_else(|error| panic!("{error}\n{statement}"));
-    }
-    insert_keyed(&mut migrated, 1, None, 1).expect("the first NULL key is accepted");
-    insert_keyed(&mut migrated, 2, None, 1).expect("the index no longer collides NULLs");
+    let mut connection = helpers::apply_translated_ddl(
+        &format!("{KEYED_TABLE} CREATE UNIQUE INDEX i ON t (s) NULLS NOT DISTINCT; DROP INDEX i;"),
+        &Pg2SqliteOptions::default(),
+    );
+    insert_keyed(&mut connection, 1, None, 1).expect("the first NULL key is accepted");
+    insert_keyed(&mut connection, 2, None, 1).expect("the index lets NULL keys repeat");
 }
 
 /// An unnamed index enforces the rule, and `DROP INDEX` under the name

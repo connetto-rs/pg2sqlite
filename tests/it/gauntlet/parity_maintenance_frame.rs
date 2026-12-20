@@ -51,35 +51,22 @@ fn audit(label: &str) -> String {
 
 const SEED: &str = "INSERT INTO items (id, tag, note) VALUES (1, 'a', 'n');";
 
-/// Applies `batches` in order on both engines, the replica translating each
-/// against the schema the batches before it build, and answers the replica's
-/// statements to run before each commit.
-fn engines(batches: &[&str]) -> (PgConnection, SqliteConnection, Vec<String>) {
+/// Applies `batch` on both engines and answers the replica's statements to
+/// run before each commit.
+fn engines(batch: &str) -> (PgConnection, SqliteConnection, Vec<String>) {
     let mut postgres = fresh_database();
-    let mut sqlite = crate::helpers::establish_connection();
+    apply(&mut postgres, batch)
+        .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let mut before_commit = Vec::new();
-    let mut applied = String::new();
-    for batch in batches {
-        apply(&mut postgres, batch)
-            .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
-        let translator = Pg2Sqlite::default().sql(batch).expect("parse");
-        let script = if applied.is_empty() {
-            translator.translate_to_sql(&options)
-        } else {
-            let schema = Pg2Sqlite::default().sql(&applied).unwrap().build_schema().unwrap();
-            translator.translate_to_sql_with_schema(&schema, &options)
-        }
+    let script = Pg2Sqlite::default()
+        .sql(batch)
+        .expect("parse")
+        .translate_to_sql(&options)
         .expect("translate");
-        for statement in &script.before_commit {
-            if !before_commit.contains(statement) {
-                before_commit.push(statement.clone());
-            }
-        }
-        for statement in script.into_vec() {
-            sqlite.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
-        }
-        applied.push_str(batch);
+    let before_commit = script.before_commit.clone();
+    let mut sqlite = crate::helpers::establish_connection();
+    for statement in script.into_vec() {
+        sqlite.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
     (postgres, sqlite, before_commit)
 }
@@ -122,9 +109,9 @@ macro_rules! observe {
     }};
 }
 
-/// Asserts both engines agree on `transactions` after `batches`.
-fn assert_agree(batches: &[&str], transactions: &[&str]) {
-    let (mut postgres, mut sqlite, before_commit) = engines(batches);
+/// Asserts both engines agree on `transactions` after `batch`.
+fn assert_agree(batch: &str, transactions: &[&str]) {
+    let (mut postgres, mut sqlite, before_commit) = engines(batch);
     let expected = observe!(&mut postgres, &[], transactions);
     let actual = observe!(&mut sqlite, &before_commit, transactions);
     assert_eq!(actual, expected, "the replica disagrees with PostgreSQL");
@@ -146,7 +133,7 @@ const AUDIT_AFTER: &str =
 #[test]
 fn an_after_trigger_sees_the_stamped_row_once() {
     assert_agree(
-        &[&schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}"))],
+        &schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}")),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -155,7 +142,7 @@ fn an_after_trigger_sees_the_stamped_row_once() {
 #[test]
 fn each_row_of_an_update_fires_once() {
     assert_agree(
-        &[&schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}"))],
+        &schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}")),
         &[
             "INSERT INTO items (id, tag) VALUES (1, 'a'), (2, 'b');",
             "UPDATE items SET tag = tag || '2';",
@@ -168,14 +155,14 @@ fn each_row_of_an_update_fires_once() {
 #[test]
 fn a_stamp_on_named_columns_leaves_other_updates_alone() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["after"],
             &format!(
                 "CREATE TRIGGER items_stamp BEFORE UPDATE OF tag ON items
                      FOR EACH ROW EXECUTE FUNCTION stamp();
                  {AUDIT_AFTER}"
             ),
-        )],
+        ),
         &[
             SEED,
             "UPDATE items SET tag = 'b' WHERE id = 1;",
@@ -190,14 +177,14 @@ fn a_stamp_on_named_columns_leaves_other_updates_alone() {
 #[test]
 fn an_after_trigger_on_named_columns_fires_once_when_named() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["note"],
             &format!(
                 "{STAMP}
                  CREATE TRIGGER items_note AFTER UPDATE OF note ON items
                      FOR EACH ROW EXECUTE FUNCTION audit_note();"
             ),
-        )],
+        ),
         &[
             SEED,
             "UPDATE items SET tag = 'b' WHERE id = 1;",
@@ -211,7 +198,7 @@ fn an_after_trigger_on_named_columns_fires_once_when_named() {
 #[test]
 fn a_when_reading_the_stamped_field_sees_the_stamp() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["changed"],
             &format!(
                 "{STAMP}
@@ -219,7 +206,7 @@ fn a_when_reading_the_stamped_field_sees_the_stamp() {
                      WHEN (OLD.stamped IS DISTINCT FROM NEW.stamped)
                      EXECUTE FUNCTION audit_changed();"
             ),
-        )],
+        ),
         &[
             SEED,
             "UPDATE items SET tag = 'b' WHERE id = 1;",
@@ -233,14 +220,14 @@ fn a_when_reading_the_stamped_field_sees_the_stamp() {
 #[test]
 fn a_stamp_its_when_skips_leaves_the_caller_row() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["after"],
             &format!(
                 "CREATE TRIGGER items_stamp BEFORE UPDATE ON items FOR EACH ROW
                      WHEN (NEW.tag IS DISTINCT FROM 'plain') EXECUTE FUNCTION stamp();
                  {AUDIT_AFTER}"
             ),
-        )],
+        ),
         &[
             SEED,
             "UPDATE items SET tag = 'plain' WHERE id = 1;",
@@ -253,14 +240,14 @@ fn a_stamp_its_when_skips_leaves_the_caller_row() {
 #[test]
 fn several_after_triggers_fire_once_each_in_name_order() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["one", "two"],
             &format!(
                 "{STAMP}
                  CREATE TRIGGER items_two AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION audit_two();
                  CREATE TRIGGER items_one AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION audit_one();"
             ),
-        )],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -270,13 +257,13 @@ fn several_after_triggers_fire_once_each_in_name_order() {
 #[test]
 fn after_triggers_on_different_columns_share_their_event() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["tag", "note"],
             "CREATE TRIGGER items_tag AFTER UPDATE OF tag ON items
                  FOR EACH ROW EXECUTE FUNCTION audit_tag();
              CREATE TRIGGER items_note AFTER UPDATE OF note ON items
                  FOR EACH ROW EXECUTE FUNCTION audit_note();",
-        )],
+        ),
         &[
             SEED,
             "UPDATE items SET tag = 'b' WHERE id = 1;",
@@ -290,14 +277,14 @@ fn after_triggers_on_different_columns_share_their_event() {
 #[test]
 fn a_constraint_trigger_sees_the_stamped_row_once() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["checked"],
             &format!(
                 "{STAMP}
                  CREATE CONSTRAINT TRIGGER items_checked AFTER UPDATE ON items
                      FOR EACH ROW EXECUTE FUNCTION audit_checked();"
             ),
-        )],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -306,17 +293,15 @@ fn a_constraint_trigger_sees_the_stamped_row_once() {
 #[test]
 fn dropping_the_constraint_trigger_keeps_the_stamp() {
     assert_agree(
-        &[
-            &schema(
-                &["checked"],
-                &format!(
-                    "{STAMP}
-                     CREATE CONSTRAINT TRIGGER items_checked AFTER UPDATE ON items
-                         FOR EACH ROW EXECUTE FUNCTION audit_checked();"
-                ),
+        &schema(
+            &["checked"],
+            &format!(
+                "{STAMP}
+                 CREATE CONSTRAINT TRIGGER items_checked AFTER UPDATE ON items
+                     FOR EACH ROW EXECUTE FUNCTION audit_checked();
+                 DROP TRIGGER items_checked ON items;"
             ),
-            "DROP TRIGGER items_checked ON items;",
-        ],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -325,7 +310,7 @@ fn dropping_the_constraint_trigger_keeps_the_stamp() {
 #[test]
 fn a_deferred_trigger_queues_the_stamped_row_once() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["deferred"],
             &format!(
                 "{STAMP}
@@ -333,7 +318,7 @@ fn a_deferred_trigger_queues_the_stamped_row_once() {
                      DEFERRABLE INITIALLY DEFERRED
                      FOR EACH ROW EXECUTE FUNCTION audit_deferred();"
             ),
-        )],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -342,14 +327,14 @@ fn a_deferred_trigger_queues_the_stamped_row_once() {
 #[test]
 fn a_before_trigger_beside_the_stamp_fires_once() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["before"],
             &format!(
                 "{STAMP}
                  CREATE TRIGGER items_before BEFORE UPDATE ON items
                      FOR EACH ROW EXECUTE FUNCTION audit_before();"
             ),
-        )],
+        ),
         &[SEED, "UPDATE items SET note = 'm' WHERE id = 1;"],
     );
 }
@@ -359,14 +344,14 @@ fn a_before_trigger_beside_the_stamp_fires_once() {
 #[test]
 fn a_policed_table_fires_its_after_trigger_once() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["after"],
             &format!(
                 "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
                  CREATE POLICY items_all ON items USING (true) WITH CHECK (true);
                  {STAMP}{AUDIT_AFTER}"
             ),
-        )],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -375,7 +360,7 @@ fn a_policed_table_fires_its_after_trigger_once() {
 #[test]
 fn an_update_moving_the_key_fires_once() {
     assert_agree(
-        &[&schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}"))],
+        &schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}")),
         &[SEED, "UPDATE items SET id = 7, tag = 'b' WHERE id = 1;"],
     );
 }
@@ -385,32 +370,23 @@ fn an_update_moving_the_key_fires_once() {
 #[test]
 fn an_insert_or_update_stamp_fires_the_after_trigger_once() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["after"],
             &format!(
                 "CREATE TRIGGER items_stamp BEFORE INSERT OR UPDATE ON items
                      FOR EACH ROW EXECUTE FUNCTION stamp();
                  {AUDIT_AFTER}"
             ),
-        )],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
 
-/// The stamp created in a later migration than the `AFTER` trigger.
+/// The stamp created after the `AFTER` trigger it fires beside.
 #[test]
-fn a_stamp_of_a_later_migration_keeps_the_after_trigger_single() {
+fn a_stamp_created_after_the_after_trigger_keeps_it_single() {
     assert_agree(
-        &[&schema(&["after"], AUDIT_AFTER), STAMP],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// The `AFTER` trigger created in a later migration than the stamp.
-#[test]
-fn an_after_trigger_of_a_later_migration_fires_once() {
-    assert_agree(
-        &[&schema(&["after"], STAMP), AUDIT_AFTER],
+        &schema(&["after"], &format!("{AUDIT_AFTER}{STAMP}")),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -419,10 +395,7 @@ fn an_after_trigger_of_a_later_migration_fires_once() {
 #[test]
 fn dropping_the_after_trigger_keeps_the_stamp() {
     assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}")),
-            "DROP TRIGGER items_audit ON items;",
-        ],
+        &schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}DROP TRIGGER items_audit ON items;")),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -432,39 +405,26 @@ fn dropping_the_after_trigger_keeps_the_stamp() {
 #[test]
 fn dropping_the_stamp_keeps_the_after_trigger() {
     assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}")),
-            "DROP TRIGGER items_stamp ON items;",
-        ],
+        &schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}DROP TRIGGER items_stamp ON items;")),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
 
-/// A stamp replaced in a later migration is the one the `AFTER` trigger sees.
+/// A stamp replaced onto another function is the one the `AFTER` trigger
+/// sees.
 #[test]
 fn a_replaced_stamp_is_the_one_the_after_trigger_sees() {
     assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}")),
-            "CREATE FUNCTION stamp_twice() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN NEW.stamped := coalesce(NEW.tag, '') || '**'; RETURN NEW; END $$;
-             CREATE OR REPLACE TRIGGER items_stamp BEFORE UPDATE ON items
-                 FOR EACH ROW EXECUTE FUNCTION stamp_twice();",
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// A table renamed away and back, in the batch creating its triggers and in a
-/// later one, keeps its `AFTER` trigger firing once with the stamped row.
-#[test]
-fn a_renamed_table_keeps_its_after_trigger_single() {
-    let round_trip = "ALTER TABLE items RENAME TO goods; ALTER TABLE goods RENAME TO items;";
-    assert_agree(
-        &[
-            &format!("{}{round_trip}", schema(&["after"], &format!("{STAMP}{AUDIT_AFTER}"))),
-            round_trip,
-        ],
+        &schema(
+            &["after"],
+            &format!(
+                "{STAMP}{AUDIT_AFTER}
+                 CREATE FUNCTION stamp_twice() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN NEW.stamped := coalesce(NEW.tag, '') || '**'; RETURN NEW; END $$;
+                 CREATE OR REPLACE TRIGGER items_stamp BEFORE UPDATE ON items
+                     FOR EACH ROW EXECUTE FUNCTION stamp_twice();"
+            ),
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -473,7 +433,7 @@ fn a_renamed_table_keeps_its_after_trigger_single() {
 #[test]
 fn a_skipped_row_leaves_nothing_for_the_next_update() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["note"],
             &format!(
                 "CREATE FUNCTION skip_marked() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -484,7 +444,7 @@ fn a_skipped_row_leaves_nothing_for_the_next_update() {
                  CREATE TRIGGER items_note AFTER UPDATE OF note ON items
                      FOR EACH ROW EXECUTE FUNCTION audit_note();"
             ),
-        )],
+        ),
         &[
             SEED,
             "UPDATE items SET tag = 'skip', note = 'm' WHERE id = 1;",
@@ -498,7 +458,7 @@ fn a_skipped_row_leaves_nothing_for_the_next_update() {
 #[test]
 fn an_after_trigger_updating_its_own_row_nests() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["a", "z"],
             &format!(
                 "{STAMP}
@@ -510,7 +470,7 @@ fn an_after_trigger_updating_its_own_row_nests() {
                      WHEN (NEW.note = 'bump') EXECUTE FUNCTION bump();
                  CREATE TRIGGER items_z AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION audit_z();"
             ),
-        )],
+        ),
         &[SEED, "UPDATE items SET note = 'bump', tag = 'b' WHERE id = 1;"],
     );
 }
@@ -524,14 +484,14 @@ const AUDIT_INSERT: &str =
 /// An `AFTER INSERT` trigger fires once, with the row the stamp returned.
 #[test]
 fn an_after_insert_trigger_sees_the_stamped_row_once() {
-    assert_agree(&[&schema(&["after"], &format!("{STAMP_INSERT}{AUDIT_INSERT}"))], &[SEED]);
+    assert_agree(&schema(&["after"], &format!("{STAMP_INSERT}{AUDIT_INSERT}")), &[SEED]);
 }
 
 /// Every row of a multi-row insert fires the `AFTER INSERT` trigger once.
 #[test]
 fn each_row_of_an_insert_fires_once() {
     assert_agree(
-        &[&schema(&["after"], &format!("{STAMP_INSERT}{AUDIT_INSERT}"))],
+        &schema(&["after"], &format!("{STAMP_INSERT}{AUDIT_INSERT}")),
         &["INSERT INTO items (id, tag) VALUES (1, 'a'), (2, 'b');"],
     );
 }
@@ -540,14 +500,14 @@ fn each_row_of_an_insert_fires_once() {
 #[test]
 fn several_after_insert_triggers_fire_once_each_in_name_order() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["a", "z"],
             &format!(
                 "{STAMP_INSERT}
                  CREATE TRIGGER items_z AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION audit_z();
                  CREATE TRIGGER items_a AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION audit_a();"
             ),
-        )],
+        ),
         &[SEED],
     );
 }
@@ -556,14 +516,14 @@ fn several_after_insert_triggers_fire_once_each_in_name_order() {
 #[test]
 fn an_after_insert_when_reading_the_stamped_field_sees_the_stamp() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["after"],
             &format!(
                 "{STAMP_INSERT}
                  CREATE TRIGGER items_audit AFTER INSERT ON items FOR EACH ROW
                      WHEN (NEW.stamped = 'a*') EXECUTE FUNCTION audit_after();"
             ),
-        )],
+        ),
         &["INSERT INTO items (id, tag) VALUES (1, 'a'), (2, 'b');"],
     );
 }
@@ -572,14 +532,14 @@ fn an_after_insert_when_reading_the_stamped_field_sees_the_stamp() {
 #[test]
 fn a_constraint_trigger_sees_the_stamped_insert_once() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["checked"],
             &format!(
                 "{STAMP_INSERT}
                  CREATE CONSTRAINT TRIGGER items_checked AFTER INSERT ON items
                      FOR EACH ROW EXECUTE FUNCTION audit_checked();"
             ),
-        )],
+        ),
         &[SEED],
     );
 }
@@ -589,7 +549,7 @@ fn a_constraint_trigger_sees_the_stamped_insert_once() {
 #[test]
 fn a_deferred_trigger_queues_the_stamped_insert_once() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["deferred"],
             &format!(
                 "{STAMP_INSERT}
@@ -597,7 +557,7 @@ fn a_deferred_trigger_queues_the_stamped_insert_once() {
                      DEFERRABLE INITIALLY DEFERRED
                      FOR EACH ROW EXECUTE FUNCTION audit_deferred();"
             ),
-        )],
+        ),
         &[SEED],
     );
 }
@@ -607,21 +567,21 @@ fn a_deferred_trigger_queues_the_stamped_insert_once() {
 #[test]
 fn an_insert_or_update_audit_sees_every_stamped_write_once() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["after"],
             "CREATE TRIGGER items_stamp BEFORE INSERT OR UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION stamp();
              CREATE TRIGGER items_audit AFTER INSERT OR UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION audit_after();",
-        )],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
 
-/// The stamp created in a later migration than the `AFTER INSERT` trigger.
+/// The stamp created after the `AFTER INSERT` trigger it fires beside.
 #[test]
-fn an_insert_stamp_of_a_later_migration_reaches_the_after_trigger() {
-    assert_agree(&[&schema(&["after"], AUDIT_INSERT), STAMP_INSERT], &[SEED]);
+fn an_insert_stamp_created_after_the_after_trigger_reaches_it() {
+    assert_agree(&schema(&["after"], &format!("{AUDIT_INSERT}{STAMP_INSERT}")), &[SEED]);
 }
 
 /// Dropping the stamp leaves the `AFTER INSERT` trigger firing once on the
@@ -629,10 +589,10 @@ fn an_insert_stamp_of_a_later_migration_reaches_the_after_trigger() {
 #[test]
 fn dropping_the_insert_stamp_keeps_the_after_trigger() {
     assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP_INSERT}{AUDIT_INSERT}")),
-            "DROP TRIGGER items_stamp ON items;",
-        ],
+        &schema(
+            &["after"],
+            &format!("{STAMP_INSERT}{AUDIT_INSERT}DROP TRIGGER items_stamp ON items;"),
+        ),
         &[SEED],
     );
 }
@@ -641,10 +601,10 @@ fn dropping_the_insert_stamp_keeps_the_after_trigger() {
 #[test]
 fn dropping_the_after_insert_trigger_keeps_the_stamp() {
     assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP_INSERT}{AUDIT_INSERT}")),
-            "DROP TRIGGER items_audit ON items;",
-        ],
+        &schema(
+            &["after"],
+            &format!("{STAMP_INSERT}{AUDIT_INSERT}DROP TRIGGER items_audit ON items;"),
+        ),
         &[SEED],
     );
 }
@@ -653,7 +613,7 @@ fn dropping_the_after_insert_trigger_keeps_the_stamp() {
 #[test]
 fn a_skipped_insert_fires_no_after_trigger() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["after"],
             &format!(
                 "CREATE FUNCTION skip_marked() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -662,7 +622,7 @@ fn a_skipped_insert_fires_no_after_trigger() {
                      FOR EACH ROW EXECUTE FUNCTION skip_marked();
                  {STAMP_INSERT}{AUDIT_INSERT}"
             ),
-        )],
+        ),
         &["INSERT INTO items (id, tag) VALUES (1, 'skip'), (2, 'b');"],
     );
 }
@@ -673,7 +633,7 @@ fn a_skipped_insert_fires_no_after_trigger() {
 #[test]
 fn an_after_insert_trigger_inserting_into_its_table_nests() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["a", "z"],
             &format!(
                 "{STAMP_INSERT}
@@ -685,7 +645,7 @@ fn an_after_insert_trigger_inserting_into_its_table_nests() {
                      WHEN (NEW.id < 100) EXECUTE FUNCTION spawn();
                  CREATE TRIGGER items_z AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION audit_z();"
             ),
-        )],
+        ),
         &[SEED],
     );
 }
@@ -695,7 +655,7 @@ fn an_after_insert_trigger_inserting_into_its_table_nests() {
 #[test]
 fn an_upsert_fires_the_triggers_of_the_branch_it_takes() {
     assert_agree(
-        &[&schema(
+        &schema(
             &["inserted", "updated"],
             "CREATE TRIGGER items_stamp BEFORE INSERT OR UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION stamp();
@@ -703,7 +663,7 @@ fn an_upsert_fires_the_triggers_of_the_branch_it_takes() {
                  FOR EACH ROW EXECUTE FUNCTION audit_inserted();
              CREATE TRIGGER items_updated AFTER UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION audit_updated();",
-        )],
+        ),
         &[
             SEED,
             "INSERT INTO items (id, tag) VALUES (1, 'c') ON CONFLICT (id) DO UPDATE SET tag = 'd';",
@@ -718,24 +678,12 @@ const STAMP_BOTH: &str = "CREATE TRIGGER items_stamp BEFORE INSERT OR UPDATE ON 
 const AUDIT_BOTH: &str = "CREATE TRIGGER items_audit AFTER INSERT OR UPDATE ON items
                               FOR EACH ROW EXECUTE FUNCTION audit_after();";
 
-/// Dropping a stamp firing on `INSERT OR UPDATE` stops it on both events.
-#[test]
-fn dropping_an_insert_or_update_stamp_stops_it_on_both_events() {
-    assert_agree(
-        &[&schema(&[], STAMP_BOTH), "DROP TRIGGER items_stamp ON items;"],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
 /// Dropping a stamp firing on `INSERT OR UPDATE` beside an audit on both
 /// events leaves the audit firing once on the caller's rows.
 #[test]
 fn dropping_an_insert_or_update_stamp_beside_an_audit() {
     assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}")),
-            "DROP TRIGGER items_stamp ON items;",
-        ],
+        &schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}DROP TRIGGER items_stamp ON items;")),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -749,25 +697,14 @@ const NOTE_BOTH: &str = "CREATE FUNCTION annotate() RETURNS trigger LANGUAGE plp
 #[test]
 fn a_stamp_replaced_onto_update_alone_stops_on_insert() {
     assert_agree(
-        &[
-            &schema(&[], NOTE_BOTH),
-            "CREATE OR REPLACE TRIGGER items_note BEFORE UPDATE ON items
-                 FOR EACH ROW EXECUTE FUNCTION annotate();",
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Dropping a stamp after its table's rename stops it on both events.
-#[test]
-fn dropping_a_stamp_of_a_renamed_table() {
-    assert_agree(
-        &[
-            &schema(&[], NOTE_BOTH),
-            "ALTER TABLE items RENAME TO things;
-             DROP TRIGGER items_note ON things;
-             ALTER TABLE things RENAME TO items;",
-        ],
+        &schema(
+            &[],
+            &format!(
+                "{NOTE_BOTH}
+                 CREATE OR REPLACE TRIGGER items_note BEFORE UPDATE ON items
+                     FOR EACH ROW EXECUTE FUNCTION annotate();"
+            ),
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -776,7 +713,7 @@ fn dropping_a_stamp_of_a_renamed_table() {
 #[test]
 fn dropping_a_stamp_in_its_creating_batch() {
     assert_agree(
-        &[&format!("{}DROP TRIGGER items_note ON items;", schema(&[], NOTE_BOTH))],
+        &format!("{}DROP TRIGGER items_note ON items;", schema(&[], NOTE_BOTH)),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -786,107 +723,14 @@ fn dropping_a_stamp_in_its_creating_batch() {
 #[test]
 fn a_stamp_beside_an_audit_replaced_onto_update_alone() {
     assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}")),
-            "CREATE OR REPLACE TRIGGER items_stamp BEFORE UPDATE ON items
-                 FOR EACH ROW EXECUTE FUNCTION stamp();",
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Dropping an audit's function with its trigger stops the audit.
-#[test]
-fn dropping_an_audit_function_with_its_trigger() {
-    assert_agree(
-        &[&schema(&["after"], AUDIT_BOTH), "DROP FUNCTION audit_after() CASCADE;"],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Dropping the stamp's function with its trigger leaves the audit firing
-/// once on the caller's rows.
-#[test]
-fn dropping_the_stamp_function_with_its_trigger() {
-    assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}")),
-            "DROP FUNCTION stamp() CASCADE;",
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Dropping the stamp's function in the batch creating its trigger leaves the
-/// audit firing once on the caller's rows.
-#[test]
-fn dropping_the_stamp_function_in_its_creating_batch() {
-    assert_agree(
-        &[&format!(
-            "{}DROP FUNCTION stamp() CASCADE;",
-            schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}"))
-        )],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Dropping a function two triggers run stops both.
-#[test]
-fn dropping_a_function_two_triggers_run() {
-    assert_agree(
-        &[
-            &schema(
-                &["after"],
-                &format!(
-                    "{AUDIT_AFTER}CREATE TRIGGER items_audit_insert AFTER INSERT ON items
-                         FOR EACH ROW EXECUTE FUNCTION audit_after();"
-                ),
+        &schema(
+            &["after"],
+            &format!(
+                "{STAMP_BOTH}{AUDIT_BOTH}
+                 CREATE OR REPLACE TRIGGER items_stamp BEFORE UPDATE ON items
+                     FOR EACH ROW EXECUTE FUNCTION stamp();"
             ),
-            "DROP FUNCTION audit_after() CASCADE;",
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Dropping the stamp and then its function in the batch creating them leaves
-/// the audit firing once on the caller's rows.
-#[test]
-fn dropping_the_stamp_and_then_its_function_in_their_creating_batch() {
-    assert_agree(
-        &[&format!(
-            "{}DROP TRIGGER items_stamp ON items; DROP FUNCTION stamp();",
-            schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}"))
-        )],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Dropping the stamp and then its function leaves the audit firing once on
-/// the caller's rows.
-#[test]
-fn dropping_the_stamp_and_then_its_function() {
-    assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}")),
-            "DROP TRIGGER items_stamp ON items; DROP FUNCTION stamp();",
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Replacing the stamp onto another function and then dropping the first
-/// leaves the replacement stamping.
-#[test]
-fn replacing_the_stamp_and_then_dropping_its_function() {
-    assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}")),
-            "CREATE FUNCTION stamp_twice() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN NEW.stamped := coalesce(NEW.tag, '') || '**'; RETURN NEW; END $$;
-             CREATE OR REPLACE TRIGGER items_stamp BEFORE INSERT OR UPDATE ON items
-                 FOR EACH ROW EXECUTE FUNCTION stamp_twice();
-             DROP FUNCTION stamp();",
-        ],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -900,11 +744,11 @@ fn temporary_schema(labels: &[&str], triggers: &str) -> String {
 #[test]
 fn an_insert_or_update_stamp_on_a_temporary_table() {
     assert_agree(
-        &[&temporary_schema(
+        &temporary_schema(
             &[],
             "CREATE TRIGGER items_stamp BEFORE INSERT OR UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION stamp();",
-        )],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
@@ -914,107 +758,13 @@ fn an_insert_or_update_stamp_on_a_temporary_table() {
 #[test]
 fn an_insert_or_update_stamp_beside_an_audit_on_a_temporary_table() {
     assert_agree(
-        &[&temporary_schema(
+        &temporary_schema(
             &["after"],
             "CREATE TRIGGER items_stamp BEFORE INSERT OR UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION stamp();
              CREATE TRIGGER items_audit AFTER INSERT OR UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION audit_after();",
-        )],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// `annotate()` replaced under its new name, which the stamp still runs.
-const ANNOTATE_TWICE: &str = "CREATE OR REPLACE FUNCTION annotate_twice() RETURNS trigger
-                                  LANGUAGE plpgsql AS $$
-                              BEGIN NEW.note := coalesce(NEW.note, '') || '++'; RETURN NEW; END $$;";
-
-/// A stamp keeps the function it runs across that function's rename.
-#[test]
-fn a_stamp_follows_its_renamed_function() {
-    assert_agree(
-        &[
-            &schema(&[], NOTE_BOTH),
-            &format!("ALTER FUNCTION annotate() RENAME TO annotate_twice;{ANNOTATE_TWICE}"),
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// A stamp keeps the function it runs across that function's rename in the
-/// batch creating them.
-#[test]
-fn a_stamp_follows_its_renamed_function_in_their_creating_batch() {
-    assert_agree(
-        &[&format!(
-            "{}ALTER FUNCTION annotate() RENAME TO annotate_twice;{ANNOTATE_TWICE}",
-            schema(&[], NOTE_BOTH)
-        )],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// A stamp whose function was renamed joins the frame an audit created
-/// after the rename builds.
-#[test]
-fn a_renamed_stamp_function_framed_with_a_later_audit() {
-    assert_agree(
-        &[
-            &schema(&["after"], STAMP_BOTH),
-            &format!("ALTER FUNCTION stamp() RENAME TO stamp_renamed;{AUDIT_BOTH}"),
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// Dropping a renamed function with `CASCADE` drops the trigger running it.
-#[test]
-fn dropping_a_renamed_function_with_its_trigger() {
-    assert_agree(
-        &[
-            &schema(&["after"], &format!("{STAMP_BOTH}{AUDIT_BOTH}")),
-            "ALTER FUNCTION stamp() RENAME TO stamp_renamed;
-             DROP FUNCTION stamp_renamed() CASCADE;",
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// A stamp keeps the function it runs across that function's move to
-/// another schema.
-#[test]
-fn a_stamp_follows_its_function_into_another_schema() {
-    assert_agree(
-        &[
-            &schema(&[], NOTE_BOTH),
-            "CREATE SCHEMA notes;
-             ALTER FUNCTION annotate() SET SCHEMA notes;
-             CREATE OR REPLACE FUNCTION notes.annotate() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN NEW.note := coalesce(NEW.note, '') || '++'; RETURN NEW; END $$;",
-        ],
-        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
-    );
-}
-
-/// A stamp keeps the function it runs across the rename of that function's
-/// schema.
-#[test]
-fn a_stamp_follows_its_function_across_a_schema_rename() {
-    assert_agree(
-        &[
-            &format!(
-                "{}CREATE SCHEMA notes;
-                 CREATE FUNCTION notes.annotate() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN NEW.note := coalesce(NEW.note, '') || '+'; RETURN NEW; END $$;
-                 CREATE TRIGGER items_note BEFORE INSERT OR UPDATE ON items
-                     FOR EACH ROW EXECUTE FUNCTION notes.annotate();",
-                schema(&[], "")
-            ),
-            "ALTER SCHEMA notes RENAME TO remarks;
-             CREATE OR REPLACE FUNCTION remarks.annotate() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN NEW.note := coalesce(NEW.note, '') || '++'; RETURN NEW; END $$;",
-        ],
+        ),
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }

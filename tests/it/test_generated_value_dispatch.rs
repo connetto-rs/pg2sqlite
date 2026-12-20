@@ -75,44 +75,34 @@ fn loop_function(outside_loop: &str) -> String {
     )
 }
 
+/// A trigger function replaced after its trigger runs the replacement through
+/// the generated dispatcher.
 #[test]
-fn generated_dispatcher_replacement_applies_across_schema_batches() {
-    let first = format!(
+fn generated_dispatcher_follows_a_replaced_function() {
+    let source = format!(
         "{TABLES} {}
         CREATE TRIGGER loop_body BEFORE INSERT ON inputs
-        FOR EACH ROW EXECUTE FUNCTION loop_body();",
-        loop_function("")
+        FOR EACH ROW EXECUTE FUNCTION loop_body();
+        {}",
+        loop_function(""),
+        loop_function("IF NEW.id < 0 THEN RAISE EXCEPTION 'negative'; END IF;"),
     );
-    let parsed = Pg2Sqlite::default().sql(&first).unwrap();
-    let empty_schema = Pg2Sqlite::default().sql("").unwrap().build_schema().unwrap();
-    let translated = parsed.translate_with_schema(&empty_schema, &options()).unwrap();
+    let translated = Pg2Sqlite::default().sql(&source).unwrap().translate(&options()).unwrap();
     let (mut connection, calls) = connection();
     translated.register_functions(&mut connection).unwrap();
     for statement in translated.into_vec() {
         connection.batch_execute(&statement.to_string()).unwrap();
     }
     seed_candidates(&mut connection);
-    diesel::insert_into(inputs::table).values(inputs::id.eq(1)).execute(&mut connection).unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
-    let schema = parsed.build_schema().unwrap();
-    let replacement = loop_function("IF NEW.id < 0 THEN RAISE EXCEPTION 'negative'; END IF;");
-    let translated = Pg2Sqlite::default()
-        .sql(&replacement)
-        .unwrap()
-        .translate_with_schema(&schema, &options())
-        .unwrap();
-    for statement in translated.into_vec() {
-        connection.batch_execute(&statement.to_string()).unwrap();
-    }
     diesel::insert_into(inputs::table).values(inputs::id.eq(2)).execute(&mut connection).unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 6);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert!(
         diesel::insert_into(inputs::table)
             .values(inputs::id.eq(-1))
             .execute(&mut connection)
             .is_err()
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 6);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
 #[test]

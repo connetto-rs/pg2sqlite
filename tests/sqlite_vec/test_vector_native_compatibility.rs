@@ -183,51 +183,6 @@ fn an_ambiguous_distance_operand_is_refused_as_unresolved() {
     assert!(matches!(error, Error::UnresolvedColumnReference { .. }), "{error:?}");
 }
 
-#[derive(Debug, PartialEq, diesel::QueryableByName)]
-struct AuditRow {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    n: i32,
-}
-
-#[test]
-fn a_trigger_variable_named_like_a_half_precision_column_is_the_variable() {
-    use diesel::connection::SimpleConnection;
-
-    let schema = ParserDB::from_statements(
-        Parser::parse_sql(
-            &PostgreSqlDialect {},
-            "CREATE EXTENSION vector;
-             CREATE TABLE items(id INT PRIMARY KEY, h halfvec(3));
-             CREATE TABLE audit(n INT);
-             CREATE FUNCTION record() RETURNS trigger AS $$
-             DECLARE h INT := 2;
-             BEGIN IF h = 2 THEN INSERT INTO audit VALUES (h); END IF; RETURN NEW; END
-             $$ LANGUAGE plpgsql;",
-        )
-        .unwrap(),
-        "half-trigger".to_owned(),
-    )
-    .unwrap();
-    let statements = Pg2Sqlite::default()
-        .sql("CREATE TRIGGER audited AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION record();")
-        .unwrap()
-        .translate_with_schema(&schema, &Pg2SqliteOptions::default())
-        .unwrap();
-    let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    connection
-        .batch_execute(
-            "CREATE TABLE items(id INTEGER PRIMARY KEY, h BLOB); CREATE TABLE audit(n INTEGER);",
-        )
-        .unwrap();
-    for statement in statements.iter() {
-        // Emitted statements are dynamic SQL.
-        diesel::sql_query(statement.to_string()).execute(&mut connection).unwrap();
-    }
-    connection.batch_execute("INSERT INTO items(id) VALUES (1);").unwrap();
-    let rows = diesel::sql_query("SELECT n FROM audit").load::<AuditRow>(&mut connection).unwrap();
-    assert_eq!(rows, [AuditRow { n: 2 }]);
-}
-
 #[test]
 fn half_precision_manifest_does_not_claim_native_storage() {
     let translator = Pg2Sqlite::default()

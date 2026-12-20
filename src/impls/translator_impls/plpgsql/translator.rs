@@ -4206,7 +4206,7 @@ mod tests {
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
         let mut scope = BodyScope::new(TriggerFacts::default());
 
-        let drop_statement = parse_statement("DROP TABLE IF EXISTS users");
+        let drop_statement = parse_statement("DROP INDEX IF EXISTS users_idx");
         let translated = PlPgSqlTranslator::translate_statement(
             &drop_statement,
             &mut scope,

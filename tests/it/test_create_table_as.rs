@@ -6,22 +6,9 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 mod schema {
     diesel::table! {
-        source (id) {
-            id -> Integer,
-            value -> Nullable<Text>,
-        }
-    }
-    diesel::table! {
         snapshots (id) {
             id -> Integer,
             characters -> Nullable<Integer>,
-        }
-    }
-    diesel::table! {
-        users (id) {
-            id -> Integer,
-            name -> Text,
-            active -> Bool,
         }
     }
     diesel::table! {
@@ -31,33 +18,30 @@ mod schema {
         }
     }
 }
-use schema::{archive, snapshots, source, users};
+use schema::{archive, snapshots};
 
-#[test]
-fn ctas_function_output_preserves_values_and_nulls() {
-    let options = Pg2SqliteOptions::default();
-    let translator =
-        Pg2Sqlite::default().sql("CREATE TABLE source(id INT PRIMARY KEY, value TEXT);").unwrap();
-    let schema = translator.build_schema().unwrap();
+/// A fresh in-memory SQLite holding the translation of `sql`.
+fn replica(sql: &str) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").unwrap();
-    for sql in translator.translate_to_sql(&options).unwrap().into_vec() {
-        connection.batch_execute(&sql).unwrap();
-    }
-    let rows = [
-        (source::id.eq(1), source::value.eq(Some("résumé"))),
-        (source::id.eq(2), source::value.eq(None::<&str>)),
-    ];
-    diesel::insert_into(source::table).values(&rows).execute(&mut connection).unwrap();
-    let sql = "CREATE TABLE snapshots AS SELECT id, char_length(value) AS characters FROM source;";
-    for sql in Pg2Sqlite::default()
+    for statement in Pg2Sqlite::default()
         .sql(sql)
         .unwrap()
-        .translate_to_sql_with_schema(&schema, &options)
+        .translate_to_sql(&Pg2SqliteOptions::default())
         .unwrap()
         .into_vec()
     {
-        connection.batch_execute(&sql).unwrap();
+        connection.batch_execute(&statement).unwrap();
     }
+    connection
+}
+
+#[test]
+fn ctas_function_output_preserves_values_and_nulls() {
+    let mut connection = replica(
+        "CREATE TABLE source(id INT PRIMARY KEY, value TEXT);
+         INSERT INTO source VALUES (1, 'résumé'), (2, NULL);
+         CREATE TABLE snapshots AS SELECT id, char_length(value) AS characters FROM source;",
+    );
     let actual = snapshots::table
         .select((snapshots::id, snapshots::characters))
         .order(snapshots::id.asc())
@@ -68,31 +52,11 @@ fn ctas_function_output_preserves_values_and_nulls() {
 
 #[test]
 fn ctas_materializes_selected_rows() {
-    let options = Pg2SqliteOptions::default();
-    let translator = Pg2Sqlite::default()
-        .sql("CREATE TABLE users(id INT PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN NOT NULL);")
-        .unwrap();
-    let schema = translator.build_schema().unwrap();
-    let mut connection = SqliteConnection::establish(":memory:").unwrap();
-    for sql in translator.translate_to_sql(&options).unwrap().into_vec() {
-        connection.batch_execute(&sql).unwrap();
-    }
-    let rows = [
-        (users::id.eq(1), users::name.eq("Alice"), users::active.eq(true)),
-        (users::id.eq(2), users::name.eq("Bob"), users::active.eq(false)),
-        (users::id.eq(3), users::name.eq("Carol"), users::active.eq(true)),
-    ];
-    diesel::insert_into(users::table).values(&rows).execute(&mut connection).unwrap();
-    let sql = "CREATE TABLE archive AS SELECT id, name FROM users WHERE active = true;";
-    for sql in Pg2Sqlite::default()
-        .sql(sql)
-        .unwrap()
-        .translate_to_sql_with_schema(&schema, &options)
-        .unwrap()
-        .into_vec()
-    {
-        connection.batch_execute(&sql).unwrap();
-    }
+    let mut connection = replica(
+        "CREATE TABLE users(id INT PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN NOT NULL);
+         INSERT INTO users VALUES (1, 'Alice', true), (2, 'Bob', false), (3, 'Carol', true);
+         CREATE TABLE archive AS SELECT id, name FROM users WHERE active = true;",
+    );
     let actual = archive::table
         .select((archive::id, archive::name))
         .order(archive::id.asc())

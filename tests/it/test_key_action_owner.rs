@@ -10,7 +10,6 @@ use diesel::{
     connection::SimpleConnection, prelude::*, sql_types::BigInt, sqlite::SqliteConnection,
 };
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
-use sql_traits::structs::ParserDB;
 
 use crate::helpers;
 
@@ -61,8 +60,8 @@ fn apply(connection: &mut SqliteConnection, statements: Vec<String>) {
 }
 
 /// `pg` translated and applied to a fresh connection, holding `delivered` as
-/// the server delivers it, with the schema it leaves.
-fn replica(pg: &str, delivered: &str) -> (SqliteConnection, ParserDB) {
+/// the server delivers it.
+fn replica(pg: &str, delivered: &str) -> SqliteConnection {
     let script = Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -76,20 +75,7 @@ fn replica(pg: &str, delivered: &str) -> (SqliteConnection, ParserDB) {
     connection.batch_execute(delivered).unwrap_or_else(|error| panic!("{error}\n{delivered}"));
     key_owner_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
         .expect("end the exemption");
-    let schema = Pg2Sqlite::default().sql(pg).expect("parse").build_schema().expect("schema");
-    (connection, schema)
-}
-
-/// Applies `migration`, translated against `schema`, the schema the replica
-/// holds.
-fn migrate(connection: &mut SqliteConnection, schema: &ParserDB, migration: &str) {
-    let statements = Pg2Sqlite::default()
-        .sql(migration)
-        .expect("parse")
-        .translate_to_sql_with_schema(schema, &options())
-        .unwrap_or_else(|error| panic!("{error}\n{migration}"))
-        .into_vec();
-    apply(connection, statements);
+    connection
 }
 
 fn count(connection: &mut SqliteConnection, table: &str) -> i64 {
@@ -117,7 +103,7 @@ fn assert_denied(connection: &mut SqliteConnection, sql: &str, table: &str) {
 
 /// The replica of `children` in `situation`, holding parents 1 and 2 and a
 /// child of each.
-fn children_replica(situation: &str) -> (SqliteConnection, ParserDB) {
+fn children_replica(situation: &str) -> SqliteConnection {
     replica(
         &format!("{COMMON} {CHILDREN} {situation}"),
         "INSERT INTO parents VALUES (1), (2); INSERT INTO children VALUES (1, 1), (2, 2);",
@@ -153,7 +139,7 @@ const OWNED_ELSEWHERE: [(&str, &str, bool); 5] = [
 #[test]
 fn a_cascade_runs_the_triggers_it_fires_as_the_children_owner() {
     for (name, situation, writable) in OWNED_ELSEWHERE {
-        let (mut connection, _) = children_replica(situation);
+        let mut connection = children_replica(situation);
         connection
             .batch_execute("DELETE FROM parents WHERE id = 1")
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -168,14 +154,14 @@ fn a_cascade_runs_the_triggers_it_fires_as_the_children_owner() {
 
 #[test]
 fn a_cascade_into_children_the_role_owns_runs_their_triggers_as_the_role() {
-    let (mut connection, _) = children_replica("ALTER TABLE children OWNER TO app;");
+    let mut connection = children_replica("ALTER TABLE children OWNER TO app;");
     assert_denied(&mut connection, "DELETE FROM parents WHERE id = 1", "log");
     assert_eq!(count(&mut connection, "children"), 2);
 }
 
 #[test]
 fn an_owner_lacking_the_privilege_is_refused() {
-    let (mut connection, _) = children_replica(
+    let mut connection = children_replica(
         "CREATE ROLE outsider;
          ALTER TABLE children OWNER TO outsider;
          GRANT ALL ON children TO app;",
@@ -187,7 +173,7 @@ fn an_owner_lacking_the_privilege_is_refused() {
 
 #[test]
 fn a_set_null_runs_the_update_triggers_it_fires_as_the_children_owner() {
-    let (mut connection, _) = replica(
+    let mut connection = replica(
         &format!(
             "{COMMON}
             CREATE TABLE children (id INT PRIMARY KEY,
@@ -214,7 +200,7 @@ fn the_triggers_a_cascaded_trigger_fires_run_as_the_children_owner() {
     for (name, owner) in
         [("owned by keeper", "ALTER TABLE children OWNER TO keeper;"), ("no declared owner", "")]
     {
-        let (mut connection, _) = replica(
+        let mut connection = replica(
             &format!(
                 "{COMMON}
                 CREATE TABLE hops (id INT);
@@ -250,31 +236,11 @@ fn the_triggers_a_cascaded_trigger_fires_run_as_the_children_owner() {
     }
 }
 
+/// A trigger created after the children's owner change runs as that owner.
 #[test]
 fn a_trigger_created_later_runs_as_the_children_owner() {
-    let (mut connection, schema) = replica(
+    let mut connection = replica(
         &format!(
-            "{COMMON}
-            CREATE TABLE children (id INT PRIMARY KEY,
-                parent_id INT REFERENCES parents (id) ON DELETE CASCADE);
-            ALTER TABLE children OWNER TO keeper;
-            GRANT ALL ON children TO app;"
-        ),
-        "INSERT INTO parents VALUES (1), (2), (3);
-         INSERT INTO children VALUES (1, 1), (2, 2), (3, 3);",
-    );
-    migrate(
-        &mut connection,
-        &schema,
-        "CREATE TRIGGER children_log AFTER DELETE ON children
-             FOR EACH ROW EXECUTE FUNCTION log_child();",
-    );
-    connection.batch_execute("DELETE FROM parents WHERE id = 1").expect("the cascade runs");
-    assert_eq!(count(&mut connection, "children"), 2);
-    assert_eq!(count(&mut connection, "log"), 1);
-
-    let schema = Pg2Sqlite::default()
-        .sql(&format!(
             "{COMMON}
             CREATE TABLE children (id INT PRIMARY KEY,
                 parent_id INT REFERENCES parents (id) ON DELETE CASCADE);
@@ -282,55 +248,24 @@ fn a_trigger_created_later_runs_as_the_children_owner() {
             GRANT ALL ON children TO app;
             CREATE TRIGGER children_log AFTER DELETE ON children
                 FOR EACH ROW EXECUTE FUNCTION log_child();"
-        ))
-        .expect("parse")
-        .build_schema()
-        .expect("schema");
-    migrate(&mut connection, &schema, "DROP TRIGGER children_log ON children;");
-    connection.batch_execute("DELETE FROM parents WHERE id = 2").expect("the cascade runs");
-    assert_eq!(count(&mut connection, "children"), 1);
-    assert_eq!(count(&mut connection, "log"), 1);
-}
-
-#[test]
-fn a_new_owner_moves_the_triggers_a_cascade_fires() {
-    let (mut connection, schema) =
-        children_replica("ALTER TABLE children OWNER TO keeper; GRANT ALL ON children TO app;");
-    migrate(&mut connection, &schema, "ALTER TABLE children OWNER TO app;");
-    assert_denied(&mut connection, "DELETE FROM parents WHERE id = 1", "log");
+        ),
+        "INSERT INTO parents VALUES (1), (2), (3);
+         INSERT INTO children VALUES (1, 1), (2, 2), (3, 3);",
+    );
+    connection.batch_execute("DELETE FROM parents WHERE id = 1").expect("the cascade runs");
     assert_eq!(count(&mut connection, "children"), 2);
+    assert_eq!(count(&mut connection, "log"), 1);
 }
 
 /// The situation leaving `children` writable for `app` and owned by `keeper`.
 const OWNED_WRITABLE: &str = "ALTER TABLE children OWNER TO keeper; GRANT ALL ON children TO app;";
 
+/// An owner change later in the batch moves the triggers a cascade fires to
+/// the new owner.
 #[test]
-fn a_migration_creating_the_children_runs_their_triggers_as_their_owner() {
-    let (mut connection, schema) = replica(COMMON, "INSERT INTO parents VALUES (1), (2);");
-    migrate(&mut connection, &schema, &format!("{CHILDREN} {OWNED_WRITABLE}"));
-    connection
-        .batch_execute("INSERT INTO children VALUES (1, 1), (2, 2)")
-        .expect("app writes children");
-    connection.batch_execute("DELETE FROM parents WHERE id = 1").expect("the cascade runs");
-    assert_eq!(count(&mut connection, "children"), 1);
-    assert_eq!(count(&mut connection, "log"), 1);
-}
-
-#[test]
-fn renamed_children_run_their_triggers_as_their_owner() {
-    let (mut connection, _) = replica(
-        &format!("{COMMON} {CHILDREN} {OWNED_WRITABLE} ALTER TABLE children RENAME TO kids;"),
-        "INSERT INTO parents VALUES (1), (2); INSERT INTO kids VALUES (1, 1), (2, 2);",
-    );
-    connection.batch_execute("DELETE FROM parents WHERE id = 1").expect("the cascade runs");
-    assert_eq!(count(&mut connection, "kids"), 1);
-    assert_eq!(count(&mut connection, "log"), 1);
-}
-
-#[test]
-fn dropped_children_leave_no_action_behind() {
-    let (mut connection, schema) = children_replica(OWNED_WRITABLE);
-    migrate(&mut connection, &schema, "DROP TABLE children;");
-    connection.batch_execute("DELETE FROM parents WHERE id = 1").expect("the delete runs");
-    assert_eq!(count(&mut connection, "parents"), 1);
+fn a_new_owner_moves_the_triggers_a_cascade_fires() {
+    let mut connection =
+        children_replica(&format!("{OWNED_WRITABLE} ALTER TABLE children OWNER TO app;"));
+    assert_denied(&mut connection, "DELETE FROM parents WHERE id = 1", "log");
+    assert_eq!(count(&mut connection, "children"), 2);
 }

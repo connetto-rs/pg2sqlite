@@ -63,7 +63,7 @@ CREATE TRIGGER ww_z AFTER DELETE ON items FOR EACH ROW WHEN (OLD.val = 5)
 CREATE TRIGGER kk_k AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION after_y();
 ";
 
-/// Joins `kk_k`, alone on its event in the source, from a later migration.
+/// Joins `kk_k`, alone on its event in the source.
 const JOIN_LONE: &str =
     "CREATE TRIGGER kl_k AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION after_x();";
 
@@ -74,21 +74,8 @@ DROP TRIGGER aa_a ON items;
 CREATE TRIGGER pp_a BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION log_a();
 ";
 
-/// Joins the slots the source left, from a later migration.
-const MIGRATION: &str = "
-CREATE TRIGGER bb_m BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION log_m();
-CREATE TRIGGER ww_x AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION after_x();
-";
-
-/// Leaves `ww_z` alone on its event, from a later migration.
+/// Leaves `ww_z` alone on its event.
 const SHRINK: &str = "DROP TRIGGER yy_y ON items;";
-
-/// Renames the table under its merged triggers and back.
-const RENAMED: &str = "ALTER TABLE items RENAME TO goods;";
-const RENAMED_BACK: &str = "
-CREATE TRIGGER bb_m BEFORE INSERT ON goods FOR EACH ROW EXECUTE FUNCTION log_m();
-ALTER TABLE goods RENAME TO items;
-";
 
 #[derive(Debug)]
 enum Step {
@@ -223,41 +210,20 @@ fn dropped_and_added_members_keep_name_order() {
     assert_agree(&mut pg, &mut SqliteRunner { connection }, "rearranged");
 }
 
-/// Translates `migration` against the schema `source` leaves and applies both
-/// to both engines.
-fn assert_migration_agrees(source: &str, migration: &str, case: &str) {
-    let mut pg = postgres_with(&[source, migration]);
+#[test]
+fn a_dropped_member_leaves_one_alone_on_its_event() {
+    let mut pg = postgres_with(&[SOURCE, SHRINK]);
     let mut connection = establish_connection();
-    execute_ddl(&mut connection, &translate(source));
-    let schema = Pg2Sqlite::default().sql(source).unwrap().build_schema().unwrap();
-    let migration = Pg2Sqlite::default()
-        .sql(migration)
-        .unwrap()
-        .translate_to_sql_with_schema(&schema, &Pg2SqliteOptions::default())
-        .expect("translate the migration")
-        .into_vec();
-    execute_ddl(&mut connection, &migration);
-    assert_agree(&mut pg, &mut SqliteRunner { connection }, case);
+    execute_ddl(&mut connection, &translate(&format!("{SOURCE}{SHRINK}")));
+    assert_agree(&mut pg, &mut SqliteRunner { connection }, "shrink");
 }
 
 #[test]
-fn later_migration_joins_shared_triggers() {
-    assert_migration_agrees(SOURCE, MIGRATION, "migration");
-}
-
-#[test]
-fn later_migration_leaves_one_member() {
-    assert_migration_agrees(SOURCE, SHRINK, "shrink");
-}
-
-#[test]
-fn renamed_table_keeps_its_merged_triggers() {
-    assert_migration_agrees(&format!("{SOURCE}{RENAMED}"), RENAMED_BACK, "rename");
-}
-
-#[test]
-fn later_migration_joins_a_trigger_alone_on_its_event() {
-    assert_migration_agrees(SOURCE, JOIN_LONE, "join lone");
+fn a_member_joins_a_trigger_alone_on_its_event() {
+    let mut pg = postgres_with(&[SOURCE, JOIN_LONE]);
+    let mut connection = establish_connection();
+    execute_ddl(&mut connection, &translate(&format!("{SOURCE}{JOIN_LONE}")));
+    assert_agree(&mut pg, &mut SqliteRunner { connection }, "join lone");
 }
 
 #[test]

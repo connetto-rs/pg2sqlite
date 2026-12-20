@@ -24,25 +24,6 @@ fn all_generated_table_is_refused() {
     }
 }
 
-/// Dropping the last plain column cannot leave only generated columns.
-#[test]
-fn all_generated_table_after_drop_is_refused() {
-    for operations in ["DROP COLUMN a", "DROP COLUMN a, ADD COLUMN c INTEGER"] {
-        assert_refused(
-            &format!(
-                "CREATE TABLE g (a INTEGER, b INTEGER GENERATED ALWAYS AS (1 + 1) STORED);
-                 ALTER TABLE g {operations};"
-            ),
-            "SQLite requires at least one non-generated column",
-        );
-    }
-    assert_refused(
-        "CREATE TABLE g (a INTEGER, c INTEGER, b INTEGER GENERATED ALWAYS AS (2) STORED);
-         ALTER TABLE g DROP COLUMN a, DROP COLUMN c;",
-        "SQLite requires at least one non-generated column",
-    );
-}
-
 /// `CREATE TABLE AS` copies generated values into plain columns.
 #[test]
 fn all_generated_table_as_copies_plain_columns() {

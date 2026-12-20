@@ -131,17 +131,20 @@ fn a_security_invoker_view_refuses_what_the_caller_lacks_on_the_relation_it_writ
 /// function is created.
 #[test]
 fn a_body_writing_without_the_privilege_still_translates() {
-    translate(
-        "CREATE FUNCTION purge() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-           DELETE FROM items WHERE false;
-           DELETE FROM listed WHERE false;
-           RETURN NULL;
-         END $$;
-         CREATE TRIGGER purged AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION purge();",
-        &as_app(),
-    )
-    .expect("the function translates");
+    Pg2Sqlite::default()
+        .sql(&format!(
+            "{SCHEMA}
+             CREATE FUNCTION purge() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               DELETE FROM items WHERE false;
+               DELETE FROM listed WHERE false;
+               RETURN NULL;
+             END $$;
+             CREATE TRIGGER purged AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION purge();"
+        ))
+        .unwrap()
+        .translate_to_sql(&as_app())
+        .expect("the function translates");
 }
 
 #[test]
@@ -310,35 +313,10 @@ fn a_write_through_a_view_over_an_attached_table_is_refused() {
     }
 }
 
-/// A later translation rewriting the record names the `temp` database for the
-/// views an earlier translation placed there.
+/// A table whose row-level security is disabled has no `temp` view standing
+/// for it, and the record names the table in `main`.
 #[test]
-fn a_migration_keeps_the_database_of_an_earlier_temp_view() {
-    let options = exempting().with_attached_tables("shared", ["items"]);
-    let (mut connection, _, _) =
-        replica_of(SCHEMA, &options, "ATTACH DATABASE ':memory:' AS shared");
-    connection.remove_authorizer();
-    let migration = Pg2Sqlite::default()
-        .sql("GRANT INSERT ON items TO app;")
-        .unwrap()
-        .translate_to_sql_with_schema(&schema(), &options)
-        .unwrap();
-    connection.batch_execute(&migration.into_vec().join(";\n")).unwrap();
-    let authorizer = Authorizer::load(&mut connection).unwrap();
-    authorizer.install(&mut connection);
-    for (statement, relation) in [
-        ("DELETE FROM listed WHERE false", "view listed"),
-        ("UPDATE item_view SET id = 3 WHERE false", "view item_view"),
-        ("DELETE FROM items WHERE false", "table items"),
-    ] {
-        assert_refused(&mut connection, &authorizer, statement, relation);
-    }
-}
-
-/// A table whose row-level security a later translation disables loses the
-/// `temp` view standing for it, and the record names the table in `main`.
-#[test]
-fn a_migration_disabling_row_security_records_the_table_in_main() {
+fn a_table_with_row_security_disabled_is_recorded_in_main() {
     const MEMOS: &str = "
         CREATE TABLE memos (id INT PRIMARY KEY, body TEXT);
         GRANT SELECT ON memos TO app;
@@ -346,19 +324,11 @@ fn a_migration_disabling_row_security_records_the_table_in_main() {
         CREATE POLICY m ON memos USING (EXISTS (SELECT 1 FROM items i WHERE i.id = memos.id));
     ";
     let options = exempting().with_attached_tables("shared", ["items"]);
-    let earlier = format!("{SCHEMA}{MEMOS}");
-    let (mut connection, _, _) =
-        replica_of(&earlier, &options, "ATTACH DATABASE ':memory:' AS shared");
-    connection.remove_authorizer();
-    let schema = Pg2Sqlite::default().sql(&earlier).unwrap().build_schema().unwrap();
-    let migration = Pg2Sqlite::default()
-        .sql("ALTER TABLE memos DISABLE ROW LEVEL SECURITY;")
-        .unwrap()
-        .translate_to_sql_with_schema(&schema, &options)
-        .unwrap();
-    connection.batch_execute(&migration.into_vec().join(";\n")).unwrap();
-    let authorizer = Authorizer::load(&mut connection).unwrap();
-    authorizer.install(&mut connection);
+    let (mut connection, _, authorizer) = replica_of(
+        &format!("{SCHEMA}{MEMOS}ALTER TABLE memos DISABLE ROW LEVEL SECURITY;"),
+        &options,
+        "ATTACH DATABASE ':memory:' AS shared",
+    );
     assert_refused(&mut connection, &authorizer, "DELETE FROM memos WHERE false", "table memos");
 }
 

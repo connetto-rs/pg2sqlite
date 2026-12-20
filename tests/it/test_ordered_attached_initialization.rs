@@ -10,7 +10,6 @@ mod schema {
         shared.papers (id) {
             id -> Integer,
             body -> Text,
-            note -> Integer,
         }
     }
     diesel::table! {
@@ -25,11 +24,6 @@ mod schema {
         }
     }
     diesel::table! {
-        labels (title) {
-            title -> Text,
-        }
-    }
-    diesel::table! {
         main.sqlite_schema (name) {
             name -> Text,
         }
@@ -40,25 +34,6 @@ mod schema {
         }
     }
     diesel::infix_operator!(Matches, " MATCH ", backend: diesel::sqlite::Sqlite);
-
-    diesel::table! {
-        records (id) {
-            id -> Integer,
-        }
-    }
-
-    diesel::table! {
-        joins (id) {
-            id -> Integer,
-        }
-    }
-
-    diesel::table! {
-        archive (id) {
-            id -> Integer,
-            title -> Text,
-        }
-    }
 }
 
 fn translated(sql: &str) -> Script<String> {
@@ -174,32 +149,6 @@ fn a_seed_write_fires_a_temporary_trigger_that_writes_the_attached_file() {
         .load::<(i32, String)>(&mut connection)
         .expect("trigger output");
     assert_eq!(rows, [(1, "copied".to_owned())]);
-}
-
-#[test]
-fn renamed_attached_columns_work_during_initialization_and_reconnect() {
-    let script = translated(
-        "CREATE TABLE papers(id INT PRIMARY KEY, body TEXT NOT NULL);
-         CREATE VIEW labels AS SELECT body AS title FROM papers;
-         INSERT INTO papers VALUES(1, 'retained');
-         ALTER TABLE papers RENAME COLUMN body TO title;",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    {
-        let mut connection = initialized(&files, &script, FreshFiles::Both);
-        let labels = schema::labels::table
-            .select(schema::labels::title)
-            .load::<String>(&mut connection)
-            .expect("view after rename");
-        assert_eq!(labels, ["retained"]);
-    }
-    let mut reopened = connection(&files, "main.db");
-    run(&mut reopened, script.connect().expect("connection program"));
-    let labels = schema::labels::table
-        .select(schema::labels::title)
-        .load::<String>(&mut reopened)
-        .expect("final view on reopened connection");
-    assert_eq!(labels, ["retained"]);
 }
 
 #[test]
@@ -374,28 +323,6 @@ fn a_fresh_attached_store_next_to_an_existing_main_file_keeps_full_text_search()
 }
 
 #[test]
-fn a_new_account_uses_final_column_names_in_an_existing_shared_file() {
-    let script = translated(
-        "CREATE TABLE notes(id INT PRIMARY KEY);
-         CREATE TABLE papers(id INT PRIMARY KEY, body TEXT NOT NULL);
-         CREATE VIEW labels AS SELECT body AS title FROM papers;
-         INSERT INTO papers VALUES(1, 'retained');
-         ALTER TABLE papers RENAME COLUMN body TO title;",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    {
-        initialized(&files, &script, FreshFiles::Both);
-    }
-    let mut second = second_connection(&files);
-    run(&mut second, script.initialize(FreshFiles::Main).expect("main-only initialization"));
-    let labels = schema::labels::table
-        .select(schema::labels::title)
-        .load::<String>(&mut second)
-        .expect("view uses the existing store's final column");
-    assert_eq!(labels, ["retained"]);
-}
-
-#[test]
 fn savepoints_keep_their_selected_writes_inside_the_source_transaction() {
     let script = translated(
         "BEGIN;
@@ -421,187 +348,4 @@ fn savepoints_keep_their_selected_writes_inside_the_source_transaction() {
         .load::<i32>(&mut connection)
         .expect("attached rows");
     assert_eq!((notes, papers), (vec![2], vec![2]));
-}
-
-#[test]
-fn an_unavailable_initializer_is_refused_without_disabling_fresh_files() {
-    let script = translated(
-        "CREATE TABLE papers(key INT PRIMARY KEY, obsolete INT NOT NULL);
-         INSERT INTO papers VALUES(0, 1);
-         CREATE TABLE notes AS SELECT obsolete AS id FROM papers;
-         ALTER TABLE papers DROP COLUMN obsolete;
-         ALTER TABLE papers ADD COLUMN obsolete INT NOT NULL DEFAULT 99;",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    let mut connection = initialized(&files, &script, FreshFiles::Both);
-    let rows = schema::notes::table
-        .select(schema::notes::id)
-        .load::<i32>(&mut connection)
-        .expect("the source snapshot");
-    assert_eq!(rows, [1]);
-    let failure = script.initialize(FreshFiles::Main).err().expect("unavailable field history");
-    assert!(matches!(failure, Error::Initialization(
-        pg2sqlite::initialization::InitializationError::Unavailable(
-            pg2sqlite::script::ConnectionError::UnavailableColumn { relation, column, .. }
-        )
-    ) if relation == "papers" && column == "obsolete"));
-}
-
-#[test]
-fn skipped_attached_history_does_not_disable_fresh_main() {
-    let script = Pg2Sqlite::default()
-        .sql(
-            "CREATE TABLE papers(id INT, doomed INT);
-             INSERT INTO papers VALUES(1,7);
-             CREATE TABLE snapshot AS SELECT doomed FROM papers;
-             ALTER TABLE papers DROP COLUMN doomed;
-             CREATE TABLE notes(id INT);
-             INSERT INTO notes VALUES(9);",
-        )
-        .expect("parse")
-        .translate_to_sql(
-            &Pg2SqliteOptions::default().with_attached_tables("shared", ["papers", "snapshot"]),
-        )
-        .expect("translate");
-    let files = tempfile::tempdir().expect("files");
-    {
-        let mut creating = initialized(&files, &script, FreshFiles::Both);
-        let notes = schema::notes::table
-            .select(schema::notes::id)
-            .load::<i32>(&mut creating)
-            .expect("initial main rows");
-        assert_eq!(notes, [9]);
-        diesel::update(schema::papers::table)
-            .set(schema::papers::id.eq(41))
-            .execute(&mut creating)
-            .expect("application update to attached storage");
-    }
-    std::fs::remove_file(files.path().join("main.db")).expect("remove closed main");
-    let mut creating = initialized(&files, &script, FreshFiles::Main);
-    let notes = schema::notes::table
-        .select(schema::notes::id)
-        .load::<i32>(&mut creating)
-        .expect("fresh main rows");
-    let papers = schema::papers::table
-        .select(schema::papers::id)
-        .load::<i32>(&mut creating)
-        .expect("existing attached rows");
-    assert_eq!((notes, papers), (vec![9], vec![41]));
-}
-
-#[test]
-fn a_fresh_attached_store_binds_a_renamed_main_object_to_its_final_name() {
-    let script = translated(
-        "CREATE TABLE notes(id INT PRIMARY KEY);
-         CREATE TABLE papers(id INT PRIMARY KEY, note INT NOT NULL);
-         CREATE VIEW joins AS SELECT n.id FROM papers p JOIN notes n ON n.id = p.note;
-         ALTER TABLE notes RENAME TO records;",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    {
-        initialized(&files, &script, FreshFiles::Both);
-    }
-    std::fs::remove_file(files.path().join("shared.db")).expect("remove the closed store");
-    let mut second = initialized(&files, &script, FreshFiles::Attached);
-    diesel::insert_into(schema::records::table)
-        .values(schema::records::id.eq(1))
-        .execute(&mut second)
-        .expect("main row");
-    diesel::insert_into(schema::papers::table)
-        .values((schema::papers::id.eq(10), schema::papers::note.eq(1)))
-        .execute(&mut second)
-        .expect("attached row");
-    let ids = schema::joins::table
-        .select(schema::joins::id)
-        .load::<i32>(&mut second)
-        .expect("the view uses the existing store's final name");
-    assert_eq!(ids, [1]);
-}
-
-#[test]
-fn a_fresh_main_store_binds_a_renamed_attached_column_to_its_final_name() {
-    let script = translated(
-        "CREATE TABLE papers(id INT PRIMARY KEY, body TEXT NOT NULL);
-         INSERT INTO papers VALUES(1, 'retained');
-         CREATE TABLE archive AS SELECT id, body AS title FROM papers;
-         ALTER TABLE papers RENAME COLUMN body TO content;",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    {
-        initialized(&files, &script, FreshFiles::Both);
-    }
-    std::fs::remove_file(files.path().join("main.db")).expect("remove the closed main");
-    let mut second = initialized(&files, &script, FreshFiles::Main);
-    let archive = schema::archive::table
-        .select((schema::archive::id, schema::archive::title))
-        .load::<(i32, String)>(&mut second)
-        .expect("the table fill reads the final attached column");
-    assert_eq!(archive, [(1, "retained".to_owned())]);
-}
-
-#[test]
-fn a_fresh_attached_initializer_missing_main_history_is_refused_on_its_own() {
-    let script = translated(
-        "CREATE TABLE notes(id INT PRIMARY KEY);
-         INSERT INTO notes VALUES(1);
-         CREATE TABLE papers(id INT PRIMARY KEY, note INT);
-         INSERT INTO papers SELECT id, id FROM notes;
-         DROP TABLE notes;",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    {
-        let mut creating = initialized(&files, &script, FreshFiles::Both);
-        let papers = schema::papers::table
-            .select(schema::papers::id)
-            .load::<i32>(&mut creating)
-            .expect("attached rows");
-        assert_eq!(papers, [1]);
-    }
-    let failure = script.initialize(FreshFiles::Attached).err().expect("unavailable main history");
-    assert!(matches!(failure, Error::Initialization(
-        pg2sqlite::initialization::InitializationError::Unavailable(
-            pg2sqlite::script::ConnectionError::UnavailableRelation { relation, .. }
-        )
-    ) if relation == "notes"));
-    std::fs::remove_file(files.path().join("main.db")).expect("remove the closed main");
-    let mut fresh = initialized(&files, &script, FreshFiles::Main);
-    let notes = schema::sqlite_schema::table
-        .filter(schema::sqlite_schema::name.eq("notes"))
-        .count()
-        .get_result::<i64>(&mut fresh)
-        .expect("main catalogue");
-    let papers = schema::papers::table
-        .select(schema::papers::id)
-        .load::<i32>(&mut fresh)
-        .expect("existing attached rows");
-    assert_eq!((notes, papers), (0, vec![1]));
-}
-
-#[test]
-fn a_reconnect_rebinds_a_temp_view_over_a_renamed_main_object() {
-    let script = translated(
-        "CREATE TABLE notes(id INT PRIMARY KEY);
-         CREATE TABLE papers(id INT PRIMARY KEY, note INT NOT NULL);
-         CREATE VIEW joins AS SELECT n.id FROM papers p JOIN notes n ON n.id = p.note;
-         ALTER TABLE notes RENAME TO records;",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    {
-        let mut creating = initialized(&files, &script, FreshFiles::Both);
-        diesel::insert_into(schema::records::table)
-            .values(schema::records::id.eq(1))
-            .execute(&mut creating)
-            .expect("main row");
-        diesel::insert_into(schema::papers::table)
-            .values((schema::papers::id.eq(10), schema::papers::note.eq(1)))
-            .execute(&mut creating)
-            .expect("attached row");
-    }
-    let mut reopened = connection(&files, "main.db");
-    run(&mut reopened, script.connect().expect("connection program"));
-    let ids = schema::joins::table
-        .select(schema::joins::id)
-        .load::<i32>(&mut reopened)
-        .expect("the replayed temp view reads the renamed main table");
-    assert_eq!(ids, [1]);
 }

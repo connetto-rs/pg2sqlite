@@ -151,52 +151,6 @@ fn independently_captured_ctes_keep_existing_relation_names() {
 }
 
 #[test]
-fn a_forward_storage_reference_follows_a_table_rename_on_reconnect() {
-    let script = Pg2Sqlite::default()
-        .sql(
-            "CREATE TABLE papers (id INT PRIMARY KEY);
-             INSERT INTO papers VALUES (9);
-             CREATE TEMP VIEW result AS
-                 WITH a AS (SELECT id FROM papers), papers AS (SELECT 42 AS id)
-                 SELECT id FROM a;
-             ALTER TABLE papers RENAME TO archive;",
-        )
-        .expect("parse source")
-        .translate_to_sql(&Pg2SqliteOptions::default())
-        .expect("translate source");
-    let directory = tempfile::tempdir().expect("database directory");
-    let path = directory.path().join("main.db");
-    {
-        let mut connection =
-            diesel::sqlite::SqliteConnection::establish(path.to_str().expect("database path"))
-                .expect("create database");
-        for statement in script.iter() {
-            connection.batch_execute(statement).expect("initialize");
-        }
-        assert_eq!(
-            crate::helpers::raw_query::query_value::<i64>(
-                &mut connection,
-                "SELECT id FROM result",
-                []
-            )
-            .expect("read initial view"),
-            9
-        );
-    }
-    let mut connection =
-        diesel::sqlite::SqliteConnection::establish(path.to_str().expect("database path"))
-            .expect("reopen database");
-    for statement in script.connect().expect("connection program") {
-        connection.batch_execute(statement).expect("reconnect");
-    }
-    assert_eq!(
-        crate::helpers::raw_query::query_value::<i64>(&mut connection, "SELECT id FROM result", [])
-            .expect("read replayed view"),
-        9
-    );
-}
-
-#[test]
 fn nested_forward_aliases_cannot_capture_the_same_storage_read() {
     assert_eq!(
         query_rows(

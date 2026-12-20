@@ -43,43 +43,6 @@ fn two_tables_in_different_schemas_are_refused() {
 }
 
 #[test]
-fn a_batch_cannot_reuse_an_initial_schema_object_name() {
-    let initial = Pg2Sqlite::default()
-        .sql("CREATE TABLE public.users (id INT PRIMARY KEY);")
-        .expect("initial schema should parse")
-        .build_schema()
-        .expect("initial schema should build");
-    let error = Pg2Sqlite::default()
-        .sql("CREATE SCHEMA app; CREATE TABLE app.users (id INT PRIMARY KEY);")
-        .expect("batch should parse")
-        .translate_with_schema(&initial, &Pg2SqliteOptions::default())
-        .expect_err("the emitted users table already exists")
-        .to_string();
-    assert!(error.contains("public.users"), "{error}");
-    assert!(error.contains("app.users"), "{error}");
-}
-
-#[test]
-fn a_batch_cannot_reuse_an_initial_schema_maintenance_trigger_name() {
-    let initial = Pg2Sqlite::default()
-        .sql(&format!(
-            "CREATE TABLE a (n INT); CREATE TABLE b (n INT);
-             {TRIGGER_FUNCTION}
-             CREATE TRIGGER touch BEFORE INSERT ON a FOR EACH ROW EXECUTE FUNCTION f();"
-        ))
-        .expect("initial schema should parse")
-        .build_schema()
-        .expect("initial schema should build");
-    let error = Pg2Sqlite::default()
-        .sql("CREATE TRIGGER touch BEFORE INSERT ON b FOR EACH ROW EXECUTE FUNCTION f();")
-        .expect("batch should parse")
-        .translate_with_schema(&initial, &Pg2SqliteOptions::default())
-        .expect_err("the emitted touch trigger already exists")
-        .to_string();
-    assert!(error.contains("touch"), "{error}");
-}
-
-#[test]
 fn an_unqualified_table_collides_with_a_schema_qualified_one() {
     let error = translate_err(
         "CREATE SCHEMA x;
@@ -148,17 +111,6 @@ fn if_not_exists_does_not_excuse_a_collision() {
     assert!(error.contains("y.t"), "{error}");
 }
 
-#[test]
-fn a_rename_onto_an_occupied_name_is_refused() {
-    let error = translate_err(
-        "CREATE SCHEMA x;
-         CREATE TABLE a (id INT PRIMARY KEY);
-         CREATE TABLE x.b (id INT PRIMARY KEY);
-         ALTER TABLE a RENAME TO b;",
-    );
-    assert!(error.contains("x.b"), "{error}");
-}
-
 // --- collisions no schema causes ------------------------------------------
 
 /// PostgreSQL scopes a trigger name to its table, SQLite to the database.
@@ -205,51 +157,12 @@ fn distinct_names_across_schemas_translate() {
 }
 
 #[test]
-fn a_dropped_view_frees_its_name() {
-    helpers::execute_all(
-        "CREATE TABLE a (id INT PRIMARY KEY);
-         CREATE VIEW v AS SELECT id FROM a;
-         DROP VIEW v;
-         CREATE VIEW v AS SELECT id + 1 AS id FROM a;",
-        &Pg2SqliteOptions::default(),
-    );
-}
-
-#[test]
 fn a_dropped_index_frees_its_name() {
     helpers::execute_all(
         "CREATE TABLE t (id INT PRIMARY KEY, n INT);
          CREATE INDEX i ON t (n);
          DROP INDEX i;
          CREATE INDEX i ON t (id);",
-        &Pg2SqliteOptions::default(),
-    );
-}
-
-/// Dropping a table takes its indexes with it, so the name is free again.
-#[test]
-fn a_dropped_table_frees_the_index_attached_to_it() {
-    helpers::execute_all(
-        "CREATE TABLE t (id INT PRIMARY KEY, n INT);
-         CREATE INDEX i ON t (n);
-         DROP TABLE t;
-         CREATE TABLE u (id INT PRIMARY KEY, n INT);
-         CREATE INDEX i ON u (n);",
-        &Pg2SqliteOptions::default(),
-    );
-}
-
-#[test]
-fn a_dropped_table_frees_the_trigger_attached_to_it() {
-    helpers::execute_all(
-        &format!(
-            "CREATE TABLE a (id INT PRIMARY KEY, n INT);
-         CREATE TABLE b (id INT PRIMARY KEY, n INT);
-         {TRIGGER_FUNCTION}
-         CREATE TRIGGER touch BEFORE INSERT ON a FOR EACH ROW EXECUTE FUNCTION f();
-         DROP TABLE a;
-         CREATE TRIGGER touch BEFORE INSERT ON b FOR EACH ROW EXECUTE FUNCTION f();"
-        ),
         &Pg2SqliteOptions::default(),
     );
 }

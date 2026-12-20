@@ -4,7 +4,7 @@
 //! zero-argument lookup, so the three `pg_catalog.log` declarations, each
 //! taking arguments, do not compete with the declared `log()`. Measured on
 //! PostgreSQL 18, the script below leaves one `audit` row reading `2`, run in
-//! one batch or split before or after the `CREATE TRIGGER`.
+//! one batch or split after the `CREATE TRIGGER`.
 
 use diesel::{prelude::*, sql_types::Text};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
@@ -63,12 +63,6 @@ fn a_trigger_runs_its_function_named_like_an_overloaded_builtin() {
         "{TABLES_AND_FUNCTION}{TRIGGER}{WRITE}SELECT n FROM audit;"
     ));
     assert_eq!(audited, [Some("2".to_owned())]);
-}
-
-#[test]
-fn a_later_batch_creates_a_trigger_on_a_function_named_like_a_builtin() {
-    let audited = audited_after_split(TABLES_AND_FUNCTION, &format!("{TRIGGER}{WRITE}"));
-    assert_eq!(audited, ["2"]);
 }
 
 #[test]

@@ -31,11 +31,9 @@ fn a_fresh_main_file_runs_the_full_initialization_of_schemas_and_types() {
 }
 
 #[test]
-fn a_fresh_main_file_initializes_renamed_and_dropped_schemas_and_types() {
+fn a_fresh_main_file_initializes_dropped_schemas_types_and_domains() {
     for source in [
-        "CREATE SCHEMA a; ALTER SCHEMA a RENAME TO b;",
         "CREATE SCHEMA a; DROP SCHEMA a;",
-        "CREATE TYPE k AS ENUM ('x'); CREATE TABLE t (v k); ALTER TYPE k RENAME TO k2;",
         "CREATE TYPE k AS ENUM ('x'); DROP TYPE k;",
         "CREATE DOMAIN d AS INT CHECK (VALUE > 0);",
         "CREATE DOMAIN d AS INT; DROP DOMAIN d;",

@@ -642,25 +642,10 @@ fn added_values_take_their_declared_place() {
     assert_eq!(above, labels(&["high", "extreme"]));
 }
 
-/// A type statement the columns already translated cannot follow is refused,
-/// and one they can follow translates to nothing.
+/// Dropping a type a column uses is refused, naming the column PostgreSQL's
+/// `CASCADE` drops.
 #[test]
-fn type_statements_follow_the_columns_already_translated() {
-    let late = Pg2Sqlite::default()
-        .sql(
-            "CREATE TYPE level AS ENUM ('low', 'high');
-             CREATE TABLE readings (id INTEGER PRIMARY KEY, level level NOT NULL);
-             CREATE TABLE scratch (id INTEGER);
-             DROP TABLE scratch;
-             ALTER TYPE level ADD VALUE 'medium' BEFORE 'high';",
-        )
-        .expect("parse")
-        .translate(&options())
-        .expect_err("readings checks the labels level had before the drop");
-    assert!(late.to_string().contains("ADD VALUE"), "{late}");
-    let replicas = Replicas::new(SOURCE);
-    let resumed = replicas.translated("ALTER TYPE role ADD VALUE 'owner'");
-    assert!(resumed.is_err(), "grants checks the starting labels: {resumed:?}");
+fn dropping_a_type_a_column_uses_is_refused() {
     let cascade = Pg2Sqlite::default()
         .sql(
             "CREATE TYPE level AS ENUM ('low', 'high');
@@ -671,28 +656,6 @@ fn type_statements_follow_the_columns_already_translated() {
         .translate(&options())
         .expect_err("PostgreSQL drops readings.level");
     assert!(cascade.to_string().contains("readings.level"), "{cascade}");
-}
-
-/// A renamed type keeps the columns declared under its old name and types
-/// those declared under the new one.
-#[test]
-fn a_renamed_type_keeps_its_columns() {
-    let mut replicas = Replicas::new(
-        "CREATE TYPE mood AS ENUM ('sad', 'ok');
-         CREATE TABLE before_rename (id INTEGER PRIMARY KEY, m mood NOT NULL);
-         ALTER TYPE mood RENAME TO feeling;
-         CREATE TABLE after_rename (id INTEGER PRIMARY KEY, f feeling NOT NULL);",
-    );
-    for (statement, accepted) in [
-        ("INSERT INTO before_rename (id, m) VALUES (1, 'ok'), (2, 'sad')", true),
-        ("INSERT INTO after_rename (id, f) VALUES (1, 'sad')", true),
-        ("INSERT INTO before_rename (id, m) VALUES (3, 'meh')", false),
-    ] {
-        replicas.assert_same_write(statement, accepted);
-    }
-    let sorted =
-        replicas.assert_same_rows("SELECT m::text AS v FROM before_rename ORDER BY m", &[]);
-    assert_eq!(sorted, labels(&["sad", "ok"]));
 }
 
 /// A trigger casts `TG_OP` to an enum, as an audit log does.

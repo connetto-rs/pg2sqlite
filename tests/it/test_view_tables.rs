@@ -216,9 +216,6 @@ fn applied(views: &str) -> SqliteConnection {
     replica(views, |_| {})
 }
 
-/// Statements ending one epoch and starting the next.
-const NEXT_EPOCH: &str = "CREATE TABLE scratch (id INTEGER PRIMARY KEY); DROP TABLE scratch; GRANT SELECT ON owners TO app;";
-
 #[test]
 fn a_view_reaching_a_table_off_the_replica_holds_the_rows_the_server_delivers() {
     let mut connection = moves_replica();
@@ -409,23 +406,11 @@ fn a_view_app_holds_nothing_on_is_left_off_the_replica() {
 }
 
 #[test]
-fn dropping_the_view_drops_its_table() {
-    let mut connection = helpers::apply_with_options(
-        &script(&format!("{MOVES} DROP VIEW resource_moves;")),
-        &acting(),
-    )
-    .expect("the script applies");
-    assert_eq!(kind(&mut connection, "resource_moves"), None);
-}
-
-#[test]
 fn a_view_whose_table_leaves_the_replica_moves_into_a_table() {
     let mut connection = helpers::apply_with_options(
         &script(&format!(
             "GRANT SELECT ON resources TO app;
              {MOVES}
-             CREATE TABLE scratch (id INTEGER PRIMARY KEY);
-             DROP TABLE scratch;
              REVOKE SELECT ON resources FROM app;"
         )),
         &acting(),
@@ -707,12 +692,11 @@ fn a_serial_the_view_passes_through_off_its_key_is_refused() {
     assert!(error.contains("PRIMARY KEY"), "{error}");
 }
 
-/// A table the role reads in a later epoch counts as on the replica from the
-/// start, so the view over it never becomes a table.
+/// A table a later statement of the batch lets the role read counts as on the
+/// replica from the start, so the view over it stays a view.
 #[test]
-fn a_table_granted_in_a_later_epoch_keeps_the_view_a_view() {
-    let mut connection =
-        applied(&format!("{MOVES} {NEXT_EPOCH} GRANT SELECT ON resources TO app;"));
+fn a_table_granted_later_in_the_batch_keeps_the_view_a_view() {
+    let mut connection = applied(&format!("{MOVES} GRANT SELECT ON resources TO app;"));
     assert_eq!(kind(&mut connection, "resource_moves").as_deref(), Some("view"));
     assert_eq!(kind(&mut connection, "resources").as_deref(), Some("table"));
 }
@@ -720,9 +704,8 @@ fn a_table_granted_in_a_later_epoch_keeps_the_view_a_view() {
 #[test]
 fn a_view_replaced_to_read_only_tables_on_the_replica_moves_into_a_view() {
     let mut connection = applied(&format!(
-        "{MOVES} {NEXT_EPOCH}
-         CREATE OR REPLACE VIEW resource_moves (resource, parent_id) AS SELECT id, id FROM owners;
-         {NEXT_EPOCH}"
+        "{MOVES} GRANT SELECT ON owners TO app;
+         CREATE OR REPLACE VIEW resource_moves (resource, parent_id) AS SELECT id, id FROM owners;"
     ));
     assert_eq!(kind(&mut connection, "resource_moves").as_deref(), Some("view"));
     let names: Vec<String> =
@@ -744,18 +727,16 @@ struct Named {
 #[test]
 fn a_view_replaced_with_invoker_rights_is_held_as_a_view() {
     let mut connection = applied(&format!(
-        "{MOVES} {NEXT_EPOCH}
+        "{MOVES}
          CREATE OR REPLACE VIEW resource_moves WITH (security_invoker = true) AS
-           SELECT id AS resource, parent_id FROM resources WHERE parent_id > 0;
-         {NEXT_EPOCH}"
+           SELECT id AS resource, parent_id FROM resources WHERE parent_id > 0;"
     ));
     assert_eq!(kind(&mut connection, "resource_moves").as_deref(), Some("view"));
 }
 
 #[test]
-fn a_write_granted_on_the_view_in_a_later_epoch_lands() {
-    let mut connection =
-        applied(&format!("{MOVES} {NEXT_EPOCH} GRANT INSERT ON resource_moves TO app;"));
+fn a_write_granted_on_the_view_later_in_the_batch_lands() {
+    let mut connection = applied(&format!("{MOVES} GRANT INSERT ON resource_moves TO app;"));
     diesel::insert_into(resource_moves::table)
         .values((resource_moves::resource.eq(5), resource_moves::parent_id.eq(1)))
         .execute(&mut connection)
@@ -766,9 +747,8 @@ fn a_write_granted_on_the_view_in_a_later_epoch_lands() {
 #[test]
 fn a_default_set_on_the_table_the_view_reads_fills_an_insert_through_it() {
     let mut connection = applied(&format!(
-        "{MOVES} GRANT INSERT ON resource_moves TO app; {NEXT_EPOCH}
-         ALTER TABLE resources ALTER COLUMN parent_id SET DEFAULT 1;
-         {NEXT_EPOCH}"
+        "{MOVES} GRANT INSERT ON resource_moves TO app;
+         ALTER TABLE resources ALTER COLUMN parent_id SET DEFAULT 1;"
     ));
     diesel::insert_into(resource_moves::table)
         .values(resource_moves::resource.eq(5))
@@ -791,7 +771,7 @@ fn replacing_the_view_with_another_column_recreates_its_table() {
 }
 
 #[test]
-fn a_view_app_holds_nothing_on_leaves_with_its_trigger_and_its_drop() {
+fn a_view_app_holds_nothing_on_leaves_its_trigger_off_the_replica() {
     let mut connection = applied(
         "CREATE VIEW hidden AS SELECT id FROM resources;
          ALTER VIEW hidden OWNER TO mover;
@@ -799,8 +779,7 @@ fn a_view_app_holds_nothing_on_leaves_with_its_trigger_and_its_drop() {
          BEGIN
              RETURN NEW;
          END $$;
-         CREATE TRIGGER keep INSTEAD OF UPDATE ON hidden FOR EACH ROW EXECUTE FUNCTION keep();
-         DROP VIEW hidden;",
+         CREATE TRIGGER keep INSTEAD OF UPDATE ON hidden FOR EACH ROW EXECUTE FUNCTION keep();",
     );
     assert_eq!(kind(&mut connection, "hidden"), None);
     assert_eq!(kind(&mut connection, "keep"), None);

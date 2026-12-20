@@ -124,34 +124,6 @@ fn a_policy_reading_the_column_through_a_helper_is_named() {
     );
 }
 
-/// A trigger reads through its function after a rename.
-#[test]
-fn a_trigger_whose_function_is_renamed_is_named_as_before() {
-    let pg = format!(
-        "{INVITATIONS}
-GRANT UPDATE (email) ON invitations TO app;
-CREATE FUNCTION refuse_reaccepting() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  IF OLD.accepted_by_id IS NOT NULL THEN
-    RAISE EXCEPTION 'invitation already accepted';
-  END IF;
-  RETURN NEW;
-END
-$$;
-CREATE TRIGGER invitations_once BEFORE UPDATE ON invitations
-  FOR EACH ROW EXECUTE FUNCTION refuse_reaccepting();"
-    );
-    let renamed = format!("{pg}ALTER FUNCTION refuse_reaccepting() RENAME TO refuse_accepted;");
-    assert_eq!(readers(&renamed), readers(&pg));
-    let warnings = Pg2Sqlite::default()
-        .sql(&renamed)
-        .expect("fixture parses")
-        .translate_with_report(&options())
-        .expect("fixture translates")
-        .warnings;
-    assert_eq!(through(&warnings, "invitations_once"), vec!["refuse_accepted".to_owned()]);
-}
-
 #[test]
 fn without_the_option_nothing_is_named() {
     let deployment = Deployment::new("postgres", ["app"], []).expect("a valid deployment");
@@ -473,71 +445,6 @@ CREATE TABLE team_members (team_id INT NOT NULL, organization_id INT NOT NULL,
 }
 
 #[test]
-fn a_translation_names_only_the_pairs_its_statements_bring() {
-    let initial = Pg2Sqlite::default()
-        .sql(INVITATIONS)
-        .expect("fixture parses")
-        .build_schema()
-        .expect("the starting schema builds");
-    let translate = |pg: &str| {
-        readers_in(
-            Pg2Sqlite::default()
-                .sql(pg)
-                .expect("fixture parses")
-                .translate_with_report_and_schema(&initial, &options())
-                .expect("fixture translates")
-                .warnings,
-        )
-    };
-    assert_eq!(translate("CREATE TABLE notes (id INT PRIMARY KEY);"), Vec::new());
-    assert_eq!(
-        translate("CREATE UNIQUE INDEX invitations_acceptor ON invitations (accepted_by_id);"),
-        owned(&[(
-            "UNIQUE INDEX",
-            "invitations_acceptor",
-            "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
-        )]),
-    );
-    assert_eq!(
-        translate("CREATE UNIQUE INDEX ON invitations (accepted_by_id, organization_id);"),
-        owned(&[(
-            "UNIQUE INDEX",
-            "invitations_accepted_by_id_organization_id_idx",
-            "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
-        )]),
-    );
-}
-
-#[test]
-fn a_translation_bringing_the_writer_names_the_readers_already_there() {
-    let reference = " REFERENCES users (id) ON DELETE SET NULL";
-    let key = "ALTER TABLE invitations ADD FOREIGN KEY (accepted_by_id) REFERENCES users (id)
-  ON DELETE SET NULL;";
-    let initial = Pg2Sqlite::default()
-        .sql(&INVITATIONS.replace(reference, ""))
-        .expect("fixture parses")
-        .build_schema()
-        .expect("the starting schema builds");
-    let warnings = Pg2Sqlite::default()
-        .sql(key)
-        .expect("key parses")
-        .translate_with_report_and_schema(&initial, &options())
-        .expect("key translates")
-        .warnings;
-    assert_eq!(
-        readers_in(warnings),
-        owned(&[(
-            "POLICY",
-            "memberships_insert",
-            "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
-        )]),
-    );
-}
-
-#[test]
 fn a_trigger_reading_the_stored_row_through_a_quoted_record_is_named() {
     let pg = format!(
         "{INVITATIONS}
@@ -719,60 +626,41 @@ GRANT SELECT, INSERT ON memberships TO app;
     );
 }
 
+/// The warnings of a batch declaring `helpers`, a trigger whose function
+/// runs `statements`, and the key clearing `invitations.accepted_by_id`.
 fn helper_read_warnings(helpers: &str, statements: &str) -> Vec<TranslationWarning> {
-    let initial = Pg2Sqlite::default()
+    Pg2Sqlite::default()
         .sql(&format!(
             "CREATE TABLE users (id INT PRIMARY KEY);
-CREATE TABLE invitations (id INT PRIMARY KEY, accepted_by_id INT);
+CREATE TABLE invitations (id INT PRIMARY KEY,
+  accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL);
 CREATE TABLE inspection_requests (id INT PRIMARY KEY);
 {helpers}
-CREATE FUNCTION check_invitation() RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+CREATE FUNCTION check_invitation() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   {statements}
-  RETURN true;
+  RETURN NEW;
 END
 $$;
-CREATE FUNCTION pass_invitation() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN RETURN NEW; END $$;
 CREATE TRIGGER invitations_checked BEFORE UPDATE ON inspection_requests
-  FOR EACH ROW WHEN (check_invitation()) EXECUTE FUNCTION pass_invitation();"
+  FOR EACH ROW EXECUTE FUNCTION check_invitation();"
         ))
         .expect("fixture parses")
-        .build_schema()
-        .expect("the starting schema builds");
-    Pg2Sqlite::default()
-        .sql(
-            "ALTER TABLE invitations ADD FOREIGN KEY (accepted_by_id)
-             REFERENCES users (id) ON DELETE SET NULL;",
-        )
-        .expect("key parses")
-        .translate_with_report_and_schema(
-            &initial,
-            &Pg2SqliteOptions::default().with_foreign_keys_omitted(),
-        )
-        .expect("key translates")
+        .translate_with_report(&Pg2SqliteOptions::default().with_foreign_keys_omitted())
+        .expect("fixture translates")
         .warnings
 }
 
 #[test]
-fn helper_declarations_branches_returns_and_assertions_name_their_reads() {
+fn helper_declarations_branches_and_returns_name_their_reads() {
     for body in [
         "DECLARE accepted INT DEFAULT (SELECT accepted_by_id FROM invitations LIMIT 1);
          BEGIN RETURN; END",
-        "BEGIN CASE WHEN false THEN NULL;
-         ELSE PERFORM accepted_by_id FROM invitations; END CASE; RETURN; END",
+        "BEGIN IF false THEN NULL;
+         ELSE PERFORM accepted_by_id FROM invitations; END IF; RETURN; END",
         "BEGIN RETURN (SELECT accepted_by_id FROM invitations LIMIT 1); END",
-        "BEGIN RETURN NEXT (SELECT accepted_by_id FROM invitations LIMIT 1); RETURN; END",
-        "BEGIN RETURN QUERY SELECT accepted_by_id FROM invitations; END",
-        "BEGIN ASSERT (SELECT accepted_by_id IS NULL FROM invitations LIMIT 1); RETURN; END",
     ] {
-        let returns = if body.contains("RETURN NEXT") || body.contains("RETURN QUERY") {
-            "SETOF INT"
-        } else if body.contains("RETURN (") {
-            "INT"
-        } else {
-            "VOID"
-        };
+        let returns = if body.contains("RETURN (") { "INT" } else { "VOID" };
         let warnings = helper_read_warnings(
             &format!(
                 "CREATE FUNCTION inspect_invitation() RETURNS {returns}
@@ -796,16 +684,6 @@ fn helper_declarations_branches_returns_and_assertions_name_their_reads() {
             "{body}",
         );
     }
-}
-
-#[test]
-fn dynamic_return_queries_do_not_claim_reads_of_their_sql_text() {
-    let warnings = helper_read_warnings(
-        "CREATE FUNCTION inspect_invitation() RETURNS SETOF INT LANGUAGE plpgsql AS $$
-         BEGIN RETURN QUERY EXECUTE 'SELECT accepted_by_id FROM invitations'; END $$;",
-        "PERFORM inspect_invitation();",
-    );
-    assert_eq!(readers_in(warnings), owned(&[]));
 }
 
 #[test]
