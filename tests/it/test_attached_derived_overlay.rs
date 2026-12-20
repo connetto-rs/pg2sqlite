@@ -846,6 +846,23 @@ fn an_upsert_into_an_overlaid_table_is_refused() {
 }
 
 #[test]
+fn an_upsert_into_an_overlaid_table_in_a_batch_against_the_schema_is_refused() {
+    let schema = Pg2Sqlite::default().sql(NOTES).expect("parse").build_schema().expect("schema");
+    let refused = Pg2Sqlite::default()
+        .sql(
+            "INSERT INTO notes (id, body) VALUES (1, 'again')
+               ON CONFLICT (id) DO UPDATE SET body = excluded.body;",
+        )
+        .expect("parse")
+        .translate_to_sql_with_schema(&schema, &options());
+    let reason = match refused {
+        Err(Error::UnusableAttachedTables { reason }) => reason,
+        other => panic!("expected an attached table refusal, got {other:?}"),
+    };
+    assert!(reason.contains("`notes`") && reason.contains("ON CONFLICT"), "{reason}");
+}
+
+#[test]
 fn an_overlaid_table_without_a_primary_key_is_refused() {
     let pg = NOTES.replace("id INTEGER PRIMARY KEY, body", "id INTEGER NOT NULL, body");
     let reason = match translate(&pg, &options()) {

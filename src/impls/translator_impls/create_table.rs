@@ -150,17 +150,15 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
             )));
         }
 
-        let kind = if self.inherits.is_some() {
-            Some(TableKind::Inheriting)
-        } else if self.partition_of.is_some() {
-            Some(TableKind::Partition)
-        } else if let Some(of_type) = &self.of_type {
-            Some(TableKind::Typed(of_type))
-        } else if self.partition_by.is_some() {
-            Some(TableKind::Partitioned)
-        } else {
-            None
-        };
+        let kind = [
+            self.inherits.is_some().then_some(TableKind::Inheriting),
+            self.partition_of.is_some().then_some(TableKind::Partition),
+            self.of_type.as_ref().map(|of_type| TableKind::Typed(of_type)),
+            self.partition_by.is_some().then_some(TableKind::Partitioned),
+        ]
+        .into_iter()
+        .flatten()
+        .next();
         if let Some(kind) = kind {
             return Err(kind.refusal(&self.name));
         }

@@ -139,11 +139,11 @@ pub(crate) fn record_overlaid_tables<'t>(
         })
         .collect();
     let before = derived_targets(seeded.iter().copied(), &context)?;
-    let declared = declared
-        .into_iter()
-        .map(|(trigger, schema)| Ok((trigger, written_trigger_function(trigger, schema)?, schema)))
-        .collect::<Result<Vec<_>, Error>>()?;
-    let after = derived_targets(seeded.into_iter().chain(declared), &context)?;
+    let mut triggers = seeded;
+    for (trigger, schema) in declared {
+        triggers.push((trigger, written_trigger_function(trigger, schema)?, schema));
+    }
+    let after = derived_targets(triggers, &context)?;
     let writes = |targets: &Option<BTreeSet<String>>, table: &str| {
         targets
             .as_ref()

@@ -469,18 +469,12 @@ fn pair_dependence(
         return Ok(Some(OrderDependence::AfterWrite { maintenance: maintenance.shown() }));
     }
     let Some(assigned) = &earlier.assigned else { return Ok(None) };
-    let first = Footprint::of(
-        earlier.trigger,
-        written_trigger_function(earlier.trigger, schema)?,
-        schema,
-        context,
-    )?;
-    let second = Footprint::of(
-        later.trigger,
-        written_trigger_function(later.trigger, schema)?,
-        schema,
-        context,
-    )?;
+    let footprint = |member: &Member<'_>| {
+        let function = written_trigger_function(member.trigger, schema)?;
+        Footprint::of(member.trigger, function, schema, context)
+    };
+    let first = footprint(earlier)?;
+    let second = footprint(later)?;
     if let Some(column) = assigned.iter().find(|column| second.reads_new(column)) {
         return Ok(Some(OrderDependence::ReadsAssigned {
             earlier: earlier.shown(),
@@ -724,50 +718,29 @@ impl TriggerSlots {
         Ok(slots)
     }
 
-    /// Records the SQLite names `slot` is emitted under, with the twins of a
-    /// framed one.
+    /// Records the SQLite names a stored trigger's `slot` is emitted under,
+    /// with the twins of a framed one.
     fn name_slot(&mut self, slot: SlotKey, schema: &ParserDB) -> Result<(), Error> {
-        let keys = self.key_parts(&slot);
-        if self.is_framed(&slot) {
-            let members = self.frame_members(&slot);
-            let Some(table) = members
-                .first()
-                .map(|member| trigger_relation_name(*member))
-                .or_else(|| keys.first().map(|key| key.part.table_name.clone()))
-            else {
-                return Ok(());
-            };
-            let name = owned_name(&merged_name(&slot), &table, schema)?;
-            let twins = members
-                .into_iter()
-                .filter(|member| !update_columns(*member).is_empty())
-                .map(|member| {
-                    owned_name(&twin_name(member), &trigger_relation_name(member), schema)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            self.frames.insert(slot.clone(), twins);
-            self.names.insert(slot, name);
-            return Ok(());
-        }
-        let members = self.roster.members(&slot);
-        let name = match (members.as_slice(), keys.as_slice()) {
-            ([], []) => return Ok(()),
-            ([], [key]) => key.part.name.clone(),
-            ([member], []) => {
+        let framed = self.is_framed(&slot);
+        let members = if framed { self.frame_members(&slot) } else { self.roster.members(&slot) };
+        let name = match members.as_slice() {
+            [] => return Ok(()),
+            [member] if !framed => {
                 let event =
                     member.events().iter().find(|event| Event::of(event) == Some(slot.event));
                 let name =
                     event.map_or_else(|| trigger_name(*member), |event| part_name(*member, event));
                 owned_name(&name, &trigger_relation_name(*member), schema)?
             }
-            _ => {
-                let table = members.first().map_or_else(
-                    || keys[0].part.table_name.clone(),
-                    |member| trigger_relation_name(*member),
-                );
-                owned_name(&merged_name(&slot), &table, schema)?
-            }
+            [first, ..] => owned_name(&merged_name(&slot), &trigger_relation_name(*first), schema)?,
         };
+        if framed {
+            let mut twins = Vec::new();
+            for member in members.into_iter().filter(|member| !update_columns(*member).is_empty()) {
+                twins.push(owned_name(&twin_name(member), &trigger_relation_name(member), schema)?);
+            }
+            self.frames.insert(slot.clone(), twins);
+        }
         self.names.insert(slot, name);
         Ok(())
     }
