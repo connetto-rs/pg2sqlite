@@ -528,7 +528,8 @@ pub(crate) fn translate_expr_read(
 }
 
 /// What a cast over a session reading becomes, or `None` when the inner
-/// expression reads nothing of the session.
+/// expression reads nothing of the session or reads `NULLIF(<setting>, '')`
+/// of a type whose stored form of `''` [`stored_empty`] cannot tell apart.
 pub(crate) fn translate_cast(
     inner: &Expr,
     data_type: &DataType,
@@ -538,14 +539,15 @@ pub(crate) fn translate_cast(
     if let Some(read) = json_read(inner) {
         return translate_json_read(&read?, Some(data_type), schema, options).map(Some);
     }
-    let Expr::Function(func) = inner else { return Ok(None) };
-    let Some(SessionRead::Setting(name)) = session_read_of_function(func) else {
-        return Ok(None);
-    };
+    let Some((name, empty_is_null)) = setting_text(inner) else { return Ok(None) };
     let setting = setting(&name, options)?;
     match setting.one_value(Some(data_type), schema)? {
         OneValue::Typed(declared) if same_postgres_type(declared, data_type, schema) => {
-            Ok(Some(setting.call()))
+            if !empty_is_null {
+                return Ok(Some(setting.call()));
+            }
+            let empty = stored_empty(&setting.pattern(), declared, schema, options)?;
+            Ok(empty.map(|empty| simple_function_expr("nullif", vec![setting.call(), empty], None)))
         }
         OneValue::Typed(declared) => {
             Err(Error::SessionVariableTypeDisagrees {
@@ -833,6 +835,23 @@ pub(crate) fn stored_value(
                 declared: declared.to_string(),
             })
         }
+    }
+}
+
+/// The stored form of `''` as `declared`, or `None` where the replica keeps
+/// none apart from the values, an integer `''` being stored as `0` and a
+/// boolean `''` raising.
+fn stored_empty(
+    pattern: &str,
+    declared: &DataType,
+    schema: &ParserDB,
+    options: &Pg2SqliteOptions,
+) -> Result<Option<Expr>, Error> {
+    match TypeKind::of(declared, schema) {
+        TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Uuid => {
+            stored_value(pattern, declared, string_literal(""), schema, options).map(Some)
+        }
+        _ => Ok(None),
     }
 }
 

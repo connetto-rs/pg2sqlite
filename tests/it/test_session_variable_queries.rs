@@ -200,6 +200,28 @@ fn a_cast_that_disagrees_with_the_declaration_refuses() {
     );
 }
 
+#[test]
+fn a_cast_over_nullif_that_disagrees_with_the_declaration_refuses() {
+    let options = Pg2SqliteOptions::default()
+        .with_session_variable(SessionVariableMapping::new(SETTING, PAIRED_FUNCTION))
+        .with_deployment(deployment([], [caller(SETTING, "uuid")]));
+
+    let error = translate(
+        &format!(
+            "{PG_SCHEMA} SELECT id FROM docs \
+             WHERE owner = NULLIF(current_setting('{SETTING}', true), '')::text;"
+        ),
+        &options,
+    )
+    .expect_err("the declared type and the written cast disagree");
+
+    assert!(
+        matches!(&error, Error::SessionVariableTypeDisagrees { pattern, declared, written }
+            if pattern.contains(SETTING) && declared == "UUID" && written == "TEXT"),
+        "the refusal names both types, got: {error}"
+    );
+}
+
 /// A principal the request acts as beside the caller holds one identity, so
 /// a read of it crosses as the caller's does.
 #[test]
