@@ -670,14 +670,10 @@ fn register_functions(
     }
     // A function named by both options answers as the exemption, registered
     // last, so the schema still loads past the write guards.
-    options
-        .get_delivery_function()
-        .map(|function| register_flag(connection, function, session, |session| &session.delivering))
-        .transpose()?;
-    options
-        .get_rls_exemption_function()
-        .map(|function| register_flag(connection, function, session, |session| &session.exempt))
-        .transpose()?;
+    let delivery = options.get_delivery_function();
+    let exemption = options.get_rls_exemption_function();
+    register_flag(connection, delivery, session, |session| &session.delivering)?;
+    register_flag(connection, exemption, session, |session| &session.exempt)?;
     let minted = Arc::clone(session);
     if options.get_uuid_representation() == Some(UuidRepresentation::Blob) {
         connection.register_noarg_sql_function::<Binary, _, _>(
@@ -698,19 +694,22 @@ fn register_functions(
     }
 }
 
-/// Registers `function` answering the `flag` of `session`.
+/// Registers `function`, when the options name one, answering the `flag` of
+/// `session`.
 fn register_flag(
     connection: &mut SqliteConnection,
-    function: &str,
+    function: Option<&str>,
     session: &Arc<Session>,
     flag: fn(&Session) -> &AtomicBool,
 ) -> QueryResult<()> {
-    let session = Arc::clone(session);
-    connection.register_noarg_sql_function::<Bool, _, _>(
-        function,
-        SqliteFunctionBehavior::empty(),
-        move || flag(&session).load(Ordering::Relaxed),
-    )
+    function.map_or(Ok(()), |function| {
+        let session = Arc::clone(session);
+        connection.register_noarg_sql_function::<Bool, _, _>(
+            function,
+            SqliteFunctionBehavior::empty(),
+            move || flag(&session).load(Ordering::Relaxed),
+        )
+    })
 }
 
 /// A UUID's sixteen bytes in their canonical lowercase hyphenated form.
