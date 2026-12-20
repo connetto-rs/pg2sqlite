@@ -670,12 +670,14 @@ fn register_functions(
     }
     // A function named by both options answers as the exemption, registered
     // last, so the schema still loads past the write guards.
-    if let Some(function) = options.get_delivery_function() {
-        register_flag(connection, function, session, |session| &session.delivering)?;
-    }
-    if let Some(function) = options.get_rls_exemption_function() {
-        register_flag(connection, function, session, |session| &session.exempt)?;
-    }
+    options
+        .get_delivery_function()
+        .map(|function| register_flag(connection, function, session, |session| &session.delivering))
+        .transpose()?;
+    options
+        .get_rls_exemption_function()
+        .map(|function| register_flag(connection, function, session, |session| &session.exempt))
+        .transpose()?;
     let minted = Arc::clone(session);
     if options.get_uuid_representation() == Some(UuidRepresentation::Blob) {
         connection.register_noarg_sql_function::<Binary, _, _>(
