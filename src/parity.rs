@@ -1324,6 +1324,60 @@ mod tests {
         );
     }
 
+    /// A definer helper testing a set joined by a delimiter with
+    /// `NULLIF(<setting>, '') IS NULL` reads its joined text, so a caller
+    /// whose set is empty passes the test and one naming an element does not.
+    #[test]
+    fn a_definer_helper_tests_an_empty_delimited_set_as_unset() {
+        let case = Case::parse(
+            "definer_unset_delimited_set",
+            "CREATE ROLE r0 NOLOGIN;
+             CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+             CREATE TABLE orgs (id INTEGER PRIMARY KEY);
+             CREATE TABLE docs (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL);
+             ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON orgs TO r0;
+             GRANT SELECT ON docs TO r0;
+             CREATE FUNCTION unsubscribed_orgs() RETURNS SETOF INTEGER
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+               SELECT org.id FROM orgs AS org
+               WHERE NULLIF(current_setting('app.subjects', true), '') IS NULL $$;
+             ALTER FUNCTION unsubscribed_orgs() OWNER TO helper_owner;
+             GRANT SELECT ON orgs TO helper_owner;
+             CREATE POLICY p0 ON docs USING (org_id IN (SELECT unsubscribed_orgs()));",
+            "INSERT INTO orgs (id) VALUES (1);
+             INSERT INTO docs (id, org_id) VALUES (1, 1);",
+            r#"
+            [[settings]]
+            name = "app.user_id"
+            value = { caller = "text" }
+
+            [[settings]]
+            name = "app.subjects"
+            value = { set = { element = "text", packing = { delimited = "," } } }
+            may_be_unset = true
+
+            [[tables]]
+            name = "docs"
+            key = ["id"]
+            columns = ["id"]
+
+            [[callers]]
+            name = "unsubscribed"
+            role = "r0"
+            settings = { "app.user_id" = "a", "app.subjects" = "" }
+
+            [[callers]]
+            name = "subscribed"
+            role = "r0"
+            settings = { "app.user_id" = "b", "app.subjects" = "red" }
+            "#,
+        )
+        .expect("the case reads");
+        assert_eq!(visible_rows(&case), [("unsubscribed".into(), "docs:1".into())]);
+    }
+
     /// The answers of `app`, acting as `app_user` on the replica of `schema`,
     /// to each row and statement of `probes`, `resource_moves` measured with
     /// `key` over the rows of `resources` keyed 1 to 3.
