@@ -133,12 +133,15 @@ impl<'a> Databases<'a> {
         }
         for index in schema.indexes() {
             let Some(name) = index.name() else { continue };
-            let owner = sqlite_key(&index.table().stored_table_name());
-            self.namespace(index.table().is_temporary()).define_object_key(
-                sqlite_key(name),
-                Some(owner),
-                Source::Initial(initial_description("index", index.schema(), name)),
-            )?;
+            let owner = sqlite_key(
+                &sql_traits::traits::TableIndexLike::table(index, schema).stored_table_name(),
+            );
+            self.namespace(sql_traits::traits::TableIndexLike::table(index, schema).is_temporary())
+                .define_object_key(
+                    sqlite_key(name),
+                    Some(owner),
+                    Source::Initial(initial_description("index", index.schema(), name)),
+                )?;
         }
         let slots = super::translator_impls::trigger_slots::TriggerSlots::seeded(Some(schema))?;
         for trigger in schema.triggers() {

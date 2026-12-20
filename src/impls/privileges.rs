@@ -314,18 +314,18 @@ pub(crate) fn names_table_with_backing(
     }
 }
 
-/// [`has_backing_table`] for the table `key` references, `false` when it
-/// references no table.
+/// [`has_backing_table`] for the table `target` names, `false` when it
+/// names no table.
 ///
 /// # Errors
 ///
 /// As [`has_backing_table`].
 pub(crate) fn references_table_with_backing(
     schema: &ParserDB,
-    key: &ForeignKeyConstraint,
+    target: &ObjectName,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    match resolve_key_parent(schema, key)? {
+    match resolve_key_parent(schema, target)? {
         Some(table) => has_backing_table(table, schema, options),
         None => Ok(false),
     }
@@ -344,7 +344,7 @@ pub(crate) fn sqlite_referenced_table(
     options: &TranslationContext<'_>,
 ) -> Result<ObjectName, Error> {
     let referenced = sqlite_unqualified_object_name(&key.foreign_table);
-    if references_table_with_backing(schema, key, options)? {
+    if references_table_with_backing(schema, &key.foreign_table, options)? {
         return Ok(append_suffix(&referenced, options.get_rls_table_suffix()));
     }
     Ok(referenced)

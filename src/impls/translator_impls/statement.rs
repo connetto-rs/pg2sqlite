@@ -967,17 +967,23 @@ fn translate_alter_table_operation(
         AlterTableOperation::AddConstraint {
             constraint: sqlparser::ast::TableConstraint::ForeignKey(key),
             ..
-        } if OffReplica::referenced_by(key, schema, options)?.is_some()
+        } if OffReplica::referenced_by(&key.foreign_table, schema, options)?.is_some()
             || foreign_key_left_to_server(
-                key,
-                None,
-                &key.columns,
+                &key.foreign_table,
+                key.referred_columns
+                    .iter()
+                    .map(|column| (column.value.as_str(), column.quote_style.is_some())),
+                (
+                    key.name.as_ref().map(|name| name.value.as_str()),
+                    key.columns.iter().map(|column| column.value.as_str()),
+                ),
                 &alter_table.name,
                 schema,
                 options,
                 emit,
             )?
-            || hidden_referenced_rows::hidden_rows(key, schema, options)?.is_some()
+            || hidden_referenced_rows::hidden_rows(&key.foreign_table, schema, options)?
+                .is_some()
             || added_key_check_left_to_server(key, &alter_table.name, schema, options, emit)? =>
         {
             Ok(None)

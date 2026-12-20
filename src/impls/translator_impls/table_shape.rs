@@ -4,13 +4,12 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     structs::{IdentifierCase, ParserDB, View},
-    traits::{DatabaseLike, ViewLike},
+    traits::{DatabaseLike, ForeignKeyLike, TableLike, ViewLike},
     utils::walk::walk_relations,
 };
 use sqlparser::ast::{
-    ColumnOption, CreateTable, CreateTableOptions, CreateView, DropTrigger, Expr,
-    ForeignKeyConstraint, Ident, ObjectName, ObjectType, SqlOption, Statement, TableConstraint,
-    Value, ViewColumnDef,
+    CreateTable, CreateTableOptions, CreateView, DropTrigger, Expr, Ident, ObjectName, ObjectType,
+    SqlOption, Statement, Value, ViewColumnDef,
 };
 
 use super::{
@@ -153,34 +152,24 @@ impl Touched {
     }
 
     /// The captured tables and the tables referencing them.
-    fn reached<'s>(&self, before: &'s ParserDB) -> Vec<&'s CreateTable> {
-        before
-            .tables()
-            .filter(|table| {
-                self.captured.contains(&fold(&table.name))
-                    || (!table.temporary
-                        && foreign_keys(table)
-                            .any(|key| self.captured.contains(&fold(&key.foreign_table))))
-            })
-            .collect()
+    fn reached<'s>(&self, before: &'s ParserDB) -> Result<Vec<&'s CreateTable>, Error> {
+        let mut reached = Vec::new();
+        for table in before.tables() {
+            if self.captured.contains(&fold(&crate::impls::object_name::stored_table_name(table)))
+                || (!table.is_temporary()
+                    && table.foreign_keys(before)?.any(|key| {
+                        self.captured.contains(&fold(
+                            &crate::impls::object_name::target_object_name(
+                                &key.referenced_table_name(),
+                            ),
+                        ))
+                    }))
+            {
+                reached.push(table);
+            }
+        }
+        Ok(reached)
     }
-}
-
-/// The foreign keys `table` declares.
-pub(super) fn foreign_keys(table: &CreateTable) -> impl Iterator<Item = &ForeignKeyConstraint> {
-    let inline = table.columns.iter().flat_map(|column| &column.options).filter_map(|option| {
-        match &option.option {
-            ColumnOption::ForeignKey(key) => Some(key),
-            _ => None,
-        }
-    });
-    let declared = table.constraints.iter().filter_map(|constraint| {
-        match constraint {
-            TableConstraint::ForeignKey(key) => Some(key),
-            _ => None,
-        }
-    });
-    inline.chain(declared)
 }
 
 /// How `table` changes between the translation against `before`, with what
@@ -271,7 +260,7 @@ pub(crate) fn reshaped(
     let (view_drops, view_creations) =
         reshaped_views((before, after), boundary, options, translate, &mut *emit)?;
     let mut changes = Vec::new();
-    for reached in touched.reached(before) {
+    for reached in touched.reached(before)? {
         changes.extend(change(reached, (before, after), boundary, translate, &mut *emit)?);
     }
     if changes.is_empty() {
@@ -290,7 +279,13 @@ pub(crate) fn reshaped(
         statements.extend(change.created.iter().cloned());
     }
     statements.extend(view_creations);
-    Ok((statements, changes.iter().map(|change| change.table.name.clone()).collect()))
+    Ok((
+        statements,
+        changes
+            .iter()
+            .map(|change| crate::impls::object_name::stored_table_name(change.table))
+            .collect(),
+    ))
 }
 
 /// The statements moving each view `before` holds to the form `after` holds

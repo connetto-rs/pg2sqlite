@@ -3,7 +3,11 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, traits::TableLike, utils::walk::walk};
+use sql_traits::{
+    structs::ParserDB,
+    traits::{ColumnLike, TableLike},
+    utils::walk::walk,
+};
 use sqlparser::ast::{
     BinaryOperator, ColumnOption, CreateTable, Expr, ForeignKeyConstraint, Ident, InTarget,
     IndexColumn, ObjectName, ObjectNamePart, OrderByExpr, OrderByOptions, Statement,
@@ -183,20 +187,20 @@ fn reject_foreign_key(
     options: &TranslationContext<'_>,
 ) -> Result<(), Error> {
     if options.is_foreign_keys_omitted()
-        || OffReplica::referenced_by(fk, schema, options)?.is_some()
+        || OffReplica::referenced_by(&fk.foreign_table, schema, options)?.is_some()
     {
         return Ok(());
     }
     if fk.columns.iter().any(|column| column_named(interval_columns, &column.value)) {
         return Err(foreign_key_refusal());
     }
-    if let Ok(Some(foreign)) = resolve_key_parent(schema, fk) {
+    if let Ok(Some(foreign)) = resolve_key_parent(schema, &fk.foreign_table) {
         for referenced in &fk.referred_columns {
             // sql-traits refuses a reference to a missing column before this
             // runs, so only the referenced column's type is in question.
             let referenced = foreign.column(&referenced.value, schema, COLUMN_LOOKUP_CASE)?;
             if referenced
-                .is_some_and(|column| is_interval_data_type(&column.attribute().data_type, schema))
+                .is_some_and(|column| is_interval_data_type(column.data_type(schema), schema))
             {
                 return Err(foreign_key_refusal());
             }

@@ -204,7 +204,8 @@ fn constraint_names(
                 Error::forward_refusal(format!(
                     "CHECK ({}) on {} reads the clock, and the translation schema holds no check \
                      of the table with that expression to name the triggers enforcing it after.",
-                    check.expr, stored.name
+                    check.expr,
+                    crate::impls::object_name::stored_table_name(stored)
                 ))
             };
             name.ok_or_else(unnamed)

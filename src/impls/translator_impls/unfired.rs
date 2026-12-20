@@ -133,15 +133,19 @@ fn read(
     for referencing in schema.tables() {
         for key in referencing.foreign_keys(schema)? {
             if any_write_referential_action(key, schema).is_some() {
-                actions
-                    .push((folded(&key.referenced_table(schema)?.name), folded(&referencing.name)));
+                actions.push((
+                    folded(&crate::impls::object_name::stored_table_name(
+                        key.referenced_table(schema)?,
+                    )),
+                    folded(&crate::impls::object_name::stored_table_name(referencing)),
+                ));
             }
         }
     }
     for table in schema.tables() {
         let held = RoleTable::in_batch(table, Some(role), schema, options)?;
         if held.deletes() || held.updates_any() {
-            let name = folded(&table.name);
+            let name = folded(&crate::impls::object_name::stored_table_name(table));
             reached.extend(
                 actions
                     .iter()

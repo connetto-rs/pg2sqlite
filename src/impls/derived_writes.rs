@@ -24,7 +24,7 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         ColumnDef, ColumnOption, CreateFunction, CreateTable, CreateTrigger, Expr,
-        ForeignKeyConstraint, FunctionSecurity, Ident, ObjectName, ReferentialAction, Statement,
+        ForeignKeyConstraint, FunctionSecurity, ObjectName, ReferentialAction, Statement,
         TriggerEvent, TriggerPeriod,
     },
     dialect::PostgreSqlDialect,
@@ -298,7 +298,7 @@ fn decides_off_replica(
         else {
             continue;
         };
-        if OffReplica::of(&table.name, schema, options)?.is_none() {
+        if OffReplica::of_table(table, schema, options)?.is_none() {
             continue;
         }
         let through: Vec<&str> = read.through.iter().map(String::as_str).collect();
@@ -342,7 +342,7 @@ fn decides_on_hidden_rows(
         else {
             continue;
         };
-        if OffReplica::of(&table.name, schema, options)?.is_none()
+        if OffReplica::of_table(table, schema, options)?.is_none()
             && hiding_policies(table, schema, options)?.is_some()
         {
             return Ok(true);
@@ -585,8 +585,9 @@ fn action_writes_rows(action: Option<ReferentialAction>) -> Option<ReferentialAc
     })
 }
 
-/// Reports and answers `true` when the replica leaves out `key`, declared on
-/// `table` over `columns` and named `name`: every key under
+/// Reports and answers `true` when the replica leaves out a key referencing
+/// `target`, declared on `table` over `columns` and named `name`: every
+/// key under
 /// [`Pg2SqliteOptions::with_foreign_keys_omitted`](crate::options::Pg2SqliteOptions::with_foreign_keys_omitted),
 /// one joining a table that keeps an overlay, and one referencing a column
 /// the acting role cannot read, which the replica holds as NULL in every row
@@ -598,10 +599,10 @@ fn action_writes_rows(action: Option<ReferentialAction>) -> Option<ReferentialAc
 /// # Errors
 ///
 /// Fails as [`OffReplica::of`] does.
-pub(crate) fn foreign_key_left_to_server(
-    key: &ForeignKeyConstraint,
-    name: Option<&Ident>,
-    columns: &[Ident],
+pub(crate) fn foreign_key_left_to_server<'name>(
+    target: &ObjectName,
+    referenced: impl Iterator<Item = (&'name str, bool)>,
+    (name, columns): (Option<&str>, impl Iterator<Item = &'name str>),
     table: &ObjectName,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
@@ -610,7 +611,7 @@ pub(crate) fn foreign_key_left_to_server(
     let reason = match reason_left_to_server(options) {
         Some(reason) => reason,
         None if overlay::names_overlaid_table(schema, table, options)?
-            || resolve_key_parent(schema, key)?
+            || resolve_key_parent(schema, target)?
                 .is_some_and(|parent| overlay::is_overlaid(parent, options)) =>
         {
             "it joins a table whose server-derived rows each connection keeps in its own \
@@ -618,7 +619,7 @@ pub(crate) fn foreign_key_left_to_server(
                 .to_owned()
         }
         None => {
-            let withheld = Withheld::referenced_by(key, schema, options)?;
+            let withheld = Withheld::referenced_by(target, referenced, schema, options)?;
             if withheld.is_empty() {
                 return Ok(false);
             }
@@ -627,14 +628,14 @@ pub(crate) fn foreign_key_left_to_server(
                 "it references {} of {}, which the acting role cannot read and the replica holds \
                  as NULL",
                 columns.join(", "),
-                last_ident_value_or_display(&key.foreign_table)
+                last_ident_value_or_display(target)
             )
         }
     };
-    if OffReplica::referenced_by(key, schema, options)?.is_some() {
+    if OffReplica::referenced_by(target, schema, options)?.is_some() {
         return Ok(false);
     }
-    let name = key_name(key, name, columns);
+    let name = key_name(target, name, columns);
     emit(TranslationWarning::LeftToServer {
         construct: "FOREIGN KEY".to_owned(),
         name,
@@ -663,12 +664,29 @@ pub(crate) fn added_key_check_left_to_server(
         return Ok(false);
     }
     let Some(child) = resolve_translation_table(schema, table)? else { return Ok(false) };
-    if !runs_actions(child, key, schema, options)? {
+    if !runs_actions(
+        child,
+        &key.foreign_table,
+        [
+            key.on_delete.unwrap_or(ReferentialAction::NoAction),
+            key.on_update.unwrap_or(ReferentialAction::NoAction),
+        ],
+        key.columns.iter().cloned(),
+        key.referred_columns
+            .iter()
+            .map(|column| (column.value.as_str(), column.quote_style.is_some())),
+        schema,
+        options,
+    )? {
         return Ok(false);
     }
     emit(TranslationWarning::LeftToServer {
         construct: "FOREIGN KEY".to_owned(),
-        name: key_name(key, None, &key.columns),
+        name: key_name(
+            &key.foreign_table,
+            key.name.as_ref().map(|name| name.value.as_str()),
+            key.columns.iter().map(|column| column.value.as_str()),
+        ),
         table: last_ident_value_or_display(table),
         reason: "SQLite adds no foreign key to a table it already created, so the server checks \
                  the rows referencing it, and the replica runs its actions writing rows as \
@@ -678,20 +696,21 @@ pub(crate) fn added_key_check_left_to_server(
     Ok(true)
 }
 
-/// The name `key`, declared over `columns` and named `name` where the
-/// declaration names it, carries in a report: its own, or else its columns
-/// and the table it references, as `(org, member) REFERENCES memberships`.
-fn key_name(key: &ForeignKeyConstraint, name: Option<&Ident>, columns: &[Ident]) -> String {
-    name.or(key.name.as_ref()).map_or_else(
+/// The name a key referencing `target`, declared over `columns` and named
+/// `name` where the declaration names it, carries in a report: its own, or else
+/// its columns and the table it references, as `(org, member) REFERENCES
+/// memberships`.
+fn key_name<'name>(
+    target: &ObjectName,
+    name: Option<&str>,
+    columns: impl Iterator<Item = &'name str>,
+) -> String {
+    name.map_or_else(
         || {
-            let columns: Vec<&str> = columns.iter().map(|column| column.value.as_str()).collect();
-            format!(
-                "({}) REFERENCES {}",
-                columns.join(", "),
-                last_ident_value_or_display(&key.foreign_table)
-            )
+            let columns: Vec<&str> = columns.collect();
+            format!("({}) REFERENCES {}", columns.join(", "), last_ident_value_or_display(target))
         },
-        |name| name.value.clone(),
+        str::to_owned,
     )
 }
 
@@ -722,9 +741,14 @@ pub(crate) fn column_without_keys_left_to_server(
     for (index, option) in column.options.iter().enumerate() {
         if let ColumnOption::ForeignKey(key) = &option.option
             && foreign_key_left_to_server(
-                key,
-                option.name.as_ref(),
-                core::slice::from_ref(&column.name),
+                &key.foreign_table,
+                key.referred_columns
+                    .iter()
+                    .map(|column| (column.value.as_str(), column.quote_style.is_some())),
+                (
+                    option.name.as_ref().or(key.name.as_ref()).map(|name| name.value.as_str()),
+                    core::iter::once(column.name.value.as_str()),
+                ),
                 table,
                 schema,
                 options,

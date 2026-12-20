@@ -207,16 +207,26 @@ fn omitted_writes(
 ) -> Result<Vec<Omitted>, Error> {
     let mut omitted = Vec::new();
     for table in schema.tables() {
-        if !leaves_key_actions(options) || OffReplica::of(&table.name, schema, options)?.is_some() {
+        if !leaves_key_actions(options) || OffReplica::of_table(table, schema, options)?.is_some() {
             continue;
         }
         for key in table.foreign_keys(schema)? {
-            let constraint = key.attribute();
-            let on_delete = action_writes_rows(constraint.on_delete);
-            if (on_delete.is_none() && action_writes_rows(constraint.on_update).is_none())
-                || OffReplica::referenced_by(constraint, schema, options)?.is_some()
+            let target =
+                crate::impls::object_name::target_object_name(&key.referenced_table_name());
+            let on_delete = action_writes_rows(Some(key.on_delete(schema)));
+            if (on_delete.is_none() && action_writes_rows(Some(key.on_update(schema))).is_none())
+                || OffReplica::referenced_by(&target, schema, options)?.is_some()
                 || (!options.is_foreign_keys_omitted()
-                    && runs_actions(table, constraint, schema, options)?)
+                    && runs_actions(
+                        table,
+                        &target,
+                        [key.on_delete(schema), key.on_update(schema)],
+                        key.host_columns(schema)?
+                            .map(crate::impls::object_name::declared_column_ident),
+                        key.referenced_column_names(),
+                        schema,
+                        options,
+                    )?)
             {
                 continue;
             }
@@ -231,8 +241,12 @@ fn omitted_writes(
             };
             let writer = Writer {
                 construct: "FOREIGN KEY",
-                name: key_name(constraint, None, &constraint.columns),
-                table: last_ident_value_or_display(&table.name),
+                name: key_name(
+                    &target,
+                    key.foreign_key_name(),
+                    key.host_columns(schema)?.map(ColumnLike::column_name),
+                ),
+                table: table.table_name().to_owned(),
             };
             add(&mut omitted, &writer, table.stored_table_name().into_owned(), changes);
         }
@@ -260,7 +274,7 @@ fn readers(
 ) -> Result<Vec<Reader>, Error> {
     let mut readers = Vec::new();
     for table in schema.tables() {
-        if OffReplica::of(&table.name, schema, options)?.is_none() {
+        if OffReplica::of_table(table, schema, options)?.is_none() {
             table_readers(table, schema, options, &mut readers)?;
         }
     }
@@ -344,7 +358,7 @@ fn table_readers(
     readers: &mut Vec<Reader>,
 ) -> Result<(), Error> {
     let own = table.stored_table_name();
-    let declared = last_ident_value_or_display(&table.name);
+    let declared = table.table_name().to_owned();
     let reader = |construct, name: Option<Cow<'_, str>>, reads| {
         Reader {
             construct,
@@ -390,15 +404,15 @@ fn table_readers(
         readers.push(reader("UNIQUE INDEX", index.name().map(Cow::Borrowed), reads));
     }
     for key in table.foreign_keys(schema)? {
-        let constraint = key.attribute();
+        let target = crate::impls::object_name::target_object_name(&key.referenced_table_name());
         let mut ignored = |_| {};
         // A key into a table left off the replica leaves with it.
-        if OffReplica::referenced_by(constraint, schema, options)?.is_some()
+        if OffReplica::referenced_by(&target, schema, options)?.is_some()
             || foreign_key_left_to_server(
-                constraint,
-                None,
-                &constraint.columns,
-                &table.name,
+                &target,
+                key.referenced_column_names(),
+                (key.foreign_key_name(), key.host_columns(schema)?.map(ColumnLike::column_name)),
+                &crate::impls::object_name::stored_table_name(table),
                 schema,
                 options,
                 &mut ignored,
@@ -419,7 +433,7 @@ fn table_readers(
         }];
         // A key into rows the acting role may not read keeps only its
         // referenced side, which reads the referencing rows.
-        if !no_sqlite_key(constraint, schema, options)? {
+        if !no_sqlite_key(&target, schema, options)? {
             reads.push(Read {
                 relation: key.referenced_table(schema)?.stored_table_name().into_owned(),
                 columns: Columns::Named(
@@ -434,7 +448,11 @@ fn table_readers(
         }
         readers.push(Reader {
             construct: "FOREIGN KEY",
-            name: key_name(constraint, None, &constraint.columns),
+            name: key_name(
+                &target,
+                key.foreign_key_name(),
+                key.host_columns(schema)?.map(ColumnLike::column_name),
+            ),
             table: declared.clone(),
             reads,
         });

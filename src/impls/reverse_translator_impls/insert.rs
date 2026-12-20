@@ -68,7 +68,7 @@ fn reject_unfaithful_replace(
 
     for other in schema.tables() {
         for foreign_key in other.foreign_keys(schema)? {
-            let Some(action) = row_changing_delete_action(foreign_key) else { continue };
+            let Some(action) = row_changing_delete_action(foreign_key, schema) else { continue };
             if foreign_key.referenced_table(schema)?.table_name() != name {
                 continue;
             }
@@ -99,8 +99,9 @@ fn reject_unfaithful_replace(
 /// The `ON DELETE` actions that change a child row, spelled as written.
 fn row_changing_delete_action(
     foreign_key: &<ParserDB as DatabaseLike>::ForeignKey,
+    schema: &ParserDB,
 ) -> Option<&'static str> {
-    match foreign_key.attribute().on_delete? {
+    match foreign_key.on_delete(schema) {
         ReferentialAction::Cascade => Some("CASCADE"),
         ReferentialAction::SetNull => Some("SET NULL"),
         ReferentialAction::SetDefault => Some("SET DEFAULT"),

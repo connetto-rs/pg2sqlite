@@ -36,7 +36,9 @@ use crate::{
     errors::Error,
     impls::{
         expr_helpers::is_null,
-        object_name::{COLUMN_LOOKUP_CASE, last_ident, resolve_translation_table},
+        object_name::{
+            COLUMN_LOOKUP_CASE, last_ident, resolve_translation_table, target_object_name,
+        },
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor,
             plain_table_with_joins,
@@ -463,26 +465,6 @@ fn function_result_declaration<'d>(
             return Some(FunctionResultDeclaration::Row(column.definition()));
         }
     }))
-}
-
-/// The name `target` spells, schema first when it has one, each part quoted
-/// as written.
-fn target_object_name(target: &sql_traits::structs::TargetName<'_>) -> ObjectName {
-    let part = |name: &str, quoted: bool| {
-        ObjectNamePart::Identifier(if quoted {
-            Ident::with_quote('"', name)
-        } else {
-            Ident::new(name)
-        })
-    };
-    ObjectName(
-        target
-            .schema()
-            .map(|schema| part(schema, target.schema_is_quoted()))
-            .into_iter()
-            .chain([part(target.name(), target.name_is_quoted())])
-            .collect(),
-    )
 }
 
 /// Resolves a column declaration and requires an inspectable definition.

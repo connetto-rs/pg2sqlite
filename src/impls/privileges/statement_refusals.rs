@@ -99,12 +99,12 @@ impl Record {
         }
         let mut refusals = Vec::new();
         for table in schema.tables().filter(|table| !table.is_temporary()) {
-            if OffReplica::of(&table.name, schema, options)?.is_some() {
+            if OffReplica::of_table(table, schema, options)?.is_some() {
                 continue;
             }
             let relation = relation_name(&normalize_declared_relation_name_for_sqlite(
                 schema,
-                &table.name,
+                &crate::impls::object_name::stored_table_name(table),
                 false,
             )?);
             let message = permission_denied(table.table_name());
