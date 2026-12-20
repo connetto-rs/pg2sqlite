@@ -225,13 +225,13 @@ fn layout(
     let mut logical_storage = Homes::new();
     for table in schema.tables() {
         let physical = resolve_trigger_table_name(table.table_name(), table, schema, options)?;
-        let mut physical_key = HomeKey { main: !table.temporary, name: key(&physical) };
+        let mut physical_key = HomeKey { main: !table.is_temporary(), name: key(&physical) };
         if !homes.contains_key(&physical_key) {
             physical_key.main = false;
         }
         // Nothing the batch emits relocates a table it does not create.
         let placement = homes.get(&physical_key).copied().unwrap_or_else(|| {
-            if table.temporary {
+            if table.is_temporary() {
                 Placement::Temp
             } else if storage.contains(&physical_key.name) {
                 Placement::Attached
@@ -342,7 +342,7 @@ fn earlier_creation(
 ) -> Result<Option<Statement>, Error> {
     if let Some(table) = earlier
         .tables()
-        .find(|table| !table.temporary && table.table_name().eq_ignore_ascii_case(name))
+        .find(|table| !table.is_temporary() && table.table_name().eq_ignore_ascii_case(name))
     {
         if !has_backing_table(table, earlier, options)? && !is_overlaid(table, options) {
             return Ok(None);
@@ -429,7 +429,7 @@ fn attached_storage(
                      declares no table by that name"
             ))
         })?;
-        if table.temporary {
+        if table.is_temporary() {
             return Err(unusable(format!(
                 "`{listed}` is temporary and cannot store its rows in attached schema `{name}`"
             )));
@@ -508,7 +508,7 @@ fn homes(
             _ => {
                 subject_table(input).is_some_and(|subject| {
                     schema.tables().any(|table| {
-                        table.table_name().eq_ignore_ascii_case(&subject) && table.temporary
+                        table.table_name().eq_ignore_ascii_case(&subject) && table.is_temporary()
                     })
                 })
             }

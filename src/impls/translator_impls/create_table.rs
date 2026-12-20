@@ -284,9 +284,14 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
                 TableConstraint::PrimaryKey(_) if folded_key => {}
                 TableConstraint::ForeignKey(key)
                     if foreign_key_left_to_server(
-                        key,
-                        None,
-                        &key.columns,
+                        &key.foreign_table,
+                        key.referred_columns
+                            .iter()
+                            .map(|column| (column.value.as_str(), column.quote_style.is_some())),
+                        (
+                            key.name.as_ref().map(|name| name.value.as_str()),
+                            key.columns.iter().map(|column| column.value.as_str()),
+                        ),
                         &self.name,
                         schema,
                         options,

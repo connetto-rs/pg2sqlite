@@ -2,7 +2,10 @@
 //! out under
 //! [`with_seed_rows_omitted`](crate::options::Pg2SqliteOptions::with_seed_rows_omitted).
 
-use sql_traits::{structs::ParserDB, traits::ViewLike};
+use sql_traits::{
+    structs::ParserDB,
+    traits::{TableLike, ViewLike},
+};
 use sqlparser::ast::{CopySource, ObjectName, Query, SetExpr, Statement, TableFactor, TableObject};
 
 #[cfg(not(feature = "std"))]
@@ -72,7 +75,7 @@ pub(crate) fn left_to_server(
 /// Whether `name` resolves in `written` to a `TEMP` table or view.
 fn is_temporary(name: &ObjectName, written: &ParserDB) -> Result<bool, Error> {
     match resolve_translation_table(written, name)? {
-        Some(table) => Ok(table.temporary),
+        Some(table) => Ok(table.is_temporary()),
         None => {
             Ok(super::view_writes::resolve_view(name, written)?.is_some_and(ViewLike::is_temporary))
         }

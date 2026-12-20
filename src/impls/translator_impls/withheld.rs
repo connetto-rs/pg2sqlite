@@ -23,9 +23,8 @@ use sql_traits::{
     traits::{CheckConstraintLike, ColumnLike, TableLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, ColumnDef, ColumnOption, CreateTable, Expr, ForeignKeyConstraint, Ident,
-    NullsDistinctOption, ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod,
-    UniqueConstraint,
+    BinaryOperator, ColumnDef, ColumnOption, CreateTable, Expr, Ident, NullsDistinctOption,
+    ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod, UniqueConstraint,
 };
 
 #[cfg(not(feature = "std"))]
@@ -119,25 +118,42 @@ impl Withheld {
         self.0.is_empty()
     }
 
-    /// The columns `key` references that the acting role cannot read, in
-    /// the order the key names them.
+    /// The `columns` referenced in `target` that the acting role cannot read,
+    /// in the order `columns` names them.
     ///
     /// # Errors
     ///
     /// Fails as [`Self::of_named`] does.
-    pub(crate) fn referenced_by(
-        key: &ForeignKeyConstraint,
+    pub(crate) fn referenced_by<'name>(
+        target: &ObjectName,
+        columns: impl Iterator<Item = (&'name str, bool)>,
         schema: &ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<Vec<Ident>, Error> {
         // A key naming no columns references the primary key, which is never
         // withheld.
-        if key.referred_columns.is_empty() {
+        let mut columns = columns.peekable();
+        if columns.peek().is_none() {
             return Ok(Vec::new());
         }
-        let Some(parent) = resolve_key_parent(schema, key)? else { return Ok(Vec::new()) };
+        let Some(parent) = resolve_key_parent(schema, target)? else { return Ok(Vec::new()) };
         let withheld = Self::of_table(parent, schema, options)?;
-        Ok(key.referred_columns.iter().filter(|column| withheld.holds(column)).cloned().collect())
+        Ok(columns
+            .filter_map(|(name, quoted)| {
+                withheld
+                    .0
+                    .iter()
+                    .find(|column| {
+                        sql_traits::utils::identifier_resolution::identifiers_match(
+                            &column.value,
+                            column.quote_style.is_some(),
+                            name,
+                            quoted,
+                        )
+                    })
+                    .map(|_| if quoted { Ident::with_quote('"', name) } else { Ident::new(name) })
+            })
+            .collect())
     }
 
     /// Whether `column` is withheld.
@@ -241,9 +257,7 @@ impl Withheld {
         let mut inserted = Vec::new();
         for column in table.columns(schema)? {
             let ident = declared_column_ident(column);
-            let computed = column.attribute().options.iter().any(|option| {
-                matches!(option.option, ColumnOption::Generated { generation_expr: Some(_), .. })
-            });
+            let computed = column.generation_expression().is_some();
             if self.holds(&ident) && !column.is_nullable(schema)? && !computed {
                 inserted.push(ast_builder::raise_statement(
                     "ABORT",
@@ -258,23 +272,18 @@ impl Withheld {
         let check_options = scoped.as_ref().unwrap_or(options).without_subqueries();
         let mut checks = Vec::new();
         for check in table.check_constraints(schema)? {
-            let declared = check.attribute();
-            if declared.enforced == Some(false) || !self.read_by(&declared.expr) {
+            let expression = check.expression(schema);
+            if !check.is_enforced() || !self.read_by(expression) {
                 continue;
             }
-            let condition =
-                match declared.expr.translate_with_warnings(schema, &check_options, emit) {
-                    Ok(condition) => condition,
-                    Err(_) if options.is_remove_unsupported_check_constraints_enabled() => continue,
-                    Err(error) => return Err(error),
-                };
+            let condition = match expression.translate_with_warnings(schema, &check_options, emit) {
+                Ok(condition) => condition,
+                Err(_) if options.is_remove_unsupported_check_constraints_enabled() => continue,
+                Err(error) => return Err(error),
+            };
             let name = check.constraint_name(schema)?.map(Cow::into_owned).unwrap_or_default();
-            let held: Vec<Ident> = self
-                .0
-                .iter()
-                .filter(|column| reads_column(&declared.expr, column))
-                .cloned()
-                .collect();
+            let held: Vec<Ident> =
+                self.0.iter().filter(|column| reads_column(expression, column)).cloned().collect();
             checks.push((name, condition, held));
         }
         // PostgreSQL tests the checks in the order of their names.

@@ -4,12 +4,12 @@ use alloc::{collections::BTreeSet, rc::Rc};
 use core::fmt::Write as _;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, FunctionLike, TableLike},
+    structs::{ConstraintDeferral, ParserDB},
+    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    CreateTable, DeferrableInitial, ForeignKeyConstraint, Ident, ObjectName, ReferentialAction,
-    Statement, TriggerEvent,
+    ConstraintReferenceMatchKind, CreateTable, Ident, ObjectName, ReferentialAction, Statement,
+    TriggerEvent,
 };
 
 use super::{Key, Names, Parts, no_sqlite_key, quoted_name, sqlite, string_literal};
@@ -21,7 +21,8 @@ use crate::{
         batch_cache::address,
         object_name::{
             last_ident_value_or_display, normalize_schema_qualified_object_name_for_sqlite,
-            quoted_ident, resolve_stored_table, resolve_translation_table,
+            quoted_ident, resolve_stored_table, resolve_translation_table, stored_table_name,
+            target_object_name,
         },
         privileges::references_table_with_backing,
         translator_impls::{definer, off_replica::OffReplica},
@@ -55,7 +56,7 @@ fn written_by(
 ) -> BTreeSet<String> {
     use super::super::plpgsql::{ReadBodies, body_reach};
     body_reach(name, declared, schema, &mut ReadBodies::default()).map_or_else(
-        || schema.tables().map(|table| super::super::trigger_slots::folded(&table.name)).collect(),
+        || schema.tables().map(|table| table.stored_table_name().into_owned()).collect(),
         |reach| reach.written,
     )
 }
@@ -109,20 +110,22 @@ fn observed(
             None => *acting.insert(crate::impls::session_variable::acting_role(schema, options)?),
         };
         if role.map_or(Ok(true), |role| function.can_execute(role, schema))? {
-            include(&function.name, Some(function));
+            include(&target_object_name(&function.target_name()), Some(function));
         }
     }
     loop {
         let mut changed = false;
         for table in schema.tables() {
-            if tables.contains(&folded(&table.name)) {
+            if tables.contains(table.stored_table_name().as_ref()) {
                 continue;
             }
-            if super::super::table_shape::foreign_keys(table).any(|key| {
-                tables.contains(&folded(&key.foreign_table))
-                    && [key.on_delete, key.on_update].into_iter().flatten().any(super::writes_rows)
+            if table.foreign_keys(schema)?.any(|key| {
+                tables.contains(&folded(&target_object_name(&key.referenced_table_name())))
+                    && [key.on_delete(schema), key.on_update(schema)]
+                        .into_iter()
+                        .any(super::writes_rows)
             }) {
-                changed |= tables.insert(folded(&table.name));
+                changed |= tables.insert(table.stored_table_name().into_owned());
             }
         }
         if !changed {
@@ -152,12 +155,15 @@ fn identity(table: &CreateTable, schema: &ParserDB) -> Result<Option<Vec<Ident>>
     if !primary.is_empty() {
         return Ok(Some(primary));
     }
-    Ok(["rowid", "_rowid_", "oid"]
-        .into_iter()
-        .find(|alias| {
-            !table.columns.iter().any(|column| column.name.value.eq_ignore_ascii_case(alias))
-        })
-        .map(|alias| vec![quoted_ident(alias)]))
+    let mut aliases = [Some("rowid"), Some("_rowid_"), Some("oid")];
+    for column in table.columns(schema)? {
+        for alias in &mut aliases {
+            if alias.is_some_and(|alias| column.column_name().eq_ignore_ascii_case(alias)) {
+                *alias = None;
+            }
+        }
+    }
+    Ok(aliases.into_iter().flatten().next().map(|alias| vec![quoted_ident(alias)]))
 }
 
 /// What the capture objects of one key read from the schema its bodies bind
@@ -168,13 +174,51 @@ struct BoundKey {
     table: (ObjectName, ObjectName),
     temporary: bool,
     name: String,
-    constraint: ForeignKeyConstraint,
+    constraint: KeyDefinition,
     referenced: ObjectName,
     referenced_columns: Vec<String>,
     identity: Option<Vec<Ident>>,
     /// The referenced table as declared, absent when the schema lacks it.
     parent: Option<ObjectName>,
     parent_identity: Option<Vec<Ident>>,
+}
+
+/// The catalog facts that identify a foreign key definition.
+#[derive(Clone, PartialEq)]
+struct KeyDefinition {
+    host: Vec<String>,
+    target: super::super::trigger_slots::TableKey,
+    referenced: Vec<String>,
+    actions: [ReferentialAction; 2],
+    deferral: ConstraintDeferral,
+    enforced: bool,
+    match_kind: ConstraintReferenceMatchKind,
+}
+
+impl KeyDefinition {
+    /// Captures a catalog key's definition.
+    fn of(key: &super::ForeignKey, schema: &ParserDB) -> Result<Self, Error> {
+        Ok(Self {
+            host: key
+                .host_columns(schema)?
+                .map(|column| column.stored_column_name().into_owned())
+                .collect(),
+            target: super::super::trigger_slots::table_key(&target_object_name(
+                &key.referenced_table_name(),
+            )),
+            referenced: key
+                .referenced_column_names()
+                .map(|(name, quoted)| {
+                    sql_traits::utils::identifier_resolution::stored_identifier(name, quoted)
+                        .into_owned()
+                })
+                .collect(),
+            actions: [key.on_delete(schema), key.on_update(schema)],
+            deferral: key.deferral(schema),
+            enforced: key.is_enforced(schema),
+            match_kind: key.match_kind(schema),
+        })
+    }
 }
 
 /// The keys a schema binds bodies against, as the capture objects read them,
@@ -196,21 +240,21 @@ impl BoundKeys {
         keys.into_iter()
             .map(|key| {
                 let parent = key.parent(schema)?;
+                let table = stored_table_name(key.table);
+                let sqlite_table =
+                    normalize_schema_qualified_object_name_for_sqlite(schema, &table)?;
                 Ok(BoundKey {
-                    table: (
-                        key.table.name.clone(),
-                        normalize_schema_qualified_object_name_for_sqlite(schema, &key.table.name)?,
-                    ),
-                    temporary: key.table.temporary,
+                    table: (table, sqlite_table),
+                    temporary: key.table.is_temporary(),
                     referenced: normalize_schema_qualified_object_name_for_sqlite(
                         schema,
-                        &key.constraint.foreign_table,
+                        &target_object_name(&key.constraint.referenced_table_name()),
                     )?,
                     referenced_columns: key.referenced_columns(schema)?.to_vec(),
                     identity: identity(key.table, schema)?,
-                    parent: parent.map(|parent| parent.name.clone()),
+                    parent: parent.map(stored_table_name),
                     parent_identity: parent.map_or(Ok(None), |parent| identity(parent, schema))?,
-                    constraint: key.constraint.clone(),
+                    constraint: KeyDefinition::of(key.constraint, schema)?,
                     name: key.name().to_owned(),
                 })
             })
@@ -242,7 +286,7 @@ struct Capture {
 
 /// Whether SQLite keeps no key for a foreign key, as [`no_sqlite_key`]
 /// answers.
-type NoKey<'n> = dyn FnMut(&ForeignKeyConstraint) -> Result<bool, Error> + 'n;
+type NoKey<'n> = dyn FnMut(&super::ForeignKey) -> Result<bool, Error> + 'n;
 
 impl Capture {
     /// The capture of `key`, the key at `position` of its table, absent when
@@ -257,15 +301,12 @@ impl Capture {
         (observed, no_key): (&BTreeSet<String>, &mut NoKey<'_>),
     ) -> Result<Option<Self>, Error> {
         let Some(parent) = key.parent(schema)? else { return Ok(None) };
-        let observed_child =
-            observed.contains(&super::super::trigger_slots::folded(&key.table.name));
-        let observed_parent = observed.contains(&super::super::trigger_slots::folded(&parent.name));
+        let observed_child = observed.contains(key.table.stored_table_name().as_ref());
+        let observed_parent = observed.contains(parent.stored_table_name().as_ref());
         if !(observed_child || observed_parent)
             || options.is_foreign_keys_omitted()
-            || key.constraint.characteristics.is_some_and(|characteristics| {
-                characteristics.initially == Some(DeferrableInitial::Deferred)
-            })
-            || match resolve_stored_table(replica, &key.table.name)? {
+            || key.constraint.deferral(schema) == ConstraintDeferral::InitiallyDeferred
+            || match resolve_stored_table(replica, &stored_table_name(key.table))? {
                 Some(child) => OffReplica::of_table(child, replica, options)?.is_some(),
                 None => false,
             }
@@ -280,17 +321,21 @@ impl Capture {
             key,
             schema,
             replica,
-            references_table_with_backing(replica, key.constraint, options)?,
+            references_table_with_backing(
+                replica,
+                &target_object_name(&key.constraint.referenced_table_name()),
+                options,
+            )?,
             options,
         )?;
         let names = key.names();
         let records = quoted_ident(&format!("{}{SUFFIX}", names.base)).to_string();
-        let [(_, on_delete), (_, on_update)] = key.actions();
+        let [(_, on_delete), (_, on_update)] = key.actions(schema);
         let capture = Self {
-            table: key.table.name.clone(),
+            table: stored_table_name(key.table),
             position,
-            referenced_table: parent.name.clone(),
-            temporary: key.table.temporary,
+            referenced_table: stored_table_name(parent),
+            temporary: key.table.is_temporary(),
             name: key.name().to_owned(),
             names,
             on_delete,
@@ -692,13 +737,16 @@ impl Captures {
         let batch = options.batch_triggers();
         let cache = options.batch_cache();
         let held = cache.borrow().holds(replica);
-        let mut no_key = |key: &ForeignKeyConstraint| {
-            let name = super::super::trigger_slots::table_key(&key.foreign_table);
+        let mut no_key = |key: &super::ForeignKey| {
+            let name = super::super::trigger_slots::table_key(&target_object_name(
+                &key.referenced_table_name(),
+            ));
             let kept = held.then(|| cache.borrow().body_captures.no_key(replica, batch, &name));
             if let Some(Some(answer)) = kept {
                 return Ok(answer);
             }
-            let answer = no_sqlite_key(key, schema, options)?;
+            let answer =
+                no_sqlite_key(&target_object_name(&key.referenced_table_name()), schema, options)?;
             if held {
                 cache.borrow_mut().body_captures.keep_no_key(replica, batch, name, answer);
             }
@@ -721,7 +769,8 @@ impl Captures {
 
     /// The captures of the keys `table` declares.
     fn of_table<'c>(&'c self, table: &'c CreateTable) -> impl Iterator<Item = &'c Capture> {
-        self.0.iter().filter(move |capture| capture.table == table.name)
+        let table = stored_table_name(table);
+        self.0.iter().filter(move |capture| capture.table == table)
     }
 
     /// The tables carrying an object of a capture one of `self` and `other`

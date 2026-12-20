@@ -11,9 +11,7 @@ use sql_traits::{
         walk::{WalkMut, walk_expressions, walk_expressions_mut},
     },
 };
-use sqlparser::ast::{
-    CreateTable, Expr, ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, TriggerEvent,
-};
+use sqlparser::ast::{CreateTable, Expr, Ident, ObjectName, ObjectNamePart, TriggerEvent};
 
 use crate::errors::Error;
 #[cfg(not(feature = "std"))]
@@ -279,8 +277,8 @@ pub(crate) fn sqlite_table_name(
 ) -> Result<ObjectName, Error> {
     normalize_declared_relation_name_for_sqlite(
         schema,
-        &sqlite_unqualified_object_name(&table.name),
-        table.temporary,
+        &target_object_name(&TargetName::new(table.table_name(), table.table_name_is_quoted())),
+        table.is_temporary(),
     )
 }
 
@@ -318,7 +316,7 @@ fn normalize_relation_name_for_sqlite(
                     identifier.quote_style.is_some(),
                 )
         }) || schema.indexes().any(|index| {
-            index.table().is_temporary()
+            sql_traits::traits::TableIndexLike::table(index, schema).is_temporary()
                 && index.name().is_some_and(|name| {
                     identifiers_match(
                         name,
@@ -347,14 +345,14 @@ pub(crate) fn resolve_translation_table<'a>(
     Ok(schema.resolve_table_object_name_on_search_path(name)?)
 }
 
-/// The table `key` references, the one its name reached when the key was
+/// The table `target` names, the one its name reached when the key was
 /// declared, so no later temporary table or search path moves it, `None`
 /// when `schema` holds no such table.
 pub(crate) fn resolve_key_parent<'a>(
     schema: &'a ParserDB,
-    key: &ForeignKeyConstraint,
+    target: &ObjectName,
 ) -> Result<Option<&'a CreateTable>, Error> {
-    resolve_stored_table(schema, &key.foreign_table)
+    resolve_stored_table(schema, target)
 }
 
 /// The table `name` names as `schema` stores it, a table's own name or the
@@ -376,7 +374,7 @@ pub(crate) fn resolve_declared_table<'a>(
     let target = TargetName::new(create_table.table_name(), create_table.table_name_is_quoted());
     let target = match create_table.table_schema() {
         Some(schema_name) => target.with_schema(schema_name, create_table.table_schema_is_quoted()),
-        None if create_table.temporary => target.with_schema("pg_temp", false),
+        None if create_table.is_temporary() => target.with_schema("pg_temp", false),
         None => target,
     };
     schema.table_by_target(target, IdentifierCase::AsWritten)
@@ -400,6 +398,40 @@ pub(crate) fn quote_identifier(name: &str) -> String {
 #[must_use]
 pub(crate) fn quoted_ident(name: &str) -> Ident {
     if quote_identifier(name) == name { Ident::new(name) } else { Ident::with_quote('"', name) }
+}
+
+/// The name `target` spells, schema first when it has one, each part quoted
+/// as written.
+pub(crate) fn target_object_name(target: &TargetName<'_>) -> ObjectName {
+    let part = |name: &str, quoted: bool| {
+        ObjectNamePart::Identifier(if quoted {
+            Ident::with_quote('"', name)
+        } else {
+            Ident::new(name)
+        })
+    };
+    ObjectName(
+        target
+            .schema()
+            .map(|schema| part(schema, target.schema_is_quoted()))
+            .into_iter()
+            .chain([part(target.name(), target.name_is_quoted())])
+            .collect(),
+    )
+}
+
+/// The name the catalog holds `table` under, schema first when it has one.
+pub(crate) fn stored_table_target(table: &<ParserDB as DatabaseLike>::Table) -> TargetName<'_> {
+    let target = TargetName::new(table.table_name(), table.table_name_is_quoted());
+    match table.table_schema() {
+        Some(qualifier) => target.with_schema(qualifier, table.table_schema_is_quoted()),
+        None => target,
+    }
+}
+
+/// The name the catalog holds `table` under, spelled as a statement names it.
+pub(crate) fn stored_table_name(table: &<ParserDB as DatabaseLike>::Table) -> ObjectName {
+    target_object_name(&stored_table_target(table))
 }
 
 /// A column's name, quoted where the schema quotes it.

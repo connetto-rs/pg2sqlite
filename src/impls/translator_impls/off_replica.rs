@@ -25,8 +25,8 @@ use sql_traits::{
     utils::identifier_resolution::identifiers_match,
 };
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, ForeignKeyConstraint, ObjectName, ObjectType, OnConflictAction,
-    OnInsert, ReferentialAction, Statement, TableFactor, TableObject, TriggerEvent,
+    Assignment, AssignmentTarget, ObjectName, ObjectType, OnConflictAction, OnInsert,
+    ReferentialAction, Statement, TableFactor, TableObject, TriggerEvent,
 };
 
 #[cfg(not(feature = "std"))]
@@ -96,6 +96,7 @@ pub(crate) fn drop_leaves_with_table(
     written: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
+    let index_table;
     let table = match object_type {
         ObjectType::Table => name,
         ObjectType::Index => {
@@ -111,7 +112,10 @@ pub(crate) fn drop_leaves_with_table(
                 })
             });
             let Some(index) = index else { return Ok(false) };
-            &index.attribute().table_name
+            index_table = crate::impls::object_name::stored_table_name(
+                sql_traits::traits::TableIndexLike::table(index, written),
+            );
+            &index_table
         }
         _ => return Ok(false),
     };
@@ -143,19 +147,19 @@ impl<'s> OffReplica<'s> {
         Self::unread(table, role, schema, options)
     }
 
-    /// The table `key` references, as [`resolve_key_parent`] binds it, when
+    /// The table `target` names, as [`resolve_key_parent`] binds it, when
     /// the acting role holds no privilege on it.
     ///
     /// # Errors
     ///
     /// Fails as [`Self::of`] does.
     pub(crate) fn referenced_by(
-        key: &ForeignKeyConstraint,
+        target: &ObjectName,
         schema: &'s ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<Option<Self>, Error> {
         let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
-        let Some(table) = resolve_key_parent(schema, key)? else { return Ok(None) };
+        let Some(table) = resolve_key_parent(schema, target)? else { return Ok(None) };
         Self::unread(table, role, schema, options)
     }
 

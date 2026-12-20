@@ -15,7 +15,10 @@
 
 use alloc::collections::BTreeSet;
 
-use sql_traits::{structs::ParserDB, traits::DatabaseLike};
+use sql_traits::{
+    structs::ParserDB,
+    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
+};
 use sqlparser::ast::{CreateTable, ObjectName, ReferentialAction, TriggerEvent, TriggerPeriod};
 
 use super::{Event, Firing, Graph, Key, KeyIndex, writes_rows, written_by};
@@ -23,10 +26,13 @@ use super::{Event, Firing, Graph, Key, KeyIndex, writes_rows, written_by};
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::translator_impls::{
-        off_replica::OffReplica,
-        plpgsql::{ReadBodies, body_reach},
-        trigger_slots::{TableKey, folded},
+    impls::{
+        object_name::target_object_name,
+        translator_impls::{
+            off_replica::OffReplica,
+            plpgsql::{ReadBodies, body_reach},
+            trigger_slots::TableKey,
+        },
     },
     options::{TableTrigger, TranslationContext},
     traits::schema::trigger_function,
@@ -113,12 +119,17 @@ pub(super) fn placement(
     options: &TranslationContext<'_>,
 ) -> Result<Placement, Error> {
     if options.is_foreign_keys_omitted()
-        || OffReplica::referenced_by(key.constraint, schema, options)?.is_some()
+        || OffReplica::referenced_by(
+            &target_object_name(&key.constraint.referenced_table_name()),
+            schema,
+            options,
+        )?
+        .is_some()
     {
         return Ok(Placement::Native);
     }
     let index = KeyIndex::of(schema, options)?;
-    let Some(own) = index.named(&key.table.name, key.name()) else {
+    let Some(own) = index.named(key.table, key.name()) else {
         return Ok(Placement::Native);
     };
     let graph = index.graph(schema)?;
@@ -161,21 +172,29 @@ fn members(
             continue;
         }
         let action = match event {
-            Event::Delete => key.constraint.on_delete,
-            Event::Update => key.constraint.on_update,
-        }
-        .unwrap_or(ReferentialAction::NoAction);
+            Event::Delete => key.constraint.on_delete(graph.schema),
+            Event::Update => key.constraint.on_update(graph.schema),
+        };
         let (role, touches) = match action {
-            ReferentialAction::NoAction | ReferentialAction::Restrict if !key.queues(action) => {
-                let tables: BTreeSet<String> =
-                    [folded(&key.table.name), folded(&parent.name)].into_iter().collect();
+            ReferentialAction::NoAction | ReferentialAction::Restrict
+                if !key.queues(action, schema) =>
+            {
+                let tables: BTreeSet<String> = [
+                    key.table.stored_table_name().into_owned(),
+                    parent.stored_table_name().into_owned(),
+                ]
+                .into_iter()
+                .collect();
                 (
                     Role::Check { restrict: action == ReferentialAction::Restrict },
                     Touches::Tables { reads: tables, writes: BTreeSet::new() },
                 )
             }
             written if writes_rows(written) => {
-                (Role::Action, spread(vec![written_by(&key, event, written)], graph, options))
+                (
+                    Role::Action,
+                    spread(vec![written_by(&key, event, written, schema)?], graph, options)?,
+                )
             }
             _ => continue,
         };
@@ -227,12 +246,15 @@ fn trigger_touches(
         return Ok(Touches::Every);
     };
     let mut firings = Vec::new();
-    for table in schema.tables().filter(|table| reach.written.contains(&folded(&table.name))) {
-        let columns = table.columns.iter().map(|column| column.name.value.clone()).collect();
+    for table in
+        schema.tables().filter(|table| reach.written.contains(table.stored_table_name().as_ref()))
+    {
+        let columns =
+            table.columns(schema)?.map(|column| column.column_name().to_owned()).collect();
         firings.push(Firing { table, event: Event::Delete, columns: Vec::new() });
         firings.push(Firing { table, event: Event::Update, columns });
     }
-    let Touches::Tables { writes, .. } = spread(firings, graph, options) else {
+    let Touches::Tables { writes, .. } = spread(firings, graph, options)? else {
         return Ok(Touches::Every);
     };
     Ok(Touches::Tables { reads: reach.relations, writes })
@@ -244,7 +266,7 @@ fn spread<'s>(
     start: Vec<Firing<'s>>,
     graph: &Graph<'_, 's>,
     options: &TranslationContext<'_>,
-) -> Touches {
+) -> Result<Touches, Error> {
     let mut seen: Vec<Firing<'s>> = Vec::new();
     let mut tables = BTreeSet::new();
     let mut pending = start;
@@ -253,26 +275,25 @@ fn spread<'s>(
             continue;
         }
         if fires_user_trigger(firing.table, firing.event, options) {
-            return Touches::Every;
+            return Ok(Touches::Every);
         }
-        tables.insert(folded(&firing.table.name));
+        tables.insert(firing.table.stored_table_name().into_owned());
         for (position, referenced) in graph.referencing(firing.table) {
             if !firing.acts_on(firing.table, referenced) {
                 continue;
             }
             let key = graph.key(*position);
             let action = match firing.event {
-                Event::Delete => key.constraint.on_delete,
-                Event::Update => key.constraint.on_update,
-            }
-            .unwrap_or(ReferentialAction::NoAction);
+                Event::Delete => key.constraint.on_delete(graph.schema),
+                Event::Update => key.constraint.on_update(graph.schema),
+            };
             if writes_rows(action) {
-                pending.push(written_by(&key, firing.event, action));
+                pending.push(written_by(&key, firing.event, action, graph.schema)?);
             }
         }
         seen.push(firing);
     }
-    Touches::Tables { reads: BTreeSet::new(), writes: tables }
+    Ok(Touches::Tables { reads: BTreeSet::new(), writes: tables })
 }
 
 /// Whether a row written on `table` by `event` fires a user trigger.

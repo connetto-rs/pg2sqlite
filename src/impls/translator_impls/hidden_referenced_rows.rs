@@ -65,7 +65,7 @@ use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
 use core::cell::OnceCell;
 
 use sql_traits::{
-    structs::ParserDB,
+    structs::{ConstraintDeferral, ParserDB},
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
 };
 use sqlparser::{
@@ -87,9 +87,9 @@ use crate::{
         batch_cache::address,
         derived_writes::marked,
         object_name::{
-            COLUMN_LOOKUP_CASE, append_suffix, last_ident_value_or_display,
+            COLUMN_LOOKUP_CASE, append_suffix, declared_column_ident, last_ident_value_or_display,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident, resolve_key_parent,
-            resolve_translation_table, sqlite_table_name,
+            resolve_translation_table, sqlite_table_name, stored_table_name, target_object_name,
         },
         privileges::{
             RoleTable, has_backing_table, names_table_with_backing, references_table_with_backing,
@@ -103,7 +103,6 @@ use crate::{
             off_replica::OffReplica,
             overlay,
             rls::{delivery_condition_expr, hiding_policies},
-            trigger_slots::folded,
             withheld::Withheld,
         },
     },
@@ -121,9 +120,9 @@ type ForeignKey = <ParserDB as DatabaseLike>::ForeignKey;
 /// What every object keeping a referenced side carries in its name.
 const MARKER: &str = "_pg2sqlite_key";
 
-/// The policies on the table `key` references that may hide its rows from
+/// The policies on the table `target` names that may hide its rows from
 /// the acting role, with the table, or `None` when no acting role is named,
-/// the replica leaves every foreign key to the server, the key references no
+/// the replica leaves every foreign key to the server, `target` names no
 /// table, the table is left off the replica, or the role reads every row of
 /// it.
 ///
@@ -131,7 +130,7 @@ const MARKER: &str = "_pg2sqlite_key";
 ///
 /// Fails as [`OffReplica::of`] and [`hiding_policies`] do.
 pub(crate) fn hidden_rows<'s>(
-    key: &ForeignKeyConstraint,
+    target: &ObjectName,
     schema: &'s ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Option<(&'s CreateTable, Vec<String>)>, Error> {
@@ -140,27 +139,27 @@ pub(crate) fn hidden_rows<'s>(
     {
         return Ok(None);
     }
-    let Some(table) = resolve_key_parent(schema, key)? else { return Ok(None) };
+    let Some(table) = resolve_key_parent(schema, target)? else { return Ok(None) };
     if OffReplica::of_table(table, schema, options)?.is_some() {
         return Ok(None);
     }
     Ok(hiding_policies(table, schema, options)?.map(|policies| (table, policies)))
 }
 
-/// Whether `key` emits no SQLite foreign key, since the table it references
-/// is left off the replica or a policy may hide its rows from the acting
+/// Whether a key referencing `target` emits no SQLite foreign key, since that
+/// table is left off the replica or a policy may hide its rows from the acting
 /// role.
 ///
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
 pub(crate) fn no_sqlite_key(
-    key: &ForeignKeyConstraint,
+    target: &ObjectName,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    Ok(OffReplica::referenced_by(key, schema, options)?.is_some()
-        || hidden_rows(key, schema, options)?.is_some())
+    Ok(OffReplica::referenced_by(target, schema, options)?.is_some()
+        || hidden_rows(target, schema, options)?.is_some())
 }
 
 /// Whether the replica guards the writes reaching `table`, as it does for a
@@ -171,7 +170,7 @@ fn guards_writes(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    if OffReplica::of(&table.name, schema, options)?.is_some() {
+    if OffReplica::of_table(table, schema, options)?.is_some() {
         return Ok(false);
     }
     if has_backing_table(table, schema, options)? {
@@ -183,32 +182,34 @@ fn guards_writes(
     })
 }
 
-/// Whether the actions of `key`, which `child` declares, write rows past the
+/// Whether `actions`, which `child` declares, write rows past the
 /// guards of `child` as triggers, run under a key action frame. They do where
 /// the replica guards the writes reaching `child`, and where they fire an
 /// invoker trigger on `child` that has to run as an owner other than the
 /// acting role, which SQLite's own action cannot tell from the role's write.
 fn acts_past_guards(
     child: &CreateTable,
-    key: &ForeignKeyConstraint,
+    target: &ObjectName,
+    actions: [ReferentialAction; 2],
+    columns: impl Iterator<Item = Ident>,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    if !writes_referencing_rows(key)
+    if !writes_referencing_rows(actions)
         || !(guards_writes(child, schema, options)?
-            || fires_owned_triggers(child, key, schema, options)?)
+            || fires_owned_triggers(child, actions, columns, schema, options)?)
     {
         return Ok(false);
     }
-    runs_as_triggers(&child.name, key, schema, options)
+    runs_as_triggers(child, target, schema, options)
 }
 
-/// Whether an action of `key` writes referencing rows.
-fn writes_referencing_rows(key: &ForeignKeyConstraint) -> bool {
-    [key.on_delete, key.on_update].into_iter().flatten().any(writes_rows)
+/// Whether an action in `actions` writes referencing rows.
+fn writes_referencing_rows(actions: [ReferentialAction; 2]) -> bool {
+    actions.into_iter().any(writes_rows)
 }
 
-/// Whether the replica runs the actions of `key` writing rows, which `child`
+/// Whether the replica runs `actions` writing rows, which `child`
 /// declares, as triggers on the referenced table: those writing rows past the
 /// guards of `child`, and every one under
 /// [`with_server_derived_write_function`](crate::options::Pg2SqliteOptions::with_server_derived_write_function),
@@ -217,61 +218,63 @@ fn writes_referencing_rows(key: &ForeignKeyConstraint) -> bool {
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-pub(crate) fn runs_actions(
+pub(crate) fn runs_actions<'name>(
     child: &CreateTable,
-    key: &ForeignKeyConstraint,
+    target: &ObjectName,
+    actions: [ReferentialAction; 2],
+    columns: impl Iterator<Item = Ident>,
+    referenced: impl Iterator<Item = (&'name str, bool)>,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
     if options.get_server_derived_write_function().is_none() {
-        return acts_past_guards(child, key, schema, options);
+        return acts_past_guards(child, target, actions, columns, schema, options);
     }
-    Ok(writes_referencing_rows(key)
-        && Withheld::referenced_by(key, schema, options)?.is_empty()
-        && runs_as_triggers(&child.name, key, schema, options)?)
+    Ok(writes_referencing_rows(actions)
+        && Withheld::referenced_by(target, referenced, schema, options)?.is_empty()
+        && runs_as_triggers(child, target, schema, options)?)
 }
 
-/// Whether the replica runs the actions of `key`, which the table `child`
-/// names declares, as triggers once they write rows past the guards of
+/// Whether the replica runs the actions of a key referencing `target`, which
+/// `child` declares, as triggers once they write rows past the guards of
 /// `child`.
 ///
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
 fn runs_as_triggers(
-    child: &ObjectName,
-    key: &ForeignKeyConstraint,
+    child: &CreateTable,
+    target: &ObjectName,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
-    if hidden_rows(key, schema, options)?.is_some() {
+    if hidden_rows(target, schema, options)?.is_some() {
         return Ok(true);
     }
     Ok(!options.is_foreign_keys_omitted()
-        && OffReplica::referenced_by(key, schema, options)?.is_none()
-        && !overlay::names_overlaid_table(schema, child, options)?
-        && !resolve_key_parent(schema, key)?
+        && OffReplica::referenced_by(target, schema, options)?.is_none()
+        && !overlay::is_overlaid(child, options)
+        && !resolve_key_parent(schema, target)?
             .is_some_and(|parent| overlay::is_overlaid(parent, options)))
 }
 
-/// Whether the actions of `key` writing rows of `child` fire an invoker
-/// trigger that runs as an owner of `child` other than the acting role.
+/// Whether the actions `on_delete` and `on_update` writing rows of `child` fire
+/// an invoker trigger that runs as an owner of `child` other than the acting
+/// role.
 fn fires_owned_triggers(
     child: &CreateTable,
-    key: &ForeignKeyConstraint,
+    [on_delete, on_update]: [ReferentialAction; 2],
+    columns: impl Iterator<Item = Ident>,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
     let mut events = Vec::new();
-    if key.on_delete == Some(ReferentialAction::Cascade) {
+    if on_delete == ReferentialAction::Cascade {
         events.push(TriggerEvent::Delete);
     }
-    if key
-        .on_delete
-        .is_some_and(|action| action != ReferentialAction::Cascade && writes_rows(action))
-        || key.on_update.is_some_and(writes_rows)
+    if (on_delete != ReferentialAction::Cascade && writes_rows(on_delete)) || writes_rows(on_update)
     {
-        events.push(TriggerEvent::Update(key.columns.clone()));
+        events.push(TriggerEvent::Update(columns.collect()));
     }
     if events.is_empty() || definer::action_owner(child, schema, options)?.is_none() {
         return Ok(false);
@@ -292,7 +295,14 @@ pub(crate) fn receives_key_actions(
     options: &TranslationContext<'_>,
 ) -> Result<bool, Error> {
     for key in Key::of(table, schema, options)? {
-        if acts_past_guards(table, key.constraint, schema, options)? {
+        if acts_past_guards(
+            table,
+            &target_object_name(&key.constraint.referenced_table_name()),
+            [key.constraint.on_delete(schema), key.constraint.on_update(schema)],
+            key.constraint.host_columns(schema)?.map(declared_column_ident),
+            schema,
+            options,
+        )? {
             return Ok(true);
         }
     }
@@ -320,13 +330,27 @@ pub(crate) fn sqlite_actions(
     options: &TranslationContext<'_>,
 ) -> Result<Option<ForeignKeyConstraint>, Error> {
     let Some(child) = resolve_translation_table(schema, table)? else { return Ok(None) };
-    let guarded = runs_actions(child, key, schema, options)?;
+    let guarded = runs_actions(
+        child,
+        &key.foreign_table,
+        [
+            key.on_delete.unwrap_or(ReferentialAction::NoAction),
+            key.on_update.unwrap_or(ReferentialAction::NoAction),
+        ],
+        columns.iter().cloned(),
+        key.referred_columns
+            .iter()
+            .map(|column| (column.value.as_str(), column.quote_style.is_some())),
+        schema,
+        options,
+    )?;
     let restricts_itself = [key.on_delete, key.on_update]
         .contains(&Some(ReferentialAction::Restrict))
         && key.characteristics.is_none_or(|characteristics| {
             characteristics.initially != Some(DeferrableInitial::Deferred)
         })
-        && resolve_key_parent(schema, key)?.is_some_and(|parent| core::ptr::eq(parent, child));
+        && resolve_key_parent(schema, &key.foreign_table)?
+            .is_some_and(|parent| core::ptr::eq(parent, child));
     let ordered = match Key::declaring(child, key, columns, schema, options)? {
         Some(held) => held.ordered(schema, options)?,
         None => [false; 2],
@@ -394,7 +418,7 @@ pub(crate) fn key_member(
     let name = last_ident_value_or_display(name).to_ascii_lowercase();
     let Some(&(position, update)) = index.triggers.get(&name) else { return Ok(None) };
     Ok(Some((
-        index.key(schema, position).constraint.foreign_table.clone(),
+        target_object_name(&index.key(schema, position).constraint.referenced_table_name()),
         update,
         firing_order::key_sort(position),
     )))
@@ -509,7 +533,7 @@ pub(crate) fn bind_declared_keys(
         if let [ObjectNamePart::Identifier(name)] = key.foreign_table.0.as_slice()
             && schema
                 .resolve_table_object_name_on_search_path(&key.foreign_table)?
-                .is_some_and(|table| table.temporary)
+                .is_some_and(TableLike::is_temporary)
         {
             key.foreign_table = ObjectName::from(vec![Ident::new("pg_temp"), name.clone()]);
             changed = true;
@@ -523,9 +547,7 @@ struct Key<'s> {
     /// The table declaring the key.
     table: &'s CreateTable,
     /// The key as the schema holds it.
-    held: &'s ForeignKey,
-    /// The key as the table declares it.
-    constraint: &'s ForeignKeyConstraint,
+    constraint: &'s ForeignKey,
     kept: Rc<KeptKey>,
 }
 
@@ -556,7 +578,7 @@ impl<'s> Key<'s> {
                 parent: OnceCell::new(),
                 referenced: OnceCell::new(),
             });
-            keys.push(Self { table, held, constraint: held.attribute(), kept });
+            keys.push(Self { table, constraint: held, kept });
         }
         Ok(keys)
     }
@@ -582,9 +604,7 @@ impl<'s> Key<'s> {
         Ok(table
             .foreign_keys(schema)?
             .zip(kept.iter())
-            .map(|(held, kept)| {
-                Self { table, held, constraint: held.attribute(), kept: Rc::clone(kept) }
-            })
+            .map(|(held, kept)| Self { table, constraint: held, kept: Rc::clone(kept) })
             .collect())
     }
 
@@ -610,7 +630,10 @@ impl<'s> Key<'s> {
         if let Some(position) = self.kept.parent.get().filter(|_| origin) {
             return Ok(position.and_then(|position| schema.table_by_id(position)));
         }
-        let parent = resolve_key_parent(schema, self.constraint)?;
+        let parent = resolve_key_parent(
+            schema,
+            &target_object_name(&self.constraint.referenced_table_name()),
+        )?;
         let position = match parent {
             Some(parent) => {
                 schema.table_id(parent).filter(|position| {
@@ -633,7 +656,7 @@ impl<'s> Key<'s> {
             return Ok(Rc::clone(referenced));
         }
         let referenced: Rc<[String]> = self
-            .held
+            .constraint
             .referenced_columns(schema)?
             .map(|column| column.column_name().to_owned())
             .collect();
@@ -645,37 +668,33 @@ impl<'s> Key<'s> {
 
     /// Each event of the referenced table, with the action the key takes on
     /// it.
-    fn actions(&self) -> [(Event, ReferentialAction); 2] {
-        let action =
-            |action: Option<ReferentialAction>| action.unwrap_or(ReferentialAction::NoAction);
+    fn actions(&self, schema: &ParserDB) -> [(Event, ReferentialAction); 2] {
         [
-            (Event::Delete, action(self.constraint.on_delete)),
-            (Event::Update, action(self.constraint.on_update)),
+            (Event::Delete, self.constraint.on_delete(schema)),
+            (Event::Update, self.constraint.on_update(schema)),
         ]
     }
 
     /// Whether the key checks `action` at commit, which only a `NO ACTION`
     /// key declared `INITIALLY DEFERRED` does.
-    fn queues(&self, action: ReferentialAction) -> bool {
+    fn queues(&self, action: ReferentialAction, schema: &ParserDB) -> bool {
         action == ReferentialAction::NoAction
-            && self.constraint.characteristics.is_some_and(|characteristics| {
-                characteristics.initially == Some(DeferrableInitial::Deferred)
-            })
+            && self.constraint.deferral(schema) == ConstraintDeferral::InitiallyDeferred
     }
 
     /// The events whose checks the key queues for the commit.
-    fn queued_events(&self) -> Vec<DeferredEvent> {
-        self.actions()
+    fn queued_events(&self, schema: &ParserDB) -> Vec<DeferredEvent> {
+        self.actions(schema)
             .into_iter()
-            .filter(|(_, action)| self.queues(*action))
+            .filter(|(_, action)| self.queues(*action, schema))
             .map(|(event, _)| event.deferred())
             .collect()
     }
 
     /// The names the key's triggers and refusal carry.
     fn names(&self) -> Names {
-        let child = last_ident_value_or_display(&self.table.name);
-        let parent = last_ident_value_or_display(&self.constraint.foreign_table);
+        let child = self.table.table_name().to_owned();
+        let parent = self.constraint.referenced_table_name().name().to_owned();
         let base = format!("{child}_{}{MARKER}", self.name());
         Names { child, parent, base }
     }
@@ -687,7 +706,13 @@ impl<'s> Key<'s> {
         schema: &ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<bool, Error> {
-        Ok(!Withheld::referenced_by(self.constraint, schema, options)?.is_empty())
+        Ok(!Withheld::referenced_by(
+            &target_object_name(&self.constraint.referenced_table_name()),
+            self.constraint.referenced_column_names(),
+            schema,
+            options,
+        )?
+        .is_empty())
     }
 
     /// The key `child` declares as `key` on its referencing `columns`, which
@@ -699,28 +724,72 @@ impl<'s> Key<'s> {
         schema: &'s ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<Option<Self>, Error> {
+        let characteristics = key.characteristics.unwrap_or_default();
+        let deferral = match (characteristics.deferrable, characteristics.initially) {
+            (Some(false), _) => ConstraintDeferral::NotDeferrable,
+            (_, Some(DeferrableInitial::Deferred)) => ConstraintDeferral::InitiallyDeferred,
+            (Some(true), _) => ConstraintDeferral::InitiallyImmediate,
+            (None, _) => ConstraintDeferral::NotDeferrable,
+        };
         for held in Self::of(child, schema, options)? {
-            if held.constraint == key {
-                return Ok(Some(held));
-            }
-            let same = super::trigger_slots::table_key(&held.constraint.foreign_table)
-                == super::trigger_slots::table_key(&key.foreign_table)
-                && held.constraint.on_delete == key.on_delete
-                && held.constraint.on_update == key.on_update
-                && held.constraint.characteristics == key.characteristics;
-            let host: Vec<&str> =
-                held.held.host_columns(schema)?.map(|column| column.column_name()).collect();
-            if same
-                && host.len() == columns.len()
-                && host
-                    .iter()
-                    .zip(columns)
-                    .all(|(host, column)| host.eq_ignore_ascii_case(&column.value))
+            let constraint = held.constraint;
+            if super::trigger_slots::table_key(&target_object_name(
+                &constraint.referenced_table_name(),
+            )) == super::trigger_slots::table_key(&key.foreign_table)
+                && constraint.on_delete(schema)
+                    == key.on_delete.unwrap_or(ReferentialAction::NoAction)
+                && constraint.on_update(schema)
+                    == key.on_update.unwrap_or(ReferentialAction::NoAction)
+                && constraint.deferral(schema) == deferral
+                && constraint.is_enforced(schema) == characteristics.enforced.unwrap_or(true)
+                && constraint.match_kind(schema)
+                    == key
+                        .match_kind
+                        .unwrap_or(sqlparser::ast::ConstraintReferenceMatchKind::Simple)
+                && constraint.host_columns(schema)?.map(|column| column.stored_column_name()).eq(
+                    columns.iter().map(|column| {
+                        sql_traits::utils::identifier_resolution::stored_identifier(
+                            &column.value,
+                            column.quote_style.is_some(),
+                        )
+                    }),
+                )
             {
                 return Ok(Some(held));
             }
         }
         Ok(None)
+    }
+
+    /// Whether the key's actions run as triggers and pass the child's guards.
+    fn action_triggers(
+        &self,
+        schema: &ParserDB,
+        options: &TranslationContext<'_>,
+    ) -> Result<(bool, bool), Error> {
+        let Some(child) = resolve_translation_table(schema, &stored_table_name(self.table))? else {
+            return Ok((false, false));
+        };
+        let target = target_object_name(&self.constraint.referenced_table_name());
+        let actions = [self.constraint.on_delete(schema), self.constraint.on_update(schema)];
+        let runs = runs_actions(
+            child,
+            &target,
+            actions,
+            self.constraint.host_columns(schema)?.map(declared_column_ident),
+            self.constraint.referenced_column_names(),
+            schema,
+            options,
+        )?;
+        let past_guards = acts_past_guards(
+            child,
+            &target,
+            actions,
+            self.constraint.host_columns(schema)?.map(declared_column_ident),
+            schema,
+            options,
+        )?;
+        Ok((runs, past_guards))
     }
 
     /// Whether the key's part on each event of its referenced table, delete
@@ -788,7 +857,10 @@ impl KeyIndex {
                         .entry(names.trigger(event).to_ascii_lowercase())
                         .or_insert((position, event == Event::Update));
                 }
-                index.named.entry((folded(&table.name), key.name().to_owned())).or_insert(position);
+                index
+                    .named
+                    .entry((table.stored_table_name().into_owned(), key.name().to_owned()))
+                    .or_insert(position);
                 index.keys.push((table_position, key_position, key.kept));
             }
         }
@@ -813,12 +885,12 @@ impl KeyIndex {
             .ok()
             .and_then(|mut keys| keys.nth(*key))
             .expect("the index was built from the table's keys");
-        Key { table, held, constraint: held.attribute(), kept: Rc::clone(kept) }
+        Key { table, constraint: held, kept: Rc::clone(kept) }
     }
 
     /// The position of the key `name` the table `table` names declares.
-    fn named(&self, table: &ObjectName, name: &str) -> Option<usize> {
-        self.named.get(&(folded(table), name.to_owned())).copied()
+    fn named(&self, table: &CreateTable, name: &str) -> Option<usize> {
+        self.named.get(&(table.stored_table_name().into_owned(), name.to_owned())).copied()
     }
 
     /// The keys of `schema`, which the index was built from, with the keys
@@ -967,17 +1039,10 @@ fn referenced_side(
     options: &TranslationContext<'_>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    let hidden = hidden_rows(key.constraint, schema, options)?;
+    let hidden =
+        hidden_rows(&target_object_name(&key.constraint.referenced_table_name()), schema, options)?;
     let hides = hidden.is_some();
-    let (runs, past_guards) = match resolve_translation_table(schema, &key.table.name)? {
-        Some(child) => {
-            (
-                runs_actions(child, key.constraint, schema, options)?,
-                acts_past_guards(child, key.constraint, schema, options)?,
-            )
-        }
-        None => (false, false),
-    };
+    let (runs, past_guards) = key.action_triggers(schema, options)?;
     let ordered = if hides { [false; 2] } else { key.ordered(schema, options)? };
     if (!hides && !runs && !ordered.contains(&true)) || key.references_withheld(schema, options)? {
         return Ok(Vec::new());
@@ -992,12 +1057,17 @@ fn referenced_side(
         });
     }
     refuse_cycle(key, hides, past_guards, schema, options)?;
-    let parent_backed = hides || references_table_with_backing(schema, key.constraint, options)?;
+    let parent_backed = hides
+        || references_table_with_backing(
+            schema,
+            &target_object_name(&key.constraint.referenced_table_name()),
+            options,
+        )?;
     let parts = Parts::of(key, written, written, parent_backed, options)?;
     let derived = options.get_server_derived_write_function();
     let mut statements = Vec::new();
     let mut queued = Vec::new();
-    for ((event, action), ordered) in key.actions().into_iter().zip(ordered) {
+    for ((event, action), ordered) in key.actions(schema).into_iter().zip(ordered) {
         if !(hides || ordered || (runs && writes_rows(action))) {
             continue;
         }
@@ -1019,7 +1089,9 @@ fn referenced_side(
         };
         // A queued check tests its condition when the commit drains it.
         let (body, when) = match refused {
-            Some(condition) if key.queues(action) => (format!("{body} WHERE {condition}"), None),
+            Some(condition) if key.queues(action, schema) => {
+                (format!("{body} WHERE {condition}"), None)
+            }
             refused => (body, refused),
         };
         let mut firing = parts.event(event, &body, when, hides || derived.is_some(), options)?;
@@ -1031,7 +1103,7 @@ fn referenced_side(
                 firing.body = definer::as_key_action(firing.body);
             }
         }
-        if key.queues(action) {
+        if key.queues(action, schema) {
             queued.push(firing);
         } else {
             let QueuedEvent { table, event: fired, condition, body, .. } = firing;
@@ -1126,12 +1198,12 @@ fn refuse_cycle(
     let graph = index.graph(schema)?;
     let references_itself = core::ptr::eq(parent, key.table);
     let referenced = key.referenced_columns(schema)?;
-    for (event, action) in key.actions() {
+    for (event, action) in key.actions(schema) {
         if !writes_rows(action) {
             continue;
         }
         let start = Firing { table: parent, event, columns: referenced.to_vec() };
-        let first = written_by(key, event, action);
+        let first = written_by(key, event, action, schema)?;
         let cascades_itself = references_itself && action == ReferentialAction::Cascade;
         let carried = |from: &Firing<'_>, held: &Key<'_>| {
             cascades_itself
@@ -1140,29 +1212,23 @@ fn refuse_cycle(
                     Event::Delete => {
                         core::ptr::eq(from.table, key.table)
                             && core::ptr::eq(held.table, key.table)
-                            && held.constraint.on_delete == Some(ReferentialAction::Cascade)
+                            && held.constraint.on_delete(schema) == ReferentialAction::Cascade
                     }
                     Event::Update => core::ptr::eq(held.constraint, key.constraint),
                 }
         };
-        let mut path = vec![
-            last_ident_value_or_display(&parent.name),
-            last_ident_value_or_display(&first.table.name),
-        ];
+        let mut path = vec![parent.table_name().to_owned(), first.table.table_name().to_owned()];
         let mut seen = Vec::new();
         let returns = !cascades_itself && first.fires(&start);
         let walk = Walk { graph: &graph, carried: &carried, options };
         if returns || walk.reaches(&first, &start, &mut seen, &mut path)? {
-            let child = last_ident_value_or_display(&key.table.name);
+            let child = key.table.table_name().to_owned();
             let (reason, remedy) = if options.get_server_derived_write_function().is_some() {
                 ("writes rows the server derives, which the replica marks as it writes them", None)
             } else if hides {
                 (
                     "references rows a policy may hide from the acting role",
-                    Some(format!(
-                        "read every row of {}",
-                        last_ident_value_or_display(&parent.name)
-                    )),
+                    Some(format!("read every row of {}", parent.table_name().to_owned())),
                 )
             } else if past_guards {
                 ("writes rows the acting role may not write itself", Some(format!("write {child}")))
@@ -1187,12 +1253,21 @@ fn refuse_cycle(
 
 /// The event `action` of `key`, taken on `event` of its referenced table,
 /// fires on its referencing table.
-fn written_by<'s>(key: &Key<'s>, event: Event, action: ReferentialAction) -> Firing<'s> {
+fn written_by<'s>(
+    key: &Key<'s>,
+    event: Event,
+    action: ReferentialAction,
+    schema: &ParserDB,
+) -> Result<Firing<'s>, Error> {
     if event == Event::Delete && action == ReferentialAction::Cascade {
-        return Firing { table: key.table, event: Event::Delete, columns: Vec::new() };
+        return Ok(Firing { table: key.table, event: Event::Delete, columns: Vec::new() });
     }
-    let columns = key.constraint.columns.iter().map(|column| column.value.clone()).collect();
-    Firing { table: key.table, event: Event::Update, columns }
+    let columns = key
+        .constraint
+        .host_columns(schema)?
+        .map(|column| column.column_name().to_owned())
+        .collect();
+    Ok(Firing { table: key.table, event: Event::Update, columns })
 }
 
 impl Firing<'_> {
@@ -1246,21 +1321,24 @@ impl<'s> Walk<'_, 's, '_> {
             }
             let held = self.graph.key(*position);
             if (self.carried)(from, &held)
-                || OffReplica::referenced_by(held.constraint, self.graph.schema, self.options)?
-                    .is_some()
+                || OffReplica::referenced_by(
+                    &target_object_name(&held.constraint.referenced_table_name()),
+                    self.graph.schema,
+                    self.options,
+                )?
+                .is_some()
             {
                 continue;
             }
             let action = match from.event {
-                Event::Delete => held.constraint.on_delete,
-                Event::Update => held.constraint.on_update,
-            }
-            .unwrap_or(ReferentialAction::NoAction);
+                Event::Delete => held.constraint.on_delete(self.graph.schema),
+                Event::Update => held.constraint.on_update(self.graph.schema),
+            };
             if !writes_rows(action) {
                 continue;
             }
-            let next = written_by(&held, from.event, action);
-            path.push(last_ident_value_or_display(&next.table.name));
+            let next = written_by(&held, from.event, action, self.graph.schema)?;
+            path.push(next.table.table_name().to_owned());
             if next.fires(target) || self.reaches(&next, target, seen, path)? {
                 return Ok(true);
             }
@@ -1283,9 +1361,14 @@ pub(crate) fn deferred_checks(
 ) -> Result<Vec<DeferredTrigger>, Error> {
     let mut checks = Vec::new();
     for key in Key::of(table, schema, options)? {
-        let events = key.queued_events();
+        let events = key.queued_events(schema);
         if events.is_empty()
-            || hidden_rows(key.constraint, schema, options)?.is_none()
+            || hidden_rows(
+                &target_object_name(&key.constraint.referenced_table_name()),
+                schema,
+                options,
+            )?
+            .is_none()
             || key.references_withheld(schema, options)?
         {
             continue;
@@ -1331,18 +1414,21 @@ impl Parts {
         parent_backed: bool,
         options: &TranslationContext<'_>,
     ) -> Result<Self, Error> {
-        let table = &key.table.name;
+        let table = &stored_table_name(key.table);
         let mut referencing = normalize_schema_qualified_object_name_for_sqlite(written, table)?;
         if names_table_with_backing(replica, table, options)? {
             referencing = append_suffix(&referencing, options.get_rls_table_suffix());
         }
-        let parent = key.held.referenced_table(written)?;
+        let parent = key.constraint.referenced_table(written)?;
         let mut referenced_name = sqlite_table_name(replica, parent)?;
         if parent_backed {
             referenced_name = append_suffix(&referenced_name, options.get_rls_table_suffix());
         }
-        let names: Vec<String> =
-            key.constraint.columns.iter().map(|column| column.value.clone()).collect();
+        let names: Vec<String> = key
+            .constraint
+            .host_columns(written)?
+            .map(|column| column.column_name().to_owned())
+            .collect();
         let referenced_columns: Vec<Ident> =
             key.referenced_columns(written)?.iter().map(|column| quoted_ident(column)).collect();
         let fired = update_of(&referenced_columns, parent, written, options)?;
@@ -1350,14 +1436,13 @@ impl Parts {
         let mut deleting_keys = Vec::new();
         if itself {
             for held in Key::of(key.table, written, options)? {
-                if held.constraint.on_delete == Some(ReferentialAction::Cascade)
+                if held.constraint.on_delete(written) == ReferentialAction::Cascade
                     && held.parent(written)?.is_some_and(|parent| core::ptr::eq(parent, key.table))
                 {
                     let columns = held
                         .constraint
-                        .columns
-                        .iter()
-                        .map(|column| quoted_ident(&column.value).to_string())
+                        .host_columns(written)?
+                        .map(|column| quoted_ident(column.column_name()).to_string())
                         .collect();
                     let referenced = held
                         .referenced_columns(written)?

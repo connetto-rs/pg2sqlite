@@ -195,7 +195,7 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                 // A key into a table left off the replica leaves with it, and
                 // a key into rows the acting role may not read leaves its
                 // referencing check to the server.
-                if no_sqlite_key(key, schema, options)? {
+                if no_sqlite_key(&key.foreign_table, schema, options)? {
                     return Ok(None);
                 }
                 let updated_foreign_table = sqlite_referenced_table(schema, key, options)?;
