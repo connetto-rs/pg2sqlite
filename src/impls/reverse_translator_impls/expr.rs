@@ -1,7 +1,6 @@
 //! Implementation of the [`ReverseTranslator`] trait for the
 //! `Expr` type.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::{
     ast::{
         BinaryOperator, CaseWhen, DataType, Expr, Ident, InTarget, LikeKind, ObjectName,
@@ -93,12 +92,12 @@ fn glob_pattern_to_like(pattern: &str) -> Result<(String, bool), Error> {
 ///
 /// Only string literal patterns can be converted at translation time. A
 /// non-literal pattern is rejected because its contents are unknown.
-fn translate_glob_to_like(
+fn translate_glob_to_like<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     right: &Expr,
     negated: bool,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let Some(glob_pat) = single_quoted_literal(right) else {
         return Err(Error::reverse_refusal(
@@ -190,11 +189,11 @@ fn reverse_numeric_rules_may_apply(op: &BinaryOperator, left: &Expr, right: &Exp
 
 /// Unscale `expr` if it is an integer literal at `scale`, otherwise
 /// reverse-translate it normally.
-fn reverse_unscale_or_translate(
+fn reverse_unscale_or_translate<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     scale: Option<u32>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     if let Some(scale) = scale.filter(|&s| s > 0)
         && let Some(unscaled) = unscale_integer_literal(expr, scale)
@@ -222,10 +221,10 @@ fn reverse_scale_call_arguments(call: Expr, scale: u32) -> Result<Expr, Error> {
 
 /// True when `expr` is definitely non-text, so `||` would fail in PostgreSQL.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn is_definitely_non_text(
+fn is_definitely_non_text<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     match expr {
         Expr::Value(ValueWithSpan { value: Value::Number(_, _) | Value::Boolean(_), .. }) => true,
@@ -272,11 +271,11 @@ fn pseudo_expression_kind(name: &str) -> &'static str {
 /// emitted quoted. A name the schema cannot confirm is refused rather than
 /// guessed at, since quoting an actual pseudo-expression would turn a
 /// server-side value into a missing column.
-fn reverse_pseudo_expression_name(
+fn reverse_pseudo_expression_name<DB: sql_traits::traits::DatabaseLike>(
     whole: &Expr,
     ident: &Ident,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     if declared_in_scope(whole, schema, options, |_| Some(()), |_, _, _| Ok(Some(())))
         .is_ok_and(|declared| declared.is_some())
@@ -303,12 +302,12 @@ fn reverse_pseudo_expression_name(
 /// A placeholder takes the other side's type only in a comparison, since an
 /// arithmetic operand such as the factor in `balance * ?` is no value of that
 /// column.
-fn retype_binary_operands(
+fn retype_binary_operands<DB: sql_traits::traits::DatabaseLike>(
     reversed: Expr,
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let Expr::BinaryOp { left: reversed_left, op, right: reversed_right } = reversed else {
         return Ok(reversed);
@@ -338,13 +337,13 @@ fn retype_binary_operands(
 
 /// Reverses an `IN` list, bringing each item onto the operand's column both in
 /// scale and in shape.
-fn reverse_in_list(
+fn reverse_in_list<DB: sql_traits::traits::DatabaseLike>(
     operand: &Expr,
     list: &[Expr],
     negated: bool,
     global: bool,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let scale = scale_of(operand, schema, options).filter(|&scale| scale > 0);
     Ok(Expr::In {
@@ -364,13 +363,13 @@ fn reverse_in_list(
 
 /// Reverses a `BETWEEN`, bringing both bounds onto the operand's column the
 /// same way.
-fn reverse_between(
+fn reverse_between<DB: sql_traits::traits::DatabaseLike>(
     operand: &Expr,
     negated: bool,
     low: &Expr,
     high: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let scale = scale_of(operand, schema, options).filter(|&scale| scale > 0);
     let bound = |bound: &Expr| {
@@ -386,14 +385,13 @@ fn reverse_between(
 }
 
 impl ReverseTranslator for Expr {
-    type Schema = ParserDB;
     type PostgresEntry = Self;
 
     #[cfg_attr(feature = "std", recursive::recursive)]
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, Error> {
         if let Some(restored) = restore_lowered_idiom(self, schema, options) {
             return restored;
@@ -555,7 +553,7 @@ impl ReverseTranslator for Expr {
                 )))
             }
 
-            _ => translate_expr_recursive::<Reverse>(self, schema, options, &mut |_| {}),
+            _ => translate_expr_recursive::<Reverse, DB>(self, schema, options, &mut |_| {}),
         }
     }
 }
@@ -567,14 +565,14 @@ impl ReverseTranslator for Expr {
 /// wildcard patterns included. A plain `LIKE` needs no rewrite because the
 /// forward direction emits `PRAGMA case_sensitive_like = true`, so the
 /// replica reads `LIKE` the case-sensitive way PostgreSQL does.
-fn reverse_like(
+fn reverse_like<DB: sql_traits::traits::DatabaseLike>(
     whole: &Expr,
     negated: bool,
     any: bool,
     expr: &Expr,
     pattern: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     match (forward_lower_argument(expr), forward_lower_argument(pattern)) {
         (Some(subject), Some(target)) => {
@@ -586,7 +584,7 @@ fn reverse_like(
                 escape_char: None,
             })
         }
-        _ => translate_expr_recursive::<Reverse>(whole, schema, options, &mut |_| {}),
+        _ => translate_expr_recursive::<Reverse, DB>(whole, schema, options, &mut |_| {}),
     }
 }
 
@@ -598,12 +596,12 @@ fn reverse_like(
 /// text is how the forward direction takes a `jsonb` value's text out of that
 /// collation, so only the operand of either is reversed. Any other name passes
 /// through, since PostgreSQL takes user-defined collations.
-fn reverse_collate(
+fn reverse_collate<DB: sql_traits::traits::DatabaseLike>(
     whole: &Expr,
     operand: &Expr,
     collation: &ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let name = collation
         .0
@@ -616,7 +614,7 @@ fn reverse_collate(
                 && is_jsonb_text(operand, &functions.collation, schema, options)
     });
     if jsonb_collation {
-        return translate_expr_recursive::<Reverse>(operand, schema, options, &mut |_| {});
+        return translate_expr_recursive::<Reverse, DB>(operand, schema, options, &mut |_| {});
     }
     if ["NOCASE", "BINARY", "RTRIM"].iter().any(|only| name.eq_ignore_ascii_case(only)) {
         return Err(Error::reverse_refusal(format!(
@@ -625,16 +623,16 @@ fn reverse_collate(
              byte-order ordering is acceptable."
         )));
     }
-    translate_expr_recursive::<Reverse>(whole, schema, options, &mut |_| {})
+    translate_expr_recursive::<Reverse, DB>(whole, schema, options, &mut |_| {})
 }
 
 /// Whether `operand` is the forward direction's text of a `jsonb` value, a
 /// cast to `TEXT` of a `jsonb` column or of a value under `collation`.
-fn is_jsonb_text(
+fn is_jsonb_text<DB: sql_traits::traits::DatabaseLike>(
     operand: &Expr,
     collation: &str,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     let Expr::Cast { data_type: DataType::Text, expr, .. } = operand else {
         return false;
@@ -656,12 +654,12 @@ fn is_jsonb_text(
 /// SQLite converts any operand to text, and PostgreSQL has `text || text`
 /// and no `text || integer`, so an operand the schema shows is numeric or
 /// boolean would fail at the server.
-fn reverse_string_concat(
+fn reverse_string_concat<DB: sql_traits::traits::DatabaseLike>(
     whole: &Expr,
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     for (side, operand) in [("left", left), ("right", right)] {
         if is_definitely_non_text(operand, schema, options) {
@@ -671,17 +669,17 @@ fn reverse_string_concat(
             )));
         }
     }
-    translate_expr_recursive::<Reverse>(whole, schema, options, &mut |_| {})
+    translate_expr_recursive::<Reverse, DB>(whole, schema, options, &mut |_| {})
 }
 
 /// Reverses a call, bringing the literal arguments of a scale-preserving one
 /// back from minor units: `coalesce(amount, 150)` reads `coalesce(amount,
 /// 1.50)` at the server.
-fn reverse_numeric_call(
+fn reverse_numeric_call<DB: sql_traits::traits::DatabaseLike>(
     whole: &Expr,
     func: &sqlparser::ast::Function,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let translated = reverse_translate_function(func, schema, options)?;
     match scale_of(whole, schema, options) {
@@ -697,10 +695,10 @@ fn reverse_numeric_call(
 /// that carry no PostgreSQL name of their own, so reversing the pieces one at
 /// a time would refuse the statement or, for `ascii`, answer NULL where the
 /// original answered zero.
-fn restore_lowered_idiom(
+fn restore_lowered_idiom<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<Result<Expr, Error>> {
     if is_uniform_random_float(expr) {
         return Some(Ok(simple_function_expr("random", vec![], None)));
@@ -738,10 +736,10 @@ fn restore_lowered_idiom(
 /// The search compares bytes and the restored test compares under the
 /// column's collation, which agree because the forward direction emits the
 /// search only over a byte collation.
-fn reverse_delimited_membership(
+fn reverse_delimited_membership<DB: sql_traits::traits::DatabaseLike>(
     membership: DelimitedMembership<'_>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let DelimitedMembership { left, text, delimiter, negated } = membership;
     for operand in [left, text] {
@@ -774,9 +772,9 @@ fn reverse_delimited_membership(
 
 /// The mapping whose paired function `expr` calls with no arguments, under
 /// parentheses or a plain cast to `text`.
-fn paired_setting<'o>(
+fn paired_setting<'o, DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    options: &'o crate::options::TranslationContext<'_>,
+    options: &'o crate::options::TranslationContext<'_, DB>,
 ) -> Option<&'o SessionVariableMapping> {
     let Expr::Function(function) = session_variable::setting_operand(expr) else { return None };
     if !session_variable::call_has_no_arguments(&function.args) {
@@ -790,14 +788,14 @@ fn paired_setting<'o>(
 
 /// Brings the literal arms of a `CASE` back to the scale its other arms
 /// carry, and the `WHEN` literals of the simple form back to the operand's.
-fn reverse_numeric_case(
+fn reverse_numeric_case<DB: sql_traits::traits::DatabaseLike>(
     case_token: &AttachedToken,
     end_token: &AttachedToken,
     operand: Option<&Expr>,
     conditions: &[CaseWhen],
     else_result: Option<&Expr>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let result_scale = conditions
         .iter()
@@ -848,16 +846,16 @@ fn reverse_numeric_case(
 /// Division is refused instead: the replica already truncated its integer
 /// division over minor units, and the server would answer the exact numeric
 /// quotient, so no literal adjustment makes the two agree.
-fn reverse_numeric_binary_op(
+fn reverse_numeric_binary_op<DB: sql_traits::traits::DatabaseLike>(
     whole: &Expr,
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     if !reverse_numeric_rules_may_apply(op, left, right) {
-        return translate_expr_recursive::<Reverse>(whole, schema, options, &mut |_| {});
+        return translate_expr_recursive::<Reverse, DB>(whole, schema, options, &mut |_| {});
     }
 
     let left_scale = scale_of(left, schema, options);
@@ -891,7 +889,7 @@ fn reverse_numeric_binary_op(
             right: Box::new(right.reverse_translate(schema, options)?),
         });
     }
-    translate_expr_recursive::<Reverse>(whole, schema, options, &mut |_| {})
+    translate_expr_recursive::<Reverse, DB>(whole, schema, options, &mut |_| {})
 }
 
 /// Rewrites `source`, an operator whose right operand is SQLite's JSONPath,
@@ -901,13 +899,13 @@ fn reverse_numeric_binary_op(
 /// `'$.a'` as the key `a`, and PostgreSQL reads it as a one-element array
 /// holding the three characters, so the lookup finds nothing and answers
 /// NULL. A path this cannot read is refused rather than passed through.
-fn reverse_json_path_operator(
+fn reverse_json_path_operator<DB: sql_traits::traits::DatabaseLike>(
     source: &BinaryOperator,
     target: &BinaryOperator,
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(path), .. }) = right else {
         return Err(Error::reverse_refusal(format!(
@@ -929,12 +927,12 @@ fn reverse_json_path_operator(
 }
 
 /// Builds PostgreSQL's POSIX regex match, `~` or `!~`.
-fn posix_regex(
+fn posix_regex<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     pattern: &Expr,
     negated: bool,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     Ok(Expr::BinaryOp {
         left: Box::new(Expr::reverse_translate(expr, schema, options)?),

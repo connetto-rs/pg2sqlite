@@ -3,6 +3,7 @@
 
 use alloc::borrow::Cow;
 
+#[cfg(all(test, feature = "std"))]
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, Fetch, Function, FunctionArg, FunctionArgExpr,
@@ -39,10 +40,10 @@ impl crate::traits::translator::TranslatorWithContext for Query {
     type SQLiteEntry = Query;
 
     #[cfg_attr(feature = "std", recursive::recursive)]
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         let merged = merge_parenthesized_body(self)?;
@@ -176,18 +177,18 @@ impl crate::traits::translator::TranslatorWithContext for Query {
     }
 }
 
-fn translate_order_by(
+fn translate_order_by<DB: sql_traits::traits::DatabaseLike>(
     order_by: Option<&OrderBy>,
     body: &SetExpr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<OrderBy>, crate::errors::Error> {
     let projection = match body {
         SetExpr::Select(select) => Some(select.projection.as_slice()),
         _ => None,
     };
-    crate::impls::shared_helpers::translate_order_by_clause::<Forward>(
+    crate::impls::shared_helpers::translate_order_by_clause::<Forward, DB>(
         order_by, projection, schema, options, emit,
     )
 }
@@ -459,11 +460,11 @@ fn compound_output_names(body: &SetExpr) -> Vec<String> {
 /// Returns `Error::TranslationRefusal` for `FETCH ... WITH TIES` (no
 /// SQLite equivalent) and for `FETCH FIRST ... PERCENT ROWS ONLY` (SQLite has
 /// no percentage limit).
-fn forward_translate_limit_and_fetch(
+fn forward_translate_limit_and_fetch<DB: sql_traits::traits::DatabaseLike>(
     limit_clause: Option<&LimitClause>,
     fetch: Option<&Fetch>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(Option<LimitClause>, Option<Fetch>), crate::errors::Error> {
     use crate::errors::Error;
@@ -721,9 +722,9 @@ fn null_literal() -> Expr {
 
 /// The context and envelope fields the two `Query` rewrites share, so a call
 /// site names each field once.
-struct QueryRewriteArgs<'a> {
-    schema: &'a ParserDB,
-    options: &'a crate::options::TranslationContext<'a>,
+struct QueryRewriteArgs<'a, DB: sql_traits::traits::DatabaseLike> {
+    schema: &'a DB,
+    options: &'a crate::options::TranslationContext<'a, DB>,
     with: Option<sqlparser::ast::With>,
     order_by: Option<OrderBy>,
     limit_clause: Option<LimitClause>,
@@ -734,9 +735,9 @@ struct QueryRewriteArgs<'a> {
 
 /// The envelope a rewritten `Query` carries, with the shared fields cloned
 /// out of `args`.
-fn rewritten_query(
+fn rewritten_query<DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    args: &QueryRewriteArgs,
+    args: &QueryRewriteArgs<DB>,
     body: SetExpr,
     order_by: Option<OrderBy>,
 ) -> Query {
@@ -753,9 +754,9 @@ fn rewritten_query(
 }
 
 #[allow(clippy::too_many_lines)]
-fn try_translate_distinct_on_query(
+fn try_translate_distinct_on_query<DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    args: &QueryRewriteArgs,
+    args: &QueryRewriteArgs<DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Query>, crate::errors::Error> {
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -1175,9 +1176,9 @@ fn union_all(set_exprs: Vec<SetExpr>) -> SetExpr {
 }
 
 #[allow(clippy::too_many_lines)]
-fn try_translate_grouping_query(
+fn try_translate_grouping_query<DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    args: &QueryRewriteArgs,
+    args: &QueryRewriteArgs<DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Query>, crate::errors::Error> {
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -1316,10 +1317,10 @@ fn try_translate_grouping_query(
 impl crate::traits::translator::TranslatorWithContext for SetExpr {
     type SQLiteEntry = SetExpr;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         // Each arm of a set operation has its own FROM, so a scope belongs to a
@@ -1350,7 +1351,7 @@ impl crate::traits::translator::TranslatorWithContext for SetExpr {
                 )?,
             )));
         }
-        crate::impls::shared_helpers::translate_set_expr_shared::<Forward>(
+        crate::impls::shared_helpers::translate_set_expr_shared::<Forward, DB>(
             self, schema, options, emit,
         )
     }
@@ -1359,10 +1360,10 @@ impl crate::traits::translator::TranslatorWithContext for SetExpr {
 impl crate::traits::translator::TranslatorWithContext for Select {
     type SQLiteEntry = Select;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         crate::impls::shared_helpers::translate_select_forward(self, schema, options, emit)
@@ -1374,9 +1375,9 @@ impl crate::traits::translator::TranslatorWithContext for Select {
 fn translate_group_by(
     group_by: &sqlparser::ast::GroupByExpr,
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<sqlparser::ast::GroupByExpr, crate::errors::Error> {
-    crate::impls::shared_helpers::translate_group_by_expr::<Forward>(
+    crate::impls::shared_helpers::translate_group_by_expr::<Forward, ParserDB>(
         group_by,
         None,
         schema,
@@ -1389,9 +1390,9 @@ fn translate_group_by(
 fn translate_limit_clause(
     limit_clause: Option<&LimitClause>,
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<Option<LimitClause>, crate::errors::Error> {
-    crate::impls::shared_helpers::translate_limit_clause::<Forward>(
+    crate::impls::shared_helpers::translate_limit_clause::<Forward, ParserDB>(
         limit_clause,
         schema,
         options,
@@ -1403,9 +1404,9 @@ fn translate_limit_clause(
 fn translate_fetch(
     fetch: Option<&Fetch>,
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<Option<Fetch>, crate::errors::Error> {
-    crate::impls::shared_helpers::translate_fetch_clause::<Forward>(
+    crate::impls::shared_helpers::translate_fetch_clause::<Forward, ParserDB>(
         fetch,
         schema,
         options,
@@ -1417,9 +1418,9 @@ fn translate_fetch(
 fn translate_distinct(
     distinct: Option<&Distinct>,
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<Option<Distinct>, crate::errors::Error> {
-    crate::impls::shared_helpers::translate_distinct_shared::<Forward>(
+    crate::impls::shared_helpers::translate_distinct_shared::<Forward, ParserDB>(
         distinct,
         schema,
         options,
@@ -1431,9 +1432,9 @@ fn translate_distinct(
 fn translate_named_window(
     named_windows: &[sqlparser::ast::NamedWindowDefinition],
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<Vec<sqlparser::ast::NamedWindowDefinition>, crate::errors::Error> {
-    crate::impls::shared_helpers::translate_named_windows::<Forward>(
+    crate::impls::shared_helpers::translate_named_windows::<Forward, ParserDB>(
         named_windows,
         schema,
         options,

@@ -20,7 +20,6 @@ use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
     traits::{CheckConstraintLike, TableLike},
     utils::walk::{walk_expressions, walk_expressions_mut},
 };
@@ -67,11 +66,11 @@ const DATE_FUNCTIONS: [&str; 7] =
 /// # Errors
 ///
 /// Propagates a failed schema lookup.
-pub(crate) fn split_clock_checks<'t>(
+pub(crate) fn split_clock_checks<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
-    stored: Option<&CreateTable>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    stored: Option<&DB::Table>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<(Cow<'t, CreateTable>, Vec<TriggerConstraint>), Error> {
     let Some(stored) = stored else {
@@ -133,10 +132,10 @@ enum Slot {
 ///
 /// A column's check stays for the column translation when the caller drops
 /// every column check, and a check refused there stays to be refused.
-fn clock_checks_of<'t>(
+fn clock_checks_of<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Vec<(Slot, &'t CheckConstraint, Expr)> {
     let check_options = options.without_subqueries();
@@ -168,10 +167,10 @@ fn clock_checks_of<'t>(
 /// A `NOT ENFORCED` check is left to the table translation, which refuses it.
 /// The warnings a translation that reads the clock reports reach `emit`, and
 /// the others are discarded, since the table translation reports them again.
-fn clock_condition(
+fn clock_condition<DB: sql_traits::traits::DatabaseLike>(
     check: &CheckConstraint,
-    schema: &ParserDB,
-    check_options: &TranslationContext<'_>,
+    schema: &DB,
+    check_options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Option<Expr> {
     if check.enforced == Some(false) {
@@ -190,10 +189,10 @@ fn clock_condition(
 }
 
 /// The names PostgreSQL gives the checks in `taken`, in order.
-fn constraint_names(
-    stored: &CreateTable,
+fn constraint_names<DB: sql_traits::traits::DatabaseLike>(
+    stored: &DB::Table,
     taken: &[(Slot, &CheckConstraint, Expr)],
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Vec<String>, Error> {
     let names = check_names(stored, taken.iter().map(|(_, check, _)| *check), schema)?;
     taken
@@ -220,10 +219,10 @@ fn constraint_names(
 /// The schema holds the table's checks in the order they are written, columns
 /// first, so each check is the first one not yet named that has its
 /// expression.
-pub(super) fn check_names<'c>(
-    stored: &CreateTable,
+pub(super) fn check_names<'c, DB: sql_traits::traits::DatabaseLike>(
+    stored: &DB::Table,
     checks: impl IntoIterator<Item = &'c CheckConstraint>,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Vec<Option<String>>, Error> {
     let mut held: Vec<_> = stored.check_constraints(schema)?.map(Some).collect();
     checks

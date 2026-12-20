@@ -15,11 +15,8 @@ pub(crate) mod statement_refusals;
 use alloc::rc::Rc;
 
 pub(crate) use needs::{Checked, unheld_table};
-use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, SequenceLike, TableLike},
-};
-use sqlparser::ast::{CreateTable, ForeignKeyConstraint, ObjectName};
+use sql_traits::traits::{ColumnLike, DatabaseLike, SequenceLike, TableLike};
+use sqlparser::ast::{ForeignKeyConstraint, ObjectName};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -72,10 +69,10 @@ impl RoleTable {
     /// # Errors
     ///
     /// Propagates a lookup failure.
-    pub(crate) fn of<'db>(
-        table: &'db CreateTable,
-        role: Option<&'db <ParserDB as DatabaseLike>::Role>,
-        schema: &'db ParserDB,
+    pub(crate) fn of<'db, DB: sql_traits::traits::DatabaseLike>(
+        table: &'db DB::Table,
+        role: Option<&'db <DB as DatabaseLike>::Role>,
+        schema: &'db DB,
     ) -> Result<Self, Error> {
         let Some(role) = role else {
             let columns = table
@@ -125,11 +122,11 @@ impl RoleTable {
     /// # Errors
     ///
     /// Propagates a lookup failure.
-    pub(crate) fn kept<'db>(
-        table: &'db CreateTable,
-        role: &'db <ParserDB as DatabaseLike>::Role,
-        schema: &'db ParserDB,
-        options: &TranslationContext<'_>,
+    pub(crate) fn kept<'db, DB: sql_traits::traits::DatabaseLike>(
+        table: &'db DB::Table,
+        role: &'db <DB as DatabaseLike>::Role,
+        schema: &'db DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Rc<Self>, Error> {
         let at = (address(schema), address(table), address(role));
         let cache = options.batch_cache();
@@ -150,11 +147,11 @@ impl RoleTable {
     /// # Errors
     ///
     /// Propagates a lookup failure.
-    pub(crate) fn in_batch<'db>(
-        table: &'db CreateTable,
-        role: Option<&'db <ParserDB as DatabaseLike>::Role>,
-        schema: &'db ParserDB,
-        options: &TranslationContext<'_>,
+    pub(crate) fn in_batch<'db, DB: sql_traits::traits::DatabaseLike>(
+        table: &'db DB::Table,
+        role: Option<&'db <DB as DatabaseLike>::Role>,
+        schema: &'db DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Rc<Self>, Error> {
         let Some(role) = role else { return Ok(Rc::new(Self::of(table, None, schema)?)) };
         Self::kept(table, role, schema, options)
@@ -167,10 +164,10 @@ impl RoleTable {
     ///
     /// Refuses an acting role the deployment or the schema does not declare,
     /// and propagates a lookup failure.
-    pub(crate) fn acting(
-        table: &CreateTable,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+    pub(crate) fn acting<DB: sql_traits::traits::DatabaseLike>(
+        table: &DB::Table,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Rc<Self>, Error> {
         Self::in_batch(table, session_variable::acting_role(schema, options)?, schema, options)
     }
@@ -283,10 +280,10 @@ impl RoleTable {
 ///
 /// Refuses an acting role the deployment or the schema does not declare, and
 /// propagates a lookup failure.
-pub(crate) fn has_backing_table(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn has_backing_table<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     if table.has_row_level_security(schema)? {
         return Ok(true);
@@ -303,10 +300,10 @@ pub(crate) fn has_backing_table(
 /// # Errors
 ///
 /// As [`has_backing_table`].
-pub(crate) fn names_table_with_backing(
-    schema: &ParserDB,
+pub(crate) fn names_table_with_backing<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     name: &ObjectName,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     match resolve_translation_table(schema, name)? {
         Some(table) => has_backing_table(table, schema, options),
@@ -320,10 +317,10 @@ pub(crate) fn names_table_with_backing(
 /// # Errors
 ///
 /// As [`has_backing_table`].
-pub(crate) fn references_table_with_backing(
-    schema: &ParserDB,
+pub(crate) fn references_table_with_backing<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     target: &ObjectName,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     match resolve_key_parent(schema, target)? {
         Some(table) => has_backing_table(table, schema, options),
@@ -338,10 +335,10 @@ pub(crate) fn references_table_with_backing(
 /// # Errors
 ///
 /// As [`has_backing_table`].
-pub(crate) fn sqlite_referenced_table(
-    schema: &ParserDB,
+pub(crate) fn sqlite_referenced_table<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     key: &ForeignKeyConstraint,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<ObjectName, Error> {
     let referenced = sqlite_unqualified_object_name(&key.foreign_table);
     if references_table_with_backing(schema, &key.foreign_table, options)? {

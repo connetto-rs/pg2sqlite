@@ -5,8 +5,7 @@ use alloc::collections::BTreeSet;
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, FunctionLike, TableLike},
+    traits::{ColumnLike, FunctionLike, TableLike},
     utils::{
         normalize_sqlparser_type,
         walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut},
@@ -199,13 +198,13 @@ impl PlPgSqlTranslator {
     /// # Errors
     /// Returns an error when the body holds anything a SQLite trigger body
     /// cannot run.
-    pub(crate) fn translate_body(
+    pub(crate) fn translate_body<DB: sql_traits::traits::DatabaseLike>(
         function: &str,
         mut block: Block,
         facts: TriggerFacts,
         guard: Option<&Expr>,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let mut scope = BodyScope::new(facts);
@@ -233,10 +232,10 @@ impl PlPgSqlTranslator {
     /// # Errors
     /// Returns an error for an undeclared `uuidv7()` and for a `found` a
     /// nested block declares.
-    pub(super) fn open_body(
+    pub(super) fn open_body<DB: sql_traits::traits::DatabaseLike>(
         block: &Block,
         scope: &mut BodyScope,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<(), Error> {
         let mut survey = Survey::default();
         survey.block(block);
@@ -271,12 +270,12 @@ impl PlPgSqlTranslator {
 
     /// Translates `block`, its declarations then its statements, in `scope`.
     /// What the block declares goes out of scope where it ends.
-    pub(super) fn translate_block(
+    pub(super) fn translate_block<DB: sql_traits::traits::DatabaseLike>(
         function: &str,
         block: &Block,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         if !block.handlers.is_empty() {
@@ -436,12 +435,12 @@ impl PlPgSqlTranslator {
     /// Translates one node of a body, refusing what a SQLite trigger cannot
     /// run. A body running as a role that lacks a privilege PostgreSQL checks
     /// before the node raises PostgreSQL's refusal wherever it reaches it.
-    pub(super) fn translate_node(
+    pub(super) fn translate_node<DB: sql_traits::traits::DatabaseLike>(
         function: &str,
         node: &Node,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let variables = scope.variables();
@@ -476,13 +475,18 @@ impl PlPgSqlTranslator {
     /// `checked` on, when the role the body runs as lacks a privilege
     /// PostgreSQL checks before running it. Privileges are modelled only for
     /// a translation naming an acting role.
-    pub(super) fn privilege_refusal(
+    pub(super) fn privilege_refusal<DB: sql_traits::traits::DatabaseLike>(
         checked: Checked<'_>,
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<Statement>, Error> {
-        let Some(role) = options.running_as() else { return Ok(None) };
+        let Some(role) = options
+            .running_as()
+            .and_then(crate::impls::translator_impls::definer::ActionOwner::declared)
+        else {
+            return Ok(None);
+        };
         if crate::impls::session_variable::acting_role(schema, options)?.is_none() {
             return Ok(None);
         }
@@ -498,12 +502,12 @@ impl PlPgSqlTranslator {
         Ok(Some(refusal))
     }
 
-    fn translate_node_kind(
+    fn translate_node_kind<DB: sql_traits::traits::DatabaseLike>(
         function: &str,
         node: &Node,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         match &node.kind {
@@ -603,11 +607,11 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn translate_statement(
+    fn translate_statement<DB: sql_traits::traits::DatabaseLike>(
         stmt: &Statement,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let condition = scope.current_condition();
@@ -704,12 +708,12 @@ impl PlPgSqlTranslator {
     /// returns the statement keeping `FOUND`, which must run right after
     /// `translated`, the translation of `stmt`. A write to a view counts as a
     /// write to what the view reads.
-    fn after_write(
+    fn after_write<DB: sql_traits::traits::DatabaseLike>(
         stmt: &Statement,
         translated: &[Statement],
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<Statement>, Error> {
         let mut written = BTreeSet::new();
         for relation in written_relations(stmt) {
@@ -753,11 +757,11 @@ impl PlPgSqlTranslator {
     /// one statement on a table. A view's `INSTEAD OF` trigger changes no row
     /// of the view, so a write landing on one counts none, and a write to a
     /// table left off the replica emits nothing.
-    fn uncounted_write(
+    fn uncounted_write<DB: sql_traits::traits::DatabaseLike>(
         stmt: &Statement,
         translated: &[Statement],
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<String>, Error> {
         if translated.is_empty()
             && let Some((table, _)) = off_replica::row_write(stmt)
@@ -837,11 +841,11 @@ impl PlPgSqlTranslator {
     /// variable nothing reads and too late for one read after a veto. A value
     /// that does not translate is refused here, since whether it raises is
     /// unknown.
-    pub(super) fn evaluate_assigned(
+    pub(super) fn evaluate_assigned<DB: sql_traits::traits::DatabaseLike>(
         assigned: &[String],
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         if assigned.is_empty() {
@@ -882,12 +886,12 @@ impl PlPgSqlTranslator {
     /// from the first row as PostgreSQL assigns it, and returns the
     /// statements of the PL/pgSQL helpers the columns call, then the `SELECT`
     /// of each target whose value may raise.
-    fn translate_select_into(
+    fn translate_select_into<DB: sql_traits::traits::DatabaseLike>(
         mut query: Query,
         into: &IntoTargets,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let targets: Vec<String> = into
@@ -982,13 +986,13 @@ impl PlPgSqlTranslator {
     }
 
     /// Captures one selected row before distributing its typed target values.
-    fn capture_selected(
+    fn capture_selected<DB: sql_traits::traits::DatabaseLike>(
         mut query: Query,
         targets: &[String],
         types: Vec<Option<DataType>>,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         use core::hash::{Hash, Hasher};
@@ -1084,11 +1088,11 @@ impl PlPgSqlTranslator {
     }
 
     /// Registers typed storage for a single selected row.
-    fn selected_input_table(
+    fn selected_input_table<DB: sql_traits::traits::DatabaseLike>(
         name: ObjectName,
         types: &[Option<DataType>],
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<ObjectName>, Error> {
         let mut table = crate::impls::ast_builder::blank_create_table(name);
@@ -1122,7 +1126,7 @@ impl PlPgSqlTranslator {
 
     /// What `FOUND` reads after `query` ran for its rows, which is whether it
     /// returned one.
-    fn found_after(query: &Query, schema: &ParserDB) -> BoundValue {
+    fn found_after<DB: sql_traits::traits::DatabaseLike>(query: &Query, schema: &DB) -> BoundValue {
         let probe = Query { order_by: None, ..query.clone() };
         if let SetExpr::Select(select) = probe.body.as_ref()
             && select.from.is_empty()
@@ -1152,11 +1156,11 @@ impl PlPgSqlTranslator {
     /// nothing. In a BEFORE trigger, `RETURN NULL` cancels the write, which
     /// SQLite spells `SELECT RAISE(IGNORE)`, and `RETURN NEW` or `OLD`
     /// proceeds with it unchanged.
-    fn translate_return(
+    fn translate_return<DB: sql_traits::traits::DatabaseLike>(
         value: Option<&Query>,
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         if scope.facts.after() {
@@ -1205,12 +1209,12 @@ impl PlPgSqlTranslator {
     /// a branch assigned reaches the statements after it as a `CASE` over the
     /// branch conditions. A PL/pgSQL helper a condition calls runs before the
     /// condition is tested, when every earlier condition failed.
-    fn translate_if(
+    fn translate_if<DB: sql_traits::traits::DatabaseLike>(
         function: &str,
         conditional: &If,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let mut result = Vec::new();
@@ -1427,11 +1431,11 @@ impl PlPgSqlTranslator {
     ///
     /// Variables are embedded rather than read from a CTE, since the guard
     /// reaches `UPDATE` and `DELETE`, which take no `WITH` in a trigger body.
-    pub(super) fn translate_condition(
+    pub(super) fn translate_condition<DB: sql_traits::traits::DatabaseLike>(
         condition: &Expr,
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Expr, Error> {
         let bindings: Vec<_> = scope.bindings().cloned().collect();
@@ -1462,12 +1466,12 @@ impl PlPgSqlTranslator {
     /// What a variable assigned `value` holds, the whole row when `value` is
     /// `NEW`, `OLD` or a variable holding a row, with the statements running
     /// the helpers `value` calls.
-    pub(super) fn assigned_value(
+    pub(super) fn assigned_value<DB: sql_traits::traits::DatabaseLike>(
         value: Expr,
         assigned: Option<&str>,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<(BoundValue, Vec<Statement>), Error> {
         if let Some(row) = Self::row_value(&value, scope) {
@@ -1487,11 +1491,11 @@ impl PlPgSqlTranslator {
     }
 
     /// Whether an expression depends on a generated assignment.
-    pub(super) fn depends_on_generated(
+    pub(super) fn depends_on_generated<DB: sql_traits::traits::DatabaseLike>(
         value: &Expr,
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<bool, Error> {
         if invokes_volatile(value, schema, options)? {
             return Ok(true);
@@ -1515,12 +1519,12 @@ impl PlPgSqlTranslator {
     }
 
     /// Captures a generated expression under an immutable invocation slot.
-    pub(super) fn capture_value(
+    pub(super) fn capture_value<DB: sql_traits::traits::DatabaseLike>(
         value: Expr,
         data_type: Option<DataType>,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<(Expr, Vec<Statement>), Error> {
         if Self::stored_type(&value, scope).is_some_and(|stored_type| *stored_type == data_type) {
@@ -1571,15 +1575,15 @@ impl PlPgSqlTranslator {
     }
 
     /// Captures generated maintenance assignments before composing later reads.
-    pub(crate) fn translate_maintenance_values(
+    pub(crate) fn translate_maintenance_values<DB: sql_traits::traits::DatabaseLike>(
         trigger: &sqlparser::ast::CreateTrigger,
-        rewrites: &crate::impls::shared_helpers::ColumnRewrites,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        rewrites: &crate::impls::shared_helpers::ColumnRewrites<DB>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<(Vec<sqlparser::ast::Assignment>, Vec<Statement>), Error> {
         use sql_traits::{
-            traits::{ColumnLike, TableLike, TriggerLike},
+            traits::{ColumnLike, DataTypeLike},
             utils::identifier_resolution::stored_ident_name,
         };
 
@@ -1594,24 +1598,30 @@ impl PlPgSqlTranslator {
             traits::schema::Schema,
         };
         let source_schema = body_schema(schema, options);
-        let assignments: Vec<_> = trigger
+        let function = written_trigger_function(trigger, source_schema)?;
+        let written =
+            crate::impls::written_trigger::written_facts(trigger, function, source_schema);
+        let assignments: Vec<_> = written
             .maintenance_assignments(source_schema)?
             .map(|(column, value)| {
-                (column.column_name().to_owned(), column.data_type(source_schema).clone(), value)
+                (
+                    column.column_name().to_owned(),
+                    column.data_type(source_schema).spelled(source_schema).into_owned(),
+                    value,
+                )
             })
             .collect();
         let facts = maintenance_facts(trigger);
-        let undeclared: Vec<_> = trigger
+        let undeclared: Vec<_> = written
             .maintenance_undeclared_fields(source_schema)?
             .map(|field| (field.row().name(), stored_ident_name(field.field()).into_owned()))
             .collect();
-        let function = written_trigger_function(trigger, source_schema)?;
         let name = trigger.exec_body.as_ref().map(|execution| &execution.func_desc.name);
         let block = name.map(|name| source_schema.trigger_function_body(name)).transpose()?;
         let body = function.zip(block.flatten());
         let namespace = body
             .as_ref()
-            .and_then(|(function, block)| folded_namespace(function, block, source_schema));
+            .and_then(|(function, block)| folded_namespace(*function, block, source_schema));
         let normalize = |value| {
             Self::fold_trigger_specials_in(
                 without_undeclared(&unlabelled_value(value, namespace.as_ref()), &undeclared),
@@ -1626,17 +1636,7 @@ impl PlPgSqlTranslator {
             .collect::<Vec<_>>();
         if let Some((function, block)) = body {
             Self::open_body(&block, &mut scope, options)?;
-            let columns = crate::impls::object_name::resolve_translation_table(
-                source_schema,
-                &trigger.table_name,
-            )?
-            .map(|table| {
-                table.columns(source_schema).map(|columns| {
-                    columns.map(|column| column.column_name().to_owned()).collect::<Vec<_>>()
-                })
-            })
-            .transpose()?
-            .unwrap_or_default();
+            let columns = column_names(&trigger.table_name, source_schema)?;
             let mut body = super::maintenance::MaintenanceBody::new(
                 block,
                 signature(function, schema),
@@ -1679,13 +1679,13 @@ impl PlPgSqlTranslator {
     }
 
     /// Captures executed maintenance assignments in source order.
-    fn capture_maintenance_assignments(
+    fn capture_maintenance_assignments<DB: sql_traits::traits::DatabaseLike>(
         body: &mut super::maintenance::MaintenanceBody<'_>,
         normalize: &impl Fn(Expr) -> Result<Expr, Error>,
-        rewrites: &crate::impls::shared_helpers::ColumnRewrites,
+        rewrites: &crate::impls::shared_helpers::ColumnRewrites<DB>,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let mut captures = Vec::new();
@@ -1810,11 +1810,11 @@ impl PlPgSqlTranslator {
     /// Reads each starred trigger row as PostgreSQL does, reads every field of
     /// a record variable `node` reads through the row it holds, then
     /// constant-folds the trigger specials.
-    pub(super) fn prepare<N: WalkMut>(
+    pub(super) fn prepare<N: WalkMut, DB: sql_traits::traits::DatabaseLike>(
         mut node: N,
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<N, Error> {
         // A helper the body calls has no `NEW` or `OLD` of its own.
         if !scope.is_callee()
@@ -1962,9 +1962,9 @@ impl PlPgSqlTranslator {
     /// Rewrites a query statement for a trigger body, which takes no `WITH`,
     /// by moving the CTE inside the `INSERT`'s source or the `DELETE`'s
     /// subquery.
-    fn translate_query_statement(
+    fn translate_query_statement<DB: sql_traits::traits::DatabaseLike>(
         query: &Query,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Vec<Statement>, Error> {
         let Some(with) = &query.with else {
             let transformed_body = Self::transform_query_body(&query.body, options);
@@ -2006,11 +2006,11 @@ impl PlPgSqlTranslator {
 
     /// Translates query statements that only read, guarded by the enclosing
     /// `IF`, with every variable they read embedded.
-    fn finalize_reads(
+    fn finalize_reads<DB: sql_traits::traits::DatabaseLike>(
         statements: Vec<Statement>,
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let bindings: Vec<_> = scope.bindings().cloned().collect();
@@ -2036,11 +2036,11 @@ impl PlPgSqlTranslator {
 
     /// Translates the read `query` with every variable it reads embedded and
     /// no guard of the enclosing `IF`, as the rows a loop runs over.
-    pub(super) fn translate_unguarded_read(
+    pub(super) fn translate_unguarded_read<DB: sql_traits::traits::DatabaseLike>(
         query: &Query,
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Box<Query>, Error> {
         let bindings: Vec<_> = scope.bindings().cloned().collect();
@@ -2062,11 +2062,11 @@ impl PlPgSqlTranslator {
         Ok(translated)
     }
 
-    fn finalize_query_statements(
+    fn finalize_query_statements<DB: sql_traits::traits::DatabaseLike>(
         statements: Vec<Statement>,
         scope: &BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let mut finalized = Vec::new();
@@ -2100,10 +2100,10 @@ impl PlPgSqlTranslator {
     /// body and answers differently for a volatile one, so the copies are
     /// counted and a body that would run a volatile call more often than
     /// PostgreSQL runs it is refused.
-    fn inline_ctes(
+    fn inline_ctes<DB: sql_traits::traits::DatabaseLike>(
         statement: &mut Statement,
         with: &sqlparser::ast::With,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<(), Error> {
         if with.recursive {
             return Err(Error::forward_refusal(
@@ -2187,10 +2187,10 @@ impl PlPgSqlTranslator {
     /// Moves a WITH RECURSIVE CTE inside the INSERT's SELECT source as a
     /// derived subquery.
     #[allow(clippy::too_many_lines)]
-    fn transform_with_insert_to_subquery(
+    fn transform_with_insert_to_subquery<DB: sql_traits::traits::DatabaseLike>(
         with: &sqlparser::ast::With,
         insert: &sqlparser::ast::Insert,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Vec<Statement>, Error> {
         let Some(source) = &insert.source else {
             return Err(Error::forward_refusal(
@@ -2291,10 +2291,10 @@ impl PlPgSqlTranslator {
         Ok(vec![Statement::Insert(new_insert)])
     }
 
-    fn transform_with_delete_to_subquery(
+    fn transform_with_delete_to_subquery<DB: sql_traits::traits::DatabaseLike>(
         with: &sqlparser::ast::With,
         delete: &sqlparser::ast::Delete,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Vec<Statement> {
         let mut new_delete = delete.clone();
 
@@ -2306,17 +2306,17 @@ impl PlPgSqlTranslator {
     }
 
     #[cfg_attr(feature = "std", recursive::recursive)]
-    fn inject_with_into_in_subqueries(
+    fn inject_with_into_in_subqueries<DB: sql_traits::traits::DatabaseLike>(
         expr: &mut Expr,
         with: &sqlparser::ast::With,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) {
         use crate::impls::expr_helpers::mutate_expr_children;
 
-        fn maybe_inject_with(
+        fn maybe_inject_with<DB: sql_traits::traits::DatabaseLike>(
             subquery: &mut Query,
             with: &sqlparser::ast::With,
-            options: &crate::options::TranslationContext<'_>,
+            options: &crate::options::TranslationContext<'_, DB>,
         ) {
             let cte_names: Vec<String> =
                 with.cte_tables.iter().map(|cte| cte.alias.name.value.clone()).collect();
@@ -2401,9 +2401,9 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn transform_query_body(
+    fn transform_query_body<DB: sql_traits::traits::DatabaseLike>(
         body: &SetExpr,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> SetExpr {
         match body {
             SetExpr::Insert(Statement::Insert(insert)) => {
@@ -2424,9 +2424,9 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn transform_query_expressions(
+    fn transform_query_expressions<DB: sql_traits::traits::DatabaseLike>(
         query: &mut Query,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) {
         *query.body = Self::transform_query_body(&query.body, options);
         if let Some(with) = &mut query.with {
@@ -2467,13 +2467,16 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn transform_cte_query(query: &mut Query, options: &crate::options::TranslationContext<'_>) {
+    fn transform_cte_query<DB: sql_traits::traits::DatabaseLike>(
+        query: &mut Query,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) {
         Self::transform_query_expressions(query, options);
     }
 
-    fn transform_insert_for_sqlite(
+    fn transform_insert_for_sqlite<DB: sql_traits::traits::DatabaseLike>(
         insert: &sqlparser::ast::Insert,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> sqlparser::ast::Insert {
         let mut new_insert = insert.clone();
 
@@ -2485,9 +2488,9 @@ impl PlPgSqlTranslator {
         new_insert
     }
 
-    fn transform_delete_for_sqlite(
+    fn transform_delete_for_sqlite<DB: sql_traits::traits::DatabaseLike>(
         delete: &sqlparser::ast::Delete,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> sqlparser::ast::Delete {
         let mut new_delete = delete.clone();
 
@@ -2505,9 +2508,9 @@ impl PlPgSqlTranslator {
     }
 
     #[cfg_attr(feature = "std", recursive::recursive)]
-    fn transform_set_expr(
+    fn transform_set_expr<DB: sql_traits::traits::DatabaseLike>(
         set_expr: &mut SetExpr,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) {
         match set_expr {
             SetExpr::Select(select) => {
@@ -2549,9 +2552,9 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn transform_table_with_joins(
+    fn transform_table_with_joins<DB: sql_traits::traits::DatabaseLike>(
         table_with_joins: &mut TableWithJoins,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) {
         Self::transform_table_factor(&mut table_with_joins.relation, options);
 
@@ -2565,9 +2568,9 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn transform_table_factor(
+    fn transform_table_factor<DB: sql_traits::traits::DatabaseLike>(
         factor: &mut TableFactor,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) {
         match factor {
             TableFactor::Derived { subquery, .. } => {
@@ -2580,9 +2583,9 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn transform_selection(
+    fn transform_selection<DB: sql_traits::traits::DatabaseLike>(
         selection: &mut Option<Expr>,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) {
         if let Some(expr) = selection {
             Self::transform_expr(expr, options);
@@ -2591,7 +2594,10 @@ impl PlPgSqlTranslator {
 
     #[allow(clippy::too_many_lines)]
     #[cfg_attr(feature = "std", recursive::recursive)]
-    fn transform_expr(expr: &mut Expr, options: &crate::options::TranslationContext<'_>) {
+    fn transform_expr<DB: sql_traits::traits::DatabaseLike>(
+        expr: &mut Expr,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) {
         use crate::impls::expr_helpers::mutate_expr_children;
 
         match expr {
@@ -2636,12 +2642,12 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn transform_function_parts(
+    fn transform_function_parts<DB: sql_traits::traits::DatabaseLike>(
         func: &mut sqlparser::ast::Function,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) {
         let transform_func_args =
-            |args: &mut FunctionArguments, opts: &crate::options::TranslationContext<'_>| {
+            |args: &mut FunctionArguments, opts: &crate::options::TranslationContext<'_, DB>| {
                 if let FunctionArguments::List(list) = args {
                     for arg in &mut list.args {
                         match arg {
@@ -2673,16 +2679,19 @@ impl PlPgSqlTranslator {
         }
     }
 
-    fn transform_subquery(subquery: &mut Query, options: &crate::options::TranslationContext<'_>) {
+    fn transform_subquery<DB: sql_traits::traits::DatabaseLike>(
+        subquery: &mut Query,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) {
         Self::transform_query_expressions(subquery, options);
     }
 
     /// Translates an `INSERT`, each variable it reads carried by a CTE.
-    fn translate_insert_statement(
+    fn translate_insert_statement<DB: sql_traits::traits::DatabaseLike>(
         insert: &sqlparser::ast::Insert,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         if matches!(insert.table, sqlparser::ast::TableObject::TableFunction(_)) {
@@ -2804,11 +2813,11 @@ impl PlPgSqlTranslator {
 
     /// The SQLite value of each readable binding, in dependency order, with a
     /// scope that reads them back in `form`.
-    fn bound_values(
+    fn bound_values<DB: sql_traits::traits::DatabaseLike>(
         bindings: &[Binding],
         form: ReferenceForm,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> (Vec<(String, Expr)>, VariableScope) {
         let ordered = Self::order_bindings_by_dependency(bindings);
@@ -2879,15 +2888,17 @@ impl PlPgSqlTranslator {
     ///
     /// Refuses a literal finer than the declared scale, as a column of that
     /// type refuses it.
-    fn held_as_declared(
+    fn held_as_declared<DB: sql_traits::traits::DatabaseLike>(
         value: Expr,
         declaration: Option<&sqlparser::ast::ColumnDef>,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Expr, Error> {
         let Some(declaration) = declaration else { return Ok(value) };
-        if let Some(scale) = minor_unit_scale(&declaration.data_type, schema)
-            && let Some(scaled) = scale_decimal_literal(&value, scale)?
+        if let Some(scale) = minor_unit_scale(
+            crate::impls::type_kind::written_type(&declaration.data_type, schema).as_ref(),
+            schema,
+        ) && let Some(scaled) = scale_decimal_literal(&value, scale)?
         {
             return Ok(scaled);
         }
@@ -2896,20 +2907,22 @@ impl PlPgSqlTranslator {
 
     /// `value` cast to `data_type` where its own type or `NUMERIC` scale is
     /// known and differs, and as written otherwise.
-    pub(super) fn converted_to(
+    pub(super) fn converted_to<DB: sql_traits::traits::DatabaseLike>(
         value: Expr,
         data_type: &DataType,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Expr {
         let declared = normalize_sqlparser_type(data_type);
         let off_type = matches!(
             type_name(&value, schema, options),
             Ok(Some(found)) if !found.eq_ignore_ascii_case(&declared)
         );
-        let off_scale = minor_unit_scale(data_type, schema).is_some_and(|scale| {
-            scale_of(&value, schema, options).is_some_and(|held| held != scale)
-        });
+        let off_scale = minor_unit_scale(
+            crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+            schema,
+        )
+        .is_some_and(|scale| scale_of(&value, schema, options).is_some_and(|held| held != scale));
         if off_type || off_scale {
             Expr::Cast {
                 kind: CastKind::Cast,
@@ -3014,10 +3027,10 @@ fn partial_row(name: &str) -> String {
 ///
 /// Refuses a `%TYPE` naming no table column or earlier variable, as
 /// PostgreSQL does, and propagates a failure to look the table up.
-fn declared_data_type(
+fn declared_data_type<DB: sql_traits::traits::DatabaseLike>(
     declared: &DeclaredType,
     scope: &BodyScope,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Option<DataType>, Error> {
     let (of, array) = match declared {
         DeclaredType::Data(data_type) => return Ok(Some(data_type.clone())),
@@ -3047,7 +3060,10 @@ fn declared_data_type(
         let column = table
             .column(&column.value, schema, crate::impls::object_name::COLUMN_LOOKUP_CASE)?
             .ok_or_else(unresolved)?;
-        Some(column.data_type(schema).clone())
+        Some(
+            sql_traits::traits::DataTypeLike::spelled(column.data_type(schema), schema)
+                .into_owned(),
+        )
     };
     Ok(element.map(|element| {
         if array {
@@ -3153,9 +3169,9 @@ fn reserve_variables<N: WalkMut>(node: &mut N, bindings: &[Binding]) {
 /// The variables a translation of a node [`reserve_variables`] renamed reads,
 /// each binding under its written and its reserved name, with the
 /// declaration `options` holds for it.
-fn reserved_variables(
+fn reserved_variables<DB: sql_traits::traits::DatabaseLike>(
     bindings: &[Binding],
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Vec<BoundVariable> {
     bindings
         .iter()
@@ -3319,7 +3335,10 @@ const SET_RETURNING_BUILTINS: &[&str] = &[
 ];
 
 /// Whether `projection` calls a function that answers a set of rows.
-fn returns_set(projection: &[SelectItem], schema: &ParserDB) -> bool {
+fn returns_set<DB: sql_traits::traits::DatabaseLike>(
+    projection: &[SelectItem],
+    schema: &DB,
+) -> bool {
     let declared_set = |name: &str| {
         schema
             .functions()
@@ -3341,7 +3360,10 @@ fn returns_set(projection: &[SelectItem], schema: &ParserDB) -> bool {
 
 /// The first function `query` calls that the schema declares, whose effects a
 /// second run would repeat.
-fn schema_function_call(query: &Query, schema: &ParserDB) -> Option<String> {
+fn schema_function_call<DB: sql_traits::traits::DatabaseLike>(
+    query: &Query,
+    schema: &DB,
+) -> Option<String> {
     let mut found = None;
     let _: ControlFlow<()> = walk_expressions(query, |expr| {
         if let Expr::Function(function) = expr
@@ -3357,10 +3379,10 @@ fn schema_function_call(query: &Query, schema: &ParserDB) -> Option<String> {
 }
 
 /// Whether an expression calls a volatile function.
-fn invokes_volatile<Node: Walk>(
+fn invokes_volatile<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &Node,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     match walk_expressions(node, |inner| {
         let Expr::Function(function) = inner else {
@@ -3515,7 +3537,9 @@ struct VolatileCalls<'a> {
 }
 
 impl<'a> VolatileCalls<'a> {
-    fn new(options: &'a crate::options::TranslationContext<'_>) -> Self {
+    fn new<DB: sql_traits::traits::DatabaseLike>(
+        options: &'a crate::options::TranslationContext<'_, DB>,
+    ) -> Self {
         Self { uuid: options.get_uuid_function_name() }
     }
 
@@ -3558,7 +3582,10 @@ impl Visitor for VolatileCounter<'_> {
 /// reader or `RAISE` itself fails, an operator such as `->` that parses JSON,
 /// and a table-valued function in a `FROM` clause. The one call that cannot
 /// is a generator given no input: `random()` and the UUID functions.
-fn may_raise<N: Walk>(node: &N, options: &crate::options::TranslationContext<'_>) -> bool {
+fn may_raise<N: Walk, DB: sql_traits::traits::DatabaseLike>(
+    node: &N,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> bool {
     let generators = [
         Some("random"),
         Some(options.get_uuid_function_name()),
@@ -3642,6 +3669,24 @@ impl Visitor for RaisingSearch<'_> {
             _ => ControlFlow::Break(()),
         }
     }
+}
+
+/// The names of the columns of the table `table` names, none when it names
+/// no table.
+fn column_names<DB: sql_traits::traits::DatabaseLike>(
+    table: &ObjectName,
+    schema: &DB,
+) -> Result<Vec<String>, Error> {
+    use sql_traits::traits::{ColumnLike, TableLike};
+
+    Ok(crate::impls::object_name::resolve_translation_table(schema, table)?
+        .map(|table| {
+            table.columns(schema).map(|columns| {
+                columns.map(|column| column.column_name().to_owned()).collect::<Vec<_>>()
+            })
+        })
+        .transpose()?
+        .unwrap_or_default())
 }
 
 #[cfg(all(test, feature = "std"))]

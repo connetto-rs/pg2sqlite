@@ -30,7 +30,9 @@ impl TemporalLiteralKind {
 
 /// The temporal literal kind of a type of `kind`.
 #[must_use]
-pub(crate) fn temporal_literal_kind(kind: &TypeKind<'_>) -> Option<TemporalLiteralKind> {
+pub(crate) fn temporal_literal_kind<DB: sql_traits::traits::DatabaseLike>(
+    kind: &TypeKind<'_, DB>,
+) -> Option<TemporalLiteralKind> {
     let typmod = |precision: Option<u64>| precision.and_then(|precision| precision.try_into().ok());
     match *kind {
         TypeKind::Date => Some(TemporalLiteralKind::Date),

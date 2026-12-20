@@ -2,10 +2,7 @@
 //! out under
 //! [`with_seed_rows_omitted`](crate::options::Pg2SqliteOptions::with_seed_rows_omitted).
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{TableLike, ViewLike},
-};
+use sql_traits::traits::{TableLike, ViewLike};
 use sqlparser::ast::{CopySource, ObjectName, Query, SetExpr, Statement, TableFactor, TableObject};
 
 #[cfg(not(feature = "std"))]
@@ -28,10 +25,10 @@ use crate::{
 ///
 /// Refuses a schema qualifier `written` does not declare, and propagates a
 /// lookup failure.
-pub(crate) fn left_to_server(
+pub(crate) fn left_to_server<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    written: &ParserDB,
-    options: &TranslationContext<'_>,
+    written: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Vec<TranslationWarning>>, Error> {
     if !options.is_seed_rows_omitted() {
         return Ok(None);
@@ -73,7 +70,10 @@ pub(crate) fn left_to_server(
 }
 
 /// Whether `name` resolves in `written` to a `TEMP` table or view.
-fn is_temporary(name: &ObjectName, written: &ParserDB) -> Result<bool, Error> {
+fn is_temporary<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    written: &DB,
+) -> Result<bool, Error> {
     match resolve_translation_table(written, name)? {
         Some(table) => Ok(table.is_temporary()),
         None => {

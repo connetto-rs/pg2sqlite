@@ -122,10 +122,10 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
     type SQLiteEntry = CreateTable;
 
     #[allow(clippy::too_many_lines)]
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         // A constraint check, a computed column and a default all name this

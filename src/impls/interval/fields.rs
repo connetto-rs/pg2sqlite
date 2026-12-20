@@ -11,7 +11,7 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, utils::walk::walk_mut};
+use sql_traits::utils::walk::walk_mut;
 use sql_values::postgres::{IntervalTypmod, PgInterval};
 use sqlparser::{
     ast::{BinaryOperator, Expr, Ident, UnaryOperator, Value, ValueWithSpan, VisitorMut},
@@ -59,13 +59,13 @@ enum FieldRow {
 
 /// The non-NULL field side of `side`, or the refusal it answers beside
 /// `other` under the `operator` it runs.
-fn field_row(
+fn field_row<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
     operator: &str,
     other: &Expr,
     side_is_left: bool,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<FieldRow>, Error> {
     match keys::interval_side(side, schema, options)? {
@@ -91,13 +91,13 @@ fn field_row(
 /// cannot type answers. A date, time or timestamp beside an interval is
 /// shifted before a side reaches here, except the `time` an interval
 /// subtracts, which PostgreSQL casts to an interval.
-fn refusal_for_other_side(
+fn refusal_for_other_side<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
     operator: &str,
     other: &Expr,
     is_left: bool,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Error {
     let (left, right) = if is_left { (side, other) } else { (other, side) };
     let Some(type_name) = type_name(side, schema, options).ok().flatten() else {
@@ -120,10 +120,10 @@ fn refusal_for_other_side(
 /// # Errors
 ///
 /// Propagates the refusal a cast to `interval` over a non-literal answers.
-pub(crate) fn is_interval_literal(
+pub(crate) fn is_interval_literal<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     Ok(matches!(
         keys::interval_side(expr, schema, options)?,
@@ -133,12 +133,12 @@ pub(crate) fn is_interval_literal(
 
 /// The refusal a side the statement cannot type answers: PostgreSQL decides
 /// the operator from that type, and the translation cannot.
-fn untyped_side_refusal(
+fn untyped_side_refusal<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
     operator: &str,
     other: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Error {
     Error::forward_refusal(format!(
         "{} {operator} {} cannot be translated: PostgreSQL picks the operator from the type of \
@@ -243,10 +243,10 @@ fn null_literal() -> Expr {
 /// Propagates the refusal a side its negation has no form for answers, the
 /// refusal a literal fails to decode, the refusal a negation over its field
 /// limits answers, and the refusal a position without subqueries answers.
-pub(crate) fn negated(
+pub(crate) fn negated<DB: sql_traits::traits::DatabaseLike>(
     operand: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let Some(row) = field_row(operand, "-", operand, true, schema, options, emit)? else {
@@ -287,12 +287,12 @@ const SHIFT_BODY: &str = "pg2sqlite_shift_body";
 /// at run time builds the same modifiers, `'±M months'`, `'floor'`,
 /// `'±D days'` and the seconds, from its fields, in a subquery that reads the
 /// target once and the interval once.
-fn shifted_target(
+fn shifted_target<DB: sql_traits::traits::DatabaseLike>(
     op: &BinaryOperator,
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     let negate = matches!(op, BinaryOperator::Minus);
@@ -452,12 +452,12 @@ fn field_shift_body(kind: TemporalKind, calendar: ZonedCalendar<'_>, negate: boo
 /// Propagates the refusal a side the arithmetic has no form for answers, the
 /// refusal a literal fails to decode, the refusal an answer over its field
 /// limits answers, and the refusal a position without subqueries answers.
-pub(crate) fn binary(
+pub(crate) fn binary<DB: sql_traits::traits::DatabaseLike>(
     op: &BinaryOperator,
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     if let Some(shifted) = shifted_target(op, left, right, schema, options, emit)? {
@@ -550,13 +550,13 @@ impl Factor {
 /// `float8`. A `numeric(p,s)` column holds minor units, so its value is the
 /// stored integer over `10^s`, one correctly rounded division as
 /// PostgreSQL's conversion is.
-fn factor(
+fn factor<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
     interval: &Expr,
     operator: &str,
     factor_is_left: bool,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Factor>, Error> {
     let inner = match side {
@@ -625,12 +625,12 @@ fn factor(
 /// The refusal a factor without an exact translation answers: PostgreSQL's
 /// own error for a type it has no operator for, otherwise a refusal naming
 /// the factors the translation reads exactly.
-fn unsupported_factor(
+fn unsupported_factor<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     operator: &str,
     right: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Error {
     let factor = if is_interval_typed(left, schema, options) { right } else { left };
     let numeric = type_name(factor, schema, options).ok().flatten().is_none()
@@ -649,7 +649,11 @@ fn unsupported_factor(
 
 /// Whether `expr` settles on a number type, one PostgreSQL converts to the
 /// `float8` factor of an interval.
-fn is_numeric_type(expr: &Expr, schema: &ParserDB, options: &TranslationContext<'_>) -> bool {
+fn is_numeric_type<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     type_name(expr, schema, options).ok().flatten().is_some_and(|name| {
         let lowered = name.to_ascii_lowercase();
         ["int", "smallint", "bigint", "numeric", "decimal", "real", "double", "float"]
@@ -667,12 +671,12 @@ fn is_numeric_type(expr: &Expr, schema: &ParserDB, options: &TranslationContext<
 /// a factor divided by an interval, and propagates the refusal a side the
 /// arithmetic has no form for answers, the refusal a literal answers, and
 /// the refusal a position without subqueries answers.
-pub(crate) fn scaled_binary(
+pub(crate) fn scaled_binary<DB: sql_traits::traits::DatabaseLike>(
     op: &BinaryOperator,
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let divide = matches!(op, BinaryOperator::Divide);
@@ -740,11 +744,11 @@ pub(crate) enum Aggregate {
 ///
 /// Answers the refusal a position without subqueries answers, and the
 /// refusal a non-replayable operand answers.
-pub(crate) fn aggregate(
+pub(crate) fn aggregate<DB: sql_traits::traits::DatabaseLike>(
     kind: Aggregate,
     arg: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     if !options.allows_subqueries() {

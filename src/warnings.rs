@@ -24,11 +24,8 @@
 //! Do not add a fourth mechanism. There are three outcomes, plus that closed
 //! list.
 
-use sql_traits::{
-    structs::{IdentifierCase, ParserDB},
-    traits::DatabaseLike,
-};
-use sqlparser::ast::{CreateIndex, CreatePolicy, Statement};
+use sql_traits::structs::IdentifierCase;
+use sqlparser::ast::{CreateIndex, Statement};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -258,7 +255,10 @@ impl DeclaredObject {
     /// The object `statement` declares or alters, or the table or view it
     /// writes as `schema` resolves the name, `schema` being the one the
     /// statement was written against. `None` for a statement that names none.
-    pub(crate) fn of_statement(statement: &Statement, schema: &ParserDB) -> Option<Self> {
+    pub(crate) fn of_statement<DB: sql_traits::traits::DatabaseLike>(
+        statement: &Statement,
+        schema: &DB,
+    ) -> Option<Self> {
         match statement {
             Statement::CreateTable(create_table) => {
                 Some(Self::Table { name: last_ident_value_or_display(&create_table.name) })
@@ -287,7 +287,10 @@ impl DeclaredObject {
 
     /// The table or view `statement` writes, a name `schema` holds no view
     /// under counting as a table.
-    fn written(statement: &Statement, schema: &ParserDB) -> Option<Self> {
+    fn written<DB: sql_traits::traits::DatabaseLike>(
+        statement: &Statement,
+        schema: &DB,
+    ) -> Option<Self> {
         let target = primary_write_target(statement)?;
         let name = last_ident_value_or_display(target);
         let view = lookup_target(target).is_some_and(|target| {
@@ -299,10 +302,10 @@ impl DeclaredObject {
     }
 
     /// `policy`, by its table and name.
-    pub(crate) fn of_policy(policy: &CreatePolicy) -> Self {
+    pub(crate) fn of_policy(policy: &impl sql_traits::traits::PolicyLike) -> Self {
         Self::Policy {
-            table: last_ident_value_or_display(&policy.table_name),
-            name: policy.name.value.clone(),
+            table: policy.target_table_name().name().to_owned(),
+            name: policy.name().to_owned(),
         }
     }
 }

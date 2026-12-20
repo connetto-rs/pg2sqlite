@@ -17,8 +17,8 @@ use core::ops::ControlFlow;
 use pg2sqlite_runtime::write_guard::{WriteCommand, permission_denied};
 use sql_traits::{
     structs::{
-        ColumnBinding, ColumnScope, ExpressionContext, ExpressionScope, IdentifierCase, ParserDB,
-        QueryOutput, TargetName, View, WrittenRelation,
+        ColumnBinding, ColumnScope, ExpressionContext, ExpressionScope, IdentifierCase,
+        QueryOutput, TargetName, WrittenRelation,
     },
     traits::{ColumnLike, DatabaseLike, TableLike, ViewLike},
     utils::walk::{Walk, WalkMut, walk, walk_mut},
@@ -46,8 +46,8 @@ use crate::{
     options::TranslationContext,
 };
 
-type Role = <ParserDB as DatabaseLike>::Role;
-type Table = <ParserDB as DatabaseLike>::Table;
+type Role<DB> = <DB as DatabaseLike>::Role;
+type Table<DB> = <DB as DatabaseLike>::Table;
 
 /// What a view stands for over the relation it reads, one level down.
 struct Landing<'view> {
@@ -75,10 +75,10 @@ struct Landing<'view> {
 /// that the view does not have, which PostgreSQL refuses for every row, a
 /// write the trigger cannot take into a view with a check option, and
 /// returns the lookup errors resolving the view runs into.
-pub(crate) fn land_insert(
+pub(crate) fn land_insert<DB: sql_traits::traits::DatabaseLike>(
     insert: &Insert,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Insert>, Error> {
     let TableObject::TableName(name) = &insert.table else { return Ok(None) };
     let Some((view, landing)) = landing(name, Event::Insert, schema, options)? else {
@@ -172,10 +172,10 @@ pub(crate) fn land_insert(
 /// the view does not have, a write the trigger cannot take through a view
 /// with a check option, and returns the lookup errors resolving the view
 /// runs into.
-pub(crate) fn land_update(
+pub(crate) fn land_update<DB: sql_traits::traits::DatabaseLike>(
     update: &Update,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Update>, Error> {
     if !update.table.joins.is_empty() {
         return Ok(None);
@@ -233,10 +233,10 @@ pub(crate) fn land_update(
 /// # Errors
 ///
 /// Returns the lookup errors resolving the view runs into.
-pub(crate) fn land_delete(
+pub(crate) fn land_delete<DB: sql_traits::traits::DatabaseLike>(
     delete: &Delete,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Delete>, Error> {
     let (FromTable::WithFromKeyword(targets) | FromTable::WithoutKeyword(targets)) = &delete.from;
     let [target] = targets.as_slice() else { return Ok(None) };
@@ -281,12 +281,12 @@ pub(crate) fn land_delete(
 
 /// The view `name` resolves to and what it stands for, when PostgreSQL
 /// rewrites a write of `event` on it.
-fn landing<'s>(
+fn landing<'s, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     event: Event,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Option<(&'s View, Landing<'s>)>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<(&'s DB::View, Landing<'s>)>, Error> {
     let Some(view) = resolve_view(name, schema)? else { return Ok(None) };
     let Some(base) = rewritten_base(view, event, schema, options)? else { return Ok(None) };
     let definition = view.definition();
@@ -342,20 +342,20 @@ impl<C: Copy> Needs<C> {
 
 /// One relation PostgreSQL checks a role's privileges on before a write
 /// through a view reads a row.
-enum Checked<'s> {
-    View(&'s View, Needs<usize>),
-    Table(&'s Table, Needs<&'s str>),
+enum Checked<'s, DB: sql_traits::traits::DatabaseLike> {
+    View(&'s DB::View, Needs<usize>),
+    Table(&'s Table<DB>, Needs<&'s str>),
 }
 
-impl Checked<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> Checked<'_, DB> {
     /// PostgreSQL's `42501` message when `role` lacks what the write needs,
     /// `acting` being the acting role.
     fn refusal(
         &self,
-        role: &Role,
-        acting: &Role,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        role: &Role<DB>,
+        acting: &Role<DB>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Option<String>, Error> {
         Ok(match self {
             Self::View(view, needs) => {
@@ -370,9 +370,9 @@ impl Checked<'_> {
             }
             Self::Table(table, needs) => {
                 let held = if core::ptr::eq(role, acting) {
-                    RoleTable::acting(table, schema, options)?
+                    RoleTable::acting(*table, schema, options)?
                 } else {
-                    RoleTable::kept(table, role, schema, options)?
+                    RoleTable::kept(*table, role, schema, options)?
                 };
                 (!needs.held_by(
                     |column| held.inserts(column),
@@ -393,10 +393,10 @@ impl Checked<'_> {
 /// # Errors
 ///
 /// Returns the lookup errors resolving the views runs into.
-pub(crate) fn unheld_view_privilege(
+pub(crate) fn unheld_view_privilege<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
     let Some((name, event)) = written_name(statement) else { return Ok(None) };
     let Some(view) = resolve_view(name, schema)? else { return Ok(None) };
@@ -414,10 +414,10 @@ pub(crate) fn unheld_view_privilege(
 /// # Errors
 ///
 /// Returns the lookup errors resolving the views runs into.
-pub(crate) fn view_write_refusals(
-    view: &View,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn view_write_refusals<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<(WriteCommand, Option<String>, String)>, Error> {
     let none =
         || Needs { insert: Vec::new(), insert_any: false, update: Vec::new(), delete: false };
@@ -452,12 +452,12 @@ pub(crate) fn view_write_refusals(
 /// # Errors
 ///
 /// Returns the lookup errors resolving the views runs into.
-fn view_refusal(
-    view: &View,
+fn view_refusal<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     event: Event,
     needs: Needs<usize>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
     let Some(acting) = session_variable::acting_role(schema, options)? else { return Ok(None) };
     if super::view_table::writes_past_replica(view, schema, options)? {
@@ -516,7 +516,7 @@ fn view_refusal(
         }
     }
     for (role, relation) in &checked {
-        if let Some(refusal) = relation.refusal(role, acting, schema, options)? {
+        if let Some(refusal) = relation.refusal(*role, acting, schema, options)? {
             return Ok(Some(refusal));
         }
     }
@@ -608,12 +608,12 @@ fn stored_name(ident: &Ident) -> String {
 /// # Errors
 ///
 /// Returns the lookup errors resolving the view's definition runs into.
-pub(super) fn rewritten_base<'s>(
-    view: &'s View,
+pub(super) fn rewritten_base<'s, DB: sql_traits::traits::DatabaseLike>(
+    view: &'s DB::View,
     event: Event,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Option<WrittenRelation<'s, ParserDB>>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<WrittenRelation<'s, DB>>, Error> {
     if instead_of_takes(view, event, schema, options) {
         return Ok(None);
     }
@@ -622,11 +622,11 @@ pub(super) fn rewritten_base<'s>(
 
 /// Whether an `INSTEAD OF` trigger takes a write of `event` on `view`, the
 /// translated script's or the schema's it is translated against.
-pub(super) fn instead_of_takes(
-    view: &View,
+pub(super) fn instead_of_takes<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     event: Event,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> bool {
     let stored = view.stored_view_name();
     options.instead_of_trigger_takes(&stored, |fired| Event::of(fired) == event)
@@ -653,9 +653,9 @@ fn single_select(definition: &Query) -> Option<&Select> {
 /// # Errors
 ///
 /// Returns the lookup errors reading an inner view's definition runs into.
-pub(super) fn written_relation(
-    base: &WrittenRelation<'_, ParserDB>,
-    schema: &ParserDB,
+pub(super) fn written_relation<DB: sql_traits::traits::DatabaseLike>(
+    base: &WrittenRelation<'_, DB>,
+    schema: &DB,
 ) -> Result<(ObjectName, Vec<Option<Ident>>), Error> {
     Ok(match base {
         WrittenRelation::Table { table, columns, .. }
@@ -677,7 +677,7 @@ pub(super) fn written_relation(
             )
         }
         WrittenRelation::View { view: inner, columns, .. } => {
-            let names = output_names(inner, schema)?;
+            let names = output_names(*inner, schema)?;
             (
                 ObjectName::from(vec![stored_ident(&inner.stored_view_name())]),
                 columns
@@ -748,12 +748,12 @@ impl Landing<'_> {
 /// trigger, which alone applies a check option, an owner's rights and the
 /// caller's grant on a view on the way. A `plain` write the trigger takes
 /// stays on the view, and any other is refused.
-fn needs_trigger(
-    view: &View,
+fn needs_trigger<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     event: Event,
     plain: bool,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     let Some((reason, current)) =
         super::view_triggers::trigger_reason(view, Some(event), schema, options)?
@@ -774,10 +774,10 @@ fn needs_trigger(
 
 /// The view a statement's target `name` resolves to, a table of that name
 /// taking precedence as PostgreSQL's search path does.
-pub(crate) fn resolve_view<'s>(
+pub(crate) fn resolve_view<'s, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    schema: &'s ParserDB,
-) -> Result<Option<&'s View>, Error> {
+    schema: &'s DB,
+) -> Result<Option<&'s DB::View>, Error> {
     if crate::impls::object_name::resolve_translation_table(schema, name)?.is_some() {
         return Ok(None);
     }
@@ -799,7 +799,11 @@ struct ViewRow {
 }
 
 /// The view's expressions over the written relation named `qualifier`.
-fn outputs(landing: &Landing<'_>, schema: &ParserDB, qualifier: &Ident) -> Result<ViewRow, Error> {
+fn outputs<DB: sql_traits::traits::DatabaseLike>(
+    landing: &Landing<'_>,
+    schema: &DB,
+    qualifier: &Ident,
+) -> Result<ViewRow, Error> {
     let Landing { definition, select, base, base_columns, .. } = landing;
     let context = ExpressionContext::new(definition, schema, IdentifierCase::AsWritten)?;
     let over = |expression: &Expr| -> Result<Expr, Error> {
@@ -831,16 +835,16 @@ fn outputs(landing: &Landing<'_>, schema: &ParserDB, qualifier: &Ident) -> Resul
 }
 
 /// The written relation's columns in declaration order.
-fn relation_columns(
-    base: &WrittenRelation<'_, ParserDB>,
-    schema: &ParserDB,
+fn relation_columns<DB: sql_traits::traits::DatabaseLike>(
+    base: &WrittenRelation<'_, DB>,
+    schema: &DB,
 ) -> Result<Vec<Ident>, Error> {
     Ok(match base {
         WrittenRelation::Table { table, .. } | WrittenRelation::ForeignTable { table, .. } => {
             table.columns(schema)?.map(declared_column_ident).collect()
         }
         WrittenRelation::View { view: inner, .. } => {
-            output_names(inner, schema)?
+            output_names(*inner, schema)?
                 .into_iter()
                 .map(|name| stored_ident(name.as_deref().unwrap_or_default()))
                 .collect()
@@ -862,8 +866,8 @@ struct Rows<'l> {
 
 impl<'l> Rows<'l> {
     /// The view's rows over the written relation and its condition.
-    fn of(
-        schema: &ParserDB,
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        schema: &DB,
         landing: &'l Landing<'_>,
         exposed: Ident,
         qualifier: &Ident,
@@ -884,10 +888,10 @@ impl<'l> Rows<'l> {
     /// statement gives the row, the view output it reads. A reference already
     /// reading that output on the written relation keeps the text it was
     /// written with.
-    fn replacements(
+    fn replacements<DB: sql_traits::traits::DatabaseLike>(
         &self,
         statement: &Statement,
-        context: &ExpressionContext<'_, '_, ParserDB>,
+        context: &ExpressionContext<'_, '_, DB>,
         target: Option<usize>,
     ) -> Result<Vec<(usize, Expr)>, Error> {
         decide(statement, |expression| {
@@ -1087,7 +1091,10 @@ fn replace<N: WalkMut + ?Sized>(node: &mut N, replacements: Vec<(usize, Expr)>) 
 /// # Errors
 ///
 /// Returns the lookup errors reading the definition runs into.
-pub(crate) fn output_names(view: &View, schema: &ParserDB) -> Result<Vec<Option<String>>, Error> {
+pub(crate) fn output_names<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+) -> Result<Vec<Option<String>>, Error> {
     let definition = view.definition();
     let graph = ColumnScope::from_query(definition, schema, IdentifierCase::AsWritten)?;
     let mut declared = view.declared_column_names().iter();

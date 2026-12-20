@@ -1,13 +1,9 @@
 //! Submodule providing a trait to reverse translate between a `SQLite` entry
 //! and a `PostgreSQL` entry.
 
-use super::Schema;
-
 /// Trait for reverse translating SQLite DML statements to PostgreSQL,
 /// the inverse of [`crate::traits::Translator`].
 pub trait ReverseTranslator {
-    /// Schema type for the translation.
-    type Schema: Schema;
     /// Produced PostgreSQL entry type.
     type PostgresEntry;
 
@@ -20,9 +16,9 @@ pub trait ReverseTranslator {
     /// # Errors
     ///
     /// Returns an error if the reverse translation fails.
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, crate::errors::Error>;
 }

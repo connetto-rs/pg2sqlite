@@ -5,7 +5,7 @@ use alloc::{borrow::Cow, collections::BTreeSet};
 use sql_traits::{
     structs::{
         ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope, Deployment,
-        IdentifierCase, ParserDB,
+        IdentifierCase,
     },
     traits::{DatabaseLike, TriggerLike},
 };
@@ -29,8 +29,6 @@ use crate::{
     },
     warnings::DeclaredObject,
 };
-
-type Role = <ParserDB as DatabaseLike>::Role;
 
 /// Tables whose storage lives in a database attached to the replica's
 /// connection, set with [`Pg2SqliteOptions::with_attached_tables`].
@@ -338,18 +336,26 @@ pub(crate) enum LeftOut {
     Unfired,
 }
 
-#[derive(Clone, Copy)]
-enum TranslationScope<'a> {
+enum TranslationScope<'a, DB: sql_traits::traits::DatabaseLike> {
     Query {
-        scope: &'a ColumnScope<'a, 'a, ParserDB>,
+        scope: &'a ColumnScope<'a, 'a, DB>,
         pseudo_row: bool,
         original_query: Option<&'a sqlparser::ast::Query>,
         /// The set-returning JSON functions among the query's relations, whose
         /// alias a bare name may read as a whole row.
         whole_rows: &'a [WholeRow<'a>],
     },
-    Definition(ColumnDefinitionScope<'a, 'a, 'a, ParserDB>),
+    Definition(ColumnDefinitionScope<'a, 'a, 'a, DB>),
 }
+
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for TranslationScope<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for TranslationScope<'_, DB> {}
 
 /// A PL/pgSQL variable bound in the body being translated, with the
 /// declaration a reference to it reads its type from.
@@ -389,7 +395,7 @@ impl BoundVariable {
 /// reads through it unchanged. Both directions carry it, because both resolve a
 /// column reference against the relations in scope before reading a declared
 /// type.
-pub struct TranslationContext<'a> {
+pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     options: Cow<'a, Pg2SqliteOptions>,
     catalogs: Cow<'a, PrewalkCatalogs>,
     /// The relations whose columns a reference in this context can name. A
@@ -397,13 +403,13 @@ pub struct TranslationContext<'a> {
     /// it belongs to, so a type-dependent rewrite reads the column it actually
     /// names rather than any column of that name in the schema. `None` means
     /// nothing is in scope, which refuses rather than guessing.
-    scope: Option<TranslationScope<'a>>,
+    scope: Option<TranslationScope<'a, DB>>,
     /// The context this one was derived from, whose scope answers a reference
     /// the inner one cannot. PostgreSQL resolves an outer reference in a
     /// correlated subquery against the enclosing query, and a trigger body
     /// reads the guarded table the same way, so resolution walks outward rather
     /// than stopping at the innermost `FROM`.
-    outer: Option<&'a TranslationContext<'a>>,
+    outer: Option<&'a TranslationContext<'a, DB>>,
     /// The `WITH` clause of the query being translated, so a scope built for
     /// one arm of a set operation still reads a CTE reference as opaque rather
     /// than matching a base table of the same name.
@@ -421,20 +427,20 @@ pub struct TranslationContext<'a> {
     subqueries_allowed: bool,
     /// The schema as the statement being translated was written, which names
     /// a wildcard's columns before a later column change.
-    written_schema: Option<&'a ParserDB>,
+    written_schema: Option<&'a DB>,
     /// The foreign keys and row identities currently installed in the replica.
-    body_key_schema: Option<&'a ParserDB>,
+    body_key_schema: Option<&'a DB>,
     /// The role the body being translated runs as, the owner of a `SECURITY
     /// DEFINER` trigger function, which PostgreSQL checks a call's privileges
     /// against in place of the acting role.
-    running_as: Option<&'a Role>,
-    dispatcher_owner: Option<crate::impls::translator_impls::definer::DispatcherOwner<'a>>,
+    running_as: Option<crate::impls::translator_impls::definer::ActionOwner<'a, DB>>,
+    dispatcher_owner: Option<crate::impls::translator_impls::definer::DispatcherOwner<'a, DB>>,
     /// The innermost `LANGUAGE sql` function whose body is being translated
     /// in place of a call, linked to the ones enclosing it.
-    inlined_body: Option<&'a InlinedBody<'a>>,
+    inlined_body: Option<&'a InlinedBody<'a, DB>>,
     /// The table of the row trigger being translated and the rows its events
     /// give it, which `NEW` and `OLD` read whole.
-    trigger_rows: Option<TriggerRows<'a>>,
+    trigger_rows: Option<TriggerRows<'a, DB>>,
     trigger_catalog: Option<&'a [TableTrigger]>,
     /// The addresses of the `FROM` items of the query being translated that
     /// a row-locking clause covers, which PostgreSQL filters by the `UPDATE`
@@ -445,13 +451,13 @@ pub struct TranslationContext<'a> {
     /// which locks every item of its own `FROM`.
     locks_whole_query: bool,
     /// The declaration whose expressions a warning names, `None` for a query.
-    declaration: Option<Declaration<'a>>,
+    declaration: Option<Declaration<'a, DB>>,
     /// The key of the table the `INSERT` whose source is being translated
     /// writes.
     inserting_into: Option<&'a str>,
     /// What answers the sets of helper calls against the schemas the
     /// translation holds alive.
-    helper_sets: Option<&'a dyn HelperSets>,
+    helper_sets: Option<&'a dyn HelperSets<DB>>,
     /// Where the statement being reversed collects the type each placeholder
     /// position fixes, by the placeholder's source location.
     parameter_sink: Option<&'a ParameterSink>,
@@ -463,8 +469,7 @@ pub(crate) type ParameterSink =
     core::cell::RefCell<Vec<(sqlparser::tokenizer::Location, crate::reversed::ParameterType)>>;
 
 /// A declaration whose expressions a translation reads.
-#[derive(Clone, Copy)]
-pub(crate) enum Declaration<'a> {
+pub(crate) enum Declaration<'a, DB: sql_traits::traits::DatabaseLike> {
     /// A statement, which names an object when it declares or alters one or
     /// writes a table or view, and the schema it was written against, which
     /// tells a written view from a table.
@@ -472,14 +477,23 @@ pub(crate) enum Declaration<'a> {
         /// The statement.
         statement: &'a sqlparser::ast::Statement,
         /// The schema it was written against.
-        schema: &'a ParserDB,
+        schema: &'a DB,
     },
     /// A row level security policy, whose expressions are translated under
     /// whichever statement builds its table's view and triggers.
-    Policy(&'a sqlparser::ast::CreatePolicy),
+    Policy(&'a DB::Policy),
 }
 
-impl Declaration<'_> {
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for Declaration<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for Declaration<'_, DB> {}
+
+impl<DB: sql_traits::traits::DatabaseLike> Declaration<'_, DB> {
     /// The object it declares or writes, `None` for a statement that names
     /// none.
     fn object(self) -> Option<DeclaredObject> {
@@ -494,21 +508,21 @@ impl Declaration<'_> {
 
 /// A `LANGUAGE sql` function whose body is being translated in place of a
 /// call, linked to the function whose body holds that call, if any.
-pub(crate) struct InlinedBody<'a> {
-    pub(crate) function: &'a sqlparser::ast::CreateFunction,
-    pub(crate) outer: Option<&'a InlinedBody<'a>>,
+pub(crate) struct InlinedBody<'a, DB: sql_traits::traits::DatabaseLike> {
+    pub(crate) function: &'a DB::Function,
+    pub(crate) outer: Option<&'a InlinedBody<'a, DB>>,
 }
 
-impl InlinedBody<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> InlinedBody<'_, DB> {
     /// The functions being translated in place of a call, innermost first.
-    pub(crate) fn chain(&self) -> impl Iterator<Item = &sqlparser::ast::CreateFunction> {
+    pub(crate) fn chain(&self) -> impl Iterator<Item = &DB::Function> {
         core::iter::successors(Some(self), |body| body.outer).map(|body| body.function)
     }
 }
 
 /// The fields a derived [`TranslationContext`] copies from an existing one,
 /// the options and catalogs borrowed rather than cloned.
-struct ContextFields<'a> {
+struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     options: Cow<'a, Pg2SqliteOptions>,
     catalogs: Cow<'a, PrewalkCatalogs>,
     with: Option<&'a sqlparser::ast::With>,
@@ -516,23 +530,23 @@ struct ContextFields<'a> {
     parameter_types: &'a [sqlparser::ast::DataType],
     schema_is_complete: bool,
     subqueries_allowed: bool,
-    written_schema: Option<&'a ParserDB>,
-    body_key_schema: Option<&'a ParserDB>,
-    running_as: Option<&'a Role>,
-    dispatcher_owner: Option<crate::impls::translator_impls::definer::DispatcherOwner<'a>>,
-    inlined_body: Option<&'a InlinedBody<'a>>,
-    trigger_rows: Option<TriggerRows<'a>>,
+    written_schema: Option<&'a DB>,
+    body_key_schema: Option<&'a DB>,
+    running_as: Option<crate::impls::translator_impls::definer::ActionOwner<'a, DB>>,
+    dispatcher_owner: Option<crate::impls::translator_impls::definer::DispatcherOwner<'a, DB>>,
+    inlined_body: Option<&'a InlinedBody<'a, DB>>,
+    trigger_rows: Option<TriggerRows<'a, DB>>,
     trigger_catalog: Option<&'a [TableTrigger]>,
     locked: &'a [usize],
     locks_whole_query: bool,
-    declaration: Option<Declaration<'a>>,
+    declaration: Option<Declaration<'a, DB>>,
     inserting_into: Option<&'a str>,
-    helper_sets: Option<&'a dyn HelperSets>,
+    helper_sets: Option<&'a dyn HelperSets<DB>>,
     parameter_sink: Option<&'a ParameterSink>,
 }
 
-impl<'a> ContextFields<'a> {
-    fn borrowed(context: &'a TranslationContext<'a>) -> Self {
+impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
+    fn borrowed(context: &'a TranslationContext<'a, DB>) -> Self {
         Self {
             options: Cow::Borrowed(context.options.as_ref()),
             catalogs: Cow::Borrowed(context.catalogs.as_ref()),
@@ -561,9 +575,9 @@ impl<'a> ContextFields<'a> {
     /// `outer`.
     fn into_context(
         self,
-        scope: Option<TranslationScope<'a>>,
-        outer: Option<&'a TranslationContext<'a>>,
-    ) -> TranslationContext<'a> {
+        scope: Option<TranslationScope<'a, DB>>,
+        outer: Option<&'a TranslationContext<'a, DB>>,
+    ) -> TranslationContext<'a, DB> {
         TranslationContext {
             options: self.options,
             catalogs: self.catalogs,
@@ -591,7 +605,7 @@ impl<'a> ContextFields<'a> {
     }
 }
 
-impl<'a> TranslationContext<'a> {
+impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// Builds a context that carries `options` and no scope, which is what a
     /// caller starting a translation has.
     #[must_use]
@@ -628,14 +642,14 @@ impl<'a> TranslationContext<'a> {
     }
 
     /// The same context answering the sets of helper calls with `sets`.
-    pub(crate) fn with_helper_sets(mut self, sets: Option<&'a dyn HelperSets>) -> Self {
+    pub(crate) fn with_helper_sets(mut self, sets: Option<&'a dyn HelperSets<DB>>) -> Self {
         self.helper_sets = sets;
         self
     }
 
     /// What answers the sets of helper calls against the schemas the
     /// translation holds alive, where it has one.
-    pub(crate) fn helper_sets(&self) -> Option<&'a dyn HelperSets> {
+    pub(crate) fn helper_sets(&self) -> Option<&'a dyn HelperSets<DB>> {
         self.helper_sets
     }
 
@@ -643,7 +657,7 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn with_parameter_sink<'s>(
         &'s self,
         sink: &'s ParameterSink,
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.parameter_sink = Some(sink);
         fields.into_context(self.scope, self.outer)
@@ -651,34 +665,6 @@ impl<'a> TranslationContext<'a> {
 
     pub(crate) fn parameter_sink(&self) -> Option<&'a ParameterSink> {
         self.parameter_sink
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_owned(options: Pg2SqliteOptions) -> TranslationContext<'static> {
-        TranslationContext {
-            options: Cow::Owned(options),
-            catalogs: Cow::Owned(PrewalkCatalogs::default()),
-            scope: None,
-            outer: None,
-            with: None,
-            variables: &[],
-            parameter_types: &[],
-            schema_is_complete: false,
-            subqueries_allowed: true,
-            written_schema: None,
-            body_key_schema: None,
-            running_as: None,
-            dispatcher_owner: None,
-            inlined_body: None,
-            trigger_rows: None,
-            trigger_catalog: None,
-            locked: &[],
-            locks_whole_query: false,
-            declaration: None,
-            inserting_into: None,
-            helper_sets: None,
-            parameter_sink: None,
-        }
     }
 
     /// The same context with `scope` attached, for translating the expressions
@@ -693,18 +679,18 @@ impl<'a> TranslationContext<'a> {
     #[must_use]
     pub fn with_scope<'s>(
         &'s self,
-        scope: &'s ColumnScope<'s, 's, ParserDB>,
-    ) -> TranslationContext<'s> {
+        scope: &'s ColumnScope<'s, 's, DB>,
+    ) -> TranslationContext<'s, DB> {
         self.query_scoped(scope, false, None, &[])
     }
 
     /// Retains original query identity alongside column resolution.
     pub(crate) fn with_query_scope<'s>(
         &'s self,
-        scope: &'s ColumnScope<'s, 's, ParserDB>,
+        scope: &'s ColumnScope<'s, 's, DB>,
         query: &'s sqlparser::ast::Query,
         whole_rows: &'s [WholeRow<'s>],
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         self.query_scoped(scope, false, Some(query), whole_rows)
     }
 
@@ -712,16 +698,16 @@ impl<'a> TranslationContext<'a> {
     /// include the set-returning JSON functions `whole_rows` describes.
     pub(crate) fn with_select_scope<'s>(
         &'s self,
-        scope: &'s ColumnScope<'s, 's, ParserDB>,
+        scope: &'s ColumnScope<'s, 's, DB>,
         whole_rows: &'s [WholeRow<'s>],
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         self.query_scoped(scope, false, None, whole_rows)
     }
 
     pub(crate) fn with_pseudo_row_scope<'s>(
         &'s self,
-        scope: &'s ColumnScope<'s, 's, ParserDB>,
-    ) -> TranslationContext<'s> {
+        scope: &'s ColumnScope<'s, 's, DB>,
+    ) -> TranslationContext<'s, DB> {
         self.query_scoped(scope, true, None, &[])
     }
 
@@ -729,11 +715,11 @@ impl<'a> TranslationContext<'a> {
     /// this context as the enclosing one.
     fn query_scoped<'s>(
         &'s self,
-        scope: &'s ColumnScope<'s, 's, ParserDB>,
+        scope: &'s ColumnScope<'s, 's, DB>,
         pseudo_row: bool,
         original_query: Option<&'s sqlparser::ast::Query>,
         whole_rows: &'s [WholeRow<'s>],
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         ContextFields::borrowed(self).into_context(
             Some(TranslationScope::Query { scope, pseudo_row, original_query, whole_rows }),
             Some(self),
@@ -742,8 +728,8 @@ impl<'a> TranslationContext<'a> {
 
     pub(crate) fn with_definition_scope<'s>(
         &'s self,
-        scope: ColumnDefinitionScope<'s, 's, 's, ParserDB>,
-    ) -> TranslationContext<'s> {
+        scope: ColumnDefinitionScope<'s, 's, 's, DB>,
+    ) -> TranslationContext<'s, DB> {
         ContextFields::borrowed(self)
             .into_context(Some(TranslationScope::Definition(scope)), Some(self))
     }
@@ -762,7 +748,7 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn derived_table_body(
         &self,
         item: &sqlparser::ast::TableFactor,
-    ) -> TranslationContext<'_> {
+    ) -> TranslationContext<'_, DB> {
         debug_assert!(
             matches!(self.scope, Some(TranslationScope::Query { .. })),
             "a FROM item is translated under the scope of the query holding it"
@@ -777,7 +763,7 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn with_cte_clause<'s>(
         &'s self,
         with: Option<&'s sqlparser::ast::With>,
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.with = with;
         fields.into_context(self.scope, self.outer)
@@ -786,8 +772,8 @@ impl<'a> TranslationContext<'a> {
     /// The same context translating the expressions of `declaration`.
     pub(crate) fn with_declaration<'s>(
         &'s self,
-        declaration: Declaration<'s>,
-    ) -> TranslationContext<'s> {
+        declaration: Declaration<'s, DB>,
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.declaration = Some(declaration);
         fields.into_context(self.scope, self.outer)
@@ -803,7 +789,7 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn with_variables<'s>(
         &'s self,
         variables: &'s [BoundVariable],
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.variables = variables;
         fields.into_context(self.scope, self.outer)
@@ -813,7 +799,7 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn with_parameter_types<'s>(
         &'s self,
         parameter_types: &'s [sqlparser::ast::DataType],
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.parameter_types = parameter_types;
         fields.into_context(self.scope, self.outer)
@@ -832,32 +818,26 @@ impl<'a> TranslationContext<'a> {
 
     /// The same context noting `schema` as the one the statement was written
     /// against.
-    pub(crate) fn with_written_schema<'s>(
-        &'s self,
-        schema: &'s ParserDB,
-    ) -> TranslationContext<'s> {
+    pub(crate) fn with_written_schema<'s>(&'s self, schema: &'s DB) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.written_schema = Some(schema);
         fields.into_context(self.scope, self.outer)
     }
 
     /// The schema the statement being translated was written against.
-    pub(crate) const fn written_schema(&self) -> Option<&ParserDB> {
+    pub(crate) const fn written_schema(&self) -> Option<&DB> {
         self.written_schema
     }
 
     /// Uses `schema` for body-statement key events during a replica reshape.
-    pub(crate) fn with_body_key_schema<'s>(
-        &'s self,
-        schema: &'s ParserDB,
-    ) -> TranslationContext<'s> {
+    pub(crate) fn with_body_key_schema<'s>(&'s self, schema: &'s DB) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.body_key_schema = Some(schema);
         fields.into_context(self.scope, self.outer)
     }
 
     /// The currently installed keys, otherwise the statement's written schema.
-    pub(crate) const fn body_key_schema(&self) -> Option<&ParserDB> {
+    pub(crate) const fn body_key_schema(&self) -> Option<&DB> {
         match self.body_key_schema {
             Some(schema) => Some(schema),
             None => self.written_schema,
@@ -869,7 +849,7 @@ impl<'a> TranslationContext<'a> {
     /// of the body, query or statement being translated, so the acting role
     /// stands in for the role a body runs as. The schemas, the trigger
     /// catalogs and the keys bodies bind against stay.
-    pub(crate) fn declaring(&self) -> TranslationContext<'_> {
+    pub(crate) fn declaring(&self) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.with = None;
         fields.variables = &[];
@@ -887,13 +867,18 @@ impl<'a> TranslationContext<'a> {
 
     /// The role the body being translated runs as, when it runs as other than
     /// the acting role.
-    pub(crate) const fn running_as(&self) -> Option<&'a Role> {
+    pub(crate) const fn running_as(
+        &self,
+    ) -> Option<crate::impls::translator_impls::definer::ActionOwner<'a, DB>> {
         self.running_as
     }
 
     /// The same context translating a body that runs as `role` and detaches
     /// no dispatcher.
-    pub(crate) fn with_running_as<'s>(&'s self, role: &'s Role) -> TranslationContext<'s> {
+    pub(crate) fn with_running_as<'s>(
+        &'s self,
+        role: crate::impls::translator_impls::definer::ActionOwner<'s, DB>,
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.running_as = Some(role);
         fields.into_context(self.scope, self.outer)
@@ -902,14 +887,14 @@ impl<'a> TranslationContext<'a> {
     /// Runs a body and its detached dispatchers under the same owner.
     pub(crate) fn with_dispatcher_owner<'s>(
         &'s self,
-        owner: crate::impls::translator_impls::definer::DispatcherOwner<'s>,
-    ) -> TranslationContext<'s> {
+        owner: crate::impls::translator_impls::definer::DispatcherOwner<'s, DB>,
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.running_as = Some(match owner {
-            crate::impls::translator_impls::definer::DispatcherOwner::Definer { owner, .. }
-            | crate::impls::translator_impls::definer::DispatcherOwner::Firing { owner, .. } => {
-                owner
+            crate::impls::translator_impls::definer::DispatcherOwner::Definer { owner, .. } => {
+                crate::impls::translator_impls::definer::ActionOwner::Declared(owner)
             }
+            crate::impls::translator_impls::definer::DispatcherOwner::Firing { owner, .. } => owner,
         });
         fields.dispatcher_owner = Some(owner);
         fields.into_context(self.scope, self.outer)
@@ -918,7 +903,7 @@ impl<'a> TranslationContext<'a> {
     /// The owner rewrite for statements detached from the current body.
     pub(crate) const fn dispatcher_owner(
         &self,
-    ) -> Option<crate::impls::translator_impls::definer::DispatcherOwner<'a>> {
+    ) -> Option<crate::impls::translator_impls::definer::DispatcherOwner<'a, DB>> {
         self.dispatcher_owner
     }
 
@@ -926,9 +911,9 @@ impl<'a> TranslationContext<'a> {
     /// `running_as` when that is set.
     pub(crate) fn with_inlined_body<'s>(
         &'s self,
-        body: &'s InlinedBody<'s>,
-        running_as: Option<&'s Role>,
-    ) -> TranslationContext<'s> {
+        body: &'s InlinedBody<'s, DB>,
+        running_as: Option<crate::impls::translator_impls::definer::ActionOwner<'s, DB>>,
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.inlined_body = Some(body);
         if running_as.is_some() {
@@ -939,7 +924,7 @@ impl<'a> TranslationContext<'a> {
 
     /// The innermost function whose body is being translated in place of a
     /// call.
-    pub(crate) const fn inlined_body(&self) -> Option<&InlinedBody<'_>> {
+    pub(crate) const fn inlined_body(&self) -> Option<&InlinedBody<'_, DB>> {
         self.inlined_body
     }
 
@@ -950,7 +935,7 @@ impl<'a> TranslationContext<'a> {
     /// enclosing `INSERT` writes stays in, since the body reads the
     /// statement's snapshot of it too. Boxed so the recursion through a
     /// helper's set holds no copy of it.
-    pub(crate) fn helper_body(&self) -> Box<TranslationContext<'_>> {
+    pub(crate) fn helper_body(&self) -> Box<TranslationContext<'_, DB>> {
         Box::new(TranslationContext {
             options: Cow::Borrowed(self.options.as_ref()),
             catalogs: Cow::Borrowed(self.catalogs.as_ref()),
@@ -987,7 +972,10 @@ impl<'a> TranslationContext<'a> {
 
     /// The same context translating a row trigger whose table and events
     /// `rows` describes.
-    pub(crate) fn with_trigger_rows<'s>(&'s self, rows: TriggerRows<'s>) -> TranslationContext<'s> {
+    pub(crate) fn with_trigger_rows<'s>(
+        &'s self,
+        rows: TriggerRows<'s, DB>,
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.trigger_rows = Some(rows);
         fields.into_context(self.scope, self.outer)
@@ -995,7 +983,7 @@ impl<'a> TranslationContext<'a> {
 
     /// The same context translating a query whose locking clauses cover the
     /// `FROM` items at `locked`.
-    pub(crate) fn with_locked<'s>(&'s self, locked: &'s [usize]) -> TranslationContext<'s> {
+    pub(crate) fn with_locked<'s>(&'s self, locked: &'s [usize]) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.locked = locked;
         fields.locks_whole_query = false;
@@ -1014,7 +1002,7 @@ impl<'a> TranslationContext<'a> {
 
     /// The same context translating the source of an `INSERT` writing the
     /// table whose key is `table`.
-    pub(crate) fn with_inserting_into<'s>(&'s self, table: &'s str) -> TranslationContext<'s> {
+    pub(crate) fn with_inserting_into<'s>(&'s self, table: &'s str) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.inserting_into = Some(table);
         fields.into_context(self.scope, self.outer)
@@ -1031,25 +1019,25 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn with_trigger_events<'s>(
         &'s self,
         events: &[sqlparser::ast::TriggerEvent],
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.trigger_rows = self.trigger_rows.map(|rows| rows.for_events(events));
         fields.into_context(self.scope, self.outer)
     }
 
     /// The rows of the row trigger being translated, if any.
-    pub(crate) const fn trigger_rows(&self) -> Option<TriggerRows<'a>> {
+    pub(crate) const fn trigger_rows(&self) -> Option<TriggerRows<'a, DB>> {
         self.trigger_rows
     }
 
     /// The whole trigger row `expr` reads, when it is a bare `NEW` or `OLD`
     /// inside a row trigger.
-    pub(crate) fn trigger_row(&self, expr: &Expr) -> Option<TriggerRow<'a>> {
+    pub(crate) fn trigger_row(&self, expr: &Expr) -> Option<TriggerRow<'a, DB>> {
         self.trigger_rows.and_then(|rows| rows.row(expr))
     }
 
     /// Restricts expression translation to a position that forbids subqueries.
-    pub(crate) fn without_subqueries(&self) -> TranslationContext<'_> {
+    pub(crate) fn without_subqueries(&self) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.subqueries_allowed = false;
         fields.into_context(self.scope, self.outer)
@@ -1106,10 +1094,7 @@ impl<'a> TranslationContext<'a> {
         reference: &'s Expr,
         pseudo_row_reference: Option<&'s Expr>,
     ) -> impl Iterator<
-        Item = Result<
-            Option<ColumnDefinition<'s, 's, 's, ParserDB>>,
-            sql_traits::errors::LookupError,
-        >,
+        Item = Result<Option<ColumnDefinition<'s, 's, 's, DB>>, sql_traits::errors::LookupError>,
     > + 's {
         let whole_row = self.whole_row(reference).and_then(WholeRow::column_reference);
         let mut levels = self.levels();
@@ -1121,17 +1106,16 @@ impl<'a> TranslationContext<'a> {
 
     /// The scopes of this context and the ones it was derived from, innermost
     /// first.
-    fn levels(&self) -> impl Iterator<Item = TranslationScope<'_>> {
+    fn levels(&self) -> impl Iterator<Item = TranslationScope<'_, DB>> {
         core::iter::successors(Some(self), |context| context.outer)
             .filter_map(|context| context.scope)
     }
 
     fn resolve_at<'s>(
-        scope: TranslationScope<'s>,
+        scope: TranslationScope<'s, DB>,
         reference: &Expr,
         pseudo_row_reference: Option<&Expr>,
-    ) -> Result<Option<ColumnDefinition<'s, 's, 's, ParserDB>>, sql_traits::errors::LookupError>
-    {
+    ) -> Result<Option<ColumnDefinition<'s, 's, 's, DB>>, sql_traits::errors::LookupError> {
         match scope {
             TranslationScope::Query { scope, pseudo_row, .. } => {
                 scope.resolve_column_definition(
@@ -1177,7 +1161,7 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn query_scope<'s>(
         &'s self,
         query: &sqlparser::ast::Query,
-    ) -> Option<ColumnQueryScope<'s, 's, 's, ParserDB>> {
+    ) -> Option<ColumnQueryScope<'s, 's, 's, DB>> {
         let mut context = Some(self);
         while let Some(current) = context {
             if let Some(TranslationScope::Query { scope, .. }) = current.scope
@@ -1400,8 +1384,7 @@ impl<'a> TranslationContext<'a> {
         follow_table_triggers(&mut self.catalogs.to_mut().table_triggers, statement);
     }
 
-    pub(crate) fn seed_table_triggers(&mut self, schema: Option<&ParserDB>) -> Vec<TableTrigger> {
-        use sql_traits::traits::DatabaseLike;
+    pub(crate) fn seed_table_triggers(&mut self, schema: Option<&DB>) -> Vec<TableTrigger> {
         if let Some(schema) = schema {
             for trigger in schema.triggers() {
                 register_table_trigger(
@@ -1432,9 +1415,8 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn record_every_trigger(
         &mut self,
         statements: &[sqlparser::ast::Statement],
-        seeded: Option<&ParserDB>,
+        seeded: Option<&DB>,
     ) {
-        use sql_traits::traits::DatabaseLike;
         let created = statements.iter().filter_map(|statement| {
             match statement {
                 sqlparser::ast::Statement::CreateTrigger(trigger) => Some(trigger),
@@ -1464,7 +1446,7 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn with_table_triggers<'s>(
         &'s self,
         triggers: &'s [TableTrigger],
-    ) -> TranslationContext<'s> {
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.trigger_catalog = Some(triggers);
         fields.into_context(self.scope, self.outer)
@@ -1474,9 +1456,9 @@ impl<'a> TranslationContext<'a> {
         self.trigger_catalog.unwrap_or(&self.catalogs.table_triggers)
     }
 
-    pub(crate) fn table_triggers<'s>(
+    pub(crate) fn table_triggers<'s, T: sql_traits::traits::TableLike>(
         &'s self,
-        table: &'s sqlparser::ast::CreateTable,
+        table: &T,
     ) -> impl Iterator<Item = &'s TableTrigger> {
         let key = TableKey::from(table);
         self.live_table_triggers().iter().filter(move |trigger| trigger.table == key)
@@ -1530,7 +1512,7 @@ impl<'a> TranslationContext<'a> {
 
     /// The request's zone, resolved against `schema` once per translation,
     /// or why it does not resolve.
-    pub(crate) fn request_zone(&self, schema: &ParserDB) -> Result<&RequestZone, &ZoneUnavailable> {
+    pub(crate) fn request_zone(&self, schema: &DB) -> Result<&RequestZone, &ZoneUnavailable> {
         self.catalogs
             .request_zone
             .get_or_init(|| crate::impls::request_zone::resolve(schema, self.options.as_ref()))
@@ -1619,7 +1601,37 @@ impl<'a> TranslationContext<'a> {
     }
 }
 
-impl core::ops::Deref for TranslationContext<'_> {
+#[cfg(test)]
+impl TranslationContext<'static, sql_traits::structs::ParserDB> {
+    pub(crate) fn from_owned(options: Pg2SqliteOptions) -> Self {
+        TranslationContext {
+            options: Cow::Owned(options),
+            catalogs: Cow::Owned(PrewalkCatalogs::default()),
+            scope: None,
+            outer: None,
+            with: None,
+            variables: &[],
+            parameter_types: &[],
+            schema_is_complete: false,
+            subqueries_allowed: true,
+            written_schema: None,
+            body_key_schema: None,
+            running_as: None,
+            dispatcher_owner: None,
+            inlined_body: None,
+            trigger_rows: None,
+            trigger_catalog: None,
+            locked: &[],
+            locks_whole_query: false,
+            declaration: None,
+            inserting_into: None,
+            helper_sets: None,
+            parameter_sink: None,
+        }
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> core::ops::Deref for TranslationContext<'_, DB> {
     type Target = Pg2SqliteOptions;
 
     fn deref(&self) -> &Self::Target {
@@ -1667,9 +1679,9 @@ pub(crate) fn written_table_trigger(trigger: &sqlparser::ast::CreateTrigger) -> 
 
 /// What the stored `trigger` keeps of itself, its function named as the
 /// catalog declares it.
-pub(crate) fn stored_table_trigger(
-    trigger: &<ParserDB as DatabaseLike>::Trigger,
-    schema: &ParserDB,
+pub(crate) fn stored_table_trigger<DB: sql_traits::traits::DatabaseLike>(
+    trigger: &<DB as DatabaseLike>::Trigger,
+    schema: &DB,
 ) -> TableTrigger {
     use sql_traits::traits::FunctionLike;
 
@@ -1699,18 +1711,18 @@ fn table_trigger(trigger: &impl TriggerLike, function: Option<ObjectName>) -> Ta
 /// The scope over one declared table's columns, `None` when the table does
 /// not resolve.
 #[must_use]
-pub(crate) fn table_column_scope<'db>(
-    table: Option<&'db <ParserDB as DatabaseLike>::Table>,
-    schema: &'db ParserDB,
-) -> Option<ColumnScope<'db, 'db, ParserDB>> {
+pub(crate) fn table_column_scope<'db, DB: sql_traits::traits::DatabaseLike>(
+    table: Option<&'db <DB as DatabaseLike>::Table>,
+    schema: &'db DB,
+) -> Option<ColumnScope<'db, 'db, DB>> {
     table.map(|table| ColumnScope::for_table(table, schema, IdentifierCase::AsWritten))
 }
 
 /// The scope over the relations `query` reads.
-pub(crate) fn query_column_scope<'db>(
+pub(crate) fn query_column_scope<'db, DB: sql_traits::traits::DatabaseLike>(
     query: &'db sqlparser::ast::Query,
-    schema: &'db ParserDB,
-) -> Result<ColumnScope<'db, 'db, ParserDB>, sql_traits::errors::LookupError> {
+    schema: &'db DB,
+) -> Result<ColumnScope<'db, 'db, DB>, sql_traits::errors::LookupError> {
     ColumnScope::from_query(query, schema, IdentifierCase::AsWritten)
 }
 

@@ -18,7 +18,7 @@
 //! Those positions call [`retype_for_declared`] with the type they already
 //! know.
 
-use sql_traits::structs::ParserDB;
+use sql_traits::traits::DataTypeLike as _;
 use sqlparser::{
     ast::{
         Assignment, AssignmentTarget, CastKind, DataType, Expr, FunctionArguments, Ident,
@@ -52,16 +52,16 @@ use crate::{
 /// reversed `unhex` by its storage type and emitted `decode(..., 'hex')`
 /// against a column the server may hold as a uuid, where it answers
 /// `operator does not exist: uuid = bytea`.
-pub(crate) fn declared_data_type(
+pub(crate) fn declared_data_type<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<DataType>, Error> {
     declared_in_scope(
         expr,
         schema,
         options,
-        |column| Some(column.data_type().clone()),
+        |column| Some(column.data_type().spelled(schema).into_owned()),
         declared_data_type,
     )
 }
@@ -100,13 +100,13 @@ fn is_json_array_construction(value: &Expr) -> bool {
 /// the replica holds as text, where SQLite compares a blob with text and never
 /// matches, so no PostgreSQL form answers the same, and for a blob literal
 /// that is not 16 bytes long.
-pub(crate) fn retype_for_declared(
+pub(crate) fn retype_for_declared<DB: sql_traits::traits::DatabaseLike>(
     value: Expr,
     declared: &DataType,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
-    match TypeKind::of(declared, schema) {
+    match TypeKind::of(crate::impls::type_kind::written_type(declared, schema).as_ref(), schema) {
         TypeKind::Uuid => retype_blob_as_uuid(value, options),
         TypeKind::Bytea => Ok(retype_blob_literal_as_bytea(value)),
         TypeKind::Array(_) => Ok(retype_json_array_as_array(value, declared)),
@@ -127,11 +127,11 @@ pub(crate) fn retype_for_declared(
 /// reference [`declared_data_type`] answers for a value that does depend on
 /// the declaration, and the refusal [`column_storage`] makes for the type a
 /// placeholder takes.
-pub(crate) fn retype_against_peer(
+pub(crate) fn retype_against_peer<DB: sql_traits::traits::DatabaseLike>(
     value: Expr,
     peer: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     if let Some(location) = bind_placeholder(&value) {
         note_parameter_type(location, peer, schema, options)?;
@@ -159,15 +159,19 @@ pub(crate) fn bind_placeholder(value: &Expr) -> Option<Location> {
 ///
 /// A reference the scope cannot answer notes nothing, leaving the server to
 /// type the parameter.
-fn note_parameter_type(
+fn note_parameter_type<DB: sql_traits::traits::DatabaseLike>(
     location: Location,
     peer: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(sink) = options.parameter_sink() else { return Ok(()) };
     let Ok(Some(data_type)) = declared_data_type(peer, schema, options) else { return Ok(()) };
-    let storage = column_storage(&data_type, schema, options)?;
+    let storage = column_storage(
+        crate::impls::type_kind::written_type(&data_type, schema).as_ref(),
+        schema,
+        options,
+    )?;
     sink.borrow_mut().push((location, ParameterType { data_type, storage }));
     Ok(())
 }
@@ -183,11 +187,11 @@ fn note_parameter_type(
 /// # Errors
 ///
 /// Propagates the refusal [`retype_for_declared`] makes.
-pub(crate) fn reverse_written_value(
+pub(crate) fn reverse_written_value<DB: sql_traits::traits::DatabaseLike>(
     value: Expr,
     column: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let Some(Ok(Some(_))) = options.column_definitions(column, None).next() else {
         return Ok(value);
@@ -205,11 +209,11 @@ pub(crate) fn reverse_written_value(
 /// # Errors
 ///
 /// Propagates the refusal [`reverse_written_value`] makes.
-pub(crate) fn reverse_written_assignment(
+pub(crate) fn reverse_written_assignment<DB: sql_traits::traits::DatabaseLike>(
     assignment: &mut Assignment,
     relation: &Ident,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let reverse_one = |name: &ObjectName, value: &mut Expr| -> Result<(), Error> {
         let Some(column) = last_ident(name) else { return Ok(()) };
@@ -250,9 +254,9 @@ impl core::fmt::Display for SqliteBlob<'_> {
 
 /// `decode(x, 'hex')` -> `CAST(x AS UUID)` and `X'...'` -> the uuid's text for
 /// a `uuid` column.
-fn retype_blob_as_uuid(
+fn retype_blob_as_uuid<DB: sql_traits::traits::DatabaseLike>(
     value: Expr,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let Some(blob) = sqlite_blob(&value) else { return Ok(value) };
 
@@ -406,6 +410,12 @@ fn function_is_named(function: &sqlparser::ast::Function, name: &str) -> bool {
 
 /// True when `declared` is an array type, whose length PostgreSQL reads with
 /// `array_length` rather than a JSON function.
-pub(crate) fn is_array_type(declared: &DataType, schema: &ParserDB) -> bool {
-    matches!(TypeKind::of(declared, schema), TypeKind::Array(_))
+pub(crate) fn is_array_type<DB: sql_traits::traits::DatabaseLike>(
+    declared: &DataType,
+    schema: &DB,
+) -> bool {
+    matches!(
+        TypeKind::of(crate::impls::type_kind::written_type(declared, schema).as_ref(), schema),
+        TypeKind::Array(_)
+    )
 }

@@ -8,8 +8,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, TableLike, ViewLike},
+    traits::{TableLike, ViewLike},
     utils::walk::{Walk, walk_statements_mut},
 };
 use sqlparser::ast::{
@@ -154,11 +153,11 @@ impl Placed {
 /// With attached tables, a batch translated against `earlier`, the schema the
 /// database holds before it, places each earlier table and view the batch
 /// reaches or `reached` names where an earlier translation put it.
-pub(crate) fn place<'r>(
+pub(crate) fn place<'r, DB: sql_traits::traits::DatabaseLike>(
     sources: &[Statement],
     emitted: &mut [Vec<Statement>],
-    schema: &ParserDB,
-    earlier: Option<&ParserDB>,
+    schema: &DB,
+    earlier: Option<&DB>,
     reached: impl IntoIterator<Item = &'r str>,
     options: &Pg2SqliteOptions,
 ) -> Result<Placed, Error> {
@@ -212,10 +211,10 @@ pub(crate) fn place<'r>(
 
 /// Where every object `units` create lives, and where each table of `schema`
 /// keeps its rows under its logical name.
-fn layout(
+fn layout<DB: sql_traits::traits::DatabaseLike>(
     units: &[(&Statement, &[Statement])],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(Homes, Homes), Error> {
     let storage = match options.get_attached_tables() {
         Some(attached) => attached_storage(units, attached, schema, options)?,
@@ -253,8 +252,8 @@ fn layout(
 ///
 /// A view an earlier translation emitted reads what its translation against
 /// `earlier` reads, which tells whether it lives in `temp`.
-fn rebuilt_earlier<'r>(
-    earlier: &ParserDB,
+fn rebuilt_earlier<'r, DB: sql_traits::traits::DatabaseLike>(
+    earlier: &DB,
     (sources, emitted): (&[Statement], &[Vec<Statement>]),
     reached: impl IntoIterator<Item = &'r str>,
     options: &Pg2SqliteOptions,
@@ -335,10 +334,10 @@ fn add_reached_names(statement: &Statement, names: &mut Vec<String>) {
 /// # Errors
 ///
 /// Returns the lookup errors deciding whether a view stands for the table.
-fn earlier_creation(
-    earlier: &ParserDB,
+fn earlier_creation<DB: sql_traits::traits::DatabaseLike>(
+    earlier: &DB,
     name: &str,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Statement>, Error> {
     if let Some(table) = earlier
         .tables()
@@ -404,11 +403,11 @@ fn is_transaction_control(statement: &Statement) -> bool {
 
 /// The SQLite names of each listed table's storage and its generated virtual
 /// tables.
-fn attached_storage(
+fn attached_storage<DB: sql_traits::traits::DatabaseLike>(
     units: &[(&Statement, &[Statement])],
     attached: &AttachedTables,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<BTreeSet<String>, Error> {
     let name = attached.schema();
     if name.is_empty() || name.eq_ignore_ascii_case("main") || name.eq_ignore_ascii_case("temp") {
@@ -495,9 +494,9 @@ fn subject_table(input: &Statement) -> Option<String> {
 
 /// Where every created table, view and index lives, with views closed over
 /// `temp`.
-fn homes(
+fn homes<DB: sql_traits::traits::DatabaseLike>(
     units: &[(&Statement, &[Statement])],
-    schema: &ParserDB,
+    schema: &DB,
     storage: &BTreeSet<String>,
 ) -> Homes {
     let mut homes = Homes::new();

@@ -5,11 +5,13 @@
 use alloc::borrow::Cow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{CharacterLengthUnit, DataTypeLike, EnumerationKind, VectorType},
+    traits::{CharacterLengthUnit, DataTypeLike, DatabaseLike, EnumerationKind, VectorType},
     utils::normalize_postgres_type,
 };
 use sqlparser::ast::DataType;
+
+#[cfg(not(feature = "std"))]
+use crate::no_std::prelude::*;
 
 /// The width of one of PostgreSQL's integer types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +45,7 @@ pub(crate) enum FloatWidth {
 }
 
 /// The type a [`DataType`] names, with the modifiers the helpers read.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum TypeKind<'t> {
+pub(crate) enum TypeKind<'t, DB: DatabaseLike> {
     /// `smallint`, `integer` or `bigint`.
     Integer(IntegerWidth),
     /// An integer spelling PostgreSQL has no type for, such as `TINYINT`.
@@ -130,7 +131,7 @@ pub(crate) enum TypeKind<'t> {
     TsQuery,
     /// An array of the element type, `None` for an array declared without
     /// one.
-    Array(Option<&'t DataType>),
+    Array(Option<&'t DB::DataType>),
     /// One of pgvector's types, where the schema installs the extension.
     Vector(VectorType),
     /// An enum type.
@@ -139,13 +140,60 @@ pub(crate) enum TypeKind<'t> {
     Named(Cow<'t, str>),
 }
 
-impl<'t> TypeKind<'t> {
+impl<DB: DatabaseLike> PartialEq for TypeKind<'_, DB> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Integer(left), Self::Integer(right))
+            | (Self::Serial(left), Self::Serial(right)) => left == right,
+            (Self::Float(left), Self::Float(right)) => left == right,
+            (
+                Self::Numeric { precision: left_precision, scale: left_scale },
+                Self::Numeric { precision: right_precision, scale: right_scale },
+            ) => (left_precision, left_scale) == (right_precision, right_scale),
+            (
+                Self::VarChar { length: left_length, unit: left_unit },
+                Self::VarChar { length: right_length, unit: right_unit },
+            )
+            | (
+                Self::Char { length: left_length, unit: left_unit },
+                Self::Char { length: right_length, unit: right_unit },
+            ) => (left_length, left_unit) == (right_length, right_unit),
+            (Self::Bit { length: left }, Self::Bit { length: right })
+            | (Self::VarBit { length: left }, Self::VarBit { length: right }) => left == right,
+            (
+                Self::Time { zoned: left_zoned, precision: left_precision },
+                Self::Time { zoned: right_zoned, precision: right_precision },
+            )
+            | (
+                Self::Timestamp { zoned: left_zoned, precision: left_precision },
+                Self::Timestamp { zoned: right_zoned, precision: right_precision },
+            ) => (left_zoned, left_precision) == (right_zoned, right_precision),
+            (Self::Array(left), Self::Array(right)) => {
+                left.map(core::ptr::from_ref) == right.map(core::ptr::from_ref)
+            }
+            (Self::Vector(left), Self::Vector(right)) => left == right,
+            (Self::Named(left), Self::Named(right)) => left == right,
+            _ => core::mem::discriminant(self) == core::mem::discriminant(other),
+        }
+    }
+}
+
+/// The type `written` names in `schema`, read on the schema's search path.
+pub(crate) fn written_type<'a, DB: DatabaseLike>(
+    written: &'a DataType,
+    schema: &'a DB,
+) -> Cow<'a, DB::DataType> {
+    let search_path: Vec<(&str, bool)> = schema.search_path().collect();
+    schema.written_data_type(written, &search_path)
+}
+
+impl<'t, DB: DatabaseLike> TypeKind<'t, DB> {
     /// The kind of `data_type` in `schema`.
     ///
     /// A built-in type whose modifiers the catalog cannot read, such as
     /// `pg_catalog.varchar(3)`, is [`TypeKind::Named`], so no helper drops a
     /// bound it was never told.
-    pub(crate) fn of(data_type: &'t DataType, schema: &'t ParserDB) -> Self {
+    pub(crate) fn of(data_type: &'t DB::DataType, schema: &'t DB) -> Self {
         if let Some(element) = data_type.array_element(schema) {
             return Self::Array(Some(element));
         }
@@ -175,7 +223,11 @@ impl<'t> TypeKind<'t> {
 
 /// The kind of the built-in type `normalized` names, or `None` for a type
 /// that is no built-in one.
-fn builtin(normalized: &str, data_type: &DataType, schema: &ParserDB) -> Option<TypeKind<'static>> {
+fn builtin<DB: sql_traits::traits::DatabaseLike>(
+    normalized: &str,
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> Option<TypeKind<'static, DB>> {
     let seconds = || data_type.fractional_seconds_precision(schema).filter(|digits| *digits < 6);
     Some(match normalized {
         "SMALLINT" => TypeKind::Integer(IntegerWidth::Small),

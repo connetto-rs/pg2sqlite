@@ -18,14 +18,13 @@ use columns::Columns;
 pub(crate) use firing::FiringTrigger;
 pub(crate) use readers::reads_left_to_server;
 use sql_traits::{
-    structs::{ActingRole, DefinerReading, ParserDB, UnconfinedRead, Unconfinement},
-    traits::{ColumnLike, DatabaseLike, FunctionLike, PolicyLike, TableLike, TriggerLike},
+    structs::{ActingRole, DefinerReading, UnconfinedRead, Unconfinement},
+    traits::{ColumnLike, FunctionLike, PolicyLike, TableLike, TriggerLike},
 };
 use sqlparser::{
     ast::{
-        ColumnDef, ColumnOption, CreateFunction, CreateTable, CreateTrigger, Expr,
-        ForeignKeyConstraint, FunctionSecurity, ObjectName, ReferentialAction, Statement,
-        TriggerEvent, TriggerPeriod,
+        ColumnDef, ColumnOption, CreateTable, CreateTrigger, Expr, ForeignKeyConstraint,
+        FunctionSecurity, ObjectName, ReferentialAction, Statement, TriggerEvent, TriggerPeriod,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -73,7 +72,7 @@ impl Event {
 
 /// Whether PostgreSQL provides `function` itself, which writes no row of the
 /// schema's tables.
-fn is_builtin(function: &CreateFunction) -> bool {
+fn is_builtin<F: FunctionLike>(function: &F) -> bool {
     function.target_name().schema().is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
 }
 
@@ -89,9 +88,9 @@ pub(crate) enum Body<'f> {
 ///
 /// Refuses a body that does not parse, and one in a language other than SQL
 /// and PL/pgSQL.
-pub(crate) fn parsed_body<'f>(
-    function: &'f CreateFunction,
-    schema: &'f ParserDB,
+pub(crate) fn parsed_body<'f, DB: sql_traits::traits::DatabaseLike>(
+    function: &'f DB::Function,
+    schema: &'f DB,
 ) -> Result<Body<'f>, Error> {
     let unparsed = |error: &dyn core::fmt::Display| {
         Error::forward_refusal(format!(
@@ -135,13 +134,17 @@ pub(crate) fn parsed_body<'f>(
 /// # Errors
 ///
 /// Fails as [`trigger_function`] does.
-pub(crate) fn written_trigger_function<'s>(
+pub(crate) fn written_trigger_function<'s, DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
-    schema: &'s ParserDB,
-) -> Result<Option<&'s CreateFunction>, Error> {
+    schema: &'s DB,
+) -> Result<Option<&'s DB::Function>, Error> {
     let Some(exec_body) = &trigger.exec_body else { return Ok(None) };
     trigger_function(schema, &exec_body.func_desc.name)
 }
+
+/// A trigger's function with the chain of what it writes.
+type FunctionChain<'s, DB> =
+    (&'s <DB as sql_traits::traits::DatabaseLike>::Function, Rc<chain::Chain>);
 
 /// The trigger function `function` with what it does, `None` when the
 /// schema holds no function the trigger runs.
@@ -149,11 +152,11 @@ pub(crate) fn written_trigger_function<'s>(
 /// # Errors
 ///
 /// Fails as [`chain::read`] does.
-fn trigger_chain<'s>(
-    function: Option<&'s CreateFunction>,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Option<(&'s CreateFunction, Rc<chain::Chain>)>, Error> {
+fn trigger_chain<'s, DB: sql_traits::traits::DatabaseLike>(
+    function: Option<&'s DB::Function>,
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<FunctionChain<'s, DB>>, Error> {
     function.map(|function| Ok((function, chain::read(function, schema, options)?))).transpose()
 }
 
@@ -166,9 +169,9 @@ fn trigger_chain<'s>(
 /// # Errors
 ///
 /// Fails as [`chain::read`] does.
-pub(crate) fn derived_targets<'t, T: TriggerLike + 't>(
-    triggers: impl IntoIterator<Item = (&'t T, Option<&'t CreateFunction>, &'t ParserDB)>,
-    options: &TranslationContext<'_>,
+pub(crate) fn derived_targets<'t, T: TriggerLike + 't, DB: sql_traits::traits::DatabaseLike>(
+    triggers: impl IntoIterator<Item = (&'t T, Option<&'t DB::Function>, &'t DB)>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<BTreeSet<String>>, Error> {
     let mut written = BTreeSet::new();
     for (trigger, function, schema) in triggers {
@@ -191,10 +194,10 @@ pub(crate) fn derived_targets<'t, T: TriggerLike + 't>(
 /// # Errors
 ///
 /// Fails as [`chain::read`] does.
-pub(crate) fn trigger_writes(
+pub(crate) fn trigger_writes<DB: sql_traits::traits::DatabaseLike>(
     function: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<BTreeSet<String>>, Error> {
     let Some(function) = trigger_function(schema, function)? else { return Ok(None) };
     function_writes(function, schema, options)
@@ -206,10 +209,10 @@ pub(crate) fn trigger_writes(
 /// # Errors
 ///
 /// Fails as [`chain::read`] does.
-pub(crate) fn function_writes(
-    function: &CreateFunction,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn function_writes<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<BTreeSet<String>>, Error> {
     let chain = chain::read(function, schema, options)?;
     Ok(chain.unreadable.is_none().then(|| chain.written.clone()))
@@ -250,13 +253,17 @@ pub(crate) fn function_writes(
 ///
 /// Fails as [`chain::read`], [`OffReplica::of`], [`hiding_policies`]
 /// and [`TriggerLike::unconfined_definer_read`] do.
-pub(crate) fn definer_hidden_read<'s>(
-    trigger: &CreateTrigger,
-    function: impl FnOnce() -> Result<Option<&'s CreateFunction>, Error>,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
+    trigger: batch_cache::HeldTrigger<'s, DB>,
+    function: impl FnOnce() -> Result<Option<&'s DB::Function>, Error>,
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    if matches!(trigger.period, Some(TriggerPeriod::InsteadOf))
+    let timing = match trigger {
+        batch_cache::HeldTrigger::Written(trigger) => trigger.timing(),
+        batch_cache::HeldTrigger::Stored(trigger) => trigger.timing(),
+    };
+    if matches!(timing, Some(TriggerPeriod::InsteadOf))
         || !schema.functions().any(|function| function.security_mode() == FunctionSecurity::Definer)
     {
         return Ok(None);
@@ -264,7 +271,8 @@ pub(crate) fn definer_hidden_read<'s>(
     let Some((role, deployment)) = acting_role_and_deployment(schema, options)? else {
         return Ok(None);
     };
-    let Some((_, chain)) = trigger_chain(function()?, schema, options)? else { return Ok(None) };
+    let function = function()?;
+    let Some((_, chain)) = trigger_chain(function, schema, options)? else { return Ok(None) };
     if let Some(reason) = decides_off_replica(&chain, schema, options)? {
         return Ok(Some(reason));
     }
@@ -276,7 +284,13 @@ pub(crate) fn definer_hidden_read<'s>(
     {
         return Ok(kept.clone());
     }
-    let unconfined = trigger
+    let facts = match trigger {
+        batch_cache::HeldTrigger::Written(trigger) => {
+            crate::impls::written_trigger::written_facts(trigger, function, schema)
+        }
+        batch_cache::HeldTrigger::Stored(trigger) => trigger.facts(schema),
+    };
+    let unconfined = facts
         .unconfined_definer_read(
             schema,
             deployment,
@@ -299,10 +313,10 @@ pub(crate) fn definer_hidden_read<'s>(
 /// # Errors
 ///
 /// Fails as [`OffReplica::of`] does.
-fn decides_off_replica(
+fn decides_off_replica<DB: sql_traits::traits::DatabaseLike>(
     chain: &chain::Chain,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
     for read in chain.reads.iter().filter(|read| read.decides) {
         let Some(definer) = read.definer.and_then(|position| read.through.get(position)) else {
@@ -346,10 +360,10 @@ fn called_through(through: &[&str]) -> String {
 /// # Errors
 ///
 /// Fails as [`OffReplica::of`] and [`hiding_policies`] do.
-fn decides_on_hidden_rows(
+fn decides_on_hidden_rows<DB: sql_traits::traits::DatabaseLike>(
     chain: &chain::Chain,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     for read in chain.reads.iter().filter(|read| read.decides && read.definer.is_some()) {
         let Some(table) = schema.tables().find(|table| table.stored_table_name() == read.relation)
@@ -369,7 +383,9 @@ fn decides_on_hidden_rows(
 /// rows the replica does not hold: the policy no fact the read rests on
 /// implies, the column the acting role may not select, or a read the proof
 /// cannot follow.
-fn unconfined_reason(read: &UnconfinedRead<'_, ParserDB>) -> String {
+fn unconfined_reason<DB: sql_traits::traits::DatabaseLike>(
+    read: &UnconfinedRead<'_, DB>,
+) -> String {
     let through = read.through();
     let names: Vec<&str> = through.iter().map(|function| function.name()).collect();
     let reader = names.last().copied().unwrap_or_default();
@@ -462,10 +478,10 @@ impl Filler<'_> {
 /// # Errors
 ///
 /// Fails as [`chain::read`] does.
-pub(crate) fn server_filled<'o>(
+pub(crate) fn server_filled<'o, DB: sql_traits::traits::DatabaseLike>(
     table: &CreateTable,
-    schema: &ParserDB,
-    options: &'o TranslationContext<'_>,
+    schema: &DB,
+    options: &'o TranslationContext<'_, DB>,
 ) -> Result<Vec<Filler<'o>>, Error> {
     fillers(table, schema, options, true)
 }
@@ -477,10 +493,10 @@ pub(crate) fn server_filled<'o>(
 /// # Errors
 ///
 /// Fails as [`chain::read`] does.
-pub(crate) fn replica_filled<'o>(
+pub(crate) fn replica_filled<'o, DB: sql_traits::traits::DatabaseLike>(
     table: &CreateTable,
-    schema: &ParserDB,
-    options: &'o TranslationContext<'_>,
+    schema: &DB,
+    options: &'o TranslationContext<'_, DB>,
 ) -> Result<Vec<Filler<'o>>, Error> {
     fillers(table, schema, options, false)
 }
@@ -488,10 +504,10 @@ pub(crate) fn replica_filled<'o>(
 /// The `BEFORE` row triggers the batch leaves on `table` that assign fields
 /// of `NEW`, those the replica leaves to the server when `left_out` and those
 /// it runs otherwise. One the acting role never fires is neither.
-fn fillers<'o>(
+fn fillers<'o, DB: sql_traits::traits::DatabaseLike>(
     table: &CreateTable,
-    schema: &ParserDB,
-    options: &'o TranslationContext<'_>,
+    schema: &DB,
+    options: &'o TranslationContext<'_, DB>,
     left_out: bool,
 ) -> Result<Vec<Filler<'o>>, Error> {
     let key = TableKey::from(table);
@@ -549,11 +565,11 @@ impl Footprint {
     /// # Errors
     ///
     /// Fails as [`chain::read`] does.
-    pub(crate) fn of(
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
         trigger: &impl TriggerLike,
-        function: Option<&CreateFunction>,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        function: Option<&DB::Function>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
         // Translation refuses a trigger whose function the schema lacks first.
         let Some(function) = function else { return Ok(Self::unread()) };
@@ -608,13 +624,13 @@ fn action_writes_rows(action: Option<ReferentialAction>) -> Option<ReferentialAc
 /// # Errors
 ///
 /// Fails as [`OffReplica::of`] does.
-pub(crate) fn foreign_key_left_to_server<'name>(
+pub(crate) fn foreign_key_left_to_server<'name, DB: sql_traits::traits::DatabaseLike>(
     target: &ObjectName,
     referenced: impl Iterator<Item = (&'name str, bool)>,
     (name, columns): (Option<&str>, impl Iterator<Item = &'name str>),
     table: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<bool, Error> {
     let reason = match reason_left_to_server(options) {
@@ -662,11 +678,11 @@ pub(crate) fn foreign_key_left_to_server<'name>(
 /// # Errors
 ///
 /// Fails as [`runs_actions`] does.
-pub(crate) fn added_key_check_left_to_server(
+pub(crate) fn added_key_check_left_to_server<DB: sql_traits::traits::DatabaseLike>(
     key: &ForeignKeyConstraint,
     table: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<bool, Error> {
     if options.get_server_derived_write_function().is_none() {
@@ -725,7 +741,9 @@ fn key_name<'name>(
 
 /// Why the replica leaves every key to the server, or `None` when it keeps
 /// them.
-fn reason_left_to_server(options: &TranslationContext<'_>) -> Option<String> {
+fn reason_left_to_server<DB: sql_traits::traits::DatabaseLike>(
+    options: &TranslationContext<'_, DB>,
+) -> Option<String> {
     options.is_foreign_keys_omitted().then(|| {
         "the replica holds a partial copy of the rows, so the server checks every foreign key \
          and runs its actions when it applies the upload"
@@ -739,11 +757,11 @@ fn reason_left_to_server(options: &TranslationContext<'_>) -> Option<String> {
 /// # Errors
 ///
 /// Fails as [`foreign_key_left_to_server`] does.
-pub(crate) fn column_without_keys_left_to_server(
+pub(crate) fn column_without_keys_left_to_server<DB: sql_traits::traits::DatabaseLike>(
     column: &ColumnDef,
     table: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<ColumnDef>, Error> {
     let mut kept: Option<Vec<_>> = None;
@@ -776,10 +794,10 @@ pub(crate) fn column_without_keys_left_to_server(
 
 /// `statements`, a trigger body, with each run of consecutive statements
 /// writing rows between `SELECT function(1)` and `SELECT function(-1)`.
-pub(crate) fn marked(
+pub(crate) fn marked<DB: sql_traits::traits::DatabaseLike>(
     statements: Vec<Statement>,
     function: &str,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Vec<Statement> {
     let call = |step: i64| {
         crate::impls::ast_builder::select_expression_statement(

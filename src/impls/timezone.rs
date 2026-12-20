@@ -4,8 +4,7 @@
 //! two `AT TIME ZONE` operations, so the rule and the type resolution it needs
 //! live here rather than in either direction.
 
-use sql_traits::structs::ParserDB;
-use sqlparser::ast::{DataType, Expr, Value, ValueWithSpan};
+use sqlparser::ast::{Expr, Value, ValueWithSpan};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -91,12 +90,15 @@ pub(crate) enum TimestampAwareness {
 /// Both directions need this and must agree: the forward direction negates an
 /// aware operand's offset, so the reverse direction has to negate it back.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn timestamp_awareness(
+pub(crate) fn timestamp_awareness<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<TimestampAwareness>, crate::errors::Error> {
-    fn from_data_type(data_type: &DataType, schema: &ParserDB) -> Option<TimestampAwareness> {
+    fn from_data_type<DB: sql_traits::traits::DatabaseLike>(
+        data_type: &DB::DataType,
+        schema: &DB,
+    ) -> Option<TimestampAwareness> {
         use crate::impls::type_kind::TypeKind;
         match TypeKind::of(data_type, schema) {
             TypeKind::Timestamp { zoned: true, .. } => Some(TimestampAwareness::Aware),
@@ -109,8 +111,18 @@ pub(crate) fn timestamp_awareness(
 
     Ok(match expr {
         Expr::Nested(inner) => timestamp_awareness(inner, schema, options)?,
-        Expr::TypedString(typed) => from_data_type(&typed.data_type, schema),
-        Expr::Cast { data_type, .. } => from_data_type(data_type, schema),
+        Expr::TypedString(typed) => {
+            from_data_type(
+                crate::impls::type_kind::written_type(&typed.data_type, schema).as_ref(),
+                schema,
+            )
+        }
+        Expr::Cast { data_type, .. } => {
+            from_data_type(
+                crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+                schema,
+            )
+        }
         // `AT TIME ZONE` inverts what it is given, so a nested one resolves.
         // Measured with `pg_typeof` on PostgreSQL 16: a bare timestamp answers
         // `timestamp with time zone` and a timestamptz answers `timestamp
@@ -140,9 +152,12 @@ pub(crate) fn timestamp_awareness(
             Some(TimestampAwareness::Aware)
         }
         Expr::Value(value) if options.parameter_type(&value.value).is_some() => {
-            options
-                .parameter_type(&value.value)
-                .and_then(|data_type| from_data_type(data_type, schema))
+            options.parameter_type(&value.value).and_then(|data_type| {
+                from_data_type(
+                    crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+                    schema,
+                )
+            })
         }
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             declared_in_scope(
@@ -190,11 +205,11 @@ pub(crate) fn flipped_shifting_offset(modifier: &str) -> Option<String> {
 /// timestamp and a timestamptz shift opposite ways, so this has to flip it
 /// back. An operand not known to be a timestamp is refused, and the message
 /// names the reason.
-pub(crate) fn at_time_zone_for_modifier(
+pub(crate) fn at_time_zone_for_modifier<DB: sql_traits::traits::DatabaseLike>(
     modifier: String,
     timestamp: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<String, Error> {
     let flipped = flipped_shifting_offset(&modifier);
 
@@ -224,10 +239,10 @@ pub(crate) fn at_time_zone_for_modifier(
 
 /// Rebuilds the `AT TIME ZONE` a shape in [`super::datetime_helpers`] was
 /// lowered to, or `None` when `expr` is not one of those shapes.
-pub(crate) fn restore_at_time_zone(
+pub(crate) fn restore_at_time_zone<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<Result<Expr, Error>> {
     let (operand, zone) = super::datetime_helpers::at_time_zone_of(expr)?;
     Some(operand.reverse_translate(schema, options).map(|operand| {

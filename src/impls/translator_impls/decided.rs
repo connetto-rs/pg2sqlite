@@ -19,7 +19,7 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, utils::walk::walk_expressions};
+use sql_traits::utils::walk::walk_expressions;
 use sqlparser::{
     ast::{
         BinaryOperator, CaseWhen, Expr, Function, Value, helpers::attached_token::AttachedToken,
@@ -43,15 +43,15 @@ use crate::{
 
 /// What decides the conditions of one helper's body or one policy's
 /// condition.
-pub(crate) struct Decider<'d, 'o> {
-    pub(crate) schema: &'d ParserDB,
-    pub(crate) options: &'d TranslationContext<'o>,
+pub(crate) struct Decider<'d, 'o, DB: sql_traits::traits::DatabaseLike> {
+    pub(crate) schema: &'d DB,
+    pub(crate) options: &'d TranslationContext<'o, DB>,
     /// What a node of the condition reads, for a node standing for a
     /// parameter or a call.
     pub(crate) bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
 }
 
-impl<'d, 'o> Decider<'d, 'o> {
+impl<'d, 'o, DB: sql_traits::traits::DatabaseLike> Decider<'d, 'o, DB> {
     /// Writes `expr` as its value when it is a decided condition, as the arms
     /// its decided conditions leave when it is a `CASE`, and as its boolean
     /// operand when it is an `AND` or `OR` whose other operand is decided and
@@ -197,7 +197,7 @@ impl<'d, 'o> Decider<'d, 'o> {
     }
 
     /// The scope a condition is decided in.
-    fn context(&self) -> DecidingContext<'d, 'o> {
+    fn context(&self) -> DecidingContext<'d, 'o, DB> {
         DecidingContext::new(self.schema, self.options, self.bound)
     }
 

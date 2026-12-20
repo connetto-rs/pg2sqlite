@@ -7,7 +7,7 @@
 //! calendar with SQLite's date modifiers when the zone keeps one offset, and
 //! through the function the application registers when the offset changes.
 
-use sql_traits::{errors::DeploymentError, structs::ParserDB};
+use sql_traits::errors::DeploymentError;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -87,8 +87,8 @@ impl ZoneUnavailable {
 /// The request's zone, from the deployment in `options` against the roles and
 /// role settings `schema` declares, the acting role's when `options` names
 /// one and the zone the connection has before any `SET ROLE` otherwise.
-pub(crate) fn resolve(
-    schema: &ParserDB,
+pub(crate) fn resolve<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<RequestZone, ZoneUnavailable> {
     let deployment = options.get_deployment().ok_or(ZoneUnavailable::NoDeployment)?;

@@ -4,7 +4,7 @@ use alloc::{borrow::Cow, collections::BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{ColumnScope, ParserDB, QueryOutput},
+    structs::{ColumnScope, QueryOutput},
     utils::walk::{walk, walk_mut},
 };
 use sqlparser::ast::{
@@ -24,10 +24,10 @@ use crate::no_std::prelude::*;
 /// Completes each CTE's column list with its source output names, so a
 /// partial column list, which SQLite refuses, names every output as
 /// PostgreSQL does.
-pub(super) fn pin_output_names(
+pub(super) fn pin_output_names<DB: sql_traits::traits::DatabaseLike>(
     with: &mut With,
     source: &With,
-    scope: &ColumnScope<'_, '_, ParserDB>,
+    scope: &ColumnScope<'_, '_, DB>,
 ) {
     for (cte, written) in with.cte_tables.iter_mut().zip(&source.cte_tables) {
         let Some(outputs) = scope.scope_for_query(&written.query) else { continue };

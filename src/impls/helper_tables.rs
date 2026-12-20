@@ -5,10 +5,7 @@
 use alloc::collections::BTreeSet;
 
 use pg2sqlite_runtime::statement_refusals::TABLE as REFUSALS;
-use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, TableLike},
-};
+use sql_traits::traits::TableLike;
 use sqlparser::ast::{AlterTableOperation, ObjectName, ObjectType, RenameTableNameKind, Statement};
 
 use super::{
@@ -40,11 +37,11 @@ use crate::{
 ///
 /// Returns the errors resolving the acting role or a table's physical name
 /// meets.
-pub(crate) fn listed<'s>(
+pub(crate) fn listed<'s, DB: sql_traits::traits::DatabaseLike>(
     units: impl IntoIterator<Item = (&'s [Statement], Option<&'s Statement>)>,
     tables: &[TableManifestEntry],
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
+    schema: &DB,
+    context: &TranslationContext<'_, DB>,
 ) -> Result<Vec<HelperTable>, Error> {
     let mut source_tables = BTreeSet::new();
     for table in schema.tables() {
@@ -75,11 +72,11 @@ pub(crate) fn listed<'s>(
     Ok(helpers)
 }
 
-fn apply(
+fn apply<DB: sql_traits::traits::DatabaseLike>(
     helpers: &mut Vec<HelperTable>,
     source: Option<&Statement>,
     statement: &Statement,
-    context: &TranslationContext<'_>,
+    context: &TranslationContext<'_, DB>,
 ) {
     match statement {
         Statement::CreateTable(create) => {
@@ -122,7 +119,10 @@ fn apply(
 
 /// The kind of helper `name` names when a `CREATE TABLE` creates it, `None`
 /// for a table of the source's.
-fn table_kind(name: &ObjectName, context: &TranslationContext<'_>) -> Option<HelperKind> {
+fn table_kind<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    context: &TranslationContext<'_, DB>,
+) -> Option<HelperKind> {
     let unqualified = last_ident_value_or_display(name);
     let is = |fixed: &str| unqualified.eq_ignore_ascii_case(fixed);
     if is(definer::STACK) {

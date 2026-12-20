@@ -1,6 +1,5 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Function` type.
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, DuplicateTreatment, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, UnaryOperator, Value,
@@ -308,18 +307,18 @@ fn reject_over_on_scalar(func: &Function) -> Result<(), crate::errors::Error> {
 /// # Errors
 ///
 /// Propagates the error an argument, parameter or window translation answers.
-fn rebuilt_function(
+fn rebuilt_function<DB: sql_traits::traits::DatabaseLike>(
     name: ObjectName,
     func: Function,
     args: FunctionArguments,
     filter: Option<Box<Expr>>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
     Ok(Expr::Function(Function {
         name,
-        parameters: translate_function_arguments::<Forward>(
+        parameters: translate_function_arguments::<Forward, DB>(
             &func.parameters,
             schema,
             options,
@@ -369,11 +368,11 @@ fn literal_field_argument<'a>(
 /// A literal scale is folded into a literal factor, keeping `pow` out of the
 /// emitted SQL. A computed scale needs `pow`, which ships only under
 /// `SQLITE_ENABLE_MATH_FUNCTIONS`, and is refused without it.
-fn truncate_to_scale(
+fn truncate_to_scale<DB: sql_traits::traits::DatabaseLike>(
     x: Expr,
     scale: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
     // A literal scale outside the foldable range is refused rather than sent
@@ -428,11 +427,11 @@ fn truncate_to_scale(
 /// column held as minor units has to be multiplied up: PostgreSQL answers
 /// `mod(1.50, 2)` as `1.50`, which is the stored `150 % 200`, where `150 % 2`
 /// answered zero. Neither operand carrying a scale leaves both alone.
-fn aligned_minor_unit_operands(
+fn aligned_minor_unit_operands<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(Expr, Expr), crate::errors::Error> {
     let left_scale = scale_of(left, schema, options).unwrap_or(0);
@@ -467,10 +466,10 @@ fn round_to_multiple_of_ten(value: Expr, scale: u32, digits: u32) -> Expr {
 ///
 /// `concat(100.00, 'x')` answers `100.00x` on the server, where the stored
 /// count concatenated as `10000x`.
-fn concatenated_operand(
+fn concatenated_operand<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
     if let Some(text) =
@@ -638,10 +637,10 @@ fn qualified_call_message(name: &ObjectName) -> String {
 
 /// Translates a call, deciding first whether this crate may claim the written
 /// name as the catalogue's.
-fn translate_function(
+fn translate_function<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     args: &FunctionArguments,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> FunctionTranslation {
     match classify_written_name(name) {
         WrittenName::Catalog(catalog) => translate_catalog_function(&catalog, args, options),
@@ -654,10 +653,10 @@ fn translate_function(
 }
 
 /// Whether the call's numeric output is emitted as minor units.
-pub(crate) fn uses_minor_units(
+pub(crate) fn uses_minor_units<DB: sql_traits::traits::DatabaseLike>(
     function: &Function,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     let arguments = function_argument_exprs(&function.args);
     match translate_function(&function.name, &function.args, options) {
@@ -673,10 +672,10 @@ pub(crate) fn uses_minor_units(
 }
 
 #[allow(clippy::too_many_lines)]
-fn translate_catalog_function(
+fn translate_catalog_function<DB: sql_traits::traits::DatabaseLike>(
     original_name: &str,
     args: &FunctionArguments,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> FunctionTranslation {
     // The roles and settings a statement reads, wherever they are named. The
     // deployment says what each holds, and it applies to a query exactly as
@@ -1272,10 +1271,10 @@ fn classify_bytea_encoding(name: &str, args: &FunctionArguments) -> FunctionTran
 ///
 /// When SQLiteGIS is on, an `ST_`-shaped name is additionally checked for
 /// arity, since the catalog records which arities the extension implements.
-fn classify_unrecognised_function(
+fn classify_unrecognised_function<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     args: &FunctionArguments,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> FunctionTranslation {
     let class = crate::impls::sqlite_functions::classify(name);
     if class.sqlite_builtin
@@ -1347,7 +1346,10 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
 /// Recognised syntactically, so a column's document is found by `json_value`
 /// from its type.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn is_already_json(expr: &Expr, schema: &ParserDB) -> bool {
+pub(crate) fn is_already_json<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+) -> bool {
     const JSON_VALUED: [&str; 10] = [
         "json",
         "jsonb",
@@ -1368,7 +1370,10 @@ pub(crate) fn is_already_json(expr: &Expr, schema: &ParserDB) -> bool {
         // documents together.
         Expr::Cast { data_type, .. } => {
             matches!(
-                crate::impls::type_kind::TypeKind::of(data_type, schema),
+                crate::impls::type_kind::TypeKind::of(
+                    crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+                    schema
+                ),
                 crate::impls::type_kind::TypeKind::Json | crate::impls::type_kind::TypeKind::Jsonb
             )
         }
@@ -1431,10 +1436,10 @@ fn replace_argument(args: &mut FunctionArguments, index: usize, replacement: Exp
 /// False for anything with no declared type to consult, a literal or a computed
 /// expression, since those are not the case this guards and refusing them would
 /// refuse valid PostgreSQL.
-fn resolves_to_non_textual_column(
+fn resolves_to_non_textual_column<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, crate::errors::Error> {
     const TEXTUAL: [&str; 7] =
         ["text", "varchar", "character varying", "char", "bpchar", "citext", "name"];
@@ -1455,10 +1460,10 @@ fn resolves_to_non_textual_column(
 /// accepted only when every column with that name in the schema agrees, since
 /// guessing between the two is wrong half the time in either direction.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn carries_json(
+pub(crate) fn carries_json<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, crate::errors::Error> {
     if is_already_json(expr, schema) {
         return Ok(true);
@@ -1479,9 +1484,9 @@ pub(crate) fn carries_json(
 }
 
 /// Whether a declared type holds a JSON document once translated.
-fn is_json_document_type(
-    data_type: &sqlparser::ast::DataType,
-    schema: &ParserDB,
+fn is_json_document_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> bool {
     use crate::impls::type_kind::TypeKind;
@@ -1798,10 +1803,10 @@ impl crate::traits::translator::TranslatorWithContext for Function {
 
     #[cfg_attr(feature = "std", recursive::recursive)]
     #[allow(clippy::too_many_lines)]
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         if self.uses_odbc_syntax {
@@ -1892,7 +1897,9 @@ impl crate::traits::translator::TranslatorWithContext for Function {
         {
             return Ok(Expr::Function(Function {
                 name: ObjectName::from(vec![Ident::new(routed)]),
-                args: translate_function_arguments::<Forward>(&func.args, schema, options, emit)?,
+                args: translate_function_arguments::<Forward, DB>(
+                    &func.args, schema, options, emit,
+                )?,
                 ..func
             }));
         }
@@ -1915,7 +1922,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
 
         match translate_function(&func.name, &func.args, options) {
             FunctionTranslation::Rename(new_name) => {
-                let args = translate_function_arguments_with::<Forward>(
+                let args = translate_function_arguments_with::<Forward, DB>(
                     &func.args,
                     schema,
                     options,
@@ -2638,7 +2645,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             }
             FunctionTranslation::StringAgg => {
                 let mut args =
-                    translate_function_arguments::<Forward>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
                 if let FunctionArguments::List(list) = &mut args
                     && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
                     && list.args.len() == 2
@@ -2740,7 +2747,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 };
                 let element = json_value(argument, "json_agg", schema, options, emit)?;
                 let mut args =
-                    translate_function_arguments::<Forward>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
                 replace_argument(&mut args, 0, element);
                 let filter = func.filter.clone();
                 let aggregate = rebuilt_function(
@@ -2769,7 +2776,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 let key = json_key(key, "json_object_agg", schema, options, emit)?;
                 let value = json_value(value, "json_object_agg", schema, options, emit)?;
                 let mut args =
-                    translate_function_arguments::<Forward>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
                 replace_argument(&mut args, 0, key);
                 replace_argument(&mut args, 1, value);
                 let filter = func.filter.clone();
@@ -2799,7 +2806,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     options,
                 )?;
                 let translated_args_list =
-                    translate_function_arguments::<Forward>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
                 let filter = func.filter.clone();
                 let aggregate = rebuilt_function(
                     ObjectName::from(vec![Ident::new("json_group_array")]),
@@ -2820,7 +2827,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             FunctionTranslation::BooleanAggregate { conjunction } => {
                 extract_exactly(&func.args, 1, &func.name.to_string())?;
                 let mut args =
-                    translate_function_arguments::<Forward>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
                 if let FunctionArguments::List(list) = &mut args
                     && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(operand))) =
                         list.args.first_mut()
@@ -2974,7 +2981,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 session_variable::translate_session_read(&read, schema, options)
             }
             FunctionTranslation::PassThrough => {
-                let translated_args = translate_function_arguments_with::<Forward>(
+                let translated_args = translate_function_arguments_with::<Forward, DB>(
                     &func.args,
                     schema,
                     options,

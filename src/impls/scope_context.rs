@@ -8,7 +8,10 @@
 
 use core::{convert::Infallible, ops::ControlFlow};
 
-use sql_traits::{structs::ParserDB, traits::FunctionLike, utils::walk::walk_expressions};
+use sql_traits::{
+    traits::{DataTypeLike as _, FunctionLike},
+    utils::walk::walk_expressions,
+};
 use sqlparser::{
     ast::{BinaryOperator, Expr, Function, InTarget, Query},
     dialect::PostgreSqlDialect,
@@ -37,9 +40,9 @@ use crate::{
 };
 
 /// The scope expr-eval reads a translated expression's references in.
-struct ScopeContext<'s, 'o, 'c> {
-    schema: &'s ParserDB,
-    options: &'o TranslationContext<'c>,
+struct ScopeContext<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
+    schema: &'s DB,
+    options: &'o TranslationContext<'c, DB>,
 }
 
 /// The type PostgreSQL gives `expr`, as far as the statement settles it.
@@ -49,10 +52,10 @@ struct ScopeContext<'s, 'o, 'c> {
 /// Returns the refusal a reference in `expr` raises when its scope cannot be
 /// read.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn expression_type(
+pub(crate) fn expression_type<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Type>, Error> {
     Ok(expression_evaluation(expr, schema, options)?.ty().cloned())
 }
@@ -63,10 +66,10 @@ pub(crate) fn expression_type(
 ///
 /// Returns a reference's scope refusal.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn expression_evaluation(
+pub(crate) fn expression_evaluation<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Evaluation, Error> {
     evaluate(expr, &PostgreSqlDialect {}, &mut ScopeContext { schema, options }, &Guarantees::new())
 }
@@ -74,10 +77,10 @@ pub(crate) fn expression_evaluation(
 /// Whether `expr` may hold an infinity once SQLite's date functions read it.
 /// Text holds none in PostgreSQL but reads as one here, and so may a value of
 /// a type the statement does not settle.
-pub(crate) fn may_hold_infinity(
+pub(crate) fn may_hold_infinity<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> bool {
     use sql_values::postgres::BuiltinType::{
         Bigint, Date, DoublePrecision, Integer, Interval, Numeric, Real, Smallint, Time, TimeTz,
@@ -123,17 +126,17 @@ fn builtin(function: &Function) -> Option<Builtin> {
 /// what `bound` answers, a session read the replica answers with a literal
 /// reads that literal, a subquery selecting from nothing returns its one
 /// row, and an `OR` and each `AND` term of it run left to right.
-pub(crate) struct DecidingContext<'d, 'c> {
-    scope: ScopeContext<'d, 'd, 'c>,
+pub(crate) struct DecidingContext<'d, 'c, DB: sql_traits::traits::DatabaseLike> {
+    scope: ScopeContext<'d, 'd, 'c, DB>,
     bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
 }
 
-impl<'d, 'c> DecidingContext<'d, 'c> {
+impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
     /// The deciding scope of `schema` under `options`, where `bound` answers
     /// what a node standing for a parameter or a call reads.
     pub(crate) fn new(
-        schema: &'d ParserDB,
-        options: &'d TranslationContext<'c>,
+        schema: &'d DB,
+        options: &'d TranslationContext<'c, DB>,
         bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
     ) -> Self {
         Self { scope: ScopeContext { schema, options }, bound }
@@ -295,7 +298,7 @@ impl<'d, 'c> DecidingContext<'d, 'c> {
     }
 }
 
-impl Context for DecidingContext<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Context for DecidingContext<'_, '_, DB> {
     type Reference = String;
     type Type = Infallible;
     type Operator = Infallible;
@@ -360,7 +363,7 @@ impl Context for DecidingContext<'_, '_> {
     }
 }
 
-impl Context for ScopeContext<'_, '_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'_, '_, '_, DB> {
     type Reference = String;
     type Type = Infallible;
     type Operator = Infallible;
@@ -383,7 +386,7 @@ impl Context for ScopeContext<'_, '_, '_> {
                     self.schema,
                     self.options,
                     |column| {
-                        builtin_type(column.data_type())
+                        builtin_type(column.data_type().spelled(self.schema).as_ref())
                             .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
                     },
                     |expression, schema, options| {
@@ -437,7 +440,7 @@ impl Context for ScopeContext<'_, '_, '_> {
                 self.schema,
                 self.options,
                 |column| {
-                    builtin_type(column.data_type())
+                    builtin_type(column.data_type().spelled(self.schema).as_ref())
                         .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
                 },
                 |expression, schema, options| {

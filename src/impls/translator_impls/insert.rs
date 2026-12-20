@@ -3,45 +3,40 @@
 
 use pg2sqlite_runtime::write_guard::{permission_denied, sequence_permission_denied};
 use sql_traits::{
-    structs::{ColumnScope, IdentifierCase, ParserDB, QueryOutput},
+    structs::{ColumnScope, IdentifierCase, QueryOutput},
     traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike, UniqueIndexLike},
 };
 use sqlparser::ast::{
-    AssignmentTarget, DataType, Expr, Ident, Insert, ObjectName, Query, SelectItem, SetExpr,
-    TableObject, TableWithJoins,
+    AssignmentTarget, Expr, Ident, Insert, ObjectName, Query, SelectItem, SetExpr, TableObject,
+    TableWithJoins,
 };
 
 use super::helpers::Forward;
+use crate::impls::{
+    object_name::{
+        COLUMN_LOOKUP_CASE, declared_column_ident, last_ident, last_ident_value_or_display,
+        normalize_schema_qualified_object_name_for_sqlite, quoted_ident, resolve_translation_table,
+    },
+    privileges::RoleTable,
+    shared_helpers::{
+        ColumnReferences, ColumnRewrites, carries_default_keyword, declares_always_identity,
+        extract_columns_from_expr, is_default_keyword, is_generated_expression_column,
+        reject_generated_key_assignment, substituted_assignment_default,
+        translate_conflict_predicate, translate_on_conflict_do_update, without_generated_defaults,
+    },
+    translator_impls::rls,
+};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
-use crate::{
-    impls::{
-        object_name::{
-            COLUMN_LOOKUP_CASE, declared_column_ident, last_ident, last_ident_value_or_display,
-            normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
-            resolve_translation_table,
-        },
-        privileges::RoleTable,
-        shared_helpers::{
-            ColumnReferences, ColumnRewrites, carries_default_keyword, declares_always_identity,
-            extract_columns_from_expr, is_default_keyword, is_generated_expression_column,
-            reject_generated_key_assignment, substituted_assignment_default,
-            translate_conflict_predicate, translate_on_conflict_do_update,
-            without_generated_defaults,
-        },
-        translator_impls::rls,
-    },
-    traits::translator::TranslatorWithContext,
-};
-type ParserTable = <ParserDB as DatabaseLike>::Table;
+type ParserTable<DB> = <DB as DatabaseLike>::Table;
 
-struct ResolvedInsertTarget<'schema> {
-    table: Option<&'schema ParserTable>,
+struct ResolvedInsertTarget<'schema, DB: sql_traits::traits::DatabaseLike> {
+    table: Option<&'schema ParserTable<DB>>,
     error: Option<crate::errors::Error>,
 }
 
-impl<'schema> ResolvedInsertTarget<'schema> {
-    fn new(table: &TableObject, schema: &'schema ParserDB) -> Self {
+impl<'schema, DB: sql_traits::traits::DatabaseLike> ResolvedInsertTarget<'schema, DB> {
+    fn new(table: &TableObject, schema: &'schema DB) -> Self {
         let TableObject::TableName(name) = table else {
             return Self { table: None, error: None };
         };
@@ -51,14 +46,14 @@ impl<'schema> ResolvedInsertTarget<'schema> {
         }
     }
 
-    fn optional(&self) -> Option<&'schema ParserTable> {
+    fn optional(&self) -> Option<&'schema ParserTable<DB>> {
         self.table
     }
 
     fn required(
         &mut self,
         missing: impl FnOnce() -> crate::errors::Error,
-    ) -> Result<&'schema ParserTable, crate::errors::Error> {
+    ) -> Result<&'schema ParserTable<DB>, crate::errors::Error> {
         if let Some(error) = self.error.take() {
             return Err(error);
         }
@@ -80,9 +75,9 @@ pub(crate) fn insert_relation_query(insert: &Insert, name: &ObjectName) -> Query
 }
 
 /// Builds the relation whose columns an insert target alias names.
-fn insert_target_scope_query(
+fn insert_target_scope_query<DB: sql_traits::traits::DatabaseLike>(
     insert: &Insert,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Option<Query>, crate::errors::Error> {
     if let TableObject::TableName(name) = &insert.table
         && last_ident(name).is_some()
@@ -96,10 +91,10 @@ fn insert_target_scope_query(
 impl crate::traits::translator::TranslatorWithContext for Insert {
     type SQLiteEntry = Insert;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         // Databricks SQL, parseable in every dialect since upstream #2403;
@@ -191,7 +186,7 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             .and_then(|query| query.body.as_select())
             .and_then(|select| select.from.first())
             .map(|target| &target.relation);
-        let returning = crate::impls::returning_scope::translate_target_returning::<Forward>(
+        let returning = crate::impls::returning_scope::translate_target_returning::<Forward, DB>(
             &crate::impls::returning_rows::ReturningRows::insert(self),
             insert.returning.as_deref(),
             (returning_target, "INSERT"),
@@ -255,10 +250,10 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
 ///
 /// Returns an error when the schema cannot list the table's columns or build
 /// the source's scope.
-fn name_implied_columns(
+fn name_implied_columns<DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
     if !insert.columns.is_empty() {
         return Ok(());
@@ -300,9 +295,9 @@ fn name_implied_columns(
 ///
 /// Returns an error when the schema cannot list the table's columns, or when
 /// several rows are left with no column, which SQLite has no spelling for.
-fn drop_generated_defaults(
+fn drop_generated_defaults<DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<(), crate::errors::Error> {
     if !carries_default(insert) {
         return Ok(());
@@ -376,10 +371,10 @@ fn drop_generated_defaults(
 /// # Errors
 ///
 /// Returns an error when the source's scope cannot be built.
-fn wildcard_width(
+fn wildcard_width<DB: sql_traits::traits::DatabaseLike>(
     source: &Query,
-    written: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    written: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<usize>, crate::errors::Error> {
     let with_statement_ctes;
     let source = match (&source.with, options.cte_clause()) {
@@ -420,13 +415,13 @@ fn conflict_update_scope_query(insert: &Insert) -> Query {
 
 /// Translates the `ON CONFLICT` clause onto `insert`, refusing every other
 /// `ON` clause.
-fn translate_on_insert(
+fn translate_on_insert<DB: sql_traits::traits::DatabaseLike>(
     original: &Insert,
     insert: &mut Insert,
-    target: &mut ResolvedInsertTarget<'_>,
-    rewrites: &ColumnRewrites,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    target: &mut ResolvedInsertTarget<'_, DB>,
+    rewrites: &ColumnRewrites<DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
 ) -> Result<(), crate::errors::Error> {
     let Some(on_insert) = insert.on.take() else {
@@ -445,7 +440,7 @@ fn translate_on_insert(
     )?;
     let mut conflict_target =
         rewrite_conflict_interval_columns(conflict_target, target, schema, options)?;
-    translate_conflict_predicate::<Forward>(&mut conflict_target, schema, options, emit)?;
+    translate_conflict_predicate::<Forward, DB>(&mut conflict_target, schema, options, emit)?;
     match &on_conflict.action {
         sqlparser::ast::OnConflictAction::DoNothing => {
             // Unlike `INSERT OR IGNORE`, this keeps CHECK and NOT NULL errors.
@@ -484,7 +479,7 @@ fn translate_on_insert(
             insert.on = Some(sqlparser::ast::OnInsert::OnConflict(sqlparser::ast::OnConflict {
                 conflict_target,
                 action: sqlparser::ast::OnConflictAction::DoUpdate(
-                    translate_on_conflict_do_update::<Forward>(
+                    translate_on_conflict_do_update::<Forward, DB>(
                         do_update, schema, options, rewrites, emit,
                     )?,
                 ),
@@ -519,11 +514,11 @@ fn disambiguate_upsert_source(insert: &mut Insert) {
 
 /// Resolves a conflict target to the form SQLite spells it, routing the
 /// named form and the predicate form to their own lookups.
-fn resolve_conflict_target(
+fn resolve_conflict_target<DB: sql_traits::traits::DatabaseLike>(
     conflict_target: Option<&sqlparser::ast::ConflictTarget>,
     table: &TableObject,
-    target: &mut ResolvedInsertTarget<'_>,
-    schema: &ParserDB,
+    target: &mut ResolvedInsertTarget<'_, DB>,
+    schema: &DB,
 ) -> Result<Option<sqlparser::ast::ConflictTarget>, crate::errors::Error> {
     match conflict_target {
         Some(sqlparser::ast::ConflictTarget::OnConstraint(constraint)) => {
@@ -547,11 +542,11 @@ fn resolve_conflict_target(
 ///
 /// A constraint that cannot be resolved is an error, because guessing a
 /// different target would silently upsert on the wrong conflict.
-fn resolve_on_constraint(
+fn resolve_on_constraint<DB: sql_traits::traits::DatabaseLike>(
     constraint: &sqlparser::ast::ObjectName,
     table: &TableObject,
-    target: &mut ResolvedInsertTarget<'_>,
-    schema: &ParserDB,
+    target: &mut ResolvedInsertTarget<'_, DB>,
+    schema: &DB,
 ) -> Result<Option<sqlparser::ast::ConflictTarget>, crate::errors::Error> {
     let wanted = last_ident_value_or_display(constraint);
     let TableObject::TableName(table_name) = table else {
@@ -590,11 +585,11 @@ fn resolve_on_constraint(
 /// The conflict target's interval columns rewritten to the comparison key,
 /// since the companion unique index the DDL moves the constraint onto is the
 /// arbiter SQLite matches.
-fn rewrite_conflict_interval_columns(
+fn rewrite_conflict_interval_columns<DB: sql_traits::traits::DatabaseLike>(
     conflict_target: Option<sqlparser::ast::ConflictTarget>,
-    target: &ResolvedInsertTarget<'_>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    target: &ResolvedInsertTarget<'_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<sqlparser::ast::ConflictTarget>, crate::errors::Error> {
     let Some(sqlparser::ast::ConflictTarget::Columns { columns, predicate }) = conflict_target
     else {
@@ -636,12 +631,12 @@ fn rewrite_conflict_interval_columns(
 /// target predicate implies, while SQLite compares the two expressions
 /// structurally. Implication is read as conjunct containment, so the emitted
 /// predicate is the index's own and SQLite picks the same index.
-fn resolve_arbiter_predicate(
+fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
     columns: &[sqlparser::ast::Ident],
     predicate: &sqlparser::ast::Expr,
     table: &TableObject,
-    target: &mut ResolvedInsertTarget<'_>,
-    schema: &ParserDB,
+    target: &mut ResolvedInsertTarget<'_, DB>,
+    schema: &DB,
 ) -> Result<Option<sqlparser::ast::ConflictTarget>, crate::errors::Error> {
     let unresolvable = || unresolvable_arbiter(columns, predicate, table);
     let resolved_table = target.required(unresolvable)?;
@@ -734,12 +729,12 @@ fn unresolvable_constraint(constraint: &str, table: &str) -> crate::errors::Erro
 /// measured on PostgreSQL 16. The substitution happens before the shared
 /// translator runs, so the raw PostgreSQL default flows through the ordinary
 /// translate and finish pipeline like any written value.
-fn substitute_do_update_defaults(
+fn substitute_do_update_defaults<DB: sql_traits::traits::DatabaseLike>(
     do_update: &sqlparser::ast::DoUpdate,
     table_object: &TableObject,
-    target: &mut ResolvedInsertTarget<'_>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    target: &mut ResolvedInsertTarget<'_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::DoUpdate>, crate::errors::Error> {
     if !do_update.assignments.iter().any(|a| carries_default_keyword(&a.value)) {
@@ -771,10 +766,10 @@ fn substitute_do_update_defaults(
 /// order, which is what PostgreSQL fills an omitted list from. Comparison
 /// against these names is case-insensitive at every caller, to match
 /// PostgreSQL's identifier folding.
-pub(crate) fn insert_column_names(
+pub(crate) fn insert_column_names<DB: sql_traits::traits::DatabaseLike>(
     insert: &Insert,
-    table: &ParserTable,
-    schema: &ParserDB,
+    table: &ParserTable<DB>,
+    schema: &DB,
 ) -> Result<Vec<String>, crate::errors::Error> {
     if insert.columns.is_empty() {
         Ok(table.columns(schema)?.map(|column| column.column_name().to_owned()).collect())
@@ -792,15 +787,15 @@ pub(crate) fn insert_column_names(
 /// supplied a value or left the key alone, so the statement is refused where
 /// it is translated. `DEFAULT` is how PostgreSQL asks for the generated
 /// value and is accepted.
-fn reject_explicit_identity_values(
+fn reject_explicit_identity_values<DB: sql_traits::traits::DatabaseLike>(
     insert: &Insert,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<(), crate::errors::Error> {
     let TableObject::TableName(table_name) = &insert.table else { return Ok(()) };
     let Some(table) = resolve_translation_table(schema, table_name)? else { return Ok(()) };
     let always_generated: Vec<String> = table
         .columns(schema)?
-        .filter(|column| declares_always_identity(column, schema))
+        .filter(|column| declares_always_identity(*column, schema))
         .map(|column| column.column_name().to_owned())
         .collect();
     if always_generated.is_empty() {
@@ -868,10 +863,10 @@ fn reject_generated_always_source(
 /// therefore checks for one FIRST: an insert carrying none must not be made to
 /// resolve its target, which for a function-style table object cannot be
 /// resolved at all.
-fn substitute_default_values(
+fn substitute_default_values<DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(), crate::errors::Error> {
     if !carries_default(insert) {
@@ -906,11 +901,11 @@ fn substitute_default_values(
 }
 
 /// The expression a `DEFAULT` in a `VALUES` row stands for.
-pub(crate) fn default_expr_for_column(
-    table: &<ParserDB as sql_traits::traits::DatabaseLike>::Table,
+pub(crate) fn default_expr_for_column<DB: sql_traits::traits::DatabaseLike>(
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
     column_name: &str,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::Expr, crate::errors::Error> {
     let Some(column) = table.column(column_name, schema, COLUMN_LOOKUP_CASE)? else {
@@ -945,12 +940,12 @@ pub(crate) fn default_expr_for_column(
 /// SQLite translates to a rowid alias. Inserting `NULL` there assigns the next
 /// rowid, so a PostgreSQL `SERIAL PRIMARY KEY` keeps generating values through
 /// the same statement.
-fn is_generated_primary_key(
-    table: &<ParserDB as sql_traits::traits::DatabaseLike>::Table,
+fn is_generated_primary_key<DB: sql_traits::traits::DatabaseLike>(
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
     column_name: &str,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    emit: crate::warnings::WarningSink<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    _emit: crate::warnings::WarningSink<'_>,
 ) -> Result<bool, crate::errors::Error> {
     let mut primary_key = table.primary_key_columns(schema)?;
     let Some(only) = primary_key.next() else { return Ok(false) };
@@ -963,7 +958,11 @@ fn is_generated_primary_key(
     // only the translator knows it becomes `INTEGER`, which is what makes
     // the column a rowid alias.
     Ok(matches!(
-        only.data_type(schema).translate_with_warnings(schema, options, emit)?,
+        crate::impls::translator_impls::data_type::translate_data_type(
+            only.data_type(schema),
+            schema,
+            options
+        )?,
         sqlparser::ast::DataType::Int(_)
             | sqlparser::ast::DataType::Integer(_)
             | sqlparser::ast::DataType::BigInt(_)
@@ -1020,10 +1019,10 @@ fn unknown_default_column(table: &str, column_name: &str) -> crate::errors::Erro
 ///
 /// A projection names the columns of its own `FROM`, so its zone is read in
 /// that scope, which borrows a copy of the source because the walk rewrites it.
-fn assign_insert_values(
+fn assign_insert_values<DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
     let TableObject::TableName(table_name) = &insert.table else { return Ok(()) };
     // The later passes own the refusals for a target that does not resolve.
@@ -1054,16 +1053,16 @@ fn assign_insert_values(
 /// Builds a name → DataType map and calls `convert_value_for_column_type` per
 /// position, covering NUMERIC scaling, UUID-blob/text, vector, and array
 /// refusal for both literals and bound parameters.
-fn apply_column_type_conversions(
+fn apply_column_type_conversions<DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
-    table: Option<&ParserTable>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: Option<&ParserTable<DB>>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
     let Some(table) = table else { return Ok(()) };
     let column_names = insert_column_names(insert, table, schema)?;
     let Some(source) = insert.source.as_deref_mut() else { return Ok(()) };
-    let col_types: Vec<(&str, &DataType)> = table
+    let col_types: Vec<(&str, &DB::DataType)> = table
         .columns(schema)?
         .map(|column| (column.column_name(), column.data_type(schema)))
         .collect();
@@ -1072,7 +1071,7 @@ fn apply_column_type_conversions(
             col_types.iter().find(|(name, _)| name.eq_ignore_ascii_case(col_name))
         {
             crate::impls::shared_helpers::convert_value_for_column_type(
-                data_type,
+                *data_type,
                 expr,
                 schema,
                 options,
@@ -1161,12 +1160,12 @@ pub(crate) fn for_each_insert_position<Column>(
 /// `ON CONFLICT DO NOTHING` to the view skipping conflicts, under strict
 /// validation, whose backing guards keep the policies, and refuses it
 /// otherwise.
-fn rewrite_rls_view_insert<'schema>(
+fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
-    schema: &'schema ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &'schema DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
-) -> Result<ResolvedInsertTarget<'schema>, crate::errors::Error> {
+) -> Result<ResolvedInsertTarget<'schema, DB>, crate::errors::Error> {
     let target = ResolvedInsertTarget::new(&insert.table, schema);
     // INSERT OR IGNORE / OR REPLACE use insert.or, not insert.on; they are
     // accepted by SQLite on a view and must not be redirected here.
@@ -1188,7 +1187,9 @@ fn rewrite_rls_view_insert<'schema>(
     };
     // A definer body writes the backing table of a table exempting its owner,
     // and SQLite takes `RETURNING` and `ON CONFLICT` there.
-    if options.running_as().is_some_and(|owner| super::definer::exempts(table, owner, schema)) {
+    if options.running_as().is_some_and(|owner| {
+        owner.declared().is_none_or(|role| super::definer::exempts(table, role, schema))
+    }) {
         return Ok(target);
     }
 
@@ -1250,11 +1251,11 @@ fn rewrite_rls_view_insert<'schema>(
 ///
 /// Refuses a column the view does not show, with SQLite's message, and a
 /// column or command the role holds no privilege for, with PostgreSQL's.
-fn gate_backing_redirect(
+fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
-    table: &ParserTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &ParserTable<DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
     let grants = RoleTable::acting(table, schema, options)?;
     let table_name = table.table_name();
@@ -1415,9 +1416,9 @@ pub(crate) fn row_width(body: &SetExpr) -> Option<usize> {
 }
 
 /// `table_name` with its last part renamed to the RLS backing table.
-pub(crate) fn backing_table_name(
+pub(crate) fn backing_table_name<DB: sql_traits::traits::DatabaseLike>(
     table_name: &sqlparser::ast::ObjectName,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> sqlparser::ast::ObjectName {
     let mut parts = table_name.0.clone();
     if let Some(last) = parts.last_mut()
@@ -1436,11 +1437,11 @@ pub(crate) fn backing_table_name(
 /// # Errors
 ///
 /// Propagates a schema lookup failure.
-fn database_filled_column(
+fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
     returning: &[SelectItem],
-    table: &<ParserDB as sql_traits::traits::DatabaseLike>::Table,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<String>, crate::errors::Error> {
     let every_column = || -> Result<Vec<String>, crate::errors::Error> {

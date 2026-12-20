@@ -7,15 +7,14 @@ use core::ops::ControlFlow;
 use sql_traits::{
     errors::LookupError,
     prelude::SqlparserDialect,
-    structs::{IdentifierCase, ParserDB, TargetName, View, WrittenRelation},
+    structs::{IdentifierCase, TargetName, View, WrittenRelation},
     traits::{DatabaseLike, Relation, TableLike, ViewLike},
     utils::walk::walk_mut,
 };
 use sqlparser::ast::{
-    CreateTable, CreateTableOptions, CreateView, Cte, Expr, Ident, ObjectName, ObjectNamePart,
-    Query, SelectItem, SetExpr, SqlOption, TableAlias, TableAliasColumnDef, TableFactor,
-    TableWithJoins, Value, VisitorMut, WildcardAdditionalOptions, With,
-    helpers::attached_token::AttachedToken,
+    CreateTableOptions, CreateView, Cte, Expr, Ident, ObjectName, ObjectNamePart, Query,
+    SelectItem, SetExpr, SqlOption, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
+    Value, VisitorMut, WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
 };
 
 use super::{cte::unused_cte_name, view_table::ViewForm, view_writes::output_names};
@@ -40,10 +39,10 @@ use crate::{
 impl TranslatorWithContext for CreateView {
     type SQLiteEntry = CreateView;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         if self.materialized {
@@ -113,12 +112,12 @@ impl TranslatorWithContext for CreateView {
 }
 
 /// A view's definition as its body is translated.
-struct Source<'a> {
+struct Source<'a, DB: sql_traits::traits::DatabaseLike> {
     /// The view's name, for a refusal.
     name: &'a dyn core::fmt::Display,
     query: &'a Query,
     /// The view the schema records, which names its owner.
-    stored: Option<&'a View>,
+    stored: Option<&'a DB::View>,
     /// Whether the view lives in the temporary schema.
     temporary: bool,
     /// Whether the view reads with its caller's rights.
@@ -127,9 +126,9 @@ struct Source<'a> {
     security_barrier: bool,
 }
 
-impl<'a> Source<'a> {
+impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
     /// The definition `view` writes, as `written` records it.
-    fn declared(view: &'a CreateView, written: &'a ParserDB) -> Result<Self, Error> {
+    fn declared(view: &'a CreateView, written: &'a DB) -> Result<Self, Error> {
         let stored = declared_view(written, view)?;
         let security_barrier = match stored {
             Some(view) => view.is_security_barrier(),
@@ -164,10 +163,10 @@ struct Body {
 /// # Errors
 ///
 /// Fails as translating the query and the owner's policies does.
-fn body(
-    source: &Source<'_>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn body<DB: sql_traits::traits::DatabaseLike>(
+    source: &Source<'_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     checked: bool,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Body, Error> {
@@ -194,10 +193,10 @@ fn body(
 /// # Errors
 ///
 /// Fails as translating the view does.
-pub(super) fn checked_body(
+pub(super) fn checked_body<DB: sql_traits::traits::DatabaseLike>(
     view: &CreateView,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
     let source = Source::declared(view, options.written_schema().unwrap_or(schema))?;
     let body = body(&source, schema, options, true, &mut |_| {})?;
@@ -212,10 +211,10 @@ pub(super) fn checked_body(
 /// # Errors
 ///
 /// Fails as translating the view does.
-fn checked_rows(
-    view: &View,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn checked_rows<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
     if view.is_security_invoker() || ViewForm::of(view, schema, options)? != ViewForm::View {
         return Ok(None);
@@ -317,11 +316,11 @@ fn option_named(key: &ObjectName, name: &str) -> bool {
 /// Where `checked` says so, the relation the view writes, the single item of
 /// its `FROM`, is read past the policies binding the owner, its backing table
 /// for a table and [`checked_rows`] for a view. Answers whether it is.
-fn retarget_reads(
+fn retarget_reads<DB: sql_traits::traits::DatabaseLike>(
     query: &mut Query,
-    source: &Source<'_>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    source: &Source<'_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     checked: bool,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<bool, Error> {
@@ -510,12 +509,12 @@ enum OwnerReads {
 ///
 /// Refuses an owner the schema never names, and fails as translating the
 /// owner's policies does.
-fn owner_reads(
-    source: &Source<'_>,
-    table: &CreateTable,
+fn owner_reads<DB: sql_traits::traits::DatabaseLike>(
+    source: &Source<'_, DB>,
+    table: &DB::Table,
     backing: ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<OwnerReads, Error> {
     if !table.has_row_level_security(schema)? {
@@ -549,10 +548,10 @@ fn owner_reads(
 }
 
 /// The stored view `view` declares.
-pub(super) fn declared_view<'a>(
-    schema: &'a ParserDB,
+pub(super) fn declared_view<'a, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'a DB,
     view: &CreateView,
-) -> Result<Option<&'a <ParserDB as DatabaseLike>::View>, LookupError> {
+) -> Result<Option<&'a <DB as DatabaseLike>::View>, LookupError> {
     let idents: Vec<&Ident> = view.name.0.iter().filter_map(ObjectNamePart::as_ident).collect();
     let Some((last, qualifier)) = idents.split_last() else { return Ok(None) };
     let target = TargetName::new(&last.value, last.quote_style.is_some());
@@ -579,7 +578,10 @@ pub(super) fn declared_view<'a>(
 }
 
 /// Whether a query binds to a temporary table or view.
-fn reads_temporary_relation(schema: &ParserDB, query: &Query) -> Result<bool, LookupError> {
+fn reads_temporary_relation<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    query: &Query,
+) -> Result<bool, LookupError> {
     for name in relation_occurrences(query) {
         let Some(target) = crate::traits::schema::lookup_target(&name) else { continue };
         let temporary = match schema.resolve_target_relation(target, IdentifierCase::AsWritten)? {

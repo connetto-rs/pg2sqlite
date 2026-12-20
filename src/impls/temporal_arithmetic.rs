@@ -11,7 +11,6 @@
 //! `+` and `-` over `date`, `timestamp`, `timestamptz`, `time`, `timetz` and
 //! `interval`, minus everything the INTERVAL rewrite already owns.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, DateTimeField, Expr, ExtractSyntax, Value, ValueWithSpan,
 };
@@ -51,10 +50,10 @@ pub(crate) enum TemporalKind {
 
 /// The temporal type of `expr`, as PostgreSQL types it over the statement's
 /// scope.
-pub(crate) fn temporal_kind(
+pub(crate) fn temporal_kind<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<TemporalKind>, Error> {
     Ok(match expression_type(expr, schema, options)? {
         Some(Type::Builtin(BuiltinType::Date)) => Some(TemporalKind::Date),
@@ -75,10 +74,10 @@ pub(crate) fn temporal_kind(
 /// where the expression itself is translated, so a probe that failed here
 /// would refuse statements needing no temporal rewrite at all, `NEW.col` in a
 /// trigger body among them.
-pub(crate) fn temporal_kind_of(
+pub(crate) fn temporal_kind_of<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<TemporalKind> {
     temporal_kind(expr, schema, options).ok().flatten()
 }
@@ -88,12 +87,12 @@ pub(crate) fn temporal_kind_of(
 ///
 /// `None` means the pair has nothing to do with this family and the caller's
 /// ordinary arithmetic applies, which is what keeps numeric `+`/`-` untouched.
-pub(crate) fn translate_temporal_binary_op(
+pub(crate) fn translate_temporal_binary_op<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Option<Result<Expr, Error>> {
     if !matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
@@ -118,13 +117,13 @@ pub(crate) fn translate_temporal_binary_op(
     Some(rewrite(left, op, right, (left_kind, right_kind), schema, options, emit))
 }
 
-fn rewrite(
+fn rewrite<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
     kinds: (Option<TemporalKind>, Option<TemporalKind>),
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let subtracting = matches!(op, BinaryOperator::Minus);
@@ -193,10 +192,10 @@ fn infinite_literal(translated: &Expr) -> Option<&'static str> {
 /// exact integer already and the cast only changes how it is held. PostgreSQL
 /// raises `cannot subtract infinite dates` for an infinite operand, which a
 /// literal is refused for and a value read at run time answers NULL for.
-fn day_difference(
+fn day_difference<DB: sql_traits::traits::DatabaseLike>(
     (left, right): (&Expr, &Expr),
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let operation = format!("{left} - {right}");
@@ -241,13 +240,13 @@ fn day_difference(
 /// count: printf writes `+0 days` and the date comes back unchanged where
 /// PostgreSQL answers NULL. Julian days propagate NULL from either side and
 /// need no sign juggling for the subtracting case.
-fn shift_date(
+fn shift_date<DB: sql_traits::traits::DatabaseLike>(
     (written_date, date): (&Expr, Expr),
     op: &BinaryOperator,
     (written_days, days): (&Expr, Expr),
     (written_left, written_op, written_right): (&Expr, &BinaryOperator, &Expr),
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let operation = format!("{written_left} {written_op} {written_right}");
     let count = integer_literal_value(&days);
@@ -339,10 +338,10 @@ fn is_year_one_literal(expr: &Expr) -> bool {
 ///
 /// `unixepoch(x, 'subsec')` is exact and carries the fraction. The julianday
 /// form answers 525600.000013411 for a span PostgreSQL answers as 525600.
-pub(crate) fn epoch_of_temporal_difference(
+pub(crate) fn epoch_of_temporal_difference<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Option<Result<Expr, Error>> {
     let operand = unnest(expr);
@@ -364,11 +363,11 @@ pub(crate) fn epoch_of_temporal_difference(
 /// `unixepoch(a, 'subsec') - unixepoch(b, 'subsec')`, an infinite side read as
 /// the REAL infinity of its sign, whose NaN for `infinity - infinity` SQLite
 /// answers as the NULL that stands for PostgreSQL's `interval out of range`.
-fn subsec_epoch_difference(
+fn subsec_epoch_difference<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let operation = format!("extract(epoch FROM {left} - {right})");
@@ -412,11 +411,11 @@ fn subsec_epoch_difference(
 ///
 /// Refuses `NaN` as PostgreSQL does, and passes on the refusals of
 /// [`epoch_guard`].
-pub(crate) fn subsecond_timestamp_from_epoch(
+pub(crate) fn subsecond_timestamp_from_epoch<DB: sql_traits::traits::DatabaseLike>(
     written: &Expr,
     epoch: Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let rendered = |epoch: Expr| {
         trim_trailing_zeros(simple_function_expr(
@@ -471,10 +470,10 @@ pub(crate) fn trim_trailing_zeros(rendered: Expr) -> Expr {
 /// date moved by whole days under its year-1 guard, the seconds in a
 /// difference PostgreSQL answers as an interval, and an instant built from an
 /// epoch.
-pub(crate) fn reverse_temporal_arithmetic(
+pub(crate) fn reverse_temporal_arithmetic<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<Result<Expr, Error>> {
     if let Expr::Cast {
         expr: inner, data_type: DataType::Integer(None), kind: CastKind::Cast, ..
@@ -578,10 +577,10 @@ pub(crate) fn rtrim_argument<'a>(expr: &'a Expr, cut: &str) -> Option<&'a Expr> 
 }
 
 /// `to_timestamp(e)` over the reversed epoch.
-fn reversed_to_timestamp(
+fn reversed_to_timestamp<DB: sql_traits::traits::DatabaseLike>(
     epoch: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     Ok(simple_function_expr(
         "to_timestamp",
@@ -590,12 +589,12 @@ fn reversed_to_timestamp(
     ))
 }
 
-fn reversed_binary_op(
+fn reversed_binary_op<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     Ok(Expr::BinaryOp {
         left: Box::new(left.reverse_translate(schema, options)?),
@@ -604,11 +603,11 @@ fn reversed_binary_op(
     })
 }
 
-fn reversed_epoch_difference(
+fn reversed_epoch_difference<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     Ok(Expr::Extract {
         field: DateTimeField::Epoch,

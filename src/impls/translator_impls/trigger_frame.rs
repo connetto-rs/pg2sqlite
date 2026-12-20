@@ -269,12 +269,12 @@ impl Frame {
     /// # Errors
     ///
     /// Refuses a member whose body holds a statement no condition reaches.
-    pub(crate) fn emit(
+    pub(crate) fn emit<DB: sql_traits::traits::DatabaseLike>(
         self,
         name: ObjectName,
         event: TriggerEvent,
-        schema: &sql_traits::structs::ParserDB,
-        context: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        context: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Vec<Statement>, Error> {
         let Self { table, mut maintainers, assigned, mut members, delivery } = self;
         if let Some(delivery) = &delivery {

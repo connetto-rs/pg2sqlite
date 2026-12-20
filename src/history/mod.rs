@@ -51,9 +51,9 @@ pub(crate) struct Unit<'a> {
 ///
 /// The error says why the connection part cannot be produced, which leaves
 /// initialization usable.
-pub(crate) fn connection_program(
+pub(crate) fn connection_program<DB: sql_traits::traits::DatabaseLike>(
     units: &[Unit<'_>],
-    context: &TranslationContext<'_>,
+    context: &TranslationContext<'_, DB>,
     placed: &Placed,
 ) -> Result<Vec<Statement>, ConnectionError> {
     let sources: Vec<Statement> = units.iter().map(|unit| unit.source.clone()).collect();
@@ -118,11 +118,11 @@ fn retention(catalog: &Catalog, effects: &[Effects]) -> Vec<bool> {
 
 /// The connection-local statements of the `retained` units in source order,
 /// grouping the ones a source transaction committed together.
-fn replay(
+fn replay<DB: sql_traits::traits::DatabaseLike>(
     units: &[Unit<'_>],
     retained: &[bool],
     outline: &Outline,
-    context: &TranslationContext<'_>,
+    context: &TranslationContext<'_, DB>,
     placed: &Placed,
 ) -> Vec<Statement> {
     let mut program = Vec::new();
@@ -240,7 +240,9 @@ fn begin() -> Statement {
 
 /// The `COMMIT` of a replayed transaction, running the deferred constraint
 /// checks it queued first as a translated `COMMIT` does.
-fn commit(context: &TranslationContext<'_>) -> Vec<Statement> {
+fn commit<DB: sql_traits::traits::DatabaseLike>(
+    context: &TranslationContext<'_, DB>,
+) -> Vec<Statement> {
     let mut statements: Vec<Statement> = (!context.deferred_triggers().is_empty())
         .then(crate::impls::translator_impls::deferred_constraint::drain)
         .into_iter()

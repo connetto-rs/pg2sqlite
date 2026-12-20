@@ -10,17 +10,15 @@
 //! `CHECK`, an index expression, a partial-index predicate and a generated
 //! column alike, and a simple `CASE` reads its operand once.
 
-use sql_traits::{
-    prelude::{
-        ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, EnumerationMember, TableLike,
-    },
-    structs::ParserDB,
+use sql_traits::prelude::{
+    ColumnLike, DataTypeLike, EnumerationKind, EnumerationMember, TableLike, UserDefinedTypeKind,
+    UserDefinedTypeLike,
 };
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, Ident, InTarget, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr,
-    TableAlias, TableFactor, UserDefinedTypeRepresentation, Value, ValueWithSpan,
-    WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
+    TableAlias, TableFactor, Value, ValueWithSpan, WildcardAdditionalOptions,
+    helpers::attached_token::AttachedToken,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -39,9 +37,9 @@ use crate::{
 
 /// The labels of the enum type `data_type` names, in declaration order, or
 /// `None` for any other type.
-pub(crate) fn labels<'a>(
-    data_type: &'a DataType,
-    schema: &'a ParserDB,
+pub(crate) fn labels<'a, DB: sql_traits::traits::DatabaseLike>(
+    data_type: &'a DB::DataType,
+    schema: &'a DB,
 ) -> Option<impl Iterator<Item = &'a str>> {
     let enumeration = data_type.enumeration(schema)?;
     (enumeration.kind() == EnumerationKind::Enum)
@@ -49,20 +47,27 @@ pub(crate) fn labels<'a>(
 }
 
 /// Whether `data_type` names an enum type.
-pub(crate) fn is_enum(data_type: &DataType, schema: &ParserDB) -> bool {
-    labels(data_type, schema).is_some()
+pub(crate) fn is_enum<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DataType,
+    schema: &DB,
+) -> bool {
+    labels(crate::impls::type_kind::written_type(data_type, schema).as_ref(), schema).is_some()
 }
 
 /// The `CHECK` a column of an enum type needs, holding it to the labels, or
 /// `None` for a column of any other type.
-pub(crate) fn label_check(
+pub(crate) fn label_check<DB: sql_traits::traits::DatabaseLike>(
     column: &sqlparser::ast::Ident,
     data_type: &DataType,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Option<Expr> {
     Some(Expr::In {
         expr: Box::new(Expr::Identifier(column.clone())),
-        target: InTarget::List(labels(data_type, schema)?.map(string_literal).collect()),
+        target: InTarget::List(
+            labels(crate::impls::type_kind::written_type(data_type, schema).as_ref(), schema)?
+                .map(string_literal)
+                .collect(),
+        ),
         negated: false,
         global: false,
     })
@@ -70,18 +75,16 @@ pub(crate) fn label_check(
 
 /// Whether the schema declares any enum type, so a statement over a schema
 /// that declares none never reads an expression's type for one.
-fn declares_enum(schema: &ParserDB) -> bool {
-    schema.user_defined_types().any(|declared| {
-        matches!(declared.representation(), Some(UserDefinedTypeRepresentation::Enum { .. }))
-    })
+fn declares_enum<DB: sql_traits::traits::DatabaseLike>(schema: &DB) -> bool {
+    schema.user_defined_types().any(|declared| declared.kind() == UserDefinedTypeKind::Enum)
 }
 
 /// The enum type `expr` settles on, or `None` when it settles on another type
 /// or on none the statement writes.
-fn enum_type_of(
+fn enum_type_of<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Option<DataType> {
     let name = type_name(expr, schema, options).ok().flatten()?;
     parse_type_name(&name).filter(|data_type| is_enum(data_type, schema))
@@ -90,11 +93,18 @@ fn enum_type_of(
 /// Whether two spellings bind one enum type. Two bindings of one type read
 /// the same stored labels, while two types declaring the same labels store
 /// their own.
-fn same_type(left: &DataType, right: &DataType, schema: &ParserDB) -> bool {
+fn same_type<DB: sql_traits::traits::DatabaseLike>(
+    left: &DataType,
+    right: &DataType,
+    schema: &DB,
+) -> bool {
     left == right
-        || labels(left, schema)
+        || labels(crate::impls::type_kind::written_type(left, schema).as_ref(), schema)
             .and_then(|mut labels| labels.next())
-            .zip(labels(right, schema).and_then(|mut labels| labels.next()))
+            .zip(
+                labels(crate::impls::type_kind::written_type(right, schema).as_ref(), schema)
+                    .and_then(|mut labels| labels.next()),
+            )
             .is_some_and(|(left, right)| core::ptr::eq(left, right))
 }
 
@@ -108,8 +118,12 @@ fn label_literal(expr: &Expr) -> Option<&str> {
 
 /// The position `label` is declared at in `data_type`, or PostgreSQL's
 /// refusal of a value that is no label of it.
-fn position(label: &str, data_type: &DataType, schema: &ParserDB) -> Result<usize, Error> {
-    labels(data_type, schema)
+fn position<DB: sql_traits::traits::DatabaseLike>(
+    label: &str,
+    data_type: &DataType,
+    schema: &DB,
+) -> Result<usize, Error> {
+    labels(crate::impls::type_kind::written_type(data_type, schema).as_ref(), schema)
         .and_then(|mut declared| declared.position(|candidate| candidate == label))
         .ok_or_else(|| {
             Error::forward_refusal(format!(
@@ -132,12 +146,12 @@ enum Side<'e> {
 
 /// The side `expr` answers beside an operand of `data_type`, or the refusal
 /// PostgreSQL gives a side of another type.
-fn side<'e>(
+fn side<'e, DB: sql_traits::traits::DatabaseLike>(
     expr: &'e Expr,
     data_type: &DataType,
     operator: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Side<'e>, Error> {
     let expr = unnest(expr);
     if let Some(label) = label_literal(expr) {
@@ -188,10 +202,10 @@ fn operator_refusal(data_type: &DataType, operator: &str, other: &str) -> Error 
 
 /// `CASE operand WHEN <from> THEN <to> … END` over every label of
 /// `data_type`, with no `ELSE`, so a value that is no label reads `NULL`.
-fn label_case(
+fn label_case<DB: sql_traits::traits::DatabaseLike>(
     operand: Expr,
     data_type: &DataType,
-    schema: &ParserDB,
+    schema: &DB,
     to: impl Fn(usize, &str) -> Expr,
     from: impl Fn(usize, &str) -> Expr,
 ) -> Expr {
@@ -199,14 +213,17 @@ fn label_case(
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),
         operand: Some(Box::new(operand)),
-        conditions: labels(data_type, schema)
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(position, label)| {
-                CaseWhen { condition: from(position, label), result: to(position, label) }
-            })
-            .collect(),
+        conditions: labels(
+            crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+            schema,
+        )
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(position, label)| {
+            CaseWhen { condition: from(position, label), result: to(position, label) }
+        })
+        .collect(),
         else_result: None,
     }
 }
@@ -217,7 +234,11 @@ fn position_literal(position: usize) -> Expr {
 }
 
 /// The ordering key of a value of `data_type`, which is its label's position.
-fn key(operand: Expr, data_type: &DataType, schema: &ParserDB) -> Expr {
+fn key<DB: sql_traits::traits::DatabaseLike>(
+    operand: Expr,
+    data_type: &DataType,
+    schema: &DB,
+) -> Expr {
     label_case(
         operand,
         data_type,
@@ -228,7 +249,11 @@ fn key(operand: Expr, data_type: &DataType, schema: &ParserDB) -> Expr {
 }
 
 /// The label a key of `data_type` reads.
-fn label_of_key(key: Expr, data_type: &DataType, schema: &ParserDB) -> Expr {
+fn label_of_key<DB: sql_traits::traits::DatabaseLike>(
+    key: Expr,
+    data_type: &DataType,
+    schema: &DB,
+) -> Expr {
     label_case(
         key,
         data_type,
@@ -239,7 +264,11 @@ fn label_of_key(key: Expr, data_type: &DataType, schema: &ParserDB) -> Expr {
 }
 
 /// The key a side reads.
-fn side_key(side: Side<'_>, data_type: &DataType, schema: &ParserDB) -> Expr {
+fn side_key<DB: sql_traits::traits::DatabaseLike>(
+    side: Side<'_>,
+    data_type: &DataType,
+    schema: &DB,
+) -> Expr {
     match side {
         Side::Position(position) => position_literal(position),
         Side::Null => Expr::Value(Value::Null.into()),
@@ -268,10 +297,10 @@ fn comparison(op: &BinaryOperator) -> Option<(&'static str, bool)> {
 /// # Errors
 ///
 /// Returns the refusal PostgreSQL gives the expression.
-pub(crate) fn rewrite(
+pub(crate) fn rewrite<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Expr>, Error> {
     match expr {
         Expr::BinaryOp { left, op, right } if declares_enum(schema) => {
@@ -347,11 +376,11 @@ pub(crate) fn rewrite(
 
 /// Refuses an ordering between row values holding an enum, which SQLite would
 /// compare element by element on the stored text.
-fn tuple_refusal(
+fn tuple_refusal<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let holds_enum = |side: &Expr| {
         matches!(unnest(side), Expr::Tuple(elements)
@@ -371,11 +400,11 @@ fn tuple_refusal(
 /// The value a cast to an enum reads: the label a literal names, `NULL`, the
 /// operand itself when it already has the type, and otherwise the operand
 /// where it is a label and `NULL` where it is not.
-fn cast(
+fn cast<DB: sql_traits::traits::DatabaseLike>(
     inner: &Expr,
     data_type: &DataType,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Expr>, Error> {
     if !is_enum(data_type, schema) {
         return Ok(None);
@@ -408,10 +437,10 @@ fn cast(
 
 /// The keyed form of `min`, `max`, `greatest` and `least` over an enum, and
 /// the labels `enum_range` answers.
-fn function(
+fn function<DB: sql_traits::traits::DatabaseLike>(
     call: &sqlparser::ast::Function,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Expr>, Error> {
     let Some(name) = last_ident(&call.name).map(|ident| ident.value.to_ascii_lowercase()) else {
         return Ok(None);
@@ -464,18 +493,21 @@ fn function(
                 return Ok(None);
             };
             Ok(Some(Expr::Array(sqlparser::ast::Array {
-                elem: labels(&data_type, schema)
-                    .into_iter()
-                    .flatten()
-                    .map(|label| {
-                        Expr::Cast {
-                            kind: sqlparser::ast::CastKind::DoubleColon,
-                            expr: Box::new(string_literal(label)),
-                            data_type: data_type.clone(),
-                            format: None,
-                        }
-                    })
-                    .collect(),
+                elem: labels(
+                    crate::impls::type_kind::written_type(&data_type, schema).as_ref(),
+                    schema,
+                )
+                .into_iter()
+                .flatten()
+                .map(|label| {
+                    Expr::Cast {
+                        kind: sqlparser::ast::CastKind::DoubleColon,
+                        expr: Box::new(string_literal(label)),
+                        data_type: data_type.clone(),
+                        format: None,
+                    }
+                })
+                .collect(),
                 named: true,
             })))
         }
@@ -518,10 +550,10 @@ fn keyed_call(
 
 /// The ordering key of an `ORDER BY` or `PARTITION BY` item of an enum type,
 /// or `None` for an item of any other type.
-pub(crate) fn order_key(
+pub(crate) fn order_key<DB: sql_traits::traits::DatabaseLike>(
     item: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Option<Expr> {
     if !declares_enum(schema) {
         return None;
@@ -578,10 +610,10 @@ fn named_output(item: &Expr, outputs: &[(Option<String>, Option<DataType>)]) -> 
 /// Refuses an enum item that no output name can carry, the outputs of a `*`
 /// that cannot be enumerated, and the refusal a scope that cannot be built
 /// answers.
-pub(crate) fn ordered_compound(
+pub(crate) fn ordered_compound<DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
     let Some(OrderBy { kind: OrderByKind::Expressions(items), interpolate, siblings }) =
         &query.order_by
@@ -595,7 +627,10 @@ pub(crate) fn ordered_compound(
         query,
         schema,
         options,
-        |column| is_enum(column.data_type(), schema).then(|| column.data_type().clone()),
+        |column| {
+            labels(column.data_type(), schema)
+                .map(|_| column.data_type().spelled(schema).into_owned())
+        },
         |expr, schema, options| Ok(enum_type_of(expr, schema, options)),
     )?
     else {
@@ -736,10 +771,10 @@ const ORDERED_COMPOUND_ALIAS: &str = "__pg2sqlite_ordered";
 ///
 /// Refuses `CASCADE` while a column of one of the types exists, since
 /// PostgreSQL drops those columns.
-pub(crate) fn drop_type(
+pub(crate) fn drop_type<DB: sql_traits::traits::DatabaseLike>(
     names: &[ObjectName],
     cascade: bool,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<bool, Error> {
     let types: Vec<DataType> =
         names.iter().map(|name| DataType::Custom(name.clone(), Vec::new())).collect();
@@ -752,8 +787,9 @@ pub(crate) fn drop_type(
     for table in schema.tables() {
         for column in table.columns(schema)? {
             let declared = column.data_type(schema);
-            if let Some(dropped) =
-                types.iter().find(|data_type| same_type(data_type, declared, schema))
+            if let Some(dropped) = types
+                .iter()
+                .find(|data_type| same_type(data_type, declared.spelled(schema).as_ref(), schema))
             {
                 return Err(Error::forward_refusal(format!(
                     "DROP TYPE {dropped} CASCADE drops column {}.{}, which SQLite cannot drop \

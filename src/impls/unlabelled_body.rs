@@ -11,7 +11,6 @@ use alloc::{borrow::Cow, collections::BTreeSet, format, string::String, vec::Vec
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
     traits::FunctionLike,
     utils::{
         identifier_resolution::stored_ident_name,
@@ -20,8 +19,7 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        CreateFunction, Expr, Ident, ObjectNamePart, Select, SelectItem,
-        SelectItemQualifiedWildcardKind, Visitor,
+        Expr, Ident, ObjectNamePart, Select, SelectItem, SelectItemQualifiedWildcardKind, Visitor,
     },
     tokenizer::Location,
 };
@@ -59,10 +57,10 @@ pub(crate) fn unlabelled_body(
 /// The names every statement of `block`, the body of the trigger function
 /// `function`, reaches in `schema`, when the body is one whose fields of
 /// `NEW` fold, which declares nothing and nests no block or loop.
-pub(crate) fn folded_namespace(
-    function: &CreateFunction,
+pub(crate) fn folded_namespace<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
     block: &Block,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Option<Namespace> {
     Some(block.sites(&signature(function, schema), |_| true).ok()?.pop()?.namespace)
 }
@@ -89,7 +87,10 @@ pub(crate) fn unlabelled_value(mut value: Expr, namespace: Option<&Namespace>) -
 }
 
 /// What PL/pgSQL knows of `function` beyond its body.
-pub(crate) fn signature(function: &CreateFunction, schema: &ParserDB) -> Signature {
+pub(crate) fn signature<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    schema: &DB,
+) -> Signature {
     Signature {
         name: function.stored_name().into_owned(),
         parameters: function

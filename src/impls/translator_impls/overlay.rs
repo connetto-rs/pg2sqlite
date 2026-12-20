@@ -48,15 +48,14 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, TableLike, TriggerLike},
+    traits::{ColumnLike, TableLike, TriggerLike},
     utils::walk::walk_relations_mut,
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
-    CreateFunction, CreateTable, CreateTrigger, DataType, DropTrigger, Expr, ObjectName,
-    ObjectNamePart, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableConstraint,
-    TriggerEvent, TriggerPeriod, UnaryOperator,
+    CreateTable, CreateTrigger, DataType, DropTrigger, Expr, ObjectName, ObjectNamePart,
+    SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableConstraint, TriggerEvent,
+    TriggerPeriod, UnaryOperator,
 };
 
 use super::reentry;
@@ -92,7 +91,10 @@ pub(crate) const TOMBSTONE: &str = "pg2sqlite_tombstone";
 
 /// Whether `table` keeps an overlay: it is placed in the attached database
 /// and the derived region of some `BEFORE` or `AFTER` trigger writes it.
-pub(crate) fn is_overlaid(table: &CreateTable, options: &Pg2SqliteOptions) -> bool {
+pub(crate) fn is_overlaid<T: sql_traits::traits::TableLike>(
+    table: &T,
+    options: &Pg2SqliteOptions,
+) -> bool {
     options.get_server_derived_write_function().is_some()
         && options
             .get_attached_tables()
@@ -105,8 +107,8 @@ pub(crate) fn is_overlaid(table: &CreateTable, options: &Pg2SqliteOptions) -> bo
 /// # Errors
 ///
 /// Fails as [`resolve_translation_table`] does.
-pub(crate) fn names_overlaid_table(
-    schema: &ParserDB,
+pub(crate) fn names_overlaid_table<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     name: &ObjectName,
     options: &Pg2SqliteOptions,
 ) -> Result<bool, Error> {
@@ -122,28 +124,31 @@ pub(crate) fn names_overlaid_table(
 /// Refuses a table `initial` holds that only a declared trigger derives
 /// writes into, since the batch that created it emitted no overlay, and
 /// fails as [`derived_targets`] does.
-pub(crate) fn record_overlaid_tables<'t>(
+pub(crate) fn record_overlaid_tables<'t, DB: sql_traits::traits::DatabaseLike>(
     options: &mut Pg2SqliteOptions,
-    initial: Option<&'t ParserDB>,
-    declared: impl IntoIterator<Item = (&'t CreateTrigger, &'t ParserDB)>,
+    initial: Option<&'t DB>,
+    declared: impl IntoIterator<Item = (&'t CreateTrigger, &'t DB)>,
 ) -> Result<(), Error> {
     let Some(attached) = options.get_attached_tables() else { return Ok(()) };
     if options.get_server_derived_write_function().is_none() {
         return Ok(());
     }
     let context = TranslationContext::new(options);
-    let seeded: Vec<(&CreateTrigger, Option<&CreateFunction>, &ParserDB)> = initial
-        .into_iter()
-        .flat_map(|schema| {
-            schema.triggers().map(move |trigger| (trigger, trigger.function(schema), schema))
-        })
-        .collect();
-    let before = derived_targets(seeded.iter().copied(), &context)?;
-    let mut triggers = seeded;
+    let seeded = initial.into_iter().flat_map(|schema| {
+        schema.triggers().map(move |trigger| (trigger, trigger.function(schema), schema))
+    });
+    let before = derived_targets(seeded, &context)?;
+    let mut triggers = Vec::new();
     for (trigger, schema) in declared {
         triggers.push((trigger, written_trigger_function(trigger, schema)?, schema));
     }
-    let after = derived_targets(triggers, &context)?;
+    let after = match (derived_targets(triggers, &context)?, &before) {
+        (Some(mut written), Some(seeded)) => {
+            written.extend(seeded.iter().cloned());
+            Some(written)
+        }
+        _ => None,
+    };
     let writes = |targets: &Option<BTreeSet<String>>, table: &str| {
         targets
             .as_ref()
@@ -176,10 +181,10 @@ pub(crate) fn record_overlaid_tables<'t>(
 /// # Errors
 ///
 /// Fails as [`has_backing_table`] does.
-pub(crate) fn rows_name(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn rows_name<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<String, Error> {
     let name = table.table_name();
     Ok(if has_backing_table(table, schema, options)? {
@@ -200,10 +205,10 @@ pub(crate) fn storage_name(rows: &str) -> String {
 /// # Errors
 ///
 /// Fails as [`has_backing_table`] does.
-pub(crate) fn storage_suffix(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn storage_suffix<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<String, Error> {
     let backing = if has_backing_table(table, schema, options)? {
         options.get_rls_table_suffix()
@@ -411,12 +416,12 @@ impl Routing<'_> {
 ///
 /// Refuses a table without a primary key, and propagates a lookup failure and
 /// a default that cannot be translated.
-pub(crate) fn overlay_statements(
-    table: &CreateTable,
+pub(crate) fn overlay_statements<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
     storage: &CreateTable,
     rows: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let key: Vec<String> =
@@ -869,11 +874,11 @@ impl OverlayMirrors {
     /// # Errors
     ///
     /// Fails as [`is_overlaid`] does.
-    pub(crate) fn follow(
+    pub(crate) fn follow<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         emitted: &mut Vec<Statement>,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<(), Error> {
         let configured = options.get_attached_tables().is_some()
             && options.get_server_derived_write_function().is_some();
@@ -963,9 +968,9 @@ fn folded(name: &ObjectName) -> String {
 }
 
 /// Every overlaid table of `schema`, by its folded storage name.
-fn mirrored_tables(
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn mirrored_tables<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<BTreeMap<String, Mirrored>, Error> {
     let mut tables = BTreeMap::new();
     for table in schema.tables() {

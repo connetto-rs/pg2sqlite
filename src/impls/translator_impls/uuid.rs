@@ -12,10 +12,9 @@
 
 use sql_traits::{
     errors::LookupError,
-    structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, TableLike},
 };
-use sqlparser::ast::{BinaryOperator, DataType, Expr, Ident, Value, ValueWithSpan};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, Value, ValueWithSpan};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -39,7 +38,10 @@ use crate::{
 
 /// True when the data type is the PostgreSQL `UUID` builtin.
 #[must_use]
-pub(crate) fn is_uuid_data_type(data_type: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn is_uuid_data_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> bool {
     crate::impls::type_kind::TypeKind::of(data_type, schema)
         == crate::impls::type_kind::TypeKind::Uuid
 }
@@ -54,9 +56,9 @@ pub(crate) fn is_blob_uuid_representation(options: &Pg2SqliteOptions) -> bool {
 /// Collect every UUID column name on the resolved schema table,
 /// preserving column ordinal order. Returns an empty `Vec` when the
 /// table has no UUID columns.
-pub(crate) fn uuid_columns_of_table(
-    table: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
+pub(crate) fn uuid_columns_of_table<DB: sql_traits::traits::DatabaseLike>(
+    table: &<DB as DatabaseLike>::Table,
+    schema: &DB,
 ) -> Result<Vec<String>, LookupError> {
     Ok(table
         .columns(schema)?
@@ -232,10 +234,10 @@ pub(crate) fn canonical_uuid_hyphenated(text: &str) -> Option<String> {
 ///
 /// Propagates a refusal translating `expr`, and refuses an operand the
 /// rendering would read more than once where it may answer differently.
-pub(crate) fn uuid_as_text(
+pub(crate) fn uuid_as_text<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     if !is_blob_uuid_representation(options) || !converts_uuid(expr, schema, options) {
@@ -255,7 +257,11 @@ fn coalesce_arguments(expr: &Expr) -> Option<Vec<&Expr>> {
 /// True when `expr` is a uuid stored as its 16 bytes, read directly or through
 /// parentheses or a `coalesce`.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn converts_uuid(expr: &Expr, schema: &ParserDB, options: &TranslationContext<'_>) -> bool {
+fn converts_uuid<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     if let Expr::Nested(inner) = expr {
         return converts_uuid(inner, schema, options);
     }
@@ -268,10 +274,10 @@ fn converts_uuid(expr: &Expr, schema: &ParserDB, options: &TranslationContext<'_
 /// `expr` translated with every uuid it reads rendered as its text, and a
 /// literal UUID spelling written in canonical form as PostgreSQL prints it.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn text_of_uuid(
+fn text_of_uuid<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     if let Expr::Nested(inner) = expr {

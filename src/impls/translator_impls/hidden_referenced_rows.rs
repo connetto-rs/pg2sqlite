@@ -65,12 +65,12 @@ use alloc::{borrow::Cow, collections::BTreeMap, rc::Rc};
 use core::cell::OnceCell;
 
 use sql_traits::{
-    structs::{ConstraintDeferral, ParserDB},
+    structs::ConstraintDeferral,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
 };
 use sqlparser::{
     ast::{
-        AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable, DeferrableInitial,
+        AlterTable, AlterTableOperation, ColumnDef, ColumnOption, DeferrableInitial,
         ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, ReferentialAction, Statement,
         TableConstraint, TriggerEvent, TriggerPeriod,
     },
@@ -115,10 +115,13 @@ use crate::{
 pub(crate) mod body_statement_keys;
 mod firing_order;
 
-type ForeignKey = <ParserDB as DatabaseLike>::ForeignKey;
+type ForeignKey<DB> = <DB as DatabaseLike>::ForeignKey;
 
 /// What every object keeping a referenced side carries in its name.
 const MARKER: &str = "_pg2sqlite_key";
+
+/// A table with the names of the policies that may hide its rows.
+type HiddenRows<'s, DB> = (&'s <DB as sql_traits::traits::DatabaseLike>::Table, Vec<String>);
 
 /// The policies on the table `target` names that may hide its rows from
 /// the acting role, with the table, or `None` when no acting role is named,
@@ -129,11 +132,11 @@ const MARKER: &str = "_pg2sqlite_key";
 /// # Errors
 ///
 /// Fails as [`OffReplica::of`] and [`hiding_policies`] do.
-pub(crate) fn hidden_rows<'s>(
+pub(crate) fn hidden_rows<'s, DB: sql_traits::traits::DatabaseLike>(
     target: &ObjectName,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Option<(&'s CreateTable, Vec<String>)>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<HiddenRows<'s, DB>>, Error> {
     if options.is_foreign_keys_omitted()
         || session_variable::acting_role(schema, options)?.is_none()
     {
@@ -153,10 +156,10 @@ pub(crate) fn hidden_rows<'s>(
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-pub(crate) fn no_sqlite_key(
+pub(crate) fn no_sqlite_key<DB: sql_traits::traits::DatabaseLike>(
     target: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     Ok(OffReplica::referenced_by(target, schema, options)?.is_some()
         || hidden_rows(target, schema, options)?.is_some())
@@ -165,10 +168,10 @@ pub(crate) fn no_sqlite_key(
 /// Whether the replica guards the writes reaching `table`, as it does for a
 /// table under row-level security and one the acting role may not write in
 /// full, `false` for a table left off the replica.
-fn guards_writes(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn guards_writes<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     if OffReplica::of_table(table, schema, options)?.is_some() {
         return Ok(false);
@@ -187,13 +190,13 @@ fn guards_writes(
 /// the replica guards the writes reaching `child`, and where they fire an
 /// invoker trigger on `child` that has to run as an owner other than the
 /// acting role, which SQLite's own action cannot tell from the role's write.
-fn acts_past_guards(
-    child: &CreateTable,
+fn acts_past_guards<DB: sql_traits::traits::DatabaseLike>(
+    child: &DB::Table,
     target: &ObjectName,
     actions: [ReferentialAction; 2],
     columns: impl Iterator<Item = Ident>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     if !writes_referencing_rows(actions)
         || !(guards_writes(child, schema, options)?
@@ -218,14 +221,14 @@ fn writes_referencing_rows(actions: [ReferentialAction; 2]) -> bool {
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-pub(crate) fn runs_actions<'name>(
-    child: &CreateTable,
+pub(crate) fn runs_actions<'name, DB: sql_traits::traits::DatabaseLike>(
+    child: &DB::Table,
     target: &ObjectName,
     actions: [ReferentialAction; 2],
     columns: impl Iterator<Item = Ident>,
     referenced: impl Iterator<Item = (&'name str, bool)>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     if options.get_server_derived_write_function().is_none() {
         return acts_past_guards(child, target, actions, columns, schema, options);
@@ -242,11 +245,11 @@ pub(crate) fn runs_actions<'name>(
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-fn runs_as_triggers(
-    child: &CreateTable,
+fn runs_as_triggers<DB: sql_traits::traits::DatabaseLike>(
+    child: &DB::Table,
     target: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     if hidden_rows(target, schema, options)?.is_some() {
         return Ok(true);
@@ -261,12 +264,12 @@ fn runs_as_triggers(
 /// Whether the actions `on_delete` and `on_update` writing rows of `child` fire
 /// an invoker trigger that runs as an owner of `child` other than the acting
 /// role.
-fn fires_owned_triggers(
-    child: &CreateTable,
+fn fires_owned_triggers<DB: sql_traits::traits::DatabaseLike>(
+    child: &DB::Table,
     [on_delete, on_update]: [ReferentialAction; 2],
     columns: impl Iterator<Item = Ident>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     let mut events = Vec::new();
     if on_delete == ReferentialAction::Cascade {
@@ -289,10 +292,10 @@ fn fires_owned_triggers(
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-pub(crate) fn receives_key_actions(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn receives_key_actions<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     for key in Key::of(table, schema, options)? {
         if acts_past_guards(
@@ -322,12 +325,12 @@ pub(crate) fn receives_key_actions(
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-pub(crate) fn sqlite_actions(
+pub(crate) fn sqlite_actions<DB: sql_traits::traits::DatabaseLike>(
     key: &ForeignKeyConstraint,
     columns: &[Ident],
     table: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<ForeignKeyConstraint>, Error> {
     let Some(child) = resolve_translation_table(schema, table)? else { return Ok(None) };
     let guarded = runs_actions(
@@ -378,11 +381,11 @@ pub(crate) fn sqlite_actions(
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-pub(crate) fn native_actions<'c>(
+pub(crate) fn native_actions<'c, DB: sql_traits::traits::DatabaseLike>(
     column: &'c ColumnDef,
     table: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Cow<'c, ColumnDef>, Error> {
     let mut changed: Option<ColumnDef> = None;
     for (index, option) in column.options.iter().enumerate() {
@@ -409,10 +412,10 @@ pub(crate) fn is_key_trigger(name: &ObjectName) -> bool {
 /// # Errors
 ///
 /// Fails when a key's name does not resolve.
-pub(crate) fn key_member(
+pub(crate) fn key_member<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<(ObjectName, bool, String)>, Error> {
     let index = KeyIndex::of(schema, options)?;
     let name = last_ident_value_or_display(name).to_ascii_lowercase();
@@ -523,16 +526,15 @@ fn declared_keys_mut(statement: &mut Statement) -> Vec<&mut ForeignKeyConstraint
 /// # Errors
 ///
 /// Propagates a lookup failure.
-pub(crate) fn bind_declared_keys(
+pub(crate) fn bind_declared_keys<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Option<Statement>, Error> {
     let mut bound = statement.clone();
     let mut changed = false;
     for key in declared_keys_mut(&mut bound) {
         if let [ObjectNamePart::Identifier(name)] = key.foreign_table.0.as_slice()
-            && schema
-                .resolve_table_object_name_on_search_path(&key.foreign_table)?
+            && resolve_translation_table(schema, &key.foreign_table)?
                 .is_some_and(TableLike::is_temporary)
         {
             key.foreign_table = ObjectName::from(vec![Ident::new("pg_temp"), name.clone()]);
@@ -543,11 +545,11 @@ pub(crate) fn bind_declared_keys(
 }
 
 /// A foreign key as a schema holds it.
-struct Key<'s> {
+struct Key<'s, DB: sql_traits::traits::DatabaseLike> {
     /// The table declaring the key.
-    table: &'s CreateTable,
+    table: &'s DB::Table,
     /// The key as the schema holds it.
-    constraint: &'s ForeignKey,
+    constraint: &'s ForeignKey<DB>,
     kept: Rc<KeptKey>,
 }
 
@@ -565,10 +567,10 @@ pub(crate) struct KeptKey {
     referenced: OnceCell<Rc<[String]>>,
 }
 
-impl<'s> Key<'s> {
+impl<'s, DB: sql_traits::traits::DatabaseLike> Key<'s, DB> {
     /// Every key `table` holds in `schema`, in the order they were declared,
     /// as `schema` resolves them anew.
-    fn read(table: &'s CreateTable, schema: &'s ParserDB) -> Result<Vec<Self>, Error> {
+    fn read(table: &'s DB::Table, schema: &'s DB) -> Result<Vec<Self>, Error> {
         let mut keys = Vec::new();
         for held in table.foreign_keys(schema)? {
             let name = held.constraint_name(schema)?.map(Cow::into_owned).unwrap_or_default();
@@ -586,9 +588,9 @@ impl<'s> Key<'s> {
     /// Every key `table` holds in `schema`, in the order they were declared,
     /// kept for the batch `options` translates when it holds `schema`.
     fn of(
-        table: &'s CreateTable,
-        schema: &'s ParserDB,
-        options: &TranslationContext<'_>,
+        table: &'s DB::Table,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Vec<Self>, Error> {
         let at = (address(schema), address(table));
         let cache = options.batch_cache();
@@ -612,8 +614,8 @@ impl<'s> Key<'s> {
     /// no such table.
     fn of_named(
         name: &ObjectName,
-        schema: &'s ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Vec<Self>, Error> {
         let table = resolve_translation_table(schema, name)?;
         Ok(table.map(|table| Self::of(table, schema, options)).transpose()?.unwrap_or_default())
@@ -625,7 +627,7 @@ impl<'s> Key<'s> {
     }
 
     /// The table the key references, as `schema` holds it.
-    fn parent(&self, schema: &'s ParserDB) -> Result<Option<&'s CreateTable>, Error> {
+    fn parent(&self, schema: &'s DB) -> Result<Option<&'s DB::Table>, Error> {
         let origin = address(schema) == self.kept.schema;
         if let Some(position) = self.kept.parent.get().filter(|_| origin) {
             return Ok(position.and_then(|position| schema.table_by_id(position)));
@@ -650,7 +652,7 @@ impl<'s> Key<'s> {
 
     /// The referenced columns, the primary key of the referenced table when
     /// the key names none.
-    fn referenced_columns(&self, schema: &ParserDB) -> Result<Rc<[String]>, Error> {
+    fn referenced_columns(&self, schema: &DB) -> Result<Rc<[String]>, Error> {
         let origin = address(schema) == self.kept.schema;
         if let Some(referenced) = self.kept.referenced.get().filter(|_| origin) {
             return Ok(Rc::clone(referenced));
@@ -668,7 +670,7 @@ impl<'s> Key<'s> {
 
     /// Each event of the referenced table, with the action the key takes on
     /// it.
-    fn actions(&self, schema: &ParserDB) -> [(Event, ReferentialAction); 2] {
+    fn actions(&self, schema: &DB) -> [(Event, ReferentialAction); 2] {
         [
             (Event::Delete, self.constraint.on_delete(schema)),
             (Event::Update, self.constraint.on_update(schema)),
@@ -677,13 +679,13 @@ impl<'s> Key<'s> {
 
     /// Whether the key checks `action` at commit, which only a `NO ACTION`
     /// key declared `INITIALLY DEFERRED` does.
-    fn queues(&self, action: ReferentialAction, schema: &ParserDB) -> bool {
+    fn queues(&self, action: ReferentialAction, schema: &DB) -> bool {
         action == ReferentialAction::NoAction
             && self.constraint.deferral(schema) == ConstraintDeferral::InitiallyDeferred
     }
 
     /// The events whose checks the key queues for the commit.
-    fn queued_events(&self, schema: &ParserDB) -> Vec<DeferredEvent> {
+    fn queued_events(&self, schema: &DB) -> Vec<DeferredEvent> {
         self.actions(schema)
             .into_iter()
             .filter(|(_, action)| self.queues(*action, schema))
@@ -703,8 +705,8 @@ impl<'s> Key<'s> {
     /// column the acting role cannot read.
     fn references_withheld(
         &self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<bool, Error> {
         Ok(!Withheld::referenced_by(
             &target_object_name(&self.constraint.referenced_table_name()),
@@ -718,11 +720,11 @@ impl<'s> Key<'s> {
     /// The key `child` declares as `key` on its referencing `columns`, which
     /// a column's `REFERENCES` leaves out of `key`.
     fn declaring(
-        child: &'s CreateTable,
+        child: &'s DB::Table,
         key: &ForeignKeyConstraint,
         columns: &[Ident],
-        schema: &'s ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
         let characteristics = key.characteristics.unwrap_or_default();
         let deferral = match (characteristics.deferrable, characteristics.initially) {
@@ -764,8 +766,8 @@ impl<'s> Key<'s> {
     /// Whether the key's actions run as triggers and pass the child's guards.
     fn action_triggers(
         &self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<(bool, bool), Error> {
         let Some(child) = resolve_translation_table(schema, &stored_table_name(self.table))? else {
             return Ok((false, false));
@@ -796,8 +798,8 @@ impl<'s> Key<'s> {
     /// then update, runs as a trigger in PostgreSQL's order.
     fn ordered(
         &self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<[bool; 2], Error> {
         let mut ordered = [false; 2];
         for (slot, event) in ordered.iter_mut().zip([Event::Delete, Event::Update]) {
@@ -835,7 +837,10 @@ impl KeyIndex {
     /// # Errors
     ///
     /// Fails as [`Key::of`] does.
-    fn of(schema: &ParserDB, options: &TranslationContext<'_>) -> Result<Rc<Self>, Error> {
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Rc<Self>, Error> {
         let at = address(schema);
         let cache = options.batch_cache();
         if let Some(kept) = cache.borrow().key_indexes.of(at) {
@@ -873,12 +878,19 @@ impl KeyIndex {
     }
 
     /// The key at `position`, of `schema`, which the index was built from.
-    fn key<'s>(&self, schema: &'s ParserDB, position: usize) -> Key<'s> {
+    fn key<'s, DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        schema: &'s DB,
+        position: usize,
+    ) -> Key<'s, DB> {
         Self::held(schema, &self.keys[position])
     }
 
     /// The key `entry` places in `schema`, which the index was built from.
-    fn held<'s>(schema: &'s ParserDB, (table, key, kept): &(usize, usize, Rc<KeptKey>)) -> Key<'s> {
+    fn held<'s, DB: sql_traits::traits::DatabaseLike>(
+        schema: &'s DB,
+        (table, key, kept): &(usize, usize, Rc<KeptKey>),
+    ) -> Key<'s, DB> {
         let table = schema.table_by_id(*table).expect("the index was built from this schema");
         let held = table
             .foreign_keys(schema)
@@ -889,7 +901,7 @@ impl KeyIndex {
     }
 
     /// The position of the key `name` the table `table` names declares.
-    fn named(&self, table: &CreateTable, name: &str) -> Option<usize> {
+    fn named<T: TableLike>(&self, table: &T, name: &str) -> Option<usize> {
         self.named.get(&(table.stored_table_name().into_owned(), name.to_owned())).copied()
     }
 
@@ -899,7 +911,10 @@ impl KeyIndex {
     /// # Errors
     ///
     /// Fails when a key's referenced table or columns do not resolve.
-    fn graph<'i, 's>(&'i self, schema: &'s ParserDB) -> Result<Graph<'i, 's>, Error> {
+    fn graph<'i, 's, DB: sql_traits::traits::DatabaseLike>(
+        &'i self,
+        schema: &'s DB,
+    ) -> Result<Graph<'i, 's, DB>, Error> {
         let referencing = if let Some(referencing) = self.referencing.get() {
             referencing
         } else {
@@ -918,21 +933,21 @@ impl KeyIndex {
 }
 
 /// The keys of a schema with the keys referencing each table.
-struct Graph<'i, 's> {
+struct Graph<'i, 's, DB: sql_traits::traits::DatabaseLike> {
     index: &'i KeyIndex,
-    schema: &'s ParserDB,
+    schema: &'s DB,
     referencing: &'i Referencing,
 }
 
-impl<'s> Graph<'_, 's> {
+impl<'s, DB: sql_traits::traits::DatabaseLike> Graph<'_, 's, DB> {
     /// The key at `position`.
-    fn key(&self, position: usize) -> Key<'s> {
+    fn key(&self, position: usize) -> Key<'s, DB> {
         self.index.key(self.schema, position)
     }
 
     /// The keys referencing `table`, in the schema order of their tables,
     /// each by its position and with its referenced columns.
-    fn referencing(&self, table: &CreateTable) -> &[(usize, Rc<[String]>)] {
+    fn referencing(&self, table: &DB::Table) -> &[(usize, Rc<[String]>)] {
         self.referencing.get(&address(table)).map_or(&[], Vec::as_slice)
     }
 }
@@ -1009,11 +1024,11 @@ pub(crate) fn writes_rows(action: ReferentialAction) -> bool {
 /// Fails as [`hidden_rows`] does, refuses a key whose referenced table
 /// declares no primary key for it to reference, a `SET DEFAULT` whose default
 /// the translation refuses, and a key on a cycle of actions writing rows.
-pub(crate) fn declared(
+pub(crate) fn declared<DB: sql_traits::traits::DatabaseLike>(
     table: &ObjectName,
     added: Option<usize>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let written = options.written_schema().unwrap_or(schema);
@@ -1032,11 +1047,11 @@ pub(crate) fn declared(
 /// for a key into rows a policy may hide, the actions writing rows
 /// [`runs_actions`] runs as triggers and what runs in PostgreSQL's order for
 /// any other.
-fn referenced_side(
-    key: &Key<'_>,
-    written: &ParserDB,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
+    key: &Key<'_, DB>,
+    written: &DB,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let hidden =
@@ -1132,12 +1147,12 @@ fn referenced_side(
 /// Returns [`Error::TranslationRefusal`] for a `RESTRICT` key when `options`
 /// names no server major, since PostgreSQL 18 and earlier majors refuse it
 /// with different SQLSTATEs.
-fn refusal_message(
-    key: &Key<'_>,
+fn refusal_message<DB: sql_traits::traits::DatabaseLike>(
+    key: &Key<'_, DB>,
     names: &Names,
     event: Event,
     action: ReferentialAction,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<String, Error> {
     let refusal = |sqlstate, setting| {
         format!(
@@ -1170,9 +1185,8 @@ fn refusal_message(
 
 /// One node of the walk over the actions writing rows: an event on a table,
 /// and for an update the columns it writes.
-#[derive(Clone, PartialEq, Eq)]
-struct Firing<'s> {
-    table: &'s CreateTable,
+struct Firing<'s, DB: DatabaseLike> {
+    table: &'s DB::Table,
     event: Event,
     columns: Vec<String>,
 }
@@ -1186,12 +1200,12 @@ struct Firing<'s> {
 /// A key referencing its own table is exempt on each event its `CASCADE`
 /// action takes, whose trigger carries it through every descendant itself,
 /// on a delete through every key of the table into itself that cascades one.
-fn refuse_cycle(
-    key: &Key<'_>,
+fn refuse_cycle<DB: sql_traits::traits::DatabaseLike>(
+    key: &Key<'_, DB>,
     hides: bool,
     past_guards: bool,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(parent) = key.parent(schema)? else { return Ok(()) };
     let index = KeyIndex::of(schema, options)?;
@@ -1205,7 +1219,7 @@ fn refuse_cycle(
         let start = Firing { table: parent, event, columns: referenced.to_vec() };
         let first = written_by(key, event, action, schema)?;
         let cascades_itself = references_itself && action == ReferentialAction::Cascade;
-        let carried = |from: &Firing<'_>, held: &Key<'_>| {
+        let carried = |from: &Firing<'_, DB>, held: &Key<'_, DB>| {
             cascades_itself
                 && from.event == event
                 && match event {
@@ -1253,12 +1267,12 @@ fn refuse_cycle(
 
 /// The event `action` of `key`, taken on `event` of its referenced table,
 /// fires on its referencing table.
-fn written_by<'s>(
-    key: &Key<'s>,
+fn written_by<'s, DB: sql_traits::traits::DatabaseLike>(
+    key: &Key<'s, DB>,
     event: Event,
     action: ReferentialAction,
-    schema: &ParserDB,
-) -> Result<Firing<'s>, Error> {
+    schema: &DB,
+) -> Result<Firing<'s, DB>, Error> {
     if event == Event::Delete && action == ReferentialAction::Cascade {
         return Ok(Firing { table: key.table, event: Event::Delete, columns: Vec::new() });
     }
@@ -1270,15 +1284,31 @@ fn written_by<'s>(
     Ok(Firing { table: key.table, event: Event::Update, columns })
 }
 
-impl Firing<'_> {
+impl<DB: DatabaseLike> Clone for Firing<'_, DB> {
+    fn clone(&self) -> Self {
+        Self { table: self.table, event: self.event, columns: self.columns.clone() }
+    }
+}
+
+impl<DB: DatabaseLike> PartialEq for Firing<'_, DB> {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self.table, other.table)
+            && self.event == other.event
+            && self.columns == other.columns
+    }
+}
+
+impl<DB: DatabaseLike> Eq for Firing<'_, DB> {}
+
+impl<DB: DatabaseLike> Firing<'_, DB> {
     /// Whether these written rows fire the trigger `target` stands for.
-    fn fires(&self, target: &Firing<'_>) -> bool {
+    fn fires(&self, target: &Firing<'_, DB>) -> bool {
         self.event == target.event && self.acts_on(target.table, &target.columns)
     }
 
     /// Whether these written rows are an event a key into the `referenced`
     /// columns of `parent` acts on.
-    fn acts_on(&self, parent: &CreateTable, referenced: &[String]) -> bool {
+    fn acts_on(&self, parent: &DB::Table, referenced: &[String]) -> bool {
         core::ptr::eq(self.table, parent)
             && (self.event == Event::Delete
                 || referenced.iter().any(|column| {
@@ -1291,13 +1321,13 @@ impl Firing<'_> {
 /// referenced table the replica holds. A key is skipped where `carried`
 /// answers true for it on the rows written, since the trigger the walk starts
 /// from carries it through every descendant at once.
-struct Walk<'w, 's, 'o> {
-    graph: &'w Graph<'w, 's>,
-    carried: &'w dyn Fn(&Firing<'_>, &Key<'_>) -> bool,
-    options: &'w TranslationContext<'o>,
+struct Walk<'w, 's, 'o, DB: sql_traits::traits::DatabaseLike> {
+    graph: &'w Graph<'w, 's, DB>,
+    carried: &'w dyn Fn(&Firing<'_, DB>, &Key<'_, DB>) -> bool,
+    options: &'w TranslationContext<'o, DB>,
 }
 
-impl<'s> Walk<'_, 's, '_> {
+impl<'s, DB: sql_traits::traits::DatabaseLike> Walk<'_, 's, '_, DB> {
     /// Whether the rows the actions write from `from` lead back to `target`,
     /// recording the tables passed in `path`.
     ///
@@ -1306,9 +1336,9 @@ impl<'s> Walk<'_, 's, '_> {
     /// Fails as [`OffReplica::of`] does.
     fn reaches(
         &self,
-        from: &Firing<'s>,
-        target: &Firing<'s>,
-        seen: &mut Vec<Firing<'s>>,
+        from: &Firing<'s, DB>,
+        target: &Firing<'s, DB>,
+        seen: &mut Vec<Firing<'s, DB>>,
         path: &mut Vec<String>,
     ) -> Result<bool, Error> {
         if seen.contains(from) {
@@ -1354,10 +1384,10 @@ impl<'s> Walk<'_, 's, '_> {
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-pub(crate) fn deferred_checks(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn deferred_checks<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<DeferredTrigger>, Error> {
     let mut checks = Vec::new();
     for key in Key::of(table, schema, options)? {
@@ -1407,12 +1437,12 @@ struct Parts {
 impl Parts {
     /// The parts of `key`, its columns read from `written`, its referenced
     /// rows held in a backing table when `parent_backed`.
-    fn of(
-        key: &Key<'_>,
-        written: &ParserDB,
-        replica: &ParserDB,
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        key: &Key<'_, DB>,
+        written: &DB,
+        replica: &DB,
         parent_backed: bool,
-        options: &TranslationContext<'_>,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
         let table = &stored_table_name(key.table);
         let mut referencing = normalize_schema_qualified_object_name_for_sqlite(written, table)?;
@@ -1692,11 +1722,11 @@ impl Parts {
 
     /// The translated defaults of the referencing columns of `table`, `NULL`
     /// for a column declaring none.
-    fn defaults(
+    fn defaults<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        table: &CreateTable,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        table: &DB::Table,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<String>, Error> {
         let scope = crate::options::table_column_scope(Some(table), schema);
@@ -1723,13 +1753,13 @@ impl Parts {
     /// `when` holds, for an update only when it moves the key, and,
     /// `delivered_skips`, only for a write the delivery function does not mark
     /// as the server's.
-    fn event(
+    fn event<DB: sql_traits::traits::DatabaseLike>(
         &self,
         event: Event,
         body: &str,
         when: Option<String>,
         delivered_skips: bool,
-        options: &TranslationContext<'_>,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<QueuedEvent, Error> {
         let mut conditions: Vec<String> = delivery_condition_expr(None, options)
             .filter(|_| delivered_skips)

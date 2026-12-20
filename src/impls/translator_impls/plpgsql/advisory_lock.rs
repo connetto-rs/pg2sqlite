@@ -15,10 +15,7 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{
-    structs::ParserDB,
-    utils::walk::{walk_expressions, walk_relations},
-};
+use sql_traits::utils::walk::{walk_expressions, walk_relations};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Statement, Value,
 };
@@ -43,11 +40,11 @@ impl PlPgSqlTranslator {
     /// # Errors
     ///
     /// Refuses what [`held_by_the_writer`] refuses.
-    pub(super) fn perform_advisory_lock(
+    pub(super) fn perform_advisory_lock<DB: sql_traits::traits::DatabaseLike>(
         statement: &Statement,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<bool, Error> {
         if !held_by_the_writer(statement, schema, options)? {
             return Ok(false);
@@ -71,10 +68,10 @@ impl PlPgSqlTranslator {
 /// Refuses a key that reads a relation or calls a function the schema
 /// declares, which PostgreSQL computes before it takes the lock, raising
 /// whatever they raise.
-fn held_by_the_writer(
+fn held_by_the_writer<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     let Statement::Query(query) = statement else { return Ok(false) };
     let expression = embedded::expression(query);
@@ -131,7 +128,10 @@ fn held_by_the_writer(
 }
 
 /// Whether `key` calls a function the schema declares.
-fn calls_declared_function(key: &Expr, schema: &ParserDB) -> Result<bool, Error> {
+fn calls_declared_function<DB: sql_traits::traits::DatabaseLike>(
+    key: &Expr,
+    schema: &DB,
+) -> Result<bool, Error> {
     let flow = walk_expressions(key, |expr| {
         let Expr::Function(called) = expr else { return ControlFlow::Continue(()) };
         match schema_helper(&called.name, schema) {

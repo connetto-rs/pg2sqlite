@@ -1,10 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Column` type.
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike},
-};
+use sql_traits::traits::{ColumnLike, DataTypeLike as _, DatabaseLike};
 use sqlparser::ast::{
     CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident, IndexColumn,
     ObjectName, PrimaryKeyConstraint, Value, ValueWithSpan,
@@ -72,9 +69,9 @@ fn scaled_numeric_default(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error
 /// Returns [`Error::TranslationRefusal`] when a scaled `NUMERIC` column's
 /// default is not one number at the column's scale, or when a UUID BLOB
 /// column's default is a text literal that is not a valid UUID.
-pub(crate) fn declared_default(
-    column: &<ParserDB as DatabaseLike>::Column,
-    schema: &ParserDB,
+pub(crate) fn declared_default<DB: sql_traits::traits::DatabaseLike>(
+    column: &<DB as DatabaseLike>::Column,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     let data_type = column.data_type(schema);
@@ -92,7 +89,7 @@ pub(crate) fn declared_default(
                 Ok(Expr::Cast {
                     kind: sqlparser::ast::CastKind::Cast,
                     expr: Box::new(scaled),
-                    data_type: data_type.clone(),
+                    data_type: data_type.spelled(schema).into_owned(),
                     format: None,
                 })
             } else {
@@ -105,7 +102,11 @@ pub(crate) fn declared_default(
 /// `expr` cast to `jsonb`, as PostgreSQL assigns a computed value to a `jsonb`
 /// column, or `None` for a literal, which the column's own conversion reads,
 /// and for any other column.
-fn jsonb_assignment(data_type: &DataType, expr: &Expr, schema: &ParserDB) -> Option<Expr> {
+fn jsonb_assignment<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    expr: &Expr,
+    schema: &DB,
+) -> Option<Expr> {
     (is_jsonb(data_type, schema) && !matches!(expr, Expr::Value(_))).then(|| {
         Expr::Cast {
             kind: sqlparser::ast::CastKind::Cast,
@@ -117,16 +118,16 @@ fn jsonb_assignment(data_type: &DataType, expr: &Expr, schema: &ParserDB) -> Opt
 }
 
 /// Whether `data_type` is `jsonb`.
-fn is_jsonb(data_type: &DataType, schema: &ParserDB) -> bool {
+fn is_jsonb<DB: sql_traits::traits::DatabaseLike>(data_type: &DB::DataType, schema: &DB) -> bool {
     TypeKind::of(data_type, schema) == TypeKind::Jsonb
 }
 
 /// `option` with its generation expression cast as [`jsonb_assignment`] casts
 /// it, or `None` when it is no generated column or needs no cast.
-fn jsonb_generated(
+fn jsonb_generated<DB: sql_traits::traits::DatabaseLike>(
     column: &ColumnDef,
     option: &ColumnOptionDef,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Option<ColumnOptionDef> {
     let ColumnOption::Generated {
         generated_as,
@@ -138,7 +139,11 @@ fn jsonb_generated(
     else {
         return None;
     };
-    let assigned = jsonb_assignment(&column.data_type, expr, schema)?;
+    let assigned = jsonb_assignment(
+        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+        expr,
+        schema,
+    )?;
     Some(ColumnOptionDef {
         name: option.name.clone(),
         option: ColumnOption::Generated {
@@ -152,11 +157,11 @@ fn jsonb_generated(
 }
 
 /// A declared default in the units the translated column stores.
-fn scaled_default(
-    data_type: &DataType,
+fn scaled_default<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
     name: &Ident,
     expr: &Expr,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Expr, Error> {
     if is_jsonb(data_type, schema)
         && let Expr::Value(literal) = expr
@@ -185,10 +190,10 @@ fn scaled_default(
 }
 
 /// Rounds literal defaults of scale-zero numeric columns.
-fn round_scale_zero_default(
-    data_type: &DataType,
+fn round_scale_zero_default<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
     expr: &Expr,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Expr, Error> {
     let Some(Ok(_)) = scaled_numeric(data_type, schema) else { return Ok(expr.clone()) };
     let peeled = unnest(expr);
@@ -205,13 +210,14 @@ fn round_scale_zero_default(
 /// # Errors
 ///
 /// Refuses a `jsonb` column when `options` names no `jsonb` functions.
-fn jsonb_collation(
+fn jsonb_collation<DB: sql_traits::traits::DatabaseLike>(
     column: &ColumnDef,
     table: &ObjectName,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<ColumnOptionDef>, crate::errors::Error> {
-    if !is_jsonb(&column.data_type, schema) {
+    if !is_jsonb(crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(), schema)
+    {
         return Ok(None);
     }
     let functions = crate::impls::jsonb::functions(
@@ -243,23 +249,24 @@ fn jsonb_collation(
 /// [`Translator`](crate::traits::Translator) impl for the same reason: the
 /// trait's signature has nowhere to put the table, and an impl that reported an
 /// unqualified column would be the defect this exists to fix.
-pub(crate) fn translate_column_def(
+pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
     column: &ColumnDef,
     table: &ObjectName,
     table_primary_key: &[&PrimaryKeyConstraint],
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<ColumnDef, crate::errors::Error> {
     // Keys left to the server and actions run as triggers go before anything
     // reads the options.
     let kept_column = column_without_keys_left_to_server(column, table, schema, options, emit)?;
     let column = &*native_actions(kept_column.as_ref().unwrap_or(column), table, schema, options)?;
+    let declared = crate::impls::type_kind::written_type(&column.data_type, schema);
     // Both an identity column and a serial ask SQLite to supply values, which
     // it does only through the rowid alias, so both need the translated type
     // and the table's key before anything else is decided.
     let has_identity = declares_identity(&column.options);
-    let is_serial = is_serial_type(&column.data_type, schema);
+    let is_serial = is_serial_type(declared.as_ref(), schema);
 
     if has_identity || is_serial {
         let translated_type = column.data_type.translate_with_warnings(schema, options, emit)?;
@@ -311,8 +318,8 @@ pub(crate) fn translate_column_def(
                     .unwrap_or(o)
                     .translate_with_warnings(schema, options, emit);
             };
-            let scaled = scaled_default(&column.data_type, &column.name, expr, schema)?;
-            let default_expr = if is_uuid_data_type(&column.data_type, schema)
+            let scaled = scaled_default(declared.as_ref(), &column.name, expr, schema)?;
+            let default_expr = if is_uuid_data_type(declared.as_ref(), schema)
                 && is_blob_uuid_representation(options)
             {
                 wrap_uuid_column_default(&column.name, scaled, options)?
@@ -328,7 +335,7 @@ pub(crate) fn translate_column_def(
                 crate::impls::timezone::timestamp_awareness(expr, schema, options).ok().flatten();
             crate::impls::shared_helpers::temporal_precision_replay_refusal(
                 expr,
-                &column.data_type,
+                declared.as_ref(),
                 schema,
                 options,
             )?;
@@ -366,17 +373,18 @@ pub(crate) fn translate_column_def(
 /// A temporal column's translated `DEFAULT` in the text the column holds,
 /// exactly as a written value would be converted, an instant read in the
 /// request's zone.
-fn temporal_default(
+fn temporal_default<DB: sql_traits::traits::DatabaseLike>(
     data_type: &DataType,
     option: Option<ColumnOptionDef>,
     source: Option<crate::impls::timezone::TimestampAwareness>,
     written: &Expr,
-    schema: &sql_traits::structs::ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<ColumnOptionDef>, Error> {
-    let Some(kind) =
-        crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(data_type, schema))
-    else {
+    let Some(kind) = crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(
+        crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+        schema,
+    )) else {
         return Ok(option);
     };
     let Some(ColumnOptionDef { name, option: ColumnOption::Default(mut value) }) = option else {
@@ -418,10 +426,10 @@ fn temporal_default(
 /// stored text forms are here for the same reason they are a `CHECK` rather
 /// than a translate-time rewrite: a bound parameter never passes through the
 /// literal rewrites.
-fn declared_bound_checks(
+fn declared_bound_checks<DB: sql_traits::traits::DatabaseLike>(
     column: &ColumnDef,
-    schema: &sql_traits::structs::ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Expr>, crate::errors::Error> {
     let mut bounds = Vec::new();
     if let Some(labels) =
@@ -429,21 +437,39 @@ fn declared_bound_checks(
     {
         bounds.push(labels);
     }
-    if is_uuid_data_type(&column.data_type, schema) && is_blob_uuid_representation(options) {
+    if is_uuid_data_type(
+        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+        schema,
+    ) && is_blob_uuid_representation(options)
+    {
         bounds.push(uuid_blob_length_check_expr(&column.name));
     }
-    bounds.extend(stored_text_check(&column.name, &column.data_type, schema, options));
-    if let Some(scaled) = scaled_numeric(&column.data_type, schema) {
+    bounds.extend(stored_text_check(
+        &column.name,
+        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+        schema,
+        options,
+    ));
+    if let Some(scaled) = scaled_numeric(
+        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+        schema,
+    ) {
         let (precision, _) = scaled?;
         bounds.push(numeric_precision_bound_expr(&column.name, precision));
     }
     if let Some(bound) = integer_range_bound(column, schema) {
         bounds.push(bound);
     }
-    if let Some(length) = character_length(&column.data_type, schema)? {
+    if let Some(length) = character_length(
+        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+        schema,
+    )? {
         bounds.push(character_length_bound_expr(&column.name, length));
     }
-    if let Some((fixed, declared)) = bit_length(&column.data_type, schema) {
+    if let Some((fixed, declared)) = bit_length(
+        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+        schema,
+    ) {
         if let Some(n) = declared {
             bounds.push(if fixed {
                 bit_exact_length_check_expr(&column.name, n)
@@ -461,8 +487,14 @@ fn declared_bound_checks(
 /// SQLite's `INTEGER` is 64 bits, so a `smallint` or an `integer` column
 /// would hold values PostgreSQL refuses outright, and a replica that then
 /// replayed the row against the server would fail there instead.
-fn integer_range_bound(column: &ColumnDef, schema: &ParserDB) -> Option<Expr> {
-    match TypeKind::of(&column.data_type, schema) {
+fn integer_range_bound<DB: sql_traits::traits::DatabaseLike>(
+    column: &ColumnDef,
+    schema: &DB,
+) -> Option<Expr> {
+    match TypeKind::of(
+        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+        schema,
+    ) {
         TypeKind::Integer(IntegerWidth::Small) => Some(small_int_range_bound_expr(&column.name)),
         TypeKind::Integer(IntegerWidth::Regular) => {
             Some(regular_int_range_bound_expr(&column.name))
@@ -588,13 +620,17 @@ fn report_rowid_sequence_divergence(
 /// refused for anything the column-level option cannot carry, which leaves
 /// such a table with the rowid it has today. The constraint's name moves with
 /// it, since SQLite takes `CONSTRAINT <name> PRIMARY KEY` on a column.
-pub(crate) fn folded_primary_key(
+pub(crate) fn folded_primary_key<DB: sql_traits::traits::DatabaseLike>(
     column: &ColumnDef,
     table_primary_key: &[&PrimaryKeyConstraint],
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Option<ColumnOptionDef> {
     let [primary_key] = table_primary_key else { return None };
-    if !(is_serial_type(&column.data_type, schema) || declares_identity(&column.options)) {
+    if !(is_serial_type(
+        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+        schema,
+    ) || declares_identity(&column.options))
+    {
         return None;
     }
     if column.options.iter().any(|o| matches!(o.option, ColumnOption::PrimaryKey(_))) {
@@ -645,15 +681,16 @@ fn no_value_source(column: &Ident, is_serial: bool) -> Error {
 ///
 /// Declared character length and NUMERIC are excluded: both survive as CHECKs
 /// or minor-unit storage (D1).
-fn report_column_downgrades(
+fn report_column_downgrades<DB: sql_traits::traits::DatabaseLike>(
     column: &ColumnDef,
     table: &ObjectName,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
     emit: crate::warnings::WarningSink<'_>,
 ) {
     let location = || column_location(column, table);
-    let kind = TypeKind::of(&column.data_type, schema);
+    let declared = crate::impls::type_kind::written_type(&column.data_type, schema);
+    let kind = TypeKind::of(declared.as_ref(), schema);
 
     // CHAR pads to its declared width and TEXT stores what it is given.
     if matches!(kind, TypeKind::Char { .. }) {

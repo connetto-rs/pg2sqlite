@@ -1,12 +1,9 @@
 //! Generated-column update gates follow expression inputs and row-level
 //! `BEFORE` triggers.
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, TableLike},
-};
+use sql_traits::traits::{ColumnLike, TableLike};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, CreateTable, CreateTrigger, Ident, TriggerEvent, TriggerObject,
+    Assignment, AssignmentTarget, CreateTrigger, Ident, TriggerEvent, TriggerObject,
     TriggerObjectKind, TriggerPeriod,
 };
 
@@ -32,9 +29,9 @@ fn is_before_row_update(trigger: &CreateTrigger) -> bool {
         && trigger.events.iter().any(|event| matches!(event, TriggerEvent::Update(_)))
 }
 
-fn has_before_row_update(
-    table: &CreateTable,
-    options: &crate::options::TranslationContext<'_>,
+fn has_before_row_update<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     options.table_triggers(table).any(|trigger| {
         trigger.row_level
@@ -42,10 +39,10 @@ fn has_before_row_update(
             && trigger.events.iter().any(|event| matches!(event, TriggerEvent::Update(_)))
     })
 }
-fn expanded_columns(
+fn expanded_columns<DB: sql_traits::traits::DatabaseLike>(
     columns: &[Ident],
-    table: &CreateTable,
-    schema: &ParserDB,
+    table: &DB::Table,
+    schema: &DB,
     unconditional: bool,
 ) -> Result<Option<Vec<Ident>>, Error> {
     let mut expanded = None;
@@ -89,11 +86,11 @@ fn expanded_columns(
 ///
 /// Fails on a schema lookup, and refuses a generated column whose inputs
 /// cannot be resolved.
-pub(crate) fn update_of(
+pub(crate) fn update_of<DB: sql_traits::traits::DatabaseLike>(
     columns: &[Ident],
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Vec<Ident>>, Error> {
     expanded_columns(columns, table, schema, has_before_row_update(table, options))
 }
@@ -105,10 +102,10 @@ pub(crate) fn update_of(
 /// # Errors
 ///
 /// Fails on a schema lookup.
-pub(crate) fn generated_from(
+pub(crate) fn generated_from<DB: sql_traits::traits::DatabaseLike>(
     columns: &[String],
-    table: &CreateTable,
-    schema: &ParserDB,
+    table: &DB::Table,
+    schema: &DB,
 ) -> Result<Vec<String>, Error> {
     let mut generated = Vec::new();
     for column in table.columns(schema)? {
@@ -127,10 +124,10 @@ pub(crate) fn generated_from(
 }
 
 /// Expands generated-column gates to the assignments that fire them.
-pub(crate) fn normalize(
+pub(crate) fn normalize<DB: sql_traits::traits::DatabaseLike>(
     trigger: &mut CreateTrigger,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(table) = resolve_translation_table(schema, &trigger.table_name)? else {
         return Ok(());
@@ -158,12 +155,12 @@ fn assigns(assignments: &[Assignment], column: &Ident) -> bool {
 
 /// Refuses dropped defaults that would suppress a column-specific `AFTER`
 /// trigger.
-pub(crate) fn check_dropped_defaults(
+pub(crate) fn check_dropped_defaults<DB: sql_traits::traits::DatabaseLike>(
     assignments: &[Assignment],
     kept: &[Assignment],
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     if has_before_row_update(table, options) {
         return Ok(());

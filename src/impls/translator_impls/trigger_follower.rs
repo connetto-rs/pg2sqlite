@@ -8,7 +8,6 @@ use alloc::{
     rc::Rc,
 };
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     AlterFunction, AlterFunctionOperation, AlterFunctionSignature, AlterRoleOperation,
     AlterTableOperation, CreateTrigger, DropTrigger, ObjectName, RoleOption, Statement,
@@ -103,14 +102,14 @@ struct ExemptionChange {
 impl Exemptions {
     /// How the event changes the tables exempting the role stored as
     /// `owner`, from `before` to `after`.
-    fn change(
+    fn change<DB: sql_traits::traits::DatabaseLike>(
         self,
         owner: &str,
-        (before, after): (&ParserDB, &ParserDB),
+        (before, after): (&DB, &DB),
     ) -> Result<ExemptionChange, Error> {
         match self {
             Self::Tables => {
-                let somewhere = |schema: &ParserDB| {
+                let somewhere = |schema: &DB| {
                     schema.role(owner).map_or(Ok(false), |role| exempt_somewhere(role, schema))
                 };
                 Ok(ExemptionChange {
@@ -119,7 +118,7 @@ impl Exemptions {
                 })
             }
             Self::Roles => {
-                let tables = |schema: &ParserDB| {
+                let tables = |schema: &DB| {
                     schema
                         .role(owner)
                         .map_or_else(|| Ok(BTreeSet::new()), |role| exempting_tables(role, schema))
@@ -202,10 +201,10 @@ impl Touched {
     /// from `before` and from `after`, `bodies` holding what each body read
     /// before names and `reached` what each function and owner reached across
     /// this event.
-    fn reaches(
+    fn reaches<DB: sql_traits::traits::DatabaseLike>(
         &self,
         trigger: &CreateTrigger,
-        (before, after): (&ParserDB, &ParserDB),
+        (before, after): (&DB, &DB),
         (bodies, reached): (&mut ReadBodies, &mut Reached),
     ) -> Result<bool, Error> {
         if self.body_keys {
@@ -316,10 +315,10 @@ impl TriggerFollower {
     /// # Errors
     ///
     /// Returns the error a trigger's translation on either side returns.
-    pub(crate) fn reemissions(
+    pub(crate) fn reemissions<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         event: &Statement,
-        (before, after): (&ParserDB, &ParserDB),
+        (before, after): (&DB, &DB),
         captures: (&Rc<Captures>, &Rc<Captures>),
         translate_after: &mut Translate<'_>,
     ) -> Result<Vec<Reemission>, Error> {

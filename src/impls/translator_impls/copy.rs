@@ -8,10 +8,7 @@
 
 use core::{iter::Peekable, str::Chars};
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, TableLike},
-};
+use sql_traits::traits::{ColumnLike, TableLike};
 use sqlparser::ast::{
     CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopyPayload, CopySource, CopyTarget, Expr,
     Ident, ObjectName, ObjectNamePart, Statement, TableObject, Value,
@@ -44,10 +41,10 @@ pub(super) struct Copy<'a> {
 
 /// Translates `COPY`, which becomes an `INSERT` for an inline payload and is
 /// refused in every other form.
-pub(super) fn translate_copy(
+pub(super) fn translate_copy<DB: sql_traits::traits::DatabaseLike>(
     copy: &Copy<'_>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: &mut dyn FnMut(TranslationWarning),
 ) -> Result<Vec<Statement>, Error> {
     let &Copy { source, to, target, options: copy_options, legacy_options, payload } = copy;
@@ -130,7 +127,10 @@ fn reject_copy(subject: &str, to: bool) -> Error {
 
 /// The columns a `COPY` without a column list writes, every column but the
 /// generated ones, in declaration order.
-fn table_columns(table_name: &ObjectName, schema: &ParserDB) -> Result<Vec<Ident>, Error> {
+fn table_columns<DB: sql_traits::traits::DatabaseLike>(
+    table_name: &ObjectName,
+    schema: &DB,
+) -> Result<Vec<Ident>, Error> {
     let Some(table) = resolve_translation_table(schema, table_name)? else {
         return Err(Error::forward_refusal(format!(
             "COPY {table_name} names no table the translation declares, so the columns its rows \

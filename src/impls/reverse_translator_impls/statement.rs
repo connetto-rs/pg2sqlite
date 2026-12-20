@@ -3,9 +3,10 @@
 
 use core::ops::ControlFlow;
 
+#[cfg(test)]
+use sql_traits::structs::ParserDB;
 use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, TableLike},
+    traits::TableLike,
     utils::{
         identifier_resolution::identifiers_match,
         walk::{Walk, walk},
@@ -60,7 +61,10 @@ struct RlsTableNames<'a> {
 }
 
 impl<'a> RlsTableNames<'a> {
-    fn new(schema: &ParserDB, options: &'a TranslationContext<'_>) -> Result<Self, Error> {
+    fn new<DB: sql_traits::traits::DatabaseLike>(
+        schema: &DB,
+        options: &'a TranslationContext<'_, DB>,
+    ) -> Result<Self, Error> {
         ensure_usable_rls_table_suffix(options)?;
         let suffix = options.get_rls_table_suffix();
 
@@ -319,10 +323,10 @@ fn walk_for_rls<T: Walk>(node: &T, names: &RlsTableNames<'_>) -> Result<(), Erro
     }
 }
 
-fn run_rls_visitor<T: Walk>(
+fn run_rls_visitor<T: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &T,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     walk_for_rls(node, &RlsTableNames::new(schema, options)?)
 }
@@ -331,7 +335,7 @@ fn run_rls_visitor<T: Walk>(
 fn check_table_factor_for_rls(
     factor: &TableFactor,
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<(), Error> {
     run_rls_visitor(factor, schema, options)
 }
@@ -341,7 +345,7 @@ fn check_table_factor_for_rls(
 fn check_expr_for_rls(
     expr: &Expr,
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<(), Error> {
     run_rls_visitor(expr, schema, options)
 }
@@ -350,7 +354,7 @@ fn check_expr_for_rls(
 fn check_set_expr_for_rls(
     set_expr: &SetExpr,
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<(), Error> {
     let names = RlsTableNames::new(schema, options)?;
     RlsAstVisitor { names: &names, cte_scopes: Vec::new() }.check_set_expr(set_expr)?;
@@ -361,53 +365,52 @@ fn check_set_expr_for_rls(
 fn check_limit_clause_for_rls(
     limit_clause: &LimitClause,
     schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, ParserDB>,
 ) -> Result<(), Error> {
     run_rls_visitor(limit_clause, schema, options)
 }
 
-fn check_query_for_rls(
+fn check_query_for_rls<DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     run_rls_visitor(query, schema, options)
 }
 
-fn check_insert_for_rls(
+fn check_insert_for_rls<DB: sql_traits::traits::DatabaseLike>(
     insert: &Insert,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let names = RlsTableNames::new(schema, options)?;
     check_table_object_for_rls(&insert.table, &names)?;
     walk_for_rls(insert, &names)
 }
 
-fn check_update_for_rls(
+fn check_update_for_rls<DB: sql_traits::traits::DatabaseLike>(
     update: &Update,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     run_rls_visitor(update, schema, options)
 }
 
-fn check_delete_for_rls(
+fn check_delete_for_rls<DB: sql_traits::traits::DatabaseLike>(
     delete: &Delete,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     run_rls_visitor(delete, schema, options)
 }
 
 impl ReverseTranslator for Statement {
-    type Schema = ParserDB;
     type PostgresEntry = ReversedStatement;
 
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, Error> {
         crate::impls::stack_headroom::ensure();
         let fixed = ParameterSink::default();

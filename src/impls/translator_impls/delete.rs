@@ -26,10 +26,10 @@ pub(crate) fn delete_scope_query(delete: &Delete) -> sqlparser::ast::Query {
 impl crate::traits::translator::TranslatorWithContext for Delete {
     type SQLiteEntry = Statement;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         // A write to an automatically updatable view is PostgreSQL's write to
@@ -49,7 +49,7 @@ impl crate::traits::translator::TranslatorWithContext for Delete {
             check_lateral_calls(using, schema, options)?;
         }
         let (selection, from, returning, order_by, limit) =
-            translate_delete_core::<Forward>(self, schema, options, emit)?;
+            translate_delete_core::<Forward, DB>(self, schema, options, emit)?;
 
         let mut delete = Delete { selection, from, returning, order_by, limit, ..self.clone() };
         let (sqlparser::ast::FromTable::WithFromKeyword(targets)

@@ -9,8 +9,8 @@
 //! triggers refuse the client's writes PostgreSQL refuses through the view.
 
 use sql_traits::{
-    structs::{ExpressionContext, IdentifierCase, OperandType, ParserDB, TargetName, View},
-    traits::{ColumnLike, DatabaseLike, TableLike, ViewLike},
+    structs::{ExpressionContext, IdentifierCase, OperandType, TargetName},
+    traits::{ColumnLike, DataTypeLike, DatabaseLike, TableLike, ViewLike},
 };
 use sqlparser::ast::{
     ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, GroupByExpr, Ident, IndexColumn,
@@ -71,10 +71,10 @@ impl ViewForm {
     /// Fails as [`OffReplica::of`] and resolving the row-level security of a
     /// table the view reads do, and returns the lookup errors resolving the
     /// view runs into.
-    pub(crate) fn of(
-        view: &View,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+        view: &DB::View,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
         let Some(role) = session_variable::acting_role(schema, options)? else {
             return Ok(Self::View);
@@ -101,10 +101,10 @@ impl ViewForm {
 }
 
 /// Whether the policies of a table `view` reads bind `owner`.
-fn policies_bind(
-    view: &View,
-    owner: &<ParserDB as DatabaseLike>::Role,
-    schema: &ParserDB,
+fn policies_bind<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    owner: &<DB as DatabaseLike>::Role,
+    schema: &DB,
 ) -> Result<bool, Error> {
     for name in relation_occurrences(view.definition()) {
         if let Some(table) = resolve_translation_table(schema, &name)?
@@ -124,10 +124,10 @@ fn policies_bind(
 /// # Errors
 ///
 /// Fails as [`ViewForm::of`] does.
-pub(crate) fn reaches_off(
-    view: &View,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn reaches_off<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     reads_past(view, schema, options, false)
 }
@@ -140,10 +140,10 @@ pub(crate) fn reaches_off(
 /// # Errors
 ///
 /// Fails as [`ViewForm::of`] does.
-pub(crate) fn writes_past_replica(
-    view: &View,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn writes_past_replica<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     reads_past(view, schema, options, true)
 }
@@ -151,10 +151,10 @@ pub(crate) fn writes_past_replica(
 /// Whether `view` reads a table left off the replica, a view left off it,
 /// or, when `tables_past` holds, a view the replica holds as a table, in its
 /// definition or in a view it reads.
-fn reads_past(
-    view: &View,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn reads_past<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     tables_past: bool,
 ) -> Result<bool, Error> {
     for name in relation_occurrences(view.definition()) {
@@ -183,8 +183,8 @@ fn reads_past(
 ///
 /// Fails as [`ViewForm::of`] and [`ViewTable::of`] do, and refuses a column
 /// whose storage the translation cannot settle.
-pub(crate) fn manifest_entries(
-    schema: &ParserDB,
+pub(crate) fn manifest_entries<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     options: &Pg2SqliteOptions,
     home: impl Fn(&str) -> Placement,
 ) -> Result<Vec<TableManifestEntry>, Error> {
@@ -202,7 +202,11 @@ pub(crate) fn manifest_entries(
             .map(|column| {
                 Ok(ColumnManifestEntry {
                     name: column.name.value.clone(),
-                    storage: column_storage(&column.data_type, schema, options)?,
+                    storage: column_storage(
+                        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+                        schema,
+                        options,
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -225,7 +229,10 @@ pub(crate) fn manifest_entries(
 /// # Errors
 ///
 /// Refuses a schema qualifier the schema does not declare.
-pub(crate) fn sqlite_name(view: &View, schema: &ParserDB) -> Result<ObjectName, Error> {
+pub(crate) fn sqlite_name<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+) -> Result<ObjectName, Error> {
     let mut parts = Vec::with_capacity(2);
     if let Some(qualifier) = view.view_schema() {
         parts.push(spelled(qualifier, view.view_schema_is_quoted()));
@@ -256,7 +263,10 @@ impl ViewTable {
     /// Refuses a view whose rows the table cannot key, an output of a type
     /// the translation cannot settle, and a view whose outputs cannot be
     /// listed, and returns the lookup errors resolving the view runs into.
-    pub(crate) fn of(view: &View, schema: &ParserDB) -> Result<Self, Error> {
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+        view: &DB::View,
+        schema: &DB,
+    ) -> Result<Self, Error> {
         let names = listed_names(view, schema)?;
         let pinned = pin_outputs(view.definition(), schema)?;
         let select = plain_select(view, &pinned)?;
@@ -279,12 +289,12 @@ impl ViewTable {
     /// # Errors
     ///
     /// Returns a refused translation of the table or of its guards.
-    pub(crate) fn statements(
+    pub(crate) fn statements<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        view: &View,
+        view: &DB::View,
         sqlite_name: &ObjectName,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let undrawn_key: Vec<usize> = undrawn_outputs(view, schema, options)?
@@ -337,7 +347,10 @@ impl ViewTable {
 /// # Errors
 ///
 /// Refuses a view with a wildcard whose columns cannot be listed.
-fn listed_names(view: &View, schema: &ParserDB) -> Result<Vec<String>, Error> {
+fn listed_names<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+) -> Result<Vec<String>, Error> {
     output_names(view, schema)?.into_iter().collect::<Option<Vec<String>>>().ok_or_else(|| {
         Error::forward_refusal(format!(
             "view {} selects a wildcard whose columns cannot be listed, so the replica cannot \
@@ -353,7 +366,7 @@ fn listed_names(view: &View, schema: &ParserDB) -> Result<Vec<String>, Error> {
 ///
 /// Refuses a definition combining queries, listing rows or holding common
 /// table expressions, whose rows the table cannot key.
-fn plain_select<'q>(view: &View, pinned: &'q Query) -> Result<&'q Select, Error> {
+fn plain_select<'q, T: ViewLike>(view: &T, pinned: &'q Query) -> Result<&'q Select, Error> {
     match pinned.body.as_ref() {
         SetExpr::Select(select) if pinned.with.is_none() => Ok(select),
         _ => Err(unkeyed(view, "is not a single SELECT without a WITH clause")),
@@ -367,7 +380,10 @@ fn plain_select<'q>(view: &View, pinned: &'q Query) -> Result<&'q Select, Error>
 ///
 /// Refuses a wildcard the pinned select list keeps, whose columns cannot be
 /// listed.
-fn output_expressions<'q>(view: &View, select: &'q Select) -> Result<Vec<&'q Expr>, Error> {
+fn output_expressions<'q, T: ViewLike>(
+    view: &T,
+    select: &'q Select,
+) -> Result<Vec<&'q Expr>, Error> {
     select
         .projection
         .iter()
@@ -398,9 +414,9 @@ type Entry = (usize, usize);
 /// # Errors
 ///
 /// Returns the lookup errors resolving the reference runs into.
-fn entry_of(
+fn entry_of<DB: sql_traits::traits::DatabaseLike>(
     expression: &Expr,
-    context: &ExpressionContext<'_, '_, ParserDB>,
+    context: &ExpressionContext<'_, '_, DB>,
 ) -> Result<Option<Entry>, Error> {
     let expression = unnest(expression);
     if !matches!(expression, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
@@ -419,13 +435,13 @@ fn entry_of(
 ///
 /// Refuses a key the view does not pass through, naming the missing column,
 /// and returns the lookup errors resolving the view runs into.
-fn key(
-    view: &View,
+fn key<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     select: &Select,
     outputs: &[&Expr],
     names: &[String],
-    context: &ExpressionContext<'_, '_, ParserDB>,
-    schema: &ParserDB,
+    context: &ExpressionContext<'_, '_, DB>,
+    schema: &DB,
 ) -> Result<Vec<usize>, Error> {
     let entries = outputs
         .iter()
@@ -492,12 +508,12 @@ fn key(
 /// # Errors
 ///
 /// Returns the lookup errors resolving the expression runs into.
-fn grouped_output(
+fn grouped_output<DB: sql_traits::traits::DatabaseLike>(
     expression: &Expr,
     outputs: &[&Expr],
     entries: &[Option<Entry>],
     names: &[String],
-    context: &ExpressionContext<'_, '_, ParserDB>,
+    context: &ExpressionContext<'_, '_, DB>,
 ) -> Result<Option<usize>, Error> {
     if let Expr::Value(value) = expression
         && let Value::Number(digits, _) = &value.value
@@ -546,10 +562,10 @@ fn joined_factors<'q>(from: &'q TableWithJoins, factors: &mut Vec<&'q TableFacto
 ///
 /// Refuses a relation without a key, and returns the lookup errors resolving
 /// it runs into.
-fn factor_key(
-    view: &View,
+fn factor_key<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     factor: &TableFactor,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Vec<(usize, String)>, Error> {
     let TableFactor::Table { name, args: None, .. } = factor else {
         return Err(unkeyed(view, &format!("reads {factor}, which declares no primary key")));
@@ -593,12 +609,12 @@ fn factor_key(
 ///
 /// Refuses an output of a type the translation cannot settle, naming it, and
 /// returns the lookup errors resolving it runs into.
-fn column(
-    view: &View,
+fn column<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     name: &str,
     expression: &Expr,
-    context: &ExpressionContext<'_, '_, ParserDB>,
-    schema: &ParserDB,
+    context: &ExpressionContext<'_, '_, DB>,
+    schema: &DB,
 ) -> Result<ColumnDef, Error> {
     let ident = Ident::with_quote('"', name);
     if let Some((_, binding)) = context.reference(expression)?
@@ -613,14 +629,14 @@ fn column(
             Some(default) if is_nextval(default) => (serial_of(declared_type, schema), Vec::new()),
             Some(default) => {
                 (
-                    declared_type.clone(),
+                    declared_type.spelled(schema).into_owned(),
                     vec![ColumnOptionDef {
                         name: None,
                         option: ColumnOption::Default(default.clone()),
                     }],
                 )
             }
-            None => (declared_type.clone(), Vec::new()),
+            None => (declared_type.spelled(schema).into_owned(), Vec::new()),
         };
         return Ok(ColumnDef { name: ident, data_type, options });
     }
@@ -648,7 +664,10 @@ fn is_nextval(default: &Expr) -> bool {
 }
 
 /// The serial type of the width of the integer type `data_type`.
-fn serial_of(data_type: &DataType, schema: &ParserDB) -> DataType {
+fn serial_of<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> DataType {
     let serial = match TypeKind::of(data_type, schema) {
         TypeKind::Integer(IntegerWidth::Small) => "smallserial",
         TypeKind::Integer(IntegerWidth::Big) => "bigserial",
@@ -681,8 +700,8 @@ fn integer_of(data_type: &DataType) -> DataType {
 ///
 /// Refuses a modifier the translation cannot spell, naming column `column`
 /// of `view`.
-fn catalog_type(
-    view: &View,
+fn catalog_type<T: ViewLike>(
+    view: &T,
     column: &str,
     type_name: &TargetName<'_>,
     typmod: Option<i32>,
@@ -749,7 +768,7 @@ fn spelled(name: &str, quoted: bool) -> Ident {
 
 /// The refusal of `view`, whose rows the table holding it cannot key because
 /// it `reason`.
-fn unkeyed(view: &View, reason: &str) -> Error {
+fn unkeyed<T: sql_traits::traits::ViewLike>(view: &T, reason: &str) -> Error {
     Error::forward_refusal(format!(
         "view {} reads a table off the acting role's replica with its owner's rights, so the \
          replica holds it as a table keyed by the rows it shows, but it {reason}. Grant the \

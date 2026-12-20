@@ -9,14 +9,12 @@ use alloc::{
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
     traits::FunctionLike,
     utils::walk::{Walk, walk},
 };
 use sqlparser::ast::{
-    CreateFunction, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
-    ObjectNamePart, Select, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableFactor,
-    Visitor,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableFactor, Visitor,
 };
 use sqlparser_plpgsql::embedded::{
     self, Block, Branch, DeclarationKind, Loop, LoopControl, Node, NodeKind, Open, RaiseLevel,
@@ -93,10 +91,10 @@ pub(crate) struct Chains(BTreeMap<(usize, usize), Rc<Chain>>);
 /// # Errors
 ///
 /// Fails as [`Walker::read`] does.
-pub(super) fn read(
-    function: &CreateFunction,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(super) fn read<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Rc<Chain>, Error> {
     let key = (address(schema), address(function));
     if let Some(kept) = options.batch_cache().borrow().chains.0.get(&key) {
@@ -111,14 +109,14 @@ pub(super) fn read(
 }
 
 /// Reads a trigger function's call chain.
-struct Walker<'s, 'o, 'c> {
-    schema: &'s ParserDB,
-    options: &'o TranslationContext<'c>,
+struct Walker<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
+    schema: &'s DB,
+    options: &'o TranslationContext<'c, DB>,
     /// The functions being read, the trigger's own first.
-    functions: Vec<&'s CreateFunction>,
+    functions: Vec<&'s DB::Function>,
     /// What each function read so far added to the chain, by address, for
     /// those whose calls reach no function being read.
-    recorded: BTreeMap<*const CreateFunction, Recorded>,
+    recorded: BTreeMap<*const DB::Function, Recorded>,
     /// How many calls the walk passed over because their function was being
     /// read.
     recursions: usize,
@@ -141,16 +139,16 @@ struct Recorded {
     reads: (usize, usize),
 }
 
-impl<'s, 'o, 'c> Walker<'s, 'o, 'c> {
+impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
     /// Reads `function` and the helpers it calls.
     ///
     /// # Errors
     ///
     /// Refuses a function whose body cannot be read.
     fn read(
-        function: &'s CreateFunction,
-        schema: &'s ParserDB,
-        options: &'o TranslationContext<'c>,
+        function: &'s DB::Function,
+        schema: &'s DB,
+        options: &'o TranslationContext<'c, DB>,
     ) -> Result<Chain, Error> {
         let mut walker = Self {
             schema,
@@ -170,7 +168,7 @@ impl<'s, 'o, 'c> Walker<'s, 'o, 'c> {
         self.functions.iter().map(|function| function.name().to_owned()).collect()
     }
 
-    fn function(&mut self, function: &'s CreateFunction) -> Result<(), Error> {
+    fn function(&mut self, function: &'s DB::Function) -> Result<(), Error> {
         let reading = self.functions.iter().any(|seen| core::ptr::eq(*seen, function));
         if is_builtin(function) || reading {
             self.recursions += usize::from(reading);
@@ -428,11 +426,11 @@ fn reads_found<N: Walk>(node: &N) -> bool {
 /// The functions the schema declares that `node` calls, in the order it names
 /// them, each once: in an expression, and as a set-returning function in
 /// `FROM`.
-pub(super) fn helpers<'s, N: Walk>(
+pub(super) fn helpers<'s, N: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &N,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Vec<&'s CreateFunction>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Vec<&'s DB::Function>, Error> {
     let mut calls = Calls { schema, options, called: Vec::new() };
     match walk(node, &mut calls) {
         ControlFlow::Break(error) => Err(error),
@@ -441,13 +439,13 @@ pub(super) fn helpers<'s, N: Walk>(
 }
 
 /// The functions the schema declares that a node calls.
-struct Calls<'s, 'o, 'c> {
-    schema: &'s ParserDB,
-    options: &'o TranslationContext<'c>,
-    called: Vec<&'s CreateFunction>,
+struct Calls<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
+    schema: &'s DB,
+    options: &'o TranslationContext<'c, DB>,
+    called: Vec<&'s DB::Function>,
 }
 
-impl Calls<'_, '_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Calls<'_, '_, '_, DB> {
     fn call(&mut self, name: &ObjectName) -> ControlFlow<Error> {
         match declared_helper(name, self.schema, self.options) {
             Ok(Some(helper)) => {
@@ -462,7 +460,7 @@ impl Calls<'_, '_, '_> {
     }
 }
 
-impl Visitor for Calls<'_, '_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Visitor for Calls<'_, '_, '_, DB> {
     type Break = Error;
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Error> {

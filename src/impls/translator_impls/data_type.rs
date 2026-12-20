@@ -1,7 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `DataType` type.
 
-use sql_traits::{structs::ParserDB, traits::CharacterLengthUnit};
+use sql_traits::traits::{CharacterLengthUnit, DataTypeLike as _};
 use sqlparser::{
     ast::{BinaryOperator, DataType, Expr, Ident, Value, ValueWithSpan},
     tokenizer::Span,
@@ -30,9 +30,9 @@ pub(crate) const MAX_NUMERIC_PRECISION_EXPONENT: u32 = 18;
 /// `VARCHAR(MAX)` is T-SQL and bounds nothing. A length in octets is refused:
 /// SQLite's `length()` counts characters, so it would enforce the wrong thing,
 /// and PostgreSQL answers `syntax error at or near "OCTETS"` anyway.
-pub(crate) fn character_length(
-    data_type: &DataType,
-    schema: &ParserDB,
+pub(crate) fn character_length<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
 ) -> Result<Option<u64>, crate::errors::Error> {
     let (TypeKind::Char { length, unit } | TypeKind::VarChar { length, unit }) =
         TypeKind::of(data_type, schema)
@@ -41,8 +41,9 @@ pub(crate) fn character_length(
     };
     if unit.is_some_and(|unit| unit != CharacterLengthUnit::Characters) {
         return Err(crate::errors::Error::forward_refusal(format!(
-            "{data_type} declares its length in OCTETS, and SQLite's length() counts characters, \
-             so the bound would measure the wrong thing. Declare the length in characters."
+            "{} declares its length in OCTETS, and SQLite's length() counts characters, \
+             so the bound would measure the wrong thing. Declare the length in characters.",
+            data_type.spelled(schema)
         )));
     }
     Ok(length)
@@ -74,9 +75,9 @@ pub(crate) fn character_length_bound_expr(column_name: &Ident, length: u64) -> E
 /// # Errors
 ///
 /// Refuses as [`numeric_precision_and_scale`] does.
-pub(crate) fn scaled_numeric(
-    data_type: &DataType,
-    schema: &ParserDB,
+pub(crate) fn scaled_numeric<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
 ) -> Option<Result<(u64, u32), crate::errors::Error>> {
     let TypeKind::Numeric { precision, scale } = TypeKind::of(data_type, schema) else {
         return None;
@@ -156,7 +157,10 @@ pub(crate) fn numeric_precision_bound_expr(column_name: &Ident, precision: u64) 
 
 /// The declared bit count and whether it is exact (`BIT(n)`) or a maximum
 /// (`BIT VARYING(n)`), or `None` when the type is not a bit type.
-pub(crate) fn bit_length(data_type: &DataType, schema: &ParserDB) -> Option<(bool, Option<u64>)> {
+pub(crate) fn bit_length<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> Option<(bool, Option<u64>)> {
     match TypeKind::of(data_type, schema) {
         TypeKind::Bit { length } => Some((true, length)),
         TypeKind::VarBit { length } => Some((false, length)),
@@ -245,102 +249,118 @@ fn integer_range_between(column_name: &Ident, low: i64, high: i64) -> Expr {
 impl crate::traits::translator::TranslatorWithContext for DataType {
     type SQLiteEntry = DataType;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         _emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
-        match TypeKind::of(self, schema) {
-            TypeKind::Integer(_)
-            | TypeKind::ForeignInteger
-            | TypeKind::Serial(_)
-            | TypeKind::Boolean => Ok(DataType::Integer(None)),
-            TypeKind::Float(_) => Ok(DataType::Real),
-            TypeKind::Bytea | TypeKind::ForeignBinary => Ok(DataType::Blob(None)),
-            // An INTEGER of minor units is the one SQLite form keeping decimal
-            // arithmetic exact (D1).
-            TypeKind::Numeric { precision, scale } => {
-                numeric_precision_and_scale(precision, scale)?;
-                Ok(DataType::Integer(None))
-            }
-            // The declared length becomes a column CHECK in `column.rs`.
-            TypeKind::Char { .. } | TypeKind::VarChar { .. } => {
-                character_length(self, schema)?;
-                Ok(DataType::Text)
-            }
-            TypeKind::Text
-            | TypeKind::ForeignText
-            | TypeKind::Json
-            | TypeKind::Jsonb
-            | TypeKind::Enum
-            | TypeKind::TsVector
-            | TypeKind::TsQuery
-            | TypeKind::Date
-            | TypeKind::Datetime
-            | TypeKind::Time { .. }
-            | TypeKind::Timestamp { .. }
-            | TypeKind::Interval
-            | TypeKind::Bit { .. }
-            | TypeKind::VarBit { .. } => Ok(DataType::Text),
-            TypeKind::Array(inner) => {
-                // Array elements carry no scale, so a scaled element would
-                // differ from its scalar twin.
-                if let Some(inner) = inner
-                    && let Some(Ok((_, scale))) = scaled_numeric(inner, schema)
-                    && scale > 0
-                {
-                    return Err(crate::errors::Error::forward_refusal(format!(
-                        "NUMERIC(p,{scale})[] cannot be translated: the scalar column stores \
+        translate_data_type(
+            crate::impls::type_kind::written_type(self, schema).as_ref(),
+            schema,
+            options,
+        )
+    }
+}
+
+pub(crate) fn translate_data_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<DataType, crate::errors::Error> {
+    match TypeKind::of(data_type, schema) {
+        TypeKind::Integer(_)
+        | TypeKind::ForeignInteger
+        | TypeKind::Serial(_)
+        | TypeKind::Boolean => Ok(DataType::Integer(None)),
+        TypeKind::Float(_) => Ok(DataType::Real),
+        TypeKind::Bytea | TypeKind::ForeignBinary => Ok(DataType::Blob(None)),
+        // An INTEGER of minor units is the one SQLite form keeping decimal
+        // arithmetic exact (D1).
+        TypeKind::Numeric { precision, scale } => {
+            numeric_precision_and_scale(precision, scale)?;
+            Ok(DataType::Integer(None))
+        }
+        // The declared length becomes a column CHECK in `column.rs`.
+        TypeKind::Char { .. } | TypeKind::VarChar { .. } => {
+            character_length(data_type, schema)?;
+            Ok(DataType::Text)
+        }
+        TypeKind::Text
+        | TypeKind::ForeignText
+        | TypeKind::Json
+        | TypeKind::Jsonb
+        | TypeKind::Enum
+        | TypeKind::TsVector
+        | TypeKind::TsQuery
+        | TypeKind::Date
+        | TypeKind::Datetime
+        | TypeKind::Time { .. }
+        | TypeKind::Timestamp { .. }
+        | TypeKind::Interval
+        | TypeKind::Bit { .. }
+        | TypeKind::VarBit { .. } => Ok(DataType::Text),
+        TypeKind::Array(inner) => {
+            // Array elements carry no scale, so a scaled element would
+            // differ from its scalar twin.
+            if let Some(inner) = inner
+                && let Some(Ok((_, scale))) = scaled_numeric(inner, schema)
+                && scale > 0
+            {
+                return Err(crate::errors::Error::forward_refusal(format!(
+                    "NUMERIC(p,{scale})[] cannot be translated: the scalar column stores \
                          minor units (D1) but array elements have no scale context. Store values \
                          as scaled integers in a separate table."
-                    )));
-                }
-                if !super::array::is_json_array_representation(options) {
-                    return Err(super::array::representation_required(&format!(
-                        "The array type {self}"
-                    )));
-                }
-                if let Some(inner) = inner
-                    && super::array::stored_as_blob(inner, schema, options)
-                {
-                    return Err(super::array::blob_element_refusal(inner, schema));
-                }
-                Ok(DataType::Text)
+                )));
             }
-            TypeKind::Uuid => {
-                match options.get_uuid_representation() {
-                    Some(UuidRepresentation::Blob) => Ok(DataType::Blob(None)),
-                    Some(UuidRepresentation::Text) => Ok(DataType::Text),
-                    None => {
-                        Err(crate::errors::Error::forward_refusal(
-                            "UUID translation requires specifying a representation (TEXT or BLOB)"
-                                .to_string(),
-                        ))
-                    }
-                }
+            if !super::array::is_json_array_representation(options) {
+                return Err(super::array::representation_required(&format!(
+                    "The array type {}",
+                    data_type.spelled(schema)
+                )));
             }
-            TypeKind::Vector(_) => {
-                super::vector::stored_vector(self, schema)?;
-                Ok(DataType::Blob(None))
+            if let Some(inner) = inner
+                && super::array::stored_as_blob(inner, schema, options)
+            {
+                return Err(super::array::blob_element_refusal(inner, schema));
             }
-            TypeKind::Named(name) => translate_named_type(&name),
+            Ok(DataType::Text)
         }
+        TypeKind::Uuid => {
+            match options.get_uuid_representation() {
+                Some(UuidRepresentation::Blob) => Ok(DataType::Blob(None)),
+                Some(UuidRepresentation::Text) => Ok(DataType::Text),
+                None => {
+                    Err(crate::errors::Error::forward_refusal(
+                        "UUID translation requires specifying a representation (TEXT or BLOB)"
+                            .to_string(),
+                    ))
+                }
+            }
+        }
+        TypeKind::Vector(_) => {
+            super::vector::stored_vector(data_type, schema)?;
+            Ok(DataType::Blob(None))
+        }
+        TypeKind::Named(name) => translate_named_type(&name),
     }
 }
 
 /// The element type an array type declares, through nested arrays, or `None`
 /// for a bare `ARRAY` and for every type that is not an array.
-pub(crate) fn array_element_type<'t>(
-    data_type: &'t DataType,
-    schema: &'t ParserDB,
-) -> Option<&'t DataType> {
+pub(crate) fn array_element_type<'t, DB: sql_traits::traits::DatabaseLike>(
+    data_type: &'t DB::DataType,
+    schema: &'t DB,
+) -> Option<&'t DB::DataType> {
     let TypeKind::Array(element) = TypeKind::of(data_type, schema) else { return None };
     element
 }
 
 /// True for the character types, the ones a `text` value is assigned to.
-pub(crate) fn is_string_type(data_type: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn is_string_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> bool {
     matches!(
         TypeKind::of(data_type, schema),
         TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Char { .. } | TypeKind::ForeignText
@@ -349,13 +369,18 @@ pub(crate) fn is_string_type(data_type: &DataType, schema: &ParserDB) -> bool {
 
 /// True when `data_type` is one of PostgreSQL's serial pseudo-types, each
 /// shorthand for `integer NOT NULL DEFAULT nextval('...')`.
-pub(crate) fn is_serial_type(data_type: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn is_serial_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> bool {
     matches!(TypeKind::of(data_type, schema), TypeKind::Serial(_))
 }
 
 /// True when a value of a type outside PostgreSQL's built-in set is stored as
 /// a BLOB.
-pub(crate) fn translates_to_blob(kind: &TypeKind<'_>) -> bool {
+pub(crate) fn translates_to_blob<DB: sql_traits::traits::DatabaseLike>(
+    kind: &TypeKind<'_, DB>,
+) -> bool {
     match kind {
         TypeKind::Vector(vector) => super::vector::UnstoredVector::of(vector.kind()).is_none(),
         TypeKind::Named(name) => matches!(translate_named_type(name), Ok(DataType::Blob(_))),

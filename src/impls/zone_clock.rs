@@ -9,7 +9,6 @@
 //! since SQLite's own `localtime` and `utc` modifiers read the host
 //! process's zone.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{BinaryOperator, Expr};
 use sqlparser_expr_eval::syntax::boolean_by_construction;
 
@@ -118,11 +117,11 @@ pub(crate) fn shift_modifier(offset: i32) -> Option<String> {
 ///
 /// Refuses a zone that does not resolve, and a zone whose offset changes
 /// when no zone functions are named.
-pub(crate) fn zone_clock<'o>(
+pub(crate) fn zone_clock<'o, DB: sql_traits::traits::DatabaseLike>(
     operation: &str,
     need: &str,
-    schema: &ParserDB,
-    options: &'o TranslationContext<'_>,
+    schema: &DB,
+    options: &'o TranslationContext<'_, DB>,
 ) -> Result<ZoneClock<'o>, Error> {
     match options.request_zone(schema) {
         Ok(RequestZone::Fixed(offset)) => Ok(ZoneClock::Offset(*offset)),
@@ -208,11 +207,11 @@ impl ZonedWallClock<'_> {
 /// # Errors
 ///
 /// As [`zone_clock`].
-pub(crate) fn zoned_wall_clock<'o>(
+pub(crate) fn zoned_wall_clock<'o, DB: sql_traits::traits::DatabaseLike>(
     operation: &str,
     need: &str,
-    schema: &ParserDB,
-    options: &'o TranslationContext<'_>,
+    schema: &DB,
+    options: &'o TranslationContext<'_, DB>,
 ) -> Result<ZonedWallClock<'o>, Error> {
     zone_clock(operation, need, schema, options).map(|clock| {
         match clock {
@@ -228,11 +227,11 @@ pub(crate) fn zoned_wall_clock<'o>(
 /// # Errors
 ///
 /// Refuses outside UTC, where the two answers differ.
-pub(crate) fn unsettled_operand_refusal(
+pub(crate) fn unsettled_operand_refusal<DB: sql_traits::traits::DatabaseLike>(
     operation: &str,
     operand: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let settled = !may_hold_an_instant(operand)
         || crate::impls::expression_type::type_name(operand, schema, options)
@@ -275,12 +274,12 @@ fn may_hold_an_instant(expr: &Expr) -> bool {
 /// # Errors
 ///
 /// As [`zone_clock`].
-pub(crate) fn conversion_wall_clock<'o>(
+pub(crate) fn conversion_wall_clock<'o, DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     source: Option<crate::impls::timezone::TimestampAwareness>,
     operation: &str,
-    schema: &ParserDB,
-    options: &'o TranslationContext<'_>,
+    schema: &DB,
+    options: &'o TranslationContext<'_, DB>,
 ) -> Result<Option<ZonedWallClock<'o>>, Error> {
     use crate::impls::{temporal_literals::TemporalLiteralKind, timezone::TimestampAwareness};
     let into_instant = matches!(kind, TemporalLiteralKind::Timestamp { zoned: true, .. });
@@ -410,13 +409,13 @@ pub(crate) fn printed_offset(offset: &Expr, form: OffsetForm) -> Expr {
 ///
 /// Refuses an operand the wall clock would read twice that cannot be
 /// replayed.
-pub(crate) fn timestamptz_text_form(
+pub(crate) fn timestamptz_text_form<DB: sql_traits::traits::DatabaseLike>(
     zoned: ZonedWallClock<'_>,
     instant: Expr,
     written: &Expr,
     operation: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     guard(operation, written, instant, InfiniteAnswer::Same, schema, options, |instant| {
         let local = match zoned {
@@ -443,12 +442,12 @@ pub(crate) fn timestamptz_text_form(
 /// Refuses a zone that does not resolve, an unsettled operand type outside
 /// UTC, and an operand the zone's wall clock would read twice that cannot be
 /// replayed.
-pub(crate) fn zoned_date_part(
+pub(crate) fn zoned_date_part<DB: sql_traits::traits::DatabaseLike>(
     key: DatePartKey,
     expr: &Expr,
     operation: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let answer = match key {
@@ -493,12 +492,12 @@ pub(crate) fn zoned_date_part(
 /// Refuses a zone that does not resolve, an unsettled operand type outside
 /// UTC, an operand type the offset does not apply to, and an operand that
 /// cannot be replayed, the offset reading it twice.
-pub(crate) fn zoned_offset_of(
+pub(crate) fn zoned_offset_of<DB: sql_traits::traits::DatabaseLike>(
     unit: &str,
     expr: &Expr,
     operation: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let kind = temporal_kind_of(expr, schema, options);
@@ -577,12 +576,12 @@ enum PrintedOffset {
 /// Refuses a zone code over a time, an unsettled operand type where the
 /// answers differ, a zone that does not resolve, a zone name the replica
 /// holds no tzdata for, and an operand read twice that cannot be replayed.
-pub(crate) fn zoned_to_char(
+pub(crate) fn zoned_to_char<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     format: &str,
     operation: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let kind = temporal_kind_of(expr, schema, options);
@@ -727,10 +726,10 @@ impl LocalClock {
 /// # Errors
 ///
 /// Refuses a zone that does not resolve.
-pub(crate) fn local_clock_clock(
+pub(crate) fn local_clock_clock<DB: sql_traits::traits::DatabaseLike>(
     which: LocalClock,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let zoned = zoned_wall_clock(which.name(), "read the wall clock of", schema, options)?;
     let now_of = |function: &str| simple_function_expr(function, vec![string_literal("now")], None);

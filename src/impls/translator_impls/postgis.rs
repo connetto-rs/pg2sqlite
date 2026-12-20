@@ -187,10 +187,7 @@ pub(crate) fn is_postgis_shaped_name(name: &str) -> bool {
 // Pg2Sqlite::translate_internal (which populates the spatial-index catalog so
 // query-time predicate rewriting can consult it).
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DataTypeLike, TableLike},
-};
+use sql_traits::traits::{ColumnLike, DataTypeLike, TableLike};
 use sqlparser::ast::{CreateIndex, Expr, InTarget};
 
 use crate::{
@@ -211,9 +208,9 @@ use crate::{
 ///
 /// The caller is expected to have already gated on
 /// `create_index.using == Some(IndexType::GiST)`.
-pub(crate) fn classify_gist_spatial_columns(
+pub(crate) fn classify_gist_spatial_columns<DB: sql_traits::traits::DatabaseLike>(
     create_index: &CreateIndex,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Option<Vec<String>>, Error> {
     let Some(table) = resolve_translation_table(schema, &create_index.table_name)? else {
         return Ok(None);
@@ -291,11 +288,11 @@ pub(crate) fn is_spatial_data_type(dt: &str) -> bool {
 /// `geography`, and it keeps the spelling it came with. An operand the schema
 /// does not settle is left planar rather than guessed at, because the two
 /// readings differ in unit as well as magnitude.
-pub(crate) fn geography_measure_name(
+pub(crate) fn geography_measure_name<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     first_argument: Option<&Expr>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<&'static str>, crate::errors::Error> {
     const MEASURES: &[(&str, &str)] = &[
         ("st_distance", "ST_DistanceSpheroid"),
@@ -324,11 +321,11 @@ pub(crate) fn geography_measure_name(
 ///
 /// `None` means the call is not `ST_Buffer`, or its first argument does not
 /// resolve to a `geography` column, and the function keeps passing through.
-pub(crate) fn geography_buffer_refusal(
+pub(crate) fn geography_buffer_refusal<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     first_argument: Option<&Expr>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, crate::errors::Error> {
     if !name.eq_ignore_ascii_case("st_buffer") {
         return Ok(None);
@@ -392,9 +389,9 @@ pub(crate) fn is_bbox_narrowable_predicate(name: &str) -> bool {
 /// Returns a rewritten `Select` when `select`'s shape is eligible for spatial
 /// predicate rewriting against the spatial index catalog in `options`, or
 /// `None` to fall through to the original.
-pub(crate) fn try_rewrite_spatial_select(
+pub(crate) fn try_rewrite_spatial_select<DB: sql_traits::traits::DatabaseLike>(
     select: &Select,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<Select> {
     if select.from.len() != 1 {
         return None;
@@ -411,10 +408,10 @@ pub(crate) fn try_rewrite_spatial_select(
 /// then asks `try_build_rtree_filter` to produce the rewritten predicate.
 /// Returns `None` for any shape the rewrite cannot handle so callers fall
 /// through to their existing translation.
-fn compute_rtree_filtered_where(
+fn compute_rtree_filtered_where<DB: sql_traits::traits::DatabaseLike>(
     base_twj: &TableWithJoins,
     where_expr: Option<&sqlparser::ast::Expr>,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<sqlparser::ast::Expr> {
     let (base_table_name, base_alias) = single_base_table(base_twj)?;
     let where_expr = where_expr?;
@@ -428,11 +425,11 @@ fn compute_rtree_filtered_where(
 ///
 /// The returned expression has shape `(<base>.rowid IN (SELECT id FROM <rtree>
 /// WHERE bbox-conditions)) AND (<original_where>)`.
-pub(crate) fn try_build_rtree_filter(
+pub(crate) fn try_build_rtree_filter<DB: sql_traits::traits::DatabaseLike>(
     base_table_name: &str,
     base_alias: Option<&str>,
     where_expr: &sqlparser::ast::Expr,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<sqlparser::ast::Expr> {
     if !is_safe_top_level_and(where_expr) {
         return None;
@@ -494,9 +491,9 @@ pub(crate) fn try_build_rtree_filter(
 /// excluded: the `<Delete as Translator>::translate` caller wraps its WHERE
 /// in `EXISTS(subquery)` before invoking this helper, and that shape fails
 /// the flat-AND check inside `try_build_rtree_filter`.
-pub(crate) fn try_rewrite_spatial_delete(
+pub(crate) fn try_rewrite_spatial_delete<DB: sql_traits::traits::DatabaseLike>(
     delete: &sqlparser::ast::Delete,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<sqlparser::ast::Delete> {
     use sqlparser::ast::FromTable;
 
@@ -519,9 +516,9 @@ pub(crate) fn try_rewrite_spatial_delete(
 /// Returns a rewritten `Update` when the target's shape is a single base
 /// table without an `UPDATE ... FROM` extension and the WHERE clause carries
 /// a rewriteable spatial predicate. Otherwise returns `None`.
-pub(crate) fn try_rewrite_spatial_update(
+pub(crate) fn try_rewrite_spatial_update<DB: sql_traits::traits::DatabaseLike>(
     update: &sqlparser::ast::Update,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<sqlparser::ast::Update> {
     // UPDATE ... FROM is multi-source; out of scope for v1.
     if update.from.is_some() {
@@ -594,11 +591,11 @@ pub(crate) struct SpatialFilter<'a> {
 /// the conjunct isn't a bbox-narrowable spatial function call, if its first
 /// arg isn't a column ref resolving to the base table, or if the resulting
 /// (table, column) pair isn't in the catalog.
-fn extract_spatial_filter<'a>(
+fn extract_spatial_filter<'a, DB: sql_traits::traits::DatabaseLike>(
     expr: &'a sqlparser::ast::Expr,
     base_table_lower: &str,
     base_alias_lower: Option<&str>,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<SpatialFilter<'a>> {
     let sqlparser::ast::Expr::Function(func) = expr else {
         return None;

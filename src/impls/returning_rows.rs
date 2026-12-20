@@ -4,7 +4,7 @@ use alloc::borrow::Cow;
 use core::{ops::ControlFlow, ptr};
 
 use sql_traits::{
-    structs::{ColumnScope, ParserDB},
+    structs::ColumnScope,
     traits::{ColumnLike, TableLike},
     utils::walk::{walk, walk_expressions, walk_mut},
 };
@@ -99,10 +99,10 @@ impl<'a> ReturningRows<'a> {
             new: RowValue::Absent,
         }
     }
-    pub(crate) fn translate<D: TranslationDirection>(
+    pub(crate) fn translate<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
         &self,
         returning: Option<&[SelectItem]>,
-        schema: &ParserDB,
+        schema: &DB,
         options: &D::Options<'_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Option<Vec<SelectItem>>, Error> {
@@ -111,30 +111,30 @@ impl<'a> ReturningRows<'a> {
                 .map(|items| {
                     items
                         .iter()
-                        .map(|item| translate_select_item::<D>(item, schema, options, emit))
+                        .map(|item| translate_select_item::<D, DB>(item, schema, options, emit))
                         .collect()
                 })
                 .transpose();
         }
         self.map(returning.map(|items| items.iter().map(Cow::Borrowed)), schema, |item| {
-            translate_select_item::<D>(&item, schema, options, emit)
+            translate_select_item::<D, DB>(&item, schema, options, emit)
         })
     }
 
-    pub(crate) fn rewrite(
+    pub(crate) fn rewrite<DB: sql_traits::traits::DatabaseLike>(
         &self,
         returning: Option<Vec<SelectItem>>,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Result<Option<Vec<SelectItem>>, Error> {
         self.map(returning.map(|items| items.into_iter().map(Cow::Owned)), schema, |item| {
             Ok(item.into_owned())
         })
     }
 
-    fn map<'item>(
+    fn map<'item, DB: sql_traits::traits::DatabaseLike>(
         &self,
         returning: Option<impl ExactSizeIterator<Item = Cow<'item, SelectItem>>>,
-        schema: &ParserDB,
+        schema: &DB,
         mut transform: impl FnMut(Cow<'item, SelectItem>) -> Result<SelectItem, Error>,
     ) -> Result<Option<Vec<SelectItem>>, Error> {
         let Some(items) = returning else { return Ok(None) };
@@ -309,15 +309,15 @@ impl Visitor for Bindings<'_> {
     }
 }
 
-struct Rewrite<'a, 'target> {
+struct Rewrite<'a, 'target, DB: sql_traits::traits::DatabaseLike> {
     rows: &'a ReturningRows<'target>,
-    schema: &'a ParserDB,
+    schema: &'a DB,
     scopes: Vec<Bindings<'target>>,
     local_columns: Vec<(usize, [bool; 2])>,
     query_depth: usize,
 }
 
-impl VisitorMut for Rewrite<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for Rewrite<'_, '_, DB> {
     type Break = Error;
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Error> {
@@ -395,7 +395,7 @@ impl VisitorMut for Rewrite<'_, '_> {
     }
 }
 
-impl Rewrite<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Rewrite<'_, '_, DB> {
     fn enter_query(&mut self, query: &Query) -> Result<(), Error> {
         if self.query_depth == 0
             && walk_expressions(query, |expr| {
@@ -534,19 +534,19 @@ fn factor_qualifier(factor: &TableFactor) -> Option<&Ident> {
     alias.as_ref().map(|alias| &alias.name).or_else(|| last_ident(name))
 }
 
-impl<'scope, 'target> Rewrite<'scope, 'target> {
-    fn new(rows: &'scope ReturningRows<'target>, schema: &'scope ParserDB) -> Self {
+impl<'scope, 'target, DB: sql_traits::traits::DatabaseLike> Rewrite<'scope, 'target, DB> {
+    fn new(rows: &'scope ReturningRows<'target>, schema: &'scope DB) -> Self {
         Self { rows, schema, scopes: Vec::new(), local_columns: Vec::new(), query_depth: 0 }
     }
 }
 
-struct LocalColumns<'scope, 'query, 'database> {
-    scope: &'scope ColumnScope<'query, 'database, ParserDB>,
+struct LocalColumns<'scope, 'query, 'database, DB: sql_traits::traits::DatabaseLike> {
+    scope: &'scope ColumnScope<'query, 'database, DB>,
     output: &'scope mut Vec<(usize, [bool; 2])>,
     references: [Expr; 2],
 }
 
-impl Visitor for LocalColumns<'_, '_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Visitor for LocalColumns<'_, '_, '_, DB> {
     type Break = ();
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {

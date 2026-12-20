@@ -11,7 +11,7 @@ use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{ParserDB, TargetName},
+    structs::TargetName,
     traits::{ColumnCollation, ColumnLike, DatabaseLike, TableLike},
     utils::{
         identifier_resolution::identifiers_match,
@@ -41,10 +41,10 @@ use crate::{
 /// `query` with each select of its body that joins a distributable lateral
 /// written as one select per arm, borrowed where none does. `options` names
 /// the `WITH` queries of the queries `query` sits in.
-pub(super) fn distribute_laterals<'q>(
+pub(super) fn distribute_laterals<'q, DB: sql_traits::traits::DatabaseLike>(
     query: &'q Query,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Cow<'q, Query>, Error> {
     // A compound cannot sort by the expressions a lone select sorts by.
     if matches!(query.body.as_ref(), SetExpr::Select(_)) && query.order_by.is_some() {
@@ -61,10 +61,10 @@ pub(super) fn distribute_laterals<'q>(
 /// `body` with its distributable selects distributed, `None` where it holds
 /// none. A chain of set operations nests as deep as it is long, so its left
 /// spine is walked in a loop.
-fn distributed(
+fn distributed<DB: sql_traits::traits::DatabaseLike>(
     body: &SetExpr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     ctes: &[&Cte],
 ) -> Result<Option<SetExpr>, Error> {
     let mut spine = Vec::new();
@@ -158,10 +158,10 @@ struct Candidate<'select> {
 }
 
 /// Collects the arms and substitutions of a distributable lateral.
-fn candidate<'select>(
+fn candidate<'select, DB: sql_traits::traits::DatabaseLike>(
     select: &'select Select,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     ctes: &[&Cte],
 ) -> Option<Candidate<'select>> {
     let (lateral, listed) = lateral(select)?;
@@ -244,10 +244,10 @@ fn candidate<'select>(
 
 /// The selects `select` distributes into, one per arm of the lateral it joins
 /// last, `None` where it joins none or one this cannot distribute.
-fn arms(
+fn arms<DB: sql_traits::traits::DatabaseLike>(
     select: &Select,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     ctes: &[&Cte],
 ) -> Result<Option<Vec<Select>>, Error> {
     let Some(Candidate { lateral, columns, arms, values }) =
@@ -274,10 +274,10 @@ fn arms(
 }
 
 /// Whether every arm declares the same column types and collations.
-fn same_declarations(
+fn same_declarations<DB: sql_traits::traits::DatabaseLike>(
     arms: &[&Select],
     values: &[Vec<Expr>],
-    schema: &ParserDB,
+    schema: &DB,
     ctes: &[&Cte],
 ) -> Result<bool, Error> {
     let mut declared = arms.iter().zip(values).map(|(arm, values)| {
@@ -294,7 +294,7 @@ fn same_declarations(
                 first.data_type(schema),
                 other.data_type(schema),
                 schema,
-            ) || collation(first, schema)? != collation(other, schema)?
+            ) || collation(*first, schema)? != collation(*other, schema)?
             {
                 return Ok(false);
             }
@@ -356,12 +356,12 @@ fn arm_table(arm: &Select) -> Option<&TableFactor> {
 /// The declaration of the column `value` reads where it is
 /// `<relation>.<column>` of the table `arm` reads, `None` where that name
 /// may mean a `WITH` query of `ctes` instead.
-fn declared_column<'d>(
+fn declared_column<'d, DB: sql_traits::traits::DatabaseLike>(
     arm: &Select,
     value: &Expr,
-    schema: &'d ParserDB,
+    schema: &'d DB,
     ctes: &[&Cte],
-) -> Option<&'d <ParserDB as DatabaseLike>::Column> {
+) -> Option<&'d <DB as DatabaseLike>::Column> {
     let Expr::CompoundIdentifier(parts) = value else { return None };
     let [relation, column] = parts.as_slice() else { return None };
     let factor = arm_table(arm)?;
@@ -385,9 +385,9 @@ fn declared_column<'d>(
 }
 
 /// The collation `column` is declared with, if any.
-fn collation<'column>(
-    column: &'column <ParserDB as DatabaseLike>::Column,
-    schema: &'column ParserDB,
+fn collation<'column, DB: sql_traits::traits::DatabaseLike>(
+    column: &'column <DB as DatabaseLike>::Column,
+    schema: &'column DB,
 ) -> Result<Option<TargetName<'column>>, Error> {
     Ok(match column.collation(schema)? {
         ColumnCollation::Named(named) => Some(named.name().clone()),
@@ -515,10 +515,10 @@ fn factors(table: &TableWithJoins) -> impl Iterator<Item = &TableFactor> {
 /// rows the first read did: a table, or a `WITH` query of `ctes` whose calls
 /// replay and whose relations reread. A query in `checking` is one this is
 /// already reading through, which a reference back to it rereads as it does.
-fn rereads<'c>(
+fn rereads<'c, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     ctes: &[&'c Cte],
     checking: &mut Vec<&'c Cte>,
 ) -> bool {

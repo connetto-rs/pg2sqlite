@@ -863,6 +863,30 @@ fn an_upsert_into_an_overlaid_table_in_a_batch_against_the_schema_is_refused() {
 }
 
 #[test]
+fn an_unresolved_dynamic_write_requires_keys_on_every_shared_table() {
+    let refused = Pg2Sqlite::default()
+        .sql(
+            "CREATE TABLE sources (id INTEGER PRIMARY KEY, command TEXT);
+             CREATE TABLE notes (id INTEGER, body TEXT);
+             CREATE FUNCTION derive_unknown() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               EXECUTE NEW.command;
+               RETURN NEW;
+             END
+             $$;
+             CREATE TRIGGER sources_unknown AFTER INSERT ON sources
+               FOR EACH ROW EXECUTE FUNCTION derive_unknown();",
+        )
+        .expect("parse")
+        .translate_to_sql(&options());
+    let reason = match refused {
+        Err(Error::UnusableAttachedTables { reason }) => reason,
+        other => panic!("expected an attached table refusal, got {other:?}"),
+    };
+    assert!(reason.contains("`notes`") && reason.contains("primary key"), "{reason}");
+}
+
+#[test]
 fn an_overlaid_table_without_a_primary_key_is_refused() {
     let pg = NOTES.replace("id INTEGER PRIMARY KEY, body", "id INTEGER NOT NULL, body");
     let reason = match translate(&pg, &options()) {

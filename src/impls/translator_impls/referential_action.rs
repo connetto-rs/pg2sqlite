@@ -6,10 +6,10 @@ use sqlparser::ast::ReferentialAction;
 impl crate::traits::translator::TranslatorWithContext for ReferentialAction {
     type SQLiteEntry = ReferentialAction;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        _schema: &sql_traits::structs::ParserDB,
-        _options: &crate::options::TranslationContext<'_>,
+        _schema: &DB,
+        _options: &crate::options::TranslationContext<'_, DB>,
         _emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         match self {

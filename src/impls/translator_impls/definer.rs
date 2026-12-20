@@ -35,14 +35,13 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{ParserDB, RowSecurity, RowStatement},
+    structs::{RowSecurity, RowStatement},
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
     utils::walk::{walk_expressions, walk_relations, walk_relations_mut},
 };
 use sqlparser::ast::{
-    BinaryOperator, CreateFunction, CreateRole, CreateTable, DataType, Expr, FunctionSecurity,
-    Ident, InTarget, ObjectName, ObjectNamePart, RoleKeyword, SelectItem, SetExpr,
-    SqliteTableOption, Statement, TriggerEvent,
+    BinaryOperator, Expr, FunctionSecurity, Ident, InTarget, ObjectName, ObjectNamePart,
+    SelectItem, SetExpr, SqliteTableOption, Statement, TriggerEvent,
 };
 
 use super::{
@@ -97,49 +96,45 @@ pub(crate) const BODY_INVOCATION: &str = "pg_body_invocation";
 /// A body invocation whose cancellation decision has latched.
 pub(crate) const BODY_INVOCATION_CANCELLED: &str = "pg_body_invocation_cancelled";
 
-type Role = <ParserDB as DatabaseLike>::Role;
+type Role<DB> = <DB as DatabaseLike>::Role;
 
 /// The role the triggers a foreign key action fires on a table run as.
-pub(crate) enum ActionOwner<'s> {
+pub(crate) enum ActionOwner<'s, DB: sql_traits::traits::DatabaseLike> {
     /// The table's declared owner.
-    Declared(&'s Role),
+    Declared(&'s Role<DB>),
     /// A superuser, the owner of a table whose owner is undeclared.
     Undeclared,
 }
 
-impl<'s> ActionOwner<'s> {
-    /// The role, `superuser` standing for an undeclared owner.
-    pub(crate) fn role(&self, superuser: &'s Role) -> &'s Role {
-        match self {
-            Self::Declared(role) => role,
-            Self::Undeclared => superuser,
-        }
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: DatabaseLike> Clone for ActionOwner<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
     }
 }
 
-/// The superuser [`ActionOwner::Undeclared`] stands for, named
-/// [`KEY_ACTION_OWNER`].
-pub(crate) fn key_action_superuser() -> Role {
-    CreateRole {
-        keyword: RoleKeyword::Role,
-        names: vec![ObjectName(vec![ObjectNamePart::Identifier(Ident::new(KEY_ACTION_OWNER))])],
-        if_not_exists: false,
-        login: None,
-        inherit: None,
-        bypassrls: None,
-        password: None,
-        superuser: Some(true),
-        create_db: None,
-        create_role: None,
-        replication: None,
-        connection_limit: None,
-        valid_until: None,
-        in_role: Vec::new(),
-        in_group: Vec::new(),
-        role: Vec::new(),
-        user: Vec::new(),
-        admin: Vec::new(),
-        authorization_owner: None,
+impl<DB: DatabaseLike> Copy for ActionOwner<'_, DB> {}
+
+impl<'s, DB: DatabaseLike> ActionOwner<'s, DB> {
+    pub(crate) fn name(self) -> &'s str {
+        match self {
+            Self::Declared(role) => role.name(),
+            Self::Undeclared => KEY_ACTION_OWNER,
+        }
+    }
+
+    pub(crate) fn declared(self) -> Option<&'s DB::Role> {
+        match self {
+            Self::Declared(role) => Some(role),
+            Self::Undeclared => None,
+        }
+    }
+
+    pub(crate) fn exempts(self, table: &DB::Table, schema: &DB) -> bool {
+        match self {
+            Self::Declared(role) => exempts(table, role, schema),
+            Self::Undeclared => true,
+        }
     }
 }
 
@@ -150,11 +145,11 @@ pub(crate) fn key_action_superuser() -> Role {
 ///
 /// Refuses an owner the schema does not declare as a role, and an acting
 /// role the schema does not declare.
-pub(crate) fn action_owner<'s>(
-    table: &CreateTable,
-    schema: &'s ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Option<ActionOwner<'s>>, Error> {
+pub(crate) fn action_owner<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<ActionOwner<'s, DB>>, Error> {
     let Some(acting) = session_variable::acting_role(schema, options)? else { return Ok(None) };
     let Some(owner) = table.owner(schema)? else { return Ok(Some(ActionOwner::Undeclared)) };
     if owner == acting.name() {
@@ -178,10 +173,10 @@ pub(crate) fn action_owner<'s>(
 /// # Errors
 ///
 /// Propagates a lookup failure.
-pub(crate) fn invoker_triggers<'o>(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &'o crate::options::TranslationContext<'_>,
+pub(crate) fn invoker_triggers<'o, DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &'o crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<&'o crate::options::TableTrigger>, Error> {
     let key = super::trigger_slots::TableKey::from(table);
     let mut triggers = Vec::new();
@@ -220,6 +215,9 @@ pub(crate) fn fires_on(fired: &[TriggerEvent], events: &[TriggerEvent]) -> bool 
     })
 }
 
+/// A table with the role the triggers its key actions fire run as.
+type OwnedTable<'s, DB> = (&'s <DB as DatabaseLike>::Table, ActionOwner<'s, DB>);
+
 /// The tables a foreign key action writes past their guards whose invoker
 /// triggers it fires run as an owner other than the acting role, with that
 /// owner.
@@ -232,10 +230,10 @@ pub(crate) fn fires_on(fired: &[TriggerEvent], events: &[TriggerEvent]) -> bool 
 /// Fails as [`action_owner`] and
 /// [`receives_key_actions`](super::hidden_referenced_rows::receives_key_actions)
 /// do.
-pub(crate) fn action_owned_tables<'s>(
-    schema: &'s ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Vec<(&'s CreateTable, ActionOwner<'s>)>, Error> {
+pub(crate) fn action_owned_tables<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<OwnedTable<'s, DB>>, Error> {
     let address = batch_cache::address(schema);
     let triggers = options.batch_triggers();
     let kept = options.batch_cache().borrow().key_action_receivers.of(address, triggers).cloned();
@@ -270,13 +268,21 @@ pub(crate) fn action_owned_tables<'s>(
 }
 
 /// The owner rewrite applied to statements detached into a loop dispatcher.
-#[derive(Clone, Copy)]
-pub(crate) enum DispatcherOwner<'a> {
-    Definer { function: &'a CreateFunction, owner: &'a Role },
-    Firing { function: &'a ObjectName, owner: &'a Role, guard: &'a Expr },
+pub(crate) enum DispatcherOwner<'a, DB: sql_traits::traits::DatabaseLike> {
+    Definer { function: &'a DB::Function, owner: &'a Role<DB> },
+    Firing { function: &'a ObjectName, owner: ActionOwner<'a, DB>, guard: &'a Expr },
 }
 
-impl DispatcherOwner<'_> {
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for DispatcherOwner<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for DispatcherOwner<'_, DB> {}
+
+impl<DB: sql_traits::traits::DatabaseLike> DispatcherOwner<'_, DB> {
     /// Applies the enclosing body's owner semantics before dispatcher
     /// registration.
     ///
@@ -286,8 +292,8 @@ impl DispatcherOwner<'_> {
     pub(crate) fn rewrite(
         self,
         statements: Vec<Statement>,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Vec<Statement>, Error> {
         match self {
             Self::Definer { function, owner } => {
@@ -331,10 +337,10 @@ pub(crate) fn uses_stack(statement: &Statement) -> bool {
 /// # Errors
 ///
 /// Refuses a definer function whose owner the schema never declares.
-pub(crate) fn definer_owner<'s>(
-    function: &'s CreateFunction,
-    schema: &'s ParserDB,
-) -> Result<Option<&'s Role>, Error> {
+pub(crate) fn definer_owner<'s, DB: sql_traits::traits::DatabaseLike>(
+    function: &'s DB::Function,
+    schema: &'s DB,
+) -> Result<Option<&'s Role<DB>>, Error> {
     if function.security_mode() != sqlparser::ast::FunctionSecurity::Definer {
         return Ok(None);
     }
@@ -353,21 +359,25 @@ pub(crate) fn definer_owner<'s>(
 }
 
 /// Whether `owner` reads and writes `table` past its row-level security.
-pub(crate) fn exempts(table: &CreateTable, owner: &Role, schema: &ParserDB) -> bool {
+pub(crate) fn exempts<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    owner: &Role<DB>,
+    schema: &DB,
+) -> bool {
     matches!(table.row_security(RowStatement::Select, owner, schema), Ok(RowSecurity::Exempt(_)))
 }
 
 /// The roles whose bodies a trigger runs past the guards holding the acting
 /// role to its privileges.
-struct RunningOwners<'s> {
+struct RunningOwners<'s, DB: sql_traits::traits::DatabaseLike> {
     /// The owners of the schema's definer trigger functions and PL/pgSQL
     /// helpers, the declared owners the triggers a foreign key action fires
     /// run as, and the owners a write through an updatable view runs as,
     /// each named once.
-    roles: Vec<&'s Role>,
+    roles: Vec<&'s Role<DB>>,
     /// The owners a write through an updatable view runs as, whose view
     /// triggers hold the write to the policies binding them.
-    views: Vec<&'s Role>,
+    views: Vec<&'s Role<DB>>,
     /// Whether a foreign key action fires the triggers of a table whose owner
     /// is undeclared, or a write runs through a view whose owner is, either
     /// running as [`KEY_ACTION_OWNER`].
@@ -380,17 +390,18 @@ struct RunningOwners<'s> {
 /// # Errors
 ///
 /// Fails as [`action_owned_tables`] does.
-fn running_owners<'s>(
-    schema: &'s ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<RunningOwners<'s>, Error> {
-    let mut owners = RunningOwners { roles: Vec::new(), views: Vec::new(), superuser: false };
-    let mut add = |owner: &'s Role| {
+fn running_owners<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<RunningOwners<'s, DB>, Error> {
+    let mut owners: RunningOwners<'_, DB> =
+        RunningOwners { roles: Vec::new(), views: Vec::new(), superuser: false };
+    let mut add = |owner: &'s Role<DB>| {
         if !owners.roles.iter().any(|listed| listed.name() == owner.name()) {
             owners.roles.push(owner);
         }
     };
-    let runs_in_triggers = |function: &CreateFunction| {
+    let runs_in_triggers = |function: &DB::Function| {
         returns_trigger(function, schema)
             || function.stored_language().as_deref() == Some("plpgsql")
     };
@@ -427,16 +438,16 @@ fn running_owners<'s>(
 /// # Errors
 ///
 /// Fails as [`action_owned_tables`] does.
-pub(crate) fn exempt_owners<'s>(
-    table: &CreateTable,
-    schema: &'s ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn exempt_owners<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<&'s str>, Error> {
     let RunningOwners { roles, views, superuser } = running_owners(schema, options)?;
     let mut owners: Vec<&str> = roles
         .into_iter()
         .filter(|owner| {
-            exempts(table, owner, schema)
+            exempts(table, *owner, schema)
                 || views.iter().any(|viewing| viewing.name() == owner.name())
         })
         .map(RoleLike::name)
@@ -455,9 +466,9 @@ pub(crate) fn exempt_owners<'s>(
 /// # Errors
 ///
 /// Fails as [`action_owned_tables`] does.
-pub(crate) fn definer_owners<'s>(
-    schema: &'s ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn definer_owners<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<&'s str>, Error> {
     let running = running_owners(schema, options)?;
     let mut owners: Vec<&str> = running.roles.into_iter().map(RoleLike::name).collect();
@@ -477,11 +488,11 @@ pub(crate) fn definer_owners<'s>(
 /// Fails as [`receives_key_actions`](super::hidden_referenced_rows::receives_key_actions)
 /// and [`action_owned_tables`] do, and refuses an acting role the schema does
 /// not declare.
-pub(crate) fn and_system_frames<'s>(
+pub(crate) fn and_system_frames<'s, DB: sql_traits::traits::DatabaseLike>(
     mut owners: Vec<&'s str>,
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<&'s str>, Error> {
     if super::hidden_referenced_rows::receives_key_actions(table, schema, options)? {
         owners.push(KEY_ACTION);
@@ -540,19 +551,17 @@ pub(crate) fn outside_truncation() -> Expr {
 /// The roles whose writes can fire a trigger on `table`, folded, directly or
 /// through the invoker triggers those writes fire, each named once in name
 /// order: the owners of the schema's definer functions, and the owners the
-/// invoker triggers a foreign key action fires run as, `superuser` standing
-/// for an undeclared one. A body whose writes cannot be read may write any
-/// table.
+/// invoker triggers a foreign key action fires run as. An undeclared owner
+/// is a superuser. A body whose writes cannot be read may write any table.
 ///
 /// # Errors
 ///
 /// Propagates a lookup failure, and fails as [`action_owned_tables`] does.
-pub(crate) fn owners_reaching<'s>(
+pub(crate) fn owners_reaching<'s, DB: sql_traits::traits::DatabaseLike>(
     table: &str,
-    schema: &'s ParserDB,
-    superuser: &'s Role,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Vec<&'s Role>, Error> {
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<ActionOwner<'s, DB>>, Error> {
     let mut bodies = ReadBodies::default();
     // The tables each invoker trigger the batch leaves on a table leads its
     // writes to, `None` for a body whose writes cannot be read.
@@ -590,7 +599,7 @@ pub(crate) fn owners_reaching<'s>(
         }
         reached.contains(table)
     };
-    let mut owners: Vec<&Role> = Vec::new();
+    let mut owners: Vec<ActionOwner<'_, DB>> = Vec::new();
     for function in schema.functions() {
         let Some(owner) = definer_owner(function, schema)? else { continue };
         if owners.iter().any(|listed| listed.name() == owner.name()) {
@@ -606,11 +615,10 @@ pub(crate) fn owners_reaching<'s>(
             None => true,
         };
         if reaches {
-            owners.push(owner);
+            owners.push(ActionOwner::Declared(owner));
         }
     }
     for (child, owner) in action_owned_tables(schema, options)? {
-        let owner = owner.role(superuser);
         if owners.iter().any(|listed| listed.name() == owner.name()) {
             continue;
         }
@@ -633,8 +641,17 @@ pub(crate) fn owners_reaching<'s>(
 }
 
 /// Whether `function` is a trigger function.
-pub(crate) fn returns_trigger(function: &CreateFunction, schema: &ParserDB) -> bool {
-    !function.returns_set() && matches!(function.return_type(schema), Some(DataType::Trigger))
+pub(crate) fn returns_trigger<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    schema: &DB,
+) -> bool {
+    !function.returns_set()
+        && function.return_type(schema).is_some_and(|data_type| {
+            matches!(
+                sql_traits::traits::DataTypeLike::spelled(data_type, schema).as_ref(),
+                sqlparser::ast::DataType::Trigger
+            )
+        })
 }
 
 /// The filter that selects the frame of the innermost running definer body,
@@ -712,17 +729,19 @@ pub(crate) fn unless_running(condition: Option<Expr>, owners: &[&str]) -> Option
 ///
 /// Refuses a body naming a table whose policies bind `owner`, since SQLite
 /// has no way to apply another role's policies.
-pub(crate) fn run_as_owner(
-    function: &CreateFunction,
-    owner: &Role,
+pub(crate) fn run_as_owner<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    owner: &Role<DB>,
     statements: Vec<Statement>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     run_as(
-        owner,
+        ActionOwner::Declared(owner),
         statements,
-        &|table: &CreateTable| Some(binding_refusal(function, table, owner)),
+        &|table: &DB::Table| {
+            Some(binding_refusal::<DB>(function, table, ActionOwner::Declared(owner)))
+        },
         schema,
         options,
     )
@@ -736,15 +755,15 @@ pub(crate) fn run_as_owner(
 /// # Errors
 ///
 /// Refuses with `refusal` of a table whose policies bind `owner`.
-pub(crate) fn run_as(
-    owner: &Role,
+pub(crate) fn run_as<DB: sql_traits::traits::DatabaseLike>(
+    owner: ActionOwner<'_, DB>,
     statements: Vec<Statement>,
-    refusal: &dyn Fn(&CreateTable) -> Option<String>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    refusal: &dyn Fn(&DB::Table) -> Option<String>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let (statements, guarded) = backed(owner, statements, refusal, schema, options)?;
-    Ok(framed(owner, statements, guarded, None))
+    Ok(framed(owner.name(), statements, guarded, None))
 }
 
 /// `statements` reading and writing the backing tables `owner` reaches, and
@@ -754,14 +773,14 @@ pub(crate) fn run_as(
 /// # Errors
 ///
 /// Refuses with `refusal` of a table whose policies bind `owner`.
-fn backed(
-    owner: &Role,
+fn backed<DB: sql_traits::traits::DatabaseLike>(
+    owner: ActionOwner<'_, DB>,
     mut statements: Vec<Statement>,
-    refusal: &dyn Fn(&CreateTable) -> Option<String>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    refusal: &dyn Fn(&DB::Table) -> Option<String>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(Vec<Statement>, bool), Error> {
-    let guarded = exempt_somewhere(owner, schema)?
+    let guarded = exempting(owner, schema).next().transpose()?.is_some()
         || statements.iter().any(|statement| {
             row_write(statement).is_some()
                 && !super::body_storage::is_internal_write(statement, options)
@@ -799,15 +818,15 @@ fn backed(
 /// # Errors
 ///
 /// Propagates a lookup failure.
-pub(crate) fn run_as_firing_owner(
+pub(crate) fn run_as_firing_owner<DB: sql_traits::traits::DatabaseLike>(
     function: &ObjectName,
-    owner: &Role,
+    owner: ActionOwner<'_, DB>,
     statements: Vec<Statement>,
     guard: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
-    let refusal = |table: &CreateTable| {
+    let refusal = |table: &DB::Table| {
         format!(
             "trigger function '{function}' runs as '{}', the owner of a SECURITY DEFINER \
              function whose write fires it, and reads or writes table '{}', whose row-level \
@@ -838,15 +857,15 @@ pub(crate) fn run_as_firing_owner(
             return Ok(vec![raised]);
         }
     }
-    let refusal = |table: &CreateTable| Some(refusal(table));
+    let refusal = |table: &DB::Table| Some(refusal(table));
     let (statements, guarded) = backed(owner, statements, &refusal, schema, options)?;
-    Ok(framed(owner, statements, guarded, Some(guard)))
+    Ok(framed(owner.name(), statements, guarded, Some(guard)))
 }
 
 /// `statements` with `owner` pushed on [`STACK`] around those that write
 /// when `guarded`, each push and pop under `guard` when given.
 fn framed(
-    owner: &Role,
+    owner: &str,
     statements: Vec<Statement>,
     guarded: bool,
     guard: Option<&Expr>,
@@ -861,7 +880,7 @@ fn framed(
         if ignores && pushed {
             wrapped.push(pop(owner_selection(), guard));
         } else if !ignores && !pushed {
-            wrapped.push(push(owner.name(), guard));
+            wrapped.push(push(owner, guard));
         }
         pushed = !ignores;
         wrapped.push(statement);
@@ -874,13 +893,13 @@ fn framed(
 
 /// The tables whose row-level security exempts `owner`, each failed lookup
 /// of a table's row-level security as an error in its place.
-fn exempting<'s>(
-    owner: &'s Role,
-    schema: &'s ParserDB,
-) -> impl Iterator<Item = Result<&'s CreateTable, Error>> + 's {
+fn exempting<'s, DB: sql_traits::traits::DatabaseLike>(
+    owner: ActionOwner<'s, DB>,
+    schema: &'s DB,
+) -> impl Iterator<Item = Result<&'s DB::Table, Error>> + 's {
     schema.tables().filter_map(move |table| {
         match table.has_row_level_security(schema) {
-            Ok(secured) => (secured && exempts(table, owner, schema)).then_some(Ok(table)),
+            Ok(secured) => (secured && owner.exempts(table, schema)).then_some(Ok(table)),
             Err(error) => Some(Err(error.into())),
         }
     })
@@ -892,8 +911,11 @@ fn exempting<'s>(
 /// # Errors
 ///
 /// Returns the error looking up a table's row-level security returns.
-pub(crate) fn exempt_somewhere(owner: &Role, schema: &ParserDB) -> Result<bool, Error> {
-    Ok(exempting(owner, schema).next().transpose()?.is_some())
+pub(crate) fn exempt_somewhere<DB: sql_traits::traits::DatabaseLike>(
+    owner: &Role<DB>,
+    schema: &DB,
+) -> Result<bool, Error> {
+    Ok(exempting(ActionOwner::Declared(owner), schema).next().transpose()?.is_some())
 }
 
 /// The tables, folded, whose row-level security exempts `owner`.
@@ -901,34 +923,39 @@ pub(crate) fn exempt_somewhere(owner: &Role, schema: &ParserDB) -> Result<bool, 
 /// # Errors
 ///
 /// As [`exempt_somewhere`].
-pub(crate) fn exempting_tables(owner: &Role, schema: &ParserDB) -> Result<BTreeSet<String>, Error> {
-    exempting(owner, schema).map(|table| Ok(folded(&stored_table_name(table?)))).collect()
+pub(crate) fn exempting_tables<DB: sql_traits::traits::DatabaseLike>(
+    owner: &Role<DB>,
+    schema: &DB,
+) -> Result<BTreeSet<String>, Error> {
+    exempting(ActionOwner::Declared(owner), schema)
+        .map(|table| Ok(folded(&stored_table_name(table?))))
+        .collect()
 }
 
 /// The backing table `owner` reads and writes in place of `name`, `None` when
 /// `name` is not a table with one. The owner reads past the acting role's
 /// grants, and past row-level security where the policies exempt it.
-pub(crate) fn backing_name(
-    function: &CreateFunction,
-    owner: &Role,
+pub(crate) fn backing_name<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    owner: ActionOwner<'_, DB>,
     name: &ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<ObjectName>, Error> {
-    let refusal = |table: &CreateTable| Some(binding_refusal(function, table, owner));
+    let refusal = |table: &DB::Table| Some(binding_refusal::<DB>(function, table, owner));
     backing_or_refusal(owner, name, &refusal, schema, options)
 }
 
 /// [`backing_name`] for a `SECURITY INVOKER` `function` called where the
 /// code calling it runs as `owner`, which its body then runs as.
-pub(crate) fn invoked_backing_name(
-    function: &CreateFunction,
-    owner: &Role,
+pub(crate) fn invoked_backing_name<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    owner: ActionOwner<'_, DB>,
     name: &ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<ObjectName>, Error> {
-    let refusal = |table: &CreateTable| {
+    let refusal = |table: &DB::Table| {
         Some(format!(
             "function '{}' runs as '{}', the owner the code calling it runs as, and reads or \
              writes table '{}' as that role, whom the table's row-level security policies bind. \
@@ -945,12 +972,12 @@ pub(crate) fn invoked_backing_name(
 /// As [`backing_name`], refusing with `refusal` of a table whose policies
 /// bind `owner`, and reading and writing the backing table of one for which
 /// it answers `None`.
-fn backing_or_refusal(
-    owner: &Role,
+fn backing_or_refusal<DB: sql_traits::traits::DatabaseLike>(
+    owner: ActionOwner<'_, DB>,
     name: &ObjectName,
-    refusal: &dyn Fn(&CreateTable) -> Option<String>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    refusal: &dyn Fn(&DB::Table) -> Option<String>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<ObjectName>, Error> {
     if let Some(table) = binding_table(owner, name, schema, options)?
         && let Some(refusal) = refusal(table)
@@ -968,22 +995,26 @@ fn backing_or_refusal(
 
 /// The table `name` names when its row-level security policies bind
 /// `owner`, which SQLite cannot apply.
-fn binding_table<'s>(
-    owner: &Role,
+fn binding_table<'s, DB: sql_traits::traits::DatabaseLike>(
+    owner: ActionOwner<'_, DB>,
     name: &ObjectName,
-    schema: &'s ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Option<&'s CreateTable>, Error> {
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<&'s DB::Table>, Error> {
     let Some(table) = resolve_translation_table(schema, name)? else {
         return Ok(None);
     };
     Ok((has_backing_table(table, schema, options)?
         && table.has_row_level_security(schema)?
-        && !exempts(table, owner, schema))
+        && !owner.exempts(table, schema))
     .then_some(table))
 }
 
-fn binding_refusal(function: &CreateFunction, table: &CreateTable, owner: &Role) -> String {
+fn binding_refusal<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    table: &DB::Table,
+    owner: ActionOwner<'_, DB>,
+) -> String {
     format!(
         "function '{}' is SECURITY DEFINER and reads or writes table '{}' as its owner '{}', \
          whom the table's row-level security policies bind. The translation cannot apply \

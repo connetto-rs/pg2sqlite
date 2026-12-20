@@ -15,11 +15,8 @@
 
 use alloc::collections::BTreeSet;
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
-};
-use sqlparser::ast::{CreateTable, ObjectName, ReferentialAction, TriggerEvent, TriggerPeriod};
+use sql_traits::traits::{ColumnLike, ForeignKeyLike, TableLike};
+use sqlparser::ast::{ObjectName, ReferentialAction, TriggerEvent, TriggerPeriod};
 
 use super::{Event, Firing, Graph, Key, KeyIndex, writes_rows, written_by};
 #[cfg(not(feature = "std"))]
@@ -112,11 +109,11 @@ struct Member {
 /// # Errors
 ///
 /// Fails when a table, key or trigger function does not resolve.
-pub(super) fn placement(
-    key: &Key<'_>,
+pub(super) fn placement<DB: sql_traits::traits::DatabaseLike>(
+    key: &Key<'_, DB>,
     event: Event,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Placement, Error> {
     if options.is_foreign_keys_omitted()
         || OffReplica::referenced_by(
@@ -158,11 +155,11 @@ pub(super) fn placement(
 
 /// The `AFTER` row triggers PostgreSQL runs on `event` of `parent`, in its
 /// order.
-fn members(
-    parent: &CreateTable,
+fn members<DB: sql_traits::traits::DatabaseLike>(
+    parent: &DB::Table,
     event: Event,
-    graph: &Graph<'_, '_>,
-    options: &TranslationContext<'_>,
+    graph: &Graph<'_, '_, DB>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Member>, Error> {
     let schema = graph.schema;
     let mut members = Vec::new();
@@ -233,10 +230,10 @@ fn fires_on(trigger: &TableTrigger, event: Event) -> bool {
 
 /// What a user trigger running `function` touches, every table when its body
 /// cannot be read.
-fn trigger_touches(
+fn trigger_touches<DB: sql_traits::traits::DatabaseLike>(
     function: Option<&ObjectName>,
-    graph: &Graph<'_, '_>,
-    options: &TranslationContext<'_>,
+    graph: &Graph<'_, '_, DB>,
+    options: &TranslationContext<'_, DB>,
     bodies: &mut ReadBodies,
 ) -> Result<Touches, Error> {
     let schema = graph.schema;
@@ -262,12 +259,12 @@ fn trigger_touches(
 
 /// The tables the writes `start` stands for reach through the actions of the
 /// keys of `graph`, every table once one of them fires a user trigger.
-fn spread<'s>(
-    start: Vec<Firing<'s>>,
-    graph: &Graph<'_, 's>,
-    options: &TranslationContext<'_>,
+fn spread<'s, DB: sql_traits::traits::DatabaseLike>(
+    start: Vec<Firing<'s, DB>>,
+    graph: &Graph<'_, 's, DB>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Touches, Error> {
-    let mut seen: Vec<Firing<'s>> = Vec::new();
+    let mut seen: Vec<Firing<'s, DB>> = Vec::new();
     let mut tables = BTreeSet::new();
     let mut pending = start;
     while let Some(firing) = pending.pop() {
@@ -297,7 +294,11 @@ fn spread<'s>(
 }
 
 /// Whether a row written on `table` by `event` fires a user trigger.
-fn fires_user_trigger(table: &CreateTable, event: Event, options: &TranslationContext<'_>) -> bool {
+fn fires_user_trigger<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    event: Event,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     let table = TableKey::from(table);
     options.batch_triggers().iter().any(|trigger| {
         trigger.table == table

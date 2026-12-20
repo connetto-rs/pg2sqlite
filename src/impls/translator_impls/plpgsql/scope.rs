@@ -4,8 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, ViewLike},
+    traits::ViewLike,
     utils::walk::{Walk, walk, walk_expressions, walk_expressions_mut},
 };
 use sqlparser::ast::{
@@ -195,7 +194,7 @@ impl RowValue {
 
     /// Whether a condition choosing among the rows, nested choices included,
     /// reads `relation`.
-    fn reads(&self, relation: &str, schema: &ParserDB) -> bool {
+    fn reads<DB: sql_traits::traits::DatabaseLike>(&self, relation: &str, schema: &DB) -> bool {
         let Self::Chosen { arms, otherwise } = self else { return false };
         arms.iter().any(|(condition, row)| {
             relations_read(condition, schema).contains(relation) || row.reads(relation, schema)
@@ -238,7 +237,7 @@ pub(crate) struct Binding {
 impl Binding {
     /// Whether the value reads `relation`, so a write to it changes what a
     /// later read answers.
-    fn reads(&self, relation: &str, schema: &ParserDB) -> bool {
+    fn reads<DB: sql_traits::traits::DatabaseLike>(&self, relation: &str, schema: &DB) -> bool {
         match &self.value {
             BoundValue::Expr(expr) => relations_read(expr, schema).contains(relation),
             BoundValue::Row(row) => row.reads(relation, schema),
@@ -249,7 +248,10 @@ impl Binding {
 
 /// The relations `node` reads, folded, each view with the relations its
 /// definition reads.
-pub(crate) fn relations_read<N: Walk>(node: &N, schema: &ParserDB) -> BTreeSet<String> {
+pub(crate) fn relations_read<N: Walk, DB: sql_traits::traits::DatabaseLike>(
+    node: &N,
+    schema: &DB,
+) -> BTreeSet<String> {
     let mut read = BTreeSet::new();
     for name in table_names(node) {
         expand_relation(name, schema, &mut read);
@@ -259,9 +261,9 @@ pub(crate) fn relations_read<N: Walk>(node: &N, schema: &ParserDB) -> BTreeSet<S
 
 /// Adds `relation` to `relations`, and when it names a view, the relations
 /// the view's definition reads.
-pub(crate) fn expand_relation(
+pub(crate) fn expand_relation<DB: sql_traits::traits::DatabaseLike>(
     relation: String,
-    schema: &ParserDB,
+    schema: &DB,
     relations: &mut BTreeSet<String>,
 ) {
     let view = schema.views().find(|view| view.stored_view_name() == relation.as_str());
@@ -584,7 +586,11 @@ impl BodyScope {
     /// record stays a row, so a read of one of its fields is refused too.
     /// The write is also recorded against every enclosing `IF`, and among
     /// the relations the body wrote.
-    pub(crate) fn invalidate_readers(&mut self, relation: &str, schema: &ParserDB) {
+    pub(crate) fn invalidate_readers<DB: sql_traits::traits::DatabaseLike>(
+        &mut self,
+        relation: &str,
+        schema: &DB,
+    ) {
         for writes in &mut self.writes_under_if {
             writes.insert(relation.to_string());
         }
@@ -644,7 +650,10 @@ impl BodyScope {
 
     /// A relation a guard in force reads that a statement under its `IF`
     /// already wrote, so the guard would answer differently if run again.
-    pub(crate) fn rewritten_guard_relation(&self, schema: &ParserDB) -> Option<&str> {
+    pub(crate) fn rewritten_guard_relation<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        schema: &DB,
+    ) -> Option<&str> {
         self.conditions.iter().zip(&self.writes_under_if).find_map(|(condition, writes)| {
             let read = relations_read(condition, schema);
             writes.iter().find(|relation| read.contains(relation.as_str())).map(String::as_str)

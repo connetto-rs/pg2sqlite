@@ -51,7 +51,10 @@ const VOLATILE: &[&str] = &[
 ];
 
 /// Whether a built-in or configured function can change between calls.
-pub(crate) fn is_volatile_call(name: &str, options: &TranslationContext<'_>) -> bool {
+pub(crate) fn is_volatile_call<DB: sql_traits::traits::DatabaseLike>(
+    name: &str,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     VOLATILE.binary_search(&name).is_ok()
         || name.eq_ignore_ascii_case(options.get_uuid_function_name())
         || options
@@ -69,7 +72,10 @@ pub(crate) fn is_volatile_call(name: &str, options: &TranslationContext<'_>) -> 
 /// that reads a relation never replays: it may read rows another copy of the
 /// same statement has already changed. One that reads none, a select over
 /// derived tables or no source at all, replays when what it evaluates does.
-pub(crate) fn is_replayable(expr: &Expr, options: &TranslationContext<'_>) -> bool {
+pub(crate) fn is_replayable<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     let mut check = ReplayCheck { options, replayable: true };
     let _: ControlFlow<()> = walk(expr, &mut check);
     check.replayable
@@ -78,7 +84,10 @@ pub(crate) fn is_replayable(expr: &Expr, options: &TranslationContext<'_>) -> bo
 /// True when every call `query` makes answers what it answered the first
 /// time, the relations it reads aside, so reading it again in the same
 /// statement reads the same rows wherever the relations it reads do.
-pub(crate) fn calls_replay(query: &Query, options: &TranslationContext<'_>) -> bool {
+pub(crate) fn calls_replay<DB: sql_traits::traits::DatabaseLike>(
+    query: &Query,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     let mut check = CallCheck { check: ReplayCheck { options, replayable: true } };
     let _: ControlFlow<()> = walk(query, &mut check);
     check.check.replayable
@@ -96,12 +105,12 @@ pub(crate) fn reject_duplicated_operand(construct: &str, operand: &Expr) -> Erro
     ))
 }
 
-struct ReplayCheck<'a, 'o> {
-    options: &'a TranslationContext<'o>,
+struct ReplayCheck<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
+    options: &'a TranslationContext<'o, DB>,
     replayable: bool,
 }
 
-impl ReplayCheck<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> ReplayCheck<'_, '_, DB> {
     /// True when the call names a function this crate knows and knows to be
     /// deterministic.
     ///
@@ -141,7 +150,7 @@ impl ReplayCheck<'_, '_> {
     }
 }
 
-impl Visitor for ReplayCheck<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Visitor for ReplayCheck<'_, '_, DB> {
     type Break = ();
 
     fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
@@ -160,11 +169,11 @@ impl Visitor for ReplayCheck<'_, '_> {
     }
 }
 
-struct CallCheck<'a, 'o> {
-    check: ReplayCheck<'a, 'o>,
+struct CallCheck<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
+    check: ReplayCheck<'a, 'o, DB>,
 }
 
-impl CallCheck<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> CallCheck<'_, '_, DB> {
     fn found(&mut self, replays: bool) -> ControlFlow<()> {
         if replays {
             ControlFlow::Continue(())
@@ -175,7 +184,7 @@ impl CallCheck<'_, '_> {
     }
 }
 
-impl Visitor for CallCheck<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Visitor for CallCheck<'_, '_, DB> {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {

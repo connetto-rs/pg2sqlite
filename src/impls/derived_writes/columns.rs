@@ -6,8 +6,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, PolicyLike, TableLike, ViewLike},
+    traits::{PolicyLike, TableLike, ViewLike},
     utils::walk::{Walk, walk},
 };
 use sqlparser::ast::{
@@ -303,9 +302,9 @@ impl Visitor for Reads<'_> {
 /// # Errors
 ///
 /// Fails when a table's policies cannot be looked up.
-pub(super) fn columns_read<N: Walk>(
+pub(super) fn columns_read<N: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &N,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<BTreeMap<String, Columns>, Error> {
     reads_of(node, None, schema)
 }
@@ -319,18 +318,18 @@ pub(super) fn columns_read<N: Walk>(
 /// # Errors
 ///
 /// Fails as [`columns_read`] does.
-pub(super) fn row_columns_read<N: Walk>(
+pub(super) fn row_columns_read<N: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &N,
     own: &str,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<BTreeMap<String, Columns>, Error> {
     reads_of(node, Some(own), schema)
 }
 
-fn reads_of<N: Walk>(
+fn reads_of<N: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &N,
     own: Option<&str>,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<BTreeMap<String, Columns>, Error> {
     let mut factors = Factors::default();
     let _: ControlFlow<()> = walk(node, &mut factors);
@@ -402,7 +401,7 @@ fn reads_of<N: Walk>(
     reason = "the role a read runs as is not known here, so a policy counts for every role \
               TableLike::row_security would answer it for"
 )]
-fn filters_read(policy: &<ParserDB as DatabaseLike>::Policy, locks: bool) -> bool {
+fn filters_read<P: PolicyLike>(policy: &P, locks: bool) -> bool {
     match policy.command() {
         CreatePolicyCommand::All | CreatePolicyCommand::Select => true,
         CreatePolicyCommand::Update => locks,

@@ -211,6 +211,28 @@ fn dropping_or_replacing_a_trigger_left_to_the_server_drops_nothing() {
     }
 }
 
+#[test]
+fn a_later_batch_commits_without_checks_for_stored_hidden_read_triggers() {
+    let source = script(
+        DIRECT,
+        DEFERRED,
+        "CREATE CONSTRAINT TRIGGER members_keep_admin_second AFTER DELETE ON members
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION keep_an_admin();",
+    );
+    let earlier = Pg2Sqlite::default().sql(&source).expect("parse");
+    let schema = earlier.build_schema().expect("schema");
+    let (mut connection, _) = replica(&source);
+    let later = Pg2Sqlite::default()
+        .sql("BEGIN; DELETE FROM members WHERE member = 1; COMMIT;")
+        .expect("parse later batch")
+        .translate_to_sql_with_schema(&schema, &options())
+        .expect("translate later batch");
+    for statement in later.into_vec() {
+        connection.batch_execute(&statement).expect("apply later batch");
+    }
+    assert_eq!(members::table.count().get_result::<i64>(&mut connection).expect("count"), 0);
+}
+
 /// `admissions`, written by the `SECURITY DEFINER` body of
 /// `members_admitted`, `timing` each member, with `statement`.
 fn admitting(timing: &str, statement: &str) -> String {

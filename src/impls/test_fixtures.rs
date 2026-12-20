@@ -59,7 +59,7 @@ pub(crate) fn limit_offset_clause() -> LimitClause {
 /// `query_sql`.
 pub(crate) fn with_scoped_options<F, T>(schema_sql: &str, query_sql: &str, f: F) -> T
 where
-    F: for<'a> FnOnce(&'a ParserDB, &crate::options::TranslationContext<'a>) -> T,
+    F: for<'a> FnOnce(&'a ParserDB, &crate::options::TranslationContext<'a, ParserDB>) -> T,
 {
     let schema = ParserDB::parse(&PostgreSqlDialect {}, schema_sql).unwrap();
     let options =

@@ -15,7 +15,6 @@ mod fields_templates;
 pub(crate) mod keys;
 mod keys_templates;
 
-use sql_traits::structs::ParserDB;
 use sql_values::postgres::{
     BuiltinType, IntervalError, IntervalTypmod, PgInterval, parse_interval_typmod,
 };
@@ -283,15 +282,24 @@ pub(crate) fn literal_text(text: &str, typmod: IntervalTypmod) -> Result<String,
 }
 
 /// Whether a data type declares an interval value, typmod or no.
-pub(crate) fn is_interval_data_type(data_type: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn is_interval_data_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> bool {
     TypeKind::of(data_type, schema) == TypeKind::Interval
 }
 
 /// Whether a data type declares an array of interval values, any element
 /// spelling and any dimensions.
-pub(crate) fn is_interval_array_data_type(data_type: &DataType, schema: &ParserDB) -> bool {
-    crate::impls::translator_impls::data_type::array_element_type(data_type, schema)
-        .is_some_and(|element| is_interval_data_type(element, schema))
+pub(crate) fn is_interval_array_data_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DataType,
+    schema: &DB,
+) -> bool {
+    crate::impls::translator_impls::data_type::array_element_type(
+        crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+        schema,
+    )
+    .is_some_and(|element| is_interval_data_type(element, schema))
 }
 
 /// The typmod an `interval` data type declaration keeps, or `None` for any
@@ -300,15 +308,21 @@ pub(crate) fn is_interval_array_data_type(data_type: &DataType, schema: &ParserD
 /// The fields and precision are read as written, since PostgreSQL refuses
 /// a declaration such as `interval year(2)` that the resolved type no longer
 /// tells apart from a valid one.
-pub(crate) fn interval_data_type_typmod(
+pub(crate) fn interval_data_type_typmod<DB: sql_traits::traits::DatabaseLike>(
     data_type: &DataType,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Option<IntervalTypmod>, Error> {
     match data_type {
         DataType::Interval { fields, precision } => {
             data_type_typmod(fields.as_ref(), *precision).map(Some)
         }
-        _ if is_interval_data_type(data_type, schema) => data_type_typmod(None, None).map(Some),
+        _ if is_interval_data_type(
+            crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+            schema,
+        ) =>
+        {
+            data_type_typmod(None, None).map(Some)
+        }
         _ => Ok(None),
     }
 }
@@ -391,6 +405,23 @@ mod data_type_readers {
         let schema = crate::impls::test_fixtures::empty_schema();
         assert!(!is_interval_array_data_type(&DataType::Array(ArrayElemTypeDef::None), &schema));
         assert!(!is_interval_array_data_type(&DataType::Text, &schema));
+    }
+
+    #[test]
+    fn qualified_interval_keeps_all_fields_and_microsecond_precision() {
+        let schema = crate::impls::test_fixtures::empty_schema();
+        let data_type = DataType::Custom(
+            sqlparser::ast::ObjectName::from(vec![
+                sqlparser::ast::Ident::new("pg_catalog"),
+                sqlparser::ast::Ident::new("interval"),
+            ]),
+            Vec::new(),
+        );
+        let typmod = interval_data_type_typmod(&data_type, &schema).unwrap().unwrap();
+        assert_eq!(
+            super::literal_text("1 mon 2 days 03:04:05.123456", typmod).unwrap(),
+            "1 mon 2 days 03:04:05.123456"
+        );
     }
 
     /// A non-interval type carries no typmod.

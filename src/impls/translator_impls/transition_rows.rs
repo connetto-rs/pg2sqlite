@@ -13,15 +13,14 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
     traits::{ColumnLike, TableLike, TriggerLike},
     utils::walk::{walk, walk_mut, walk_relations},
 };
 use sqlparser::ast::{
-    BinaryOperator, CreateTable, Expr, GroupByExpr, Ident, Insert, JoinConstraint, JoinOperator,
-    ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
-    TableFactor, TableWithJoins, TriggerObject, TriggerObjectKind, TriggerReferencing,
-    TriggerReferencingType, Visitor, VisitorMut,
+    BinaryOperator, Expr, GroupByExpr, Ident, Insert, JoinConstraint, JoinOperator, ObjectName,
+    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor,
+    TableWithJoins, TriggerObject, TriggerObjectKind, TriggerReferencing, TriggerReferencingType,
+    Visitor, VisitorMut,
 };
 use sqlparser_plpgsql::embedded::{Block, NodeKind};
 
@@ -69,12 +68,12 @@ pub(crate) struct PerRow {
 ///
 /// Refuses a body that is not correct once per changed row, and propagates a
 /// failing lookup of the table's columns.
-pub(crate) fn per_row(
+pub(crate) fn per_row<DB: sql_traits::traits::DatabaseLike>(
     mut block: Block,
     function: &ObjectName,
     transitions: &[TriggerReferencing],
-    table: Option<&CreateTable>,
-    schema: &ParserDB,
+    table: Option<&DB::Table>,
+    schema: &DB,
 ) -> Result<PerRow, Error> {
     let refuse = |reason: &str| refusal(function, reason);
     let Some(table) = table else { return Err(refuse("fires on a relation that is not a table")) };

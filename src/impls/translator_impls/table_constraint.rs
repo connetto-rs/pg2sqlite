@@ -1,7 +1,6 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `TableConstraint` type.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     BinaryOperator, ConstraintReferenceMatchKind, Expr, Ident, IndexColumn, NullsDistinctOption,
     TableConstraint,
@@ -32,10 +31,10 @@ use crate::{
 impl crate::traits::translator::TranslatorWithContext for TableConstraint {
     type SQLiteEntry = Vec<TableConstraint>;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         match self {
@@ -156,10 +155,10 @@ pub(crate) fn exclusion_refusal(exclude: &dyn core::fmt::Display) -> crate::erro
 ///
 /// `NOT ENFORCED` is MySQL's; PostgreSQL 17 rejects it, so input carrying it
 /// is not the PostgreSQL this crate translates.
-fn translate_check_constraint(
+fn translate_check_constraint<DB: sql_traits::traits::DatabaseLike>(
     check_constraint: &sqlparser::ast::CheckConstraint,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<TableConstraint>, crate::errors::Error> {
     if check_constraint.enforced == Some(false) {
@@ -222,10 +221,10 @@ fn drop_include(
     }
     Vec::new()
 }
-fn translate_index_columns(
+fn translate_index_columns<DB: sql_traits::traits::DatabaseLike>(
     columns: &[IndexColumn],
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<IndexColumn>, crate::errors::Error> {
     columns.iter().map(|column| column.translate_with_warnings(schema, options, emit)).collect()

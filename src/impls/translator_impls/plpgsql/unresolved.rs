@@ -16,7 +16,7 @@ use alloc::{
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{IdentifierCase, ParserDB},
+    structs::IdentifierCase,
     traits::{DatabaseLike, FunctionLike, RoleLike, SchemaLike},
     utils::{
         identifier_resolution::stored_ident_name,
@@ -25,8 +25,8 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        CreateFunction, Expr, Ident, Merge, ObjectName, ObjectNamePart, SetExpr, Spanned,
-        Statement, TableFactor, Value, Visitor,
+        Expr, Ident, Merge, ObjectName, ObjectNamePart, SetExpr, Spanned, Statement, TableFactor,
+        Value, Visitor,
     },
     tokenizer::Span,
 };
@@ -64,7 +64,7 @@ use crate::{
     warnings::WarningSink,
 };
 
-type Role = <ParserDB as DatabaseLike>::Role;
+type Role<DB> = <DB as DatabaseLike>::Role;
 
 /// The field of `NEW` that marks where a maintenance body reaches the SQL of
 /// one [`Unresolved`], followed by its index.
@@ -125,11 +125,11 @@ fn raise_of(sqlstate: SqlState, message: &str) -> Raise {
 /// `table` runs, with each step holding SQL that names what PostgreSQL does
 /// not find in `schema` rewritten into a `RAISE` of PostgreSQL's error, as
 /// [`rewrite`] places it.
-pub(crate) fn raising_unresolved(
+pub(crate) fn raising_unresolved<DB: sql_traits::traits::DatabaseLike>(
     block: Block,
     function: &ObjectName,
     table: &ObjectName,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Block {
     raising(block, &trigger_signature(function), rows(table, schema), schema)
 }
@@ -140,10 +140,10 @@ pub(crate) fn raising_unresolved(
 /// # Errors
 ///
 /// Returns the error reading the body returns.
-pub(crate) fn names_unresolved(
+pub(crate) fn names_unresolved<DB: sql_traits::traits::DatabaseLike>(
     function: &ObjectName,
     table: &ObjectName,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<bool, Error> {
     let Some(block) = schema.trigger_function_body(function)? else { return Ok(false) };
     Ok(!unresolved(&block, &trigger_signature(function), rows(table, schema), schema).is_empty())
@@ -151,21 +151,21 @@ pub(crate) fn names_unresolved(
 
 /// `block`, the body of the helper `helper`, rewritten as
 /// [`raising_unresolved`] rewrites a trigger function's.
-pub(crate) fn helper_raising_unresolved(
+pub(crate) fn helper_raising_unresolved<DB: sql_traits::traits::DatabaseLike>(
     block: Block,
-    helper: &CreateFunction,
-    schema: &ParserDB,
+    helper: &DB::Function,
+    schema: &DB,
 ) -> Block {
     raising(block, &signature(helper, schema), None, schema)
 }
 
 /// `block` with each step naming what PostgreSQL does not find in `schema`
 /// rewritten into a `RAISE` of PostgreSQL's error.
-fn raising(
+fn raising<DB: sql_traits::traits::DatabaseLike>(
     mut block: Block,
     signature: &Signature,
-    rows: Option<&Table>,
-    schema: &ParserDB,
+    rows: Option<&Table<DB>>,
+    schema: &DB,
 ) -> Block {
     let found = unresolved(&block, signature, rows, schema);
     rewrite(&mut block, &found, &|_, unresolved| {
@@ -182,12 +182,12 @@ fn raising(
 /// # Errors
 ///
 /// Propagates a failure to read the acting role.
-pub(crate) fn raising_denied_calls(
+pub(crate) fn raising_denied_calls<DB: sql_traits::traits::DatabaseLike>(
     block: Block,
     function: &ObjectName,
-    role: &Role,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    role: &Role<DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Block, Error> {
     denying(block, &trigger_signature(function), role, schema, options)
 }
@@ -198,12 +198,12 @@ pub(crate) fn raising_denied_calls(
 /// # Errors
 ///
 /// Propagates a failure to read the acting role.
-pub(crate) fn helper_raising_denied_calls(
+pub(crate) fn helper_raising_denied_calls<DB: sql_traits::traits::DatabaseLike>(
     block: Block,
-    helper: &CreateFunction,
-    role: &Role,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    helper: &DB::Function,
+    role: &Role<DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Block, Error> {
     denying(block, &signature(helper, schema), role, schema, options)
 }
@@ -211,12 +211,12 @@ pub(crate) fn helper_raising_denied_calls(
 /// `block` with each step calling a function `role` may not call rewritten
 /// into a `RAISE` of PostgreSQL's refusal. Privileges are modelled only for
 /// a translation naming an acting role.
-fn denying(
+fn denying<DB: sql_traits::traits::DatabaseLike>(
     mut block: Block,
     signature: &Signature,
-    role: &Role,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    role: &Role<DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Block, Error> {
     if acting_role(schema, options)?.is_none() {
         return Ok(block);
@@ -260,13 +260,13 @@ fn denying(
 /// one PostgreSQL does not look up in a schema `role` lacks `USAGE` on, are
 /// left to the translation. `entered` holds the functions whose calls are
 /// being read.
-fn denied_call<'s>(
+fn denied_call<'s, DB: sql_traits::traits::DatabaseLike>(
     calls: &[ObjectName],
-    role: &'s Role,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
+    role: &'s Role<DB>,
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
     bodies: &mut ReadBodies,
-    entered: &mut Vec<&'s CreateFunction>,
+    entered: &mut Vec<&'s DB::Function>,
 ) -> Option<String> {
     let case = IdentifierCase::AsWritten;
     for name in calls {
@@ -303,7 +303,10 @@ fn denied_call<'s>(
 }
 
 /// The table `table` names, whose row `NEW` and `OLD` hold.
-fn rows<'s>(table: &ObjectName, schema: &'s ParserDB) -> Option<&'s Table> {
+fn rows<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &ObjectName,
+    schema: &'s DB,
+) -> Option<&'s Table<DB>> {
     resolve_translation_table(schema, table).ok().flatten()
 }
 
@@ -321,12 +324,12 @@ fn rows<'s>(table: &ObjectName, schema: &'s ParserDB) -> Option<&'s Table> {
 /// Returns the errors reading and translating the body returns, and refuses
 /// a body that reads the whole row `NEW` after such SQL, which leaves no
 /// condition to fold.
-pub(crate) fn unresolved_aborts(
+pub(crate) fn unresolved_aborts<DB: sql_traits::traits::DatabaseLike>(
     function: &ObjectName,
     table: &ObjectName,
     facts: &TriggerFacts,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let body_schema = body_schema(schema, options);
@@ -437,7 +440,11 @@ enum BodyNames {
 impl BodyNames {
     /// What the body of `function` names, a PL/pgSQL one read as the trigger
     /// function `signature` describes.
-    fn of(function: &CreateFunction, schema: &ParserDB, signature: &Signature) -> Self {
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        function: &DB::Function,
+        schema: &DB,
+        signature: &Signature,
+    ) -> Self {
         let mut names = Names::default();
         let Ok(body) = parsed_body(function, schema) else { return Self::Unknown };
         match body {
@@ -512,11 +519,11 @@ impl Visitor for Names {
 impl ReadBodies {
     /// What the body of `function`, which the call `name` resolves to,
     /// names.
-    fn of_function(
+    fn of_function<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
-        function: &CreateFunction,
+        function: &DB::Function,
         name: &ObjectName,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Rc<BodyNames> {
         match function.body() {
             Some(body) => self.names(body, function, name, schema),
@@ -526,12 +533,12 @@ impl ReadBodies {
 
     /// What `body`, the body of `function`, which the call `name` resolves
     /// to, names.
-    fn names(
+    fn names<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         body: &str,
-        function: &CreateFunction,
+        function: &DB::Function,
         name: &ObjectName,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Rc<BodyNames> {
         let trigger = trigger_signature(name);
         let reading = Reading {
@@ -558,10 +565,10 @@ impl ReadBodies {
 /// or a body that does not parse. A builtin, and a function the schema does
 /// not declare, reach nothing. `bodies` holds what each body read before
 /// names.
-pub(crate) fn body_reach(
+pub(crate) fn body_reach<DB: sql_traits::traits::DatabaseLike>(
     function: &ObjectName,
-    declared: Option<&CreateFunction>,
-    schema: &ParserDB,
+    declared: Option<&DB::Function>,
+    schema: &DB,
     bodies: &mut ReadBodies,
 ) -> Option<BodyReach> {
     let mut reach = BodyReach {
@@ -578,7 +585,7 @@ pub(crate) fn body_reach(
         }
         // A callee the schema cannot settle may reach anything.
         let declared = match root.take() {
-            Some(declared) => declared.filter(|declared| !in_pg_catalog(declared)),
+            Some(declared) => declared.filter(|declared| !in_pg_catalog(*declared)),
             None => schema_helper(&function, schema).ok()?,
         };
         let Some(declared) = declared else { continue };
@@ -603,11 +610,11 @@ pub(crate) fn body_reach(
 ///
 /// A body whose names PL/pgSQL does not follow, through an `ALIAS FOR` or a
 /// cursor naming nothing, has none, and its translation refuses it.
-fn unresolved(
+fn unresolved<DB: sql_traits::traits::DatabaseLike>(
     block: &Block,
     signature: &Signature,
-    rows: Option<&Table>,
-    schema: &ParserDB,
+    rows: Option<&Table<DB>>,
+    schema: &DB,
 ) -> Vec<Unresolved> {
     let (Ok(sites), Ok(writes)) =
         (block.sites(signature, |_| true), block.write_sites(signature, |_| true))

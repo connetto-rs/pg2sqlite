@@ -34,14 +34,14 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, TableLike, TriggerLike},
+    structs::{ConstraintDeferral, TriggerRow},
+    traits::{ColumnLike, FunctionLike, TableLike, TriggerLike},
     utils::{identifier_resolution::is_temporary_schema, walk::walk_relations},
 };
 use sqlparser::ast::{
-    BeginEndStatements, BinaryOperator, ConditionalStatements, CreateTable, CreateTrigger,
-    DropTrigger, Expr, Ident, ObjectName, ObjectNamePart, SelectItem, SetExpr, Statement,
-    TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator,
+    BeginEndStatements, BinaryOperator, ConditionalStatements, CreateTrigger, DropTrigger, Expr,
+    Ident, ObjectName, ObjectNamePart, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject,
+    TriggerObjectKind, TriggerPeriod, UnaryOperator,
 };
 
 #[cfg(not(feature = "std"))]
@@ -145,8 +145,8 @@ pub(crate) struct TableKey {
     pub(crate) name: String,
 }
 
-impl From<&CreateTable> for TableKey {
-    fn from(table: &CreateTable) -> Self {
+impl<T: TableLike> From<&T> for TableKey {
+    fn from(table: &T) -> Self {
         Self { temporary: table.is_temporary(), name: folded(&stored_table_name(table)) }
     }
 }
@@ -169,10 +169,10 @@ pub(crate) fn table_key(name: &ObjectName) -> TableKey {
 }
 
 /// Names an emitted trigger in its owning table's database.
-pub(crate) fn owned_name(
+pub(crate) fn owned_name<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     table: &ObjectName,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<ObjectName, Error> {
     let owner = crate::impls::object_name::normalize_schema_qualified_object_name_for_sqlite(
         schema, table,
@@ -421,14 +421,18 @@ impl<'t> Member<'t> {
     }
 
     /// A member assigning the fields of `NEW` its function assigns.
-    fn assigning(trigger: &'t CreateTrigger, schema: &ParserDB) -> Result<Self, Error> {
+    fn assigning<DB: sql_traits::traits::DatabaseLike>(
+        trigger: &'t CreateTrigger,
+        schema: &DB,
+    ) -> Result<Self, Error> {
         let table = resolve_translation_table(schema, &trigger.table_name)?;
         let registered = CreateTrigger {
-            table_name: table
-                .map_or_else(|| trigger.table_name.clone(), |table| table.name.clone()),
+            table_name: table.map_or_else(|| trigger.table_name.clone(), stored_table_name),
             ..trigger.clone()
         };
-        let assigned = registered
+        let function = crate::impls::derived_writes::written_trigger_function(&registered, schema)?;
+        let facts = crate::impls::written_trigger::written_facts(&registered, function, schema);
+        let assigned = facts
             .maintenance_assignments(schema)?
             .map(|(column, _)| column.stored_column_name().into_owned())
             .collect();
@@ -443,7 +447,7 @@ impl<'t> Member<'t> {
                 )
             })
             .transpose()?;
-        let undeclared = registered.maintenance_undeclared_fields(schema)?.next().is_some()
+        let undeclared = facts.maintenance_undeclared_fields(schema)?.next().is_some()
             || names_unresolved == Some(true);
         Ok(Self { assigned: Some(assigned), undeclared, ..Self::plain(trigger) })
     }
@@ -455,11 +459,11 @@ impl<'t> Member<'t> {
 
 /// What keeps the replica from running `earlier`, which PostgreSQL runs
 /// first, after `later`, when `earlier` assigns `NEW`.
-fn pair_dependence(
+fn pair_dependence<DB: sql_traits::traits::DatabaseLike>(
     earlier: &Member<'_>,
     later: &Member<'_>,
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
+    schema: &DB,
+    context: &TranslationContext<'_, DB>,
 ) -> Result<Option<OrderDependence>, Error> {
     use crate::impls::derived_writes::{Footprint, written_trigger_function};
 
@@ -686,23 +690,119 @@ fn without_update_columns(part: &mut CreateTrigger) {
     }
 }
 
+/// `trigger` as a `CREATE TRIGGER` built from what [`TriggerLike`] answers,
+/// leaving out the function's arguments, the referenced table of a
+/// constraint trigger and `ENFORCED`, which it does not answer.
+fn stored_declaration<T: TriggerLike>(trigger: &T, schema: &T::DB) -> CreateTrigger {
+    use sqlparser::ast::{
+        ConstraintCharacteristics, DeferrableInitial, FunctionDesc, TriggerExecBody,
+        TriggerExecBodyType, TriggerReferencing, TriggerReferencingType,
+    };
+    let deferral = trigger.deferral();
+    let function = trigger
+        .function(schema)
+        .map(|function| target_object_name(&function.target_name()))
+        .or_else(|| {
+            trigger
+                .function_name_ident()
+                .map(|(name, quoted)| ObjectName::from(vec![written_ident(name, quoted)]))
+        });
+    CreateTrigger {
+        or_alter: false,
+        temporary: false,
+        or_replace: false,
+        is_constraint: deferral.is_some(),
+        name: trigger_name(trigger),
+        period: trigger.timing(),
+        period_before_table: true,
+        events: trigger.events().to_vec(),
+        table_name: trigger_relation_name(trigger),
+        referenced_table_name: None,
+        referencing: trigger
+            .transition_tables()
+            .map(|table| {
+                TriggerReferencing {
+                    refer_type: match table.rows() {
+                        TriggerRow::Old => TriggerReferencingType::OldTable,
+                        TriggerRow::New => TriggerReferencingType::NewTable,
+                    },
+                    is_as: true,
+                    transition_relation_name: ObjectName::from(vec![written_ident(
+                        table.name(),
+                        table.name_is_quoted(),
+                    )]),
+                }
+            })
+            .collect(),
+        trigger_object: trigger.orientation(),
+        condition: trigger.condition().cloned(),
+        exec_body: function.map(|name| {
+            TriggerExecBody {
+                exec_type: TriggerExecBodyType::Function,
+                func_desc: FunctionDesc { name, args: Some(Vec::new()) },
+            }
+        }),
+        statements_as: false,
+        statements: (!trigger.statements().is_empty()).then(|| {
+            ConditionalStatements::BeginEnd(BeginEndStatements {
+                statements: trigger.statements().to_vec(),
+                begin_token: crate::impls::ast_builder::keyword_token(
+                    "BEGIN",
+                    sqlparser::keywords::Keyword::BEGIN,
+                ),
+                end_token: crate::impls::ast_builder::keyword_token(
+                    "END",
+                    sqlparser::keywords::Keyword::END,
+                ),
+            })
+        }),
+        characteristics: deferral.map(|deferral| {
+            ConstraintCharacteristics {
+                deferrable: Some(deferral != ConstraintDeferral::NotDeferrable),
+                initially: match deferral {
+                    ConstraintDeferral::NotDeferrable => None,
+                    ConstraintDeferral::InitiallyImmediate => Some(DeferrableInitial::Immediate),
+                    ConstraintDeferral::InitiallyDeferred => Some(DeferrableInitial::Deferred),
+                },
+                enforced: None,
+            }
+        }),
+    }
+}
+
 impl TriggerSlots {
     /// The slots of the plain row triggers `initial` holds, named as their
     /// translation emitted them.
     ///
+    /// Each stored trigger is rebuilt as a `CREATE TRIGGER` from what
+    /// [`TriggerLike`] answers, so a slot rebuilt later translates it without
+    /// its function's arguments, the referenced table of a constraint trigger
+    /// or `ENFORCED`.
+    ///
     /// # Errors
     ///
     /// Returns an error when a trigger's table does not resolve.
-    pub(crate) fn seeded(initial: Option<&ParserDB>) -> Result<Self, Error> {
+    pub(crate) fn seeded<DB: sql_traits::traits::DatabaseLike>(
+        initial: Option<&DB>,
+    ) -> Result<Self, Error> {
         let mut slots = Self::default();
         let Some(schema) = initial else { return Ok(slots) };
         for trigger in schema.triggers() {
             if super::create_trigger::is_stored_plain_row_trigger(trigger, schema)? {
-                slots.roster.triggers.insert(trigger_key(trigger), trigger.clone());
+                slots
+                    .roster
+                    .triggers
+                    .insert(trigger_key(trigger), stored_declaration(trigger, schema));
             } else if is_slotted(trigger) {
-                slots.assigning.triggers.insert(trigger_key(trigger), trigger.clone());
+                slots
+                    .assigning
+                    .triggers
+                    .insert(trigger_key(trigger), stored_declaration(trigger, schema));
             } else if is_constraint_row(trigger) {
-                slots.constraints.triggers.insert(trigger_key(trigger), trigger.clone());
+                slots
+                    .constraints
+                    .triggers
+                    .insert(trigger_key(trigger), stored_declaration(trigger, schema));
             }
         }
         let occupied: BTreeSet<SlotKey> = slots
@@ -720,7 +820,11 @@ impl TriggerSlots {
 
     /// Records the SQLite names a stored trigger's `slot` is emitted under,
     /// with the twins of a framed one.
-    fn name_slot(&mut self, slot: SlotKey, schema: &ParserDB) -> Result<(), Error> {
+    fn name_slot<DB: sql_traits::traits::DatabaseLike>(
+        &mut self,
+        slot: SlotKey,
+        schema: &DB,
+    ) -> Result<(), Error> {
         let framed = self.is_framed(&slot);
         let members = if framed { self.frame_members(&slot) } else { self.roster.members(&slot) };
         let name = match members.as_slice() {
@@ -760,11 +864,11 @@ impl TriggerSlots {
     /// The trigger running the key triggers of `slot` that fire on the rows
     /// the server delivers, which `delivery` keeps the slot's merged trigger
     /// from.
-    fn delivered_twin(
+    fn delivered_twin<DB: sql_traits::traits::DatabaseLike>(
         &self,
         slot: &SlotKey,
         delivery: &Expr,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Result<Option<CreateTrigger>, Error> {
         let merged = self.is_framed(slot)
             || (self.member_count(slot) >= 2 && self.merged_when(slot, Some(delivery)).is_some());
@@ -882,13 +986,13 @@ impl TriggerSlots {
     ///
     /// Returns an error when a member does not translate, or when a slot's
     /// members cannot share one SQLite trigger.
-    pub(crate) fn apply(
+    pub(crate) fn apply<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         source: &Statement,
         index: usize,
         emitted: &mut Vec<Statement>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<bool, Error> {
         let keyed = self.follow_keys(emitted, schema, context)?;
         let rebuilt = self.apply_triggers(source, emitted, schema, context)?;
@@ -913,11 +1017,11 @@ impl TriggerSlots {
     }
 
     /// Rebuilds the slots changed by foreign keys.
-    pub(crate) fn rebuild_keys(
+    pub(crate) fn rebuild_keys<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         slots: BTreeSet<SlotKey>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<Vec<Statement>, Error> {
         self.rebuild(slots, None, &mut Vec::new(), schema, context)
     }
@@ -928,11 +1032,11 @@ impl TriggerSlots {
     /// # Errors
     ///
     /// Returns an error when a slot's member does not translate.
-    pub(crate) fn follow_emitted(
+    pub(crate) fn follow_emitted<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         emitted: &mut Vec<Statement>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<(), Error> {
         let keyed = self.follow_keys(emitted, schema, context)?;
         if !keyed.is_empty() {
@@ -956,11 +1060,11 @@ impl TriggerSlots {
     /// Follows the key triggers `emitted` creates and drops, taking out of
     /// `emitted` those of a slot they share with another member, and answers
     /// the slots to rebuild.
-    fn follow_keys(
+    fn follow_keys<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         emitted: &mut Vec<Statement>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<BTreeSet<SlotKey>, Error> {
         let mut merged_before = BTreeMap::new();
         let mut followed = Vec::new();
@@ -1024,12 +1128,12 @@ impl TriggerSlots {
         Ok(rebuilt)
     }
 
-    fn apply_triggers(
+    fn apply_triggers<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         source: &Statement,
         emitted: &mut Vec<Statement>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<bool, Error> {
         match source {
             Statement::CreateTrigger(trigger) => self.create(trigger, emitted, schema, context),
@@ -1092,12 +1196,12 @@ impl TriggerSlots {
         }
     }
 
-    fn create(
+    fn create<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         trigger: &CreateTrigger,
         emitted: &mut Vec<Statement>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<bool, Error> {
         let key = trigger_key(trigger);
         let creates =
@@ -1194,12 +1298,12 @@ impl TriggerSlots {
     /// Refuses a pair whose order the replica cannot keep, and fails when a
     /// member's table or function does not resolve or its function cannot be
     /// read.
-    fn check_order(
+    fn check_order<DB: sql_traits::traits::DatabaseLike>(
         &self,
         trigger: &CreateTrigger,
         assigns: bool,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<(), Error> {
         let key = trigger_key(trigger);
         let own =
@@ -1241,13 +1345,13 @@ impl TriggerSlots {
     /// Drops the SQLite triggers `affected` carries and creates the ones its
     /// members now give it. `own` names the trigger whose statement this is,
     /// whose parts `own_parts` already holds.
-    fn rebuild(
+    fn rebuild<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         affected: BTreeSet<SlotKey>,
         own: Option<&(TableKey, String)>,
         own_parts: &mut Vec<CreateTrigger>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<Vec<Statement>, Error> {
         let mut statements = Vec::new();
         let mut unframed = BTreeSet::new();
@@ -1312,14 +1416,14 @@ impl TriggerSlots {
 
     /// The one SQLite trigger running the plain and key triggers of `slot`,
     /// an unframed slot, in PostgreSQL's order.
-    fn unframed_trigger(
+    fn unframed_trigger<DB: sql_traits::traits::DatabaseLike>(
         &self,
         slot: &SlotKey,
         own: Option<&(TableKey, String)>,
         own_parts: &mut Vec<CreateTrigger>,
         delivery: Option<&Expr>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<Option<CreateTrigger>, Error> {
         let mut parts = Vec::new();
         for member in self.roster.members(slot) {
@@ -1389,13 +1493,13 @@ impl TriggerSlots {
     /// The twins and the framed trigger of `slot`, after dropping what its
     /// maintainers and constraint triggers would run alone, and the twins'
     /// names.
-    fn frame(
+    fn frame<DB: sql_traits::traits::DatabaseLike>(
         &self,
         slot: &SlotKey,
         own: Option<&(TableKey, String)>,
         own_parts: &mut Vec<CreateTrigger>,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
     ) -> Result<(Vec<Statement>, Vec<ObjectName>), Error> {
         let written = super::create_trigger::body_schema(schema, context);
         let mut statements = Vec::new();
@@ -1490,10 +1594,10 @@ impl TriggerSlots {
 }
 
 /// Records a written row before an unframed body can change its identity.
-fn capture_keys(
+fn capture_keys<DB: sql_traits::traits::DatabaseLike>(
     trigger: &mut CreateTrigger,
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
+    schema: &DB,
+    context: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let captures = key_captures(trigger, schema, context)?;
     if !captures.is_empty()
@@ -1506,10 +1610,10 @@ fn capture_keys(
 
 /// The statements recording the row `trigger` fires on, for an `AFTER`
 /// trigger, before an unframed body can change its identity.
-fn key_captures(
+fn key_captures<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
+    schema: &DB,
+    context: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     match trigger.events.first() {
         Some(event) if trigger.period == Some(TriggerPeriod::After) => {
@@ -1535,13 +1639,13 @@ fn drop_trigger(name: ObjectName) -> Statement {
 
 /// The SQLite trigger `member` runs alone after `event`, taken from
 /// `own_parts` when `own` names it.
-fn after_part(
+fn after_part<DB: sql_traits::traits::DatabaseLike>(
     member: &CreateTrigger,
     event: Event,
     own: Option<&(TableKey, String)>,
     own_parts: &mut Vec<CreateTrigger>,
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
+    schema: &DB,
+    context: &TranslationContext<'_, DB>,
 ) -> Result<Option<CreateTrigger>, Error> {
     if own == Some(&trigger_key(member)) {
         return Ok(take_part(own_parts, event));
@@ -1642,11 +1746,11 @@ fn update_columns(part: &impl TriggerLike) -> Vec<String> {
 /// One SQLite trigger running `leading` and then the parts of a slot's
 /// members in name order, under the delivery guard every part carries as its
 /// `WHEN`.
-fn merge(
+fn merge<DB: sql_traits::traits::DatabaseLike>(
     slot: &SlotKey,
     leading: Vec<Statement>,
     parts: Vec<(&CreateTrigger, CreateTrigger)>,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<CreateTrigger, Error> {
     let name = owned_name(&merged_name(slot), &trigger_relation_name(parts[0].0), schema)?;
     let columns = update_columns(&parts[0].1);
@@ -1691,4 +1795,72 @@ fn merge(
         })),
         ..first
     })
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use sql_traits::structs::ParserDB;
+    use sqlparser::{ast::Statement, dialect::PostgreSqlDialect, parser::Parser};
+
+    use super::stored_declaration;
+
+    fn rebuild_trigger(declaration: &str) -> String {
+        let schema = ParserDB::from_statements(
+            Parser::parse_sql(
+                &PostgreSqlDialect {},
+                "CREATE TABLE documents (identifier INTEGER PRIMARY KEY)",
+            )
+            .expect("table should parse"),
+            "test".to_string(),
+        )
+        .expect("schema should build");
+        let Statement::CreateTrigger(trigger) =
+            Parser::parse_sql(&PostgreSqlDialect {}, declaration)
+                .expect("trigger should parse")
+                .remove(0)
+        else {
+            panic!("expected trigger");
+        };
+        Statement::CreateTrigger(stored_declaration(&trigger, &schema)).to_string()
+    }
+
+    #[test]
+    fn stored_declaration_keeps_unresolved_quoted_function_name() {
+        assert_eq!(
+            rebuild_trigger(
+                r#"CREATE TRIGGER document_insert AFTER INSERT ON documents FOR EACH ROW EXECUTE FUNCTION "Record Insert"()"#,
+            ),
+            r#"CREATE TRIGGER document_insert AFTER INSERT ON documents FOR EACH ROW EXECUTE FUNCTION "Record Insert"()"#,
+        );
+    }
+
+    #[test]
+    fn stored_declaration_keeps_quoted_old_and_new_transition_tables() {
+        assert_eq!(
+            rebuild_trigger(
+                r#"CREATE TRIGGER document_update AFTER UPDATE ON documents REFERENCING OLD TABLE AS "Old Documents" NEW TABLE AS "New Documents" FOR EACH STATEMENT EXECUTE FUNCTION record_update()"#,
+            ),
+            r#"CREATE TRIGGER document_update AFTER UPDATE ON documents REFERENCING OLD TABLE AS "Old Documents" NEW TABLE AS "New Documents" FOR EACH STATEMENT EXECUTE FUNCTION record_update()"#,
+        );
+    }
+
+    #[test]
+    fn stored_declaration_keeps_not_deferrable_constraint() {
+        assert_eq!(
+            rebuild_trigger(
+                "CREATE CONSTRAINT TRIGGER document_check AFTER INSERT ON documents NOT DEFERRABLE FOR EACH ROW EXECUTE FUNCTION check_document()",
+            ),
+            "CREATE CONSTRAINT TRIGGER document_check AFTER INSERT ON documents NOT DEFERRABLE FOR EACH ROW EXECUTE FUNCTION check_document()",
+        );
+    }
+
+    #[test]
+    fn stored_declaration_keeps_initially_immediate_constraint() {
+        assert_eq!(
+            rebuild_trigger(
+                "CREATE CONSTRAINT TRIGGER document_check AFTER UPDATE ON documents DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION check_document()",
+            ),
+            "CREATE CONSTRAINT TRIGGER document_check AFTER UPDATE ON documents DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION check_document()",
+        );
+    }
 }

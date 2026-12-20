@@ -14,10 +14,10 @@ impl crate::traits::translator::TranslatorWithContext for OrderByExpr {
     /// `NULLS` qualifier is legal in SQLite and decides which rows come
     /// back, which is R48's subject. The two must not be made to share a
     /// rule.
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         if self.with_fill.is_some() {

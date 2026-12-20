@@ -35,10 +35,11 @@ use sql_traits::{
     errors::LookupError,
     structs::{
         Assumption, ColumnDefinition, Deployment, ExpressionContext, ExpressionScope, FunctionKind,
-        IdentifierCase, ParserDB, Raising, ReturnedOutput, ReturnedValue, TargetName,
-        UnqualifiedName,
+        IdentifierCase, Raising, ReturnedOutput, ReturnedValue, TargetName, UnqualifiedName,
     },
-    traits::{ColumnLike, DatabaseLike, FunctionLike, RoleLike, SchemaLike, TableLike},
+    traits::{
+        ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, RoleLike, SchemaLike, TableLike,
+    },
     utils::{
         identifier_resolution::identifiers_match,
         walk::{
@@ -49,8 +50,8 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        ArgMode, BinaryOperator, CaseWhen, CastKind, CreateFunction, Cte, DataType, Expr, Function,
-        FunctionArg, FunctionArgExpr, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
+        ArgMode, BinaryOperator, CaseWhen, CastKind, Cte, DataType, Expr, Function, FunctionArg,
+        FunctionArgExpr, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
         FunctionSecurity, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName,
         ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
         Statement, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins,
@@ -60,6 +61,7 @@ use sqlparser::{
     parser::Parser,
 };
 
+use super::definer::ActionOwner;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -86,7 +88,7 @@ use crate::{
     warnings::WarningSink,
 };
 
-type Role = <ParserDB as DatabaseLike>::Role;
+type Role<DB> = <DB as DatabaseLike>::Role;
 
 /// The function the schema declares under `name`, outside `pg_catalog`.
 ///
@@ -98,11 +100,11 @@ type Role = <ParserDB as DatabaseLike>::Role;
 /// # Errors
 ///
 /// Propagates a lookup failure, an overloaded name among them.
-pub(crate) fn declared_helper<'s>(
+pub(crate) fn declared_helper<'s, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Option<&'s CreateFunction>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<&'s DB::Function>, Error> {
     if let [ObjectNamePart::Identifier(name)] = name.0.as_slice()
         && options.declares_user_defined_function(&name.value)
     {
@@ -117,13 +119,13 @@ pub(crate) fn declared_helper<'s>(
 /// # Errors
 ///
 /// Propagates a lookup failure, an overloaded name among them.
-pub(crate) fn schema_helper<'s>(
+pub(crate) fn schema_helper<'s, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    schema: &'s ParserDB,
-) -> Result<Option<&'s CreateFunction>, Error> {
+    schema: &'s DB,
+) -> Result<Option<&'s DB::Function>, Error> {
     let Some(target) = lookup_target(name) else { return Ok(None) };
     match schema.resolve_target_function(target.clone(), IdentifierCase::AsWritten) {
-        Ok(function) => Ok(function.filter(|function| !in_pg_catalog(function))),
+        Ok(function) => Ok(function.filter(|function| !in_pg_catalog(*function))),
         // The catalog holds the name, so the ambiguous lookup settles to the
         // builtins.
         Err(LookupError::AmbiguousFunctionLookup { .. }) if pg_catalog_holds(schema, &target) => {
@@ -134,13 +136,16 @@ pub(crate) fn schema_helper<'s>(
 }
 
 /// Whether `function` is one of PostgreSQL's own.
-pub(crate) fn in_pg_catalog(function: &CreateFunction) -> bool {
+pub(crate) fn in_pg_catalog<T: sql_traits::traits::FunctionLike>(function: &T) -> bool {
     function.target_name().schema().is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
 }
 
 /// Whether `pg_catalog` declares the name `target` carries, which settles an
 /// ambiguous name lookup to the builtins, no helper.
-fn pg_catalog_holds(schema: &ParserDB, target: &TargetName<'_>) -> bool {
+fn pg_catalog_holds<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    target: &TargetName<'_>,
+) -> bool {
     let case = IdentifierCase::AsWritten;
     let name = case.compared_form(target.name(), target.name_is_quoted());
     match target.schema() {
@@ -184,14 +189,14 @@ pub(crate) enum Inlined {
 ///
 /// Refuses a call to a declared function whose body the inliner cannot
 /// replace it with, naming the function and the reason.
-pub(crate) fn inlined_call<'s>(
+pub(crate) fn inlined_call<'s, DB: sql_traits::traits::DatabaseLike>(
     call: &Function,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'s>,
+    schema: &'s DB,
+    options: &TranslationContext<'s, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Inlined>, Error> {
     let helper = declared_helper(&call.name, schema, options)?;
-    let Some(helper) = helper.filter(|helper| written_in_sql(helper)) else { return Ok(None) };
+    let Some(helper) = helper.filter(|helper| written_in_sql(*helper)) else { return Ok(None) };
     let caller = calling_role(schema, options)?;
     let mut inliner =
         Inliner { schema, options, expanding: Vec::new(), keep_sets: false, left_reading: false };
@@ -221,13 +226,13 @@ pub(crate) fn inlined_call<'s>(
 ///
 /// Refuses a call whose body the inliner cannot replace it with, naming the
 /// function and the reason.
-pub(crate) fn inlined_rows<'s>(
+pub(crate) fn inlined_rows<'s, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     arguments: &[FunctionArg],
-    helper: &'s CreateFunction,
+    helper: &'s DB::Function,
     columns: &[Ident],
-    schema: &'s ParserDB,
-    options: &TranslationContext<'s>,
+    schema: &'s DB,
+    options: &TranslationContext<'s, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Query>, Error> {
     if !written_in_sql(helper)
@@ -246,13 +251,13 @@ pub(crate) fn inlined_rows<'s>(
 
 /// Whether `function`'s body is SQL, the one language whose body has an
 /// expression to write in place of a call.
-pub(crate) fn written_in_sql(function: &CreateFunction) -> bool {
+pub(crate) fn written_in_sql<F: FunctionLike>(function: &F) -> bool {
     function.stored_language().as_deref() == Some("sql")
 }
 
 /// Whether `function` answers NULL, or no row, for a NULL argument without
 /// running its body.
-fn is_strict(function: &CreateFunction) -> bool {
+fn is_strict<F: FunctionLike>(function: &F) -> bool {
     matches!(
         function.null_input_behavior(),
         FunctionCalledOnNull::Strict | FunctionCalledOnNull::ReturnsNullOnNullInput
@@ -261,7 +266,7 @@ fn is_strict(function: &CreateFunction) -> bool {
 
 /// Whether PostgreSQL calls `function` in `FROM` without inlining it, as it
 /// does a `STRICT` function and one setting a configuration parameter.
-fn is_called_in_from(function: &CreateFunction) -> bool {
+fn is_called_in_from<F: FunctionLike>(function: &F) -> bool {
     is_strict(function) || !function.configuration_parameters().is_empty()
 }
 
@@ -305,10 +310,10 @@ fn reads_a_column_in_place(expr: &Expr) -> bool {
 /// # Errors
 ///
 /// Refuses as [`inlined_call`] does.
-pub(crate) fn inlined_calls<'s>(
+pub(crate) fn inlined_calls<'s, DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'s>,
+    schema: &'s DB,
+    options: &TranslationContext<'s, DB>,
 ) -> Result<Expr, Error> {
     let caller = calling_role(schema, options)?;
     let mut inliner =
@@ -330,10 +335,10 @@ pub(crate) fn inlined_calls<'s>(
 ///
 /// Refuses a call a dropped branch makes that the calling role may not make,
 /// and propagates a failure to type a `CASE` or a kept operand.
-pub(crate) fn decided_condition<'c, 's>(
+pub(crate) fn decided_condition<'c, 's, DB: sql_traits::traits::DatabaseLike>(
     condition: &'c Expr,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'s>,
+    schema: &'s DB,
+    options: &TranslationContext<'s, DB>,
 ) -> Result<Cow<'c, Expr>, Error> {
     if names_relation(condition) {
         return Ok(Cow::Borrowed(condition));
@@ -347,7 +352,7 @@ pub(crate) fn decided_condition<'c, 's>(
             && let Some((value, returned)) = expanded_expression(call, caller, schema, options)
         {
             values.push(value);
-            written.push(core::mem::replace(expr, stand_in(written.len(), returned)));
+            written.push(core::mem::replace(expr, stand_in(written.len(), returned, schema)));
         }
         ControlFlow::Continue(())
     });
@@ -361,12 +366,12 @@ pub(crate) fn decided_condition<'c, 's>(
 ///
 /// A call that does not expand decides nothing, and the translation writing
 /// it refuses it where it is left.
-fn expanded_expression<'s>(
+fn expanded_expression<'s, DB: sql_traits::traits::DatabaseLike>(
     call: &Function,
-    caller: Option<&'s Role>,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'s>,
-) -> Option<(Expr, &'s DataType)> {
+    caller: Option<ActionOwner<'s, DB>>,
+    schema: &'s DB,
+    options: &TranslationContext<'s, DB>,
+) -> Option<(Expr, &'s DB::DataType)> {
     let helper = declared_helper(&call.name, schema, options).ok()??;
     if !written_in_sql(helper) {
         return None;
@@ -386,13 +391,13 @@ fn expanded_expression<'s>(
 /// stand-in left back as `written[n]`. A condition is decided before its
 /// operands, so an operand written as its value never hides from its
 /// condition that PostgreSQL computes it at run time.
-fn fold_stood_in<V: Borrow<Expr>>(
+fn fold_stood_in<V: Borrow<Expr>, DB: sql_traits::traits::DatabaseLike>(
     body: &mut Expr,
     values: &[V],
     written: &mut [Expr],
-    role: Option<&Role>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    role: Option<ActionOwner<'_, DB>>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let bound = |expr: &Expr| stood_in(expr).map(|index| values[index].borrow());
     let decider = Decider { schema, options, bound: &bound };
@@ -417,12 +422,12 @@ fn fold_stood_in<V: Borrow<Expr>>(
 }
 
 /// Folds each expression the walk meets before its subexpressions.
-struct Folding<'f, 'd, 'o> {
-    decider: &'f Decider<'d, 'o>,
+struct Folding<'f, 'd, 'o, DB: sql_traits::traits::DatabaseLike> {
+    decider: &'f Decider<'d, 'o, DB>,
     check: &'f mut dyn FnMut(&Function) -> Result<(), Error>,
 }
 
-impl VisitorMut for Folding<'_, '_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for Folding<'_, '_, '_, DB> {
     type Break = Error;
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Error> {
@@ -434,20 +439,20 @@ impl VisitorMut for Folding<'_, '_, '_> {
 /// the definer body it sits in, else the acting role. `None` when no acting
 /// role is named, which is how a translation without a deployment runs, with
 /// every privilege.
-fn calling_role<'s>(
-    schema: &'s ParserDB,
-    options: &TranslationContext<'s>,
-) -> Result<Option<&'s Role>, Error> {
+fn calling_role<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &TranslationContext<'s, DB>,
+) -> Result<Option<ActionOwner<'s, DB>>, Error> {
     let acting = session_variable::acting_role(schema, options)?;
-    Ok(acting.map(|acting| options.running_as().unwrap_or(acting)))
+    Ok(acting.map(|acting| options.running_as().unwrap_or(ActionOwner::Declared(acting))))
 }
 
 /// Expands calls to declared functions, the functions being expanded kept to
 /// refuse a cycle.
-struct Inliner<'s, 'o> {
-    schema: &'s ParserDB,
-    options: &'o TranslationContext<'s>,
-    expanding: Vec<&'s CreateFunction>,
+struct Inliner<'s, 'o, DB: sql_traits::traits::DatabaseLike> {
+    schema: &'s DB,
+    options: &'o TranslationContext<'s, DB>,
+    expanding: Vec<&'s DB::Function>,
     /// Leaves a call to a function returning a set as written, and writes a
     /// body reading relations as the PostgreSQL query it runs.
     keep_sets: bool,
@@ -457,21 +462,25 @@ struct Inliner<'s, 'o> {
 }
 
 /// What a call expands to.
-enum Expansion<'s> {
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an expansion is matched as soon as the call is expanded"
+)]
+enum Expansion<'s, DB: sql_traits::traits::DatabaseLike> {
     /// The expression a body reading no relation computes.
     Expression(Expr),
     /// A body reading relations, translated by [`RowsCall::translate`].
-    Rows(RowsCall<'s>),
+    Rows(RowsCall<'s, DB>),
 }
 
-impl<'s> Inliner<'s, '_> {
+impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
     /// `call` to `helper`, made as `caller`, as what it expands to.
     fn call(
         &mut self,
         call: &Function,
-        helper: &'s CreateFunction,
-        caller: Option<&'s Role>,
-    ) -> Result<Expansion<'s>, Error> {
+        helper: &'s DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
+    ) -> Result<Expansion<'s, DB>, Error> {
         let name = &call.name;
         self.check_cycle(name, helper)?;
         if call.over.is_some()
@@ -509,7 +518,7 @@ impl<'s> Inliner<'s, '_> {
         check_session_reads(
             name,
             self.enclosing(helper),
-            self.options.running_as().map(sql_traits::traits::RoleLike::name),
+            self.options.running_as().map(ActionOwner::name),
             &body,
         )?;
         check_groups_no_rows(name, &body, self.schema)?;
@@ -555,12 +564,12 @@ impl<'s> Inliner<'s, '_> {
     fn runs_as(
         &self,
         name: &ObjectName,
-        helper: &CreateFunction,
-        caller: Option<&'s Role>,
-    ) -> Result<Option<&'s Role>, Error> {
+        helper: &DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
+    ) -> Result<Option<ActionOwner<'s, DB>>, Error> {
         match caller {
             Some(_) if helper.security_mode() == FunctionSecurity::Definer => {
-                owner(name, helper, self.schema).map(Some)
+                owner(name, helper, self.schema).map(|owner| Some(ActionOwner::Declared(owner)))
             }
             _ => Ok(caller),
         }
@@ -575,10 +584,10 @@ impl<'s> Inliner<'s, '_> {
         &self,
         body: &mut Expr,
         parameters: &Parameters,
-        arguments: &Arguments<'s>,
-        role: Option<&'s Role>,
+        arguments: &Arguments<'s, DB>,
+        role: Option<ActionOwner<'s, DB>>,
     ) -> Result<(), Error> {
-        let (positions, mut written) = arguments.stand_in(body, parameters);
+        let (positions, mut written) = arguments.stand_in(body, parameters, self.schema);
         let values: Vec<&Expr> =
             positions.into_iter().map(|position| &arguments.bound[position].value).collect();
         fold_stood_in(body, &values, &mut written, role, self.schema, self.options)
@@ -610,8 +619,8 @@ impl<'s> Inliner<'s, '_> {
     fn selected_outputs(
         &self,
         name: &ObjectName,
-        helper: &'s CreateFunction,
-        caller: Option<&'s Role>,
+        helper: &'s DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
         query: &Query,
     ) -> Result<Option<Expr>, Error> {
         let Some((selected, written, alias)) = output_selection(query) else { return Ok(None) };
@@ -680,7 +689,7 @@ impl<'s> Inliner<'s, '_> {
                 ));
             }
         }
-        let running_as = self.options.running_as().map(sql_traits::traits::RoleLike::name);
+        let running_as = self.options.running_as().map(ActionOwner::name);
         let held = outputs
             .iter()
             .zip(substitution.selected)
@@ -698,10 +707,10 @@ impl<'s> Inliner<'s, '_> {
         &mut self,
         name: &ObjectName,
         arguments: &[FunctionArg],
-        helper: &'s CreateFunction,
-        caller: Option<&'s Role>,
-        columns: Vec<(Ident, &'s DataType)>,
-    ) -> Result<RowsCall<'s>, Error> {
+        helper: &'s DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
+        columns: Vec<(Ident, &'s DB::DataType)>,
+    ) -> Result<RowsCall<'s, DB>, Error> {
         self.check_cycle(name, helper)?;
         if let Some(role) = caller {
             check_privileges(name, helper, role, self.schema)?;
@@ -715,7 +724,7 @@ impl<'s> Inliner<'s, '_> {
 
     /// Refuses a call to `helper` made in its own body, directly or through
     /// the bodies it is expanded into.
-    fn check_cycle(&self, name: &ObjectName, helper: &CreateFunction) -> Result<(), Error> {
+    fn check_cycle(&self, name: &ObjectName, helper: &DB::Function) -> Result<(), Error> {
         let translating = self.options.inlined_body().map(InlinedBody::chain);
         if self
             .expanding
@@ -734,22 +743,19 @@ impl<'s> Inliner<'s, '_> {
     /// carries them into a body that may run as its owner.
     fn expand_arguments(
         &mut self,
-        arguments: &mut Arguments<'s>,
-        caller: Option<&'s Role>,
+        arguments: &mut Arguments<'s, DB>,
+        caller: Option<ActionOwner<'s, DB>>,
     ) -> Result<(), Error> {
         for argument in &mut arguments.bound {
             self.expand(&mut argument.written, caller)?;
-            argument.value = parameter_value(&argument.written, argument.data_type);
+            argument.value = parameter_value(&argument.written, argument.data_type, self.schema);
         }
         Ok(())
     }
 
     /// The functions whose bodies a call to `helper` is expanded into, and
     /// `helper` itself.
-    fn enclosing<'e>(
-        &'e self,
-        helper: &'e CreateFunction,
-    ) -> impl Iterator<Item = &'e CreateFunction> {
+    fn enclosing<'e>(&'e self, helper: &'e DB::Function) -> impl Iterator<Item = &'e DB::Function> {
         let translating = self.options.inlined_body().map(InlinedBody::chain);
         translating.into_iter().flatten().chain(self.expanding.iter().copied()).chain([helper])
     }
@@ -759,7 +765,7 @@ impl<'s> Inliner<'s, '_> {
     /// to the value it has when a statement is planned and keep it while the
     /// session changes. The arguments bound later are the caller's and stay
     /// out of the test.
-    fn check_immutable<N: Walk>(&self, helper: &CreateFunction, body: &N) -> Result<(), Error> {
+    fn check_immutable<N: Walk>(&self, helper: &DB::Function, body: &N) -> Result<(), Error> {
         if session_reads(body).is_empty() {
             return Ok(());
         }
@@ -789,12 +795,12 @@ impl<'s> Inliner<'s, '_> {
     fn rows(
         &self,
         name: &ObjectName,
-        helper: &'s CreateFunction,
-        caller: Option<&'s Role>,
-        arguments: &Arguments<'s>,
+        helper: &'s DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
+        arguments: &Arguments<'s, DB>,
         query: Box<Query>,
-        answer: Answer<'s>,
-    ) -> Result<RowsCall<'s>, Error> {
+        answer: Answer<'s, DB>,
+    ) -> Result<RowsCall<'s, DB>, Error> {
         if !self.options.allows_subqueries() {
             return Err(refusal(
                 name,
@@ -805,7 +811,7 @@ impl<'s> Inliner<'s, '_> {
         check_session_reads(
             name,
             self.enclosing(helper),
-            self.options.running_as().map(sql_traits::traits::RoleLike::name),
+            self.options.running_as().map(ActionOwner::name),
             &statement,
         )?;
         self.check_immutable(helper, &statement)?;
@@ -846,7 +852,9 @@ impl<'s> Inliner<'s, '_> {
         // role's grants where the call is translated in a body running as its
         // owner.
         let owner = match helper.security_mode() {
-            FunctionSecurity::Definer => Some(owner(name, helper, self.schema)?),
+            FunctionSecurity::Definer => {
+                Some(ActionOwner::Declared(owner(name, helper, self.schema)?))
+            }
             FunctionSecurity::Invoker => self.options.running_as(),
         };
         let reader = owner.or(caller);
@@ -866,7 +874,7 @@ impl<'s> Inliner<'s, '_> {
         let Statement::Query(mut query) = statement else {
             unreachable!("the body stays one query")
         };
-        let reference = |position, _: &Bound<'_>| argument_column(&relation, position);
+        let reference = |position, _: &Bound<'_, DB>| argument_column(&relation, position);
         let answered = match answer {
             Answer::Value(returned) => {
                 let projection = arguments.null_on_null(helper, Expr::Subquery(query), reference);
@@ -902,8 +910,8 @@ impl<'s> Inliner<'s, '_> {
     fn body_parameters(
         &self,
         name: &ObjectName,
-        helper: &'s CreateFunction,
-        reader: Option<&'s Role>,
+        helper: &'s DB::Function,
+        reader: Option<ActionOwner<'s, DB>>,
         statement: &Statement,
         count: usize,
     ) -> Result<Parameters, Error> {
@@ -923,9 +931,10 @@ impl<'s> Inliner<'s, '_> {
                 {
                     Some(ordinal)
                 }
-                (Some((ColumnDefinition::Base { table, column, .. }, _)), Some(reader))
-                    if !table.privileges(reader, self.schema)?.select.on_column(column) =>
-                {
+                (
+                    Some((ColumnDefinition::Base { table, column, .. }, _)),
+                    Some(ActionOwner::Declared(reader)),
+                ) if !table.privileges(reader, self.schema)?.select.on_column(column) => {
                     return Err(refusal(
                         name,
                         &format!(
@@ -951,11 +960,11 @@ impl<'s> Inliner<'s, '_> {
     /// it as the role translating the expression, and is recorded in
     /// `left_reading` for [`Self::call`] to read the `SECURITY DEFINER` body
     /// holding it as a body reading relations, translated as its owner.
-    fn place(&mut self, expansion: Expansion<'s>) -> Option<Expr> {
+    fn place(&mut self, expansion: Expansion<'s, DB>) -> Option<Expr> {
         match expansion {
             Expansion::Expression(expanded) => Some(expanded),
             Expansion::Rows(rows) if self.keep_sets => {
-                Some(Expr::Subquery(Box::new(rows.into_query(false))))
+                Some(Expr::Subquery(Box::new(rows.into_query(false, self.schema))))
             }
             Expansion::Rows(_) => {
                 self.left_reading = true;
@@ -966,7 +975,7 @@ impl<'s> Inliner<'s, '_> {
 
     /// Expands every call `body` makes to a declared function, running as
     /// `role`.
-    fn expand(&mut self, body: &mut Expr, role: Option<&'s Role>) -> Result<(), Error> {
+    fn expand(&mut self, body: &mut Expr, role: Option<ActionOwner<'s, DB>>) -> Result<(), Error> {
         let flow = walk_expressions_mut(body, |expr| {
             let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
             let expanded =
@@ -1006,7 +1015,7 @@ impl<'s> Inliner<'s, '_> {
     fn qualify_calls<N: WalkMut>(
         &self,
         name: &ObjectName,
-        helper: &CreateFunction,
+        helper: &DB::Function,
         body: &mut N,
     ) -> Result<(), Error> {
         let reached = helper.unqualified_names(self.schema)?;
@@ -1038,9 +1047,9 @@ impl<'s> Inliner<'s, '_> {
 /// # Errors
 ///
 /// Refuses a name the path resolves to functions of several schemas.
-fn qualified(
+fn qualified<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    reached: &[UnqualifiedName<'_, ParserDB>],
+    reached: &[UnqualifiedName<'_, DB>],
     written: &Ident,
 ) -> Result<Option<ObjectName>, Error> {
     let case = IdentifierCase::AsWritten;
@@ -1056,7 +1065,7 @@ fn qualified(
         }
     });
     let Some(functions) = functions else { return Ok(None) };
-    if functions.iter().any(|function| in_pg_catalog(function)) {
+    if functions.iter().any(|function| in_pg_catalog(*function)) {
         return Ok(None);
     }
     let mut schemas = functions.iter().map(|function| function.target_name());
@@ -1140,11 +1149,11 @@ fn selects_one_row(select: &Select) -> bool {
 
 /// The declared type of the output parameter of `function` PostgreSQL
 /// stores as `stored`.
-fn output_type<'f>(
-    function: &'f CreateFunction,
-    schema: &'f ParserDB,
+fn output_type<'f, DB: sql_traits::traits::DatabaseLike>(
+    function: &'f DB::Function,
+    schema: &'f DB,
     stored: &str,
-) -> Option<&'f DataType> {
+) -> Option<&'f DB::DataType> {
     function
         .argument_modes()
         .zip(function.argument_names(schema).zip(function.argument_types(schema)))
@@ -1162,14 +1171,14 @@ fn output_type<'f>(
 /// replaced. Breaks with `None` on a subquery, which resolves names in a
 /// scope of its own, and on a name no output answers, and with the output's
 /// name where it holds no one expression.
-struct OutputSubstitution<'o> {
+struct OutputSubstitution<'o, DB: sql_traits::traits::DatabaseLike> {
     row_name: &'o Ident,
-    outputs: &'o [(&'o ReturnedValue, &'o DataType)],
+    outputs: &'o [(&'o ReturnedValue, &'o DB::DataType)],
     selected: Vec<bool>,
-    schema: &'o ParserDB,
+    schema: &'o DB,
 }
 
-impl VisitorMut for OutputSubstitution<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for OutputSubstitution<'_, DB> {
     type Break = Option<String>;
 
     fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
@@ -1217,11 +1226,11 @@ impl VisitorMut for OutputSubstitution<'_> {
 /// # Errors
 ///
 /// Refuses the call `name` to `helper` naming the privilege the role lacks.
-pub(crate) fn check_call_privileges(
+pub(crate) fn check_call_privileges<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &CreateFunction,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    helper: &DB::Function,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     match calling_role(schema, options)? {
         Some(role) => check_privileges(name, helper, role, schema),
@@ -1231,12 +1240,13 @@ pub(crate) fn check_call_privileges(
 
 /// Refuses a call `role` may not make: PostgreSQL checks `EXECUTE` on the
 /// function and `USAGE` on its schema before running it.
-fn check_privileges(
+fn check_privileges<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &CreateFunction,
-    role: &Role,
-    schema: &ParserDB,
+    helper: &DB::Function,
+    role: ActionOwner<'_, DB>,
+    schema: &DB,
 ) -> Result<(), Error> {
+    let Some(role) = role.declared() else { return Ok(()) };
     let role_name = sql_traits::traits::RoleLike::name(role);
     if !helper.can_execute(role, schema)? {
         return Err(refusal(
@@ -1270,11 +1280,11 @@ fn check_privileges(
 /// # Errors
 ///
 /// Refuses a function whose owner the schema never declares.
-pub(crate) fn owner<'s>(
+pub(crate) fn owner<'s, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &CreateFunction,
-    schema: &'s ParserDB,
-) -> Result<&'s Role, Error> {
+    helper: &DB::Function,
+    schema: &'s DB,
+) -> Result<&'s Role<DB>, Error> {
     helper.owner(schema)?.and_then(|owner| schema.role(owner)).ok_or_else(|| {
         refusal(
             name,
@@ -1291,11 +1301,11 @@ pub(crate) fn owner<'s>(
 /// as any acting role of the deployment otherwise, each table it reads
 /// needing that role's `SELECT` and policies that never raise. A failed
 /// lookup answers `false`.
-pub(crate) fn never_raises(
+pub(crate) fn never_raises<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &CreateFunction,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    helper: &DB::Function,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> bool {
     let inputs = helper.argument_modes().filter(|mode| !matches!(mode, ArgMode::Out)).count();
     let parameters = (1..=inputs).map(|position| format!("${position}")).collect::<Vec<_>>();
@@ -1338,13 +1348,13 @@ fn argument_column(relation: &Ident, position: usize) -> Expr {
 /// and is read through a derived table naming its columns, since SQLite
 /// resolves a call's arguments with the function's own columns and the
 /// aliases of the select holding the call in scope.
-pub(crate) fn helper_call(
-    helper: &CreateFunction,
+pub(crate) fn helper_call<DB: sql_traits::traits::DatabaseLike>(
+    helper: &DB::Function,
     columns: &[Ident],
     names: &[Ident],
     arguments: Vec<Expr>,
     body: Query,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Query {
     let mut stem: String =
         helper
@@ -1413,17 +1423,17 @@ pub(crate) fn helper_call(
 }
 
 /// What a call to a function whose body reads relations answers.
-enum Answer<'s> {
+enum Answer<'s, DB: DatabaseLike> {
     /// One value of the declared return type.
-    Value(&'s DataType),
+    Value(&'s DB::DataType),
     /// The rows of a set, each column under the name the caller reads it
     /// by, with its declared type.
-    Rows(Vec<(Ident, &'s DataType)>),
+    Rows(Vec<(Ident, &'s DB::DataType)>),
 }
 
 /// The body of a call to a function reading relations, reading each
 /// parameter from the `WITH` query holding the arguments.
-enum Answered<'s> {
+enum Answered<'s, DB: DatabaseLike> {
     /// The body as the declared return type.
     Value(Expr),
     /// The body as the `WITH` query `rows` over `columns`, each select of it
@@ -1431,7 +1441,7 @@ enum Answered<'s> {
     Rows {
         rows: Ident,
         body: Box<Query>,
-        columns: Vec<(Ident, &'s DataType)>,
+        columns: Vec<(Ident, &'s DB::DataType)>,
         /// Whether an argument is `NULL`, for a `STRICT` function, which
         /// then returns no row without running its body.
         any_null: Option<Expr>,
@@ -1440,17 +1450,17 @@ enum Answered<'s> {
 
 /// A call to a function whose body reads relations, bound to its
 /// arguments.
-struct RowsCall<'s> {
-    helper: &'s CreateFunction,
+struct RowsCall<'s, DB: sql_traits::traits::DatabaseLike> {
+    helper: &'s DB::Function,
     /// The role the body runs as where that is not the acting role, a
     /// `SECURITY DEFINER` function's owner, or for an invoker one the owner
     /// the code calling it runs as.
-    owner: Option<&'s Role>,
+    owner: Option<ActionOwner<'s, DB>>,
     /// The `WITH` query holding the arguments.
     relation: Ident,
     /// Each argument as its parameter's type, with that type.
-    arguments: Vec<(Expr, DataType)>,
-    answered: Answered<'s>,
+    arguments: Vec<(Expr, DB::DataType)>,
+    answered: Answered<'s, DB>,
 }
 
 /// `name [(columns)] AS (query)`.
@@ -1464,17 +1474,17 @@ fn cte(name: Ident, columns: Vec<TableAliasColumnDef>, query: Query) -> Cte {
     }
 }
 
-impl RowsCall<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
     /// The query answering the call, each argument `NULL` of its type when
     /// `placeholder`: `WITH <relation> AS (SELECT <arguments>) SELECT <value>
     /// FROM <relation>` for one value, and for a set `WITH <relation> AS
     /// (SELECT <arguments>), <rows> (<columns>) AS (<body>) SELECT <columns>
     /// FROM <rows>`, each column cast to its declared type.
-    fn into_query(self, placeholder: bool) -> Query {
+    fn into_query(self, placeholder: bool, schema: &DB) -> Query {
         let mut ctes = Vec::new();
         let mut from = Vec::new();
         if !self.arguments.is_empty() {
-            ctes.push(cte(self.relation.clone(), Vec::new(), self.arguments(placeholder)));
+            ctes.push(cte(self.relation.clone(), Vec::new(), self.arguments(placeholder, schema)));
             from = from_relation(plain_table_factor(ObjectName::from(vec![self.relation])));
         }
         let mut query = match self.answered {
@@ -1490,7 +1500,7 @@ impl RowsCall<'_> {
                                     rows.clone(),
                                     column.clone(),
                                 ])),
-                                data_type: (*data_type).clone(),
+                                data_type: data_type.spelled(schema).into_owned(),
                                 format: None,
                             },
                             alias: column.clone(),
@@ -1530,7 +1540,7 @@ impl RowsCall<'_> {
     }
 
     /// The one row of arguments, each `NULL` of its type when `placeholder`.
-    fn arguments(&self, placeholder: bool) -> Query {
+    fn arguments(&self, placeholder: bool, schema: &DB) -> Query {
         let projection = self
             .arguments
             .iter()
@@ -1541,7 +1551,7 @@ impl RowsCall<'_> {
                         Expr::Cast {
                             kind: CastKind::Cast,
                             expr: Box::new(Expr::Value(Value::Null.into())),
-                            data_type: data_type.clone(),
+                            data_type: data_type.spelled(schema).into_owned(),
                             format: None,
                         }
                     } else {
@@ -1579,8 +1589,8 @@ impl RowsCall<'_> {
     fn translate(
         self,
         called: bool,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Query, Error> {
         let helper = self.helper;
@@ -1591,7 +1601,7 @@ impl RowsCall<'_> {
             .map(|(argument, _)| argument)
             .find(|argument| !is_atomic(argument) && !is_replayable(argument, options))
             .cloned();
-        let arguments = (count > 0).then(|| self.arguments(false));
+        let arguments = (count > 0).then(|| self.arguments(false, schema));
         let columns = match &self.answered {
             Answered::Value(_) => vec![Ident::new(VALUE)],
             Answered::Rows { columns, .. } => {
@@ -1652,8 +1662,8 @@ impl RowsCall<'_> {
     /// any.
     fn translate_body(
         self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<(Query, Option<(usize, Cte)>), Error> {
         let RowsCall { helper, owner, .. } = self;
@@ -1662,7 +1672,7 @@ impl RowsCall<'_> {
         let frame = InlinedBody { function: helper, outer: options.inlined_body() };
         let body_options = options.with_inlined_body(&frame, owner);
         let mut translated =
-            self.into_query(true).translate_with_warnings(schema, &body_options, emit)?;
+            self.into_query(true, schema).translate_with_warnings(schema, &body_options, emit)?;
         let lost = || {
             refusal(
                 &target_object_name(&helper.target_name()),
@@ -2061,12 +2071,12 @@ fn reads_arguments<N: Walk>(node: &N, relation: &Ident) -> bool {
 /// Refuses a table whose policies bind `owner`, and a `WITH` query sharing
 /// its name with a table that has a backing table, since the two could not
 /// be told apart.
-fn read_backing_tables(
-    helper: &CreateFunction,
+fn read_backing_tables<DB: sql_traits::traits::DatabaseLike>(
+    helper: &DB::Function,
     translated: &mut Query,
-    owner: &Role,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    owner: ActionOwner<'_, DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     /// Collects the name of every `WITH` query.
     struct WithNames(Vec<Ident>);
@@ -2121,22 +2131,26 @@ fn read_backing_tables(
 /// every column where a `*` reads them all, and one the translation leaves
 /// out of the replica, on which the acting role `options` names holds no
 /// privilege.
-fn check_reads_relations(
+fn check_reads_relations<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     statement: &Statement,
-    reader: &Role,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    reader: ActionOwner<'_, DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let acting = session_variable::acting_role(schema, options)?;
     let starred = wildcard_relations(statement);
     let check = |relation: &ObjectName| -> Result<(), Error> {
         let Some(table) = resolve_translation_table(schema, relation)? else { return Ok(()) };
-        let held = table.privileges(reader, schema)?;
-        let lacking = if starred.contains(relation) {
-            !table.columns(schema)?.all(|column| held.select.on_column(column))
+        let lacking = if let Some(reader) = reader.declared() {
+            let held = table.privileges(reader, schema)?;
+            if starred.contains(relation) {
+                !table.columns(schema)?.all(|column| held.select.on_column(column))
+            } else {
+                !held.select.on_any_column()
+            }
         } else {
-            !held.select.on_any_column()
+            false
         };
         if lacking {
             return Err(refusal(
@@ -2169,7 +2183,7 @@ fn check_reads_relations(
 
 /// Why a helper reading `relation`, a table on which the `acting` role holds
 /// no privilege, cannot be inlined, and how the schema lets it be.
-pub(crate) fn hidden_read(relation: &dyn core::fmt::Display, acting: &Role) -> String {
+pub(crate) fn hidden_read<R: RoleLike>(relation: &dyn core::fmt::Display, acting: &R) -> String {
     format!(
         "reads {relation}, on which {acting} holds no privilege, so the translation leaves it out \
          of the replica. Grant {acting} SELECT on it, under a policy hiding its rows if they are \
@@ -2249,10 +2263,10 @@ pub(crate) enum BodyShape<'f> {
 /// Refuses a body that is neither one query nor `RETURN <expression>`, a
 /// query that names no relation yet selects more than one expression from
 /// one row, and a body that does not parse.
-pub(crate) fn body_shape<'f>(
+pub(crate) fn body_shape<'f, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &'f CreateFunction,
-    schema: &ParserDB,
+    helper: &'f DB::Function,
+    schema: &DB,
 ) -> Result<BodyShape<'f>, Error> {
     match helper.body_expression(schema)? {
         Some(expression) if !names_relation(expression.as_ref()) => {
@@ -2278,10 +2292,10 @@ pub(crate) fn body_shape<'f>(
 ///
 /// Refuses a body that is neither one query nor `RETURN <expression>`, and a
 /// body that does not parse.
-fn body_query(
+fn body_query<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &CreateFunction,
-    schema: &ParserDB,
+    helper: &DB::Function,
+    schema: &DB,
 ) -> Result<Box<Query>, Error> {
     match helper.body_expression(schema)? {
         Some(expression) => Ok(Box::new(select_of(expression.into_owned()))),
@@ -2301,10 +2315,10 @@ fn select_of(expression: Expr) -> Query {
 /// # Errors
 ///
 /// Refuses a body of other than one query, and a body that does not parse.
-fn statement_query(
+fn statement_query<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &CreateFunction,
-    schema: &ParserDB,
+    helper: &DB::Function,
+    schema: &DB,
 ) -> Result<Box<Query>, Error> {
     let statements = if let Some(statements) = helper.atomic_statements(schema)? {
         statements.into_owned()
@@ -2357,11 +2371,11 @@ fn single_expression(query: Query) -> Option<Expr> {
 ///
 /// Refuses a function returning a set, rows, no value or a type only known
 /// at the call.
-fn returned_type<'f>(
+fn returned_type<'f, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &'f CreateFunction,
-    schema: &'f ParserDB,
-) -> Result<&'f DataType, Error> {
+    helper: &'f DB::Function,
+    schema: &'f DB,
+) -> Result<&'f DB::DataType, Error> {
     let returned = match helper.return_type(schema) {
         Some(returned) if !helper.returns_set() => returned,
         Some(_) => {
@@ -2374,19 +2388,20 @@ fn returned_type<'f>(
         }
         None => return Err(refusal(name, "declares no return type")),
     };
-    if is_pseudo_type(returned) {
+    if is_pseudo_type(returned, schema) {
         return Err(refusal(
             name,
-            &format!("returns {returned}, which is no one value of a known type"),
+            &format!("returns {}, which is no one value of a known type", returned.spelled(schema)),
         ));
     }
     Ok(returned)
 }
 
 /// Whether `data_type` is a pseudo-type or a row, which no column holds.
-fn is_pseudo_type(data_type: &DataType) -> bool {
-    let written = data_type.to_string().to_ascii_lowercase();
-    matches!(data_type, DataType::Table(_))
+fn is_pseudo_type<DB: DatabaseLike>(data_type: &DB::DataType, schema: &DB) -> bool {
+    let spelled = data_type.spelled(schema);
+    let written = spelled.to_string().to_ascii_lowercase();
+    matches!(spelled.as_ref(), DataType::Table(_))
         || written.starts_with("any")
         || ["record", "void", "trigger", "event_trigger", "internal", "cstring", "language_handler"]
             .contains(&written.as_str())
@@ -2398,19 +2413,21 @@ fn is_pseudo_type(data_type: &DataType) -> bool {
 ///
 /// Refuses rows of a table's type or of a pseudo-type, whose columns the
 /// declaration does not name.
-fn returned_row_types<'f>(
+fn returned_row_types<'f, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &'f CreateFunction,
-    schema: &'f ParserDB,
-) -> Result<Vec<&'f DataType>, Error> {
+    helper: &'f DB::Function,
+    schema: &'f DB,
+) -> Result<Vec<&'f DB::DataType>, Error> {
     let returned = helper.return_type(schema);
-    if matches!(returned, Some(DataType::Table(Some(_)))) {
+    if returned.is_some_and(|returned| {
+        matches!(returned.spelled(schema).as_ref(), DataType::Table(Some(_)))
+    }) {
         return Ok(helper.returned_columns(schema).map(|(_, data_type)| data_type).collect());
     }
     if helper.returns_set()
         && let Some(element) = returned
-        && !matches!(element, DataType::NamedTable { .. })
-        && !is_pseudo_type(element)
+        && !matches!(element.spelled(schema).as_ref(), DataType::NamedTable { .. })
+        && !is_pseudo_type(element, schema)
         && !is_row_type(element, schema)?
     {
         return Ok(vec![element]);
@@ -2423,8 +2440,11 @@ fn returned_row_types<'f>(
 }
 
 /// Whether `data_type` names a table, whose rows it types.
-fn is_row_type(data_type: &DataType, schema: &ParserDB) -> Result<bool, Error> {
-    match data_type {
+fn is_row_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> Result<bool, Error> {
+    match data_type.spelled(schema).as_ref() {
         DataType::Custom(type_name, _) => {
             Ok(resolve_translation_table(schema, type_name)?.is_some())
         }
@@ -2435,11 +2455,11 @@ fn is_row_type(data_type: &DataType, schema: &ParserDB) -> Result<bool, Error> {
 /// What `validator`'s output parameters hold when it returns under
 /// `deployment`, kept in the batch cache against `schema`, since every call
 /// selecting its outputs reads the same answer.
-fn returned_values(
-    validator: &CreateFunction,
-    schema: &ParserDB,
+fn returned_values<DB: sql_traits::traits::DatabaseLike>(
+    validator: &DB::Function,
+    schema: &DB,
     deployment: &Deployment,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Rc<Returned> {
     let (schema_address, validator_address) = (address(schema), address(validator));
     if let Some(kept) =
@@ -2457,7 +2477,7 @@ fn returned_values(
 
 /// Refuses a `VOLATILE` function, which PostgreSQL may answer differently
 /// on each evaluation of a call.
-fn check_volatility(name: &ObjectName, helper: &CreateFunction) -> Result<(), Error> {
+fn check_volatility<F: FunctionLike>(name: &ObjectName, helper: &F) -> Result<(), Error> {
     if helper.volatility() == FunctionBehavior::Volatile {
         return Err(refusal(
             name,
@@ -2471,7 +2491,11 @@ fn check_volatility(name: &ObjectName, helper: &CreateFunction) -> Result<(), Er
 /// Refuses a body whose expression aggregates or windows rows: run as the
 /// function's own `SELECT` over no source it folds one row, and written in
 /// place of the call it would fold the caller's.
-fn check_groups_no_rows(name: &ObjectName, body: &Expr, schema: &ParserDB) -> Result<(), Error> {
+fn check_groups_no_rows<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    body: &Expr,
+    schema: &DB,
+) -> Result<(), Error> {
     /// Collects the calls outside every subquery.
     #[derive(Default)]
     struct OuterCalls {
@@ -2522,7 +2546,10 @@ fn check_groups_no_rows(name: &ObjectName, body: &Expr, schema: &ParserDB) -> Re
 
 /// The kind of the function the schema declares under the name `call`
 /// calls, `None` for a name it does not declare or declares several times.
-fn declared_kind(call: &Function, schema: &ParserDB) -> Result<Option<FunctionKind>, Error> {
+fn declared_kind<DB: sql_traits::traits::DatabaseLike>(
+    call: &Function,
+    schema: &DB,
+) -> Result<Option<FunctionKind>, Error> {
     let Some(target) = lookup_target(&call.name) else { return Ok(None) };
     let declared = match schema.resolve_target_function(target, IdentifierCase::AsWritten) {
         Err(LookupError::AmbiguousFunctionLookup { .. }) => None,
@@ -2533,13 +2560,22 @@ fn declared_kind(call: &Function, schema: &ParserDB) -> Result<Option<FunctionKi
 
 /// `body` as the declared return type, as PostgreSQL coerces what a SQL
 /// function selects.
-fn cast_to(body: Expr, returned: &DataType, schema: &ParserDB) -> Expr {
+fn cast_to<DB: sql_traits::traits::DatabaseLike>(
+    body: Expr,
+    returned: &DB::DataType,
+    schema: &DB,
+) -> Expr {
     let mut written = body;
     while let Expr::Nested(inner) = written {
         written = *inner;
     }
-    let keeps = plain_cast_type(&written)
-        .is_some_and(|data_type| session_variable::same_postgres_type(data_type, returned, schema));
+    let keeps = plain_cast_type(&written).is_some_and(|data_type| {
+        session_variable::same_postgres_type(
+            crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+            returned,
+            schema,
+        )
+    });
     match written {
         Expr::Cast { expr, data_type, .. } if keeps => {
             Expr::Cast { kind: CastKind::Cast, expr, data_type, format: None }
@@ -2548,7 +2584,7 @@ fn cast_to(body: Expr, returned: &DataType, schema: &ParserDB) -> Expr {
             Expr::Cast {
                 kind: CastKind::Cast,
                 expr: Box::new(other),
-                data_type: returned.clone(),
+                data_type: returned.spelled(schema).into_owned(),
                 format: None,
             }
         }
@@ -2585,9 +2621,9 @@ fn session_reads<N: Walk>(body: &N) -> Vec<SessionRead> {
 /// whose body it is expanded into, sets for its own duration, and the role
 /// when one of them is `SECURITY DEFINER` or sets the role, or when the call
 /// sits in a body running as `running_as`.
-fn check_session_reads<'f, N: Walk>(
+fn check_session_reads<'f, N: Walk, F: FunctionLike + 'f>(
     name: &ObjectName,
-    enclosing: impl Iterator<Item = &'f CreateFunction>,
+    enclosing: impl Iterator<Item = &'f F>,
     running_as: Option<&str>,
     body: &N,
 ) -> Result<(), Error> {
@@ -2653,18 +2689,18 @@ fn identifier(name: &TargetName<'_>) -> Ident {
 }
 
 /// One parameter of a call, with the argument bound to it.
-struct Bound<'f> {
+struct Bound<'f, DB: DatabaseLike> {
     /// The parameter's declared name, `None` for one only `$n` reaches.
     name: Option<Ident>,
     /// The parameter's declared type.
-    data_type: &'f DataType,
+    data_type: &'f DB::DataType,
     /// The argument as written, or the declared default.
     written: Expr,
     /// The argument as the parameter's type, which the body reads.
     value: Expr,
 }
 
-impl Bound<'_> {
+impl<DB: DatabaseLike> Bound<'_, DB> {
     /// The reference a body reading no relation makes to the parameter at
     /// `position`, its name or `$n`.
     fn reference(position: usize, bound: &Self) -> Expr {
@@ -2676,11 +2712,11 @@ impl Bound<'_> {
 }
 
 /// `written` as a parameter of type `data_type` receives it.
-fn parameter_value(written: &Expr, data_type: &DataType) -> Expr {
+fn parameter_value<T: DataTypeLike>(written: &Expr, data_type: &T, schema: &T::DB) -> Expr {
     Expr::Cast {
         kind: CastKind::Cast,
         expr: Box::new(written.clone()),
-        data_type: data_type.clone(),
+        data_type: data_type.spelled(schema).into_owned(),
         format: None,
     }
 }
@@ -2690,12 +2726,12 @@ fn parameter_value(written: &Expr, data_type: &DataType) -> Expr {
 const STAND_IN: &str = "pg2sqlite stand-in";
 
 /// The stand-in at `index`, answering `data_type`.
-fn stand_in(index: usize, data_type: &DataType) -> Expr {
+fn stand_in<T: DataTypeLike>(index: usize, data_type: &T, schema: &T::DB) -> Expr {
     let placeholder = Value::Placeholder(format!("{STAND_IN} {index}"));
     Expr::Cast {
         kind: CastKind::Cast,
         expr: Box::new(Expr::Value(placeholder.into())),
-        data_type: data_type.clone(),
+        data_type: data_type.spelled(schema).into_owned(),
         format: None,
     }
 }
@@ -2710,11 +2746,11 @@ fn stood_in(expr: &Expr) -> Option<usize> {
 
 /// The arguments of one call, bound to the parameters of the function it
 /// calls.
-pub(crate) struct Arguments<'f> {
-    bound: Vec<Bound<'f>>,
+pub(crate) struct Arguments<'f, DB: DatabaseLike> {
+    bound: Vec<Bound<'f, DB>>,
 }
 
-impl<'f> Arguments<'f> {
+impl<'f, DB: DatabaseLike> Arguments<'f, DB> {
     /// The arguments `call` passes to `helper`, a declared default standing
     /// for each one it leaves out.
     ///
@@ -2724,8 +2760,8 @@ impl<'f> Arguments<'f> {
     /// count the declaration does not take.
     pub(crate) fn of(
         call: &Function,
-        helper: &'f CreateFunction,
-        schema: &'f ParserDB,
+        helper: &'f DB::Function,
+        schema: &'f DB,
     ) -> Result<Self, Error> {
         match &call.args {
             FunctionArguments::List(list)
@@ -2746,8 +2782,8 @@ impl<'f> Arguments<'f> {
     fn of_list(
         name: &ObjectName,
         list: &[FunctionArg],
-        helper: &'f CreateFunction,
-        schema: &'f ParserDB,
+        helper: &'f DB::Function,
+        schema: &'f DB,
     ) -> Result<Self, Error> {
         let written: Vec<&Expr> = list
             .iter()
@@ -2767,9 +2803,10 @@ impl<'f> Arguments<'f> {
             return Err(refusal(
                 name,
                 &format!(
-                    "declares the parameter {mode}{} {data_type}, and only IN parameters bind to \
+                    "declares the parameter {mode}{} {}, and only IN parameters bind to \
                      a call's arguments",
-                    parameter.unwrap_or_default()
+                    parameter.unwrap_or_default(),
+                    data_type.spelled(schema)
                 ),
             ));
         }
@@ -2790,7 +2827,7 @@ impl<'f> Arguments<'f> {
                         })?
                     }
                 };
-                let value = parameter_value(&written, data_type);
+                let value = parameter_value(&written, data_type, schema);
                 Ok(Bound { name: parameter.as_ref().map(identifier), data_type, written, value })
             })
             .collect::<Result<_, Error>>()?;
@@ -2805,12 +2842,17 @@ impl<'f> Arguments<'f> {
     /// Replaces every reference `parameters` finds in `body` with a stand-in
     /// of the parameter's type, answering the position of the parameter each
     /// stand-in reads and the reference each replaced.
-    fn stand_in(&self, body: &mut Expr, parameters: &Parameters) -> (Vec<usize>, Vec<Expr>) {
+    fn stand_in(
+        &self,
+        body: &mut Expr,
+        parameters: &Parameters,
+        schema: &DB,
+    ) -> (Vec<usize>, Vec<Expr>) {
         let mut positions = Vec::new();
         let mut references = Vec::new();
         let _: ControlFlow<()> = walk_expressions_mut(body, |expr| {
             if let Some(position) = parameters.position(expr) {
-                let stand_in = stand_in(references.len(), self.bound[position].data_type);
+                let stand_in = stand_in(references.len(), self.bound[position].data_type, schema);
                 positions.push(position);
                 references.push(core::mem::replace(expr, stand_in));
             }
@@ -2822,7 +2864,7 @@ impl<'f> Arguments<'f> {
     /// Each parameter's name and type with its written argument.
     pub(crate) fn into_parameters(
         self,
-    ) -> impl Iterator<Item = (Option<Ident>, &'f DataType, Expr)> {
+    ) -> impl Iterator<Item = (Option<Ident>, &'f DB::DataType, Expr)> {
         self.bound.into_iter().map(|bound| (bound.name, bound.data_type, bound.written))
     }
 
@@ -2831,9 +2873,9 @@ impl<'f> Arguments<'f> {
     /// body reads the parameter at a position.
     fn null_on_null(
         &self,
-        helper: &CreateFunction,
+        helper: &DB::Function,
         body: Expr,
-        reference: impl Fn(usize, &Bound<'f>) -> Expr,
+        reference: impl Fn(usize, &Bound<'f, DB>) -> Expr,
     ) -> Expr {
         let Some(any_null) = self.any_null(helper, reference) else { return body };
         Expr::Case {
@@ -2854,8 +2896,8 @@ impl<'f> Arguments<'f> {
     /// its body on NULL arguments and for a call passing none.
     fn any_null(
         &self,
-        helper: &CreateFunction,
-        reference: impl Fn(usize, &Bound<'f>) -> Expr,
+        helper: &DB::Function,
+        reference: impl Fn(usize, &Bound<'f, DB>) -> Expr,
     ) -> Option<Expr> {
         if !is_strict(helper) {
             return None;
@@ -2886,7 +2928,7 @@ impl<'f> Arguments<'f> {
         name: &ObjectName,
         node: &mut N,
         parameters: &Parameters,
-        options: &TranslationContext<'_>,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<(), Error> {
         let mut uses = vec![0_usize; self.bound.len()];
         let _: ControlFlow<()> = walk_expressions_mut(node, |expr| {
@@ -2932,10 +2974,10 @@ impl Parameters {
     /// # Errors
     ///
     /// Propagates a failure resolving a name.
-    pub(crate) fn of_expression<'s>(
+    pub(crate) fn of_expression<'s, DB: sql_traits::traits::DatabaseLike>(
         body: &Expr,
-        helper: &'s CreateFunction,
-        schema: &'s ParserDB,
+        helper: &'s DB::Function,
+        schema: &'s DB,
         count: usize,
     ) -> Result<Self, Error> {
         let scope = ExpressionScope::FunctionBody(helper);

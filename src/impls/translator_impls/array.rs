@@ -31,7 +31,7 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, utils::walk::walk_expressions};
+use sql_traits::{traits::DataTypeLike as _, utils::walk::walk_expressions};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArguments, Ident, InTarget, LikeKind, ObjectName, OrderByExpr, OrderByOptions, Query,
@@ -133,12 +133,15 @@ fn implicit_lateral_refusal(construct: &str, kept: &str) -> Error {
 
 /// True when a value of `data_type` lands as a BLOB on the replica.
 #[must_use]
-pub(crate) fn stored_as_blob(
-    data_type: &DataType,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn stored_as_blob<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
-    matches!(data_type.translate_with_warnings(schema, options, &mut |_| {}), Ok(DataType::Blob(_)))
+    matches!(
+        super::data_type::translate_data_type(data_type, schema, options),
+        Ok(DataType::Blob(_))
+    )
 }
 
 /// The refusal an array of `element` earns when `element` lands as a BLOB.
@@ -146,12 +149,16 @@ pub(crate) fn stored_as_blob(
 /// The replica builds every array with `json_array` or `json_group_array`, and
 /// both answer `JSON cannot hold BLOB values` at run time for a BLOB argument.
 #[must_use]
-pub(crate) fn blob_element_refusal(element: &DataType, schema: &ParserDB) -> Error {
+pub(crate) fn blob_element_refusal<DB: sql_traits::traits::DatabaseLike>(
+    element: &DB::DataType,
+    schema: &DB,
+) -> Error {
     let uuid_hint = if super::uuid::is_uuid_data_type(element, schema) {
         ", or store UUIDs as text with UuidRepresentation::Text"
     } else {
         ""
     };
+    let element = element.spelled(schema);
     Error::forward_refusal(format!(
         "{element}[] cannot be translated: the replica stores every array as JSON, and a JSON \
          array cannot hold the BLOB {element} is stored as. Keep the elements in rows of their \
@@ -165,18 +172,25 @@ pub(crate) fn blob_element_refusal(element: &DataType, schema: &ParserDB) -> Err
 ///
 /// Returns [`blob_element_refusal`] for a BLOB-stored element, and propagates
 /// what [`crate::impls::expression_type::type_name`] fails with.
-pub(crate) fn refuse_blob_element(
+pub(crate) fn refuse_blob_element<DB: sql_traits::traits::DatabaseLike>(
     element: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(element_type) = crate::impls::expression_type::type_name(element, schema, options)?
         .and_then(|name| crate::impls::expression_type::parse_type_name(&name))
     else {
         return Ok(());
     };
-    if stored_as_blob(&element_type, schema, options) {
-        return Err(blob_element_refusal(&element_type, schema));
+    if stored_as_blob(
+        crate::impls::type_kind::written_type(&element_type, schema).as_ref(),
+        schema,
+        options,
+    ) {
+        return Err(blob_element_refusal(
+            crate::impls::type_kind::written_type(&element_type, schema).as_ref(),
+            schema,
+        ));
     }
     Ok(())
 }
@@ -435,16 +449,19 @@ fn json_array_length_call(array: Expr) -> Expr {
 /// constructor takes the whole array type even where `data_type` declares one
 /// dimension.
 #[must_use]
-pub(crate) fn distribute_array_cast(
+pub(crate) fn distribute_array_cast<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     data_type: &DataType,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Option<Expr> {
-    let element_type = super::data_type::array_element_type(data_type, schema)?;
+    let declared = crate::impls::type_kind::written_type(data_type, schema);
+    let element_type =
+        super::data_type::array_element_type(declared.as_ref(), schema)?.spelled(schema);
     let peeled = unnest(expr);
     let Expr::Array(array) = peeled else { return None };
     let cast = |element: &Expr| {
-        let target = if matches!(element, Expr::Array(_)) { data_type } else { element_type };
+        let target =
+            if matches!(element, Expr::Array(_)) { data_type } else { element_type.as_ref() };
         Expr::Cast {
             kind: CastKind::Cast,
             expr: Box::new(element.clone()),
@@ -459,10 +476,10 @@ pub(crate) fn distribute_array_cast(
 }
 
 /// Translate an `ARRAY[...]` (or bare `[...]`) literal.
-pub(crate) fn translate_array_literal(
+pub(crate) fn translate_array_literal<DB: sql_traits::traits::DatabaseLike>(
     elements: &[Expr],
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     if !is_json_array_representation(options) {
@@ -486,11 +503,11 @@ pub(crate) fn translate_array_literal(
 /// yields NULL, as PostgreSQL does, instead of tripping SQLite's malformed JSON
 /// path error. The guard reads the index expression a second time, so a
 /// volatile index is refused.
-pub(crate) fn translate_array_subscript(
+pub(crate) fn translate_array_subscript<DB: sql_traits::traits::DatabaseLike>(
     root: Expr,
     index: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     if !is_json_array_representation(options) {
@@ -609,11 +626,11 @@ impl ArrayFunction {
 }
 
 /// Translate exactly `N` positional arguments of `kind`.
-fn translated_args<const N: usize>(
+fn translated_args<const N: usize, DB: sql_traits::traits::DatabaseLike>(
     args: &FunctionArguments,
     kind: ArrayFunction,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<[Expr; N], Error> {
     let translated = extract_exactly(args, N, kind.name())?
@@ -628,11 +645,11 @@ fn translated_args<const N: usize>(
 /// The dimension argument of `array_length` / `array_lower` / `array_upper`
 /// must be the literal `1`: the JSON representation flattens to a single
 /// dimension, so no other dimension has a bound to report.
-pub(crate) fn translate_array_function(
+pub(crate) fn translate_array_function<DB: sql_traits::traits::DatabaseLike>(
     kind: ArrayFunction,
     args: &FunctionArguments,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     if !is_json_array_representation(options) {
@@ -936,13 +953,13 @@ const ORDINALITY_DEFAULT_COLUMN: &str = "ordinality";
 /// column list on a table alias, so the rename has to happen in a projection:
 /// `unnest(tags) AS t` becomes `(SELECT value AS t FROM json_each(tags)) AS t`,
 /// which keeps both `t` and `t.t` resolving as they do in PostgreSQL.
-pub(crate) fn translate_unnest_factor(
+pub(crate) fn translate_unnest_factor<DB: sql_traits::traits::DatabaseLike>(
     array_exprs: &[Expr],
     alias: Option<&TableAlias>,
     with_offset: bool,
     with_ordinality: bool,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableFactor, Error> {
     let table_name = alias.map_or(UNNEST_DEFAULT_COLUMN, |a| a.name.value.as_str());
@@ -1261,12 +1278,12 @@ impl<'w> WholeRow<'w> {
 /// `json_object_keys` exposes one column, the others one or two, and SQLite's
 /// `json_each` exposes eight, so passing even `json_each` through would
 /// silently widen the row.
-pub(crate) fn translate_set_returning_factor(
+pub(crate) fn translate_set_returning_factor<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     args: &[FunctionArg],
     alias: Option<&TableAlias>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableFactor, Error> {
     let lowered = crate::impls::object_name::last_ident(name)
@@ -1372,12 +1389,12 @@ pub(crate) fn translate_set_returning_factor(
 ///
 /// A set a session setting holds expands from its paired call, since read as
 /// one value it is refused.
-fn expanded_document(
+fn expanded_document<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     shape: JsonSetShape,
     document: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let Some(set) = crate::impls::session_variable::json_set(document, options) else {

@@ -2,8 +2,8 @@ use alloc::borrow::Cow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{MaintenanceRefusal, ParserDB},
-    traits::{DatabaseLike, Relation, RoleLike, TableLike, TriggerLike, ViewLike},
+    structs::MaintenanceRefusal,
+    traits::{DatabaseLike, Relation, TableLike, TriggerLike, ViewLike},
     utils::identifier_resolution::stored_ident_name,
 };
 use sqlparser::{
@@ -39,10 +39,10 @@ use crate::{
 /// TRIGGER` was written against, since PostgreSQL runs the function and
 /// resolves its names as they stand where the trigger fires. `schema`, the
 /// batch's, keeps the replica's shape.
-pub(crate) fn body_schema<'s>(
-    schema: &'s ParserDB,
-    options: &'s crate::options::TranslationContext<'_>,
-) -> &'s ParserDB {
+pub(crate) fn body_schema<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &'s crate::options::TranslationContext<'_, DB>,
+) -> &'s DB {
     options.written_schema().unwrap_or(schema)
 }
 
@@ -94,12 +94,12 @@ pub(super) fn maintenance_facts(trigger: &CreateTrigger) -> super::plpgsql::Trig
 /// `greatest` verbatim, the first two rejected when the trigger is created and
 /// the third only on the first write, since SQLite resolves function names
 /// lazily.
-fn generate_maintenance_trigger_body(
+fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
     target_table_name: &ObjectName,
     marker: &ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::BeginEndStatements, crate::errors::Error> {
     // The rewrites come from the trigger's own table, whose name is still the
@@ -194,10 +194,10 @@ fn substitute_no_op_body_when_empty(
     body
 }
 
-fn route_trigger_write_name(
+fn route_trigger_write_name<DB: sql_traits::traits::DatabaseLike>(
     name: &mut ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
     if options.get_rls_exemption_function().is_none() {
         return Ok(());
@@ -220,10 +220,10 @@ fn route_trigger_write_name(
 ///
 /// Fails as [`resolve_translation_table`] and
 /// [`crate::impls::privileges::has_backing_table`] do.
-pub(crate) fn body_write_lands_on_table(
+pub(crate) fn body_write_lands_on_table<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, crate::errors::Error> {
     let Some(table) = resolve_translation_table(schema, name)? else { return Ok(false) };
     if super::overlay::is_overlaid(table, options) {
@@ -234,10 +234,10 @@ pub(crate) fn body_write_lands_on_table(
         || !crate::impls::privileges::has_backing_table(table, schema, options)?)
 }
 
-fn route_trigger_table_factor(
+fn route_trigger_table_factor<DB: sql_traits::traits::DatabaseLike>(
     factor: &mut TableFactor,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
     if let TableFactor::Table { name, .. } = factor {
         route_trigger_write_name(name, schema, options)?;
@@ -246,10 +246,10 @@ fn route_trigger_table_factor(
 }
 
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn route_trigger_query_writes(
+fn route_trigger_query_writes<DB: sql_traits::traits::DatabaseLike>(
     query: &mut Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
     if let Some(with) = &mut query.with {
         for cte in &mut with.cte_tables {
@@ -270,10 +270,10 @@ fn route_trigger_query_writes(
     Ok(())
 }
 
-fn route_trigger_statement_writes(
+fn route_trigger_statement_writes<DB: sql_traits::traits::DatabaseLike>(
     statement: &mut Statement,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
     match statement {
         Statement::Insert(insert) => {
@@ -323,13 +323,13 @@ struct TriggerPart<'a> {
 /// backing table, and `table` that table as the schema holds it. `refusal`
 /// is what keeps the trigger from being a maintenance trigger, which the
 /// refusal of an assignment to `NEW` in the body names.
-fn generate_standard_trigger_body(
+fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     exec_body: &sqlparser::ast::TriggerExecBody,
     part: &TriggerPart<'_>,
-    (table_name, table): (&sqlparser::ast::ObjectName, Option<&sqlparser::ast::CreateTable>),
+    (table_name, table): (&sqlparser::ast::ObjectName, Option<&DB::Table>),
     refusal: Option<&MaintenanceRefusal>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::BeginEndStatements>, crate::errors::Error> {
     let function_name = &exec_body.func_desc.name;
@@ -377,8 +377,7 @@ fn generate_standard_trigger_body(
             super::definer::run_as_owner(function, owner, translated, schema, options)?;
         return Ok(Some(begin_end(statements, part, options)));
     }
-    let superuser = super::definer::key_action_superuser();
-    let firing_owners = firing_owners(table_name, table, schema, &superuser, options)?;
+    let firing_owners = firing_owners(table_name, table, schema, options)?;
     let frames: Vec<&str> =
         firing_owners.iter().flat_map(|(frames, _)| frames.iter().copied()).collect();
     let acting_guard = and_guards(part.guard, super::definer::outside_owners(&frames));
@@ -402,13 +401,18 @@ fn generate_standard_trigger_body(
             owner,
             guard: &guard,
         });
-        let body = super::plpgsql::raising_denied_calls(
-            body.clone(),
-            function_name,
-            owner,
-            schema,
-            options,
-        )?;
+        let body = match owner.declared() {
+            Some(owner) => {
+                super::plpgsql::raising_denied_calls(
+                    body.clone(),
+                    function_name,
+                    owner,
+                    schema,
+                    options,
+                )?
+            }
+            None => body.clone(),
+        };
         // The acting translation already reported what the body warns of.
         let translated = super::plpgsql::PlPgSqlTranslator::translate_body(
             &function_name.to_string(),
@@ -432,21 +436,19 @@ fn generate_standard_trigger_body(
 }
 
 /// An owner an invoker body runs as, after the frames it runs in.
-type FiringOwner<'s> = (Vec<&'s str>, &'s <ParserDB as DatabaseLike>::Role);
+type FiringOwner<'s, DB> = (Vec<&'s str>, super::definer::ActionOwner<'s, DB>);
 
 /// Each owner an invoker body on `table_name` runs as, with the frames of the
 /// definer bodies whose writes fire it and of a foreign key action firing it.
-fn firing_owners<'s>(
+fn firing_owners<'s, DB: sql_traits::traits::DatabaseLike>(
     table_name: &sqlparser::ast::ObjectName,
-    table: Option<&sqlparser::ast::CreateTable>,
-    schema: &'s ParserDB,
-    superuser: &'s <ParserDB as DatabaseLike>::Role,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Vec<FiringOwner<'s>>, crate::errors::Error> {
-    let mut firing_owners: Vec<FiringOwner<'s>> = super::definer::owners_reaching(
+    table: Option<&DB::Table>,
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<FiringOwner<'s, DB>>, crate::errors::Error> {
+    let mut firing_owners: Vec<FiringOwner<'s, DB>> = super::definer::owners_reaching(
         &super::trigger_slots::folded(table_name),
         schema,
-        superuser,
         options,
     )?
     .into_iter()
@@ -456,7 +458,6 @@ fn firing_owners<'s>(
         && super::hidden_referenced_rows::receives_key_actions(table, schema, options)?
         && let Some(owner) = super::definer::action_owner(table, schema, options)?
     {
-        let owner = owner.role(superuser);
         match firing_owners.iter_mut().find(|(_, listed)| listed.name() == owner.name()) {
             Some((frames, _)) => frames.push(super::definer::KEY_ACTION),
             None => firing_owners.push((vec![super::definer::KEY_ACTION, owner.name()], owner)),
@@ -467,10 +468,10 @@ fn firing_owners<'s>(
 
 /// The trigger body holding `statements`, each statement writing rows marked
 /// for the server to derive again where `part` asks for it.
-fn begin_end(
+fn begin_end<DB: sql_traits::traits::DatabaseLike>(
     statements: Vec<Statement>,
     part: &TriggerPart<'_>,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> sqlparser::ast::BeginEndStatements {
     sqlparser::ast::BeginEndStatements {
         begin_token: crate::impls::ast_builder::keyword_token("BEGIN", Keyword::BEGIN),
@@ -499,12 +500,12 @@ fn and_guards(left: Option<&Expr>, right: Option<Expr>) -> Option<Expr> {
 /// The SQLite value a maintenance `UPDATE` writes into `column`, `raw` being
 /// the PostgreSQL value the trigger assigns, with the cast, scaling and
 /// canonical form any write into that column takes.
-pub(super) fn maintained_value(
-    rewrites: &ColumnRewrites,
+pub(super) fn maintained_value<DB: sql_traits::traits::DatabaseLike>(
+    rewrites: &ColumnRewrites<DB>,
     column: &str,
     raw: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
     let cast = rewrites.column_cast(column, raw, schema, options)?;
@@ -535,12 +536,12 @@ pub(crate) fn merge_conditions(a: Option<Expr>, b: Option<Expr>) -> Option<Expr>
 /// # Errors
 ///
 /// Fails as the condition's translation does.
-pub(crate) fn translate_when(
+pub(crate) fn translate_when<DB: sql_traits::traits::DatabaseLike>(
     condition: &Expr,
-    table: &<ParserDB as DatabaseLike>::Table,
+    table: &<DB as DatabaseLike>::Table,
     events: &[TriggerEvent],
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
     let scope = sql_traits::structs::ColumnScope::for_table(
@@ -565,7 +566,9 @@ pub(crate) fn translate_when(
 /// so none of the table's triggers fires on them. Firing them on the replica
 /// would compute again, from the partial rows it holds mid-delivery, the
 /// columns and rows the server already computed and delivers too.
-pub(crate) fn delivery_guard(options: &crate::options::TranslationContext<'_>) -> Option<Expr> {
+pub(crate) fn delivery_guard<DB: sql_traits::traits::DatabaseLike>(
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Option<Expr> {
     super::rls::delivery_condition_expr(None, options)
 }
 
@@ -590,11 +593,14 @@ fn maintenance_trigger_has_insert_event(events: &[TriggerEvent]) -> bool {
     events.iter().any(|event| matches!(event, TriggerEvent::Insert))
 }
 
-fn split_before_insert_maintenance_trigger(
+fn split_before_insert_maintenance_trigger<DB: sql_traits::traits::DatabaseLike>(
     create_trigger: &CreateTrigger,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Option<(CreateTrigger, CreateTrigger)> {
-    let Ok(true) = create_trigger.is_maintenance_trigger(schema) else {
+    let function =
+        crate::impls::derived_writes::written_trigger_function(create_trigger, schema).ok()?;
+    let facts = crate::impls::written_trigger::written_facts(create_trigger, function, schema);
+    let Ok(true) = facts.is_maintenance_trigger(schema) else {
         return None;
     };
 
@@ -632,10 +638,10 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
     type SQLiteEntry = Vec<(Option<DropTrigger>, CreateTrigger)>;
 
     #[allow(clippy::too_many_lines)]
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         // The trigger relation supplies the column definitions of `NEW` and
@@ -773,12 +779,21 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
 
         let mut trigger_for_helpers = normalized_trigger.clone();
         if let Some(table) = resolved_table {
-            trigger_for_helpers.table_name = table.name.clone();
+            trigger_for_helpers.table_name = crate::impls::object_name::stored_table_name(table);
         }
         // What keeps the trigger from being a maintenance trigger, `Some(None)`
         // for one, and `None` when its table does not resolve.
         let maintenance_refusal = can_use_trigger_traits
-            .then(|| trigger_for_helpers.maintenance_refusal(body_schema(schema, options)))
+            .then(|| {
+                let schema = body_schema(schema, options);
+                let function = crate::impls::derived_writes::written_trigger_function(
+                    &trigger_for_helpers,
+                    schema,
+                )?;
+                crate::impls::written_trigger::written_facts(&trigger_for_helpers, function, schema)
+                    .maintenance_refusal(schema)
+                    .map_err(crate::errors::Error::from)
+            })
             .transpose()?;
         let is_maintenance_trigger = matches!(maintenance_refusal, Some(None));
 
@@ -1035,15 +1050,23 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
 }
 
 /// The relation a trigger fires on, which SQLite drops the trigger with.
-#[derive(Clone, Copy)]
-pub(crate) enum TriggerRelation<'db> {
+pub(crate) enum TriggerRelation<'db, DB: sql_traits::traits::DatabaseLike> {
     /// A table or a foreign table.
-    Table(&'db <ParserDB as DatabaseLike>::Table),
+    Table(&'db <DB as DatabaseLike>::Table),
     /// A plain view, the relation of an `INSTEAD OF` trigger.
-    View(&'db <ParserDB as DatabaseLike>::View),
+    View(&'db <DB as DatabaseLike>::View),
 }
 
-impl TriggerRelation<'_> {
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for TriggerRelation<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for TriggerRelation<'_, DB> {}
+
+impl<DB: sql_traits::traits::DatabaseLike> TriggerRelation<'_, DB> {
     /// The name SQLite stores the relation under.
     pub(crate) fn stored_name(&self) -> Cow<'_, str> {
         match self {
@@ -1059,11 +1082,28 @@ impl TriggerRelation<'_> {
 ///
 /// Returns an error when the trigger's target resolves to no table, foreign
 /// table or view.
-pub(crate) fn trigger_relation<'db>(
-    trigger: &'db CreateTrigger,
-    schema: &'db ParserDB,
-) -> Result<TriggerRelation<'db>, LookupError> {
-    match trigger.relation(schema)? {
+pub(crate) fn trigger_relation<'db, DB: sql_traits::traits::DatabaseLike>(
+    trigger: &'db DB::Trigger,
+    schema: &'db DB,
+) -> Result<TriggerRelation<'db, DB>, LookupError> {
+    resolved_trigger_relation(trigger.relation(schema)?, trigger)
+}
+
+pub(crate) fn written_trigger_relation<'db, DB: sql_traits::traits::DatabaseLike>(
+    trigger: &CreateTrigger,
+    schema: &'db DB,
+) -> Result<TriggerRelation<'db, DB>, LookupError> {
+    resolved_trigger_relation(
+        crate::impls::written_trigger::written_relation(trigger, schema)?,
+        trigger,
+    )
+}
+
+fn resolved_trigger_relation<'db, DB: sql_traits::traits::DatabaseLike>(
+    relation: Relation<'db, DB>,
+    trigger: &impl TriggerLike,
+) -> Result<TriggerRelation<'db, DB>, LookupError> {
+    match relation {
         Relation::Table(table) | Relation::ForeignTable(table) => Ok(TriggerRelation::Table(table)),
         Relation::View(view) => Ok(TriggerRelation::View(view)),
         Relation::MaterializedView(_) | Relation::Sequence(_) => {
@@ -1081,9 +1121,9 @@ pub(crate) fn trigger_relation<'db>(
 /// # Errors
 ///
 /// Returns an error when the trigger's table or function does not resolve.
-pub(crate) fn is_plain_row_trigger(
+pub(crate) fn is_plain_row_trigger<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<bool, crate::errors::Error> {
     if !trigger_slots::is_slotted(trigger) {
         return Ok(false);
@@ -1092,8 +1132,10 @@ pub(crate) fn is_plain_row_trigger(
         return Ok(true);
     };
     let mut registered = trigger.clone();
-    registered.table_name = table.name.clone();
-    Ok(!registered.is_maintenance_trigger(schema)?)
+    registered.table_name = crate::impls::object_name::stored_table_name(table);
+    let function = crate::impls::derived_writes::written_trigger_function(&registered, schema)?;
+    let facts = crate::impls::written_trigger::written_facts(&registered, function, schema);
+    Ok(!facts.is_maintenance_trigger(schema)?)
 }
 
 /// Whether the stored `trigger` is a plain row trigger, as
@@ -1102,9 +1144,9 @@ pub(crate) fn is_plain_row_trigger(
 /// # Errors
 ///
 /// Returns an error when the trigger's function body cannot be read.
-pub(crate) fn is_stored_plain_row_trigger(
-    trigger: &<ParserDB as DatabaseLike>::Trigger,
-    schema: &ParserDB,
+pub(crate) fn is_stored_plain_row_trigger<DB: sql_traits::traits::DatabaseLike>(
+    trigger: &<DB as DatabaseLike>::Trigger,
+    schema: &DB,
 ) -> Result<bool, crate::errors::Error> {
     Ok(trigger_slots::is_slotted(trigger) && !trigger.is_maintenance_trigger(schema)?)
 }
@@ -1144,6 +1186,40 @@ mod tests {
         "#;
         ParserDB::from_statements(parse_statements(schema_sql), "test".to_string())
             .expect("schema should build")
+    }
+
+    #[test]
+    fn hidden_read_reporting_propagates_an_untranslatable_policy() {
+        let statements = parse_statements(
+            "CREATE ROLE app;
+             CREATE ROLE checker BYPASSRLS;
+             CREATE TABLE docs(id INT PRIMARY KEY);
+             GRANT SELECT, DELETE ON docs TO app;
+             GRANT SELECT ON docs TO checker;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY visible_docs ON docs TO app USING (unavailable_policy(id));
+             CREATE FUNCTION check_docs() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+             BEGIN
+               IF NOT EXISTS (SELECT 1 FROM public.docs) THEN
+                 RAISE EXCEPTION 'missing document';
+               END IF;
+               RETURN OLD;
+             END $$;
+             ALTER FUNCTION check_docs() OWNER TO checker;
+             CREATE TRIGGER docs_check AFTER DELETE ON docs
+               FOR EACH ROW EXECUTE FUNCTION check_docs();",
+        );
+        let schema =
+            ParserDB::from_statements(statements.clone(), "test".to_owned()).expect("schema");
+        let deployment =
+            sql_traits::structs::Deployment::new("app", ["app"], []).expect("deployment");
+        let options = crate::options::TranslationContext::from_owned(
+            Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role("app"),
+        );
+        let error =
+            crate::impls::derived_writes::reads_left_to_server(&schema, &statements, &options)
+                .expect_err("the unreadable policy prevents a hidden read report");
+        assert!(error.to_string().contains("unavailable_policy"), "{error}");
     }
 
     #[test]

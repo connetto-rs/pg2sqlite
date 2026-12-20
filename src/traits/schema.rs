@@ -5,7 +5,7 @@ use sql_traits::{
     structs::{IdentifierCase, TargetName},
     traits::{DatabaseLike, FunctionLike},
 };
-use sqlparser::ast::{CreateFunction, CreateTable, ObjectName, ObjectNamePart};
+use sqlparser::ast::{ObjectName, ObjectNamePart};
 use sqlparser_plpgsql::{
     embedded::Block,
     namespace::{FunctionKind, Signature},
@@ -17,7 +17,7 @@ use crate::{errors::Error, impls::unlabelled_body::unlabelled_body};
 
 /// Trait to define a schema for the translation between `PostgreSQL` and
 /// `SQLite`.
-pub trait Schema: DatabaseLike<Table = CreateTable, Function = CreateFunction> {
+pub trait Schema: DatabaseLike {
     /// Returns the PL/pgSQL body of the function a trigger's `EXECUTE
     /// FUNCTION` names, as a statement tree, if it exists.
     ///
@@ -53,10 +53,10 @@ pub trait Schema: DatabaseLike<Table = CreateTable, Function = CreateFunction> {
 ///
 /// Returns [`Error::LookupError`] if the schema cannot tell whether the
 /// function the name reaches is a procedure.
-pub(crate) fn trigger_function<'s, S: Schema>(
+pub(crate) fn trigger_function<'s, S: DatabaseLike>(
     schema: &'s S,
     name: &ObjectName,
-) -> Result<Option<&'s CreateFunction>, Error> {
+) -> Result<Option<&'s S::Function>, Error> {
     if lookup_target(name).is_none() {
         return Ok(None);
     }
@@ -95,7 +95,7 @@ pub(crate) fn lookup_target(name: &ObjectName) -> Option<TargetName<'_>> {
     }
 }
 
-impl<S> Schema for S where S: DatabaseLike<Table = CreateTable, Function = CreateFunction> {}
+impl<S: DatabaseLike> Schema for S {}
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
