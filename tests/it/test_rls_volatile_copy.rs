@@ -216,3 +216,44 @@ fn volatile_default_not_read_by_policy_is_not_refused() {
     )
     .expect("volatile default not read by the policy must not be refused");
 }
+
+/// A policy reading a `luck` column of another relation never reads the
+/// written row's `luck`, so its volatile default is drawn once.
+#[test]
+fn volatile_default_named_by_another_relation_is_not_refused() {
+    for check in [
+        "EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5)",
+        "EXISTS (SELECT 1 FROM charms WHERE luck > 0.5)",
+        "EXISTS (SELECT 1 FROM docs WHERE docs.luck > 0.5)",
+    ] {
+        translate_to_sql(&format!(
+            "
+            CREATE TABLE charms (id INTEGER PRIMARY KEY, luck FLOAT NOT NULL);
+            CREATE TABLE docs (
+                id INTEGER PRIMARY KEY,
+                luck FLOAT NOT NULL DEFAULT random()
+            );
+            ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY docs_read ON docs FOR SELECT USING (true);
+            CREATE POLICY docs_p ON docs FOR INSERT WITH CHECK ({check});
+        "
+        ))
+        .unwrap_or_else(|error| panic!("{check} reads no luck of the written row: {error}"));
+    }
+}
+
+/// `docs.luck` outside any subquery reads the written row.
+#[test]
+fn volatile_default_read_through_the_table_name_is_refused() {
+    let err = refusal(
+        "
+        CREATE TABLE docs (
+            id INTEGER PRIMARY KEY,
+            luck FLOAT NOT NULL DEFAULT random()
+        );
+        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY docs_p ON docs FOR ALL USING (docs.luck > 0.5);
+    ",
+    );
+    assert!(err.contains("luck"), "refusal must name the column: {err}");
+}

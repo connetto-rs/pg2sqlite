@@ -26,7 +26,7 @@ use sql_traits::{
         ParserDB, RowGate, RowSecurity, RowStatement, RowVersion, TargetName,
     },
     traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike, TriggerLike},
-    utils::walk::{walk, walk_expressions, walk_mut},
+    utils::walk::{walk_expressions, walk_mut},
 };
 use sqlparser::{
     ast::{
@@ -37,7 +37,7 @@ use sqlparser::{
         ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction, OnInsert,
         SelectItem, SetExpr, Statement, TableAlias, TableFactor, TriggerEvent, TriggerExecBody,
         TriggerExecBodyType, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator, Value,
-        ValueWithSpan, Visitor, VisitorMut, WindowType,
+        ValueWithSpan, VisitorMut, WindowType,
     },
     tokenizer::{Token, Word},
 };
@@ -225,9 +225,7 @@ impl VisitorMut for GuardFolder<'_> {
     /// Folded on the way out, so a reference the fold itself writes is not
     /// folded again.
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if let Expr::CompoundIdentifier(parts) = expr
-            && let [prefix, column] = parts.as_slice()
-            && prefix.value.eq_ignore_ascii_case(self.prefix)
+        if let Some(column) = prefixed_column(expr, self.prefix)
             && let Some((_, replacement)) =
                 self.substitutions.iter().find(|(name, _)| name.eq_ignore_ascii_case(&column.value))
         {
@@ -235,6 +233,31 @@ impl VisitorMut for GuardFolder<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// The column `expr` reads when it is `<prefix>.<column>`.
+fn prefixed_column<'e>(expr: &'e Expr, prefix: &str) -> Option<&'e Ident> {
+    if let Expr::CompoundIdentifier(parts) = expr
+        && let [qualifier, column] = parts.as_slice()
+        && qualifier.value.eq_ignore_ascii_case(prefix)
+    {
+        Some(column)
+    } else {
+        None
+    }
+}
+
+/// Whether `expr` reads `column` through `prefix`.
+fn reads_prefixed_column(expr: &Expr, prefix: &str, column: &str) -> bool {
+    walk_expressions(expr, |node| {
+        if prefixed_column(node, prefix).is_some_and(|read| read.value.eq_ignore_ascii_case(column))
+        {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 /// Qualifies with `prefix` every bare column name in `expression` that reads
@@ -550,11 +573,7 @@ fn combine_policy_predicates(
         .map(|term| (false, term))
         .chain(gate.restrictive().iter().map(|term| (true, term)));
     for (is_restrictive, term) in terms {
-        let mut expr = decided_term(term, table, schema, options)?;
-        if let Some(prefix) = prefix {
-            qualify_row_columns(expr.to_mut(), prefix, table, schema)?;
-        }
-        let mut transformed = transform_expr(&expr, options, table, schema, prefix, table_rename);
+        let mut transformed = row_term(term, prefix, options, table, schema)?;
         // Folded before translation so a substituted default lands as the same
         // SQL the backing table declares.
         if let Some(prefix) = prefix {
@@ -652,6 +671,27 @@ fn combine_policy_predicates(
     }
 }
 
+/// `term` with every read of the judged row named through `prefix`, or through
+/// the backing table where there is no prefix.
+///
+/// # Errors
+///
+/// Fails as [`decided_term`] and [`qualify_row_columns`] do.
+fn row_term(
+    term: &GateTerm<'_, CreatePolicy>,
+    prefix: Option<&str>,
+    options: &crate::options::TranslationContext<'_>,
+    table: &CreateTable,
+    schema: &ParserDB,
+) -> Result<Expr, Error> {
+    let mut expr = decided_term(term, table, schema, options)?;
+    if let Some(prefix) = prefix {
+        qualify_row_columns(expr.to_mut(), prefix, table, schema)?;
+    }
+    let ctx = RlsTriggerContext::new(table, options);
+    Ok(transform_expr(&expr, options, table, schema, prefix, Some(ctx.as_rename_tuple())))
+}
+
 fn collect_column_names(
     table: &CreateTable,
     schema: &ParserDB,
@@ -664,35 +704,6 @@ fn collect_pk_column_names(
     schema: &ParserDB,
 ) -> Result<Vec<String>, LookupError> {
     Ok(table.primary_key_columns(schema)?.map(|c| c.column_name().to_string()).collect())
-}
-
-/// True when `expr` contains a bare or compound identifier whose last part
-/// matches `name`.
-fn expr_contains_identifier(expr: &Expr, name: &str) -> bool {
-    struct IdentFinder<'a> {
-        found: bool,
-        name: &'a str,
-    }
-    impl Visitor for IdentFinder<'_> {
-        type Break = ();
-        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-            let found = match expr {
-                Expr::Identifier(ident) => ident.value.eq_ignore_ascii_case(self.name),
-                Expr::CompoundIdentifier(parts) => {
-                    parts.last().is_some_and(|i| i.value.eq_ignore_ascii_case(self.name))
-                }
-                _ => false,
-            };
-            if found {
-                self.found = true;
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let mut finder = IdentFinder { found: false, name };
-    let _: ControlFlow<()> = walk(expr, &mut finder);
-    finder.found
 }
 
 /// Returns `expr` with session-variable calls, subqueries, and caller-declared
@@ -754,6 +765,47 @@ struct WriteGuard {
     read_back: Option<PolicyPredicate>,
 }
 
+/// Refuses a volatile default of a column the `INSERT` check `gate` reads,
+/// which would reach both the guard and the forwarding `INSERT`, two
+/// independent draws.
+///
+/// # Errors
+///
+/// Returns the refusal, or the errors resolving the check's names.
+fn refuse_volatile_checked_defaults(
+    columns: &[TriggerColumn],
+    gate: Option<&PolicyGate<'_>>,
+    options: &crate::options::TranslationContext<'_>,
+    table: &CreateTable,
+    schema: &ParserDB,
+) -> Result<(), Error> {
+    let Some(gate) = gate else { return Ok(()) };
+    let volatile: Vec<_> = columns
+        .iter()
+        .filter_map(|column| Some((column, column.guard_default.as_ref()?)))
+        .filter(|(_, default)| !is_replayable(default, options))
+        .collect();
+    if volatile.is_empty() {
+        return Ok(());
+    }
+    for term in gate.permissive().iter().chain(gate.restrictive()) {
+        let guard = row_term(term, Some("NEW"), options, table, schema)?;
+        if let Some((column, default)) =
+            volatile.iter().find(|(column, _)| reads_prefixed_column(&guard, "NEW", &column.name))
+        {
+            return Err(reject_duplicated_operand(
+                &format!(
+                    "column \"{}\" DEFAULT in the RLS insert path of table \"{}\"",
+                    column.name,
+                    table.table_name()
+                ),
+                default,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Builds the write-guard predicates for one DML event from `rows`, the
 /// answer for the statement the event stands for, on the view `grants`
 /// projects, or on the backing table when `grants` is `None`.
@@ -796,28 +848,8 @@ fn build_write_guard(
         (kind == GuardKind::Update && grants.is_none() && options.is_strict_rls_validation())
             .then(|| rows.gate(GatedCommand::Select, RowVersion::Existing))
             .flatten();
-    // A volatile column default reaches both the guard and the forwarding
-    // INSERT, two independent draws.
     if kind == GuardKind::Insert {
-        for column in &columns {
-            let Some(guard_default) = &column.guard_default else { continue };
-            let read = check_gate
-                .into_iter()
-                .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()));
-            if !is_replayable(guard_default, options)
-                && read.into_iter().any(|term| {
-                    expr_contains_identifier(term.expression().expression(), &column.name)
-                })
-            {
-                return Err(reject_duplicated_operand(
-                    &format!(
-                        "column \"{}\" DEFAULT in the RLS insert path of table \"{}\"",
-                        column.name, table_name
-                    ),
-                    guard_default,
-                ));
-            }
-        }
+        refuse_volatile_checked_defaults(&columns, check_gate, options, table, schema)?;
     }
     // A volatile policy predicate reaches both the trigger guard and the
     // forwarding WHERE or backing check, two independent draws.
