@@ -31,13 +31,44 @@ GRANT SELECT ON users, invitations TO app;
 GRANT SELECT, INSERT ON memberships TO app;
 ";
 
-fn options() -> Pg2SqliteOptions {
+/// The options of the table owner, who names no acting role.
+fn owner_options() -> Pg2SqliteOptions {
     let deployment = Deployment::new("postgres", ["app"], []).expect("a valid deployment");
     Pg2SqliteOptions::default()
         .with_foreign_keys_omitted()
         .with_deployment(deployment)
-        .with_acting_role("app")
         .with_rls_audit_table_name("rls_audit")
+}
+
+fn options() -> Pg2SqliteOptions {
+    owner_options().with_acting_role("app")
+}
+
+#[test]
+fn rows_written_as_the_owner_need_no_acting_role() {
+    let initial = Pg2Sqlite::default()
+        .sql(INVITATIONS)
+        .expect("fixture parses")
+        .build_schema()
+        .expect("the starting schema builds");
+    let script = Pg2Sqlite::default()
+        .sql(
+            "INSERT INTO users (id) VALUES (1);
+             INSERT INTO memberships (organization_id, user_id) VALUES (1, 1);
+             DELETE FROM users WHERE id = 2;",
+        )
+        .expect("the rows parse")
+        .translate_with_schema(&initial, &owner_options())
+        .expect("the owner writes rows no policy holds");
+    assert_eq!(
+        script.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "PRAGMA case_sensitive_like = 1",
+            "INSERT INTO users (id) VALUES (1)",
+            "INSERT INTO memberships (organization_id, user_id) VALUES (1, 1)",
+            "DELETE FROM users WHERE id = 2",
+        ],
+    );
 }
 
 /// Returns each kept reader, the columns and table it reads, and the foreign

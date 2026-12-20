@@ -1983,12 +1983,13 @@ impl Pg2Sqlite {
             .batch_cache()
             .borrow_mut()
             .keep_for(core::iter::once(&*schema).chain(initial_schema));
-        let left_to_server = crate::impls::derived_writes::reads_left_to_server(
-            &schema,
-            initial_schema,
-            &sources,
-            &context,
-        );
+        // A batch translated against a schema changes none of its objects, so
+        // it brings no construct or writer to report.
+        let left_to_server = if initial_schema.is_some() {
+            Ok(Vec::new())
+        } else {
+            crate::impls::derived_writes::reads_left_to_server(&schema, &sources, &context)
+        };
         let mut cache = context.batch_cache().borrow_mut();
         *shared = cache.take_role_independent();
         cache.forget();
