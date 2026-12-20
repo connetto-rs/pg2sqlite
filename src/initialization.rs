@@ -1,20 +1,15 @@
 //! Source-ordered initialization selected by the newly created database files.
 //!
 //! Every unit keeps its source form for the both-files initialization, and a
-//! rebound form for each fresh-file selection that needs the objects it names
-//! at their final names. A selection whose rebinding needs source history the
-//! target file does not have is unavailable on its own, and the other
-//! selections stay usable.
+//! form for each fresh-file selection that runs it differently. A selection
+//! that cannot run is unavailable on its own, and the other selections stay
+//! usable.
 
 use core::iter::FusedIterator;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
-use crate::{
-    errors::{Error, TranslationRefusal},
-    history::placement::Files,
-    script::{ConnectionError, FreshFiles},
-};
+use crate::{errors::Error, history::placement::Files, script::FreshFiles};
 
 /// A fresh-file selection that cannot preserve initialization semantics.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,13 +24,6 @@ pub enum InitializationError {
          lack every earlier object. Translate the whole history as one batch to initialize one"
     )]
     Migration,
-    /// Existing file state cannot satisfy a source-ordered initializer.
-    #[error(transparent)]
-    Unrepresentable(#[from] TranslationRefusal),
-    /// A fresh-file initializer needs source history unavailable to the target
-    /// file.
-    #[error(transparent)]
-    Unavailable(#[from] ConnectionError),
 }
 
 /// Each unit's form for one fresh-file selection, `None` where the unit runs
@@ -49,24 +37,24 @@ struct Step<S> {
     files: Files,
     /// The emitted form, run by the both-files initialization.
     base: Vec<S>,
-    /// The fresh-main form, when rebinding changed it or the unit belongs to
-    /// the existing attached file and runs only its connection objects.
-    main_rebound: Option<Vec<S>>,
-    /// The fresh-attached form, when rebinding changed it or the unit belongs
-    /// to the existing main file and runs only its connection objects.
-    attached_rebound: Option<Vec<S>>,
+    /// The fresh-main form, when the unit belongs to the existing attached
+    /// file and runs only its connection objects.
+    main_form: Option<Vec<S>>,
+    /// The fresh-attached form, when the unit belongs to the existing main
+    /// file and runs only its connection objects.
+    attached_form: Option<Vec<S>>,
 }
 
 impl<S> Step<S> {
     /// The statements `selection` runs for this unit.
     fn form(&self, selection: FreshFiles) -> &[S] {
-        let (rebound, file) = match selection {
+        let (form, file) = match selection {
             FreshFiles::Both => return &self.base,
-            FreshFiles::Main => (&self.main_rebound, Files::MAIN),
-            FreshFiles::Attached => (&self.attached_rebound, Files::ATTACHED),
+            FreshFiles::Main => (&self.main_form, Files::MAIN),
+            FreshFiles::Attached => (&self.attached_form, Files::ATTACHED),
         };
-        match rebound {
-            Some(rebound) => rebound,
+        match form {
+            Some(form) => form,
             None if self.files.contains(file) => &self.base,
             None => &[],
         }
@@ -101,8 +89,8 @@ impl<S> InitializationPlan<S> {
             (!base.is_empty()).then_some(Step {
                 files: Files::MAIN,
                 base,
-                main_rebound: None,
-                attached_rebound: None,
+                main_form: None,
+                attached_form: None,
             })
         };
         let (at, interlude) = interlude;
@@ -112,8 +100,8 @@ impl<S> InitializationPlan<S> {
                 Step {
                     files,
                     base,
-                    main_rebound: main.next().flatten(),
-                    attached_rebound: attached.next().flatten(),
+                    main_form: main.next().flatten(),
+                    attached_form: attached.next().flatten(),
                 }
             })
             .collect();
@@ -169,13 +157,13 @@ impl<S> InitializationPlan<S> {
         self.steps.into_iter().flat_map(|step| step.base)
     }
 
-    /// Every statement of every form, rebound ones included.
+    /// Every statement of every form, fresh-file ones included.
     pub(crate) fn statements_mut(&mut self) -> impl Iterator<Item = &mut S> {
         self.steps.iter_mut().flat_map(|step| {
             step.base
                 .iter_mut()
-                .chain(step.main_rebound.iter_mut().flatten())
-                .chain(step.attached_rebound.iter_mut().flatten())
+                .chain(step.main_form.iter_mut().flatten())
+                .chain(step.attached_form.iter_mut().flatten())
         })
     }
 
@@ -188,8 +176,8 @@ impl<S> InitializationPlan<S> {
                 Step {
                     files: step.files,
                     base: forms(step.base),
-                    main_rebound: step.main_rebound.map(&mut forms),
-                    attached_rebound: step.attached_rebound.map(&mut forms),
+                    main_form: step.main_form.map(&mut forms),
+                    attached_form: step.attached_form.map(&mut forms),
                 }
             })
             .collect();

@@ -56,6 +56,27 @@ fn apply(pg: &str) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
 
 const BASE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL);";
 
+/// A held view exposes added columns to writes between successive column
+/// additions.
+#[test]
+fn held_view_rebuilt_between_column_additions() {
+    let mut connection = helpers::apply_with_options(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL);
+         INSERT INTO t (id, a) VALUES (1, 'base');
+         ALTER TABLE t ADD COLUMN s TEXT;
+         UPDATE t SET s = 'added' WHERE id = 1;
+         ALTER TABLE t ADD COLUMN flag BOOLEAN;
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY accessible ON t FOR ALL USING (true) WITH CHECK (true);",
+        &Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"),
+    )
+    .expect("column additions translate and execute");
+
+    let row: (i32, String, Option<String>) =
+        docs::table.select((docs::id, docs::a, docs::s)).first(&mut connection).unwrap();
+    assert_eq!(row, (1, "base".to_owned(), Some("added".to_owned())));
+}
+
 /// The migration a real project would write: create, then add columns later.
 const MIGRATION: &str = "
     CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL);

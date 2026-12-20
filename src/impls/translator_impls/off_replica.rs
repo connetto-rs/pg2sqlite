@@ -1,12 +1,10 @@
-//! Statements whose target is a table the acting role holds no privilege on,
-//! neither in their epoch nor in a later epoch of the batch.
+//! Statements whose target is a table the acting role holds no privilege on
+//! once the batch has run.
 //!
 //! The replica holds only what the acting role reads, so such a table is left
 //! off it, and a statement writing or altering the table leaves with it: the
-//! rows it writes have nowhere to go and the role could never read them. A
-//! table the role reads only in a later epoch stays on the replica, as
-//! [`RoleTable::in_batch`] reads it, so the rows written before then are
-//! there once the role reads them. Leaving a write off holds only while the
+//! rows it writes have nowhere to go and the role could never read them.
+//! Leaving a write off holds only while the
 //! write stays inside the table. A trigger on the table may write a table the
 //! role reads, and a foreign key acting on its referencing rows writes the
 //! table holding them, so a write PostgreSQL would follow with either, or

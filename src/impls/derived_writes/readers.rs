@@ -79,7 +79,7 @@ struct Reader {
 }
 
 /// The triggers a schema leaves in place.
-type Triggers<'a> = [Cow<'a, CreateTrigger>];
+type Triggers<'a> = [&'a CreateTrigger];
 
 /// A trigger on a table the replica holds, with its function and what the
 /// function does.

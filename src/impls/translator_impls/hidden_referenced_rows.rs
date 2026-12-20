@@ -71,8 +71,8 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable, DeferrableInitial,
-        DropTrigger, ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, ReferentialAction,
-        Statement, TableConstraint, TriggerEvent, TriggerPeriod,
+        ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, ReferentialAction, Statement,
+        TableConstraint, TriggerEvent, TriggerPeriod,
     },
     dialect::SQLiteDialect,
     parser::{Parser, ParserError},
@@ -89,7 +89,7 @@ use crate::{
         object_name::{
             COLUMN_LOOKUP_CASE, append_suffix, last_ident_value_or_display,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident, resolve_key_parent,
-            resolve_translation_table, same_identifier, sqlite_table_name,
+            resolve_translation_table, sqlite_table_name,
         },
         privileges::{
             RoleTable, has_backing_table, names_table_with_backing, references_table_with_backing,
@@ -518,35 +518,6 @@ pub(crate) fn bind_declared_keys(
     Ok(changed.then_some(bound))
 }
 
-/// A table rename, from the name the schema holds to the one it takes.
-#[derive(Clone, Copy)]
-pub(crate) struct Rename<'r> {
-    from: &'r ObjectName,
-    to: &'r ObjectName,
-}
-
-impl<'r> Rename<'r> {
-    pub(crate) const fn new(from: &'r ObjectName, to: &'r ObjectName) -> Self {
-        Self { from, to }
-    }
-
-    /// `name`, renamed when it names the renamed table.
-    fn apply(self, name: &ObjectName) -> ObjectName {
-        let folded = |name: &ObjectName| last_ident_value_or_display(name).to_ascii_lowercase();
-        if folded(name) != folded(self.from) {
-            return name.clone();
-        }
-        let mut parts = name.0.clone();
-        parts.pop();
-        parts.extend(self.to.0.last().cloned());
-        ObjectName(parts)
-    }
-}
-
-fn renamed(name: &ObjectName, rename: Option<Rename<'_>>) -> ObjectName {
-    rename.map_or_else(|| name.clone(), |rename| rename.apply(name))
-}
-
 /// A foreign key as a schema holds it.
 struct Key<'s> {
     /// The table declaring the key.
@@ -628,15 +599,6 @@ impl<'s> Key<'s> {
         Ok(table.map(|table| Self::of(table, schema, options)).transpose()?.unwrap_or_default())
     }
 
-    /// Every key `schema` holds.
-    fn all(schema: &'s ParserDB, options: &TranslationContext<'_>) -> Result<Vec<Self>, Error> {
-        let mut keys = Vec::new();
-        for table in schema.tables() {
-            keys.extend(Self::of(table, schema, options)?);
-        }
-        Ok(keys)
-    }
-
     /// The name PostgreSQL gives the key.
     fn name(&self) -> &str {
         &self.kept.name
@@ -710,33 +672,12 @@ impl<'s> Key<'s> {
             .collect()
     }
 
-    /// The names the key's triggers and refusal carry after `rename`.
-    fn names(&self, rename: Option<Rename<'_>>) -> Names {
-        let child = last_ident_value_or_display(&renamed(&self.table.name, rename));
-        let parent = last_ident_value_or_display(&renamed(&self.constraint.foreign_table, rename));
+    /// The names the key's triggers and refusal carry.
+    fn names(&self) -> Names {
+        let child = last_ident_value_or_display(&self.table.name);
+        let parent = last_ident_value_or_display(&self.constraint.foreign_table);
         let base = format!("{child}_{}{MARKER}", self.name());
         Names { child, parent, base }
-    }
-
-    /// The statements dropping what keeps the key's referenced side.
-    fn drops(&self) -> Vec<Statement> {
-        let names = self.names(None);
-        let mut drops = Vec::new();
-        for (event, action) in self.actions() {
-            if !self.queues(action) {
-                drops.push(Statement::DropTrigger(DropTrigger {
-                    if_exists: true,
-                    trigger_name: plain_name(&names.trigger(event)),
-                    table_name: None,
-                    option: None,
-                }));
-            }
-        }
-        let events = self.queued_events();
-        if !events.is_empty() {
-            drops.extend(names.deferred_check(events).drop_statements(true));
-        }
-        drops
     }
 
     /// Whether the replica keeps no half of the key, since it references a
@@ -796,47 +737,10 @@ impl<'s> Key<'s> {
         }
         Ok(ordered)
     }
-
-    /// Whether the replica keeps the key's referenced side as triggers, as it
-    /// does for a key into rows a policy may hide, one whose actions write
-    /// rows past the referencing table's guards, and one whose check or
-    /// action runs in PostgreSQL's order.
-    fn keeps_triggers(
-        &self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
-    ) -> Result<bool, Error> {
-        if self.references_withheld(schema, options)? {
-            return Ok(false);
-        }
-        if hidden_rows(self.constraint, schema, options)?.is_some() {
-            return Ok(true);
-        }
-        let runs = match resolve_translation_table(schema, &self.table.name)? {
-            Some(child) => runs_actions(child, self.constraint, schema, options)?,
-            None => false,
-        };
-        Ok(runs || self.ordered(schema, options)?.contains(&true))
-    }
-
-    /// Whether the replica could keep the key's referenced side as triggers,
-    /// whatever the referencing table's guards and triggers, which the
-    /// batch's trigger catalog no longer holds once the batch drops the
-    /// table.
-    fn could_keep_triggers(
-        &self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
-    ) -> Result<bool, Error> {
-        Ok(hidden_rows(self.constraint, schema, options)?.is_some()
-            || (writes_referencing_rows(self.constraint)
-                && runs_as_triggers(&self.table.name, self.constraint, schema, options)?)
-            || self.ordered(schema, options)?.contains(&true))
-    }
 }
 
-/// Where each foreign key a schema holds sits among the keys [`Key::all`]
-/// gives, worked out once for the schema.
+/// Where each foreign key a schema holds sits among the keys of its tables in
+/// schema order, worked out once for the schema.
 pub(crate) struct KeyIndex {
     /// Each key, by the position of its table among the schema's tables and
     /// its position among the table's keys.
@@ -877,7 +781,7 @@ impl KeyIndex {
         for (table_position, table) in schema.tables().enumerate() {
             for (key_position, key) in Key::of(table, schema, options)?.into_iter().enumerate() {
                 let position = index.keys.len();
-                let names = key.names(None);
+                let names = key.names();
                 for event in [Event::Delete, Event::Update] {
                     index
                         .triggers
@@ -954,7 +858,7 @@ impl<'s> Graph<'_, 's> {
         self.index.key(self.schema, position)
     }
 
-    /// The keys referencing `table`, in the order [`Key::all`] gives them,
+    /// The keys referencing `table`, in the schema order of their tables,
     /// each by its position and with its referenced columns.
     fn referencing(&self, table: &CreateTable) -> &[(usize, Rc<[String]>)] {
         self.referencing.get(&address(table)).map_or(&[], Vec::as_slice)
@@ -1045,23 +949,22 @@ pub(crate) fn declared(
     let skipped = added.map_or(0, |added| keys.len().saturating_sub(added));
     let mut statements = Vec::new();
     for key in &keys[skipped..] {
-        statements.extend(referenced_side(key, written, schema, options, None, emit)?);
+        statements.extend(referenced_side(key, written, schema, options, emit)?);
     }
     statements.extend(body_statement_keys::declared(table, added, schema, options)?);
     Ok(statements)
 }
 
 /// The statements keeping the referenced side of `key`, its columns read from
-/// `written` and its rows hidden or not as `schema` holds them, under the
-/// names `rename` gives its tables, every action for a key into rows a policy
-/// may hide, the actions writing rows [`runs_actions`] runs as triggers and
-/// what runs in PostgreSQL's order for any other.
+/// `written` and its rows hidden or not as `schema` holds them, every action
+/// for a key into rows a policy may hide, the actions writing rows
+/// [`runs_actions`] runs as triggers and what runs in PostgreSQL's order for
+/// any other.
 fn referenced_side(
     key: &Key<'_>,
     written: &ParserDB,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
-    rename: Option<Rename<'_>>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let hidden = hidden_rows(key.constraint, schema, options)?;
@@ -1079,7 +982,7 @@ fn referenced_side(
     if (!hides && !runs && !ordered.contains(&true)) || key.references_withheld(schema, options)? {
         return Ok(Vec::new());
     }
-    let names = key.names(rename);
+    let names = key.names();
     if let Some((_, policies)) = hidden {
         emit(TranslationWarning::HiddenReferencedRows {
             name: key.name().to_owned(),
@@ -1090,7 +993,7 @@ fn referenced_side(
     }
     refuse_cycle(key, hides, past_guards, schema, options)?;
     let parent_backed = hides || references_table_with_backing(schema, key.constraint, options)?;
-    let parts = Parts::of(key, written, written, parent_backed, options, rename)?;
+    let parts = Parts::of(key, written, written, parent_backed, options)?;
     let derived = options.get_server_derived_write_function();
     let mut statements = Vec::new();
     let mut queued = Vec::new();
@@ -1387,105 +1290,9 @@ pub(crate) fn deferred_checks(
         {
             continue;
         }
-        checks.push(key.names(None).deferred_check(events));
+        checks.push(key.names().deferred_check(events));
     }
     Ok(checks)
-}
-
-/// The statements dropping what keeps the referenced side of the keys of
-/// `table`, as `written` holds it, every key's or, given `columns`, those of
-/// the keys reading one of them, which PostgreSQL drops with the column.
-/// Without `columns` the batch drops the table, whose triggers the batch's
-/// trigger catalog no longer holds.
-///
-/// # Errors
-///
-/// Fails as [`hidden_rows`] does.
-pub(crate) fn dropped(
-    table: &ObjectName,
-    columns: Option<&[Ident]>,
-    written: &ParserDB,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Vec<Statement>, Error> {
-    let mut drops = Vec::new();
-    for key in Key::of_named(table, written, options)? {
-        let reads_dropped = |dropped: &[Ident]| {
-            key.constraint
-                .columns
-                .iter()
-                .any(|column| dropped.iter().any(|gone| same_identifier(column, gone)))
-        };
-        if !columns.is_none_or(reads_dropped) {
-            continue;
-        }
-        let triggers = match columns {
-            Some(_) => key.keeps_triggers(schema, options)?,
-            None => key.could_keep_triggers(schema, options)?,
-        };
-        if triggers {
-            drops.extend(key.drops());
-        }
-    }
-    drops.extend(body_statement_keys::dropped(table, columns, written, options)?);
-    Ok(drops)
-}
-
-/// The statements moving the referenced sides of the keys the table `rename`
-/// names declares, as the drops to run before the rename and the triggers to
-/// create after it.
-///
-/// A key into the table needs no move. A policy hiding its rows puts the table
-/// under row security, whose rename is refused, and the triggers of any other
-/// key sit on the table, which SQLite renames with them, and name only the
-/// table writing the action.
-///
-/// # Errors
-///
-/// Fails as [`declared`] does.
-pub(crate) fn moved(
-    rename: Rename<'_>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<(Vec<Statement>, Vec<Statement>), Error> {
-    let written = options.written_schema().unwrap_or(schema);
-    let (mut drops, mut creates) = (Vec::new(), Vec::new());
-    for key in Key::of_named(rename.from, written, options)? {
-        if !key.keeps_triggers(schema, options)? {
-            continue;
-        }
-        drops.extend(key.drops());
-        creates.extend(referenced_side(&key, written, schema, options, Some(rename), &mut |_| {})?);
-    }
-    let (capture_drops, capture_creates) = body_statement_keys::moved(rename, schema, options)?;
-    drops.extend(capture_drops);
-    creates.extend(capture_creates);
-    Ok((drops, creates))
-}
-
-/// The triggers keeping referenced sides that `schema` holds, those on the
-/// SQLite table `owner` names when given.
-///
-/// # Errors
-///
-/// Fails as [`declared`] does.
-pub(crate) fn triggers_on(
-    owner: Option<&str>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Vec<Statement>, Error> {
-    let mut triggers = Vec::new();
-    for key in Key::all(schema, options)? {
-        for statement in referenced_side(&key, schema, schema, options, None, &mut |_| {})? {
-            let Statement::CreateTrigger(trigger) = &statement else { continue };
-            let table = last_ident_value_or_display(&trigger.table_name).to_ascii_lowercase();
-            if owner.is_none_or(|owner| owner == table) {
-                triggers.push(statement);
-            }
-        }
-    }
-    triggers.extend(body_statement_keys::triggers_on(owner, schema, options)?);
-    Ok(triggers)
 }
 
 /// The tables and columns a referenced-side trigger reads, quoted for SQLite.
@@ -1523,16 +1330,14 @@ impl Parts {
         replica: &ParserDB,
         parent_backed: bool,
         options: &TranslationContext<'_>,
-        rename: Option<Rename<'_>>,
     ) -> Result<Self, Error> {
         let table = &key.table.name;
-        let mut referencing =
-            renamed(&normalize_schema_qualified_object_name_for_sqlite(written, table)?, rename);
+        let mut referencing = normalize_schema_qualified_object_name_for_sqlite(written, table)?;
         if names_table_with_backing(replica, table, options)? {
             referencing = append_suffix(&referencing, options.get_rls_table_suffix());
         }
         let parent = key.held.referenced_table(written)?;
-        let mut referenced_name = renamed(&sqlite_table_name(replica, parent)?, rename);
+        let mut referenced_name = sqlite_table_name(replica, parent)?;
         if parent_backed {
             referenced_name = append_suffix(&referenced_name, options.get_rls_table_suffix());
         }

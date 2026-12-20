@@ -26,8 +26,7 @@ use core::ops::ControlFlow;
 
 use sql_traits::{structs::ParserDB, traits::TableLike, utils::walk::walk_expressions_mut};
 use sqlparser::ast::{
-    BinaryOperator, CreateTable, DropTrigger, Expr, Ident, ObjectName, Statement, TriggerEvent,
-    TriggerPeriod,
+    BinaryOperator, CreateTable, Expr, Ident, ObjectName, Statement, TriggerEvent, TriggerPeriod,
 };
 
 #[cfg(not(feature = "std"))]
@@ -36,10 +35,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        object_name::{
-            last_ident_value_or_display, quoted_ident, resolve_declared_table,
-            resolve_translation_table,
-        },
+        object_name::{last_ident_value_or_display, quoted_ident, resolve_declared_table},
         query_builder::{from_relation, plain_table_factor, single_expr_query},
         translator_impls::{
             clock_check::split_clock_checks,
@@ -93,14 +89,6 @@ pub(crate) struct TriggerConstraint {
     pub(crate) judged: Judged,
 }
 
-impl TriggerConstraint {
-    /// The verbs naming the triggers the constraint gets, with their events
-    /// and the conditions besides the broken row they fire under.
-    fn triggers(&self) -> impl Iterator<Item = (&'static str, TriggerEvent, Option<&Expr>)> {
-        triggers(&self.insert, &self.update)
-    }
-}
-
 /// The verbs naming the triggers a constraint enforced on `insert` and on
 /// `update` gets, with their events and the conditions besides the broken row
 /// they fire under.
@@ -135,7 +123,7 @@ pub(crate) struct TriggerConstraints {
 /// triggers or leaves to the server, answering the definition the table is
 /// created from and those constraints.
 ///
-/// `schema`, the epoch's, holds the functions of the triggers on the table,
+/// `schema`, the batch's, holds the functions of the triggers on the table,
 /// and `written`, the schema the statement was written against, the table's
 /// checks with the names PostgreSQL gives them. `options` is the table's
 /// scope, which every check reads its columns from.
@@ -193,55 +181,6 @@ fn then<'t>(
             Ok((Cow::Owned(split_table), constraints))
         }
     }
-}
-
-/// Drops of the triggers enforcing the constraints of `table` that read one of
-/// `columns`, which PostgreSQL drops along with the column.
-///
-/// `written` is the schema before the drop, still holding the constraints.
-///
-/// # Errors
-///
-/// Fails as [`split`] does.
-pub(crate) fn dropped_triggers(
-    table: &ObjectName,
-    columns: &[Ident],
-    written: &ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Vec<Statement>, Error> {
-    let Some(stored) = resolve_translation_table(written, table)? else {
-        return Ok(Vec::new());
-    };
-    let scope = crate::options::table_column_scope(Some(stored), written);
-    let scoped = scope.as_ref().map(|scope| options.with_scope(scope));
-    // Their warnings reached the caller when the table was created.
-    let (_, enforced) =
-        split(stored, (written, written), scoped.as_ref().unwrap_or(options), &mut |_| {})?;
-    let TriggerConstraints { relation, constraints, .. } = enforced;
-    let dropped = |constraint: &TriggerConstraint| {
-        constraint
-            .reads
-            .iter()
-            .any(|read| columns.iter().any(|column| column.value.eq_ignore_ascii_case(&read.value)))
-    };
-    Ok(constraints
-        .iter()
-        .filter(|constraint| dropped(constraint))
-        .flat_map(|constraint| {
-            constraint.triggers().map(|(verb, ..)| {
-                Statement::DropTrigger(DropTrigger {
-                    if_exists: false,
-                    trigger_name: ObjectName::from(vec![quoted_ident(&trigger_name(
-                        &relation,
-                        &constraint.name,
-                        verb,
-                    ))]),
-                    table_name: None,
-                    option: None,
-                })
-            })
-        })
-        .collect())
 }
 
 /// The name of the trigger enforcing `constraint` of `relation` on `verb`.

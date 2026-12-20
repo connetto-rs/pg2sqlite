@@ -17,11 +17,10 @@ use sql_traits::{
     structs::ParserDB,
 };
 use sqlparser::ast::{
-    AlterType, AlterTypeOperation, BinaryOperator, CaseWhen, DataType, Expr, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, ObjectName, OrderBy,
-    OrderByKind, Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
-    UserDefinedTypeRepresentation, Value, ValueWithSpan, WildcardAdditionalOptions,
-    helpers::attached_token::AttachedToken,
+    BinaryOperator, CaseWhen, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, InTarget, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr,
+    TableAlias, TableFactor, UserDefinedTypeRepresentation, Value, ValueWithSpan,
+    WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -766,43 +765,4 @@ pub(crate) fn drop_type(
         }
     }
     Ok(true)
-}
-
-/// Refuses an `ALTER TYPE ... ADD VALUE` in `statements` whose type the
-/// schema the statements' epoch began from, which `started` snapshots,
-/// already declares.
-///
-/// # Errors
-///
-/// Returns the refusal, since every statement translated before the epoch
-/// checks and keys the labels the type had then.
-pub(crate) fn reject_late_added_values(
-    statements: &[Statement],
-    started: impl FnOnce() -> ParserDB,
-) -> Result<(), Error> {
-    let mut added = statements.iter().filter_map(|statement| {
-        match statement {
-            Statement::AlterType(AlterType {
-                name,
-                operation: AlterTypeOperation::AddValue(_),
-            }) => Some((statement, name)),
-            _ => None,
-        }
-    });
-    let Some(first) = added.next() else {
-        return Ok(());
-    };
-    let started = started();
-    for (statement, name) in core::iter::once(first).chain(added) {
-        if is_enum(&DataType::Custom(name.clone(), Vec::new()), &started) {
-            return Err(Error::forward_refusal(format!(
-                "{statement} cannot be translated: {name} was declared before the last DROP \
-                 TABLE, DROP VIEW or rename, or in the starting schema, so the columns already \
-                 translated check its earlier labels, and SQLite changes a CHECK only by \
-                 rebuilding the table. Declare the label in CREATE TYPE, or add it before that \
-                 statement."
-            )));
-        }
-    }
-    Ok(())
 }

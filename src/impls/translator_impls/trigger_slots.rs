@@ -20,7 +20,7 @@
 //! | Other plain table, `GRANT`, `REVOKE` | Keep | Keep |
 //! | Reshape or trigger rebuild of this slot | Rebuild | Cancel pending and rebuild |
 //! | Other source, even if skipped | Process | Flush first |
-//! | End of epoch or batch | Finish | Flush first |
+//! | End of batch | Finish | Flush first |
 //! | Translation error | Discard batch | Discard batch |
 //!
 //! A flush replaces the installed names, twins and attachments at the last
@@ -39,10 +39,9 @@ use sql_traits::{
     utils::{identifier_resolution::is_temporary_schema, walk::walk_relations},
 };
 use sqlparser::ast::{
-    AlterTableOperation, BeginEndStatements, BinaryOperator, ConditionalStatements, CreateTable,
-    CreateTrigger, DropTrigger, Expr, Ident, ObjectName, ObjectNamePart, ObjectType,
-    RenameTableNameKind, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject,
-    TriggerObjectKind, TriggerPeriod, UnaryOperator,
+    BeginEndStatements, BinaryOperator, ConditionalStatements, CreateTable, CreateTrigger,
+    DropTrigger, Expr, Ident, ObjectName, ObjectNamePart, SelectItem, SetExpr, Statement,
+    TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator,
 };
 
 #[cfg(not(feature = "std"))]
@@ -180,19 +179,6 @@ pub(crate) fn owned_name(
     Ok(ObjectName(qualifier.into_iter().chain(name.0.last().cloned()).collect()))
 }
 
-/// The table `statement` renames, and the name it takes.
-pub(crate) fn renamed_table(statement: &Statement) -> Option<(&ObjectName, &ObjectName)> {
-    let Statement::AlterTable(alter) = statement else { return None };
-    alter.operations.iter().find_map(|operation| {
-        match operation {
-            AlterTableOperation::RenameTable {
-                table_name: RenameTableNameKind::As(to) | RenameTableNameKind::To(to),
-            } => Some((&alter.name, to)),
-            _ => None,
-        }
-    })
-}
-
 /// The folded table and trigger name identifying `trigger`, since PostgreSQL
 /// scopes a trigger name to its table.
 pub(crate) fn trigger_key(trigger: &CreateTrigger) -> (TableKey, String) {
@@ -271,46 +257,13 @@ impl Roster {
             None => self.triggers.keys().find(|(_, candidate)| *candidate == name).cloned(),
         }
     }
-
-    /// Follows the tables `statement` drops or renames, which take their
-    /// triggers with them.
-    fn follow_tables(&mut self, statement: &Statement) -> Option<(TableKey, TableKey)> {
-        match statement {
-            Statement::Drop { object_type: ObjectType::Table, names, .. } => {
-                let dropped: BTreeSet<TableKey> = names.iter().map(table_key).collect();
-                self.triggers.retain(|(table, _), _| !dropped.contains(table));
-                None
-            }
-            _ => renamed_table(statement).map(|(from, to)| self.rename_table(from, to)),
-        }
-    }
-
-    /// Moves the triggers of `from` to `to`, answering both folded names.
-    fn rename_table(&mut self, from: &ObjectName, to: &ObjectName) -> (TableKey, TableKey) {
-        let to = renamed_owner(from, to);
-        let (from_key, to_key) = (table_key(from), table_key(&to));
-        self.triggers = core::mem::take(&mut self.triggers)
-            .into_iter()
-            .map(|((table, name), mut trigger)| {
-                if table == from_key {
-                    trigger.table_name = to.clone();
-                    ((to_key.clone(), name), trigger)
-                } else {
-                    ((table, name), trigger)
-                }
-            })
-            .collect();
-        (from_key, to_key)
-    }
 }
 
 /// The triggers that share a slot with another row trigger at some statement
-/// of the batch, by folded table and trigger name, counting the triggers
-/// `initial` already holds. A trigger `kept` refuses never reaches SQLite and
-/// joins no slot, and one `maintains` accepts assigns `NEW`, so that it
-/// frames its table's `AFTER UPDATE` triggers.
-pub(crate) fn shared_slot_triggers<'a>(
-    initial: impl IntoIterator<Item = &'a CreateTrigger>,
+/// of the batch, by folded table and trigger name. A trigger `kept` refuses
+/// never reaches SQLite and joins no slot, and one `maintains` accepts assigns
+/// `NEW`, so that it frames its table's `AFTER UPDATE` triggers.
+pub(crate) fn shared_slot_triggers(
     statements: &[Statement],
     kept: impl Fn(&CreateTrigger) -> bool,
     maintains: impl Fn(&CreateTrigger) -> bool,
@@ -319,43 +272,7 @@ pub(crate) fn shared_slot_triggers<'a>(
     let mut constraints = Roster::default();
     let mut maintainers = BTreeSet::new();
     let mut shared = BTreeSet::new();
-    let initial: Vec<&CreateTrigger> = initial
-        .into_iter()
-        .filter(|t| (is_slotted(t) || is_constraint_row(t)) && kept(t))
-        .collect();
-    for trigger in &initial {
-        let into = if is_slotted(trigger) { &mut roster } else { &mut constraints };
-        into.triggers.insert(trigger_key(trigger), (*trigger).clone());
-        if maintains(trigger) {
-            maintainers.insert(trigger_key(trigger));
-        }
-    }
-    for trigger in initial {
-        roster.mark_shared(trigger, &mut shared);
-        mark_framed(
-            &roster,
-            &constraints,
-            &maintainers,
-            &table_key(&trigger.table_name),
-            &mut shared,
-        );
-    }
     for statement in statements {
-        // Statements before a rename still look triggers up under the old
-        // table.
-        constraints.follow_tables(statement);
-        if let Some((from, to)) = roster.follow_tables(statement) {
-            maintainers = core::mem::take(&mut maintainers)
-                .into_iter()
-                .map(|(table, name)| (if table == from { to.clone() } else { table }, name))
-                .collect();
-            let renamed: Vec<_> = shared
-                .iter()
-                .filter(|(table, _)| *table == from)
-                .map(|(_, name)| (to.clone(), name.clone()))
-                .collect();
-            shared.extend(renamed);
-        }
         match statement {
             Statement::CreateTrigger(trigger) => {
                 let key = trigger_key(trigger);
@@ -757,37 +674,6 @@ impl TriggerSlots {
         Ok(slots)
     }
 
-    /// Adds the key triggers the translation of `initial` emitted, under
-    /// `context` as it stood for that translation, naming the slots they join.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a key's referenced side does not translate.
-    pub(crate) fn seed_keys(
-        &mut self,
-        initial: &ParserDB,
-        context: &TranslationContext<'_>,
-    ) -> Result<(), Error> {
-        let mut slots = BTreeSet::new();
-        for statement in super::hidden_referenced_rows::triggers_on(None, initial, context)? {
-            let Statement::CreateTrigger(part) = statement else { continue };
-            if let Some(slot) = self.record_key(part, initial, context)? {
-                slots.insert(slot);
-            }
-        }
-        let delivery = delivery_guard(context);
-        for slot in slots {
-            self.frames.remove(&slot);
-            self.name_slot(slot.clone(), initial)?;
-            if let Some(delivery) = &delivery
-                && let Some(twin) = self.delivered_twin(&slot, delivery, initial)?
-            {
-                self.delivered.insert(slot, twin.name);
-            }
-        }
-        Ok(())
-    }
-
     /// Records the SQLite names `slot` is emitted under, with the twins of a
     /// framed one.
     fn name_slot(&mut self, slot: SlotKey, schema: &ParserDB) -> Result<(), Error> {
@@ -830,24 +716,6 @@ impl TriggerSlots {
         };
         self.names.insert(slot, name);
         Ok(())
-    }
-
-    /// Records `part`, a key trigger, in the slot of its referenced table its
-    /// key gives it in `schema`, answering that slot, `None` when `schema`
-    /// holds no key for it.
-    fn record_key(
-        &mut self,
-        part: CreateTrigger,
-        schema: &ParserDB,
-        context: &TranslationContext<'_>,
-    ) -> Result<Option<SlotKey>, Error> {
-        let Some((parent, update, sort)) = key_member(&part.name, schema, context)? else {
-            return Ok(None);
-        };
-        let event = if update { Event::Update } else { Event::Delete };
-        let slot = SlotKey { table: table_key(&parent), timing: Timing::After, event };
-        self.keys.insert(folded(&part.name), KeyPart { slot: slot.clone(), sort, part });
-        Ok(Some(slot))
     }
 
     /// The key triggers of `slot`, in the order PostgreSQL runs their keys.
@@ -898,21 +766,6 @@ impl TriggerSlots {
         let mut twin = merge(slot, Vec::new(), parts, schema)?;
         twin.name = append_suffix(&twin.name, "_delivered");
         Ok(Some(twin))
-    }
-
-    /// Whether the key trigger folded as `name` runs inside a merged trigger
-    /// rather than under its own name.
-    pub(crate) fn merges_key(&self, name: &str) -> bool {
-        self.keys.get(name).is_some_and(|key| self.is_merged(&key.slot))
-    }
-
-    /// The SQLite names of the merged triggers running a key trigger.
-    pub(crate) fn keyed_names(&self) -> impl Iterator<Item = &ObjectName> + '_ {
-        let slots: BTreeSet<&SlotKey> =
-            self.keys.values().map(|key| &key.slot).filter(|slot| self.is_merged(slot)).collect();
-        slots
-            .into_iter()
-            .flat_map(|slot| self.names.get(slot).into_iter().chain(self.delivered.get(slot)))
     }
 
     /// Whether `trigger` is one of the plain row triggers these slots hold.
@@ -1007,55 +860,7 @@ impl TriggerSlots {
         schema: &ParserDB,
         context: &TranslationContext<'_>,
     ) -> Result<bool, Error> {
-        for roster in [&mut self.roster, &mut self.assigning, &mut self.constraints] {
-            for trigger in roster.triggers.values_mut() {
-                super::function_moves::carry(trigger, source);
-            }
-        }
-        self.assigning.follow_tables(source);
-        self.constraints.follow_tables(source);
-        let mut renamed = BTreeSet::new();
-        if let Some((from, to)) = self.roster.follow_tables(source) {
-            let renamed_slot = |slot: SlotKey| {
-                if slot.table == from { SlotKey { table: to.clone(), ..slot } } else { slot }
-            };
-            self.frames = core::mem::take(&mut self.frames)
-                .into_iter()
-                .map(|(slot, twins)| (renamed_slot(slot), twins))
-                .collect();
-            self.delivered = core::mem::take(&mut self.delivered)
-                .into_iter()
-                .map(|(slot, twin)| (renamed_slot(slot), twin))
-                .collect();
-            let renamed_to = renamed_table(source).map(|(_, new)| new);
-            for key in self.keys.values_mut().filter(|key| key.slot.table == from) {
-                key.slot.table.clone_from(&to);
-                if let Some(new) = renamed_to {
-                    key.part.table_name = renamed_owner(&key.part.table_name, new);
-                }
-            }
-            for (slot, name) in core::mem::take(&mut self.names) {
-                let slot = renamed_slot(slot);
-                if slot.table == to && self.is_merged(&slot) {
-                    renamed.insert(slot.clone());
-                }
-                self.names.insert(slot, name);
-            }
-        }
-        if let Statement::Drop { object_type: ObjectType::Table, names, .. } = source {
-            let dropped: BTreeSet<TableKey> = names.iter().map(table_key).collect();
-            self.names.retain(|slot, _| !dropped.contains(&slot.table));
-            self.frames.retain(|slot, _| !dropped.contains(&slot.table));
-            self.delivered.retain(|slot, _| !dropped.contains(&slot.table));
-            self.keys.retain(|_, key| !dropped.contains(&key.slot.table));
-        }
         let keyed = self.follow_keys(emitted, schema, context)?;
-        // A merged trigger's name carries its table's.
-        if !renamed.is_empty() {
-            renamed.extend(keyed);
-            emitted.extend(self.rebuild(renamed, None, &mut Vec::new(), schema, context)?);
-            return Ok(true);
-        }
         let rebuilt = self.apply_triggers(source, emitted, schema, context)?;
         if keyed.is_empty() {
             return Ok(rebuilt);

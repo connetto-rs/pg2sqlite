@@ -144,10 +144,8 @@ impl RoleTable {
         Ok(held)
     }
 
-    /// What `role` holds on `table` of `schema`, an epoch's schema of the
-    /// batch `options` translates. A table `role` reads only in a later epoch
-    /// holds every column read and none written until then, the shape of a
-    /// read-only table, so the rows its owner writes stay on the replica.
+    /// What `role` holds on `table` of `schema`, the schema of the batch
+    /// `options` translates.
     ///
     /// # Errors
     ///
@@ -159,19 +157,7 @@ impl RoleTable {
         options: &TranslationContext<'_>,
     ) -> Result<Rc<Self>, Error> {
         let Some(role) = role else { return Ok(Rc::new(Self::of(table, None, schema)?)) };
-        let held = Self::kept(table, role, schema, options)?;
-        if held.reads_any() || !options.is_pending_table(schema, &table.name) {
-            return Ok(held);
-        }
-        let mut held = Rc::unwrap_or_clone(held);
-        for column in &mut held.columns {
-            column.select = true;
-            column.insert = false;
-            column.update = false;
-        }
-        held.delete = false;
-        held.truncate = false;
-        Ok(Rc::new(held))
+        Self::kept(table, role, schema, options)
     }
 
     /// What the acting role `options` names holds on `table`, as

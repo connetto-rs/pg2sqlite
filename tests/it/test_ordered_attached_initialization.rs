@@ -250,6 +250,40 @@ fn a_second_main_file_initializes_a_script_that_creates_a_role() {
     assert_eq!((notes, papers), (vec![7], vec![1]));
 }
 
+/// A dropped attached index permits duplicate values when initializing a fresh
+/// main file.
+#[test]
+fn a_dropped_attached_index_stays_absent_when_main_is_recreated() {
+    let script = translated(
+        "CREATE TABLE papers(id INT PRIMARY KEY, body TEXT NOT NULL);
+         CREATE UNIQUE INDEX unique_body ON papers(body);
+         DROP INDEX unique_body;
+         INSERT INTO papers VALUES(1, 'same'), (2, 'same');",
+    );
+    let files = tempfile::TempDir::new().expect("files");
+    {
+        let mut first = initialized(&files, &script, FreshFiles::Both);
+        assert_eq!(
+            schema::papers::table.count().get_result::<i64>(&mut first).expect("initial rows"),
+            2
+        );
+    }
+    let mut second = second_connection(&files);
+    run(&mut second, script.initialize(FreshFiles::Main).expect("main-only initialization"));
+    diesel::insert_into(schema::papers::table)
+        .values((schema::papers::id.eq(3), schema::papers::body.eq("same")))
+        .execute(&mut second)
+        .expect("duplicate body remains admissible");
+    assert_eq!(
+        schema::papers::table
+            .order(schema::papers::id)
+            .select(schema::papers::id)
+            .load::<i32>(&mut second)
+            .expect("shared rows"),
+        [1, 2, 3]
+    );
+}
+
 #[test]
 fn added_column_foreign_keys_cannot_cross_the_attached_boundary() {
     let sql = "CREATE TABLE parents(id INT PRIMARY KEY);
