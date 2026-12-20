@@ -1,0 +1,387 @@
+//! Translating a batch over the catalog of the PostgreSQL server it runs on.
+
+use core::fmt;
+
+use diesel::{
+    ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection, QueryDsl, RunQueryDsl,
+    connection::SimpleConnection, define_sql_function, sql_types::Text,
+};
+use pg_diesel::{
+    PgDieselDatabase,
+    database::{PgDatabaseBuildError, PgDieselDatabaseBuilder},
+    v18::schema::pg_catalog::{pg_class::pg_class, pg_index::pg_index},
+};
+use sql_traits::structs::Deployment;
+use sqlparser::ast::{Ident, Statement, Value};
+
+use crate::{
+    catalog::Ingestion,
+    errors::Error,
+    manifest::TranslationManifest,
+    options::Pg2SqliteOptions,
+    pg2sqlite::{Pg2Sqlite, SourceStatement},
+    script::Script,
+    sqlstate::SqlState,
+    warnings::TranslationReport,
+};
+
+/// A PostgreSQL database a batch runs on, and the schemas its catalog is
+/// read from.
+///
+/// The batch's statements run on the database and stay there, so the caller
+/// creates a database of its own for each translation and drops it
+/// afterwards. The session keeps the role, time zone and settings the
+/// translation leaves it in.
+pub struct Server<'c> {
+    connection: &'c mut PgConnection,
+    schemas: Vec<String>,
+}
+
+impl fmt::Debug for Server<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Server").field("schemas", &self.schemas).finish_non_exhaustive()
+    }
+}
+
+impl<'c> Server<'c> {
+    /// The database `connection` is connected to, its catalog read from
+    /// `schemas`.
+    pub fn new<I, S>(connection: &'c mut PgConnection, schemas: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self { connection, schemas: schemas.into_iter().map(Into::into).collect() }
+    }
+}
+
+impl Pg2Sqlite {
+    /// The translations of this batch over the catalog of `server`, which
+    /// each run the batch on it.
+    ///
+    /// Each statement runs as its source text, under autocommit, after the
+    /// refusals the local translation makes. The session first takes the
+    /// schema owner role and the deployment's default time zone when the
+    /// options name them. The catalog is read again before each statement
+    /// whose translation reads it once a statement has run since the last
+    /// read, in a `REPEATABLE READ READ ONLY` transaction of its own, or
+    /// inside the batch's transaction block while one is open.
+    #[must_use]
+    pub fn on_server<'s, 'c>(&self, server: &'s mut Server<'c>) -> OnServer<'_, 's, 'c> {
+        OnServer { batch: self, server }
+    }
+}
+
+/// A batch to translate over the catalog of the server it runs on, which
+/// [`Pg2Sqlite::on_server`] answers. Each method runs the batch on the
+/// server once.
+#[derive(Debug)]
+pub struct OnServer<'t, 's, 'c> {
+    batch: &'t Pg2Sqlite,
+    server: &'s mut Server<'c>,
+}
+
+impl OnServer<'_, '_, '_> {
+    /// What [`Pg2Sqlite::translate`] answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server refuses a statement, if reading its
+    /// catalog fails, or if translation fails.
+    pub fn translate(self, options: &Pg2SqliteOptions) -> Result<Script, Error> {
+        let Self { batch, server } = self;
+        batch.translate_over(options, None, |options| ServerIngestor::open(server, options))
+    }
+
+    /// What [`Pg2Sqlite::translate_with_report`] answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server refuses a statement, if reading its
+    /// catalog fails, or if translation fails.
+    pub fn translate_with_report(
+        self,
+        options: &Pg2SqliteOptions,
+    ) -> Result<TranslationReport, Error> {
+        let Self { batch, server } = self;
+        batch.translate_with_report_over(options, None, |options| {
+            ServerIngestor::open(server, options)
+        })
+    }
+
+    /// What [`Pg2Sqlite::translate_with_manifest`] answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server refuses a statement, if reading its
+    /// catalog fails, or if translation fails.
+    pub fn translate_with_manifest(
+        self,
+        options: &Pg2SqliteOptions,
+    ) -> Result<(TranslationReport, TranslationManifest), Error> {
+        let Self { batch, server } = self;
+        batch.translate_with_manifest_over(options, |options| ServerIngestor::open(server, options))
+    }
+
+    /// What [`Pg2Sqlite::translate_with_manifest_as`] answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server refuses a statement, if reading its
+    /// catalog fails, or the first error translating as each role in turn
+    /// meets.
+    pub fn translate_with_manifest_as<'r>(
+        self,
+        options: &Pg2SqliteOptions,
+        roles: impl IntoIterator<Item = &'r str>,
+    ) -> Result<Vec<(TranslationReport, TranslationManifest)>, Error> {
+        let Self { batch, server } = self;
+        batch.translate_with_manifest_as_over(options, roles, |options| {
+            ServerIngestor::open(server, options)
+        })
+    }
+
+    /// What [`Pg2Sqlite::translate_to_sql`] answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server refuses a statement, if reading its
+    /// catalog fails, or if translation fails.
+    pub fn translate_to_sql(self, options: &Pg2SqliteOptions) -> Result<Script<String>, Error> {
+        crate::impls::stack_headroom::on_deep_stack(|| {
+            Ok(self.translate(options)?.map(|statement| statement.to_string()))
+        })
+    }
+
+    /// What [`Pg2Sqlite::translation_manifest`] answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server refuses a statement, if reading its
+    /// catalog fails, or if translation fails.
+    pub fn translation_manifest(
+        self,
+        options: &Pg2SqliteOptions,
+    ) -> Result<TranslationManifest, Error> {
+        let Self { batch, server } = self;
+        crate::impls::stack_headroom::on_deep_stack(|| {
+            batch
+                .translation_manifest_here(options, |options| ServerIngestor::open(server, options))
+        })
+    }
+}
+
+/// A statement of the batch the server refuses, as PostgreSQL reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRefusal {
+    sqlstate: SqlState,
+    message: String,
+    detail: Option<String>,
+    hint: Option<String>,
+    statement: String,
+    offset: usize,
+}
+
+impl ServerRefusal {
+    /// The SQLSTATE the server reports.
+    #[must_use]
+    pub const fn sqlstate(&self) -> SqlState {
+        self.sqlstate
+    }
+
+    /// The primary message the server reports.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The detail the server reports, when it gives one.
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    /// The hint the server reports, when it gives one.
+    #[must_use]
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// The statement as written.
+    #[must_use]
+    pub fn statement(&self) -> &str {
+        &self.statement
+    }
+
+    /// The byte offset of the statement in the text passed to the
+    /// [`Pg2Sqlite::sql`] call that parsed it.
+    #[must_use]
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+}
+
+impl fmt::Display for ServerRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "PostgreSQL refuses the statement at byte {}, `{}`, with {}: {}",
+            self.offset, self.statement, self.sqlstate, self.message
+        )
+    }
+}
+
+define_sql_function! {
+    /// The name of the database the session is connected to.
+    fn current_database() -> Text;
+}
+
+define_sql_function! {
+    /// `name` quoted where PostgreSQL needs it quoted to read it back as itself.
+    fn quote_ident(name: Text) -> Text;
+}
+
+define_sql_function! {
+    /// The relation `name` reaches on the search path, or `NULL` when none.
+    fn to_regclass(name: Text) -> diesel::sql_types::Nullable<diesel::sql_types::Oid>;
+}
+
+/// The error `error` is, raised running `statement`.
+fn refusal(error: diesel::result::Error, statement: SourceStatement<'_>) -> Error {
+    if let diesel::result::Error::DatabaseError(_, information) = &error
+        && let Some(sqlstate) = information.sqlstate()
+    {
+        return Error::ServerRefusal(Box::new(ServerRefusal {
+            sqlstate,
+            message: information.message().to_owned(),
+            detail: information.details().map(str::to_owned),
+            hint: information.hint().map(str::to_owned),
+            statement: statement.text().to_owned(),
+            offset: statement.offset(),
+        }));
+    }
+    Error::Server(Box::new(error))
+}
+
+/// Whether a transaction block is open after `statement` runs, `open`
+/// telling whether one was before.
+fn open_after(statement: &Statement, open: bool) -> bool {
+    match statement {
+        Statement::StartTransaction { .. } => true,
+        Statement::Commit { chain, .. } | Statement::Rollback { chain, savepoint: None } => {
+            open && *chain
+        }
+        _ => open,
+    }
+}
+
+/// The batch running on a server, statement by statement.
+///
+/// Dropping it rolls back a transaction block the batch left open.
+pub(crate) struct ServerIngestor<'s> {
+    connection: &'s mut PgConnection,
+    database: String,
+    schemas: &'s [String],
+    open: bool,
+}
+
+impl<'s> ServerIngestor<'s> {
+    /// The batch about to run on `server`, its session taking the schema
+    /// owner role and the deployment's default time zone `options` name.
+    fn open(server: &'s mut Server<'_>, options: &Pg2SqliteOptions) -> Result<Self, Error> {
+        let Server { connection, schemas } = server;
+        let connection = &mut **connection;
+        let database = diesel::select(current_database())
+            .get_result(connection)
+            .map_err(|error| Error::Server(Box::new(error)))?;
+        // Diesel spells no `SET`.
+        let role = options
+            .get_schema_owner_role()
+            .map(|role| format!("SET ROLE {};", Ident::with_quote('"', role)));
+        let zone = options
+            .get_deployment()
+            .and_then(Deployment::default_time_zone)
+            .map(|zone| format!("SET TIME ZONE {};", Value::SingleQuotedString(zone.to_owned())));
+        let setup: String = role.into_iter().chain(zone).collect();
+        if !setup.is_empty() {
+            connection.batch_execute(&setup).map_err(|error| Error::Server(Box::new(error)))?;
+        }
+        Ok(Self { connection, database, schemas, open: false })
+    }
+
+    /// The name of the newest index on `table`, quoted where PostgreSQL
+    /// would quote it.
+    fn newest_index(&mut self, table: &sqlparser::ast::ObjectName) -> Result<Ident, Error> {
+        let (name, quoted): (String, bool) = pg_index::table
+            .inner_join(pg_class::table.on(pg_class::oid.eq(pg_index::indexrelid)))
+            .filter(pg_index::indrelid.nullable().eq(to_regclass(table.to_string())))
+            .order(pg_class::oid.desc())
+            .select((pg_class::relname, quote_ident(pg_class::relname).ne(pg_class::relname)))
+            .first(self.connection)
+            .map_err(|error| Error::Server(Box::new(error)))?;
+        Ok(if quoted { Ident::with_quote('"', name) } else { Ident::new(name) })
+    }
+}
+
+impl Drop for ServerIngestor<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            // The error the batch stopped on is the one reported.
+            let _ = self.connection.batch_execute("ROLLBACK");
+        }
+    }
+}
+
+impl Ingestion for ServerIngestor<'_> {
+    type Catalog = PgDieselDatabase;
+
+    fn applies(_statement: &Statement) -> bool {
+        true
+    }
+
+    fn apply(mut self, statement: SourceStatement<'_>) -> Result<(Self, Option<Ident>), Error> {
+        self.connection
+            .batch_execute(statement.text())
+            .map_err(|error| refusal(error, statement))?;
+        self.open = open_after(statement.statement(), self.open);
+        let name = match statement.statement() {
+            Statement::CreateIndex(create_index) if create_index.name.is_none() => {
+                Some(self.newest_index(&create_index.table_name)?)
+            }
+            _ => None,
+        };
+        Ok((self, name))
+    }
+
+    fn snapshot(&mut self) -> Result<PgDieselDatabase, Error> {
+        let Self { connection, database, schemas, open } = self;
+        let read = |connection: &mut PgConnection| {
+            PgDieselDatabase::try_from(
+                PgDieselDatabaseBuilder::default()
+                    .connection(connection)
+                    .catalog(&*database)
+                    .schemas(schemas.iter()),
+            )
+        };
+        let database = if *open {
+            read(connection)
+        } else {
+            connection.build_transaction().repeatable_read().read_only().run(read)
+        };
+        database.map_err(|error: PgDatabaseBuildError| Error::ServerRead(Box::new(error)))
+    }
+
+    fn finish(mut self) -> Result<PgDieselDatabase, Error> {
+        if self.open {
+            self.connection
+                .batch_execute("ROLLBACK")
+                .map_err(|error| Error::Server(Box::new(error)))?;
+            self.open = false;
+        }
+        self.snapshot()
+    }
+
+    fn rolls_back_on_finish(&self) -> bool {
+        self.open
+    }
+}

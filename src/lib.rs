@@ -29,6 +29,8 @@ pub mod options;
 #[cfg(feature = "parity")]
 pub mod parity;
 pub mod pg2sqlite;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 #[cfg(feature = "diesel")]
 pub mod programs;
 pub mod reversed;

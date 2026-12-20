@@ -22,7 +22,7 @@ use sqlparser::{
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
-    catalog::sealed::{Ingestion, Ingests},
+    catalog::{Ingestion, local_ingestor},
     history,
     impls::{
         batch_cache::{KeyClasses, RoleIndependent, address},
@@ -658,15 +658,15 @@ struct Snapshots<DB: crate::catalog::Catalog> {
 
 /// The schema `input` finishes as, the one `snapshots` holds unless
 /// finishing rolls back a transaction left open.
-fn finished_schema<DB: crate::catalog::Catalog>(
-    input: DB::Ingestor,
-    snapshots: &Snapshots<DB>,
-) -> Rc<DB> {
-    if input.rolls_back_on_finish() {
-        Rc::new(input.finish())
+fn finished_schema<I: Ingestion>(
+    input: I,
+    snapshots: &Snapshots<I::Catalog>,
+) -> Result<Rc<I::Catalog>, crate::errors::Error> {
+    Ok(if input.rolls_back_on_finish() {
+        Rc::new(input.finish()?)
     } else {
         Rc::clone(&snapshots.schema)
-    }
+    })
 }
 
 /// The schemas before and after statement `index`.
@@ -687,11 +687,16 @@ fn snapshot_at<DB: crate::catalog::Catalog>(
 
 /// The snapshot of the state `input` holds, `current` keeping the one taken
 /// since `input` last changed.
-fn shared_snapshot<DB: crate::catalog::Catalog>(
-    input: &DB::Ingestor,
-    current: &mut Option<Rc<DB>>,
-) -> Rc<DB> {
-    Rc::clone(current.get_or_insert_with(|| Rc::new(input.snapshot())))
+fn shared_snapshot<I: Ingestion>(
+    input: &mut I,
+    current: &mut Option<Rc<I::Catalog>>,
+) -> Result<Rc<I::Catalog>, crate::errors::Error> {
+    if let Some(snapshot) = current {
+        return Ok(Rc::clone(snapshot));
+    }
+    let snapshot = Rc::new(input.snapshot()?);
+    *current = Some(Rc::clone(&snapshot));
+    Ok(snapshot)
 }
 
 /// A statement changing a table's columns, and the schema before it.
@@ -1345,11 +1350,11 @@ impl Pg2Sqlite {
     fn build_translation_schema(
         statements: Vec<Statement>,
     ) -> Result<ParserDB, crate::errors::Error> {
-        let mut input = <ParserDB as Ingests>::fresh_ingestor(None, None)?;
+        let mut input = local_ingestor(None, None, None)?;
         for statement in statements {
             input = input.apply_statement(statement)?;
         }
-        Ok(input.finish())
+        Ok(sql_traits::structs::ParserDBIngestor::finish(input))
     }
 
     pub(crate) fn schema_statement_is_ignored(statement: &Statement) -> bool {
@@ -1570,14 +1575,33 @@ impl Pg2Sqlite {
         Ok(())
     }
 
+    /// What a local translation applies the batch's statements to, starting
+    /// from `initial_schema` when one is given.
+    fn local(
+        initial_schema: Option<&ParserDB>,
+    ) -> impl FnOnce(
+        &Pg2SqliteOptions,
+    ) -> Result<sql_traits::structs::ParserDBIngestor, crate::errors::Error>
+    + '_ {
+        move |options| {
+            local_ingestor(
+                initial_schema,
+                options.get_schema_owner_role(),
+                options.get_deployment().and_then(Deployment::default_time_zone),
+            )
+        }
+    }
+
     /// The schemas the batch builds under `options` from `initial_schema`,
-    /// with the key classes they bind left in `shared`.
-    fn prepare_schema<DB: crate::catalog::Catalog>(
+    /// applying its statements to what `open` answers, with the key classes
+    /// they bind left in `shared`.
+    fn prepare_schema<I: Ingestion>(
         &self,
         options: &Pg2SqliteOptions,
-        initial_schema: Option<&DB>,
+        initial_schema: Option<&I::Catalog>,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
         shared: &mut RoleIndependent,
-    ) -> Result<PreparedSchema<'_, DB>, crate::errors::Error> {
+    ) -> Result<PreparedSchema<'_, I::Catalog>, crate::errors::Error> {
         let statements = &self.pg_statements;
         crate::impls::translator_impls::rls::ensure_usable_rls_table_suffix(options)?;
         crate::impls::session_variable::check_mappings(options)?;
@@ -1590,29 +1614,24 @@ impl Pg2Sqlite {
 
         let mut options = options.clone();
         let had_rls_tables = match initial_schema {
-            Some(schema) => schema.has_rls_tables()?,
+            Some(schema) => sql_traits::traits::DatabaseLike::has_rls_tables(schema)?,
             None => false,
         };
         let complete = initial_schema.is_some();
         let initial_namespace = initial_schema.cloned();
-        let input = match initial_schema {
-            // Ingestion resumes the session that built the schema.
-            Some(schema) => schema.clone().into_ingestor(),
-            None => {
-                DB::fresh_ingestor(
-                    options.get_schema_owner_role(),
-                    options.get_deployment().and_then(Deployment::default_time_zone),
-                )?
-            }
-        };
+        let input = open(&options)?;
         // A batch over an existing schema creates no trigger and changes
         // nothing a trigger of that schema reads.
         let follows_triggers =
             statements.iter().any(|statement| matches!(statement, Statement::CreateTrigger(_)));
         let mut sources = Cow::Borrowed(statements.as_slice());
-        let (input, mut snapshots) =
-            Self::prepare_snapshots(statements, &mut sources, follows_triggers, input)?;
-        let schema = finished_schema(input, &snapshots);
+        let (input, mut snapshots) = Self::prepare_snapshots(
+            self.source_statements(),
+            &mut sources,
+            follows_triggers,
+            input,
+        )?;
+        let schema = finished_schema(input, &snapshots)?;
 
         record_overlaid_tables(&mut options, initial_namespace.as_ref(), &sources, &snapshots)?;
         snapshots.settle_key_bindings(statements, shared.key_classes())?;
@@ -1675,67 +1694,67 @@ impl Pg2Sqlite {
     /// `input`, and the ingestor after them. `current` holds the snapshot of
     /// `input` taken since it last changed, which every snapshot of the same
     /// state shares.
-    fn prepare_snapshots<DB: crate::catalog::Catalog>(
-        statements: &[Statement],
+    fn prepare_snapshots<'s, I: Ingestion>(
+        statements: impl Iterator<Item = SourceStatement<'s>>,
         sources: &mut Cow<'_, [Statement]>,
         follows_triggers: bool,
-        mut input: DB::Ingestor,
-    ) -> Result<(DB::Ingestor, Snapshots<DB>), crate::errors::Error> {
+        mut input: I,
+    ) -> Result<(I, Snapshots<I::Catalog>), crate::errors::Error> {
         let current = &mut None;
         let mut bindings = Vec::new();
         let mut before_index_drops = Vec::new();
         let mut declarations = Vec::new();
         let mut events = Vec::new();
-        for (index, statement) in statements.iter().enumerate() {
+        for (index, written) in statements.enumerate() {
+            let statement = written.statement();
             if Self::changes_columns(statement) || Self::adds_foreign_key(statement) {
-                let before = shared_snapshot(&input, current);
+                let before = shared_snapshot(&mut input, current)?;
                 bindings.push(ColumnChange { index, before });
             }
             if matches!(statement, Statement::Drop { object_type: ObjectType::Index, .. }) {
-                before_index_drops.push((index, shared_snapshot(&input, current)));
+                before_index_drops.push((index, shared_snapshot(&mut input, current)?));
             }
             if matches!(statement, Statement::CreateTrigger(_)) {
-                declarations.push((index, shared_snapshot(&input, current)));
+                declarations.push((index, shared_snapshot(&mut input, current)?));
             }
-            let event_before = (follows_triggers && TriggerFollower::is_event(statement))
-                .then(|| shared_snapshot(&input, current));
+            let event_before = if follows_triggers && TriggerFollower::is_event(statement) {
+                Some(shared_snapshot(&mut input, current)?)
+            } else {
+                None
+            };
             if let Some(before) = event_before.as_ref()
                 && let Cow::Owned(statement) = Self::canonical_trigger_event(statement, &**before)?
             {
                 sources.to_mut()[index] = statement;
             }
-            if !Self::schema_statement_is_ignored(statement) {
-                let mut applied = statement.clone();
-                // PostgreSQL names an unnamed index against the catalog as
-                // it stands.
-                if let Statement::CreateIndex(create_index) = &mut applied
-                    && create_index.name.is_none()
-                    && let Some(name) = input.create_index_name(create_index)?
+            if I::applies(statement) {
+                let (applied, index_name) = input.apply(written)?;
+                input = applied;
+                *current = None;
+                if let Some(name) = index_name
+                    && let Statement::CreateIndex(create_index) = &mut sources.to_mut()[index]
                 {
                     create_index.name = Some(ObjectName(vec![ObjectNamePart::Identifier(name)]));
-                    sources.to_mut()[index] = applied.clone();
                 }
-                input = input.apply_statement(applied)?;
-                *current = None;
                 if crate::impls::translator_impls::hidden_referenced_rows::declares_keys(statement)
                     && let Some(bound) =
                         crate::impls::translator_impls::hidden_referenced_rows::bind_declared_keys(
                             &sources[index],
-                            &*shared_snapshot(&input, current),
+                            &*shared_snapshot(&mut input, current)?,
                         )?
                 {
                     sources.to_mut()[index] = bound;
                 }
                 if matches!(statement, Statement::CreateView(_)) {
-                    declarations.push((index, shared_snapshot(&input, current)));
+                    declarations.push((index, shared_snapshot(&mut input, current)?));
                 }
             }
             if let Some(before) = event_before {
-                let after = shared_snapshot(&input, current);
+                let after = shared_snapshot(&mut input, current)?;
                 events.push(EventSnapshots { index, before, after });
             }
         }
-        let schema = shared_snapshot(&input, current);
+        let schema = shared_snapshot(&mut input, current)?;
         let snapshots = Snapshots {
             schema,
             bindings,
@@ -1936,27 +1955,29 @@ impl Pg2Sqlite {
 
     /// The translation of the batch under `options`, starting from
     /// `initial_schema`, with what `read` answers from the batch once placed.
-    fn prepare_translation<R, DB: crate::catalog::Catalog>(
+    fn prepare_translation<R, I: Ingestion>(
         &self,
         options: &Pg2SqliteOptions,
-        initial_schema: Option<&DB>,
-        read: impl FnOnce(&PlacedBatch<'_, '_, DB>) -> Result<R, crate::errors::Error>,
+        initial_schema: Option<&I::Catalog>,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
+        read: impl FnOnce(&PlacedBatch<'_, '_, I::Catalog>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
-            self.prepare_translation_here(options, initial_schema, read)
+            self.prepare_translation_here(options, initial_schema, open, read)
         })
     }
 
     /// The translation [`prepare_translation`](Self::prepare_translation)
     /// answers, run on the current stack.
-    fn prepare_translation_here<R, DB: crate::catalog::Catalog>(
+    fn prepare_translation_here<R, I: Ingestion>(
         &self,
         options: &Pg2SqliteOptions,
-        initial_schema: Option<&DB>,
-        read: impl FnOnce(&PlacedBatch<'_, '_, DB>) -> Result<R, crate::errors::Error>,
+        initial_schema: Option<&I::Catalog>,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
+        read: impl FnOnce(&PlacedBatch<'_, '_, I::Catalog>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         let mut shared = RoleIndependent::default();
-        let prepared = self.prepare_schema(options, initial_schema, &mut shared)?;
+        let prepared = self.prepare_schema(options, initial_schema, open, &mut shared)?;
         Self::translate_schema(prepared, initial_schema, &mut shared, read)
     }
 
@@ -2113,7 +2134,46 @@ impl Pg2Sqlite {
     /// assert_eq!(script.files.len(), 1);
     /// ```
     pub fn translate(&self, options: &Pg2SqliteOptions) -> Result<Script, crate::errors::Error> {
-        Ok(self.prepare_translation(options, None::<&ParserDB>, |_| Ok(()))?.0.script)
+        self.translate_over(options, None, Self::local(None))
+    }
+
+    /// The script the batch translates to under `options` from
+    /// `initial_schema`, applying it to what `open` answers.
+    pub(crate) fn translate_over<I: Ingestion>(
+        &self,
+        options: &Pg2SqliteOptions,
+        initial_schema: Option<&I::Catalog>,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
+    ) -> Result<Script, crate::errors::Error> {
+        Ok(self.prepare_translation(options, initial_schema, open, |_| Ok(()))?.0.script)
+    }
+
+    /// The script and warnings the batch translates to under `options` from
+    /// `initial_schema`, applying it to what `open` answers.
+    pub(crate) fn translate_with_report_over<I: Ingestion>(
+        &self,
+        options: &Pg2SqliteOptions,
+        initial_schema: Option<&I::Catalog>,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
+    ) -> Result<crate::warnings::TranslationReport, crate::errors::Error> {
+        let (PreparedTranslation { script, warnings }, ()) =
+            self.prepare_translation(options, initial_schema, open, |_| Ok(()))?;
+        Ok(crate::warnings::TranslationReport { script, warnings })
+    }
+
+    /// What [`translate_with_manifest`](Self::translate_with_manifest)
+    /// answers, applying the batch to what `open` answers.
+    pub(crate) fn translate_with_manifest_over<I: Ingestion>(
+        &self,
+        options: &Pg2SqliteOptions,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
+    ) -> Result<
+        (crate::warnings::TranslationReport, crate::manifest::TranslationManifest),
+        crate::errors::Error,
+    > {
+        let (PreparedTranslation { script, warnings }, manifest) =
+            self.prepare_translation(options, None, open, Self::manifest)?;
+        Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
     }
 
     /// Translates loaded PostgreSQL statements using `schema` as the complete
@@ -2132,12 +2192,12 @@ impl Pg2Sqlite {
     ///
     /// Returns an error if a statement may change `schema`, or if translation
     /// fails.
-    pub fn translate_with_schema<DB: crate::catalog::Catalog>(
+    pub fn translate_with_schema(
         &self,
-        schema: &DB,
+        schema: &ParserDB,
         options: &Pg2SqliteOptions,
     ) -> Result<Script, crate::errors::Error> {
-        Ok(self.prepare_translation(options, Some(schema), |_| Ok(()))?.0.script)
+        self.translate_over(options, Some(schema), Self::local(Some(schema)))
     }
 
     /// Translates the loaded PostgreSQL statements to SQLite and returns
@@ -2166,9 +2226,7 @@ impl Pg2Sqlite {
         &self,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::warnings::TranslationReport, crate::errors::Error> {
-        let (PreparedTranslation { script, warnings }, ()) =
-            self.prepare_translation(options, None::<&ParserDB>, |_| Ok(()))?;
-        Ok(crate::warnings::TranslationReport { script, warnings })
+        self.translate_with_report_over(options, None, Self::local(None))
     }
 
     /// Translates the loaded PostgreSQL statements to SQLite and returns the
@@ -2203,9 +2261,7 @@ impl Pg2Sqlite {
         (crate::warnings::TranslationReport, crate::manifest::TranslationManifest),
         crate::errors::Error,
     > {
-        let (PreparedTranslation { script, warnings }, manifest) =
-            self.prepare_translation(options, None::<&ParserDB>, Self::manifest)?;
-        Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
+        self.translate_with_manifest_over(options, Self::local(None))
     }
 
     /// Translates the loaded PostgreSQL statements to SQLite once for each
@@ -2239,9 +2295,23 @@ impl Pg2Sqlite {
         Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
         crate::errors::Error,
     > {
+        self.translate_with_manifest_as_over(options, roles, Self::local(None))
+    }
+
+    /// What [`translate_with_manifest_as`](Self::translate_with_manifest_as)
+    /// answers, applying the batch to what `open` answers.
+    pub(crate) fn translate_with_manifest_as_over<'r, I: Ingestion>(
+        &self,
+        options: &Pg2SqliteOptions,
+        roles: impl IntoIterator<Item = &'r str>,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
+    ) -> Result<
+        Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
+        crate::errors::Error,
+    > {
         crate::impls::stack_headroom::on_deep_stack(|| {
             let mut shared = RoleIndependent::default();
-            let prepared = self.prepare_schema(options, None::<&ParserDB>, &mut shared)?;
+            let prepared = self.prepare_schema(options, None, open, &mut shared)?;
             roles
                 .into_iter()
                 .map(|role| {
@@ -2264,14 +2334,12 @@ impl Pg2Sqlite {
     /// # Errors
     ///
     /// Returns an error if schema ingestion or translation fails.
-    pub fn translate_with_report_and_schema<DB: crate::catalog::Catalog>(
+    pub fn translate_with_report_and_schema(
         &self,
-        schema: &DB,
+        schema: &ParserDB,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::warnings::TranslationReport, crate::errors::Error> {
-        let (PreparedTranslation { script, warnings }, ()) =
-            self.prepare_translation(options, Some(schema), |_| Ok(()))?;
-        Ok(crate::warnings::TranslationReport { script, warnings })
+        self.translate_with_report_over(options, Some(schema), Self::local(Some(schema)))
     }
 
     /// Translates to a [`Script`] of SQL strings.
@@ -2317,9 +2385,9 @@ impl Pg2Sqlite {
     /// # Errors
     ///
     /// Returns an error if schema ingestion or translation fails.
-    pub fn translate_to_sql_with_schema<DB: crate::catalog::Catalog>(
+    pub fn translate_to_sql_with_schema(
         &self,
-        schema: &DB,
+        schema: &ParserDB,
         options: &Pg2SqliteOptions,
     ) -> Result<Script<String>, crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
@@ -2418,17 +2486,21 @@ impl Pg2Sqlite {
         &self,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
-        crate::impls::stack_headroom::on_deep_stack(|| self.translation_manifest_here(options))
+        crate::impls::stack_headroom::on_deep_stack(|| {
+            self.translation_manifest_here(options, Self::local(None))
+        })
     }
 
     /// The manifest [`translation_manifest`](Self::translation_manifest)
-    /// answers, built on the current stack.
-    fn translation_manifest_here(
+    /// answers, applying the batch to what `open` answers, built on the
+    /// current stack.
+    pub(crate) fn translation_manifest_here<I: Ingestion>(
         &self,
         options: &Pg2SqliteOptions,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
         let mut shared = RoleIndependent::default();
-        let prepared = self.prepare_schema(options, None::<&ParserDB>, &mut shared)?;
+        let prepared = self.prepare_schema(options, None, open, &mut shared)?;
         let recorded = prepared.options.clone();
         let mut context = prepared.context(&recorded);
         context.batch_cache().borrow_mut().adopt(shared);
