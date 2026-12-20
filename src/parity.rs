@@ -652,7 +652,7 @@ impl Replica {
 /// Register on `connection` the functions `options` name: each session
 /// variable's function answering the current caller's setting as the replica
 /// stores it, the RLS exemption and the delivery function, the UUID minter,
-/// and the `jsonb` functions and collation.
+/// the `jsonb` functions and collation, the case folds and the regex matcher.
 fn register_functions(
     connection: &mut SqliteConnection,
     options: &Pg2SqliteOptions,
@@ -688,10 +688,16 @@ fn register_functions(
             move || hyphenated(&minted.mint_uuid()),
         )?;
     }
-    match options.get_jsonb_functions() {
-        Some(functions) => functions.register(connection),
-        None => Ok(()),
+    if let Some(functions) = options.get_jsonb_functions() {
+        functions.register(connection)?;
     }
+    if let Some(functions) = options.get_case_fold_functions() {
+        functions.register(connection)?;
+    }
+    if let Some(functions) = options.get_regex_functions() {
+        functions.register(connection)?;
+    }
+    Ok(())
 }
 
 /// Registers `function`, when the options name one, answering the `flag` of

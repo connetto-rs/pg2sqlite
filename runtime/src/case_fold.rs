@@ -147,9 +147,10 @@ mod registration {
         /// for every other text, on `connection`.
         ///
         /// They fold as a server under a glibc UTF-8 `LC_CTYPE` with the libc
-        /// provider does. A replica of a server whose `LC_CTYPE` is `C` names
-        /// SQLite's own `lower` and `upper` and registers nothing, since this
-        /// would replace them with the Unicode fold.
+        /// provider does. A name equal to SQLite's own function of the same
+        /// fold is left to SQLite, so a replica of a server whose `LC_CTYPE`
+        /// is `C`, which names SQLite's `lower` and `upper`, keeps the ASCII
+        /// fold.
         ///
         /// # Errors
         ///
@@ -185,18 +186,26 @@ mod registration {
         /// assert_eq!(null, None);
         /// ```
         pub fn register(&self, connection: &mut SqliteConnection) -> QueryResult<()> {
-            let behavior =
-                SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS;
-            connection.register_sql_function::<(Nullable<Text>,), Nullable<Text>, _, _, _>(
-                &self.lower,
-                behavior,
-                |(text,): (Option<String>,)| text.as_deref().map(Self::lowercase),
-            )?;
-            connection.register_sql_function::<(Nullable<Text>,), Nullable<Text>, _, _, _>(
-                &self.upper,
-                behavior,
-                |(text,): (Option<String>,)| text.as_deref().map(Self::uppercase),
-            )
+            register_fold(connection, &self.lower, "lower", Self::lowercase)?;
+            register_fold(connection, &self.upper, "upper", Self::uppercase)
         }
+    }
+
+    /// Registers `name` answering NULL for NULL and `fold` for every other
+    /// text, unless `name` is SQLite's own `builtin`.
+    fn register_fold(
+        connection: &mut SqliteConnection,
+        name: &str,
+        builtin: &str,
+        fold: fn(&str) -> String,
+    ) -> QueryResult<()> {
+        if name.eq_ignore_ascii_case(builtin) {
+            return Ok(());
+        }
+        connection.register_sql_function::<(Nullable<Text>,), Nullable<Text>, _, _, _>(
+            name,
+            SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
+            move |(text,): (Option<String>,)| text.as_deref().map(fold),
+        )
     }
 }
