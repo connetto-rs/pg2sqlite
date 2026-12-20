@@ -13,7 +13,7 @@ use sql_traits::{
     utils::walk::walk_mut,
 };
 use sqlparser::ast::{
-    BinaryOperator, ColumnOption, Cte, Expr, Ident, ObjectName, Query, Statement, TableAlias,
+    BinaryOperator, Cte, Expr, Ident, ObjectName, Query, Statement, TableAlias,
     TableAliasColumnDef, TriggerEvent, TriggerPeriod, With, helpers::attached_token::AttachedToken,
 };
 use sqlstate::pg;
@@ -1235,12 +1235,7 @@ impl Written<'_> {
         if column.is_serial(schema) {
             return None;
         }
-        column.attribute().options.iter().find_map(|option| {
-            match &option.option {
-                ColumnOption::Default(expr) => Some(expr),
-                _ => None,
-            }
-        })
+        column.default_expression()
     }
 
     /// The output column at each position passing a column of the written

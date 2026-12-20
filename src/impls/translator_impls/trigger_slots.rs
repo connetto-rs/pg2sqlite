@@ -49,7 +49,9 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        object_name::{append_suffix, last_ident, quoted_ident, resolve_translation_table},
+        object_name::{
+            append_suffix, last_ident, quoted_ident, resolve_translation_table, stored_table_name,
+        },
         translator_impls::{
             create_trigger::{delivery_guard, merge_conditions, without_delivery_guard},
             hidden_referenced_rows::{is_key_trigger, key_member},
@@ -138,7 +140,7 @@ pub(crate) struct TableKey {
 
 impl From<&CreateTable> for TableKey {
     fn from(table: &CreateTable) -> Self {
-        Self { temporary: table.is_temporary(), name: folded(&table.name) }
+        Self { temporary: table.is_temporary(), name: folded(&stored_table_name(table)) }
     }
 }
 

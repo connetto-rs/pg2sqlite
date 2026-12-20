@@ -1,7 +1,10 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Column` type.
 
-use sql_traits::structs::ParserDB;
+use sql_traits::{
+    structs::ParserDB,
+    traits::{ColumnLike, DatabaseLike},
+};
 use sqlparser::ast::{
     CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident, IndexColumn,
     ObjectName, PrimaryKeyConstraint, Value, ValueWithSpan,
@@ -14,7 +17,7 @@ use crate::{
     errors::Error,
     impls::{
         derived_writes::column_without_keys_left_to_server,
-        object_name::last_ident_value_or_display,
+        object_name::{declared_column_ident, last_ident_value_or_display},
         shared_helpers::{
             declares_identity, minor_unit_scale, numeric_literal_value, scale_decimal_literal,
             typed_text_literal,
@@ -70,31 +73,26 @@ fn scaled_numeric_default(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error
 /// default is not one number at the column's scale, or when a UUID BLOB
 /// column's default is a text literal that is not a valid UUID.
 pub(crate) fn declared_default(
-    column: &ColumnDef,
+    column: &<ParserDB as DatabaseLike>::Column,
     schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
-    let kind = TypeKind::of(&column.data_type, schema);
+    let data_type = column.data_type(schema);
+    let name = declared_column_ident(column);
+    let kind = TypeKind::of(data_type, schema);
     column
-        .options
-        .iter()
-        .find_map(|option| {
-            match &option.option {
-                ColumnOption::Default(expr) => Some(expr),
-                _ => None,
-            }
-        })
+        .default_expression()
         .map(|expr| {
-            let scaled = scaled_default(column, expr, schema)?;
+            let scaled = scaled_default(data_type, &name, expr, schema)?;
             if kind == TypeKind::Uuid && is_blob_uuid_representation(options) {
-                wrap_uuid_column_default(&column.name, scaled, options)
+                wrap_uuid_column_default(&name, scaled, options)
             } else if crate::impls::temporal_literals::temporal_literal_kind(&kind).is_some() {
                 // PostgreSQL casts a default to the column type, which a
                 // trigger spells out.
                 Ok(Expr::Cast {
                     kind: sqlparser::ast::CastKind::Cast,
                     expr: Box::new(scaled),
-                    data_type: column.data_type.clone(),
+                    data_type: data_type.clone(),
                     format: None,
                 })
             } else {
@@ -107,8 +105,8 @@ pub(crate) fn declared_default(
 /// `expr` cast to `jsonb`, as PostgreSQL assigns a computed value to a `jsonb`
 /// column, or `None` for a literal, which the column's own conversion reads,
 /// and for any other column.
-fn jsonb_assignment(column: &ColumnDef, expr: &Expr, schema: &ParserDB) -> Option<Expr> {
-    (is_jsonb(column, schema) && !matches!(expr, Expr::Value(_))).then(|| {
+fn jsonb_assignment(data_type: &DataType, expr: &Expr, schema: &ParserDB) -> Option<Expr> {
+    (is_jsonb(data_type, schema) && !matches!(expr, Expr::Value(_))).then(|| {
         Expr::Cast {
             kind: sqlparser::ast::CastKind::Cast,
             expr: Box::new(expr.clone()),
@@ -118,9 +116,9 @@ fn jsonb_assignment(column: &ColumnDef, expr: &Expr, schema: &ParserDB) -> Optio
     })
 }
 
-/// Whether `column` is declared `jsonb`.
-fn is_jsonb(column: &ColumnDef, schema: &ParserDB) -> bool {
-    TypeKind::of(&column.data_type, schema) == TypeKind::Jsonb
+/// Whether `data_type` is `jsonb`.
+fn is_jsonb(data_type: &DataType, schema: &ParserDB) -> bool {
+    TypeKind::of(data_type, schema) == TypeKind::Jsonb
 }
 
 /// `option` with its generation expression cast as [`jsonb_assignment`] casts
@@ -140,7 +138,7 @@ fn jsonb_generated(
     else {
         return None;
     };
-    let assigned = jsonb_assignment(column, expr, schema)?;
+    let assigned = jsonb_assignment(&column.data_type, expr, schema)?;
     Some(ColumnOptionDef {
         name: option.name.clone(),
         option: ColumnOption::Generated {
@@ -154,21 +152,26 @@ fn jsonb_generated(
 }
 
 /// A declared default in the units the translated column stores.
-fn scaled_default(column: &ColumnDef, expr: &Expr, schema: &ParserDB) -> Result<Expr, Error> {
-    if is_jsonb(column, schema)
+fn scaled_default(
+    data_type: &DataType,
+    name: &Ident,
+    expr: &Expr,
+    schema: &ParserDB,
+) -> Result<Expr, Error> {
+    if is_jsonb(data_type, schema)
         && let Expr::Value(literal) = expr
         && let Some(document) = crate::impls::jsonb::document_literal(&literal.value)
     {
         return document;
     }
-    if let Some(assigned) = jsonb_assignment(column, expr, schema) {
+    if let Some(assigned) = jsonb_assignment(data_type, expr, schema) {
         return Ok(assigned);
     }
-    let Some(scale) = minor_unit_scale(&column.data_type, schema) else {
-        if let Some(boolean) = typed_text_literal(&column.data_type, schema, expr)? {
+    let Some(scale) = minor_unit_scale(data_type, schema) else {
+        if let Some(boolean) = typed_text_literal(data_type, schema, expr)? {
             return Ok(boolean);
         }
-        return round_scale_zero_default(&column.data_type, expr, schema);
+        return round_scale_zero_default(data_type, expr, schema);
     };
     scaled_numeric_default(expr, scale)?.ok_or_else(|| {
         Error::forward_refusal(format!(
@@ -176,7 +179,7 @@ fn scaled_default(column: &ColumnDef, expr: &Expr, schema: &ParserDB) -> Result<
              column is a NUMERIC held as an INTEGER of minor units, so the default has to be a \
              plain literal, which PostgreSQL coerces the same way. Write it as a number at the \
              column's scale, or drop it.",
-            column.name
+            name
         ))
     })
 }
@@ -208,7 +211,7 @@ fn jsonb_collation(
     schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<ColumnOptionDef>, crate::errors::Error> {
-    if !is_jsonb(column, schema) {
+    if !is_jsonb(&column.data_type, schema) {
         return Ok(None);
     }
     let functions = crate::impls::jsonb::functions(
@@ -308,7 +311,7 @@ pub(crate) fn translate_column_def(
                     .unwrap_or(o)
                     .translate_with_warnings(schema, options, emit);
             };
-            let scaled = scaled_default(column, expr, schema)?;
+            let scaled = scaled_default(&column.data_type, &column.name, expr, schema)?;
             let default_expr = if is_uuid_data_type(&column.data_type, schema)
                 && is_blob_uuid_representation(options)
             {

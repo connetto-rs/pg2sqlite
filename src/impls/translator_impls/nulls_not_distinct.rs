@@ -7,12 +7,12 @@
 
 use sql_traits::{
     structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, IndexLike, TableLike},
+    traits::{ColumnCollation, ColumnLike, DatabaseLike, IndexLike, TableLike},
     utils::identifier_resolution::identifiers_match,
 };
 use sqlparser::ast::{
-    ColumnOption, CreateIndex, CreateTable, Expr, IndexColumn, NullsDistinctOption, ObjectName,
-    ObjectNamePart, ObjectType, OrderByExpr, OrderByOptions, Statement, TableConstraint,
+    CreateIndex, CreateTable, Expr, IndexColumn, NullsDistinctOption, ObjectName, ObjectNamePart,
+    ObjectType, OrderByExpr, OrderByOptions, Statement, TableConstraint,
 };
 
 #[cfg(not(feature = "std"))]
@@ -24,7 +24,7 @@ use crate::{
         function_helpers::{integer_literal, simple_function_expr},
         object_name::{
             COLUMN_LOOKUP_CASE, last_ident, last_ident_value_or_display, quoted_ident,
-            resolve_declared_table,
+            resolve_declared_table, target_object_name,
         },
         translator_impls::{expr::sqlite_collation, insert::postgres_constraint_name},
     },
@@ -142,17 +142,12 @@ pub(crate) fn companion_index(
         let collation = match explicit_collation {
             Some(collation) => Some(collation.clone()),
             None => {
-                column
-                    .and_then(|column| {
-                        column.attribute().options.iter().find_map(|option| {
-                            match &option.option {
-                                ColumnOption::Collation(collation) => Some(collation),
-                                _ => None,
-                            }
-                        })
-                    })
-                    .map(sqlite_collation)
-                    .transpose()?
+                match column.map(|column| column.collation(schema)).transpose()? {
+                    Some(ColumnCollation::Named(named)) => {
+                        Some(sqlite_collation(&target_object_name(named.name()))?)
+                    }
+                    _ => None,
+                }
             }
         };
         let value = simple_function_expr("ifnull", vec![operand.clone(), integer_literal(0)], None);
@@ -192,10 +187,9 @@ pub(crate) fn companion_drops(names: &[ObjectName], schema: &ParserDB) -> Vec<St
         .filter_map(last_ident)
         .filter_map(|written| {
             schema.indexes().find_map(|index| {
-                let create = index.attribute();
                 let stored = index.name()?;
-                (create.unique
-                    && create.nulls_distinct == Some(false)
+                (index.is_unique()
+                    && !index.nulls_distinct()
                     && identifiers_match(
                         stored,
                         index.name_is_quoted(),

@@ -12,6 +12,7 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     structs::ParserDB,
+    traits::FunctionLike,
     utils::{
         identifier_resolution::stored_ident_name,
         walk::{walk, walk_expressions_mut},
@@ -31,12 +32,12 @@ use sqlparser_plpgsql::{
 
 use crate::{
     errors::Error,
-    impls::{object_name::last_ident, translator_impls::definer::returns_trigger},
+    impls::translator_impls::definer::returns_trigger,
     traits::schema::{Schema, trigger_function},
 };
 
-/// `function`'s PL/pgSQL body `text`, parsed with every label dropped that
-/// qualifies a reference the bare name reaches the same.
+/// The PL/pgSQL body `text` under `signature`, parsed with every label dropped
+/// that qualifies a reference the bare name reaches the same.
 ///
 /// # Errors
 ///
@@ -44,15 +45,14 @@ use crate::{
 /// label reaching past a variable an inner block declares under the bare
 /// name, which no body without the label reads the same.
 pub(crate) fn unlabelled_body(
-    function: &CreateFunction,
+    signature: &Signature,
     text: &str,
     unparsed: impl Fn(embedded::Error) -> Error,
 ) -> Result<Block, Error> {
-    let signature = signature(function);
     let mut text = Cow::Borrowed(text);
     loop {
         let block = embedded_sql(&text).map_err(&unparsed)?;
-        let labels = droppable_labels(&block, &signature)?;
+        let labels = droppable_labels(&block, signature)?;
         if labels.is_empty() {
             return Ok(block);
         }
@@ -74,7 +74,9 @@ pub(crate) fn folded_namespace(
     let Some(body) = &trigger.exec_body else { return Ok(None) };
     let function = &body.func_desc.name;
     Ok(trigger_function(schema, function)?.zip(schema.trigger_function_body(function)?).and_then(
-        |(written, block)| Some(block.sites(&signature(written), |_| true).ok()?.pop()?.namespace),
+        |(written, block)| {
+            Some(block.sites(&signature(written, schema), |_| true).ok()?.pop()?.namespace)
+        },
     ))
 }
 
@@ -100,17 +102,18 @@ pub(crate) fn unlabelled_value(mut value: Expr, namespace: Option<&Namespace>) -
 }
 
 /// What PL/pgSQL knows of `function` beyond its body.
-pub(crate) fn signature(function: &CreateFunction) -> Signature {
-    let stored = |ident: &Ident| stored_ident_name(ident).into_owned();
+pub(crate) fn signature(function: &CreateFunction, schema: &ParserDB) -> Signature {
     Signature {
-        name: last_ident(&function.name).map_or_else(String::new, stored),
+        name: function.stored_name().into_owned(),
         parameters: function
-            .args
-            .iter()
-            .flatten()
-            .map(|argument| argument.name.as_ref().map(stored))
+            .stored_argument_names(schema)
+            .map(|argument| argument.map(Cow::into_owned))
             .collect(),
-        kind: if returns_trigger(function) { FunctionKind::Trigger } else { FunctionKind::Plain },
+        kind: if returns_trigger(function, schema) {
+            FunctionKind::Trigger
+        } else {
+            FunctionKind::Plain
+        },
     }
 }
 

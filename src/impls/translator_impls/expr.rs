@@ -3,7 +3,7 @@
 
 use sql_traits::{
     structs::{Collation, ColumnDefinition, ParserDB},
-    traits::{ColumnCollation, DatabaseLike, TableLike},
+    traits::{ColumnCollation, ColumnLike, DatabaseLike, TableLike},
 };
 use sql_values::postgres::{BuiltinType, PgArray, PgValue};
 use sqlparser::{
@@ -4543,7 +4543,7 @@ fn reject_unstored_vector_reference(
     for definition in options.column_definitions(expr, pseudo_reference) {
         let Some(definition) = definition? else { continue };
         if let ColumnDefinition::Base { column, .. } = definition
-            && let Some(unstored) = UnstoredVector::declared(&column.attribute().data_type, schema)
+            && let Some(unstored) = UnstoredVector::declared(column.data_type(schema), schema)
         {
             return Err(unstored.refusal());
         }

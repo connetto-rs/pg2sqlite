@@ -388,7 +388,7 @@ pub(crate) fn vector_columns_of_table(
     Ok(table
         .columns(schema)?
         .filter_map(|col| {
-            let vector = col.attribute().data_type.vector(schema)?;
+            let vector = col.data_type(schema).vector(schema)?;
             Some((col.column_name().to_string(), vector.kind()))
         })
         .collect())

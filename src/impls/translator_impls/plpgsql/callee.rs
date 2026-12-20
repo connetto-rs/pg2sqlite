@@ -19,8 +19,8 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         BinaryOperator, CastKind, CreateFunction, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArguments, FunctionReturnType, FunctionSecurity, GroupByExpr, ObjectName, Query,
-        SelectItem, SetExpr, Statement, UnaryOperator, Value,
+        FunctionArguments, FunctionSecurity, GroupByExpr, ObjectName, Query, SelectItem, SetExpr,
+        Statement, UnaryOperator, Value,
     },
     tokenizer::Span,
 };
@@ -36,11 +36,12 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        object_name::target_object_name,
         translator_impls::{
             definer,
             sql_helper::{self, Arguments, check_call_privileges, declared_helper, refusal},
         },
-        unlabelled_body::unlabelled_body,
+        unlabelled_body::{signature, unlabelled_body},
     },
     options::TranslationContext,
     warnings::WarningSink,
@@ -320,7 +321,7 @@ impl PlPgSqlTranslator {
                 statements.extend(inlined.statements);
                 // A set-returning or `OUT`-parameter helper is refused before
                 // it is inlined.
-                if let Some(FunctionReturnType::DataType(returned)) = &helper.return_type {
+                if let Some(returned) = helper.return_type(schema) {
                     value = Self::converted_to(value, returned, schema, options);
                 }
                 *expr = Expr::Nested(Box::new(value));
@@ -370,7 +371,7 @@ impl PlPgSqlTranslator {
         emit: WarningSink<'_>,
     ) -> Result<Inlined, Error> {
         let name = &call.name;
-        let identity = helper.name.to_string();
+        let identity = target_object_name(&helper.target_name()).to_string();
         if scope.inlines(&identity) {
             return Err(refusal(name, "calls itself, directly or through other functions"));
         }
@@ -407,7 +408,7 @@ impl PlPgSqlTranslator {
             FunctionSecurity::Definer => Some(sql_helper::owner(name, helper, schema)?),
             FunctionSecurity::Invoker => None,
         };
-        let (body, returns_value) = callee_body(name, helper)?;
+        let (body, returns_value) = callee_body(name, helper, schema)?;
         let body = super::unresolved::helper_raising_unresolved(body, helper, schema);
         let body = match owner.or_else(|| options.running_as()) {
             Some(role) => {
@@ -418,7 +419,7 @@ impl PlPgSqlTranslator {
 
         let mut callee = scope.for_callee(identity.clone());
         Self::open_body(&body, &mut callee, options)?;
-        if let Some(FunctionReturnType::DataType(data_type)) = &helper.return_type {
+        if let Some(data_type) = helper.return_type(schema) {
             callee.declare(RESULT, Some(data_type.clone()));
         }
         let (parameters, prerequisites) =
@@ -609,16 +610,20 @@ impl PlPgSqlTranslator {
 /// `helper`'s body, called as `name`, with no statement after a `RETURN`,
 /// and whether it returns a value, a body returning one raising where it
 /// runs off its end as PostgreSQL does.
-fn callee_body(name: &ObjectName, helper: &CreateFunction) -> Result<(Block, bool), Error> {
+fn callee_body(
+    name: &ObjectName,
+    helper: &CreateFunction,
+    schema: &ParserDB,
+) -> Result<(Block, bool), Error> {
     let Some(text) = helper.body() else {
         return Err(refusal(name, "has no body"));
     };
-    let mut body = unlabelled_body(helper, text, |error| {
+    let mut body = unlabelled_body(&signature(helper, schema), text, |error| {
         refusal(name, &format!("has a body that does not parse: {error}"))
     })?;
     let returns_value = !matches!(
-        &helper.return_type,
-        Some(FunctionReturnType::DataType(returned))
+        helper.return_type(schema),
+        Some(returned)
             if returned.to_string().eq_ignore_ascii_case("void")
     );
     body.statements = without_early_returns(core::mem::take(&mut body.statements));

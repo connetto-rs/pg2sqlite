@@ -101,7 +101,8 @@ fn observed(
     }
     let mut acting = None;
     for function in schema.functions() {
-        if definer::returns_trigger(function) || definer::definer_owner(function, schema)?.is_none()
+        if definer::returns_trigger(function, schema)
+            || definer::definer_owner(function, schema)?.is_none()
         {
             continue;
         }

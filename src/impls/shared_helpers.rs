@@ -9,7 +9,7 @@ use sql_traits::{
         ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope, FunctionResultType,
         ParserDB, QueryOutput,
     },
-    traits::{ColumnLike, DatabaseLike, TableLike},
+    traits::{ColumnCollation, ColumnLike, DatabaseLike, IdentityGeneration, TableLike},
     utils::walk::{walk, walk_expressions},
 };
 use sql_values::postgres::{CastValue, PgNumeric, PgValue, number_constant};
@@ -17,16 +17,16 @@ use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, CastKind, ColumnOption, Cte, CteAsMaterialized,
     DataType, Expr, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, FromTable, Function,
     FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
-    GeneratedAs, GroupByExpr, HavingBound, Ident, InTarget, Join, JoinConstraint, JoinOperator,
-    LimitClause, ListAggOnOverflow, Measure, NamedWindowDefinition, NamedWindowExpr, ObjectName,
-    ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource, Query,
-    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Setting, Statement, SymbolDefinition,
-    TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample,
-    TableSampleBucket, TableSampleKind, TableSampleQuantity, TableVersion, TableWithJoins,
-    UnaryOperator, UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor,
-    WildcardAdditionalOptions, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec,
-    WindowType, With, WithFill, XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause,
-    XmlTableColumn, XmlTableColumnOption, helpers::attached_token::AttachedToken,
+    GroupByExpr, HavingBound, Ident, InTarget, Join, JoinConstraint, JoinOperator, LimitClause,
+    ListAggOnOverflow, Measure, NamedWindowDefinition, NamedWindowExpr, ObjectName, ObjectNamePart,
+    OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource, Query, Select, SelectItem,
+    SetExpr, SetOperator, SetQuantifier, Setting, Statement, SymbolDefinition, TableAlias,
+    TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample, TableSampleBucket,
+    TableSampleKind, TableSampleQuantity, TableVersion, TableWithJoins, UnaryOperator,
+    UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor, WildcardAdditionalOptions,
+    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, With, WithFill,
+    XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause, XmlTableColumn,
+    XmlTableColumnOption, helpers::attached_token::AttachedToken,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -397,6 +397,23 @@ impl<'d> ColumnDeclaration<'d> {
     }
 }
 
+impl<'d> ColumnDeclaration<'d> {
+    /// Reads the catalog column's type and collation.
+    fn stored(
+        column: &'d <ParserDB as DatabaseLike>::Column,
+        schema: &'d ParserDB,
+    ) -> Result<Self, Error> {
+        let collation = match column.collation(schema)? {
+            ColumnCollation::DatabaseDefault => DeclaredCollation::TypeDefault,
+            ColumnCollation::Named(named) => {
+                DeclaredCollation::Named(Cow::Owned(target_object_name(named.name())))
+            }
+            ColumnCollation::Unknown | ColumnCollation::Absent => DeclaredCollation::Unnamed,
+        };
+        Ok(Self { data_type: Cow::Borrowed(column.data_type(schema)), collation })
+    }
+}
+
 impl<'d> From<&'d sqlparser::ast::ColumnDef> for ColumnDeclaration<'d> {
     fn from(column: &'d sqlparser::ast::ColumnDef) -> Self {
         let collation = column
@@ -444,14 +461,11 @@ fn function_result_declaration<'d>(
         }
         FunctionResultType::Attribute { field, .. } => {
             let collation = match field.collation() {
-                sql_traits::traits::ColumnCollation::DatabaseDefault => {
-                    DeclaredCollation::TypeDefault
-                }
-                sql_traits::traits::ColumnCollation::Named(named) => {
+                ColumnCollation::DatabaseDefault => DeclaredCollation::TypeDefault,
+                ColumnCollation::Named(named) => {
                     DeclaredCollation::Named(Cow::Owned(target_object_name(named.name())))
                 }
-                sql_traits::traits::ColumnCollation::Unknown
-                | sql_traits::traits::ColumnCollation::Absent => DeclaredCollation::Unnamed,
+                ColumnCollation::Unknown | ColumnCollation::Absent => DeclaredCollation::Unnamed,
             };
             ColumnDeclaration { data_type: Cow::Borrowed(field.data_type()), collation }
         }
@@ -647,7 +661,7 @@ fn evaluate_definition<T>(
     };
     match definition {
         ColumnDefinition::Base { column, .. } => {
-            Ok(DefinitionValue::Known(read_column(&ColumnDeclaration::from(column.attribute()))))
+            Ok(DefinitionValue::Known(read_column(&ColumnDeclaration::stored(column, schema)?)))
         }
         ColumnDefinition::Expression { expression, scope } => {
             let scoped = options.with_definition_scope(*scope);
@@ -987,7 +1001,7 @@ fn definition_find<T>(
 ) -> Result<Option<T>, Error> {
     match definition {
         ColumnDefinition::Base { column, .. } => {
-            Ok(read_column(&ColumnDeclaration::from(column.attribute())))
+            Ok(read_column(&ColumnDeclaration::stored(column, schema)?))
         }
         ColumnDefinition::Expression { expression, scope } => {
             read_expression(expression, schema, &options.with_definition_scope(*scope))
@@ -3441,19 +3455,13 @@ pub(crate) fn declares_identity(options: &[sqlparser::ast::ColumnOptionDef]) -> 
     })
 }
 
-/// Whether the column options declare `GENERATED ALWAYS AS IDENTITY`, the
+/// Whether the column declares `GENERATED ALWAYS AS IDENTITY`, the
 /// spelling PostgreSQL lets no statement write a value into.
-pub(crate) fn declares_always_identity(options: &[sqlparser::ast::ColumnOptionDef]) -> bool {
-    options.iter().any(|option| {
-        matches!(
-            option.option,
-            ColumnOption::Generated {
-                generated_as: GeneratedAs::Always,
-                generation_expr: None,
-                ..
-            }
-        )
-    })
+pub(crate) fn declares_always_identity(
+    column: &<ParserDB as DatabaseLike>::Column,
+    schema: &ParserDB,
+) -> bool {
+    column.identity_generation(schema) == Some(IdentityGeneration::Always)
 }
 
 /// Refuses a common table expression whose body writes rows.
@@ -3502,11 +3510,11 @@ pub(crate) fn reject_generated_key_assignment(
         let Some(column) = table.column(&column.value, schema, COLUMN_LOOKUP_CASE)? else {
             return Ok(());
         };
-        let attribute = column.attribute();
-        let generated_always = declares_always_identity(&attribute.options);
+        let generated_always = declares_always_identity(column, schema);
         // The stored node spells a serial out as an integer drawing from its
         // sequence.
-        let generates_its_own = declares_identity(&attribute.options) || column.is_serial(schema);
+        let generates_its_own =
+            column.identity_generation(schema).is_some() || column.is_serial(schema);
         if is_default_keyword(value) {
             if !generates_its_own {
                 return Ok(());

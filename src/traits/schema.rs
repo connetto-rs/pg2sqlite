@@ -6,7 +6,10 @@ use sql_traits::{
     traits::{DatabaseLike, FunctionLike},
 };
 use sqlparser::ast::{CreateFunction, CreateTable, ObjectName, ObjectNamePart};
-use sqlparser_plpgsql::embedded::Block;
+use sqlparser_plpgsql::{
+    embedded::Block,
+    namespace::{FunctionKind, Signature},
+};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -27,7 +30,13 @@ pub trait Schema: DatabaseLike<Table = CreateTable, Function = CreateFunction> {
     fn trigger_function_body(&self, name: &ObjectName) -> Result<Option<Block>, Error> {
         let Some(function) = trigger_function(self, name)? else { return Ok(None) };
         let Some(text) = function.body() else { return Ok(None) };
-        unlabelled_body(function, text, |error| {
+        // Trigger lookup resolves functions taking no arguments.
+        let signature = Signature {
+            name: function.stored_name().into_owned(),
+            parameters: Vec::new(),
+            kind: FunctionKind::Trigger,
+        };
+        unlabelled_body(&signature, text, |error| {
             Error::unsupported_source_syntax(format!(
                 "Failed to parse trigger function '{name}' body: {error}"
             ))

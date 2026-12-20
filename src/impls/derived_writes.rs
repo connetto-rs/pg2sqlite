@@ -44,7 +44,7 @@ use crate::{
             hidden_referenced_rows::runs_actions, off_replica::OffReplica, overlay,
             rls::hiding_policies, trigger_slots::TableKey, withheld::Withheld,
         },
-        unlabelled_body::unlabelled_body,
+        unlabelled_body::{signature, unlabelled_body},
     },
     options::{LeftOut, TableTrigger, TranslationContext},
     traits::schema::trigger_function,
@@ -104,7 +104,8 @@ pub(crate) fn parsed_body<'f>(
     match language.as_deref() {
         Some("plpgsql") => {
             let Some(text) = function.body() else { return Ok(Body::Sql(Cow::Borrowed(&[]))) };
-            unlabelled_body(function, text, |error| unparsed(&error)).map(Body::PlPgSql)
+            unlabelled_body(&signature(function, schema), text, |error| unparsed(&error))
+                .map(Body::PlPgSql)
         }
         None | Some("sql") => {
             if let Some(statements) = function.atomic_statements(schema)? {

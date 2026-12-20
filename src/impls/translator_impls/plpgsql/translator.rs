@@ -6,7 +6,7 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     structs::ParserDB,
-    traits::{DatabaseLike, FunctionLike, TableLike},
+    traits::{ColumnLike, DatabaseLike, FunctionLike, TableLike},
     utils::{
         normalize_sqlparser_type,
         walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut},
@@ -14,10 +14,9 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, FunctionReturnType, GroupByExpr, Ident, InTarget, ObjectName,
-    ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
-    TableWithJoins, Value, Visitor, VisitorMut, WildcardAdditionalOptions,
-    helpers::attached_token::AttachedToken,
+    FunctionArguments, GroupByExpr, Ident, InTarget, ObjectName, ObjectNamePart, Query, Select,
+    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visitor,
+    VisitorMut, WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
 };
 use sqlparser_plpgsql::embedded::{
     self, Block, Branch, DeclarationKind, DeclaredType, If, IntoTargets, LoopControl, Node,
@@ -1636,7 +1635,7 @@ impl PlPgSqlTranslator {
             .unwrap_or_default();
             let mut body = super::maintenance::MaintenanceBody::new(
                 block,
-                signature(function),
+                signature(function, schema),
                 &columns,
                 &assignments,
             );
@@ -3044,7 +3043,7 @@ fn declared_data_type(
         let column = table
             .column(&column.value, schema, crate::impls::object_name::COLUMN_LOOKUP_CASE)?
             .ok_or_else(unresolved)?;
-        Some(column.attribute().data_type.clone())
+        Some(column.data_type(schema).clone())
     };
     Ok(element.map(|element| {
         if array {
@@ -3318,17 +3317,9 @@ const SET_RETURNING_BUILTINS: &[&str] = &[
 /// Whether `projection` calls a function that answers a set of rows.
 fn returns_set(projection: &[SelectItem], schema: &ParserDB) -> bool {
     let declared_set = |name: &str| {
-        schema.functions().any(|function| {
-            crate::impls::object_name::last_ident(&function.name)
-                .is_some_and(|ident| ident.value.eq_ignore_ascii_case(name))
-                && matches!(
-                    function.return_type,
-                    Some(
-                        FunctionReturnType::SetOf(_)
-                            | FunctionReturnType::DataType(DataType::Table(_))
-                    )
-                )
-        })
+        schema
+            .functions()
+            .any(|function| function.name().eq_ignore_ascii_case(name) && function.returns_set())
     };
     projection.iter().any(|item| {
         walk_expressions(item, |expr| {
@@ -3351,10 +3342,7 @@ fn schema_function_call(query: &Query, schema: &ParserDB) -> Option<String> {
     let _: ControlFlow<()> = walk_expressions(query, |expr| {
         if let Expr::Function(function) = expr
             && let Some(name) = function_name(function)
-            && schema.functions().any(|declared| {
-                crate::impls::object_name::last_ident(&declared.name)
-                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case(&name))
-            })
+            && schema.functions().any(|declared| declared.name().eq_ignore_ascii_case(&name))
         {
             found = Some(function.name.to_string());
             return ControlFlow::Break(());
