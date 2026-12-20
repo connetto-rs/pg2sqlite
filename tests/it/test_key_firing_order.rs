@@ -181,6 +181,19 @@ fn a_cascade_runs_between_the_triggers_named_around_the_keys() {
 }
 
 #[test]
+fn a_cascade_written_not_deferrable_runs_between_the_triggers_named_around_the_keys() {
+    let count = "INSERT INTO log SELECT count(*) FROM sessions WHERE user_id = OLD.id;";
+    let mut pg = with_trigger("ON DELETE CASCADE NOT DEFERRABLE", "\"Audit\"", count);
+    pg.push_str(
+        "CREATE TRIGGER zaudit AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION on_delete();",
+    );
+    let mut connection = replica(&pg);
+    connection.batch_execute(SESSIONS).expect("seed");
+    connection.batch_execute("DELETE FROM users").expect("delete");
+    assert_eq!(seen(&mut connection), [1, 0]);
+}
+
+#[test]
 fn dropping_the_trigger_beside_a_cascade_keeps_the_cascade() {
     let count = "INSERT INTO log SELECT count(*) FROM sessions WHERE user_id = OLD.id;";
     let mut pg = with_trigger("ON DELETE CASCADE", "\"Audit\"", count);

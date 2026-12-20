@@ -287,6 +287,17 @@ fn arbiter_refused(dml: &str) {
 }
 
 #[test]
+fn a_partial_index_that_is_not_unique_is_no_arbiter() {
+    let mut connection = helpers::apply_statements(&translate(&format!(
+        "{PARTIAL}
+         CREATE INDEX pu_k_tagged ON pu (k) WHERE tag IS NOT NULL;
+         INSERT INTO pu (id, k, n, tag) VALUES (2, 5, 2, 'b')
+             ON CONFLICT (k) WHERE n > 0 AND tag IS NOT NULL DO NOTHING;"
+    )));
+    assert_eq!(partial_rows(&mut connection), [(1, 5, 1)]);
+}
+
+#[test]
 fn an_index_predicate_implying_no_partial_index_is_refused() {
     arbiter_refused(
         "INSERT INTO pu (id, k, n, tag) VALUES (2, 5, 2, 'b') ON CONFLICT (k) WHERE tag = 'b' DO NOTHING;",
