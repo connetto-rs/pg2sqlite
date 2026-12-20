@@ -1,15 +1,14 @@
 //! Holds back a table's generated view while it reads a relation the batch
-//! creates later, or the columns a later statement of the table's epoch adds,
-//! drops or renames.
+//! creates later, or the columns a later statement adds or rebuilds.
 //!
 //! The view standing for a table under row-level security, and the guards
-//! around it, carry the policies and columns the table holds at the end of its
-//! epoch from the table's own position, or from the start of a later epoch
-//! whose reshape changes them. A policy may read a table the source creates
-//! after that, and a column may be added, dropped or renamed after it,
-//! which PostgreSQL runs, since the policy and the column only change once
-//! that statement runs. SQLite resolves a view's names whenever a statement
-//! runs through it, and every `ALTER TABLE` that renames or drops resolves
+//! around it, carry the policies and columns the table holds at the end of the
+//! batch from the table's own position, or from a later reshape changing them.
+//! A policy may read a table the source creates after that, and a column may
+//! be added or change type after it, which PostgreSQL runs, since the policy
+//! and the column only change once that statement runs. SQLite resolves a
+//! view's names whenever a statement runs through it, and every `ALTER TABLE`
+//! that renames or drops, as a rebuild does, resolves
 //! every view and trigger of the schema, so a view naming a missing table or
 //! column breaks the statements in between. The view and its guards wait for
 //! the last relation and column change they need, and a statement in between
@@ -19,11 +18,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, TableLike, ViewLike},
-    utils::walk::walk_expressions,
-};
+use sql_traits::utils::walk::walk_expressions;
 use sqlparser::ast::{
     AlterTableOperation, CreateTable, Expr, ObjectName, ObjectType, RenameTableNameKind, Statement,
 };
@@ -39,8 +34,8 @@ use crate::{
 
 /// Moves every generated view that reads a relation the script does not hold
 /// at that point but creates later, that reads a column another relation
-/// gains later in the epoch, or that disagrees with its backing table on the
-/// columns until a later statement of the epoch adds, drops or renames one,
+/// gains later, or that disagrees with its backing table on the columns until
+/// a later statement adds, drops or renames one,
 /// with its triggers and every other generated object of its unit reading the
 /// view, such a relation or such a column, to the end of the unit creating the
 /// last relation or changing the last column. A held trigger that a later
@@ -49,14 +44,10 @@ use crate::{
 /// one a table's creation or a later reshape emits, named after the table
 /// whose backing table carries `backing_suffix`. When a statement in between
 /// names the table, the view `pass_through` builds for the table from the
-/// columns it holds after a given statement of the epoch a given unit starts
-/// stands in for it there, built again after each column change, and is
-/// dropped before the moved statements. Statements an earlier table moved
-/// into a unit stay where they landed, reading the stand-in. `epoch_end`
-/// gives the end of the epoch holding a statement, and `shape_start` the
-/// first statement of the epoch whose shape a unit leaves the replica in.
-///
-/// Answers, for each unit, whether this moved statements out of it or into it.
+/// columns it holds after a given unit stands in for it there, built again
+/// after each column change, and is dropped before the moved statements.
+/// Statements an earlier table moved into a unit stay where they landed,
+/// reading the stand-in.
 ///
 /// # Errors
 ///
@@ -64,28 +55,20 @@ use crate::{
 pub(crate) fn hold_forward_views(
     sources: &[Statement],
     translated: &mut [Vec<Statement>],
-    initial_schema: Option<&ParserDB>,
     backing_suffix: &str,
-    epoch_end: impl Fn(usize) -> usize,
-    shape_start: impl Fn(usize) -> usize,
-    mut pass_through: impl FnMut(usize, usize, &CreateTable) -> Result<Vec<Statement>, Error>,
-) -> Result<Vec<bool>, Error> {
+    mut pass_through: impl FnMut(usize, &CreateTable) -> Result<Vec<Statement>, Error>,
+) -> Result<(), Error> {
     let suffix = backing_suffix.to_ascii_lowercase();
     let creations = creations(translated);
     let altering = altering_units(translated);
     let declarations = declarations(sources);
     let own_lengths: Vec<usize> = translated.iter().map(Vec::len).collect();
-    let mut live = Live::seeded(initial_schema, &suffix)?;
-    let mut moved = vec![false; translated.len()];
+    let mut live = Live::default();
     let mut naming = None;
     // Holding a view writes into later units, so each unit is reached by index.
     for index in 0..sources.len() {
         for statement in &translated[index] {
             live.follow(statement);
-        }
-        let shape = shape_start(index);
-        if shape >= translated.len() {
-            continue;
         }
         let windows = generated_views(&translated[index][..own_lengths[index]], &live, &suffix);
         // Later windows first, so the positions of the earlier ones hold.
@@ -95,9 +78,9 @@ pub(crate) fn hold_forward_views(
             let created_later = |names: &[String]| created_after(names, &live, &creations, index);
             let window = &translated[index][start..end];
             let relations: Vec<Vec<String>> = window.iter().map(relation_names).collect();
-            let epoch = &translated[..epoch_end(shape)];
             let created = live.columns.get(&backing_key).cloned().unwrap_or_default();
-            let later = |name: &str, now: &_| column_changes(epoch, &altering, index, name, now);
+            let later =
+                |name: &str, now: &_| column_changes(translated, &altering, index, name, now);
             let changes = later(&backing_key, &created);
             let foreign = foreign_changes(later, window, &relations, &live, &view_key, &suffix);
             let forward = relations.iter().filter_map(|names| created_later(names)).max();
@@ -106,7 +89,7 @@ pub(crate) fn hold_forward_views(
             else {
                 continue;
             };
-            let declared = declaration(&declarations, index, initial_schema, &view_key)
+            let declared = declaration(&declarations, index, &view_key)
                 .expect("a generated view stands for a declared table");
             let naming = naming.get_or_insert_with(|| NamingUnits::of(translated));
             let mut emitted = core::mem::take(&mut translated[index]);
@@ -136,7 +119,7 @@ pub(crate) fn hold_forward_views(
                 || naming.names_between(&view_key, index, ready);
             if stand_in {
                 let at = view_position.unwrap_or(kept.len());
-                kept.splice(at..at, pass_through(shape, shape, declared)?);
+                kept.splice(at..at, pass_through(index, declared)?);
                 // SQLite refuses to drop a column a view names, so the stand-in
                 // leaves before each change and comes back as the change leaves
                 // the table.
@@ -145,7 +128,7 @@ pub(crate) fn hold_forward_views(
                     naming.join(unit, core::slice::from_ref(&drop));
                     translated[unit].insert(0, drop);
                     if unit != ready {
-                        let rebuilt = pass_through(shape, unit, declared)?;
+                        let rebuilt = pass_through(unit, declared)?;
                         naming.join(unit, &rebuilt);
                         translated[unit].extend(rebuilt);
                     }
@@ -161,14 +144,9 @@ pub(crate) fn hold_forward_views(
             translated[index] = emitted;
             naming.join(ready, &held);
             translated[ready].extend(held);
-            moved[index] = true;
-            moved[ready] = true;
-            for &unit in &changes.units {
-                moved[unit] |= stand_in;
-            }
         }
     }
-    Ok(moved)
+    Ok(())
 }
 
 /// Whether a later statement drops or creates again the trigger each of
@@ -292,12 +270,10 @@ fn declarations(sources: &[Statement]) -> BTreeMap<String, Vec<(usize, &CreateTa
 }
 
 /// The declaration of the table SQLite files under `table`, the last of
-/// `declarations` creating it at or before `index` or else the one
-/// `initial_schema` holds.
+/// `declarations` creating it at or before `index`.
 fn declaration<'a>(
     declarations: &BTreeMap<String, Vec<(usize, &'a CreateTable)>>,
     index: usize,
-    initial_schema: Option<&'a ParserDB>,
     table: &str,
 ) -> Option<&'a CreateTable> {
     declarations
@@ -306,7 +282,6 @@ fn declaration<'a>(
             declared[..declared.partition_point(|(position, _)| *position <= index)].last()
         })
         .map(|(_, create)| *create)
-        .or_else(|| initial_schema?.tables().find(|create| key(&create.name) == table))
 }
 
 /// The latest, over the `names` that `live` lacks, of the first unit after
@@ -357,14 +332,6 @@ fn creates(statement: &Statement) -> bool {
             | Statement::CreateTable(_)
             | Statement::CreateVirtualTable { .. }
     )
-}
-
-/// The relations of `initial_schema`, keyed as SQLite folds names.
-fn initial_relations(initial_schema: Option<&ParserDB>) -> BTreeSet<String> {
-    let Some(schema) = initial_schema else { return BTreeSet::new() };
-    let tables = schema.tables().map(|table| table.stored_table_name());
-    let views = schema.views().map(|view| view.stored_view_name());
-    tables.chain(views).map(|name| name.to_ascii_lowercase()).collect()
 }
 
 /// The statements after a table's creation that change its backing table's
@@ -510,32 +477,13 @@ fn creations(translated: &[Vec<Statement>]) -> BTreeMap<String, Vec<usize>> {
 
 /// The relations the script holds at a point, with the columns of each
 /// table, keyed as SQLite folds names.
+#[derive(Default)]
 struct Live {
     relations: BTreeSet<String>,
     columns: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Live {
-    /// What `initial_schema` holds, each table under row-level security with
-    /// its backing table, named with `suffix`.
-    fn seeded(initial_schema: Option<&ParserDB>, suffix: &str) -> Result<Self, Error> {
-        let mut live =
-            Self { relations: initial_relations(initial_schema), columns: BTreeMap::new() };
-        let Some(schema) = initial_schema else { return Ok(live) };
-        for table in schema.tables() {
-            let columns: BTreeSet<String> =
-                table.columns.iter().map(|column| column.name.value.to_ascii_lowercase()).collect();
-            let name = table.stored_table_name().to_ascii_lowercase();
-            if table.has_row_level_security(schema)? {
-                let backing = format!("{name}{}", suffix.to_ascii_lowercase());
-                live.relations.insert(backing.clone());
-                live.columns.insert(backing, columns.clone());
-            }
-            live.columns.insert(name, columns);
-        }
-        Ok(live)
-    }
-
     /// Moves to what the script holds after `statement`.
     fn follow(&mut self, statement: &Statement) {
         match statement {
@@ -642,20 +590,17 @@ mod tests {
             sources.extend(parsed(&format!("ALTER TABLE t_{index} ADD COLUMN note TEXT")));
             translated.push(parsed(&format!("ALTER TABLE t_{index}_rls ADD COLUMN note TEXT")));
         }
-        let units = translated.len();
         let start = Instant::now();
-        let moved = hold_forward_views(
-            &sources,
-            &mut translated,
-            None,
-            "_rls",
-            |_| units,
-            |index| index,
-            |_, _, _| Ok(Vec::new()),
-        )
-        .expect("the views are held");
+        hold_forward_views(&sources, &mut translated, "_rls", |_, _| Ok(Vec::new()))
+            .expect("the views are held");
         let elapsed = start.elapsed();
-        assert!(moved[..tables].iter().all(|moved| *moved), "every view waits for its column");
+        assert!(
+            translated[..tables]
+                .iter()
+                .flatten()
+                .all(|statement| !matches!(statement, Statement::CreateView(_))),
+            "every view waits for its column"
+        );
         elapsed
     }
 

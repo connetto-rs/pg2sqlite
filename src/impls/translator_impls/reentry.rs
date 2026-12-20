@@ -47,22 +47,15 @@
 use alloc::collections::BTreeSet;
 use core::ops::ControlFlow;
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, TableLike, TriggerLike},
-    utils::{identifier_resolution::is_temporary_schema, walk::walk_relations},
-};
+use sql_traits::utils::{identifier_resolution::is_temporary_schema, walk::walk_relations};
 use sqlparser::ast::{
-    AlterTable, AlterTableOperation, BinaryOperator, CreateTrigger, DataType, Expr, Ident,
-    ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind, Statement, TriggerEvent,
-    TriggerPeriod, helpers::attached_token::AttachedToken,
+    BinaryOperator, DataType, Expr, Ident, ObjectName, ObjectNamePart, Statement, TriggerEvent,
 };
 
-use super::trigger_slots::{TableKey, renamed_owner};
+use super::trigger_slots::TableKey;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
-    errors::Error,
     impls::{
         ast_builder,
         expr_helpers::is_null,
@@ -314,80 +307,15 @@ fn is_temporary_marker(name: &ObjectName) -> bool {
         && name.0[0].as_ident().is_some_and(|schema| schema.value.eq_ignore_ascii_case("temp"))
 }
 
-fn qualify_marker(mut marker: ObjectName) -> ObjectName {
-    if marker.0.len() == 1 {
-        marker.0.insert(0, ObjectNamePart::Identifier(Ident::new("main")));
-    }
-    marker
-}
-
 /// The marker tables the replica has, followed through a batch so that each
-/// statement creates, renames and drops the marker tables it affects.
+/// statement creates the marker tables it names.
 #[derive(Default)]
 pub(crate) struct MarkerTables {
     /// Created by a statement of the batch, by folded marker table name.
     created: BTreeSet<TableKey>,
-    /// Created by the translation of the schema the batch starts from, by
-    /// folded marker table name.
-    inherited: BTreeSet<TableKey>,
 }
 
 impl MarkerTables {
-    /// The marker tables of the maintenance triggers `initial` holds, the
-    /// record tables of the tables whose `UPDATE` triggers may read one, and,
-    /// under `strict` validation, the forwarding markers of the views over
-    /// its tables with row-level security.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a trigger's table or function does not resolve.
-    pub(crate) fn seeded(initial: Option<&ParserDB>, strict: bool) -> Result<Self, Error> {
-        let mut tables = Self::default();
-        let Some(schema) = initial else { return Ok(tables) };
-        for trigger in schema.triggers() {
-            if reads_marker(trigger, schema)? {
-                tables.inherited.insert(table_key(&marker_table(&trigger.table_name)));
-                tables.inherited.insert(table_key(&record_table(&trigger.table_name)));
-            }
-        }
-        if strict {
-            for table in schema.tables() {
-                if table.has_row_level_security(schema)? {
-                    tables.inherited.insert(table_key(&forward_marker_table(&table.name)));
-                }
-            }
-        }
-        Ok(tables)
-    }
-
-    /// Appends to `emitted`, the translation of `source`, the marker tables
-    /// its statements name and do not find, and the renames and drops that
-    /// keep a marker table with its table.
-    pub(crate) fn follow(&mut self, source: &Statement, emitted: &mut Vec<Statement>) {
-        self.create_named(emitted);
-        match source {
-            Statement::AlterTable(alter) => {
-                for operation in &alter.operations {
-                    if let AlterTableOperation::RenameTable {
-                        table_name: RenameTableNameKind::As(to) | RenameTableNameKind::To(to),
-                    } = operation
-                    {
-                        self.rename(&alter.name, to, emitted);
-                    }
-                }
-            }
-            Statement::Drop { object_type: ObjectType::Table, names, .. } => {
-                for marker in names.iter().flat_map(markers_of) {
-                    let key = table_key(&marker);
-                    if self.created.remove(&key) | self.inherited.remove(&key) {
-                        emitted.push(ast_builder::drop_table(qualify_marker(marker), true));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// Appends to `emitted` the marker tables its statements name and do not
     /// find.
     pub(crate) fn create_named(&mut self, emitted: &mut Vec<Statement>) {
@@ -405,54 +333,10 @@ impl MarkerTables {
             });
         }
         for (key, marker) in named {
-            // A marker table the schema inherits is created again, since a
-            // replica built before marker tables existed has none.
-            self.inherited.remove(&key);
             self.created.insert(key);
             emitted.push(create(marker));
         }
     }
-
-    fn rename(&mut self, from: &ObjectName, to: &ObjectName, emitted: &mut Vec<Statement>) {
-        let to = renamed_owner(from, to);
-        for (marker, renamed) in markers_of(from).into_iter().zip(markers_of(&to)) {
-            let key = table_key(&marker);
-            if self.inherited.remove(&key) {
-                emitted.push(create(marker.clone()));
-            } else if !self.created.remove(&key) {
-                continue;
-            }
-            self.created.insert(table_key(&renamed));
-            emitted.push(Statement::AlterTable(AlterTable {
-                name: qualify_marker(marker),
-                operations: vec![AlterTableOperation::RenameTable {
-                    table_name: RenameTableNameKind::To(ObjectName(
-                        renamed.0.last().cloned().into_iter().collect(),
-                    )),
-                }],
-                if_exists: false,
-                only: false,
-                location: None,
-                on_cluster: None,
-                table_type: None,
-                end_token: AttachedToken::empty(),
-            }));
-        }
-    }
-}
-
-/// The marker tables `table` may have, of each kind.
-fn markers_of(table: &ObjectName) -> [ObjectName; 3] {
-    [marker_table(table), forward_marker_table(table), record_table(table)]
-}
-
-/// Whether the translation of `trigger` names its table's marker table, as a
-/// maintenance trigger or as a `BEFORE` or `AFTER UPDATE` trigger skipping a
-/// maintenance body's write.
-fn reads_marker(trigger: &CreateTrigger, schema: &ParserDB) -> Result<bool, Error> {
-    Ok(matches!(trigger.period, Some(TriggerPeriod::Before | TriggerPeriod::After))
-        && trigger.events.iter().any(|event| matches!(event, TriggerEvent::Update(_)))
-        || trigger.is_maintenance_trigger(schema)?)
 }
 
 /// `CREATE TABLE IF NOT EXISTS <marker> (id INTEGER PRIMARY KEY, row_id

@@ -21,8 +21,9 @@ use crate::impls::{
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 
-/// Completes each CTE's column list with its source output names, which a
-/// stored column rename would otherwise change in SQLite.
+/// Completes each CTE's column list with its source output names, so a
+/// partial column list, which SQLite refuses, names every output as
+/// PostgreSQL does.
 pub(super) fn pin_output_names(
     with: &mut With,
     source: &With,

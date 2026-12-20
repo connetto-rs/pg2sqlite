@@ -181,7 +181,7 @@ fn members(
         };
         members.push(Member { sort: key_sort(position), role, touches, key: Some(position) });
     }
-    let table = options.batch_table(TableKey::from(parent));
+    let table = TableKey::from(parent);
     let mut bodies = ReadBodies::default();
     for trigger in options.batch_triggers() {
         if trigger.table != table
@@ -277,7 +277,7 @@ fn spread<'s>(
 
 /// Whether a row written on `table` by `event` fires a user trigger.
 fn fires_user_trigger(table: &CreateTable, event: Event, options: &TranslationContext<'_>) -> bool {
-    let table = options.batch_table(TableKey::from(table));
+    let table = TableKey::from(table);
     options.batch_triggers().iter().any(|trigger| {
         trigger.table == table
             && fires_on(trigger, event)

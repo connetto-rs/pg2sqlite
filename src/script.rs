@@ -16,26 +16,6 @@ use crate::{
 /// Why the connection part cannot be produced.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectionError {
-    /// A replayed statement reads a relation the final schema no longer has.
-    #[error("connection replay needs dropped relation `{relation}` at statement {statement}")]
-    UnavailableRelation {
-        /// The dropped relation.
-        relation: String,
-        /// The zero-based source statement position.
-        statement: usize,
-    },
-    /// A replayed statement reads a column the final schema no longer has.
-    #[error(
-        "connection replay needs dropped column `{column}` of `{relation}` at statement {statement}"
-    )]
-    UnavailableColumn {
-        /// The relation that held the column.
-        relation: String,
-        /// The dropped column.
-        column: String,
-        /// The zero-based source statement position.
-        statement: usize,
-    },
     /// Replay cannot preserve the source semantics.
     #[error(transparent)]
     Translation(#[from] TranslationRefusal),
@@ -142,10 +122,8 @@ impl<S> Script<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Connection`] when the connection part needs a
-    /// relation or column the final schema dropped, would repeat a write
-    /// to the database file, or needs a `TEMP` relation an earlier
-    /// translation created.
+    /// Returns [`Error::Connection`] when the connection part would repeat a
+    /// write to the database file.
     pub fn connect(&self) -> Result<impl Iterator<Item = &S>, Error> {
         let connection =
             self.connection.as_ref().map_err(|error| Error::Connection(error.clone()))?;

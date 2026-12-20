@@ -29,8 +29,6 @@ pub(crate) use definer_helper::{HelperQueries, check_lateral_calls};
 pub(crate) mod delete;
 pub(crate) mod expr;
 pub(crate) mod function;
-pub(crate) mod function_cascade;
-pub(crate) mod function_moves;
 pub(crate) mod generated_update;
 pub(crate) mod held_views;
 pub(crate) mod helper_answers;

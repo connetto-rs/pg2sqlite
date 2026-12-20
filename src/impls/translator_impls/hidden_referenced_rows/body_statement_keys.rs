@@ -12,7 +12,7 @@ use sqlparser::ast::{
     Statement, TriggerEvent,
 };
 
-use super::{Key, Names, Parts, Rename, no_sqlite_key, quoted_name, sqlite, string_literal};
+use super::{Key, Names, Parts, no_sqlite_key, quoted_name, sqlite, string_literal};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -254,7 +254,6 @@ impl Capture {
         schema: &ParserDB,
         replica: &ParserDB,
         options: &TranslationContext<'_>,
-        rename: Option<Rename<'_>>,
         (observed, no_key): (&BTreeSet<String>, &mut NoKey<'_>),
     ) -> Result<Option<Self>, Error> {
         let Some(parent) = key.parent(schema)? else { return Ok(None) };
@@ -283,9 +282,8 @@ impl Capture {
             replica,
             references_table_with_backing(replica, key.constraint, options)?,
             options,
-            rename,
         )?;
-        let names = key.names(rename);
+        let names = key.names();
         let records = quoted_ident(&format!("{}{SUFFIX}", names.base)).to_string();
         let [(_, on_delete), (_, on_update)] = key.actions();
         let capture = Self {
@@ -714,7 +712,6 @@ impl Captures {
                     written,
                     schema,
                     options,
-                    None,
                     (observed, &mut no_key),
                 )?);
             }
@@ -803,122 +800,4 @@ pub(crate) fn declared(
 pub(crate) fn is_capture_table(name: &ObjectName) -> bool {
     let name = last_ident_value_or_display(name);
     name.contains(super::MARKER) && name.ends_with(SUFFIX)
-}
-
-impl Capture {
-    fn drop_observers(&self) -> Result<Vec<Statement>, Error> {
-        let mut drops = String::new();
-        for side in ["child", "parent"] {
-            for event in ["insert", "update", "delete"] {
-                let name = quoted_ident(&format!("{}_body_{side}_{event}", self.names.base));
-                let _ = write!(drops, "DROP TRIGGER IF EXISTS {name};");
-            }
-        }
-        sqlite(&drops, |parser| parser.parse_statements())
-    }
-
-    fn drops(&self) -> Result<Vec<Statement>, Error> {
-        let mut drops = self.drop_observers()?;
-        drops.extend(sqlite(&format!("DROP TABLE IF EXISTS {};", self.records), |parser| {
-            parser.parse_statements()
-        })?);
-        Ok(drops)
-    }
-}
-
-/// Drops events belonging to removed foreign keys.
-///
-/// # Errors
-///
-/// Fails when the schema cannot resolve a foreign key.
-pub(crate) fn dropped(
-    table: &ObjectName,
-    columns: Option<&[Ident]>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Vec<Statement>, Error> {
-    let captures = Captures::of(schema, options)?;
-    let written = options.body_key_schema().unwrap_or(schema);
-    let Some(declared) = resolve_translation_table(written, table)? else { return Ok(Vec::new()) };
-    let keys = Key::of(declared, written, options)?;
-    let mut statements = Vec::new();
-    for capture in captures.of_table(declared) {
-        if columns.is_some_and(|columns| {
-            !keys[capture.position]
-                .constraint
-                .columns
-                .iter()
-                .any(|column| columns.iter().any(|dropped| super::same_identifier(column, dropped)))
-        }) {
-            continue;
-        }
-        statements.extend(capture.drops()?);
-    }
-    Ok(statements)
-}
-
-/// Moves the capture objects owned by a renamed table.
-///
-/// # Errors
-///
-/// Fails when the schema cannot resolve a foreign key.
-pub(crate) fn moved(
-    rename: Rename<'_>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<(Vec<Statement>, Vec<Statement>), Error> {
-    let mut drops = Vec::new();
-    let mut creates = Vec::new();
-    let options = options.declaring();
-    let observed = observed(schema, &options, false)?;
-    let written = options.body_key_schema().unwrap_or(schema);
-    for (position, key) in Key::of_named(rename.from, written, &options)?.iter().enumerate() {
-        let at = (key, position);
-        let mut no_key = |key: &ForeignKeyConstraint| no_sqlite_key(key, schema, &options);
-        let Some(held) =
-            Capture::of(at, written, schema, &options, None, (&observed, &mut no_key))?
-        else {
-            continue;
-        };
-        drops.extend(held.drop_observers()?);
-        let index = quoted_ident(&format!("{}{SUFFIX}_frame", held.names.base));
-        if let Some(capture) =
-            Capture::of(at, written, schema, &options, Some(rename), (&observed, &mut no_key))?
-        {
-            creates.extend(sqlite(
-                &format!(
-                    "ALTER TABLE {} RENAME TO {}; DROP INDEX IF EXISTS {index};",
-                    held.records, capture.records
-                ),
-                |parser| parser.parse_statements(),
-            )?);
-            creates.extend(capture.create_index()?);
-            creates.extend(capture.observers()?);
-        }
-    }
-    Ok((drops, creates))
-}
-
-/// Rebuilds the row observers of an existing table.
-///
-/// # Errors
-///
-/// Fails when the schema cannot resolve a foreign key.
-pub(crate) fn triggers_on(
-    owner: Option<&str>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Vec<Statement>, Error> {
-    let mut statements = Vec::new();
-    for capture in &Captures::of(schema, options)?.0 {
-        for statement in capture.observers()? {
-            let Statement::CreateTrigger(trigger) = &statement else { continue };
-            if owner.is_none_or(|owner| {
-                owner.eq_ignore_ascii_case(&last_ident_value_or_display(&trigger.table_name))
-            }) {
-                statements.push(statement);
-            }
-        }
-    }
-    Ok(statements)
 }

@@ -40,12 +40,11 @@ use sql_traits::{
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, AlterTableType, AlterType, AlterTypeOperation, AlterView,
     AlterViewOperation, BeginTransactionKind, BinaryOperator, CascadeOption, ColumnDef,
-    ColumnOption, CreateFunction, CreateView, Delete, DescribeAlias, DiscardObject, DropBehavior,
-    ExceptionWhen, Expr, FromTable, Ident, Merge, ObjectName, ObjectNamePart, ObjectType,
-    RenameTable, RenameTableNameKind, Set, Statement, TransactionAccessMode, TransactionMode,
-    TransactionModifier, TriggerEvent, TriggerPeriod, Truncate, TruncateIdentityOption,
-    TruncateTableTarget, UnaryOperator, UserDefinedTypeRepresentation, VacuumStatement,
-    helpers::attached_token::AttachedToken,
+    ColumnOption, CreateFunction, CreateView, Delete, DescribeAlias, DiscardObject, ExceptionWhen,
+    Expr, FromTable, Ident, Merge, ObjectName, ObjectNamePart, ObjectType, Set, Statement,
+    TransactionAccessMode, TransactionMode, TransactionModifier, TriggerEvent, TriggerPeriod,
+    Truncate, TruncateIdentityOption, TruncateTableTarget, UnaryOperator,
+    UserDefinedTypeRepresentation, VacuumStatement, helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -60,9 +59,9 @@ use crate::{
         },
         object_name::{
             append_suffix, last_ident, last_ident_value_or_display,
-            normalize_schema_qualified_object_name_for_sqlite, quoted_ident, reads_column,
-            resolve_declared_table, resolve_translation_table, same_identifier,
-            sqlite_unqualified_object_name, unqualify_own_columns,
+            normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
+            resolve_declared_table, resolve_translation_table, sqlite_unqualified_object_name,
+            unqualify_own_columns,
         },
         placeholder::rewrite_placeholders_for_sqlite,
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
@@ -73,15 +72,13 @@ use crate::{
             column::translate_column_def,
             condition_injection::inject_condition_into_dml_statement,
             create_trigger::{TriggerRelation, trigger_relation},
-            drop_column_rebuild,
-            hidden_referenced_rows::{self, Rename, declared},
+            hidden_referenced_rows::{self, declared},
             nulls_not_distinct::{companion_drops, table_companions},
             off_replica::{self, OffReplica, Write},
             overlay,
             rls::{
-                drop_view_statements, generate_rls_statements_with_context,
-                generate_view_statements, rename_table_for_rls, validate_table_policies,
-                write_guard_condition_expr,
+                generate_rls_statements_with_context, generate_view_statements,
+                rename_table_for_rls, validate_table_policies, write_guard_condition_expr,
             },
             unfired::is_unfired,
             vector::{generate_vec0_statements, has_vector_columns},
@@ -801,8 +798,7 @@ fn translate_alter_table(
     // the way TRUNCATE's does. No wrapper rebuild is needed: every generated
     // RLS object is built from the one final schema snapshot, so the view and
     // triggers already speak the post-ALTER shape, and this redirected ALTER
-    // is what brings the backing table up to it. A rename never reaches here
-    // on a secured table, `reject_rename_of_secured_table` refuses it first.
+    // is what brings the backing table up to it.
     let normalized_name = if names_table_with_backing(schema, &alter_table.name, options)? {
         append_suffix(
             &normalize_schema_qualified_object_name_for_sqlite(schema, &alter_table.name)?,
@@ -813,60 +809,12 @@ fn translate_alter_table(
     };
 
     let mut statements = Vec::with_capacity(alter_table.operations.len());
-    for (position, operation) in alter_table.operations.iter().enumerate() {
-        let (drops, moved) = match operation {
-            AlterTableOperation::RenameTable {
-                table_name: RenameTableNameKind::To(to) | RenameTableNameKind::As(to),
-            } => {
-                hidden_referenced_rows::moved(Rename::new(&alter_table.name, to), schema, options)?
-            }
-            _ => (Vec::new(), Vec::new()),
-        };
+    for operation in &alter_table.operations {
         let Some(translated) =
             translate_alter_table_operation(operation, alter_table, schema, options, emit)?
         else {
             continue;
         };
-        statements.extend(drops);
-        if let AlterTableOperation::DropColumn { column_names, .. } = operation {
-            let written = options.written_schema().unwrap_or(schema);
-            let mut dependents = check_triggers::dropped_triggers(
-                &alter_table.name,
-                column_names,
-                written,
-                options,
-            )?;
-            dependents.extend(dropped_column_indexes(
-                &alter_table.name,
-                column_names,
-                schema,
-                options,
-                emit,
-            )?);
-            dependents.extend(hidden_referenced_rows::dropped(
-                &alter_table.name,
-                Some(column_names),
-                written,
-                schema,
-                options,
-            )?);
-            // An earlier drop of the same statement may have taken a dependent
-            // already.
-            dependents.retain(|dependent| !statements.contains(dependent));
-            statements.extend(dependents);
-            if let Some(rebuilt) = drop_column_rebuild::rebuild(
-                alter_table,
-                position,
-                column_names,
-                &normalized_name,
-                &statements,
-                schema,
-                options,
-            )? {
-                statements.extend(rebuilt);
-                continue;
-            }
-        }
         // Every field is named rather than spread from the input, so a field
         // added upstream fails to compile here instead of reaching SQLite
         // unexamined. Four of them did exactly that before this was tightened.
@@ -883,7 +831,6 @@ fn translate_alter_table(
             table_type: None,
             end_token: alter_table.end_token.clone(),
         }));
-        statements.extend(moved);
     }
     let added = hidden_referenced_rows::keys_added_by(alter_table);
     if added > 0 {
@@ -891,93 +838,6 @@ fn translate_alter_table(
     }
 
     Ok(statements)
-}
-
-/// Orders `names`, tables `written` holds, so each comes before the tables its
-/// foreign keys reference, which SQLite refuses to drop while a row points in.
-fn referencing_first(names: &mut Cow<'_, [ObjectName]>, written: &ParserDB) -> Result<(), Error> {
-    if names.len() < 2 {
-        return Ok(());
-    }
-    let mut tables = Vec::with_capacity(names.len());
-    for name in names.iter() {
-        tables.push(resolve_translation_table(written, name)?);
-    }
-    // `targets[from]` lists the positions of the tables `from` references.
-    let mut targets = vec![Vec::new(); tables.len()];
-    for (from, table) in tables.iter().enumerate() {
-        let Some(table) = table else { continue };
-        for key in table.foreign_keys(written)? {
-            let referenced = key.referenced_table(written)?;
-            targets[from].extend(tables.iter().enumerate().filter_map(|(to, other)| {
-                (to != from && other.is_some_and(|other| core::ptr::eq(other, referenced)))
-                    .then_some(to)
-            }));
-        }
-    }
-    let mut left: Vec<usize> = (0..names.len()).collect();
-    let mut order = Vec::with_capacity(left.len());
-    while !left.is_empty() {
-        // A cycle, which only a key the replica leaves out closes, keeps its
-        // written order.
-        let next = left
-            .iter()
-            .position(|&to| !left.iter().any(|&from| targets[from].contains(&to)))
-            .unwrap_or(0);
-        order.push(left.remove(next));
-    }
-    if order.iter().enumerate().any(|(position, &index)| position != index) {
-        *names = Cow::Owned(order.into_iter().map(|index| names[index].clone()).collect());
-    }
-    Ok(())
-}
-
-/// Drops of the indexes of `table` that read one of `columns`, which
-/// PostgreSQL drops along with the column, translated as a `DROP INDEX`.
-fn dropped_column_indexes(
-    table: &ObjectName,
-    columns: &[Ident],
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    emit: crate::warnings::WarningSink<'_>,
-) -> Result<Vec<Statement>, Error> {
-    let written = options.written_schema().unwrap_or(schema);
-    let Some(stored) = resolve_translation_table(written, table)? else {
-        return Ok(Vec::new());
-    };
-    let names: Vec<ObjectName> = stored
-        .indices(written)?
-        .filter(|index| {
-            let index = index.attribute();
-            columns.iter().any(|column| {
-                index.columns.iter().any(|key| reads_column(&key.column.expr, column))
-                    || index.include.iter().any(|included| same_identifier(included, column))
-                    || index
-                        .predicate
-                        .as_ref()
-                        .is_some_and(|predicate| reads_column(predicate, column))
-            })
-        })
-        .filter_map(|index| index.attribute().name.clone())
-        .collect();
-    let mut drops = Vec::new();
-    // SQLite drops one index per statement.
-    for name in names {
-        drops.extend(
-            Statement::Drop {
-                object_type: ObjectType::Index,
-                if_exists: false,
-                names: vec![name],
-                cascade: false,
-                restrict: false,
-                purge: false,
-                temporary: false,
-                table: None,
-            }
-            .translate_with_warnings(schema, options, emit)?,
-        );
-    }
-    Ok(drops)
 }
 
 /// Refuses the `ALTER TABLE` clauses that cannot reach SQLite, so
@@ -1048,20 +908,10 @@ fn reject_untranslatable_alter_table_clauses(
 
 /// Translates a single `ALTER TABLE` operation.
 ///
-/// SQLite supports `RENAME TO`, `RENAME COLUMN`, `ADD COLUMN` (since 3.1.1),
-/// and `DROP COLUMN` (since 3.35.0), all below the declared 3.47.0 floor.
-///
 /// `Ok(None)` means the operation is consumed elsewhere in the pipeline and
 /// correctly contributes no `ALTER TABLE` of its own. Anything with no SQLite
 /// form is an error rather than a silent drop, because dropping it would change
 /// which rows the database accepts or returns.
-///
-/// A rename is checked rather than passed through. PostgreSQL spells it
-/// `RENAME TO <bare name>` and nothing else, so the two spellings `sqlparser`
-/// also accepts are refused: `RENAME AS` is MySQL, and a schema-qualified
-/// target is a syntax error in PostgreSQL. Both are also syntax errors in
-/// SQLite (`near "AS"` and `near "."`), so passing either through would emit
-/// SQL that cannot run.
 fn translate_alter_table_operation(
     operation: &AlterTableOperation,
     alter_table: &AlterTable,
@@ -1070,36 +920,6 @@ fn translate_alter_table_operation(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<AlterTableOperation>, Error> {
     match operation {
-        AlterTableOperation::RenameTable { table_name } => {
-            reject_untranslatable_rename_target(table_name, alter_table)?;
-            Ok(Some(operation.clone()))
-        }
-        AlterTableOperation::RenameColumn { .. } => Ok(Some(operation.clone())),
-        AlterTableOperation::DropColumn {
-            has_column_keyword,
-            column_names,
-            if_exists,
-            drop_behavior,
-        } => {
-            if matches!(drop_behavior, Some(DropBehavior::Cascade)) {
-                return Err(Error::forward_refusal(format!(
-                    "ALTER TABLE {} DROP COLUMN {} CASCADE cannot be translated. CASCADE drops \
-                     every object that depends on the column, which SQLite cannot do. Remove \
-                     the CASCADE clause; SQLite always behaves as RESTRICT and refuses the \
-                     drop when a dependency exists.",
-                    alter_table.name,
-                    column_names.iter().map(|n| n.value.as_str()).collect::<Vec<_>>().join(", ")
-                )));
-            }
-            // RESTRICT is PostgreSQL's default behaviour spelled out; omit the
-            // keyword, which SQLite does not accept.
-            Ok(Some(AlterTableOperation::DropColumn {
-                has_column_keyword: *has_column_keyword,
-                column_names: column_names.clone(),
-                if_exists: *if_exists,
-                drop_behavior: None,
-            }))
-        }
         AlterTableOperation::AddColumn {
             column_keyword,
             if_not_exists,
@@ -1200,57 +1020,6 @@ fn reject_unsupported_added_column(column_def: &ColumnDef, table_name: &str) -> 
         )));
     }
     Ok(())
-}
-
-/// Refuses the rename spellings PostgreSQL does not have.
-///
-/// PostgreSQL accepts exactly `ALTER TABLE <name> RENAME TO <bare name>`.
-/// `sqlparser`'s PostgreSQL dialect is looser and also produces
-/// `RenameTableNameKind::As` for `RENAME AS`, which is MySQL, and accepts a
-/// schema-qualified target. Both were verified rejected by PostgreSQL 16, so
-/// input containing either is not the PostgreSQL this crate translates, and
-/// both are syntax errors in SQLite as well.
-fn reject_untranslatable_rename_target(
-    table_name: &RenameTableNameKind,
-    alter_table: &AlterTable,
-) -> Result<(), Error> {
-    let RenameTableNameKind::To(target) = table_name else {
-        return Err(Error::forward_refusal(format!(
-            "ALTER TABLE {} RENAME AS is MySQL syntax, which PostgreSQL rejects and SQLite rejects \
-             with `near \"AS\": syntax error`. Write RENAME TO instead.",
-            alter_table.name
-        )));
-    };
-
-    if target.0.len() > 1 {
-        return Err(Error::forward_refusal(format!(
-            "ALTER TABLE {} RENAME TO {target} cannot name a schema for the new table. PostgreSQL \
-             rejects a qualified target, since a rename never moves a table between schemas, and \
-             SQLite rejects it too. Name the new table alone.",
-            alter_table.name
-        )));
-    }
-
-    Ok(())
-}
-
-/// Refuses `RENAME TABLE`, which is MySQL rather than PostgreSQL.
-///
-/// `sqlparser` parses it under the PostgreSQL dialect, but PostgreSQL 16
-/// rejects it outright, so a file containing it is not the input this crate
-/// accepts. SQLite has no `RENAME` statement either, only the `ALTER TABLE`
-/// clause, so passing it through would emit `near "RENAME": syntax error`.
-fn reject_rename_table(renames: &[RenameTable]) -> Error {
-    let rewritten = renames
-        .iter()
-        .map(|rename| format!("ALTER TABLE {} RENAME TO {}", rename.old_name, rename.new_name))
-        .collect::<Vec<_>>()
-        .join("; ");
-
-    Error::forward_refusal(format!(
-        "RENAME TABLE is MySQL syntax, which PostgreSQL rejects, and SQLite has no RENAME \
-         statement at all. Write it as PostgreSQL would: {rewritten}."
-    ))
 }
 
 /// Translates a top-level `TRUNCATE` as [`truncation`] does, refusing what
@@ -2427,13 +2196,13 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                      nothing of the kind can exist in the output to refresh.",
                 ));
             }
-            // DROP TABLE/VIEW/INDEX - translate to SQLite (strip
-            // CASCADE/RESTRICT, after rebuilding the tables whose keys a
-            // CASCADE drops)
+            // DROP INDEX - translate to SQLite (strip CASCADE/RESTRICT)
             Self::Drop { object_type, if_exists, names, cascade, .. } => {
                 match object_type {
-                    // SQLite supports these object types
-                    ObjectType::Table | ObjectType::View | ObjectType::Index => {
+                    ObjectType::Table | ObjectType::View => {
+                        unreachable!("`drop_or_rename` refuses dropping a table or a view")
+                    }
+                    ObjectType::Index => {
                         // `schema` has already dropped the index.
                         let written = options.written_schema().unwrap_or(schema);
                         let mut kept = Cow::Borrowed(names.as_slice());
@@ -2448,78 +2217,16 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                                 kept.to_mut().remove(position);
                             }
                         }
-                        if kept.is_empty() {
-                            return Ok(Vec::new());
-                        }
                         // SQLite drops one object per statement.
                         let mut statements = Vec::with_capacity(kept.len());
-                        if *object_type == ObjectType::Table {
-                            referencing_first(&mut kept, written)?;
-                            if *cascade {
-                                statements.extend(drop_column_rebuild::cut_keys(
-                                    self, names, schema, options,
-                                )?);
-                            }
-                        }
                         for name in kept.iter() {
-                            let view = match object_type {
-                                ObjectType::View => super::view_writes::resolve_view(name, schema)?,
-                                _ => None,
-                            };
-                            if let Some(view) = view {
-                                match ViewForm::of(view, schema, options)? {
-                                    ViewForm::Off => continue,
-                                    ViewForm::Table => {
-                                        statements.push(ast_builder::drop_table(
-                                            view_table::sqlite_name(view, schema)?,
-                                            *if_exists,
-                                        ));
-                                        continue;
-                                    }
-                                    ViewForm::View => {}
-                                }
-                            }
-                            let table = match object_type {
-                                ObjectType::Table => resolve_translation_table(schema, name)?,
-                                _ => None,
-                            };
-                            match table {
-                                Some(table) if has_backing_table(table, schema, options)? => {
-                                    statements.extend(drop_view_statements(
-                                        table, schema, options, *if_exists,
-                                    )?);
-                                }
-                                _ => {
-                                    statements.push(ast_builder::drop_object(
-                                        *object_type,
-                                        normalize_schema_qualified_object_name_for_sqlite(
-                                            schema, name,
-                                        )?,
-                                        *if_exists,
-                                    ));
-                                }
-                            }
+                            statements.push(ast_builder::drop_object(
+                                *object_type,
+                                normalize_schema_qualified_object_name_for_sqlite(schema, name)?,
+                                *if_exists,
+                            ));
                         }
-                        if *object_type == ObjectType::Index {
-                            statements.extend(companion_drops(&kept, written));
-                        }
-                        if *object_type == ObjectType::Table {
-                            // SQLite leaves a deferred queue table behind.
-                            statements.extend(
-                                options
-                                    .deferred_triggers()
-                                    .iter()
-                                    .filter(|trigger| names.iter().any(|name| trigger.is_on(name)))
-                                    .map(|trigger| trigger.drop_payload(true)),
-                            );
-                            // Their keys' triggers sit on the referenced
-                            // tables.
-                            for name in kept.iter() {
-                                statements.extend(hidden_referenced_rows::dropped(
-                                    name, None, written, schema, options,
-                                )?);
-                            }
-                        }
+                        statements.extend(companion_drops(&kept, written));
                         statements
                     }
                     // These never reached the output, so a drop removes nothing
@@ -2633,14 +2340,6 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                 drop_with_warning("ALTER DEFAULT PRIVILEGES", REASON_ACCESS_CONTROL, emit)
             }
             Self::Deny { .. } => drop_with_warning("DENY", REASON_ACCESS_CONTROL, emit),
-            Self::AlterType(AlterType { name, operation: AlterTypeOperation::Rename(_) })
-                if crate::impls::enum_type::is_enum(
-                    &sqlparser::ast::DataType::Custom(name.clone(), Vec::new()),
-                    schema,
-                ) =>
-            {
-                Vec::new()
-            }
             Self::AlterType(AlterType {
                 operation: AlterTypeOperation::RenameValue(_), ..
             }) => {
@@ -2673,7 +2372,9 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
             Self::CreateFunction(create_function) => {
                 translate_create_function(create_function, options, emit)
             }
-            Self::DropFunction { .. } => drop_with_warning("DROP FUNCTION", REASON_FUNCTION, emit),
+            Self::DropFunction(_) | Self::RenameTable(_) => {
+                unreachable!("`drop_or_rename` refuses dropping a function and renaming a table")
+            }
             Self::AlterFunction(_) => {
                 drop_with_warning("ALTER FUNCTION", REASON_ACCESS_CONTROL, emit)
             }
@@ -2772,7 +2473,6 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
             Statement::AlterTable(alter_table) => {
                 translate_alter_table(alter_table, schema, options, emit)?
             }
-            Statement::RenameTable(renames) => return Err(reject_rename_table(renames)),
             Statement::Truncate(truncate) => translate_truncate(truncate, schema, options, emit)?,
             Statement::Copy {
                 source,

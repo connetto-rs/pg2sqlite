@@ -126,12 +126,6 @@ impl Outline {
         self.transactions[statement.index()]
     }
 
-    /// Whether statement `index` of the batch runs inside an explicit
-    /// transaction.
-    pub(crate) fn in_transaction(&self, index: usize) -> bool {
-        self.transactions[index].is_some()
-    }
-
     /// Whether an explicit transaction is open when statement `index` of the
     /// batch starts.
     pub(crate) fn open_before(&self, index: usize) -> bool {

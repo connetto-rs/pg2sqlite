@@ -783,6 +783,50 @@ fn memos() -> String {
     )
 }
 
+/// The name and definition of each object a connection's `temp` schema holds.
+fn temp_objects(connection: &mut SqliteConnection) -> Vec<(String, Option<String>)> {
+    diesel::table! {
+        temp.sqlite_master (name) {
+            name -> Text,
+            sql -> Nullable<Text>,
+        }
+    }
+    sqlite_master::table
+        .select((sqlite_master::name, sqlite_master::sql))
+        .order(sqlite_master::name)
+        .load(connection)
+        .expect("read the temp catalogue")
+}
+
+/// A column added to a table with policies reaches a new connection, which
+/// holds every `temp` object of that table as well.
+#[test]
+fn an_added_column_reaches_a_new_connection_with_the_temp_objects() {
+    diesel::table! {
+        memos (id) {
+            id -> Integer,
+            extra -> Nullable<Integer>,
+        }
+    }
+    let (files, script) = initialized(
+        "added-column",
+        &format!("{}\nALTER TABLE memos ADD COLUMN extra INT;", memos()),
+        &items_options(),
+    );
+    let without = translate(&memos(), &items_options()).expect("translate");
+    let mut carol = files.connect("carol");
+    run(&mut carol, without.connect().expect("connection program"));
+    let mut bob = files.connect("bob");
+    run(&mut bob, script.connect().expect("connection program"));
+    let names = |connection: &mut SqliteConnection| {
+        temp_objects(connection).into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut bob), names(&mut carol));
+    let extras: Vec<Option<i32>> =
+        memos::table.select(memos::extra).load(&mut bob).expect("read the added column");
+    assert!(extras.is_empty(), "{extras:?}");
+}
+
 /// `ITEMS` with the view's update granted on one column alone.
 const COLUMN_GRANTED_ITEMS: &str = "
     CREATE ROLE app;

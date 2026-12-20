@@ -38,7 +38,7 @@ use crate::{
 /// The schema a trigger's function is read from, the one its `CREATE
 /// TRIGGER` was written against, since PostgreSQL runs the function and
 /// resolves its names as they stand where the trigger fires. `schema`, the
-/// epoch's, keeps the replica's shape.
+/// batch's, keeps the replica's shape.
 pub(crate) fn body_schema<'s>(
     schema: &'s ParserDB,
     options: &'s crate::options::TranslationContext<'_>,
@@ -350,8 +350,8 @@ fn generate_standard_trigger_body(
         period: part.period,
         skip_clears: part.skip_clears.clone(),
     };
-    // A definer body runs as its owner, read from the epoch like row-level
-    // security.
+    // A definer body runs as its owner, read from the batch's schema like
+    // row-level security.
     let function = crate::traits::schema::trigger_function(schema, function_name)?;
     let owner = function
         .map(|function| super::definer::definer_owner(function, schema))

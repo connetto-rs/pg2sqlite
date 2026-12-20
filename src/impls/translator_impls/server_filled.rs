@@ -72,7 +72,7 @@ type Firing<'f> = Option<Vec<(&'f str, Expr)>>;
 /// answers the triggers enforcing them on the writes those triggers do not
 /// fire on.
 ///
-/// `stored` is the table as `written` holds it, `schema`, the epoch's, holds
+/// `stored` is the table as `written` holds it, `schema`, the batch's, holds
 /// the triggers' functions, and `written`, the schema the statement was
 /// written against, the table's checks with the names PostgreSQL gives them.
 /// `relation` is the table's name as PostgreSQL reports it. `options` is the

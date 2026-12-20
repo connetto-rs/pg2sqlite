@@ -703,6 +703,43 @@ fn migrated_replica(schema: &str, body: &str, migration: &str) -> SqliteConnecti
     )
 }
 
+/// A late trigger and foreign key retain stored rows and indexes.
+#[test]
+fn late_triggers_and_keys_keep_rows_and_indexes() {
+    let source = "
+        CREATE TABLE parents (id INT PRIMARY KEY);
+        CREATE TABLE children (id INT PRIMARY KEY);
+        CREATE INDEX children_identity ON children (id);
+        INSERT INTO parents VALUES (1);
+        INSERT INTO children VALUES (2);
+        CREATE TABLE commands (id INT PRIMARY KEY);
+        CREATE FUNCTION remove_parent() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN DELETE FROM parents WHERE id = NEW.id; DELETE FROM children; RETURN NEW; END $$;
+        CREATE TRIGGER remove_parent AFTER INSERT ON commands
+            FOR EACH ROW EXECUTE FUNCTION remove_parent();
+        ALTER TABLE children ADD COLUMN parent INT REFERENCES parents(id);
+        UPDATE children SET parent = 1;";
+    let statements =
+        translated(source, "INSERT INTO commands VALUES (NEW.id);", &Pg2SqliteOptions::default());
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    for statement in statements {
+        connection.batch_execute(&statement).expect("apply translated statement");
+    }
+    let count = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+        "(SELECT count(*) FROM children INDEXED BY children_identity WHERE id = 2 AND parent = 1)",
+    ))
+    .get_result::<i64>(&mut connection)
+    .expect("read preserved row through its index");
+    assert_eq!(count, 1);
+    assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION);
+    let count = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+        "(SELECT count(*) FROM children WHERE id = 2 AND parent = 1)",
+    ))
+    .get_result::<i64>(&mut connection)
+    .expect("read row after refused trigger");
+    assert_eq!(count, 1);
+}
+
 #[test]
 fn a_key_added_later_checks_an_existing_body() {
     let mut connection = migrated_replica(

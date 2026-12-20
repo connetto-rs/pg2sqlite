@@ -13,9 +13,8 @@ use sql_traits::{
     utils::walk::{Walk, walk_statements_mut},
 };
 use sqlparser::ast::{
-    AlterTableOperation, ColumnOption, CreateTable, CreateTrigger, FromTable, Grant, GrantObjects,
-    ObjectName, ObjectNamePart, ObjectType, RenameTableNameKind, Revoke, SetExpr, Statement,
-    TableConstraint, TableFactor, TableObject,
+    AlterTableOperation, ColumnOption, CreateTable, CreateTrigger, FromTable, ObjectName,
+    ObjectNamePart, ObjectType, SetExpr, Statement, TableConstraint, TableFactor, TableObject,
 };
 
 #[cfg(not(feature = "std"))]
@@ -138,17 +137,6 @@ impl Placed {
         }
     }
 
-    /// Places a rebound statement, keeping the home of the object it creates.
-    pub(crate) fn place_rebound(&mut self, statement: &mut Statement) -> Result<Placement, Error> {
-        place_statement(
-            statement,
-            &self.attached_schema,
-            &self.homes,
-            &self.logical_storage,
-            &mut self.trigger_homes,
-        )
-    }
-
     /// Whether the object a statement creates, changes or writes lives in the
     /// connection's `temp` storage.
     pub(crate) fn is_connection_local(&self, statement: &Statement) -> bool {
@@ -258,60 +246,10 @@ fn layout(
     Ok((homes, logical_storage))
 }
 
-/// The `temp` statements that recreate, on a new connection, the connection
-/// objects of every persistent table, view and trigger `schema` holds once
-/// `sources`, the committed statements of the batch, have run, `None` without
-/// attached tables, where no such object lives in `temp`.
-///
-/// The creations translate as one batch declaring them would, against
-/// `schema` and in `context`, so each object takes the grants, policies,
-/// owners and sibling triggers `schema` gives it. Tables come first, then
-/// views, then triggers, so each object exists before a trigger on it. A
-/// trigger on a `TEMP` relation is left to the batch that created it.
-pub(crate) fn final_connection(
-    schema: &ParserDB,
-    sources: &[&Statement],
-    context: &TranslationContext<'_>,
-) -> Result<Option<Vec<Statement>>, Error> {
-    let Some(attached) = context.get_attached_tables() else { return Ok(None) };
-    let temporary = temporary_relations(schema, sources.iter().copied());
-    let mut creations = Vec::new();
-    for table in schema.tables().filter(|table| !table.temporary) {
-        creations.push(Statement::CreateTable(as_declared(table, schema)?));
-    }
-    creations.extend(schema.views().filter(|view| !view.is_temporary()).map(creation));
-    creations.extend(
-        final_triggers(schema, sources)
-            .into_iter()
-            .filter(|trigger| !temporary.contains(&folded(&trigger.table_name)))
-            .map(Statement::CreateTrigger),
-    );
-    let translated = crate::pg2sqlite::translate_creations(&creations, schema, context)?;
-    let units: Vec<(&Statement, &[Statement])> =
-        creations.iter().zip(translated.iter().map(Vec::as_slice)).collect();
-    let (homes, logical_storage) = layout(&units, schema, context)?;
-    drop(units);
-    let mut trigger_homes = Homes::new();
-    let mut connection = Vec::new();
-    for mut statement in translated.into_iter().flatten() {
-        let placement = place_statement(
-            &mut statement,
-            attached.schema(),
-            &homes,
-            &logical_storage,
-            &mut trigger_homes,
-        )?;
-        if placement == Placement::Temp {
-            connection.push(statement);
-        }
-    }
-    Ok(Some(connection))
-}
-
 /// The translations of the views and the tables a view stands for that
 /// `earlier` holds and a statement of `sources` or `emitted` or `reached`
 /// names, and of those the views they emit read in turn. A name the batch
-/// creates, drops, alters or renames is left to the batch.
+/// creates or alters is left to the batch.
 ///
 /// A view an earlier translation emitted reads what its translation against
 /// `earlier` reads, which tells whether it lives in `temp`.
@@ -355,8 +293,8 @@ fn rebuilt_earlier<'r>(
     Ok(rebuilt)
 }
 
-/// Adds the tables, views and indexes `statement` creates, drops, alters or
-/// renames to `names`, under each name they have before and after it.
+/// Adds the tables, views and indexes `statement` creates, drops or alters
+/// to `names`.
 fn add_changed_names(statement: &Statement, names: &mut BTreeSet<String>) {
     let mut add = |name: &ObjectName| {
         names.insert(key(&last_ident_value_or_display(name)));
@@ -370,152 +308,8 @@ fn add_changed_names(statement: &Statement, names: &mut BTreeSet<String>) {
             names: dropped,
             ..
         } => dropped.iter().for_each(add),
-        Statement::AlterTable(alter) => {
-            add(&alter.name);
-            for operation in &alter.operations {
-                if let AlterTableOperation::RenameTable {
-                    table_name: RenameTableNameKind::As(to) | RenameTableNameKind::To(to),
-                } = operation
-                {
-                    add(to);
-                }
-            }
-        }
-        Statement::RenameTable(renames) => {
-            for rename in renames {
-                add(&rename.old_name);
-                add(&rename.new_name);
-            }
-        }
         _ => {}
     }
-}
-
-/// The folded names of the `TEMP` relations `schema` holds or `sources`
-/// create, and of the indexes `sources` create on them.
-pub(crate) fn temporary_relations<'s>(
-    schema: &ParserDB,
-    sources: impl IntoIterator<Item = &'s Statement>,
-) -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = schema
-        .tables()
-        .filter(|table| table.temporary)
-        .map(|table| key(table.table_name()))
-        .chain(schema.views().filter(|view| view.is_temporary()).map(|view| key(view.view_name())))
-        .collect();
-    for statement in sources {
-        match statement {
-            Statement::CreateTable(create) if create.temporary || in_pg_temp(&create.name) => {
-                names.insert(folded(&create.name));
-            }
-            Statement::CreateView(view) if view.temporary || in_pg_temp(&view.name) => {
-                names.insert(folded(&view.name));
-            }
-            Statement::CreateIndex(index) if names.contains(&folded(&index.table_name)) => {
-                names.extend(index.name.as_ref().map(folded));
-            }
-            _ => {}
-        }
-    }
-    names
-}
-
-/// The triggers `schema` holds and those `sources` create, less those a later
-/// statement of `sources` drops or takes with its relation, each on the name
-/// its relation has once `sources` have run. The translation schema holds
-/// none of the batch's own triggers.
-fn final_triggers(schema: &ParserDB, sources: &[&Statement]) -> Vec<CreateTrigger> {
-    let same = |left: &ObjectName, right: &ObjectName| folded(left) == folded(right);
-    let mut triggers: Vec<CreateTrigger> = schema.triggers().cloned().collect();
-    for statement in sources {
-        match statement {
-            Statement::CreateTrigger(create) => {
-                triggers.retain(|kept| {
-                    !same(&kept.name, &create.name) || !same(&kept.table_name, &create.table_name)
-                });
-                triggers.push(create.clone());
-            }
-            Statement::DropTrigger(drop) => {
-                triggers.retain(|kept| {
-                    !same(&kept.name, &drop.trigger_name)
-                        || drop
-                            .table_name
-                            .as_ref()
-                            .is_some_and(|table| !same(&kept.table_name, table))
-                });
-            }
-            Statement::Drop {
-                object_type: ObjectType::Table | ObjectType::View, names, ..
-            } => {
-                triggers.retain(|kept| !names.iter().any(|name| same(&kept.table_name, name)));
-            }
-            Statement::AlterTable(alter) => {
-                for operation in &alter.operations {
-                    if let AlterTableOperation::RenameTable {
-                        table_name: RenameTableNameKind::As(to) | RenameTableNameKind::To(to),
-                    } = operation
-                    {
-                        for kept in &mut triggers {
-                            if same(&kept.table_name, &alter.name) {
-                                kept.table_name = to.clone();
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    triggers
-}
-
-/// The SQLite-folded last part of `name`.
-fn folded(name: &ObjectName) -> String {
-    key(&last_ident_value_or_display(name))
-}
-
-/// Whether `name` is qualified by PostgreSQL's `pg_temp` schema.
-fn in_pg_temp(name: &ObjectName) -> bool {
-    name.0.len() > 1
-        && name.0[0].as_ident().is_some_and(|schema| schema.value.eq_ignore_ascii_case("pg_temp"))
-}
-
-/// Whether `statement` changes relations of `relations` alone, creating,
-/// dropping or altering them or a trigger, index, policy or grant on them,
-/// or reads and writes rows without changing any relation.
-pub(crate) fn changes_only(statement: &Statement, relations: &BTreeSet<String>) -> bool {
-    let mut changed = BTreeSet::new();
-    add_changed_names(statement, &mut changed);
-    let mut add = |name: &ObjectName| {
-        changed.insert(key(&last_ident_value_or_display(name)));
-    };
-    match statement {
-        Statement::CreateTrigger(trigger) => add(&trigger.table_name),
-        Statement::DropTrigger(drop) => {
-            let Some(table) = &drop.table_name else { return false };
-            add(table);
-        }
-        Statement::CreateIndex(index) => add(&index.table_name),
-        Statement::CreatePolicy(policy) => add(&policy.table_name),
-        Statement::AlterPolicy(policy) => add(&policy.table_name),
-        Statement::DropPolicy(policy) => add(&policy.table_name),
-        Statement::Grant(Grant {
-            objects: Some(GrantObjects::Tables(names) | GrantObjects::Views(names)),
-            ..
-        })
-        | Statement::Revoke(Revoke {
-            objects: Some(GrantObjects::Tables(names) | GrantObjects::Views(names)),
-            ..
-        }) => names.iter().for_each(add),
-        Statement::Insert(_)
-        | Statement::Update(_)
-        | Statement::Delete(_)
-        | Statement::Query(_)
-        | Statement::Merge(_) => {}
-        _ if changed.is_empty() => return false,
-        _ => {}
-    }
-    changed.iter().all(|name| relations.contains(name))
 }
 
 /// Adds the relations `statement` reads, writes, or creates or drops a
@@ -649,7 +443,6 @@ fn attached_storage(
     }
 
     for &(input, emitted) in units {
-        reject_rename(input, attached)?;
         let Some(subject) = subject_table(input) else {
             continue;
         };
@@ -698,41 +491,6 @@ fn subject_table(input: &Statement) -> Option<String> {
         Statement::AlterTable(alter) => Some(last_ident_value_or_display(&alter.name)),
         _ => None,
     }
-}
-
-/// Refuses renaming a table to or from a listed name.
-fn reject_rename(input: &Statement, attached: &AttachedTables) -> Result<(), Error> {
-    let renames: Vec<(&ObjectName, &ObjectName)> = match input {
-        Statement::AlterTable(alter) => {
-            alter
-                .operations
-                .iter()
-                .filter_map(|operation| {
-                    match operation {
-                        AlterTableOperation::RenameTable {
-                            table_name: RenameTableNameKind::As(to) | RenameTableNameKind::To(to),
-                        } => Some((&alter.name, to)),
-                        _ => None,
-                    }
-                })
-                .collect()
-        }
-        Statement::RenameTable(renames) => {
-            renames.iter().map(|rename| (&rename.old_name, &rename.new_name)).collect()
-        }
-        _ => return Ok(()),
-    };
-    for (from, to) in renames {
-        let (from, to) = (last_ident_value_or_display(from), last_ident_value_or_display(to));
-        if attached.contains(&from) || attached.contains(&to) {
-            return Err(unusable(format!(
-                "`{from}` is renamed to `{to}`, and the list for the attached schema `{}` names \
-                 the table by one of the two. Create the table under its final name",
-                attached.schema()
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Where every created table, view and index lives, with views closed over

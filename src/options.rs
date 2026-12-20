@@ -1,6 +1,6 @@
 //! Submodule defining a struct providing options for the translation.
 
-use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
+use alloc::{borrow::Cow, collections::BTreeSet};
 
 use sql_traits::{
     structs::{
@@ -18,7 +18,6 @@ use crate::{
         request_zone::{RequestZone, ZoneUnavailable},
         translator_impls::{
             array::WholeRow,
-            drop_column_rebuild::StatementHistory,
             helper_answers::HelperSets,
             trigger_row::{TriggerRow, TriggerRows},
             trigger_slots::{TableKey, table_key},
@@ -292,9 +291,6 @@ pub(crate) struct PrewalkCatalogs {
     /// the triggers it fires run as, since SQLite fixes a key's actions with
     /// its table.
     batch_triggers: Vec<TableTrigger>,
-    /// The tables the batch renames, in its order, each from its name to the
-    /// new one.
-    batch_renames: Vec<(TableKey, TableKey)>,
     /// Every trigger a schema of the batch holds, those of the schema it
     /// starts from and each version of one the batch creates, on the table
     /// it is created on.
@@ -311,9 +307,6 @@ pub(crate) struct PrewalkCatalogs {
     helper_functions: core::cell::RefCell<Vec<crate::script::HelperFunction>>,
     body_tables: core::cell::RefCell<Vec<CreateTable>>,
     body_dispatchers: core::cell::RefCell<Vec<CreateTrigger>>,
-    /// Each epoch's schema with the folded names of the tables it holds that
-    /// the acting role reads in none of its statements but in a later epoch.
-    pending_tables: Vec<(Rc<ParserDB>, BTreeSet<String>)>,
 }
 
 /// A trigger on a table or a view.
@@ -427,13 +420,10 @@ pub struct TranslationContext<'a> {
     schema_is_complete: bool,
     subqueries_allowed: bool,
     /// The schema as the statement being translated was written, which names
-    /// a wildcard's columns before a later column change in its epoch.
+    /// a wildcard's columns before a later column change.
     written_schema: Option<&'a ParserDB>,
     /// The foreign keys and row identities currently installed in the replica.
     body_key_schema: Option<&'a ParserDB>,
-    /// What the batch emitted before the statement being translated, which a
-    /// table rebuild recreates indexes and triggers from.
-    history: Option<StatementHistory<'a>>,
     /// The role the body being translated runs as, the owner of a `SECURITY
     /// DEFINER` trigger function, which PostgreSQL checks a call's privileges
     /// against in place of the acting role.
@@ -446,9 +436,6 @@ pub struct TranslationContext<'a> {
     /// give it, which `NEW` and `OLD` read whole.
     trigger_rows: Option<TriggerRows<'a>>,
     trigger_catalog: Option<&'a [TableTrigger]>,
-    /// The triggers each table carries as the schema the statement translates
-    /// against was declared, in place of those the batch leaves.
-    batch_trigger_catalog: Option<&'a [TableTrigger]>,
     /// The addresses of the `FROM` items of the query being translated that
     /// a row-locking clause covers, which PostgreSQL filters by the `UPDATE`
     /// policies as well. Only a node of that query matches one, so a context
@@ -531,13 +518,11 @@ struct ContextFields<'a> {
     subqueries_allowed: bool,
     written_schema: Option<&'a ParserDB>,
     body_key_schema: Option<&'a ParserDB>,
-    history: Option<StatementHistory<'a>>,
     running_as: Option<&'a Role>,
     dispatcher_owner: Option<crate::impls::translator_impls::definer::DispatcherOwner<'a>>,
     inlined_body: Option<&'a InlinedBody<'a>>,
     trigger_rows: Option<TriggerRows<'a>>,
     trigger_catalog: Option<&'a [TableTrigger]>,
-    batch_trigger_catalog: Option<&'a [TableTrigger]>,
     locked: &'a [usize],
     locks_whole_query: bool,
     declaration: Option<Declaration<'a>>,
@@ -558,13 +543,11 @@ impl<'a> ContextFields<'a> {
             subqueries_allowed: context.subqueries_allowed,
             written_schema: context.written_schema,
             body_key_schema: context.body_key_schema,
-            history: context.history,
             running_as: context.running_as,
             dispatcher_owner: context.dispatcher_owner,
             inlined_body: context.inlined_body,
             trigger_rows: context.trigger_rows,
             trigger_catalog: context.trigger_catalog,
-            batch_trigger_catalog: context.batch_trigger_catalog,
             locked: context.locked,
             locks_whole_query: context.locks_whole_query,
             declaration: context.declaration,
@@ -593,13 +576,11 @@ impl<'a> ContextFields<'a> {
             subqueries_allowed: self.subqueries_allowed,
             written_schema: self.written_schema,
             body_key_schema: self.body_key_schema,
-            history: self.history,
             running_as: self.running_as,
             dispatcher_owner: self.dispatcher_owner,
             inlined_body: self.inlined_body,
             trigger_rows: self.trigger_rows,
             trigger_catalog: self.trigger_catalog,
-            batch_trigger_catalog: self.batch_trigger_catalog,
             locked: self.locked,
             locks_whole_query: self.locks_whole_query,
             declaration: self.declaration,
@@ -627,13 +608,11 @@ impl<'a> TranslationContext<'a> {
             subqueries_allowed: true,
             written_schema: None,
             body_key_schema: None,
-            history: None,
             running_as: None,
             dispatcher_owner: None,
             inlined_body: None,
             trigger_rows: None,
             trigger_catalog: None,
-            batch_trigger_catalog: None,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
@@ -688,13 +667,11 @@ impl<'a> TranslationContext<'a> {
             subqueries_allowed: true,
             written_schema: None,
             body_key_schema: None,
-            history: None,
             running_as: None,
             dispatcher_owner: None,
             inlined_body: None,
             trigger_rows: None,
             trigger_catalog: None,
-            batch_trigger_catalog: None,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
@@ -898,7 +875,6 @@ impl<'a> TranslationContext<'a> {
         fields.variables = &[];
         fields.subqueries_allowed = true;
         fields.body_key_schema = self.body_key_schema();
-        fields.history = None;
         fields.running_as = None;
         fields.inlined_body = None;
         fields.trigger_rows = None;
@@ -907,23 +883,6 @@ impl<'a> TranslationContext<'a> {
         fields.declaration = None;
         fields.inserting_into = None;
         fields.into_context(None, None)
-    }
-
-    /// Derives a context translating a statement of the batch after the
-    /// statements `history` follows.
-    pub(crate) fn with_history<'s>(
-        &'s self,
-        history: StatementHistory<'s>,
-    ) -> TranslationContext<'s> {
-        let mut fields = ContextFields::borrowed(self);
-        fields.history = Some(history);
-        fields.into_context(self.scope, self.outer)
-    }
-
-    /// What the batch emitted before the statement being translated, absent
-    /// when the statement is translated alone.
-    pub(crate) const fn history(&self) -> Option<StatementHistory<'a>> {
-        self.history
     }
 
     /// The role the body being translated runs as, when it runs as other than
@@ -1004,13 +963,11 @@ impl<'a> TranslationContext<'a> {
             subqueries_allowed: self.subqueries_allowed,
             written_schema: None,
             body_key_schema: self.body_key_schema,
-            history: None,
             running_as: self.running_as,
             dispatcher_owner: self.dispatcher_owner,
             inlined_body: self.inlined_body,
             trigger_rows: None,
             trigger_catalog: None,
-            batch_trigger_catalog: self.batch_trigger_catalog,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
@@ -1420,24 +1377,6 @@ impl<'a> TranslationContext<'a> {
                 .any(|(on, held)| *held == folded && table.is_none_or(|table| on == table))
     }
 
-    /// Records `pending`, each epoch's schema with the folded names of the
-    /// tables the acting role reads only in a later epoch.
-    pub(crate) fn set_pending_tables(&mut self, pending: Vec<(Rc<ParserDB>, BTreeSet<String>)>) {
-        self.catalogs.to_mut().pending_tables = pending;
-    }
-
-    /// Whether the table `name` of `schema`, an epoch's schema, is one the
-    /// acting role reads in no statement of that epoch but in a later one,
-    /// which the replica holds from its creation so the rows written before
-    /// the role reads it are there when it does.
-    #[must_use]
-    pub(crate) fn is_pending_table(&self, schema: &ParserDB, name: &ObjectName) -> bool {
-        let folded = crate::impls::translator_impls::drop_column_rebuild::fold(name);
-        self.catalogs.pending_tables.iter().any(|(epoch, names)| {
-            core::ptr::eq(Rc::as_ptr(epoch), schema) && names.contains(&folded)
-        })
-    }
-
     pub(crate) fn add_before_row_trigger_fn(
         &mut self,
         table_name: TableKey,
@@ -1457,36 +1396,7 @@ impl<'a> TranslationContext<'a> {
         &self.catalogs.before_row_trigger_fns
     }
 
-    /// Records each trigger function `statement` moves under its new name as
-    /// well, since the triggers keep running it.
-    pub(crate) fn carry_trigger_functions(&mut self, statement: &sqlparser::ast::Statement) {
-        use sqlparser::ast::{AlterFunction, AlterFunctionOperation, AlterFunctionSignature};
-
-        use crate::impls::{
-            object_name::last_ident_value_or_display, translator_impls::function_moves::moved,
-        };
-
-        let carried: Vec<_> = self
-            .catalogs
-            .before_row_trigger_fns
-            .iter()
-            .filter_map(|(table, function, event)| {
-                Some((table.clone(), moved(statement, function)?, *event))
-            })
-            .collect();
-        self.catalogs.to_mut().before_row_trigger_fns.extend(carried);
-        if let sqlparser::ast::Statement::AlterFunction(AlterFunction {
-            signature: AlterFunctionSignature::Function(function),
-            operation: AlterFunctionOperation::RenameTo { new_name },
-        }) = statement
-            && self.has_trigger_function_name(&last_ident_value_or_display(&function.name))
-        {
-            self.add_trigger_function_name(new_name.value.clone());
-        }
-    }
-
-    /// Follows the triggers `statement` creates, drops, or carries to a
-    /// renamed table, and forgets those of a dropped table.
+    /// Follows the triggers `statement` creates or drops.
     pub(crate) fn follow_triggers(&mut self, statement: &sqlparser::ast::Statement) {
         follow_table_triggers(&mut self.catalogs.to_mut().table_triggers, statement);
     }
@@ -1509,14 +1419,10 @@ impl<'a> TranslationContext<'a> {
         seeded: &[TableTrigger],
     ) {
         let mut triggers = seeded.to_vec();
-        let mut renames = Vec::new();
         for statement in statements {
             follow_table_triggers(&mut triggers, statement);
-            renames.extend(table_renames(statement));
         }
-        let catalogs = self.catalogs.to_mut();
-        catalogs.batch_triggers = triggers;
-        catalogs.batch_renames = renames;
+        self.catalogs.to_mut().batch_triggers = triggers;
     }
 
     /// Records every trigger of `seeded`, the schema the batch starts from,
@@ -1547,34 +1453,9 @@ impl<'a> TranslationContext<'a> {
         &self.catalogs.every_trigger
     }
 
-    /// The identity `table`, as a statement of the batch names it, holds once
-    /// the batch has run, which keys the triggers of
-    /// [`batch_triggers`](Self::batch_triggers). A table created under a name
-    /// the batch renamed earlier takes the renamed table's identity too.
-    pub(crate) fn batch_table(&self, table: TableKey) -> TableKey {
-        if self.batch_trigger_catalog.is_some() {
-            return table;
-        }
-        self.catalogs
-            .batch_renames
-            .iter()
-            .fold(table, |table, (from, to)| if table == *from { to.clone() } else { table })
-    }
-
-    /// The triggers each table carries once the batch has run, or as the
-    /// schema it starts from holds them in a translation against that schema.
+    /// The triggers each table carries once the batch has run.
     pub(crate) fn batch_triggers(&self) -> &[TableTrigger] {
-        self.batch_trigger_catalog.unwrap_or(&self.catalogs.batch_triggers)
-    }
-
-    /// The same context reading `triggers` as the triggers the batch leaves.
-    pub(crate) fn with_batch_triggers<'s>(
-        &'s self,
-        triggers: &'s [TableTrigger],
-    ) -> TranslationContext<'s> {
-        let mut fields = ContextFields::borrowed(self);
-        fields.batch_trigger_catalog = Some(triggers);
-        fields.into_context(self.scope, self.outer)
+        &self.catalogs.batch_triggers
     }
 
     pub(crate) fn with_table_triggers<'s>(
@@ -1743,13 +1624,12 @@ impl core::ops::Deref for TranslationContext<'_> {
     }
 }
 
-/// Follows in `triggers` the triggers `statement` creates, drops, or carries
-/// to a renamed table, and forgets those of a dropped table.
+/// Follows in `triggers` the triggers `statement` creates or drops.
 pub(crate) fn follow_table_triggers(
     triggers: &mut Vec<TableTrigger>,
     statement: &sqlparser::ast::Statement,
 ) {
-    use sqlparser::ast::{ObjectType, Statement};
+    use sqlparser::ast::Statement;
 
     use crate::impls::object_name::last_ident_value_or_display;
 
@@ -1763,46 +1643,8 @@ pub(crate) fn follow_table_triggers(
                     || table.as_ref().is_some_and(|table| *table != kept.table)
             });
         }
-        Statement::Drop { object_type: ObjectType::Table, names, .. } => {
-            let dropped: Vec<TableKey> = names.iter().map(table_key).collect();
-            triggers.retain(|kept| !dropped.contains(&kept.table));
-        }
-        Statement::AlterTable(_) => {
-            for (from, to) in table_renames(statement) {
-                for kept in triggers.iter_mut() {
-                    if kept.table == from {
-                        kept.table.clone_from(&to);
-                    }
-                }
-            }
-        }
         _ => {}
     }
-}
-
-/// The tables `statement` renames, each from its name to the new one.
-fn table_renames(statement: &sqlparser::ast::Statement) -> Vec<(TableKey, TableKey)> {
-    use sqlparser::ast::{AlterTableOperation, RenameTableNameKind, Statement};
-
-    let Statement::AlterTable(alter_table) = statement else { return Vec::new() };
-    alter_table
-        .operations
-        .iter()
-        .filter_map(|operation| {
-            let AlterTableOperation::RenameTable {
-                table_name: RenameTableNameKind::As(renamed) | RenameTableNameKind::To(renamed),
-            } = operation
-            else {
-                return None;
-            };
-            let from = table_key(&alter_table.name);
-            let mut to = table_key(renamed);
-            if renamed.0.len() == 1 {
-                to.temporary = from.temporary;
-            }
-            Some((from, to))
-        })
-        .collect()
 }
 
 /// Records `trigger` in `triggers`, in place of one of its name on its table.

@@ -12,8 +12,7 @@ use sqlparser::{
     ast::{
         AlterFunction, AlterFunctionOperation, AlterTableOperation, CascadeOption, CreateIndex,
         CreateTrigger, DropBehavior, DropTrigger, Ident, IndexType, ObjectName, ObjectNamePart,
-        ObjectType, ReferentialAction, RenameTableNameKind, Statement, TriggerEvent, Value,
-        ValueWithSpan,
+        ObjectType, ReferentialAction, Statement, TriggerEvent, Value, ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
     parser::{Parser, ParserError},
@@ -35,7 +34,6 @@ use crate::{
             body_storage,
             create_index::{FtsTranslation, analyze_fts_index},
             deferred_constraint, definer,
-            drop_column_rebuild::{LiveAttachments, StatementHistory},
             helper_answers::Answerers,
             hidden_referenced_rows::{
                 self,
@@ -128,8 +126,7 @@ fn register_deferred_key_checks<'s>(
 }
 
 /// Records on `options` the attached tables the triggers of `initial` and
-/// of `statements`, each read against the schema of its epoch, derive writes
-/// into.
+/// of `statements`, read against the batch's schema, derive writes into.
 ///
 /// # Errors
 ///
@@ -138,81 +135,25 @@ fn record_overlaid_tables(
     options: &mut Pg2SqliteOptions,
     initial: Option<&ParserDB>,
     statements: &[Statement],
-    epochs: &[PreparedEpoch],
+    snapshots: &Snapshots,
 ) -> Result<(), crate::errors::Error> {
-    let declared = epochs.iter().flat_map(|epoch| {
-        statements[epoch.start..epoch.end].iter().filter_map(|statement| {
-            match statement {
-                Statement::CreateTrigger(trigger) => Some((trigger, &*epoch.schema)),
-                _ => None,
-            }
-        })
+    let declared = statements.iter().filter_map(|statement| {
+        match statement {
+            Statement::CreateTrigger(trigger) => Some((trigger, &*snapshots.schema)),
+            _ => None,
+        }
     });
     overlay::record_overlaid_tables(options, initial, declared)
 }
 
-/// Registers, for each epoch, the tables the acting role reads in none of its
-/// statements but in a later epoch, by the names the epoch's schema holds
-/// them under. A rename ending an epoch is followed back to the name before
-/// it, and a table a drop ends is another table than a later one of its name.
-/// Such a table stays on the replica from its creation, so the rows written
-/// before the role reads it are there when it does.
-///
-/// # Errors
-///
-/// Refuses an acting role the deployment or an epoch's schema holding tables
-/// does not declare, and propagates a lookup failure.
-fn register_pending_tables(
-    statements: &[Statement],
-    epochs: &[PreparedEpoch],
-    context: &mut TranslationContext<'_>,
-) -> Result<(), crate::errors::Error> {
-    use sql_traits::traits::DatabaseLike;
-
-    use crate::impls::{privileges::RoleTable, translator_impls::drop_column_rebuild::fold};
-
-    let mut pending = Vec::new();
-    let mut later = BTreeSet::new();
-    for epoch in epochs.iter().rev() {
-        if epoch.schema_end < epoch.end {
-            table_shape::Touched::by(core::slice::from_ref(&statements[epoch.schema_end]))
-                .follow_back(&mut later);
-        }
-        let schema = &*epoch.schema;
-        let mut tables = schema.tables().filter(|table| !table.temporary).peekable();
-        if tables.peek().is_none() {
-            continue;
-        }
-        let Some(role) = crate::impls::session_variable::acting_role(schema, context)? else {
-            return Ok(());
-        };
-        let mut read = Vec::new();
-        let mut unread = BTreeSet::new();
-        for table in tables {
-            let name = fold(&table.name);
-            if RoleTable::of(table, Some(role), schema)?.reads_any() {
-                read.push(name);
-            } else if later.contains(&name) {
-                unread.insert(name);
-            }
-        }
-        later.extend(read);
-        if !unread.is_empty() {
-            pending.push((Rc::clone(&epoch.schema), unread));
-        }
-    }
-    context.set_pending_tables(pending);
-    Ok(())
-}
-
 /// Registers every trigger the replica leaves to the server, each read
-/// against the schema of its own epoch, an earlier batch's against the
-/// schema it starts from, so no deferred check is queued for one, it shares
-/// no slot, and a `DROP TRIGGER` of one drops nothing. A trigger whose
-/// reading fails counts as kept, and its translation reports why.
+/// against the batch's schema, an earlier batch's against the schema it
+/// starts from, so no deferred check is queued for one, it shares no slot,
+/// and a `DROP TRIGGER` of one drops nothing. A trigger whose reading fails
+/// counts as kept, and its translation reports why.
 fn register_left_out_triggers(
     statements: &[Statement],
-    epochs: &[PreparedEpoch],
+    snapshots: &Snapshots,
     initial_schema: Option<&ParserDB>,
     context: &mut TranslationContext<'_>,
 ) {
@@ -228,13 +169,11 @@ fn register_left_out_triggers(
             }
         }
     }
-    for epoch in epochs {
-        for statement in &statements[epoch.start..epoch.end] {
-            if let Statement::CreateTrigger(trigger) = statement
-                && let Ok(Some(_)) = definer_hidden_read(trigger, &epoch.schema, context)
-            {
-                left_out.push(last_ident_value_or_display(&trigger.name));
-            }
+    for statement in statements {
+        if let Statement::CreateTrigger(trigger) = statement
+            && let Ok(Some(_)) = definer_hidden_read(trigger, &snapshots.schema, context)
+        {
+            left_out.push(last_ident_value_or_display(&trigger.name));
         }
     }
     for name in left_out {
@@ -243,15 +182,15 @@ fn register_left_out_triggers(
 }
 
 /// Registers the triggers the acting role never fires, each read in every
-/// schema holding it, the schema the batch starts from and each epoch's,
-/// which holds those live at its start and those it creates. One the role
-/// fires in no such schema is left off for the whole batch, so no deferred
-/// check is queued for one and it shares no slot, and a `DROP TRIGGER` of
-/// one the role fires in none of some schema tolerates its absence. A schema
-/// whose reading fails fires every trigger it holds.
+/// schema holding it, the schema the batch starts from and the batch's, which
+/// holds those live at its start and those it creates. One the role fires in
+/// no such schema is left off for the whole batch, so no deferred check is
+/// queued for one and it shares no slot, and a `DROP TRIGGER` of one the role
+/// fires in none of some schema tolerates its absence. A schema whose reading
+/// fails fires every trigger it holds.
 fn register_unfired_triggers(
     statements: &[Statement],
-    epochs: &[PreparedEpoch],
+    snapshots: &Snapshots,
     initial_schema: Option<&ParserDB>,
     context: &mut TranslationContext<'_>,
 ) {
@@ -283,23 +222,21 @@ fn register_unfired_triggers(
     if let Some(schema) = initial_schema {
         read(&live, schema);
     }
-    for epoch in epochs {
-        let mut held = live.clone();
-        for statement in &statements[epoch.start..epoch.end] {
-            follow_table_triggers(&mut live, statement);
-            if let Statement::CreateTrigger(trigger) = statement {
-                held.push(table_trigger(trigger));
-            }
+    let mut held = live.clone();
+    for statement in statements {
+        follow_table_triggers(&mut live, statement);
+        if let Statement::CreateTrigger(trigger) = statement {
+            held.push(table_trigger(trigger));
         }
-        read(&held, &epoch.schema);
     }
+    read(&held, &snapshots.schema);
     let always = ever.difference(&fired).cloned().collect();
     context.set_unfired_triggers(always, ever);
 }
 
 fn populate_prewalk_catalogs(
     statements: &[Statement],
-    epochs: &[PreparedEpoch],
+    snapshots: &Snapshots,
     initial_schema: Option<&ParserDB>,
     context: &mut TranslationContext<'_>,
 ) {
@@ -321,16 +258,11 @@ fn populate_prewalk_catalogs(
                 .add_trigger_function_name(last_ident_value_or_display(&exec_body.func_desc.name));
         }
     }
-    for epoch in epochs {
-        for statement in &statements[epoch.start..epoch.end] {
-            if let Statement::CreateIndex(create_index) = statement {
-                register_fts_index(create_index, &epoch.schema, context);
-            }
-        }
-    }
     for statement in statements {
         register_declared_object_name(statement, context);
-        context.carry_trigger_functions(statement);
+        if let Statement::CreateIndex(create_index) = statement {
+            register_fts_index(create_index, &snapshots.schema, context);
+        }
         if let Statement::CreateTrigger(trigger) = statement {
             use sqlparser::ast::TriggerPeriod;
 
@@ -355,42 +287,23 @@ fn populate_prewalk_catalogs(
             }
         }
     }
-    let initial_triggers = initial_schema.into_iter().flat_map(|schema| {
-        use sql_traits::traits::DatabaseLike;
-        schema.triggers()
-    });
-    let maintains = |trigger: &CreateTrigger, schema: &ParserDB| {
+    let maintains = |trigger: &CreateTrigger| {
         matches!(trigger.period, Some(sqlparser::ast::TriggerPeriod::Before))
             && trigger
                 .events
                 .iter()
                 .any(|event| matches!(event, TriggerEvent::Insert | TriggerEvent::Update(_)))
-            && crate::impls::translator_impls::create_trigger::is_plain_row_trigger(trigger, schema)
-                .is_ok_and(|plain| !plain)
+            && crate::impls::translator_impls::create_trigger::is_plain_row_trigger(
+                trigger,
+                &snapshots.schema,
+            )
+            .is_ok_and(|plain| !plain)
     };
-    let maintainers: Vec<&CreateTrigger> = initial_schema
-        .into_iter()
-        .flat_map(|schema| {
-            use sql_traits::traits::DatabaseLike;
-            schema.triggers().filter(move |trigger| maintains(trigger, schema))
-        })
-        .chain(epochs.iter().flat_map(|epoch| {
-            statements[epoch.start..epoch.end].iter().filter_map(|statement| {
-                match statement {
-                    Statement::CreateTrigger(trigger) if maintains(trigger, &epoch.schema) => {
-                        Some(trigger)
-                    }
-                    _ => None,
-                }
-            })
-        }))
-        .collect();
     // A trigger left to the server never fires on SQLite, so it shares no slot.
     let shared = crate::impls::translator_impls::trigger_slots::shared_slot_triggers(
-        initial_triggers,
         statements,
         |trigger| !context.leaves_out_trigger(trigger),
-        |trigger| maintainers.iter().any(|maintainer| core::ptr::eq(*maintainer, trigger)),
+        maintains,
     );
     context.set_shared_slot_triggers(shared);
 }
@@ -520,7 +433,7 @@ fn recursive_triggers_pragma() -> Statement {
 }
 
 /// Quotes the reserved identifiers of `script`'s statements, the replay and
-/// rebinding forms among them, and puts in its setup the connection pragmas
+/// fresh-file forms among them, and puts in its setup the connection pragmas
 /// they rely on.
 fn finish_script(script: &mut Script, warnings: &mut Vec<crate::warnings::TranslationWarning>) {
     for statement in script
@@ -619,8 +532,6 @@ pub struct Pg2Sqlite {
     pg_statements: Vec<Statement>,
     /// The text each of `pg_statements` was written as, at the same index.
     statement_texts: Vec<StatementText>,
-    /// The helper functions the statements the database holds may call.
-    starting_functions: Vec<HelperFunction>,
 }
 
 /// Where a statement's text sits in the source text it was parsed from.
@@ -712,23 +623,20 @@ fn byte_offset(text: &str, line_starts: &[usize], location: Location) -> usize {
         .map_or(text.len(), |(offset, _)| line_start + offset)
 }
 
+/// The schemas the batch builds.
 #[derive(Clone)]
-struct PreparedEpoch {
-    start: usize,
-    /// The end of the statements `schema` holds, short of `end` by the
-    /// statement ending the epoch.
-    schema_end: usize,
-    end: usize,
+struct Snapshots {
+    /// The schema once every statement has run.
     schema: Rc<ParserDB>,
-    /// Snapshots taken before each column change inside the epoch, which bind
-    /// the references written before that change.
+    /// Snapshots taken before each column change, which bind the references
+    /// written before that change.
     bindings: Vec<ColumnChange>,
     /// Snapshots taken before each `DROP INDEX`, which still hold its indexes.
     before_index_drops: Vec<(usize, Rc<ParserDB>)>,
     /// Snapshots taken at each `CREATE TRIGGER`, which hold the function it
     /// runs and the names its body reaches where it fires, and after each
     /// `CREATE VIEW`, which hold the relations its query binds.
-    declaration_snapshots: Vec<(usize, Rc<ParserDB>)>,
+    declarations: Vec<(usize, Rc<ParserDB>)>,
     /// The schemas on either side of each statement a live trigger's
     /// translation can depend on.
     events: Vec<EventSnapshots>,
@@ -738,14 +646,13 @@ struct PreparedEpoch {
     key_bindings: Vec<(Rc<ParserDB>, Rc<ParserDB>)>,
 }
 
-/// The schema `input` finishes as, the last of `epochs` where that one ends
-/// the batch and finishing rolls back no transaction left open.
-fn finished_schema(input: ParserDBIngestor, epochs: &[PreparedEpoch]) -> Rc<ParserDB> {
-    match epochs.last() {
-        Some(last) if last.schema_end == last.end && !input.rolls_back_on_finish() => {
-            Rc::clone(&last.schema)
-        }
-        _ => Rc::new(input.finish()),
+/// The schema `input` finishes as, the one `snapshots` holds unless
+/// finishing rolls back a transaction left open.
+fn finished_schema(input: ParserDBIngestor, snapshots: &Snapshots) -> Rc<ParserDB> {
+    if input.rolls_back_on_finish() {
+        Rc::new(input.finish())
+    } else {
+        Rc::clone(&snapshots.schema)
     }
 }
 
@@ -773,40 +680,18 @@ fn shared_snapshot(input: &ParserDBIngestor, current: &mut Option<Rc<ParserDB>>)
 struct ColumnChange {
     index: usize,
     before: Rc<ParserDB>,
-    /// Whether the statement drops a column, so it was written against the
-    /// schema still holding the column and what hangs off it.
-    drops: bool,
 }
 
-impl ColumnChange {
-    /// Records `statement`, at `index` of the batch, against the schema
-    /// before it.
-    fn new(index: usize, statement: &Statement, before: Rc<ParserDB>) -> Self {
-        let drops = matches!(statement, Statement::AlterTable(alter_table) if alter_table
-            .operations
-            .iter()
-            .any(|operation| matches!(operation, AlterTableOperation::DropColumn { .. })));
-        Self { index, before, drops }
-    }
-}
-
-impl PreparedEpoch {
+impl Snapshots {
     fn position<'s, 'c>(
         &'s self,
         index: usize,
         context: &'s TranslationContext<'c>,
-        outline: &history::transactions::Outline,
     ) -> Position<'s, 'c> {
-        Position {
-            index,
-            schema: &self.schema,
-            binding: self.written(index),
-            context,
-            in_transaction: outline.in_transaction(index),
-        }
+        Position { index, schema: &self.schema, binding: self.written(index), context }
     }
 
-    /// Every schema the epoch holds.
+    /// Every schema the batch builds.
     fn schemas(&self) -> impl Iterator<Item = &ParserDB> {
         self.held().map(|schema| &**schema)
     }
@@ -816,7 +701,7 @@ impl PreparedEpoch {
         core::iter::once(&self.schema)
             .chain(self.bindings.iter().map(|change| &change.before))
             .chain(self.before_index_drops.iter().map(|(_, schema)| schema))
-            .chain(self.declaration_snapshots.iter().map(|(_, schema)| schema))
+            .chain(self.declarations.iter().map(|(_, schema)| schema))
             .chain(self.events.iter().flat_map(|event| [&event.before, &event.after]))
     }
 
@@ -830,15 +715,9 @@ impl PreparedEpoch {
 
     /// The schema statement `index` was written against.
     fn written(&self, index: usize) -> &ParserDB {
-        if let Some(schema) = snapshot_at(&self.before_index_drops, index)
-            .or_else(|| snapshot_at(&self.declaration_snapshots, index))
-        {
-            return schema;
-        }
-        self.bindings
-            .iter()
-            .find(|change| change.drops && change.index == index)
-            .map_or_else(|| self.binding(index), |change| &*change.before)
+        snapshot_at(&self.before_index_drops, index)
+            .or_else(|| snapshot_at(&self.declarations, index))
+            .unwrap_or_else(|| self.binding(index))
     }
 
     /// The key declarations present before statement `index`.
@@ -946,23 +825,20 @@ fn keeps_bound_keys(statement: &Statement) -> bool {
     }
 }
 
-/// The pass-through view standing for the table `create_table`, statement
-/// `index` of the batch, with the columns the table holds once statement `at`
-/// of its epoch has run, until the relations and columns its final view reads
-/// exist.
+/// The pass-through view standing for the table `create_table`, with the
+/// columns the table holds once statement `at` of the batch has run, until
+/// the relations and columns its final view reads exist.
 fn pass_through_view(
-    epochs: &[PreparedEpoch],
+    snapshots: &Snapshots,
     context: &TranslationContext<'_>,
-    (index, at): (usize, usize),
+    at: usize,
     create_table: &sqlparser::ast::CreateTable,
 ) -> Result<Vec<Statement>, crate::errors::Error> {
-    let epoch =
-        epochs.iter().find(|epoch| epoch.end > index).expect("the epochs cover every statement");
-    // A statement that drops or renames a table ends its epoch, so every
-    // schema of the epoch creating a table still holds it.
-    let written = epoch.binding(at);
+    // No statement drops or renames a table, so every schema after its
+    // creation holds it.
+    let written = snapshots.binding(at);
     let table = crate::impls::object_name::resolve_declared_table(written, create_table)?
-        .expect("the epoch creating a table holds it");
+        .expect("the batch's schema holds every table it creates");
     // The final view's triggers forward the same defaults and already reported
     // what translating them warns about.
     crate::impls::translator_impls::rls::generate_pass_through_view_statements(
@@ -976,9 +852,9 @@ fn pass_through_view(
 struct PreparedSchema<'a> {
     /// The statements as written, with each unnamed index given its name.
     sources: Cow<'a, [Statement]>,
-    schema: Result<Rc<ParserDB>, crate::errors::Error>,
+    schema: Rc<ParserDB>,
     options: Pg2SqliteOptions,
-    epochs: Vec<PreparedEpoch>,
+    snapshots: Snapshots,
     had_rls_tables: bool,
     initial_schema: Option<ParserDB>,
     complete: bool,
@@ -997,27 +873,21 @@ impl PreparedSchema<'_> {
 
     /// The schemas the batch builds, each shared.
     fn held(&self) -> Vec<Rc<ParserDB>> {
-        self.schema
-            .iter()
-            .chain(self.epochs.iter().flat_map(PreparedEpoch::held))
-            .map(Rc::clone)
-            .collect()
+        core::iter::once(&self.schema).chain(self.snapshots.held()).map(Rc::clone).collect()
     }
 
-    /// This preparation acting as `role`, sharing its schemas, or `None`
-    /// when the batch did not ingest.
-    fn acting_as(&self, role: &str) -> Option<Self> {
-        let schema = self.schema.as_ref().ok()?;
-        Some(Self {
+    /// This preparation acting as `role`, sharing its schemas.
+    fn acting_as(&self, role: &str) -> Self {
+        Self {
             sources: self.sources.clone(),
-            schema: Ok(Rc::clone(schema)),
+            schema: Rc::clone(&self.schema),
             options: self.options.clone().with_acting_role(role),
-            epochs: self.epochs.clone(),
+            snapshots: self.snapshots.clone(),
             had_rls_tables: self.had_rls_tables,
             initial_schema: self.initial_schema.clone(),
             complete: self.complete,
             dispositions: self.dispositions.clone(),
-        })
+        }
     }
 }
 
@@ -1028,26 +898,18 @@ struct PreparedStatements<'a> {
     /// against, which results the batch cache keeps are read against.
     initial_schema: Option<ParserDB>,
     statements: Vec<Vec<Statement>>,
-    /// Whether each statement's emitted triggers were rebuilt from other
-    /// statements' triggers sharing their slots, or drop SQLite triggers an
-    /// earlier statement's translation created.
-    rebuilt_triggers: Vec<bool>,
-    /// Whether a view held back until the relations it reads exist moved out
-    /// of or into each statement's emitted statements.
-    held_views: Vec<bool>,
     /// Tables the translation adds before the source's statements.
     prelude: Vec<Statement>,
     warnings: Vec<crate::warnings::TranslationWarning>,
-    epochs: Vec<PreparedEpoch>,
     dispositions: Vec<crate::impls::transaction_blocks::Disposition>,
     /// The functions the acting role may call, registered under their
     /// PostgreSQL names.
     client_functions: Vec<HelperFunction>,
 }
 
-/// Each statement's emitted statements, whether its triggers were rebuilt from
-/// others sharing their slots, and the warnings the translation raised.
-type TranslatedUnits = (Vec<Vec<Statement>>, Vec<bool>, Vec<crate::warnings::TranslationWarning>);
+/// Each statement's emitted statements and the warnings the translation
+/// raised.
+type TranslatedUnits = (Vec<Vec<Statement>>, Vec<crate::warnings::TranslationWarning>);
 
 struct PreparedTranslation {
     script: Script,
@@ -1071,19 +933,18 @@ struct PlacedBatch<'b, 'c> {
 #[derive(Clone, Copy)]
 struct Position<'s, 'c> {
     index: usize,
-    /// The epoch's schema, which holds the replica's shape.
+    /// The batch's schema, which holds the replica's shape.
     schema: &'s ParserDB,
     /// The schema the statement was written against.
     binding: &'s ParserDB,
     context: &'s TranslationContext<'c>,
-    in_transaction: bool,
 }
 
 /// What the statements translated so far leave live.
+#[derive(Default)]
 struct Trackers {
     trigger_slots: TriggerSlots,
     marker_tables: MarkerTables,
-    attachments: LiveAttachments,
     overlay_mirrors: OverlayMirrors,
     shape_triggers: Vec<crate::options::TableTrigger>,
 }
@@ -1094,23 +955,10 @@ struct Trackers {
 type Reshaped<'s> =
     (Vec<Statement>, (&'s ParserDB, &'s ParserDB), Vec<ObjectName>, (Rc<Captures>, Rc<Captures>));
 
-/// The physical shape, its statement boundary, and its written key metadata.
-type ReplicaShape<'s> = (&'s ParserDB, usize, &'s ParserDB);
+/// The physical shape and its written key metadata.
+type ReplicaShape<'s> = (&'s ParserDB, &'s ParserDB);
 
 impl Trackers {
-    fn seeded(
-        initial: Option<&ParserDB>,
-        context: &TranslationContext<'_>,
-    ) -> Result<Self, crate::errors::Error> {
-        Ok(Self {
-            trigger_slots: TriggerSlots::seeded(initial)?,
-            marker_tables: MarkerTables::seeded(initial, context.is_strict_rls_validation())?,
-            attachments: LiveAttachments::seeded(initial, context)?,
-            overlay_mirrors: OverlayMirrors::default(),
-            shape_triggers: Vec::new(),
-        })
-    }
-
     /// Installs each shared slot in the last unit that contributed a key.
     fn finish_declarations<'s, 'c: 's>(
         &mut self,
@@ -1121,10 +969,6 @@ impl Trackers {
         for (index, slots) in self.trigger_slots.take_pending() {
             let at = position(index);
             let written = at.context.with_written_schema(at.binding);
-            let written = written.with_history(StatementHistory {
-                attachments: &self.attachments,
-                in_transaction: at.in_transaction,
-            });
             let mut emitted = self.trigger_slots.rebuild_keys(slots, at.schema, &written)?;
             self.follow_generated(&mut emitted, at)?;
             body_storage::append_dispatchers(&mut emitted, at.context, dispatchers);
@@ -1140,42 +984,30 @@ impl Trackers {
     ) -> Result<(), crate::errors::Error> {
         self.overlay_mirrors.follow(emitted, at.schema, at.context)?;
         self.marker_tables.create_named(emitted);
-        self.attachments.follow_emitted(emitted);
         Ok(())
     }
 
     /// `statement` translated at `at`.
     fn translate(
-        &self,
         statement: &Statement,
         at: Position<'_, '_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, crate::errors::Error> {
         let written = at.context.with_written_schema(at.binding);
-        let written = written.with_history(StatementHistory {
-            attachments: &self.attachments,
-            in_transaction: at.in_transaction,
-        });
         let written =
             written.with_declaration(Declaration::Statement { statement, schema: at.binding });
         column_access::resolve_columns(statement, at.binding, &written)?
             .translated(statement.translate_with_warnings(at.schema, &written, emit), &written)
     }
 
-    /// The statements moving the replica from the shape `applied` holds to
-    /// `shape`, for the tables the statements of `statements` separating the
-    /// two reach, followed, with the schema `applied` held and the tables
-    /// whose shape changes, `applied` then holding `shape`. A shape is a
-    /// schema with the end of the statements it holds. `boundary` is what the
-    /// statement ending the epoch emitted. `seeded` holds the triggers of the
-    /// schema the batch starts from, which the tables of that schema
-    /// translate with. Absent when `applied` already holds `shape`.
+    /// Updates generated objects for the captures moving between body-key
+    /// states.
     fn reshape<'a, 's: 'a>(
         &mut self,
         applied: &mut Option<ReplicaShape<'s>>,
-        (shape, shape_end, binding): ReplicaShape<'s>,
-        (statements, boundary): (&[Statement], &[Statement]),
-        (at, seeded): (Position<'a, '_>, Option<&[crate::options::TableTrigger]>),
+        (shape, binding): ReplicaShape<'s>,
+        boundary: &[Statement],
+        at: Position<'a, '_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Option<Reshaped<'s>>, crate::errors::Error> {
         let triggers_changed = self.shape_triggers != at.context.live_table_triggers();
@@ -1183,45 +1015,35 @@ impl Trackers {
             core::mem::replace(&mut self.shape_triggers, at.context.live_table_triggers().to_vec())
         });
         let binding_changed =
-            applied.as_ref().is_some_and(|(_, _, held)| !core::ptr::eq(*held, binding));
-        let Some((before, held_end, held_binding)) =
-            applied.replace((shape, shape_end, binding)).filter(|(held, _, _)| {
-                triggers_changed || binding_changed || !core::ptr::eq(*held, shape)
-            })
-        else {
+            applied.as_ref().is_some_and(|(_, held)| !core::ptr::eq(*held, binding));
+        let Some((before, held_binding)) = applied.replace((shape, binding)).filter(|(held, _)| {
+            triggers_changed || binding_changed || !core::ptr::eq(*held, shape)
+        }) else {
             return Ok(None);
         };
         let at = Position { schema: shape, ..at };
         let before_context = at.context.with_table_triggers(
             previous_triggers.as_deref().unwrap_or(at.context.live_table_triggers()),
         );
-        let seeded_context = seeded
-            .filter(|_| held_end == 0)
-            .map(|triggers| before_context.with_batch_triggers(triggers));
-        let held_context =
-            seeded_context.as_ref().unwrap_or(&before_context).with_body_key_schema(held_binding);
+        let held_context = before_context.with_body_key_schema(held_binding);
         let target_context = at.context.with_body_key_schema(binding);
         let held_captures = Captures::of(before, &held_context)?;
         let captures = Captures::of(shape, &target_context)?;
-        let mut touched = table_shape::Touched::by(&statements[held_end..shape_end]);
+        let mut touched = table_shape::Touched::default();
         touched.captures_moved(held_captures.moved(&captures));
         let (mut reshaped, tables) = {
-            let written = at.context.with_history(StatementHistory {
-                attachments: &self.attachments,
-                in_transaction: at.in_transaction,
-            });
             table_shape::reshaped(
                 (before, shape),
                 &touched,
                 boundary,
-                &written,
+                at.context,
                 &mut |statement, schema, side| {
                     let mut warnings = Vec::new();
                     let context = match side {
                         table_shape::ReplicaSide::Held => &held_context,
                         table_shape::ReplicaSide::Target => &target_context,
                     };
-                    let translated = self.translate(
+                    let translated = Self::translate(
                         statement,
                         Position { schema, binding: schema, context, ..at },
                         &mut |warning| warnings.push(warning),
@@ -1250,7 +1072,7 @@ impl Trackers {
     ) -> Result<Vec<Statement>, crate::errors::Error> {
         let mut statements = Vec::new();
         for reemission in reemissions {
-            let mut dropped = self.translate(&reemission.drop, before, &mut *emit)?;
+            let mut dropped = Self::translate(&reemission.drop, before, &mut *emit)?;
             self.follow(&reemission.drop, &mut dropped, before, &reemission.created)?;
             statements.append(&mut dropped);
         }
@@ -1277,25 +1099,19 @@ impl Trackers {
         Ok(statements)
     }
 
-    /// Follows `emitted`, `statement`'s translation, and answers whether
-    /// merging slots rewrote it or it drops one of `superseded`.
+    /// Follows `emitted`, `statement`'s translation, dropping each of
+    /// `superseded` it leaves alone.
     ///
-    /// `superseded` names SQLite triggers `statement` takes off that `emitted`
-    /// leaves alone.
+    /// `superseded` names SQLite triggers `statement` takes off.
     fn follow(
         &mut self,
         statement: &Statement,
         emitted: &mut Vec<Statement>,
         at: Position<'_, '_>,
         superseded: &[ObjectName],
-    ) -> Result<bool, crate::errors::Error> {
+    ) -> Result<(), crate::errors::Error> {
         let written = at.context.with_written_schema(at.binding);
-        let written = written.with_history(StatementHistory {
-            attachments: &self.attachments,
-            in_transaction: at.in_transaction,
-        });
-        let rebuilt =
-            self.trigger_slots.apply(statement, at.index, emitted, at.schema, &written)?;
+        self.trigger_slots.apply(statement, at.index, emitted, at.schema, &written)?;
         let named: BTreeSet<String> = emitted
             .iter()
             .filter_map(|emitted| {
@@ -1318,12 +1134,10 @@ impl Trackers {
                 })
             })
             .collect();
-        let drops_superseded = !left.is_empty();
         emitted.extend(left);
         self.overlay_mirrors.follow(emitted, at.schema, at.context)?;
-        self.marker_tables.follow(statement, emitted);
-        self.attachments.apply(statement, emitted);
-        Ok(rebuilt || drops_superseded)
+        self.marker_tables.create_named(emitted);
+        Ok(())
     }
 }
 
@@ -1331,26 +1145,17 @@ impl Trackers {
 /// whose translation it changes.
 ///
 /// `sides` are the positions before and after the statement, present when a
-/// trigger can depend on it, and `initial` is the schema a seeded trigger was
-/// last translated on. Answers the statements and whether retranslating
-/// `statement` alone cannot reproduce them.
+/// trigger can depend on it.
 fn translate_followed(
     statement: &Statement,
     at: Position<'_, '_>,
     sides: Option<(Position<'_, '_>, Position<'_, '_>)>,
-    initial: Option<(&ParserDB, &[crate::options::TableTrigger])>,
     trackers: &mut Trackers,
     follower: &mut TriggerFollower,
     emit: crate::warnings::WarningSink<'_>,
-) -> Result<(Vec<Statement>, bool), crate::errors::Error> {
-    let seeded_triggers = initial.map_or(&[][..], |(_, triggers)| triggers);
-    let seeded_tables = at.context.with_table_triggers(seeded_triggers);
-    let seeded_context = seeded_tables.with_batch_triggers(seeded_triggers);
+) -> Result<Vec<Statement>, crate::errors::Error> {
     let reemissions = match sides {
         Some((before, after)) if !follower.is_empty() && TriggerFollower::is_event(statement) => {
-            let seeded = initial.map_or(before, |(initial, _)| {
-                Position { schema: initial, binding: initial, context: &seeded_context, ..before }
-            });
             let captures = |side: Position<'_, '_>| {
                 Captures::of(side.schema, &side.context.with_written_schema(side.binding))
             };
@@ -1358,8 +1163,7 @@ fn translate_followed(
                 statement,
                 (before.binding, after.binding),
                 (&captures(before)?, &captures(after)?),
-                &mut |source, sink| trackers.translate(source, seeded, sink),
-                &mut |source, sink| trackers.translate(source, after, sink),
+                &mut |source, sink| Trackers::translate(source, after, sink),
             )?
         }
         _ => Vec::new(),
@@ -1377,51 +1181,35 @@ fn translate_followed(
         _ => None,
     };
     let superseded = match replaced {
-        Some((name, table)) => {
-            let seeded = initial.map_or(at, |(initial, _)| {
-                Position { schema: initial, binding: initial, context: &seeded_context, ..at }
-            });
-            follower.created(name, table, &mut |source, sink| {
-                trackers.translate(source, seeded, sink)
-            })?
-        }
+        Some((name, table)) => follower.created(name, table),
         None => Vec::new(),
     };
-    let mut own = trackers.translate(statement, at, &mut *emit)?;
+    let mut own = Trackers::translate(statement, at, &mut *emit)?;
     let rendered =
         if matches!(statement, Statement::CreateTrigger(_)) { own.clone() } else { Vec::new() };
-    let mut rebuilt = trackers.follow(statement, &mut own, at, &superseded)?;
+    trackers.follow(statement, &mut own, at, &superseded)?;
     follower.follow(statement, &rendered);
     emitted.append(&mut own);
     if let Some((_, after)) = sides {
-        rebuilt |= !reemissions.is_empty();
         emitted.append(&mut trackers.create_reemitted(reemissions, after, emit)?);
     }
-    Ok((emitted, rebuilt))
+    Ok(emitted)
 }
 
 /// The statements moving the replica from the shape `applied` holds to
 /// `shape`, as [`Trackers::reshape`] gives them, followed by each live
 /// trigger on a table whose shape changes, re-emitted as that shape takes it.
 ///
-/// `boundary` is what the statement ending the epoch emitted, and `initial`
-/// is the schema a seeded trigger was last translated on.
+/// `boundary` is what the statement being translated emitted.
 fn reshape_followed<'a, 's: 'a>(
     (trackers, follower): (&mut Trackers, &mut TriggerFollower),
     (applied, shape): (&mut Option<ReplicaShape<'s>>, ReplicaShape<'s>),
-    (statements, boundary): (&[Statement], &[Statement]),
+    boundary: &[Statement],
     at: Position<'a, '_>,
-    initial: Option<(&ParserDB, &[crate::options::TableTrigger])>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, crate::errors::Error> {
-    let seeded_triggers = initial.map(|(_, triggers)| triggers);
-    let Some((mut emitted, (held, held_binding), tables, captures)) = trackers.reshape(
-        applied,
-        shape,
-        (statements, boundary),
-        (at, seeded_triggers),
-        &mut *emit,
-    )?
+    let Some((mut emitted, (held, held_binding), tables, captures)) =
+        trackers.reshape(applied, shape, boundary, at, &mut *emit)?
     else {
         return Ok(Vec::new());
     };
@@ -1437,20 +1225,13 @@ fn reshape_followed<'a, 's: 'a>(
         return Ok(emitted);
     }
     let before_context = at.context.with_body_key_schema(held_binding);
-    let after_context = at.context.with_body_key_schema(shape.2);
+    let after_context = at.context.with_body_key_schema(shape.1);
     let before = Position { schema: held, binding: held, context: &before_context, ..at };
     let after = Position { schema: shape.0, binding: shape.0, context: &after_context, ..at };
-    let seeded_triggers = seeded_triggers.unwrap_or(&[]);
-    let seeded_tables = at.context.with_table_triggers(seeded_triggers);
-    let seeded_context = seeded_tables.with_batch_triggers(seeded_triggers);
-    let seeded = initial.map_or(before, |(initial, _)| {
-        Position { schema: initial, binding: initial, context: &seeded_context, ..before }
-    });
     let reemissions = follower.reshaped(
         (&tables, &flipped),
         (&captures.0, &captures.1),
-        &mut |source, sink| trackers.translate(source, seeded, sink),
-        &mut |source, sink| trackers.translate(source, after, sink),
+        &mut |source, sink| Trackers::translate(source, after, sink),
     )?;
     let followed_names: BTreeSet<String> = reemissions
         .iter()
@@ -1477,61 +1258,27 @@ fn reshape_followed<'a, 's: 'a>(
     Ok(before_changes)
 }
 
-/// Translates `statement` at `at`, after the drops `cascaded` that a
-/// `CASCADE` runs first, with the reshape moving the replica from the shape
-/// `applied` holds to `shape`. Answers the statements and whether
-/// retranslating `statement` alone cannot reproduce them.
+/// Translates `statement` at `at`, with the reshape moving the replica from
+/// the shape `applied` holds to `shape`.
 ///
-/// `sides` and `initial` are as [`translate_followed`] takes them.
+/// `sides` are as [`translate_followed`] takes them.
 fn translate_shaped<'a, 's: 'a>(
     (trackers, follower): (&mut Trackers, &mut TriggerFollower),
     (applied, (shape, binding)): (&mut Option<ReplicaShape<'s>>, (ReplicaShape<'s>, &'s ParserDB)),
-    (statement, cascaded): (&Statement, &[Statement]),
-    statements: &[Statement],
+    statement: &Statement,
     (at, sides): (Position<'a, '_>, Option<(Position<'a, '_>, Position<'a, '_>)>),
-    initial: Option<(&ParserDB, &[crate::options::TableTrigger])>,
     emit: crate::warnings::WarningSink<'_>,
-) -> Result<(Vec<Statement>, bool), crate::errors::Error> {
-    // SQLite checks every view as a table renames, so the next epoch's shape
-    // follows.
-    let ends_epoch = Pg2Sqlite::schema_ends_epoch(statement);
+) -> Result<Vec<Statement>, crate::errors::Error> {
     let mut emitted = Vec::new();
-    if !ends_epoch
-        && cascaded.is_empty()
-        && !matches!(statement, Statement::DropTrigger(_) | Statement::DropFunction(_))
-    {
-        emitted = reshape_followed(
-            (trackers, follower),
-            (applied, shape),
-            (statements, &[]),
-            at,
-            initial,
-            &mut *emit,
-        )?;
+    if !matches!(statement, Statement::DropTrigger(_)) {
+        emitted = reshape_followed((trackers, follower), (applied, shape), &[], at, &mut *emit)?;
     }
-    let mut rebuilt = !emitted.is_empty();
-    for drop in cascaded {
-        let (mut dropped, _) =
-            translate_followed(drop, at, None, initial, trackers, follower, &mut *emit)?;
-        rebuilt |= !dropped.is_empty();
-        emitted.append(&mut dropped);
-    }
-    let (mut own, own_rebuilt) =
-        translate_followed(statement, at, sides, initial, trackers, follower, &mut *emit)?;
-    {
-        let reshaped = reshape_followed(
-            (trackers, follower),
-            (applied, (shape.0, shape.1, binding)),
-            (statements, &own),
-            at,
-            initial,
-            emit,
-        )?;
-        rebuilt |= !reshaped.is_empty();
-        own.extend(reshaped);
-    }
+    let mut own = translate_followed(statement, at, sides, trackers, follower, &mut *emit)?;
+    let reshaped =
+        reshape_followed((trackers, follower), (applied, (shape.0, binding)), &own, at, emit)?;
+    own.extend(reshaped);
     emitted.append(&mut own);
-    Ok((emitted, rebuilt || own_rebuilt))
+    Ok(emitted)
 }
 
 fn continues_declarations(statement: &Statement) -> bool {
@@ -1540,45 +1287,6 @@ fn continues_declarations(statement: &Statement) -> bool {
         Statement::Grant(_) | Statement::Revoke(_) => true,
         _ => false,
     }
-}
-
-/// Translates `creations`, which recreate objects `schema` holds, in order as
-/// one batch over `schema`, the way a batch that declares them translates.
-/// Triggers sharing a slot merge into one SQLite trigger, and each trigger on
-/// an overlaid table gains its overlay copies.
-///
-/// # Errors
-///
-/// Fails as the translation of a creation does.
-pub(crate) fn translate_creations(
-    creations: &[Statement],
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
-) -> Result<Vec<Vec<Statement>>, crate::errors::Error> {
-    let mut trackers = Trackers::seeded(None, context)?;
-    let mut live = Vec::new();
-    let mut dispatchers = BTreeSet::new();
-    let mut translated = Vec::with_capacity(creations.len());
-    for (index, creation) in creations.iter().enumerate() {
-        crate::options::follow_table_triggers(&mut live, creation);
-        let context = context.with_table_triggers(&live);
-        let at =
-            Position { index, schema, binding: schema, context: &context, in_transaction: false };
-        let mut emitted = trackers.translate(creation, at, &mut |_| {})?;
-        trackers.follow(creation, &mut emitted, at, &[])?;
-        crate::impls::translator_impls::body_storage::append_dispatchers(
-            &mut emitted,
-            &context,
-            &mut dispatchers,
-        );
-        translated.push(emitted);
-        if !creations.get(index + 1).is_some_and(continues_declarations) {
-            trackers.finish_declarations(&mut translated, &mut dispatchers, |index| {
-                Position { index, ..at }
-            })?;
-        }
-    }
-    Ok(translated)
 }
 
 impl Pg2Sqlite {
@@ -1598,62 +1306,6 @@ impl Pg2Sqlite {
             }
             None => Ok(()),
         }
-    }
-
-    /// Refuses a table that is both renamed and placed under row level
-    /// security.
-    ///
-    /// Row level security is realised as a backing table, two views, and five
-    /// triggers all named after the table. A SQLite table rename cannot move
-    /// that generated set together.
-    fn reject_rename_of_secured_table(
-        statements: &[Statement],
-    ) -> Result<(), crate::errors::Error> {
-        let mut renamed: Vec<(String, String)> = Vec::new();
-        let mut secured: Vec<String> = Vec::new();
-
-        for statement in statements {
-            match statement {
-                Statement::AlterTable(alter_table) => {
-                    let subject = last_ident_value_or_display(&alter_table.name);
-                    for operation in &alter_table.operations {
-                        match operation {
-                            AlterTableOperation::RenameTable { table_name } => {
-                                let (RenameTableNameKind::As(name) | RenameTableNameKind::To(name)) =
-                                    table_name;
-                                renamed.push((subject.clone(), last_ident_value_or_display(name)));
-                            }
-                            AlterTableOperation::EnableRowLevelSecurity
-                            | AlterTableOperation::ForceRowLevelSecurity => {
-                                secured.push(subject.clone());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Statement::CreatePolicy(policy) => {
-                    secured.push(last_ident_value_or_display(&policy.table_name));
-                }
-                _ => {}
-            }
-        }
-
-        for (old_name, new_name) in renamed {
-            let Some(name) =
-                secured.iter().find(|secured| **secured == old_name || **secured == new_name)
-            else {
-                continue;
-            };
-            return Err(crate::errors::Error::forward_refusal(format!(
-                "table `{name}` is both renamed (`{old_name}` to `{new_name}`) and placed under \
-                 row level security in the same translation unit. Row level security is realised \
-                 as a backing table, two views, and five triggers named after the table, and a \
-                 rename cannot move them together. Rename the table in an earlier translation \
-                 unit than the one that enables row level security on it, or create it under its \
-                 final name."
-            )));
-        }
-        Ok(())
     }
 
     /// Starts incremental schema ingestion with external grants allowed, run
@@ -1698,46 +1350,8 @@ impl Pg2Sqlite {
         }
     }
 
-    /// The `DROP TRIGGER IF EXISTS` taking out of the translation schema a
-    /// seeded trigger `statement` drops or replaces, since the schema holds
-    /// none of the batch's own triggers.
-    fn seeded_trigger_drop(statement: &Statement) -> Option<Statement> {
-        let (trigger_name, table_name) = match statement {
-            Statement::DropTrigger(drop) => (&drop.trigger_name, drop.table_name.as_ref()),
-            Statement::CreateTrigger(create) if create.or_replace => {
-                (&create.name, Some(&create.table_name))
-            }
-            _ => return None,
-        };
-        Some(Statement::DropTrigger(DropTrigger {
-            if_exists: true,
-            trigger_name: trigger_name.clone(),
-            table_name: table_name.cloned(),
-            option: None,
-        }))
-    }
-
-    pub(crate) fn schema_ends_epoch(statement: &Statement) -> bool {
-        if let Statement::AlterTable(alter_table) = statement {
-            return alter_table
-                .operations
-                .iter()
-                .any(|operation| matches!(operation, AlterTableOperation::RenameTable { .. }));
-        }
-        matches!(
-            statement,
-            Statement::Drop { object_type: ObjectType::Table | ObjectType::View, .. }
-                | Statement::RenameTable(_)
-                | Statement::DropFunction(_)
-                | Statement::AlterType(sqlparser::ast::AlterType {
-                    operation: sqlparser::ast::AlterTypeOperation::Rename(_),
-                    ..
-                })
-        ) || crate::impls::translator_impls::function_moves::moves_functions(statement)
-    }
-
     /// Whether a statement changes a table's columns, which can change what a
-    /// column reference written before it binds to. An epoch keeps one
+    /// column reference written before it binds to. The batch keeps one
     /// snapshot for translation, so the history records one more before
     /// each such statement for binding references.
     fn changes_columns(statement: &Statement) -> bool {
@@ -1745,10 +1359,7 @@ impl Pg2Sqlite {
         alter_table.operations.iter().any(|operation| {
             matches!(
                 operation,
-                AlterTableOperation::AddColumn { .. }
-                    | AlterTableOperation::AlterColumn { .. }
-                    | AlterTableOperation::DropColumn { .. }
-                    | AlterTableOperation::RenameColumn { .. }
+                AlterTableOperation::AddColumn { .. } | AlterTableOperation::AlterColumn { .. }
             )
         })
     }
@@ -1829,61 +1440,6 @@ impl Pg2Sqlite {
         for (statement, start, end) in parsed {
             self.pg_statements.push(statement);
             self.statement_texts.push(StatementText { source: Arc::clone(&source), start, end });
-        }
-        Ok(self)
-    }
-
-    /// Takes `functions` as the helper functions the statements the target
-    /// database already holds may call, as the [`Script::functions`] of the
-    /// translations that built it. The script translated keeps every one of
-    /// them beside its own, so a connection registers the functions of the
-    /// last script alone.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a body does not parse as one SQLite statement.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// # use pg2sqlite::prelude::*;
-    /// let options = Pg2SqliteOptions::default();
-    /// let source = Pg2Sqlite::default().sql("CREATE TABLE t (a INT);")?;
-    /// let schema = source.build_schema()?;
-    /// let held = source.translate_to_sql(&options)?;
-    /// let migration = Pg2Sqlite::default()
-    ///     .sql("INSERT INTO t (a) VALUES (1);")?
-    ///     .starting_functions(&held.functions)?
-    ///     .translate_to_sql_with_schema(&schema, &options)?;
-    /// assert!(migration.functions.is_empty());
-    /// # Ok::<(), Error>(())
-    /// ```
-    pub fn starting_functions<S: AsRef<str>>(
-        mut self,
-        functions: &[HelperFunction<S>],
-    ) -> Result<Self, crate::errors::Error> {
-        for function in functions {
-            let sql = function.body.as_ref();
-            let parse_error = |source| {
-                crate::errors::Error::from(crate::errors::SqlParseError::new(
-                    sql.to_owned(),
-                    source,
-                ))
-            };
-            let mut statements =
-                sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, sql)
-                    .map_err(parse_error)?;
-            let (Some(body), None) = (statements.pop(), statements.pop()) else {
-                return Err(parse_error(sqlparser::parser::ParserError::ParserError(
-                    "a helper function body is one statement".to_owned(),
-                )));
-            };
-            self.starting_functions.push(HelperFunction {
-                name: function.name.clone(),
-                parameters: function.parameters.clone(),
-                columns: function.columns.clone(),
-                body,
-            });
         }
         Ok(self)
     }
@@ -2019,7 +1575,6 @@ impl Pg2Sqlite {
         if initial_schema.is_some() {
             crate::impls::refused_changes::reject_schema_changes(statements)?;
         }
-        Self::reject_rename_of_secured_table(statements)?;
         Self::reject_alter_view_as(statements)?;
         let dispositions = crate::impls::transaction_blocks::analyse(statements)?;
 
@@ -2030,7 +1585,7 @@ impl Pg2Sqlite {
         };
         let complete = initial_schema.is_some();
         let initial_namespace = initial_schema.cloned();
-        let mut input = match initial_schema {
+        let input = match initial_schema {
             // Ingestion resumes the session that built the schema.
             Some(schema) => schema.clone().into_ingestor(),
             None => {
@@ -2040,72 +1595,22 @@ impl Pg2Sqlite {
                 )?
             }
         };
-        let mut epochs: Vec<PreparedEpoch> = Vec::new();
-        let follows_triggers = initial_schema
-            .is_some_and(|schema| schema.triggers().next().is_some())
-            || statements.iter().any(|statement| matches!(statement, Statement::CreateTrigger(_)));
+        // A batch over an existing schema creates no trigger and changes
+        // nothing a trigger of that schema reads.
+        let follows_triggers =
+            statements.iter().any(|statement| matches!(statement, Statement::CreateTrigger(_)));
         let mut sources = Cow::Borrowed(statements.as_slice());
-        let mut start = 0;
-        let mut current = None;
-        let schema = loop {
-            if start >= statements.len() {
-                break Ok(finished_schema(input, &epochs));
-            }
-            let boundary = statements[start..]
-                .iter()
-                .position(Self::schema_ends_epoch)
-                .map(|offset| start + offset);
-            let end = boundary.map_or(statements.len(), |index| index + 1);
-            let schema_end = boundary.unwrap_or(end);
-            let epoch;
-            (input, epoch) = Self::prepare_epoch(
-                statements,
-                &mut sources,
-                (start, schema_end, end),
-                follows_triggers,
-                (input, &mut current),
-            )?;
-            epochs.push(epoch);
-            if let Some(index) = boundary {
-                let event_before = (follows_triggers
-                    && TriggerFollower::is_event(&statements[index]))
-                .then(|| shared_snapshot(&input, &mut current));
-                if let Some(before) = event_before.as_ref()
-                    && let Cow::Owned(statement) =
-                        Self::canonical_trigger_event(&statements[index], before)?
-                {
-                    sources.to_mut()[index] = statement;
-                }
-                if let Err(error) =
-                    crate::impls::translator_impls::function_cascade::reject_other_dependents(
-                        &statements[index],
-                        &input,
-                    )
-                {
-                    break Err(error);
-                }
-                match input.apply_statement(statements[index].clone()) {
-                    Ok(next) => input = next,
-                    Err(error) => break Err(error.into()),
-                }
-                current = None;
-                if let (Some(before), Some(epoch)) = (event_before, epochs.last_mut()) {
-                    let after = shared_snapshot(&input, &mut current);
-                    epoch.events.push(EventSnapshots { index, before, after });
-                }
-            }
-            start = end;
-        };
+        let (input, mut snapshots) =
+            Self::prepare_snapshots(statements, &mut sources, follows_triggers, input)?;
+        let schema = finished_schema(input, &snapshots);
 
-        record_overlaid_tables(&mut options, initial_namespace.as_ref(), &sources, &epochs)?;
-        for epoch in &mut epochs {
-            epoch.settle_key_bindings(statements, shared.key_classes())?;
-        }
+        record_overlaid_tables(&mut options, initial_namespace.as_ref(), &sources, &snapshots)?;
+        snapshots.settle_key_bindings(statements, shared.key_classes())?;
         Ok(PreparedSchema {
             sources,
             schema,
             options,
-            epochs,
+            snapshots,
             had_rls_tables,
             complete,
             dispositions,
@@ -2151,69 +1656,43 @@ impl Pg2Sqlite {
                     drop.table_name = Some(owner);
                 }
             }
-            Statement::Drop { object_type: ObjectType::Table, names, .. } => {
-                for (index, name) in names.iter().enumerate() {
-                    if let Some(owner) = Self::canonical_trigger_owner(schema, name)?
-                        && owner != *name
-                        && let Statement::Drop { names, .. } = canonical.to_mut()
-                    {
-                        names[index] = owner;
-                    }
-                }
-            }
-            Statement::AlterTable(alter_table)
-                if alter_table.operations.iter().any(|operation| {
-                    matches!(operation, AlterTableOperation::RenameTable { .. })
-                }) =>
-            {
-                if let Some(owner) = Self::canonical_trigger_owner(schema, &alter_table.name)?
-                    && owner != alter_table.name
-                    && let Statement::AlterTable(alter_table) = canonical.to_mut()
-                {
-                    alter_table.name = owner;
-                }
-            }
             _ => {}
         }
         Ok(canonical)
     }
 
-    /// The epoch of `statements` from `start` to `end`, whose statements up to
-    /// `schema_end` are applied to `input`, with the snapshots its translation
-    /// reads, and the ingestor after them. `current` holds the snapshot of
+    /// The snapshots the translation of `statements` reads, each applied to
+    /// `input`, and the ingestor after them. `current` holds the snapshot of
     /// `input` taken since it last changed, which every snapshot of the same
     /// state shares.
-    fn prepare_epoch(
+    fn prepare_snapshots(
         statements: &[Statement],
         sources: &mut Cow<'_, [Statement]>,
-        (start, schema_end, end): (usize, usize, usize),
         follows_triggers: bool,
-        (mut input, current): (ParserDBIngestor, &mut Option<Rc<ParserDB>>),
-    ) -> Result<(ParserDBIngestor, PreparedEpoch), crate::errors::Error> {
+        mut input: ParserDBIngestor,
+    ) -> Result<(ParserDBIngestor, Snapshots), crate::errors::Error> {
+        let current = &mut None;
         let mut bindings = Vec::new();
         let mut before_index_drops = Vec::new();
-        let mut declaration_snapshots = Vec::new();
+        let mut declarations = Vec::new();
         let mut events = Vec::new();
-        crate::impls::enum_type::reject_late_added_values(&statements[start..schema_end], || {
-            input.snapshot()
-        })?;
-        for (index, statement) in statements[start..schema_end].iter().enumerate() {
+        for (index, statement) in statements.iter().enumerate() {
             if Self::changes_columns(statement) || Self::adds_foreign_key(statement) {
                 let before = shared_snapshot(&input, current);
-                bindings.push(ColumnChange::new(start + index, statement, before));
+                bindings.push(ColumnChange { index, before });
             }
             if matches!(statement, Statement::Drop { object_type: ObjectType::Index, .. }) {
-                before_index_drops.push((start + index, shared_snapshot(&input, current)));
+                before_index_drops.push((index, shared_snapshot(&input, current)));
             }
             if matches!(statement, Statement::CreateTrigger(_)) {
-                declaration_snapshots.push((start + index, shared_snapshot(&input, current)));
+                declarations.push((index, shared_snapshot(&input, current)));
             }
             let event_before = (follows_triggers && TriggerFollower::is_event(statement))
                 .then(|| shared_snapshot(&input, current));
             if let Some(before) = event_before.as_ref()
                 && let Cow::Owned(statement) = Self::canonical_trigger_event(statement, before)?
             {
-                sources.to_mut()[start + index] = statement;
+                sources.to_mut()[index] = statement;
             }
             if !Self::schema_statement_is_ignored(statement) {
                 let mut applied = statement.clone();
@@ -2224,86 +1703,52 @@ impl Pg2Sqlite {
                     && let Some(name) = input.create_index_name(create_index)?
                 {
                     create_index.name = Some(ObjectName(vec![ObjectNamePart::Identifier(name)]));
-                    sources.to_mut()[start + index] = applied.clone();
+                    sources.to_mut()[index] = applied.clone();
                 }
                 input = input.apply_statement(applied)?;
                 *current = None;
                 if crate::impls::translator_impls::hidden_referenced_rows::declares_keys(statement)
                     && let Some(bound) =
                         crate::impls::translator_impls::hidden_referenced_rows::bind_declared_keys(
-                            &sources[start + index],
+                            &sources[index],
                             &shared_snapshot(&input, current),
                         )?
                 {
-                    sources.to_mut()[start + index] = bound;
+                    sources.to_mut()[index] = bound;
                 }
                 if matches!(statement, Statement::CreateView(_)) {
-                    declaration_snapshots.push((start + index, shared_snapshot(&input, current)));
+                    declarations.push((index, shared_snapshot(&input, current)));
                 }
-            }
-            if let Some(drop) = Self::seeded_trigger_drop(statement) {
-                input = input.apply_statement(drop)?;
-                *current = None;
             }
             if let Some(before) = event_before {
                 let after = shared_snapshot(&input, current);
-                events.push(EventSnapshots { index: start + index, before, after });
+                events.push(EventSnapshots { index, before, after });
             }
         }
         let schema = shared_snapshot(&input, current);
-        let epoch = PreparedEpoch {
-            start,
-            schema_end,
-            end,
+        let snapshots = Snapshots {
             schema,
             bindings,
             before_index_drops,
-            declaration_snapshots,
+            declarations,
             events,
             key_bindings: Vec::new(),
         };
-        Ok((input, epoch))
+        Ok((input, snapshots))
     }
 }
 
-/// The schema holding the replica's shape once `statement`, of epoch
-/// `epoch_index`, has run, with the end of the statements it holds, absent
-/// when it ends the last epoch of a batch with no final schema.
-///
-/// An epoch-ending statement leaves the next epoch's shape.
-fn epoch_shape<'s>(
-    statement: &Statement,
-    epochs: &'s [PreparedEpoch],
-    epoch_index: usize,
-    final_schema: Option<&'s ParserDB>,
-) -> Option<(&'s ParserDB, usize)> {
-    let epoch = &epochs[epoch_index];
-    if Pg2Sqlite::schema_ends_epoch(statement) {
-        match epochs.get(epoch_index + 1) {
-            Some(next) => Some((&*next.schema, next.schema_end)),
-            None => final_schema.map(|schema| (schema, epoch.end)),
-        }
-    } else {
-        Some((&*epoch.schema, epoch.schema_end))
-    }
-}
-
-/// The positions before and after `statement`, at `index` of epoch
-/// `epoch_index`, when it is an event a trigger can depend on, `at` being the
-/// statement's own position.
+/// The positions before and after statement `index`, when it is an event a
+/// trigger can depend on, `at` being the statement's own position.
 fn event_sides<'s, 'c>(
-    statement: &Statement,
-    epochs: &'s [PreparedEpoch],
-    (epoch_index, index): (usize, usize),
-    final_schema: Option<&'s ParserDB>,
+    snapshots: &'s Snapshots,
+    index: usize,
     at: Position<'s, 'c>,
 ) -> Option<(Position<'s, 'c>, Position<'s, 'c>)> {
-    let event = epochs[epoch_index].event(index)?;
-    let shape = epoch_shape(statement, epochs, epoch_index, final_schema)
-        .map_or(&*event.after, |(schema, _)| schema);
+    let event = snapshots.event(index)?;
     Some((
         Position { binding: &event.before, ..at },
-        Position { schema: shape, binding: &event.after, ..at },
+        Position { schema: &snapshots.schema, binding: &event.after, ..at },
     ))
 }
 
@@ -2317,59 +1762,39 @@ impl Pg2Sqlite {
             sources,
             schema,
             options,
-            epochs,
+            snapshots,
             had_rls_tables,
             complete: _,
             dispositions,
             initial_schema,
         } = prepared;
         let statements = &*sources;
-        register_pending_tables(statements, &epochs, context)?;
         // The translation reads again what registering the triggers left to
         // the server proved against the same schemas. The schemas stay alive
         // in what this returns, so the caller forgets them.
-        context.batch_cache().borrow_mut().keep_for(
-            initial_schema
-                .iter()
-                .chain(schema.as_deref().ok())
-                .chain(epochs.iter().flat_map(PreparedEpoch::schemas)),
-        );
-        register_left_out_triggers(statements, &epochs, initial_schema.as_ref(), context);
-        register_unfired_triggers(statements, &epochs, initial_schema.as_ref(), context);
-        populate_prewalk_catalogs(statements, &epochs, initial_schema.as_ref(), context);
-        let units = register_deferred_key_checks(
-            initial_schema.iter().chain(epochs.iter().map(|epoch| &*epoch.schema)),
+        context
+            .batch_cache()
+            .borrow_mut()
+            .keep_for(initial_schema.iter().chain([&*schema]).chain(snapshots.schemas()));
+        register_left_out_triggers(statements, &snapshots, initial_schema.as_ref(), context);
+        register_unfired_triggers(statements, &snapshots, initial_schema.as_ref(), context);
+        populate_prewalk_catalogs(statements, &snapshots, initial_schema.as_ref(), context);
+        register_deferred_key_checks(initial_schema.iter().chain([&*snapshots.schema]), context)?;
+        let (mut translated, mut warnings) = Self::translate_units(
+            statements,
+            &snapshots,
+            &dispositions,
+            initial_schema.as_ref(),
             context,
-        )
-        .and_then(|()| {
-            Self::translate_units(
-                statements,
-                &epochs,
-                &dispositions,
-                (initial_schema.as_ref(), schema.as_deref().ok()),
-                context,
-                should_translate,
-            )
-        });
-        let (mut translated, rebuilt_triggers, mut warnings) = units?;
-        // A schema failing mid-batch leaves the statements after it
-        // untranslated.
-        let schema = schema?;
-        let held_views = crate::impls::translator_impls::held_views::hold_forward_views(
+            should_translate,
+        )?;
+        crate::impls::translator_impls::held_views::hold_forward_views(
             statements,
             &mut translated,
-            initial_schema.as_ref(),
             options.get_rls_table_suffix(),
-            |index| {
-                epochs.iter().find(|epoch| epoch.end > index).map_or(index + 1, |epoch| epoch.end)
-            },
-            // A statement ending its epoch leaves the next epoch's shape.
-            |index| index + usize::from(Self::schema_ends_epoch(&statements[index])),
-            |index, at, create_table| {
-                pass_through_view(&epochs, context, (index, at), create_table)
-            },
+            |at, create_table| pass_through_view(&snapshots, context, at, create_table),
         )?;
-        let schemas = core::iter::once(&*schema).chain(epochs.iter().map(|epoch| &*epoch.schema));
+        let schemas = [&*schema, &*snapshots.schema].into_iter();
         let prelude = generated_prelude(&translated, schemas, &options, had_rls_tables, context)?;
         let client_functions =
             crate::impls::client_functions::client_functions(&schema, context, &mut |warning| {
@@ -2411,130 +1836,92 @@ impl Pg2Sqlite {
             schema,
             initial_schema,
             statements: translated,
-            rebuilt_triggers,
-            held_views,
             prelude: prelude.into_iter().map(|(_, statement)| statement).collect(),
             warnings,
-            epochs,
             dispositions,
             client_functions,
         })
     }
 
-    /// Translates each statement of `statements` in order, between the
-    /// `(initial, final)` schemas, answering its emitted statements, whether
-    /// its triggers were rebuilt from others sharing their slots, and the
+    /// Translates each statement of `statements` in order, over the schema
+    /// `initial_schema` when given, answering its emitted statements and the
     /// warnings the translation raised.
     fn translate_units(
         statements: &[Statement],
-        epochs: &[PreparedEpoch],
+        snapshots: &Snapshots,
         dispositions: &[Disposition],
-        (initial_schema, final_schema): (Option<&ParserDB>, Option<&ParserDB>),
+        initial_schema: Option<&ParserDB>,
         context: &mut TranslationContext<'_>,
         mut should_translate: impl FnMut(&Statement) -> bool,
     ) -> Result<TranslatedUnits, crate::errors::Error> {
-        let mut trackers = Trackers::seeded(initial_schema, context)?;
-        let mut follower = TriggerFollower::seeded(initial_schema);
+        let mut trackers = Trackers::default();
+        let mut follower = TriggerFollower::default();
         let initial_triggers = context.seed_table_triggers(initial_schema);
-        if let Some(initial) = initial_schema {
-            // The initial schema's keys joined slots as its own triggers placed
-            // them.
-            let seeded = context.with_table_triggers(&initial_triggers);
-            trackers
-                .trigger_slots
-                .seed_keys(initial, &seeded.with_batch_triggers(&initial_triggers))?;
-        }
         trackers.shape_triggers.clone_from(&initial_triggers);
         context.settle_batch_triggers(statements, &initial_triggers);
-        let outline = crate::history::transactions::Outline::new(statements, dispositions);
 
         let mut warnings = Vec::new();
         let mut translated = Vec::with_capacity(statements.len());
-        let mut rebuilt_triggers = Vec::with_capacity(statements.len());
         let mut emitted_dispatchers = alloc::collections::BTreeSet::new();
-        // The schema whose shape the emitted statements leave the replica in,
-        // with the end of the batch statements it holds.
-        let mut applied = initial_schema.map(|schema| (schema, 0, schema));
-        for (epoch_index, epoch) in epochs.iter().enumerate() {
-            populate_spatial_index_catalog(
-                &statements[epoch.start..epoch.end],
-                &epoch.schema,
+        let mut applied = None;
+        let shape = &*snapshots.schema;
+        populate_spatial_index_catalog(statements, &snapshots.schema, context);
+        for (index, statement) in statements.iter().enumerate() {
+            if !continues_declarations(statement) {
+                trackers.finish_declarations(
+                    &mut translated,
+                    &mut emitted_dispatchers,
+                    |index| snapshots.position(index, context),
+                )?;
+            }
+            context.follow_triggers(statement);
+            if !should_translate(statement) {
+                translated.push(Vec::new());
+                continue;
+            }
+            if let Some(left_out) = crate::impls::translator_impls::seed_rows::left_to_server(
+                statement,
+                snapshots.written(index),
                 context,
-            );
-            for (offset, statement) in statements[epoch.start..epoch.end].iter().enumerate() {
-                if !continues_declarations(statement) {
-                    trackers.finish_declarations(
-                        &mut translated,
-                        &mut emitted_dispatchers,
-                        |index| epoch.position(index, context, &outline),
+            )? {
+                warnings.extend(left_out);
+                translated.push(Vec::new());
+                continue;
+            }
+            let mut emit = |warning| warnings.push(warning);
+            match dispositions[index] {
+                Disposition::DropNoOp { construct, reason } => {
+                    emit(crate::warnings::TranslationWarning::LossyDrop {
+                        construct: construct.to_string(),
+                        reason: reason.to_string(),
+                    });
+                    translated.push(Vec::new());
+                }
+                Disposition::Translate => {
+                    let at = snapshots.position(index, context);
+                    let sides = event_sides(snapshots, index, at);
+                    let before = snapshots.body_key_schema(index);
+                    let after = snapshots.body_key_schema_after(index);
+                    let mut emitted = translate_shaped(
+                        (&mut trackers, &mut follower),
+                        (&mut applied, ((shape, before), after)),
+                        statement,
+                        (at, sides),
+                        &mut emit,
                     )?;
-                }
-                // A function dropped with `CASCADE` first drops each trigger
-                // running it.
-                let cascaded = follower.cascaded(statement);
-                for drop in &cascaded {
-                    context.follow_triggers(drop);
-                }
-                context.follow_triggers(statement);
-                rebuilt_triggers.push(false);
-                if !should_translate(statement) {
-                    translated.push(Vec::new());
-                    continue;
-                }
-                let index = epoch.start + offset;
-                if let Some(left_out) = crate::impls::translator_impls::seed_rows::left_to_server(
-                    statement,
-                    epoch.written(index),
-                    context,
-                )? {
-                    warnings.extend(left_out);
-                    translated.push(Vec::new());
-                    continue;
-                }
-                let mut emit = |warning| warnings.push(warning);
-                match dispositions[index] {
-                    Disposition::DropNoOp { construct, reason } => {
-                        emit(crate::warnings::TranslationWarning::LossyDrop {
-                            construct: construct.to_string(),
-                            reason: reason.to_string(),
-                        });
-                        translated.push(Vec::new());
-                    }
-                    Disposition::Translate => {
-                        let at = epoch.position(index, context, &outline);
-                        let sides =
-                            event_sides(statement, epochs, (epoch_index, index), final_schema, at);
-                        let shape = epoch_shape(statement, epochs, epoch_index, final_schema)
-                            .unwrap_or((&epoch.schema, epoch.schema_end));
-                        let before = epoch.body_key_schema(index);
-                        let after = epoch.body_key_schema_after(index);
-                        let shape = ((shape.0, shape.1, before), after);
-                        let initial =
-                            initial_schema.map(|schema| (schema, initial_triggers.as_slice()));
-                        let (mut emitted, rebuilt) = translate_shaped(
-                            (&mut trackers, &mut follower),
-                            (&mut applied, shape),
-                            (statement, &cascaded),
-                            statements,
-                            (at, sides),
-                            initial,
-                            &mut emit,
-                        )?;
-                        crate::impls::translator_impls::body_storage::append_dispatchers(
-                            &mut emitted,
-                            context,
-                            &mut emitted_dispatchers,
-                        );
-                        rebuilt_triggers[index] = rebuilt;
-                        translated.push(emitted);
-                    }
+                    crate::impls::translator_impls::body_storage::append_dispatchers(
+                        &mut emitted,
+                        context,
+                        &mut emitted_dispatchers,
+                    );
+                    translated.push(emitted);
                 }
             }
-            trackers.finish_declarations(&mut translated, &mut emitted_dispatchers, |index| {
-                epoch.position(index, context, &outline)
-            })?;
         }
-        Ok((translated, rebuilt_triggers, warnings))
+        trackers.finish_declarations(&mut translated, &mut emitted_dispatchers, |index| {
+            snapshots.position(index, context)
+        })?;
+        Ok((translated, warnings))
     }
 
     /// The translation of the batch under `options`, starting from
@@ -2560,7 +1947,7 @@ impl Pg2Sqlite {
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         let mut shared = RoleIndependent::default();
         let prepared = self.prepare_schema(options, initial_schema, &mut shared)?;
-        self.translate_schema(prepared, initial_schema, &mut shared, read)
+        Self::translate_schema(prepared, initial_schema, &mut shared, read)
     }
 
     /// The translation of the batch `prepared` holds, starting from
@@ -2569,7 +1956,6 @@ impl Pg2Sqlite {
     /// under another acting role are read again, and those of this
     /// translation left in it.
     fn translate_schema<R>(
-        &self,
         prepared: PreparedSchema<'_>,
         initial_schema: Option<&ParserDB>,
         shared: &mut RoleIndependent,
@@ -2588,11 +1974,8 @@ impl Pg2Sqlite {
             schema,
             initial_schema: _translated_initial,
             mut statements,
-            rebuilt_triggers,
-            held_views,
             prelude,
             mut warnings,
-            epochs,
             dispositions,
             client_functions,
         } = Self::translate_prepared(prepared, &mut context, |_| true)?;
@@ -2613,7 +1996,7 @@ impl Pg2Sqlite {
         warnings.extend(left_to_server?);
         let record =
             Record::of(&schema, &sources, &dispositions, initial_schema.is_some(), &context)?;
-        let mut placed = crate::history::placement::place(
+        let placed = crate::history::placement::place(
             &sources,
             &mut statements,
             &schema,
@@ -2629,28 +2012,18 @@ impl Pg2Sqlite {
             placed: &placed,
             context: &context,
         })?;
-        let units: Vec<crate::history::Unit<'_>> = epochs
+        let units: Vec<crate::history::Unit<'_>> = sources
             .iter()
-            .flat_map(|epoch| {
-                (epoch.start..epoch.end).map(move |index| (index, epoch.written(index)))
-            })
-            .map(|(index, binding)| {
-                crate::history::Unit {
-                    source: &sources[index],
-                    binding,
-                    emitted: &statements[index],
-                    rebuilt_trigger: rebuilt_triggers[index],
-                    held_view: held_views[index],
-                    disposition: &dispositions[index],
-                }
+            .zip(&statements)
+            .zip(&dispositions)
+            .map(|((source, emitted), disposition)| {
+                crate::history::Unit { source, emitted, disposition }
             })
             .collect();
-        let connection =
-            history::connection_program(initial_schema, &units, &schema, &context, &mut placed);
-        let (main, attached) =
-            history::fresh_forms(&units, &mut placed, &schema, &context, initial_schema.is_some());
+        let connection = history::connection_program(&units, &context, &placed);
+        let (main, attached) = history::fresh_forms(&units, &placed, initial_schema.is_some());
         drop(units);
-        let functions = self.reached_functions(
+        let functions = Self::reached_functions(
             context.take_helper_functions(),
             client_functions,
             prelude
@@ -2679,11 +2052,8 @@ impl Pg2Sqlite {
 
     /// The helper functions of `translated` that `emitted` or a body of
     /// `exposed` calls, then `exposed`, the functions a client calls by
-    /// their PostgreSQL names, and every starting function, which a view or
-    /// trigger the database holds may call, under a name none of the others
-    /// takes.
+    /// their PostgreSQL names.
     fn reached_functions<'s>(
-        &'s self,
         mut translated: Vec<HelperFunction>,
         exposed: Vec<HelperFunction>,
         emitted: impl Iterator<Item = &'s Statement>,
@@ -2693,11 +2063,6 @@ impl Pg2Sqlite {
         let mut reached = called(&translated, emitted).into_iter().zip(by_exposed);
         translated.retain(|_| reached.next().is_some_and(|(emitted, exposed)| emitted || exposed));
         translated.extend(exposed);
-        for function in &self.starting_functions {
-            if translated.iter().all(|kept| kept.name != function.name) {
-                translated.push(function.clone());
-            }
-        }
         translated
     }
 
@@ -2743,20 +2108,19 @@ impl Pg2Sqlite {
     /// Translates loaded PostgreSQL statements using `schema` as the complete
     /// starting database state.
     ///
-    /// Loaded schema statements update that state before later statements are
-    /// translated.
+    /// The statements query and write rows only. A statement that may change
+    /// an object of `schema` is refused, since a schema is translated as the
+    /// one batch building it.
     ///
     /// The script applies the statements to existing database files through
     /// [`FreshFiles::Both`](crate::script::FreshFiles::Both) and refuses the
     /// other selections, since a fresh file would lack every object of
-    /// `schema`. When a statement may change a relation, a grant, a policy, a
-    /// role or a trigger, [`Script::connect`] also recreates the connection
-    /// objects the translations behind `schema` left, so a new connection runs
-    /// it alone.
+    /// `schema`.
     ///
     /// # Errors
     ///
-    /// Returns an error if schema ingestion or translation fails.
+    /// Returns an error if a statement may change `schema`, or if translation
+    /// fails.
     pub fn translate_with_schema(
         &self,
         schema: &ParserDB,
@@ -2871,19 +2235,12 @@ impl Pg2Sqlite {
                 .into_iter()
                 .map(|role| {
                     let (PreparedTranslation { script, warnings }, manifest) =
-                        if let Some(acting) = prepared.acting_as(role) {
-                            self.translate_schema(acting, None, &mut shared, Self::manifest)?
-                        } else {
-                            // Each preparation builds its own schemas, which
-                            // the results kept for another's do not name.
-                            let mut own = RoleIndependent::default();
-                            let prepared = self.prepare_schema(
-                                &options.clone().with_acting_role(role),
-                                None,
-                                &mut own,
-                            )?;
-                            self.translate_schema(prepared, None, &mut own, Self::manifest)?
-                        };
+                        Self::translate_schema(
+                            prepared.acting_as(role),
+                            None,
+                            &mut shared,
+                            Self::manifest,
+                        )?;
                     Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
                 })
                 .collect()
