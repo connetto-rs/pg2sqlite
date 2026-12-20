@@ -4138,6 +4138,43 @@ mod tests {
     }
 
     #[test]
+    fn reshaping_does_not_recreate_a_removed_captured_table() {
+        use crate::{
+            impls::translator_impls::table_shape, options::TranslationContext,
+            traits::TranslatorWithContext,
+        };
+
+        let before = schema_from_sql(
+            "CREATE TABLE kept (id INT PRIMARY KEY);
+             CREATE TABLE removed (id INT PRIMARY KEY, parent INT REFERENCES kept(id));",
+        );
+        let after = schema_from_sql("CREATE TABLE kept (id INT PRIMARY KEY);");
+        let removed = ObjectName::from(vec![Ident::new("removed")]);
+        let mut touched = table_shape::Touched::default();
+        touched.captures_moved([&removed]);
+        let options = Pg2SqliteOptions::default();
+        let context = TranslationContext::new(&options);
+        let (statements, rebuilt) = table_shape::reshaped(
+            (&before, &after),
+            &touched,
+            &parse_statements("DROP TABLE removed;"),
+            &context,
+            &mut |statement, schema, _| {
+                let mut warnings = Vec::new();
+                let statements =
+                    statement.translate_with_warnings(schema, &context, &mut |warning| {
+                        warnings.push(warning);
+                    })?;
+                Ok((statements, warnings))
+            },
+            &mut |_| {},
+        )
+        .expect("reshape remaining tables");
+        assert_eq!(statements, Vec::<Statement>::new());
+        assert_eq!(rebuilt, Vec::<ObjectName>::new());
+    }
+
+    #[test]
     fn extract_helpers_cover_string_literal_and_current_setting_edge_paths() {
         assert_eq!(
             single_quoted_literal(&Expr::Value(sqlparser::ast::ValueWithSpan::from(

@@ -153,6 +153,26 @@ fn a_cascade_runs_the_triggers_it_fires_as_the_children_owner() {
 }
 
 #[test]
+fn an_undeclared_cascade_owner_reads_through_a_sql_helper() {
+    let source = format!(
+        "{COMMON} {CHILDREN}
+         GRANT SELECT ON children TO app;
+         CREATE FUNCTION logged_id(target INT) RETURNS INT LANGUAGE sql STABLE AS $$
+           SELECT id FROM public.parents WHERE id = target
+         $$;"
+    )
+    .replace("INSERT INTO log VALUES (OLD.id);", "INSERT INTO log VALUES (logged_id(2));");
+    let mut connection = replica(
+        &source,
+        "INSERT INTO parents VALUES (1), (2); INSERT INTO children VALUES (1, 1);",
+    );
+
+    connection.batch_execute("DELETE FROM parents WHERE id = 1").expect("cascade");
+    assert_eq!(count(&mut connection, "children"), 0);
+    assert_eq!(count(&mut connection, "log WHERE id = 2"), 1);
+}
+
+#[test]
 fn a_cascade_into_children_the_role_owns_runs_their_triggers_as_the_role() {
     let mut connection = children_replica("ALTER TABLE children OWNER TO app;");
     assert_denied(&mut connection, "DELETE FROM parents WHERE id = 1", "log");

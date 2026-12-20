@@ -407,6 +407,23 @@ mod data_type_readers {
         assert!(!is_interval_array_data_type(&DataType::Text, &schema));
     }
 
+    #[test]
+    fn qualified_interval_keeps_all_fields_and_microsecond_precision() {
+        let schema = crate::impls::test_fixtures::empty_schema();
+        let data_type = DataType::Custom(
+            sqlparser::ast::ObjectName::from(vec![
+                sqlparser::ast::Ident::new("pg_catalog"),
+                sqlparser::ast::Ident::new("interval"),
+            ]),
+            Vec::new(),
+        );
+        let typmod = interval_data_type_typmod(&data_type, &schema).unwrap().unwrap();
+        assert_eq!(
+            super::literal_text("1 mon 2 days 03:04:05.123456", typmod).unwrap(),
+            "1 mon 2 days 03:04:05.123456"
+        );
+    }
+
     /// A non-interval type carries no typmod.
     #[test]
     fn a_non_interval_type_carries_no_typmod() {

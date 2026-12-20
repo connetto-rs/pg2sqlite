@@ -1189,6 +1189,40 @@ mod tests {
     }
 
     #[test]
+    fn hidden_read_reporting_propagates_an_untranslatable_policy() {
+        let statements = parse_statements(
+            "CREATE ROLE app;
+             CREATE ROLE checker BYPASSRLS;
+             CREATE TABLE docs(id INT PRIMARY KEY);
+             GRANT SELECT, DELETE ON docs TO app;
+             GRANT SELECT ON docs TO checker;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY visible_docs ON docs TO app USING (unavailable_policy(id));
+             CREATE FUNCTION check_docs() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+             BEGIN
+               IF NOT EXISTS (SELECT 1 FROM public.docs) THEN
+                 RAISE EXCEPTION 'missing document';
+               END IF;
+               RETURN OLD;
+             END $$;
+             ALTER FUNCTION check_docs() OWNER TO checker;
+             CREATE TRIGGER docs_check AFTER DELETE ON docs
+               FOR EACH ROW EXECUTE FUNCTION check_docs();",
+        );
+        let schema =
+            ParserDB::from_statements(statements.clone(), "test".to_owned()).expect("schema");
+        let deployment =
+            sql_traits::structs::Deployment::new("app", ["app"], []).expect("deployment");
+        let options = crate::options::TranslationContext::from_owned(
+            Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role("app"),
+        );
+        let error =
+            crate::impls::derived_writes::reads_left_to_server(&schema, &statements, &options)
+                .expect_err("the unreadable policy prevents a hidden read report");
+        assert!(error.to_string().contains("unavailable_policy"), "{error}");
+    }
+
+    #[test]
     fn instead_of_trigger_on_rls_table_keeps_original_table_name() {
         let schema = schema_with_trigger_function_and_rls_table();
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());

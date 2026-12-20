@@ -632,6 +632,34 @@ mod tests {
         assert_eq!(reversed.assignments[0].value.to_string(), "chr(65)");
     }
 
+    #[test]
+    fn reverse_do_nothing_translates_partial_index_predicate() {
+        let schema = schema_from_sql("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
+        let insert = parse_insert(
+            "INSERT INTO users (id, name) VALUES (1, 'A') \
+             ON CONFLICT (name) WHERE name = char(65) DO NOTHING",
+        );
+        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
+        let translated = insert.reverse_translate(&schema, &options).unwrap();
+        assert_eq!(
+            translated.to_string(),
+            "INSERT INTO users (id, name) VALUES (1, 'A') \
+             ON CONFLICT(name) WHERE name = chr(65) DO NOTHING"
+        );
+    }
+
+    #[test]
+    fn reverse_do_nothing_refuses_untranslatable_partial_index_predicate() {
+        let schema = schema_from_sql("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
+        let insert = parse_insert(
+            "INSERT INTO users (id, name) VALUES (1, 'A') \
+             ON CONFLICT (name) WHERE name = randomblob(1) DO NOTHING",
+        );
+        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
+        let error = insert.reverse_translate(&schema, &options).unwrap_err();
+        assert!(error.to_string().contains("randomblob"));
+    }
+
     /// Upstream sqlparser #2403 parses `BY NAME` for every dialect, so SQLite
     /// text carrying the Databricks clause reaches this direction; the rebuild
     /// would silently drop the name-matched columns.
