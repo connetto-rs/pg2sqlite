@@ -1237,6 +1237,143 @@ mod tests {
         );
     }
 
+    /// An uncast read of a `uuid` caller answers its text, as PostgreSQL
+    /// does, so a text column holding the hyphenated uuid matches it and an
+    /// empty setting matches the empty text.
+    #[test]
+    fn an_uncast_uuid_caller_read_answers_its_text() {
+        let case = Case::parse(
+            "uncast_uuid_caller",
+            "CREATE ROLE r0 NOLOGIN;
+             CREATE TABLE plain (id INTEGER PRIMARY KEY, owner TEXT);
+             ALTER TABLE plain ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON plain TO r0;
+             CREATE POLICY p0 ON plain USING (owner = current_setting('app.user_id', true));",
+            "INSERT INTO plain (id, owner) VALUES
+               (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
+               (2, '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42'),
+               (3, '');",
+            r#"
+            [[settings]]
+            name = "app.user_id"
+            value = { caller = "uuid" }
+            may_be_unset = true
+            absent_value = ""
+
+            [[tables]]
+            name = "plain"
+            key = ["id"]
+            columns = ["id"]
+
+            [[callers]]
+            name = "owner"
+            role = "r0"
+            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91" }
+
+            [[callers]]
+            name = "nobody"
+            role = "r0"
+            settings = { "app.user_id" = "" }
+            "#,
+        )
+        .expect("the case reads");
+        assert_eq!(
+            visible_rows(&case),
+            [("owner".into(), "plain:1".into()), ("nobody".into(), "plain:3".into())]
+        );
+    }
+
+    /// An uncast read of an integer setting, a boolean setting and a `uuid`
+    /// field of a JSON setting answers the text PostgreSQL answers for each.
+    #[test]
+    fn uncast_reads_of_other_declared_types_answer_their_text() {
+        let case = Case::parse(
+            "uncast_typed_settings",
+            "CREATE ROLE r0 NOLOGIN;
+             CREATE TABLE t0 (id INTEGER PRIMARY KEY, level TEXT, flag TEXT, sub TEXT);
+             ALTER TABLE t0 ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON t0 TO r0;
+             CREATE POLICY p0 ON t0 USING (
+               level = current_setting('app.level', true)
+               AND flag = current_setting('app.flag', true)
+               AND sub = current_setting('app.claims', true)::jsonb ->> 'sub');",
+            "INSERT INTO t0 (id, level, flag, sub) VALUES
+               (1, '7', 'true', 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
+               (2, '7', 'false', 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
+               (3, '7', 'true', '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42');",
+            r#"
+            [[settings]]
+            name = "app.level"
+            value = { scalar = "integer" }
+
+            [[settings]]
+            name = "app.flag"
+            value = { scalar = "boolean" }
+
+            [[settings]]
+            name = "app.claims"
+            json = [{ path = ["sub"], value = { caller = "uuid" } }]
+
+            [[tables]]
+            name = "t0"
+            key = ["id"]
+            columns = ["id"]
+
+            [[callers]]
+            name = "c0"
+            role = "r0"
+            settings = { "app.level" = "7", "app.flag" = "true", "app.claims" = '{"sub": "f7d8be13-2a72-5104-bd02-7a5964737a91"}' }
+            "#,
+        )
+        .expect("the case reads");
+        assert_eq!(visible_rows(&case), [("c0".into(), "t0:1".into())]);
+    }
+
+    /// One policy reading a `uuid` caller uncast over a text column and as
+    /// `NULLIF(<setting>, '')::uuid` over a `uuid` column answers the text in
+    /// the first and the stored bytes in the second.
+    #[test]
+    fn an_uncast_read_beside_a_nullif_uuid_read_keeps_each_form() {
+        let case = Case::parse(
+            "uncast_beside_nullif_uuid",
+            "CREATE ROLE r0 NOLOGIN;
+             CREATE TABLE docs (id INTEGER PRIMARY KEY, owner TEXT, uid UUID);
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON docs TO r0;
+             CREATE POLICY p0 ON docs USING (
+               owner = current_setting('app.user_id', true)
+               AND uid = NULLIF(current_setting('app.user_id', true), '')::uuid);",
+            "INSERT INTO docs (id, owner, uid) VALUES
+               (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
+               (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91', '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42'),
+               (3, '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42', 'f7d8be13-2a72-5104-bd02-7a5964737a91');",
+            r#"
+            [[settings]]
+            name = "app.user_id"
+            value = { caller = "uuid" }
+            may_be_unset = true
+            absent_value = ""
+
+            [[tables]]
+            name = "docs"
+            key = ["id"]
+            columns = ["id"]
+
+            [[callers]]
+            name = "owner"
+            role = "r0"
+            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91" }
+
+            [[callers]]
+            name = "nobody"
+            role = "r0"
+            settings = { "app.user_id" = "" }
+            "#,
+        )
+        .expect("the case reads");
+        assert_eq!(visible_rows(&case), [("owner".into(), "docs:1".into())]);
+    }
+
     /// A definer helper testing a `uuid` setting with `NULLIF(<setting>,
     /// '')::uuid IS [NOT] NULL`, or gating on a `uuid` caller with an uncast
     /// `NULLIF(<caller>, '') IS NOT NULL`, holds the test as PostgreSQL does

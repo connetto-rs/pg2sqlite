@@ -520,8 +520,13 @@ pub(crate) fn render_boolean_as_text<DB: sql_traits::traits::DatabaseLike>(
     if let Some(word) = boolean_literal_word(expr) {
         return Ok(string_literal(word));
     }
-    let value = expr.translate_with_warnings(schema, options, emit)?;
-    Ok(Expr::Case {
+    Ok(boolean_text(expr.translate_with_warnings(schema, options, emit)?))
+}
+
+/// The text PostgreSQL renders the translated boolean `value` as, the CASE
+/// [`render_boolean_as_text`] describes.
+pub(crate) fn boolean_text(value: Expr) -> Expr {
+    Expr::Case {
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),
         operand: None,
@@ -530,7 +535,7 @@ pub(crate) fn render_boolean_as_text<DB: sql_traits::traits::DatabaseLike>(
             CaseWhen { condition: not_predicate(value), result: string_literal("false") },
         ],
         else_result: None,
-    })
+    }
 }
 
 /// Builds `expr IN ('a', 'b', ...)`.
