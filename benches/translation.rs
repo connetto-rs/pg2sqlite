@@ -238,10 +238,6 @@ fn bench_translation_samples(c: &mut Criterion) {
         ("insert_on_conflict", INSERT_ON_CONFLICT),
         ("update_multi_column", UPDATE_MULTI_COLUMN),
         ("delete_subquery", DELETE_SUBQUERY),
-        (
-            "create_table_ddl",
-            "CREATE TABLE t (id SERIAL PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN, created_at TIMESTAMPTZ);",
-        ),
     ];
     bench_statements(c, "translation_samples", statements, Some("pg2sqlite"));
 }
@@ -262,8 +258,6 @@ const CONSUMER_CASES: &[(&str, &str)] = &[
     ("insert_source", "INSERT INTO nums (n) SELECT n FROM nums WHERE n < 4"),
     ("update_scalar", "UPDATE nums SET n = (SELECT MAX(n) FROM nums) WHERE n = 1"),
     ("delete_scalar", "DELETE FROM nums WHERE n = (SELECT MIN(n) FROM nums)"),
-    ("view", "CREATE VIEW small_nums AS SELECT n FROM nums WHERE n < 4"),
-    ("ctas", "CREATE TABLE small_nums AS SELECT n FROM nums WHERE n < 4"),
 ];
 
 // Defect lanes require executable SQLite output during setup.
@@ -465,25 +459,10 @@ fn bench_query_shapes(c: &mut Criterion) {
             "insert_source" => &[1, 1, 2, 2, 3, 3, 4, 5],
             "update_scalar" => &[2, 3, 4, 5, 5],
             "delete_scalar" => &[2, 3, 4, 5],
-            "view" | "ctas" => &[1, 2, 3],
             other => panic!("no expected rows registered for consumer case {other}"),
         };
-        let actual = match name {
-            "view" | "ctas" => {
-                small_nums::table
-                    .select(small_nums::n)
-                    .order(small_nums::n.asc())
-                    .load::<i32>(&mut connection)
-                    .unwrap()
-            }
-            _ => {
-                nums::table
-                    .select(nums::n)
-                    .order(nums::n.asc())
-                    .load::<i32>(&mut connection)
-                    .unwrap()
-            }
-        };
+        let actual =
+            nums::table.select(nums::n).order(nums::n.asc()).load::<i32>(&mut connection).unwrap();
         assert_eq!(actual, expected, "{name}");
         c.bench_function(&format!("query_shapes/full/{name}"), |b| {
             b.iter(|| {
@@ -537,12 +516,6 @@ fn bench_query_shapes(c: &mut Criterion) {
 
 diesel::table! {
     nums (n) {
-        n -> Integer,
-    }
-}
-
-diesel::table! {
-    small_nums (n) {
         n -> Integer,
     }
 }

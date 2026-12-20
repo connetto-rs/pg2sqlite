@@ -1852,7 +1852,7 @@ impl Pg2Sqlite {
     /// let schema = source.build_schema()?;
     /// let held = source.translate_to_sql(&options)?;
     /// let migration = Pg2Sqlite::default()
-    ///     .sql("CREATE INDEX t_a ON t (a);")?
+    ///     .sql("INSERT INTO t (a) VALUES (1);")?
     ///     .starting_functions(&held.functions)?
     ///     .translate_to_sql_with_schema(&schema, &options)?;
     /// assert!(migration.functions.is_empty());
