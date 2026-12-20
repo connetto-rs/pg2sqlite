@@ -1164,6 +1164,79 @@ mod tests {
         assert_eq!(answers, [&Answer::Visible, &Answer::Hidden, &Answer::Hidden, &Answer::Visible]);
     }
 
+    /// `NULLIF(<setting>, '')::uuid` reads a `uuid` caller as the stored bytes
+    /// the bare cast reads, and an empty setting as no caller.
+    #[test]
+    fn a_uuid_caller_read_through_nullif_answers_its_stored_bytes() {
+        use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
+        use sqlparser::ast::DataType;
+
+        let case = Case::parse(
+            "uuid_caller_nullif",
+            "CREATE ROLE r0 NOLOGIN;
+             CREATE TABLE docs (id INTEGER PRIMARY KEY, owner UUID NOT NULL);
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON docs TO r0;
+             CREATE POLICY p0 ON docs USING (
+               owner = NULLIF(current_setting('app.user_id', true), '')::uuid
+               OR NULLIF(current_setting('app.user_id', true), '')::uuid IS NULL);",
+            "INSERT INTO docs (id, owner) VALUES
+               (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
+               (2, '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42');",
+            r#"
+            [[tables]]
+            name = "docs"
+            key = ["id"]
+            columns = ["id"]
+
+            [[callers]]
+            name = "owner"
+            role = "r0"
+            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91", "app.subjects" = "" }
+
+            [[callers]]
+            name = "nobody"
+            role = "r0"
+            settings = { "app.user_id" = "", "app.subjects" = "" }
+            "#,
+        )
+        .expect("the case reads");
+        let deployment = Deployment::new(
+            "r0",
+            case.config.acting_roles(),
+            [
+                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
+                    .expect("a caller setting")
+                    .may_be_unset()
+                    .with_absent_value(""),
+                SessionSetting::value(
+                    "app.subjects",
+                    SettingValue::Set {
+                        element: DataType::Text,
+                        packing: SetPacking::Delimited(",".into()),
+                    },
+                )
+                .expect("a set setting"),
+            ],
+        )
+        .expect("a deployment");
+        let owner =
+            case_options(&case).expect("the case has a deployment").with_deployment(deployment);
+        let statement = case.config.tables[0].statement(Shape::Select);
+        let probes: Vec<Probe<'_>> =
+            [("owner", "docs:1"), ("owner", "docs:2"), ("nobody", "docs:1"), ("nobody", "docs:2")]
+                .into_iter()
+                .map(|(caller, row)| Probe { caller, row, statement: &statement })
+                .collect();
+        let replay = replay(&case, &owner, &probes).expect("replays");
+        assert_eq!(replay.refusal, None);
+        let answers: Vec<&Answer> = replay.answers.iter().map(|answer| &answer.answer).collect();
+        assert_eq!(
+            answers,
+            [&Answer::Visible, &Answer::Hidden, &Answer::Visible, &Answer::Visible]
+        );
+    }
+
     /// The answers of `app`, acting as `app_user` on the replica of `schema`,
     /// to each row and statement of `probes`, `resource_moves` measured with
     /// `key` over the rows of `resources` keyed 1 to 3.
