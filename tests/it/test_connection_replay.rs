@@ -138,6 +138,68 @@ fn a_temporary_view_over_a_persistent_view_replays() {
     );
 }
 
+/// Asserts the view `scratch` that `create` begins keeps reading the outer
+/// `a.id` through a subquery over `b` after `b` gains a column `id`, on the
+/// connection creating the file and on a later one running the connection
+/// program.
+fn assert_view_keeps_outer_reference(create: &str) {
+    let script = script(&format!(
+        "CREATE TABLE a(id INT PRIMARY KEY);
+         CREATE TABLE b(dummy INT NOT NULL);
+         INSERT INTO a VALUES(1);
+         INSERT INTO b VALUES(0);
+         {create} scratch AS SELECT (SELECT id FROM b) AS id FROM a;
+         ALTER TABLE b ADD COLUMN id INT NOT NULL DEFAULT 99;"
+    ));
+    let files = tempfile::TempDir::new().expect("files");
+    {
+        let mut creating = open(&files);
+        run(&mut creating, script.iter());
+        let row = schema::scratch::table
+            .select(schema::scratch::id)
+            .first::<i32>(&mut creating)
+            .expect("the created view");
+        assert_eq!(row, 1);
+    }
+    let mut reopened = open(&files);
+    run(&mut reopened, script.connect().expect("connection program"));
+    let row = schema::scratch::table
+        .select(schema::scratch::id)
+        .first::<i32>(&mut reopened)
+        .expect("the reopened view");
+    assert_eq!(row, 1);
+}
+
+#[test]
+fn a_view_keeps_its_outer_reference_after_a_later_column_addition() {
+    assert_view_keeps_outer_reference("CREATE VIEW");
+}
+
+#[test]
+fn a_temporary_view_keeps_its_outer_reference_after_a_later_column_addition() {
+    assert_view_keeps_outer_reference("CREATE TEMP VIEW");
+}
+
+/// A subquery whose own relation is named like the outer one keeps reading
+/// the outer column, which no qualifier reaches from inside it.
+#[test]
+fn a_view_keeps_an_outer_reference_a_nearer_alias_shadows() {
+    let script = script(
+        "CREATE TABLE a(id INT PRIMARY KEY);
+         CREATE TABLE b(dummy INT NOT NULL);
+         INSERT INTO a VALUES(1);
+         INSERT INTO b VALUES(0);
+         CREATE VIEW scratch AS SELECT (SELECT id FROM b AS a) AS id FROM a;",
+    );
+    let files = tempfile::TempDir::new().expect("files");
+    let mut reopened = create_and_reopen(&files, &script);
+    let row = schema::scratch::table
+        .select(schema::scratch::id)
+        .first::<i32>(&mut reopened)
+        .expect("the outer column");
+    assert_eq!(row, 1);
+}
+
 #[test]
 fn replayed_ctas_consumes_the_current_persistent_rows() {
     let script = script(

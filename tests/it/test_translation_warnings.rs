@@ -406,7 +406,7 @@ fn a_cast_downgrade_in_a_view_names_the_view() {
         ),
         [expression(
             Some(DeclaredObject::View { name: "recent".to_owned() }),
-            "CAST(title AS TIMESTAMPTZ)"
+            "CAST(notes.title AS TIMESTAMPTZ)"
         )]
     );
 }

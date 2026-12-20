@@ -322,7 +322,7 @@ fn an_aggregate_without_a_grouped_key_is_refused() {
         ("SELECT count(*) AS n FROM resources", "aggregates its rows without GROUP BY"),
         (
             "SELECT count(*) AS n FROM resources GROUP BY parent_id",
-            "groups by parent_id, which is not one of its outputs",
+            "groups by resources.parent_id, which is not one of its outputs",
         ),
     ] {
         let error = refused(&format!(
