@@ -4,18 +4,25 @@
 //! the columns it reached and fixing every output's name. SQLite keeps the
 //! view's text and resolves it again on every read, and its column rename
 //! rewrites that text, so an unaliased reference to a renamed column renames
-//! the output and a wildcard reaches a column added later. Every query of the
-//! view therefore gets its leading select list spelled out, each wildcard
-//! expanded and each output aliased with the name PostgreSQL gave it.
+//! the output, a wildcard reaches a column added later and an unqualified
+//! reference reaches a column added later to a nearer relation. Every query of
+//! the view therefore gets its leading select list spelled out, each wildcard
+//! expanded and each output aliased with the name PostgreSQL gave it, and each
+//! unqualified column reference qualified with the relation it reached.
 
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{ColumnBinding, ColumnScope, IdentifierCase, ParserDB, QueryOutput},
+    errors::LookupError,
+    structs::{
+        ColumnBinding, ColumnDefinition, ColumnDefinitionScope, ColumnScope, IdentifierCase,
+        ParserDB, QueryOutput,
+    },
     utils::walk::{walk, walk_mut},
 };
 use sqlparser::ast::{
-    Expr, Ident, Query, Select, SelectItem, SetExpr, TableFactor, Visitor, VisitorMut,
+    Distinct, Expr, GroupByExpr, Ident, Query, Select, SelectItem, SetExpr, TableFactor, Visitor,
+    VisitorMut,
 };
 
 use crate::errors::Error;
@@ -32,6 +39,10 @@ use crate::no_std::prelude::*;
 /// columns cannot be listed, as a function's result, or a column of a
 /// subquery without an alias, which no qualifier reaches.
 ///
+/// Every unqualified column reference of a select is qualified with the
+/// relation it reached, except where that qualifier names a nearer relation.
+/// A query's `ORDER BY`, `LIMIT` and `OFFSET` keep their text.
+///
 /// # Errors
 ///
 /// Returns the lookup errors resolving the definition against `written`
@@ -43,22 +54,63 @@ pub(super) fn pin_outputs(query: &Query, written: &ParserDB) -> Result<Query, Er
         named: vec![address(query)],
         pinned: Vec::new(),
         lists: Vec::new(),
+        frames: Vec::new(),
+        qualified: Vec::new(),
     };
     let _: ControlFlow<()> = walk(query, &mut planner);
     let mut pinned = query.clone();
-    let _: ControlFlow<()> =
-        walk_mut(&mut pinned, &mut Applier { lists: planner.lists.into_iter() });
+    let _: ControlFlow<()> = walk_mut(
+        &mut pinned,
+        &mut Applier {
+            lists: planner.lists.into_iter(),
+            qualified: planner.qualified.into_iter(),
+            open: Vec::new(),
+        },
+    );
     Ok(pinned)
 }
+
+/// One item of a pinned select list.
+enum Pinned {
+    /// The item at `position` of the select list, aliased with `alias` when
+    /// given.
+    Item { position: usize, alias: Option<Ident> },
+    /// A column a wildcard expanded into.
+    Column { expr: Box<Expr>, alias: Ident },
+}
+
+/// How a whole key of a select's clause binds a bare name.
+#[derive(Clone, Copy)]
+enum Key {
+    /// A `GROUP BY` key, reaching an input column before an output.
+    GroupBy,
+    /// A `DISTINCT ON` key, reaching an output before an input column.
+    DistinctOn,
+}
+
+/// The scope of a select whose column references are qualified, with the
+/// addresses of its whole bare keys.
+struct Frame<'s, 'q, 'd> {
+    scope: ColumnDefinitionScope<'s, 'q, 'd, ParserDB>,
+    keys: Vec<(usize, Key)>,
+}
+
+type Binding<'s, 'q, 'd> =
+    Result<Option<(ColumnDefinition<'s, 'q, 'd, ParserDB>, ColumnBinding<'s>)>, LookupError>;
 
 struct Planner<'s, 'q, 'd> {
     scope: &'s ColumnScope<'q, 'd, ParserDB>,
     /// The addresses of the queries met so far whose output names are read.
     named: Vec<usize>,
     /// The pinned select list of each leading select met, by address.
-    pinned: Vec<(usize, Vec<SelectItem>)>,
+    pinned: Vec<(usize, Vec<Pinned>)>,
     /// The pinned select list of every select, in visiting order.
-    lists: Vec<Option<Vec<SelectItem>>>,
+    lists: Vec<Option<Vec<Pinned>>>,
+    /// The innermost queries and selects open, `None` for a query, whose own
+    /// clauses keep their text, and for a select without a scope.
+    frames: Vec<Option<Frame<'s, 'q, 'd>>>,
+    /// The qualified form of every bare identifier, in visiting order.
+    qualified: Vec<Option<Expr>>,
 }
 
 impl Visitor for Planner<'_, '_, '_> {
@@ -73,6 +125,20 @@ impl Visitor for Planner<'_, '_, '_> {
             && let Some(list) = self.pin(query, select)
         {
             self.pinned.push((address(select), list));
+        }
+        self.frames.push(None);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.frames.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Identifier(column) = expr {
+            let qualified = self.qualify(expr, column);
+            self.qualified.push(qualified);
         }
         ControlFlow::Continue(())
     }
@@ -92,14 +158,44 @@ impl Visitor for Planner<'_, '_, '_> {
             .position(|(pinned, _)| *pinned == at)
             .map(|index| self.pinned.swap_remove(index).1);
         self.lists.push(list);
+        let frame =
+            self.scope.scope_for_select(select).map(|scope| Frame { scope, keys: keys(select) });
+        self.frames.push(frame);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<()> {
+        self.frames.pop();
         ControlFlow::Continue(())
     }
 }
 
-impl Planner<'_, '_, '_> {
+impl<'s, 'q, 'd> Planner<'s, 'q, 'd> {
+    /// `column`, the bare identifier `expr`, qualified with the relation it
+    /// reaches in the innermost select, or `None` where it stays as written:
+    /// outside a select's own clauses, naming a select-list output or a
+    /// merged column, unresolved, or where the qualifier reaches another
+    /// relation.
+    fn qualify(&self, expr: &Expr, column: &Ident) -> Option<Expr> {
+        let frame = self.frames.last()?.as_ref()?;
+        let scope = frame.scope;
+        let key = frame.keys.iter().find(|(at, _)| *at == address(expr)).map(|(_, key)| *key);
+        let resolved: Binding<'s, 'q, 'd> = match key {
+            None => scope.resolve_column_binding(expr),
+            Some(Key::GroupBy) => scope.resolve_group_by_binding(expr),
+            Some(Key::DistinctOn) => scope.resolve_distinct_on_binding(expr),
+        };
+        let (_, binding) = resolved.ok()??;
+        let entry = binding.entry()?;
+        let (relation, quoted) = binding.relation()?;
+        let qualified = Expr::CompoundIdentifier(vec![spelled(relation, quoted), column.clone()]);
+        let (_, reached) = scope.resolve_column_binding(&qualified).ok()??;
+        (reached.entry() == Some(entry)).then_some(qualified)
+    }
+
     /// The pinned select list of `select`, the leading select of `query`,
     /// or `None` when it stays as written.
-    fn pin(&self, query: &Query, select: &Select) -> Option<Vec<SelectItem>> {
+    fn pin(&self, query: &Query, select: &Select) -> Option<Vec<Pinned>> {
         let mut outputs = self.scope.scope_for_query(query)?.outputs().peekable();
         let mut list = Vec::with_capacity(select.projection.len());
         let mut changed = false;
@@ -113,16 +209,16 @@ impl Planner<'_, '_, '_> {
                         wildcard: Some(binding),
                         ..
                     } => {
-                        expanded.push(SelectItem::ExprWithAlias {
-                            expr: reference(&binding)?,
+                        expanded.push(Pinned::Column {
+                            expr: Box::new(reference(&binding)?),
                             alias: spelled(name, quoted),
                         });
                     }
                     QueryOutput::Column { name: Some((name, quoted)), wildcard: None, .. } => {
-                        if let SelectItem::UnnamedExpr(expr) = item {
-                            expanded.push(SelectItem::ExprWithAlias {
-                                expr: expr.clone(),
-                                alias: spelled(name, quoted),
+                        if let SelectItem::UnnamedExpr(_) = item {
+                            expanded.push(Pinned::Item {
+                                position,
+                                alias: Some(spelled(name, quoted)),
                             });
                         } else {
                             kept = true;
@@ -134,7 +230,7 @@ impl Planner<'_, '_, '_> {
                 }
             }
             if kept || matches!(item, SelectItem::ExprWithAlias { .. }) {
-                list.push(item.clone());
+                list.push(Pinned::Item { position, alias: None });
             } else {
                 list.append(&mut expanded);
                 changed = true;
@@ -142,6 +238,26 @@ impl Planner<'_, '_, '_> {
         }
         (changed && outputs.next().is_none() && !list.is_empty()).then_some(list)
     }
+}
+
+/// The addresses of the whole bare keys of `select`'s `GROUP BY` and
+/// `DISTINCT ON`, whose names bind by those clauses' own rules.
+fn keys(select: &Select) -> Vec<(usize, Key)> {
+    let group_by = match &select.group_by {
+        GroupByExpr::Expressions(keys, _) => keys.as_slice(),
+        GroupByExpr::All(_) => &[],
+    };
+    let distinct_on = match &select.distinct {
+        Some(Distinct::On(keys)) => keys.as_slice(),
+        _ => &[],
+    };
+    group_by
+        .iter()
+        .map(|key| (key, Key::GroupBy))
+        .chain(distinct_on.iter().map(|key| (key, Key::DistinctOn)))
+        .filter(|(key, _)| matches!(key, Expr::Identifier(_)))
+        .map(|(key, clause)| (address(key), clause))
+        .collect()
 }
 
 /// The select-list position an output came from, `None` for the whole
@@ -187,17 +303,59 @@ fn address<T>(node: &T) -> usize {
     core::ptr::from_ref(node).addr()
 }
 
-/// Replaces each select list the planner pinned, met in the same order.
-struct Applier<I> {
-    lists: I,
+/// Qualifies each bare identifier and replaces each select list the planner
+/// pinned, met in the same order. A select list is replaced once its items
+/// are qualified, so the columns a wildcard expanded into are not visited.
+struct Applier<L, Q> {
+    lists: L,
+    qualified: Q,
+    /// The pinned list of each select open, innermost last.
+    open: Vec<Option<Vec<Pinned>>>,
 }
 
-impl<I: Iterator<Item = Option<Vec<SelectItem>>>> VisitorMut for Applier<I> {
+impl<L, Q> VisitorMut for Applier<L, Q>
+where
+    L: Iterator<Item = Option<Vec<Pinned>>>,
+    Q: Iterator<Item = Option<Expr>>,
+{
     type Break = ();
 
-    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
-        if let Some(Some(list)) = self.lists.next() {
-            select.projection = list;
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::Identifier(_) = expr
+            && let Some(Some(qualified)) = self.qualified.next()
+        {
+            *expr = qualified;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, _select: &mut Select) -> ControlFlow<()> {
+        self.open.push(self.lists.next().flatten());
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        if let Some(Some(list)) = self.open.pop() {
+            let mut items = core::mem::take(&mut select.projection).into_iter().enumerate();
+            select.projection = list
+                .into_iter()
+                .filter_map(|pinned| {
+                    match pinned {
+                        Pinned::Column { expr, alias } => {
+                            Some(SelectItem::ExprWithAlias { expr: *expr, alias })
+                        }
+                        Pinned::Item { position, alias } => {
+                            let (_, item) = items.find(|(at, _)| *at == position)?;
+                            Some(match (item, alias) {
+                                (SelectItem::UnnamedExpr(expr), Some(alias)) => {
+                                    SelectItem::ExprWithAlias { expr, alias }
+                                }
+                                (item, _) => item,
+                            })
+                        }
+                    }
+                })
+                .collect();
         }
         ControlFlow::Continue(())
     }

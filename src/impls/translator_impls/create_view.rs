@@ -459,10 +459,13 @@ impl VisitorMut for BoundReads {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Self::Break> {
-        if let TableFactor::Table { name, args: None, .. } = factor
+        if let TableFactor::Table { name, alias, args: None, .. } = factor
             && !self.shadowed(name)
             && let Some(replacement) = self.replacements.get(name)
         {
+            if alias.is_none() && last_ident(replacement) != last_ident(name) {
+                *alias = own_alias(name);
+            }
             name.clone_from(replacement);
         }
         ControlFlow::Continue(())
