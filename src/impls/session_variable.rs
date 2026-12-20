@@ -839,20 +839,26 @@ pub(crate) fn stored_value(
 }
 
 /// The stored form of `''` as `declared`, or `None` where the replica keeps
-/// none apart from the values, an integer `''` being stored as `0` and a
-/// boolean `''` raising.
+/// none apart from the values.
 fn stored_empty(
     pattern: &str,
     declared: &DataType,
     schema: &ParserDB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
-    match TypeKind::of(declared, schema) {
-        TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Uuid => {
-            stored_value(pattern, declared, string_literal(""), schema, options).map(Some)
-        }
-        _ => Ok(None),
+    if !stores_empty_apart(declared, schema) {
+        return Ok(None);
     }
+    stored_value(pattern, declared, string_literal(""), schema, options).map(Some)
+}
+
+/// Whether the replica stores `''` as `declared` apart from the values, an
+/// integer `''` being stored as `0` and a boolean `''` raising.
+pub(crate) fn stores_empty_apart(declared: &DataType, schema: &ParserDB) -> bool {
+    matches!(
+        TypeKind::of(declared, schema),
+        TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Uuid
+    )
 }
 
 /// The SQLite expression answering what the function `mapping` pairs returns

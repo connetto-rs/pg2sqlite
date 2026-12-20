@@ -1237,6 +1237,147 @@ mod tests {
         );
     }
 
+    /// A definer helper testing a `uuid` setting with `NULLIF(<setting>,
+    /// '')::uuid IS [NOT] NULL`, or gating on a `uuid` caller with an uncast
+    /// `NULLIF(<caller>, '') IS NOT NULL`, holds the test as PostgreSQL does
+    /// for a caller whose setting is empty and one whose setting carries a
+    /// value.
+    #[test]
+    fn a_definer_helper_tests_an_empty_uuid_setting_as_unset() {
+        let case = Case::parse(
+            "definer_unset_uuid_setting",
+            "CREATE ROLE r0 NOLOGIN;
+             CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+             CREATE TABLE orgs (id INTEGER PRIMARY KEY);
+             CREATE TABLE docs (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL, kind TEXT NOT NULL);
+             ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON orgs TO r0;
+             GRANT SELECT ON docs TO r0;
+             CREATE FUNCTION unset_orgs() RETURNS SETOF INTEGER
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+               SELECT org.id FROM orgs AS org
+               WHERE NULLIF(current_setting('app.installation_id', true), '')::uuid IS NULL $$;
+             CREATE FUNCTION carried_orgs() RETURNS SETOF INTEGER
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+               SELECT org.id FROM orgs AS org
+               WHERE NULLIF(current_setting('app.installation_id', true), '')::uuid IS NOT NULL $$;
+             CREATE FUNCTION gated_orgs() RETURNS SETOF INTEGER
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+               SELECT org.id FROM orgs AS org
+               WHERE NULLIF(current_setting('app.user_id', true), '') IS NOT NULL $$;
+             ALTER FUNCTION unset_orgs() OWNER TO helper_owner;
+             ALTER FUNCTION carried_orgs() OWNER TO helper_owner;
+             ALTER FUNCTION gated_orgs() OWNER TO helper_owner;
+             GRANT SELECT ON orgs TO helper_owner;
+             CREATE POLICY p0 ON docs USING (
+               (kind = 'unset' AND org_id IN (SELECT unset_orgs()))
+               OR (kind = 'carried' AND org_id IN (SELECT carried_orgs()))
+               OR (kind = 'gated' AND org_id IN (SELECT gated_orgs())));",
+            "INSERT INTO orgs (id) VALUES (1);
+             INSERT INTO docs (id, org_id, kind) VALUES
+               (1, 1, 'unset'), (2, 1, 'carried'), (3, 1, 'gated');",
+            r#"
+            [[settings]]
+            name = "app.user_id"
+            value = { caller = "uuid" }
+            may_be_unset = true
+            absent_value = ""
+
+            [[settings]]
+            name = "app.installation_id"
+            value = { principal = { kind = "installation", identity = "uuid" } }
+            may_be_unset = true
+            absent_value = ""
+
+            [[tables]]
+            name = "docs"
+            key = ["id"]
+            columns = ["id"]
+
+            [[callers]]
+            name = "member"
+            role = "r0"
+            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91", "app.installation_id" = "" }
+
+            [[callers]]
+            name = "installed"
+            role = "r0"
+            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91", "app.installation_id" = "0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42" }
+
+            [[callers]]
+            name = "anonymous"
+            role = "r0"
+            settings = { "app.user_id" = "", "app.installation_id" = "" }
+            "#,
+        )
+        .expect("the case reads");
+        assert_eq!(
+            visible_rows(&case),
+            [
+                ("member".into(), "docs:1".into()),
+                ("member".into(), "docs:3".into()),
+                ("installed".into(), "docs:2".into()),
+                ("installed".into(), "docs:3".into()),
+                ("anonymous".into(), "docs:1".into())
+            ]
+        );
+    }
+
+    /// A definer helper testing a set joined by a delimiter with
+    /// `NULLIF(<setting>, '') IS NULL` reads its joined text, so a caller
+    /// whose set is empty passes the test and one naming an element does not.
+    #[test]
+    fn a_definer_helper_tests_an_empty_delimited_set_as_unset() {
+        let case = Case::parse(
+            "definer_unset_delimited_set",
+            "CREATE ROLE r0 NOLOGIN;
+             CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+             CREATE TABLE orgs (id INTEGER PRIMARY KEY);
+             CREATE TABLE docs (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL);
+             ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON orgs TO r0;
+             GRANT SELECT ON docs TO r0;
+             CREATE FUNCTION unsubscribed_orgs() RETURNS SETOF INTEGER
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+               SELECT org.id FROM orgs AS org
+               WHERE NULLIF(current_setting('app.subjects', true), '') IS NULL $$;
+             ALTER FUNCTION unsubscribed_orgs() OWNER TO helper_owner;
+             GRANT SELECT ON orgs TO helper_owner;
+             CREATE POLICY p0 ON docs USING (org_id IN (SELECT unsubscribed_orgs()));",
+            "INSERT INTO orgs (id) VALUES (1);
+             INSERT INTO docs (id, org_id) VALUES (1, 1);",
+            r#"
+            [[settings]]
+            name = "app.user_id"
+            value = { caller = "text" }
+
+            [[settings]]
+            name = "app.subjects"
+            value = { set = { element = "text", packing = { delimited = "," } } }
+            may_be_unset = true
+
+            [[tables]]
+            name = "docs"
+            key = ["id"]
+            columns = ["id"]
+
+            [[callers]]
+            name = "unsubscribed"
+            role = "r0"
+            settings = { "app.user_id" = "a", "app.subjects" = "" }
+
+            [[callers]]
+            name = "subscribed"
+            role = "r0"
+            settings = { "app.user_id" = "b", "app.subjects" = "red" }
+            "#,
+        )
+        .expect("the case reads");
+        assert_eq!(visible_rows(&case), [("unsubscribed".into(), "docs:1".into())]);
+    }
+
     /// The answers of `app`, acting as `app_user` on the replica of `schema`,
     /// to each row and statement of `probes`, `resource_moves` measured with
     /// `key` over the rows of `resources` keyed 1 to 3.

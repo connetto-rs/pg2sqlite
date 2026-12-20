@@ -24,10 +24,10 @@ use sql_traits::{
     structs::{
         AntiJoin, BodyItem, CalledArm, CallerGate, CapOperand, ComparisonOperands, ExcludedSet,
         GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, ParserDB,
-        RequestNormalization, Restriction, Returned, RowCap, RowField, SetCapOperand, SetColumn,
-        SetPacking, SetSetting, SetSource, SettingArm, SettingComparison, SettingContent,
-        SettingRows, SettingValue, TableTest, TimeBound, TimeComparison, UnsetSetting, WalkArm,
-        WalkDirection,
+        RequestNormalization, Restriction, Returned, RowCap, RowField, SessionSetting,
+        SetCapOperand, SetColumn, SetPacking, SetSetting, SetSource, SettingArm, SettingComparison,
+        SettingContent, SettingRows, SettingValue, TableTest, TimeBound, TimeComparison,
+        UnsetSetting, WalkArm, WalkDirection,
     },
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
     utils::{
@@ -1261,8 +1261,8 @@ impl<'db> Lowering<'_, 'db> {
         if let Some(gate) = grant.gate() {
             conditions.extend(self.gate(gate)?);
         }
-        conditions.extend(grant.unset_settings().iter().map(unset));
-        conditions.extend(grant.set_settings().iter().map(carried));
+        conditions.extend(grant.unset_settings().iter().map(|setting| unset(setting, self.schema)));
+        conditions.extend(grant.set_settings().iter().map(|setting| carried(setting, self.schema)));
         conditions.extend(grant.request_conditions().iter().map(|held| held.condition().clone()));
         for test in grant.table_tests() {
             conditions.push(self.table_test(test));
@@ -1293,9 +1293,8 @@ impl<'db> Lowering<'_, 'db> {
     /// value.
     fn gate(&self, gate: &CallerGate<'db>) -> Result<Vec<Expr>, Error> {
         let setting = gate.setting();
-        let mut read =
-            setting_read(setting.name(), gate.raises_when_unset(), gate.excludes_unset());
-        if gate.compares_in_declared_type() {
+        let read = setting_read(setting.name(), gate.raises_when_unset(), gate.excludes_unset());
+        let (tested, compared) = if gate.compares_in_declared_type() {
             let SettingContent::Value(SettingValue::Caller(declared)) = setting.content() else {
                 return Err(Error::forward_refusal(format!(
                     "{}() gates on {}, which the deployment declares as no caller.",
@@ -1303,12 +1302,17 @@ impl<'db> Lowering<'_, 'db> {
                     setting.name()
                 )));
             };
-            read = cast(read, declared.clone());
-        }
-        let mut conditions = vec![is_not_null(read.clone())];
+            let read = cast(read, declared.clone());
+            (read.clone(), read)
+        } else {
+            let tested =
+                tested_read(setting, gate.raises_when_unset(), gate.excludes_unset(), self.schema);
+            (tested, read)
+        };
+        let mut conditions = vec![is_not_null(tested)];
         conditions.extend(gate.excluded().iter().map(|value| {
             Expr::BinaryOp {
-                left: Box::new(read.clone()),
+                left: Box::new(compared.clone()),
                 op: BinaryOperator::NotEq,
                 right: Box::new(Expr::Value(value.clone().into())),
             }
@@ -1334,7 +1338,7 @@ impl<'db> Lowering<'_, 'db> {
         Ok(match cap.lift() {
             Some(lift) => {
                 Expr::Nested(Box::new(Expr::BinaryOp {
-                    left: Box::new(unset(lift)),
+                    left: Box::new(unset(lift, self.schema)),
                     op: BinaryOperator::Or,
                     right: Box::new(capped),
                 }))
@@ -1932,22 +1936,50 @@ fn array_of(element: &DataType) -> DataType {
     DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(element.clone()), None))
 }
 
-/// `<setting> IS NULL`, read as the body reads it.
-fn unset(setting: &UnsetSetting<'_>) -> Expr {
-    is_null(setting_read(
-        setting.setting().name(),
+/// `<setting> IS NULL`, read as [`tested_read`] reads it.
+fn unset(setting: &UnsetSetting<'_>, schema: &ParserDB) -> Expr {
+    is_null(tested_read(
+        setting.setting(),
         setting.raises_when_unset(),
         setting.reads_empty_as_unset(),
+        schema,
     ))
 }
 
-/// `<setting> IS NOT NULL`, read as the body reads it.
-fn carried(setting: &SetSetting<'_>) -> Expr {
-    is_not_null(setting_read(
-        setting.setting().name(),
+/// `<setting> IS NOT NULL`, read as [`tested_read`] reads it.
+fn carried(setting: &SetSetting<'_>, schema: &ParserDB) -> Expr {
+    is_not_null(tested_read(
+        setting.setting(),
         setting.raises_when_unset(),
         setting.reads_empty_as_unset(),
+        schema,
     ))
+}
+
+/// [`setting_read`] of `setting`, cast to the one type it declares where the
+/// read takes `''` as `NULL` and the replica stores `''` in that type apart
+/// from the values, so the paired function's stored form of `''` tests as
+/// unset.
+fn tested_read(
+    setting: &SessionSetting,
+    raises_when_unset: bool,
+    empty_is_null: bool,
+    schema: &ParserDB,
+) -> Expr {
+    let read = setting_read(setting.name(), raises_when_unset, empty_is_null);
+    let SettingContent::Value(
+        SettingValue::Caller(declared)
+        | SettingValue::Principal { identity: declared, .. }
+        | SettingValue::Scalar(declared),
+    ) = setting.content()
+    else {
+        return read;
+    };
+    if empty_is_null && session_variable::stores_empty_apart(declared, schema) {
+        cast(read, declared.clone())
+    } else {
+        read
+    }
 }
 
 /// `current_setting('<name>'[, true])`, through `NULLIF(..., '')` when
