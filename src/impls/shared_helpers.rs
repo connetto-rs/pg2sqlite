@@ -4963,6 +4963,24 @@ pub(crate) fn translate_select_shared<D: TranslationDirection>(
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::Select, Error> {
+    if !D::IS_FORWARD
+        && let Some(rows) = crate::impls::reverse_translator_impls::json_each_rows::presented_rows(
+            select,
+            schema,
+            D::config(options),
+        )
+    {
+        let rows = rows?;
+        let mut rewritten = select.clone();
+        rows.rewrite(&mut rewritten)?;
+        return translate_select_with_from::<D>(
+            &rewritten,
+            schema,
+            options,
+            emit,
+            rows.into_relation(),
+        );
+    }
     let from = select
         .from
         .iter()

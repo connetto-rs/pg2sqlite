@@ -14,16 +14,19 @@
 
 use pg2sqlite::{
     errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping},
+    prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation},
 };
-use sql_traits::structs::{ParserDB, SessionSetting, SetPacking, SettingValue};
+use sql_traits::structs::{JsonField, ParserDB, SessionSetting, SetPacking, SettingValue};
 use sqlparser::{ast::DataType, dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers::deployment::{caller, delimited, deployment, scalar};
+use crate::helpers::deployment::{caller, delimited, deployment, rows, scalar};
 
 const DDL: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE project_members(project_id INTEGER REFERENCES projects(id), user_id TEXT, PRIMARY KEY(project_id, user_id));
 CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, title TEXT);";
+
+/// Kept out of [`DDL`], whose round trips choose no uuid representation.
+const MEMBERS: &str = "CREATE TABLE members(namespace_id UUID NOT NULL, id UUID NOT NULL);";
 
 /// The function the replica registers, which is what the client's own queries
 /// name.
@@ -34,7 +37,7 @@ const SETTING: &str = "app.user_id";
 
 fn schema() -> ParserDB {
     Pg2Sqlite::default()
-        .sql(DDL)
+        .sql(&format!("{DDL}{MEMBERS}"))
         .expect("the fixture parses")
         .build_schema()
         .expect("the fixture builds a schema")
@@ -338,4 +341,325 @@ fn the_membership_test_round_trips() {
 
     let back = reverse(&sqlite_query, &options).expect("and the search becomes the test again");
     assert_eq!(back, format!("SELECT project_id FROM project_members WHERE {SET_MEMBERSHIP}"));
+}
+
+const LINKS_SETTING: &str = "app.link_ids";
+
+const LINKS_FUNCTION: &str = "current_link_ids";
+
+fn links_paired() -> Pg2SqliteOptions {
+    Pg2SqliteOptions::default()
+        .with_uuid_representation(UuidRepresentation::Blob)
+        .with_session_variable(SessionVariableMapping::new(LINKS_SETTING, LINKS_FUNCTION))
+        .with_deployment(deployment(
+            [],
+            [rows(LINKS_SETTING, &[("namespace_id", "uuid"), ("id", "uuid")])],
+        ))
+}
+
+/// What the replica stores a uuid read as text in, a blob of its 16 bytes.
+fn stored_uuid(text: &str) -> String {
+    format!("unhex(replace(replace(replace({text}, '-', ''), '{{', ''), '}}', ''))")
+}
+
+/// `SELECT * FROM members WHERE (namespace_id, id) IN (<pairs>)`.
+fn members_in(pairs: &str) -> String {
+    format!("SELECT * FROM members WHERE (namespace_id, id) IN ({pairs})")
+}
+
+fn presented_pairs(namespace_read: &str, id_read: &str, source: &str) -> String {
+    members_in(&format!(
+        "SELECT {}, {} FROM {source}",
+        stored_uuid(namespace_read),
+        stored_uuid(id_read)
+    ))
+}
+
+#[test]
+fn json_each_over_a_set_of_rows_reverses_to_the_recordset_it_lowers_from() {
+    let postgres = reverse(
+        &presented_pairs(
+            "json_extract(value, '$.namespace_id')",
+            "json_extract(value, '$.id')",
+            "json_each(current_link_ids())",
+        ),
+        &links_paired(),
+    )
+    .expect("the deployment declares the fields and their types");
+
+    assert_eq!(
+        postgres,
+        members_in(
+            "SELECT json_each.namespace_id, json_each.id FROM \
+             jsonb_to_recordset(current_setting('app.link_ids', true)::JSONB) \
+             AS json_each (namespace_id UUID, id UUID)"
+        )
+    );
+}
+
+/// The forward direction's own spellings, `->>` over a quoted key and an
+/// empty setting read as none, read back too.
+#[test]
+fn an_aliased_row_source_read_with_the_arrow_keeps_its_alias_and_its_nullif() {
+    let postgres = reverse(
+        &presented_pairs(
+            "value ->> '$.\"namespace_id\"'",
+            "link.value ->> '$.id'",
+            "json_each(nullif(current_link_ids(), '')) AS link",
+        ),
+        &links_paired(),
+    )
+    .expect("both spellings read the same text");
+
+    assert_eq!(
+        postgres,
+        members_in(
+            "SELECT link.namespace_id, link.id FROM \
+             jsonb_to_recordset(nullif(current_setting('app.link_ids', true), '')::JSONB) \
+             AS link (namespace_id UUID, id UUID)"
+        )
+    );
+}
+
+/// A key PostgreSQL would fold is quoted, so the column still matches it.
+#[test]
+fn each_field_takes_the_type_and_the_key_its_declaration_gives() {
+    let options = Pg2SqliteOptions::default()
+        .with_session_variable(SessionVariableMapping::new("app.grants", "current_grants"))
+        .with_deployment(deployment(
+            [],
+            [rows("app.grants", &[("title", "text"), ("Project", "integer")])],
+        ));
+
+    let postgres = reverse(
+        "SELECT * FROM docs WHERE (title, project_id) IN (SELECT value ->> '$.title', \
+         CAST(value ->> '$.Project' AS INTEGER) FROM json_each(current_grants()))",
+        &options,
+    )
+    .expect("text and integer fields have a stored reading");
+
+    assert_eq!(
+        postgres,
+        "SELECT * FROM docs WHERE (title, project_id) IN (SELECT json_each.title, \
+         json_each.\"Project\" FROM jsonb_to_recordset(current_setting('app.grants', true)::JSONB) \
+         AS json_each (title TEXT, \"Project\" INTEGER))"
+    );
+}
+
+#[test]
+fn an_ordering_over_a_declared_field_reads_the_recordset_column() {
+    let id = stored_uuid("json_extract(value, '$.id')");
+    let postgres = reverse(
+        &members_in(&format!(
+            "SELECT {}, {id} FROM json_each(current_link_ids()) ORDER BY {id} LIMIT 1",
+            stored_uuid("json_extract(value, '$.namespace_id')")
+        )),
+        &links_paired(),
+    )
+    .expect("the ordering reads a declared field in its stored form");
+
+    assert_eq!(
+        postgres,
+        members_in(
+            "SELECT json_each.namespace_id, json_each.id FROM \
+             jsonb_to_recordset(current_setting('app.link_ids', true)::JSONB) \
+             AS json_each (namespace_id UUID, id UUID) ORDER BY json_each.id LIMIT 1"
+        )
+    );
+}
+
+/// A nested query that does not read the rows leaves later field reads
+/// rewritten.
+#[test]
+fn a_field_read_after_an_unrelated_subquery_reads_the_recordset_column() {
+    let id = stored_uuid("json_extract(value, '$.id')");
+    let postgres = reverse(
+        &members_in(&format!(
+            "SELECT {}, {id} FROM json_each(current_link_ids()) \
+             WHERE EXISTS (SELECT 1 FROM members) AND {id} IS NOT NULL",
+            stored_uuid("json_extract(value, '$.namespace_id')")
+        )),
+        &links_paired(),
+    )
+    .expect("the subquery reads no field and the later read is declared");
+
+    assert_eq!(
+        postgres,
+        members_in(
+            "SELECT json_each.namespace_id, json_each.id FROM \
+             jsonb_to_recordset(current_setting('app.link_ids', true)::JSONB) \
+             AS json_each (namespace_id UUID, id UUID) \
+             WHERE EXISTS (SELECT 1 FROM members) AND json_each.id IS NOT NULL"
+        )
+    );
+}
+
+/// Only the paired function, bare or under `nullif(..., '')`, names the rows.
+#[test]
+fn json_each_over_another_document_keeps_the_row_source_refusal() {
+    for source in [
+        "json_each(current_link_ids(), '$')",
+        "json_each(json(current_link_ids()))",
+        "json_each(nullif(current_link_ids(), 0))",
+    ] {
+        let error = reverse(
+            &presented_pairs(
+                "json_extract(value, '$.namespace_id')",
+                "json_extract(value, '$.id')",
+                source,
+            ),
+            &links_paired(),
+        )
+        .expect_err("no declaration says what these rows hold");
+        assert!(
+            error.to_string().contains("json_array_elements"),
+            "{source} keeps the json_each refusal, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_field_of_a_type_the_replica_cannot_read_refuses() {
+    let options = Pg2SqliteOptions::default()
+        .with_session_variable(SessionVariableMapping::new("app.stamps", "current_stamps"))
+        .with_deployment(deployment([], [rows("app.stamps", &[("at", "timestamptz")])]));
+
+    let error = reverse(
+        "SELECT * FROM docs WHERE title IN (SELECT value ->> '$.at' FROM \
+         json_each(current_stamps()))",
+        &options,
+    )
+    .expect_err("the replica has no stored reading of a timestamptz field");
+    assert!(
+        matches!(&error, Error::SessionVariableTypeUnreadable { declared, .. }
+            if declared.eq_ignore_ascii_case("timestamptz")
+                || declared.eq_ignore_ascii_case("timestamp with time zone")),
+        "the refusal names the type, got: {error}"
+    );
+}
+
+#[test]
+fn json_each_over_a_json_document_setting_refuses() {
+    let claims = SessionSetting::json(
+        "request.jwt.claims",
+        [JsonField::new(["sub"], SettingValue::Caller(DataType::Uuid)).expect("a non-empty path")],
+    )
+    .expect("a custom setting name");
+    let options = Pg2SqliteOptions::default()
+        .with_session_variable(SessionVariableMapping::new("request.jwt.claims", "current_claims"))
+        .with_deployment(deployment([], [claims]));
+
+    let error = reverse(
+        "SELECT * FROM docs WHERE title IN (SELECT value ->> '$.sub' FROM \
+         json_each(current_claims()))",
+        &options,
+    )
+    .expect_err("a document holds fields, not rows");
+    assert!(error.to_string().contains("whole document"), "got: {error}");
+}
+
+#[test]
+fn the_reversed_recordset_translates_forward_as_the_declared_set() {
+    let options = links_paired();
+    let reversed = reverse(
+        &presented_pairs(
+            "json_extract(value, '$.namespace_id')",
+            "json_extract(value, '$.id')",
+            "json_each(current_link_ids())",
+        ),
+        &options,
+    )
+    .expect("the pairs reverse");
+
+    let forward = Pg2Sqlite::default()
+        .sql(&format!("{DDL}{MEMBERS} {reversed};"))
+        .expect("the reversed query parses")
+        .translate(&options)
+        .unwrap_or_else(|error| panic!("forward refused {reversed}: {error}"))
+        .into_vec();
+    let sqlite = forward.last().expect("the query is emitted").to_string();
+    assert!(
+        sqlite.contains("json_each(") && sqlite.contains("current_link_ids()"),
+        "the recordset lowers to json_each over the paired function again, got: {sqlite}"
+    );
+}
+
+/// Each read below has no column of `jsonb_to_recordset` to land on, or
+/// would land on one that answers something else.
+#[test]
+fn a_read_other_than_a_declared_field_in_its_stored_form_refuses() {
+    let pair =
+        |namespace: &str, id: &str| presented_pairs(namespace, id, "json_each(current_link_ids())");
+    let field = |key: &str| format!("json_extract(value, '$.{key}')");
+    for (sqlite, named) in [
+        (pair("key", &field("id")), "key"),
+        (pair(&field("namespace_id"), "fullkey"), "fullkey"),
+        (pair(&field("namespace_id"), "json_each.type"), "type"),
+        (pair("value", &field("id")), "value"),
+        (pair(&field("namespace_id"), &field("kind")), "value"),
+        (pair(&field("namespace_id"), "value -> '$.id'"), "value"),
+        (
+            members_in(&format!(
+                "SELECT {}, {} FROM json_each(current_link_ids())",
+                stored_uuid(&field("namespace_id")),
+                field("id")
+            )),
+            "value",
+        ),
+        (
+            members_in(&format!(
+                "SELECT {}, {} FROM json_each(current_link_ids()) ORDER BY id LIMIT 1",
+                stored_uuid(&field("namespace_id")),
+                stored_uuid(&field("id"))
+            )),
+            "id",
+        ),
+        (members_in("SELECT * FROM json_each(current_link_ids())"), "*"),
+        (pair(&field("namespace_id"), "json_extract(DISTINCT value, '$.id')"), "value"),
+        (pair(&field("namespace_id"), "json_extract(value, '$.id', '$.kind')"), "value"),
+        (pair(&field("namespace_id"), "json_extract(value, '$.' || 'id')"), "value"),
+        (pair(&field("namespace_id"), "json_extract(json(value), '$.id')"), "value"),
+        (pair(&field("namespace_id"), &format!("(SELECT {})", stored_uuid(&field("id")))), "value"),
+    ] {
+        let error = reverse(&sqlite, &links_paired())
+            .expect_err("jsonb_to_recordset answers only the declared fields");
+        assert!(
+            error.to_string().contains(&format!("{named} ")),
+            "the refusal names {named}, got: {error}"
+        );
+    }
+}
+
+/// Inside the row source's select a declared field's name is a column of
+/// `jsonb_to_recordset`, where on the replica it reached the enclosing row.
+#[test]
+fn a_bare_name_of_a_declared_field_refuses() {
+    let sqlite = format!(
+        "SELECT * FROM members WHERE EXISTS (SELECT 1 FROM json_each(current_link_ids()) WHERE \
+         {} = namespace_id)",
+        stored_uuid("json_extract(value, '$.namespace_id')")
+    );
+
+    let error = reverse(&sqlite, &links_paired())
+        .expect_err("PostgreSQL would compare the presented namespace with itself");
+    assert!(error.to_string().contains("namespace_id "), "the refusal names it, got: {error}");
+}
+
+#[test]
+fn json_each_over_a_setting_holding_one_value_refuses() {
+    let options = Pg2SqliteOptions::default()
+        .with_session_variable(SessionVariableMapping::new(SETTING, PAIRED_FUNCTION))
+        .with_deployment(deployment([], [caller(SETTING, "text")]));
+
+    let error = reverse(
+        "SELECT * FROM docs WHERE title IN (SELECT value ->> '$.title' FROM \
+         json_each(app_user_id()))",
+        &options,
+    )
+    .expect_err("one value holds no rows");
+    assert!(
+        matches!(&error, Error::SessionVariableReadAsSet { pattern, .. }
+            if pattern == "current_setting('app.user_id')"),
+        "the refusal names the setting, got: {error}"
+    );
 }
