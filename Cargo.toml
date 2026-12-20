@@ -2,7 +2,7 @@
 name = "pg2sqlite"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 license = "MIT"
 description = "Translates PostgreSQL SQL into valid runnable SQLite SQL, emitting semantically equivalent output for types, RLS, FTS5, pgvector, and PostGIS constructs."
 homepage = "https://pg2sqlite.luca.phd"
@@ -66,6 +66,8 @@ tempfile = "3.27"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 testcontainers = { version = "0.27", features = ["blocking"] }
 parking_lot = "0.13.0"
+# Leases the PostgreSQL 18 clusters the `postgres` tests run batches on.
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["test-support"] }
 # The tests register the replica's functions through `diesel` and replay sql-traits' parity fixtures.
 pg2sqlite = { path = ".", features = ["diesel", "parity"] }
 
@@ -81,6 +83,14 @@ optional = true
 
 [dependencies.libsqlite3-sys]
 version = "0.41"
+optional = true
+
+# Reads the catalog of a PostgreSQL server the batch runs on, for `postgres`.
+[dependencies.pg_diesel]
+git = "https://github.com/connetto-rs/pg_diesel"
+branch = "main"
+default-features = false
+features = ["postgres-18"]
 optional = true
 
 # Registers the replica's `jsonb` and case fold functions on a native or WebAssembly diesel connection.
@@ -117,6 +127,9 @@ diesel = ["dep:diesel", "pg2sqlite-runtime/diesel"]
 # `parity::replay`, answering rls-parity's row-level security cases, which
 # sql-traits ships behind `parity-fixtures`, on the SQLite replica.
 parity = ["std", "diesel", "sql-traits/parity-fixtures"]
+# `Pg2Sqlite::on_server`, translating a batch over the catalog of the
+# PostgreSQL server it runs on.
+postgres = ["std", "dep:pg_diesel", "dep:diesel", "diesel/postgres"]
 
 # Every crate in this graph targets unreleased sqlparser AST, so this patch is
 # not droppable. Against released 0.62.0 the build dies inside `sql-traits`

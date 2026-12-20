@@ -5,108 +5,110 @@ use sql_traits::{
     traits::DatabaseLike,
 };
 use sqlparser::{
-    ast::{CreateIndex, Ident, Statement},
+    ast::{Ident, ObjectName, ObjectNamePart, Statement},
     dialect::PostgreSqlDialect,
 };
 
-use crate::errors::Error;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
+use crate::{errors::Error, pg2sqlite::SourceStatement};
 
-/// A catalog a batch translates over, which applies the batch's statements
-/// one at a time to read the schema each of them sees.
-pub trait Catalog: DatabaseLike + Clone + sealed::Ingests {}
+/// A catalog a batch translates over.
+pub trait Catalog: DatabaseLike + Clone + sealed::Sealed {}
 
 impl Catalog for ParserDB {}
 
+#[cfg(feature = "postgres")]
+impl Catalog for pg_diesel::PgDieselDatabase {}
+
 pub(crate) mod sealed {
-    use super::{CreateIndex, Error, Ident, Statement};
+    /// Keeps [`Catalog`](super::Catalog) to the catalogs of this crate.
+    pub trait Sealed {}
 
-    /// A catalog that resumes applying statements from the state it holds.
-    pub trait Ingests: Sized {
-        /// What applies statements to the catalog.
-        type Ingestor: Ingestion<Catalog = Self>;
+    impl Sealed for sql_traits::structs::ParserDB {}
 
-        /// Resumes applying statements to this catalog.
-        fn into_ingestor(self) -> Self::Ingestor;
-
-        /// Applies statements to an empty catalog with external grants
-        /// allowed, run as `session_role` when one is named, which then owns
-        /// what they create, in a session starting in `time_zone` when one is
-        /// named and in the server's otherwise.
-        fn fresh_ingestor(
-            session_role: Option<&str>,
-            time_zone: Option<&str>,
-        ) -> Result<Self::Ingestor, Error>;
-    }
-
-    /// The state of a catalog statements are applied to one at a time.
-    pub trait Ingestion: Sized {
-        /// The catalog each state reads as.
-        type Catalog;
-
-        /// The state after `statement` runs.
-        fn apply_statement(self, statement: Statement) -> Result<Self, Error>;
-
-        /// The catalog this state reads as.
-        fn snapshot(&self) -> Self::Catalog;
-
-        /// The catalog this state finishes as, rolling back a transaction
-        /// left open.
-        fn finish(self) -> Self::Catalog;
-
-        /// Whether finishing rolls back a transaction left open.
-        fn rolls_back_on_finish(&self) -> bool;
-
-        /// The name an index `create_index` creates is stored under.
-        fn create_index_name(&self, create_index: &CreateIndex) -> Result<Option<Ident>, Error>;
-    }
+    #[cfg(feature = "postgres")]
+    impl Sealed for pg_diesel::PgDieselDatabase {}
 }
 
-impl sealed::Ingests for ParserDB {
-    type Ingestor = ParserDBIngestor;
+/// The state of a catalog the batch's statements are applied to one at a
+/// time.
+pub(crate) trait Ingestion: Sized {
+    /// The catalog each state reads as.
+    type Catalog: Catalog;
 
-    fn into_ingestor(self) -> ParserDBIngestor {
-        ParserDB::into_ingestor(self)
-    }
+    /// Whether applying `statement` changes the state.
+    fn applies(statement: &Statement) -> bool;
 
-    fn fresh_ingestor(
-        session_role: Option<&str>,
-        time_zone: Option<&str>,
-    ) -> Result<ParserDBIngestor, Error> {
-        let options = ParseOptions::default().with_access_resolution(AccessResolution::OpenWorld);
-        let options = match session_role {
-            Some(role) => options.with_session_role(role),
-            None => options,
-        };
-        let options = match time_zone {
-            Some(zone) => options.with_session_time_zone(zone)?,
-            None => options,
-        };
-        Ok(options.ingestor(&PostgreSqlDialect {}, "translation_db".to_owned()))
-    }
+    /// The state after `statement` runs, with the name an unnamed
+    /// `CREATE INDEX` gave its index.
+    fn apply(self, statement: SourceStatement<'_>) -> Result<(Self, Option<Ident>), Error>;
+
+    /// The catalog this state reads as.
+    fn snapshot(&mut self) -> Result<Self::Catalog, Error>;
+
+    /// The catalog this state finishes as, rolling back a transaction left
+    /// open.
+    fn finish(self) -> Result<Self::Catalog, Error>;
+
+    /// Whether finishing rolls back a transaction left open.
+    fn rolls_back_on_finish(&self) -> bool;
 }
 
-impl sealed::Ingestion for ParserDBIngestor {
+/// Applies statements to `schema` when one is given, resuming the session
+/// that built it, and otherwise to an empty catalog with external grants
+/// allowed, run as `session_role` when one is named, which then owns what
+/// they create, in a session starting in `time_zone` when one is named.
+pub(crate) fn local_ingestor(
+    schema: Option<&ParserDB>,
+    session_role: Option<&str>,
+    time_zone: Option<&str>,
+) -> Result<ParserDBIngestor, Error> {
+    if let Some(schema) = schema {
+        return Ok(schema.clone().into_ingestor());
+    }
+    let options = ParseOptions::default().with_access_resolution(AccessResolution::OpenWorld);
+    let options = match session_role {
+        Some(role) => options.with_session_role(role),
+        None => options,
+    };
+    let options = match time_zone {
+        Some(zone) => options.with_session_time_zone(zone)?,
+        None => options,
+    };
+    Ok(options.ingestor(&PostgreSqlDialect {}, "translation_db".to_owned()))
+}
+
+impl Ingestion for ParserDBIngestor {
     type Catalog = ParserDB;
 
-    fn apply_statement(self, statement: Statement) -> Result<Self, Error> {
-        Ok(ParserDBIngestor::apply_statement(self, statement)?)
+    fn applies(statement: &Statement) -> bool {
+        !crate::pg2sqlite::Pg2Sqlite::schema_statement_is_ignored(statement)
     }
 
-    fn snapshot(&self) -> ParserDB {
-        ParserDBIngestor::snapshot(self)
+    fn apply(self, statement: SourceStatement<'_>) -> Result<(Self, Option<Ident>), Error> {
+        let statement = statement.statement();
+        // PostgreSQL names an unnamed index against the catalog as it stands.
+        if let Statement::CreateIndex(create_index) = statement
+            && create_index.name.is_none()
+            && let Some(name) = self.create_index_name(create_index)?
+        {
+            let mut named = create_index.clone();
+            named.name = Some(ObjectName(vec![ObjectNamePart::Identifier(name.clone())]));
+            return Ok((self.apply_statement(Statement::CreateIndex(named))?, Some(name)));
+        }
+        Ok((self.apply_statement(statement.clone())?, None))
     }
 
-    fn finish(self) -> ParserDB {
-        ParserDBIngestor::finish(self)
+    fn snapshot(&mut self) -> Result<ParserDB, Error> {
+        Ok(ParserDBIngestor::snapshot(self))
+    }
+
+    fn finish(self) -> Result<ParserDB, Error> {
+        Ok(ParserDBIngestor::finish(self))
     }
 
     fn rolls_back_on_finish(&self) -> bool {
         ParserDBIngestor::rolls_back_on_finish(self)
-    }
-
-    fn create_index_name(&self, create_index: &CreateIndex) -> Result<Option<Ident>, Error> {
-        Ok(ParserDBIngestor::create_index_name(self, create_index)?)
     }
 }

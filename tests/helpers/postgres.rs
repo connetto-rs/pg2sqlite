@@ -69,7 +69,7 @@ pub const STARTED_LABEL: &str = "io.pg2sqlite.harness.started";
 /// How old a labelled container must be before the sweep removes it. Longer
 /// than any test binary by a wide margin, because a sibling binary owns
 /// containers this one must not touch.
-const STALE_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
+const STALE_AFTER: Duration = Duration::from_hours(2);
 
 /// The container lives as long as the test binary. One start per binary, since
 /// starting it costs more than every case that uses it put together.

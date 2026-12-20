@@ -501,11 +501,25 @@ pub enum Error {
         /// The message PostgreSQL reports beside the SQLSTATE.
         message: String,
     },
+    /// The PostgreSQL server the batch runs on refuses one of its
+    /// statements.
+    #[cfg(feature = "postgres")]
+    #[error("{0}")]
+    ServerRefusal(Box<crate::postgres::ServerRefusal>),
+    /// Talking to the PostgreSQL server the batch runs on fails other than
+    /// by refusing a statement.
+    #[cfg(feature = "postgres")]
+    #[error("The PostgreSQL server fails: {0}")]
+    Server(#[source] Box<diesel::result::Error>),
+    /// Reading the catalog of the PostgreSQL server the batch runs on fails.
+    #[cfg(feature = "postgres")]
+    #[error("Reading the PostgreSQL catalog fails: {0}")]
+    ServerRead(#[source] Box<pg_diesel::database::PgDatabaseBuildError>),
 }
 impl Error {
     /// The SQLSTATE and message PostgreSQL refuses the statement with, for
-    /// an [`Error::Postgres`] and a schema error sql-traits words as
-    /// PostgreSQL, and `None` for any other error.
+    /// an [`Error::Postgres`], a statement the server refuses and a schema
+    /// error sql-traits words as PostgreSQL, and `None` for any other error.
     ///
     /// ```
     /// use pg2sqlite::prelude::*;
@@ -527,6 +541,10 @@ impl Error {
         match self {
             Self::Postgres { sqlstate, message } => {
                 Some(crate::sqlstate::PostgresError::new(*sqlstate, message))
+            }
+            #[cfg(feature = "postgres")]
+            Self::ServerRefusal(refusal) => {
+                Some(crate::sqlstate::PostgresError::new(refusal.sqlstate(), refusal.message()))
             }
             Self::SchemaError(error) => error.postgres_error().map(Into::into),
             Self::LookupError(error) => error.postgres_error().map(Into::into),
