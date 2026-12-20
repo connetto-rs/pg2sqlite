@@ -156,7 +156,7 @@ pub(crate) fn helper_raising_unresolved(
     helper: &CreateFunction,
     schema: &ParserDB,
 ) -> Block {
-    raising(block, &signature(helper), None, schema)
+    raising(block, &signature(helper, schema), None, schema)
 }
 
 /// `block` with each step naming what PostgreSQL does not find in `schema`
@@ -205,7 +205,7 @@ pub(crate) fn helper_raising_denied_calls(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Block, Error> {
-    denying(block, &signature(helper), role, schema, options)
+    denying(block, &signature(helper, schema), role, schema, options)
 }
 
 /// `block` with each step calling a function `role` may not call rewritten
@@ -536,7 +536,7 @@ impl ReadBodies {
         let trigger = trigger_signature(name);
         let reading = Reading {
             read_as: trigger.name.clone(),
-            parameters: signature(function).parameters,
+            parameters: signature(function, schema).parameters,
             language: function.language().map(str::to_ascii_lowercase),
         };
         if !self.read.contains_key(body) {

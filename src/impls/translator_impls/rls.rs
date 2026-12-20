@@ -53,7 +53,9 @@ use crate::{
         function_helpers::{
             integer_literal, scalar_subquery_projection, simple_function_expr, string_literal,
         },
-        object_name::{append_suffix, last_ident, quote_identifier, quoted_ident},
+        object_name::{
+            append_suffix, last_ident, quote_identifier, quoted_ident, stored_table_name,
+        },
         privileges::{RoleTable, has_backing_table},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
@@ -125,14 +127,6 @@ impl TriggerColumn {
     }
 }
 
-/// The raw `DEFAULT` expression from the column definition, without NUMERIC
-/// scaling.
-fn raw_column_default(column: &ColumnDef) -> Option<Expr> {
-    column.options.iter().find_map(|option| {
-        if let ColumnOption::Default(expr) = &option.option { Some(expr.clone()) } else { None }
-    })
-}
-
 /// Reads every column of the guarded table the way the write triggers need it,
 /// on the view `grants` projects, or on the backing table when it is `None`.
 ///
@@ -149,26 +143,18 @@ pub(super) fn trigger_columns(
     table
         .columns(schema)?
         .map(|column| {
-            let attribute = column.attribute();
-            let generated = attribute.options.iter().find_map(|option| {
-                match &option.option {
-                    ColumnOption::Generated { generation_expr: Some(expr), .. } => {
-                        Some(expr.clone())
-                    }
-                    _ => None,
-                }
-            });
+            let generated = column.generation_expression().cloned();
             // A serial's stored default draws its sequence, which the rowid
             // alias answers for.
             let declared = if column.is_serial(schema) {
                 None
             } else {
-                declared_default(attribute, schema, options)?
+                declared_default(column, schema, options)?
             };
             // The guard path scales a NUMERIC default itself, so it takes the
             // raw one.
-            let guard_default = if minor_unit_scale(&attribute.data_type, schema).is_some() {
-                raw_column_default(attribute)
+            let guard_default = if minor_unit_scale(column.data_type(schema), schema).is_some() {
+                column.default_expression().cloned()
             } else {
                 declared.clone()
             };
@@ -589,7 +575,7 @@ fn combine_policy_predicates(
         // type resolution.
         let scope_query;
         let policy_scope = if let Some((_, renamed)) = table_rename {
-            let mut relation = plain_table_factor(table.name.clone());
+            let mut relation = plain_table_factor(stored_table_name(table));
             let TableFactor::Table { alias, .. } = &mut relation else { unreachable!() };
             *alias = Some(TableAlias {
                 explicit: true,
@@ -2694,7 +2680,7 @@ fn generate_insert_trigger_sql(
         return Ok(vec![view_trigger(&trigger_name, table_name, TriggerEvent::Insert, body)]);
     }
 
-    let forwards = super::reentry::forward_marker_table(&table.name);
+    let forwards = super::reentry::forward_marker_table(&stored_table_name(table));
     let marked = |insert: Statement| -> Vec<Statement> {
         body.iter()
             .cloned()
@@ -2970,7 +2956,7 @@ fn generate_insert_check_trigger_sql(
     let marks = marks_forwarding(table, schema, options)?;
     let (ctx, rows) =
         write_trigger_prologue(table, schema, RowStatement::Insert { returning: marks }, options)?;
-    let marker = super::reentry::forward_marker_table(&table.name);
+    let marker = super::reentry::forward_marker_table(&stored_table_name(table));
     let (failing, message) = if rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted) {
         (Violation::Every, no_policy(WriteCommand::Insert, ctx.table_name))
     } else {
@@ -3093,7 +3079,7 @@ fn generate_update_check_trigger_sql(
             build_write_guard(&rows, GuardKind::Update, table, schema, options, None, emit)?;
         (using.unwrap_or(PolicyPredicate::AllowAll), visible, check, read_back)
     };
-    let marker = super::reentry::marker_table(&table.name);
+    let marker = super::reentry::marker_table(&stored_table_name(table));
     let unmarked_after = |event| {
         maintains(table, schema, options, event)
             .then(|| super::reentry::unmarked_after(&marker, "OLD", event))

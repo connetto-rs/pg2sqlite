@@ -55,7 +55,7 @@ use crate::{
         function_helpers::{
             number_literal, query_projection, simple_function_expr, string_literal,
         },
-        object_name::{declared_column_ident, last_ident},
+        object_name::{declared_column_ident, last_ident, stored_table_name},
         privileges::{RoleTable, has_backing_table},
         query_builder::{
             aliased_table_factor, from_relation, make_query, make_simple_select,
@@ -446,7 +446,7 @@ fn lower<'db>(
         {
             return Err(Error::forward_refusal(format!(
                 "{name}() cannot be translated as the set it returns: it {}.",
-                hidden_read(&table.name, acting)
+                hidden_read(&stored_table_name(table), acting)
             )));
         }
         let table_name = table.table_name();
@@ -2003,7 +2003,7 @@ fn alias(name: &str) -> TableAlias {
 
 /// `<table> AS <name>`.
 fn aliased_table(table: &CreateTable, name: &str) -> TableFactor {
-    let mut relation = plain_table_factor(table.name.clone());
+    let mut relation = plain_table_factor(stored_table_name(table));
     if let TableFactor::Table { alias: slot, .. } = &mut relation {
         *slot = Some(alias(name));
     }

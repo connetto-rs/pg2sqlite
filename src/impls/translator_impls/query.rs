@@ -46,7 +46,7 @@ impl crate::traits::translator::TranslatorWithContext for Query {
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         let merged = merge_parenthesized_body(self)?;
-        let distributed = super::lateral::distribute_laterals(&merged, schema, options);
+        let distributed = super::lateral::distribute_laterals(&merged, schema, options)?;
         let query: &Query = &super::cte::preserve_bindings(&distributed);
         let whole = options.locks_whole_query();
         let locked = super::locking::locked_relations(query, options.cte_clause(), whole);

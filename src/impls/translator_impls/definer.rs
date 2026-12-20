@@ -40,9 +40,9 @@ use sql_traits::{
     utils::walk::{walk_expressions, walk_relations, walk_relations_mut},
 };
 use sqlparser::ast::{
-    BinaryOperator, CreateFunction, CreateRole, CreateTable, DataType, Expr, FunctionReturnType,
-    FunctionSecurity, Ident, InTarget, ObjectName, ObjectNamePart, RoleKeyword, SelectItem,
-    SetExpr, SqliteTableOption, Statement, TriggerEvent,
+    BinaryOperator, CreateFunction, CreateRole, CreateTable, DataType, Expr, FunctionSecurity,
+    Ident, InTarget, ObjectName, ObjectNamePart, RoleKeyword, SelectItem, SetExpr,
+    SqliteTableOption, Statement, TriggerEvent,
 };
 
 use super::{
@@ -56,7 +56,9 @@ use crate::{
     impls::{
         ast_builder, batch_cache,
         function_helpers::{integer_literal, simple_function_expr, string_literal},
-        object_name::{append_suffix, resolve_translation_table},
+        object_name::{
+            append_suffix, resolve_translation_table, stored_table_name, target_object_name,
+        },
         privileges::{RoleTable, has_backing_table},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
@@ -344,7 +346,7 @@ pub(crate) fn definer_owner<'s>(
                  owner, and the schema never declares that owner. Name it with ALTER FUNCTION \
                  ... OWNER TO a role the schema creates, or call with_schema_owner_role with the \
                  role that runs the schema.",
-                function.name
+                target_object_name(&function.target_name())
             )))
         }
     }
@@ -389,7 +391,8 @@ fn running_owners<'s>(
         }
     };
     let runs_in_triggers = |function: &CreateFunction| {
-        returns_trigger(function) || function.stored_language().as_deref() == Some("plpgsql")
+        returns_trigger(function, schema)
+            || function.stored_language().as_deref() == Some("plpgsql")
     };
     for function in schema.functions().filter(|function| runs_in_triggers(function)) {
         if let Ok(Some(owner)) = definer_owner(function, schema) {
@@ -593,7 +596,12 @@ pub(crate) fn owners_reaching<'s>(
         if owners.iter().any(|listed| listed.name() == owner.name()) {
             continue;
         }
-        let reaches = match body_reach(&function.name, Some(function), schema, &mut bodies) {
+        let reaches = match body_reach(
+            &target_object_name(&function.target_name()),
+            Some(function),
+            schema,
+            &mut bodies,
+        ) {
             Some(reach) => leads_to_table(reach.written),
             None => true,
         };
@@ -606,7 +614,7 @@ pub(crate) fn owners_reaching<'s>(
         if owners.iter().any(|listed| listed.name() == owner.name()) {
             continue;
         }
-        let child = folded(&child.name);
+        let child = folded(&stored_table_name(child));
         let mut start = BTreeSet::new();
         let mut unread = false;
         for (on, leads) in &fired {
@@ -625,8 +633,8 @@ pub(crate) fn owners_reaching<'s>(
 }
 
 /// Whether `function` is a trigger function.
-pub(crate) fn returns_trigger(function: &CreateFunction) -> bool {
-    matches!(function.return_type, Some(FunctionReturnType::DataType(DataType::Trigger)))
+pub(crate) fn returns_trigger(function: &CreateFunction, schema: &ParserDB) -> bool {
+    !function.returns_set() && matches!(function.return_type(schema), Some(DataType::Trigger))
 }
 
 /// The filter that selects the frame of the innermost running definer body,
@@ -894,7 +902,7 @@ pub(crate) fn exempt_somewhere(owner: &Role, schema: &ParserDB) -> Result<bool, 
 ///
 /// As [`exempt_somewhere`].
 pub(crate) fn exempting_tables(owner: &Role, schema: &ParserDB) -> Result<BTreeSet<String>, Error> {
-    exempting(owner, schema).map(|table| Ok(folded(&table?.name))).collect()
+    exempting(owner, schema).map(|table| Ok(folded(&stored_table_name(table?)))).collect()
 }
 
 /// The backing table `owner` reads and writes in place of `name`, `None` when
@@ -926,7 +934,7 @@ pub(crate) fn invoked_backing_name(
              writes table '{}' as that role, whom the table's row-level security policies bind. \
              The translation cannot apply another role's policies, only the caller's or none. \
              Make the owner the table's owner or a BYPASSRLS role.",
-            function.name,
+            target_object_name(&function.target_name()),
             owner.name(),
             table.table_name()
         ))
@@ -981,7 +989,7 @@ fn binding_refusal(function: &CreateFunction, table: &CreateTable, owner: &Role)
          whom the table's row-level security policies bind. The translation cannot apply \
          another role's policies, only the caller's or none. Make the owner the table's owner \
          or a BYPASSRLS role, or declare the function SECURITY INVOKER.",
-        function.name,
+        target_object_name(&function.target_name()),
         table.table_name(),
         owner.name()
     )

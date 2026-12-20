@@ -113,7 +113,7 @@ fn read(
     // trigger on one fires.
     let mut reached = BTreeSet::new();
     for function in schema.functions() {
-        if returns_trigger(function) || !function.can_execute(role, schema)? {
+        if returns_trigger(function, schema) || !function.can_execute(role, schema)? {
             continue;
         }
         let Ok(Some(written)) = function_writes(function, schema, options) else {

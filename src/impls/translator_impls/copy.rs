@@ -13,8 +13,8 @@ use sql_traits::{
     traits::{ColumnLike, TableLike},
 };
 use sqlparser::ast::{
-    ColumnOption, CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopyPayload, CopySource,
-    CopyTarget, Expr, Ident, ObjectName, ObjectNamePart, Statement, TableObject, Value,
+    CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopyPayload, CopySource, CopyTarget, Expr,
+    Ident, ObjectName, ObjectNamePart, Statement, TableObject, Value,
 };
 
 use super::{
@@ -139,11 +139,7 @@ fn table_columns(table_name: &ObjectName, schema: &ParserDB) -> Result<Vec<Ident
     };
     Ok(table
         .columns(schema)?
-        .filter(|column| {
-            !column.attribute().options.iter().any(|option| {
-                matches!(option.option, ColumnOption::Generated { generation_expr: Some(_), .. })
-            })
-        })
+        .filter(|column| column.generation_expression().is_none())
         .map(|column| {
             let name = column.column_name().to_string();
             if column.column_name_is_quoted() {

@@ -16,7 +16,7 @@ use sql_traits::{
     traits::{FunctionLike, RoleLike},
 };
 use sqlparser::{
-    ast::{ArgMode, CreateFunction, Ident, ObjectName, ObjectNamePart, Statement},
+    ast::{ArgMode, CreateFunction, Ident, Statement},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -25,7 +25,7 @@ use sqlparser::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::{Error, SqlParseError},
-    impls::{column_access, session_variable},
+    impls::{column_access, object_name::target_object_name, session_variable},
     options::{Declaration, TranslationContext},
     script::HelperFunction,
     traits::TranslatorWithContext,
@@ -95,7 +95,7 @@ fn client_function(
             )
         })
         .collect();
-    let called = called_name(&target);
+    let called = target_object_name(&target);
     let arguments: Vec<String> =
         (1..=parameters.len()).map(|position| format!("${position}")).collect();
     let arguments = arguments.join(", ");
@@ -116,11 +116,10 @@ fn client_function(
         return Err(Error::forward_refusal(format!("{sql} parses to other than one statement.")));
     };
     let parameter_types: Vec<_> = function
-        .args
-        .iter()
-        .flatten()
-        .filter(|argument| argument.mode != Some(ArgMode::Out))
-        .map(|argument| argument.data_type.clone())
+        .argument_types(schema)
+        .zip(function.argument_modes())
+        .filter(|(_, mode)| *mode != ArgMode::Out)
+        .map(|(data_type, _)| data_type.clone())
         .collect();
     let typed = context.with_parameter_types(&parameter_types);
     let written = typed.with_written_schema(schema);
@@ -147,13 +146,6 @@ fn written_ident(value: &str, quoted: bool) -> Ident {
     if quoted { Ident::with_quote('"', value) } else { Ident::new(value) }
 }
 
-/// `target` as a call writes it, schema-qualified when declared so.
-fn called_name(target: &TargetName<'_>) -> ObjectName {
-    let schema = target.schema().map(|schema| written_ident(schema, target.schema_is_quoted()));
-    let name = written_ident(target.name(), target.name_is_quoted());
-    ObjectName(schema.into_iter().chain([name]).map(ObjectNamePart::Identifier).collect())
-}
-
 /// `function` as PostgreSQL names it in a message, `api.search(text)`.
 fn signature(function: &CreateFunction, schema: &ParserDB) -> String {
     let types: Vec<_> = function
@@ -162,5 +154,5 @@ fn signature(function: &CreateFunction, schema: &ParserDB) -> String {
         .filter(|(_, mode)| *mode != ArgMode::Out)
         .map(|(data_type, _)| data_type.to_ascii_lowercase())
         .collect();
-    format!("{}({})", called_name(&function.target_name()), types.join(", "))
+    format!("{}({})", target_object_name(&function.target_name()), types.join(", "))
 }

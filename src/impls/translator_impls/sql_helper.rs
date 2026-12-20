@@ -51,11 +51,10 @@ use sqlparser::{
     ast::{
         ArgMode, BinaryOperator, CaseWhen, CastKind, CreateFunction, Cte, DataType, Expr, Function,
         FunctionArg, FunctionArgExpr, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
-        FunctionReturnType, FunctionSecurity, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-        ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
-        SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
-        TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut, With,
-        helpers::attached_token::AttachedToken,
+        FunctionSecurity, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName,
+        ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+        Statement, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins,
+        UnaryOperator, Value, Visitor, VisitorMut, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -69,7 +68,7 @@ use crate::{
         batch_cache::{Returned, address},
         bind_once::is_atomic,
         expr_helpers::is_null,
-        object_name::{last_ident, resolve_translation_table, same_identifier},
+        object_name::{last_ident, resolve_translation_table, same_identifier, target_object_name},
         privileges::{RoleTable, names_table_with_backing},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor,
@@ -372,7 +371,7 @@ fn expanded_expression<'s>(
     if !written_in_sql(helper) {
         return None;
     }
-    let returned = returned_type(&call.name, helper).ok()?;
+    let returned = returned_type(&call.name, helper, schema).ok()?;
     let mut inliner =
         Inliner { schema, options, expanding: Vec::new(), keep_sets: false, left_reading: false };
     match inliner.call(call, helper, caller).ok()? {
@@ -490,7 +489,7 @@ impl<'s> Inliner<'s, '_> {
         if let Some(role) = caller {
             check_privileges(name, helper, role, self.schema)?;
         }
-        let returned = returned_type(name, helper)?;
+        let returned = returned_type(name, helper, self.schema)?;
         check_volatility(name, helper)?;
         let mut arguments = Arguments::of(call, helper, self.schema)?;
         self.expand_arguments(&mut arguments, caller)?;
@@ -770,7 +769,7 @@ impl<'s> Inliner<'s, '_> {
         match immutable {
             Some(immutable) => {
                 Err(refusal(
-                    &immutable.name,
+                    &target_object_name(&immutable.target_name()),
                     "is IMMUTABLE yet reads the session, so PostgreSQL may fold the call to the \
                      value it has when a statement is planned and keep it while the session \
                      changes",
@@ -1606,7 +1605,7 @@ impl RowsCall<'_> {
         if !called || reads_the_written_table {
             if let Some(argument) = changing.filter(|_| called) {
                 return Err(refusal(
-                    &helper.name,
+                    &target_object_name(&helper.target_name()),
                     &format!(
                         "reads the table the INSERT writes, so its body is written in place, and \
                          is passed {argument}, which may answer differently on each evaluation \
@@ -1626,7 +1625,10 @@ impl RowsCall<'_> {
             body.with.get_or_insert_with(empty_with).cte_tables.insert(index, cte);
             let translated = arguments.translate_with_warnings(schema, options, emit)?;
             let SetExpr::Select(select) = *translated.body else {
-                return Err(refusal(&helper.name, "has arguments its translation lost track of"));
+                return Err(refusal(
+                    &target_object_name(&helper.target_name()),
+                    "has arguments its translation lost track of",
+                ));
             };
             for item in select.projection {
                 match item {
@@ -1635,7 +1637,7 @@ impl RowsCall<'_> {
                     }
                     _ => {
                         return Err(refusal(
-                            &helper.name,
+                            &target_object_name(&helper.target_name()),
                             "has arguments its translation lost track of",
                         ));
                     }
@@ -1661,7 +1663,12 @@ impl RowsCall<'_> {
         let body_options = options.with_inlined_body(&frame, owner);
         let mut translated =
             self.into_query(true).translate_with_warnings(schema, &body_options, emit)?;
-        let lost = || refusal(&helper.name, "has arguments its translation lost track of");
+        let lost = || {
+            refusal(
+                &target_object_name(&helper.target_name()),
+                "has arguments its translation lost track of",
+            )
+        };
         // The arguments are the caller's, so they stay out of the body's
         // reads.
         let slot = if passes {
@@ -2079,7 +2086,7 @@ fn read_backing_tables(
     for name in named {
         if names_table_with_backing(schema, &ObjectName::from(vec![name.clone()]), options)? {
             return Err(refusal(
-                &helper.name,
+                &target_object_name(&helper.target_name()),
                 &format!(
                     "names a WITH query {name} after a table with row-level security, which its \
                      translation could not tell apart from the table"
@@ -2350,10 +2357,14 @@ fn single_expression(query: Query) -> Option<Expr> {
 ///
 /// Refuses a function returning a set, rows, no value or a type only known
 /// at the call.
-fn returned_type<'f>(name: &ObjectName, helper: &'f CreateFunction) -> Result<&'f DataType, Error> {
-    let returned = match &helper.return_type {
-        Some(FunctionReturnType::DataType(returned)) if !helper.returns_set() => returned,
-        Some(FunctionReturnType::SetOf(_) | FunctionReturnType::DataType(_)) => {
+fn returned_type<'f>(
+    name: &ObjectName,
+    helper: &'f CreateFunction,
+    schema: &'f ParserDB,
+) -> Result<&'f DataType, Error> {
+    let returned = match helper.return_type(schema) {
+        Some(returned) if !helper.returns_set() => returned,
+        Some(_) => {
             return Err(refusal(
                 name,
                 "returns a set, which translates only where a query reads its rows, as `FROM \
@@ -2390,13 +2401,15 @@ fn is_pseudo_type(data_type: &DataType) -> bool {
 fn returned_row_types<'f>(
     name: &ObjectName,
     helper: &'f CreateFunction,
-    schema: &ParserDB,
+    schema: &'f ParserDB,
 ) -> Result<Vec<&'f DataType>, Error> {
-    if let Some(FunctionReturnType::DataType(DataType::Table(Some(columns)))) = &helper.return_type
-    {
-        return Ok(columns.iter().map(|column| &column.data_type).collect());
+    let returned = helper.return_type(schema);
+    if matches!(returned, Some(DataType::Table(Some(_)))) {
+        return Ok(helper.returned_columns(schema).map(|(_, data_type)| data_type).collect());
     }
-    if let Some(FunctionReturnType::SetOf(element)) = &helper.return_type
+    if helper.returns_set()
+        && let Some(element) = returned
+        && !matches!(element, DataType::NamedTable { .. })
         && !is_pseudo_type(element)
         && !is_row_type(element, schema)?
     {
@@ -2593,7 +2606,7 @@ fn check_session_reads<'f, N: Walk>(
         ));
     }
     for function in enclosing {
-        let name = &function.name;
+        let name = &target_object_name(&function.target_name());
         if reads_role && function.security_mode() == FunctionSecurity::Definer {
             return Err(refusal(
                 name,

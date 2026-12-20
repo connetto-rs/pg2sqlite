@@ -11,23 +11,24 @@ use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::TableLike,
+    structs::{ParserDB, TargetName},
+    traits::{ColumnCollation, ColumnLike, DatabaseLike, TableLike},
     utils::{
         identifier_resolution::identifiers_match,
         walk::{WalkMut, walk, walk_expressions, walk_mut},
     },
 };
 use sqlparser::ast::{
-    BinaryOperator, ColumnDef, ColumnOption, Cte, Expr, GroupByExpr, Ident, InTarget, Join,
-    JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, TableFactor, TableWithJoins, Visitor, VisitorMut, WildcardAdditionalOptions,
+    BinaryOperator, Cte, Expr, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
+    ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor,
+    TableWithJoins, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
+    errors::Error,
     impls::{
         expr_helpers::nested,
         object_name::{last_ident, resolve_translation_table},
@@ -44,17 +45,17 @@ pub(super) fn distribute_laterals<'q>(
     query: &'q Query,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
-) -> Cow<'q, Query> {
+) -> Result<Cow<'q, Query>, Error> {
     // A compound cannot sort by the expressions a lone select sorts by.
     if matches!(query.body.as_ref(), SetExpr::Select(_)) && query.order_by.is_some() {
-        return Cow::Borrowed(query);
+        return Ok(Cow::Borrowed(query));
     }
     let ctes: Vec<&Cte> =
         query.with.iter().chain(options.cte_clauses()).flat_map(|with| &with.cte_tables).collect();
-    match distributed(&query.body, schema, options, &ctes) {
+    Ok(match distributed(&query.body, schema, options, &ctes)? {
         Some(body) => Cow::Owned(Query { body: Box::new(body), ..query.clone() }),
         None => Cow::Borrowed(query),
-    }
+    })
 }
 
 /// `body` with its distributable selects distributed, `None` where it holds
@@ -65,23 +66,23 @@ fn distributed(
     schema: &ParserDB,
     options: &TranslationContext<'_>,
     ctes: &[&Cte],
-) -> Option<SetExpr> {
+) -> Result<Option<SetExpr>, Error> {
     let mut spine = Vec::new();
     let mut leftmost = body;
     while let SetExpr::SetOperation { op, set_quantifier, left, right } = leftmost {
         let right_arms = match right.as_ref() {
-            SetExpr::Select(select) => arms(select, schema, options, ctes),
+            SetExpr::Select(select) => arms(select, schema, options, ctes)?,
             _ => None,
         };
         spine.push((*op, *set_quantifier, right.as_ref(), right_arms));
         leftmost = left.as_ref();
     }
     let leftmost_arms = match leftmost {
-        SetExpr::Select(select) => arms(select, schema, options, ctes),
+        SetExpr::Select(select) => arms(select, schema, options, ctes)?,
         _ => None,
     };
     if leftmost_arms.is_none() && spine.iter().all(|(.., arms)| arms.is_none()) {
-        return None;
+        return Ok(None);
     }
     let mut left = leftmost_arms.map_or_else(|| leftmost.clone(), joined);
     for (op, set_quantifier, right, right_arms) in spine.into_iter().rev() {
@@ -109,7 +110,7 @@ fn distributed(
             None => operation(left, right.clone()),
         };
     }
-    Some(left)
+    Ok(Some(left))
 }
 
 /// The arms joined left to right by `UNION ALL`.
@@ -149,14 +150,20 @@ struct Lateral<'s> {
     condition: Option<&'s Expr>,
 }
 
-/// The selects `select` distributes into, one per arm of the lateral it joins
-/// last, `None` where it joins none or one this cannot distribute.
-fn arms(
-    select: &Select,
+struct Candidate<'select> {
+    lateral: Lateral<'select>,
+    columns: Vec<Option<Ident>>,
+    arms: Vec<&'select Select>,
+    values: Vec<Vec<Expr>>,
+}
+
+/// Collects the arms and substitutions of a distributable lateral.
+fn candidate<'select>(
+    select: &'select Select,
     schema: &ParserDB,
     options: &TranslationContext<'_>,
     ctes: &[&Cte],
-) -> Option<Vec<Select>> {
+) -> Option<Candidate<'select>> {
     let (lateral, listed) = lateral(select)?;
     let subquery = lateral.subquery;
     if !is_plain(select)
@@ -170,8 +177,8 @@ fn arms(
     }
     let mut arms = Vec::new();
     union_all_arms(&subquery.body, &mut arms)?;
-    // Each arm reads the relations before the lateral again, which PostgreSQL
-    // reads once.
+    // Each arm reads the relations before the lateral again, which
+    // PostgreSQL reads once.
     if arms.len() > 1
         && !lateral.before.iter().flat_map(factors).all(|factor| {
             matches!(
@@ -232,34 +239,68 @@ fn arms(
                 .collect::<Option<Vec<_>>>()
         })
         .collect::<Option<Vec<_>>>()?;
+    Some(Candidate { lateral, columns, arms, values })
+}
+
+/// The selects `select` distributes into, one per arm of the lateral it joins
+/// last, `None` where it joins none or one this cannot distribute.
+fn arms(
+    select: &Select,
+    schema: &ParserDB,
+    options: &TranslationContext<'_>,
+    ctes: &[&Cte],
+) -> Result<Option<Vec<Select>>, Error> {
+    let Some(Candidate { lateral, columns, arms, values }) =
+        candidate(select, schema, options, ctes)
+    else {
+        return Ok(None);
+    };
     // PostgreSQL reads each column of a union as the type and collation its
     // arms resolve to together, which a value written in place keeps only
     // where every arm reads a column declared with that one type and
     // collation.
-    if arms.len() > 1 {
-        let mut declared = arms.iter().zip(&values).map(|(arm, values)| {
-            values
-                .iter()
-                .map(|value| declared_column(arm, value, schema, ctes))
-                .collect::<Option<Vec<_>>>()
-        });
-        let first = declared.next()??;
-        for other in declared {
-            if !first.iter().zip(&other?).all(|(first, other)| {
-                session_variable::same_postgres_type(&first.data_type, &other.data_type, schema)
-                    && collation(first) == collation(other)
-            }) {
-                return None;
+    if arms.len() > 1 && !same_declarations(&arms, &values, schema, ctes)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        arms.into_iter()
+            .zip(values)
+            .map(|(arm, values)| {
+                let substitution = Substitution { alias: lateral.alias, columns: &columns, values };
+                distributed_arm(select, &lateral, arm, &substitution)
+            })
+            .collect(),
+    ))
+}
+
+/// Whether every arm declares the same column types and collations.
+fn same_declarations(
+    arms: &[&Select],
+    values: &[Vec<Expr>],
+    schema: &ParserDB,
+    ctes: &[&Cte],
+) -> Result<bool, Error> {
+    let mut declared = arms.iter().zip(values).map(|(arm, values)| {
+        values
+            .iter()
+            .map(|value| declared_column(arm, value, schema, ctes))
+            .collect::<Option<Vec<_>>>()
+    });
+    let Some(Some(first)) = declared.next() else { return Ok(false) };
+    for other in declared {
+        let Some(other) = other else { return Ok(false) };
+        for (first, other) in first.iter().zip(&other) {
+            if !session_variable::same_postgres_type(
+                first.data_type(schema),
+                other.data_type(schema),
+                schema,
+            ) || collation(first, schema)? != collation(other, schema)?
+            {
+                return Ok(false);
             }
         }
     }
-    arms.into_iter()
-        .zip(values)
-        .map(|(arm, values)| {
-            let substitution = Substitution { alias: lateral.alias, columns: &columns, values };
-            Some(distributed_arm(select, &lateral, arm, &substitution))
-        })
-        .collect()
+    Ok(true)
 }
 
 /// Whether `expr` is columns and literals under operators only, which answer
@@ -320,7 +361,7 @@ fn declared_column<'d>(
     value: &Expr,
     schema: &'d ParserDB,
     ctes: &[&Cte],
-) -> Option<&'d ColumnDef> {
+) -> Option<&'d <ParserDB as DatabaseLike>::Column> {
     let Expr::CompoundIdentifier(parts) = value else { return None };
     let [relation, column] = parts.as_slice() else { return None };
     let factor = arm_table(arm)?;
@@ -333,20 +374,24 @@ fn declared_column<'d>(
         return None;
     }
     let table = resolve_translation_table(schema, name).ok()??;
-    table
-        .columns(schema)
-        .ok()?
-        .find(|declared| same(&declared.attribute().name, column))
-        .map(|declared| declared.attribute())
+    table.columns(schema).ok()?.find(|declared| {
+        identifiers_match(
+            declared.column_name(),
+            declared.column_name_is_quoted(),
+            &column.value,
+            column.quote_style.is_some(),
+        )
+    })
 }
 
 /// The collation `column` is declared with, if any.
-fn collation(column: &ColumnDef) -> Option<&ObjectName> {
-    column.options.iter().find_map(|option| {
-        match &option.option {
-            ColumnOption::Collation(name) => Some(name),
-            _ => None,
-        }
+fn collation<'column>(
+    column: &'column <ParserDB as DatabaseLike>::Column,
+    schema: &'column ParserDB,
+) -> Result<Option<TargetName<'column>>, Error> {
+    Ok(match column.collation(schema)? {
+        ColumnCollation::Named(named) => Some(named.name().clone()),
+        _ => None,
     })
 }
 

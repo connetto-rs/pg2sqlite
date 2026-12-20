@@ -27,7 +27,7 @@ use crate::{
         batch_cache::{KeyClasses, RoleIndependent, address},
         column_access,
         emitted_namespace::{Source, reject_name_collisions, sourced},
-        object_name::last_ident_value_or_display,
+        object_name::{last_ident_value_or_display, stored_table_name},
         privileges::statement_refusals::Record,
         transaction_blocks::Disposition,
         translator_impls::{
@@ -1626,7 +1626,7 @@ impl Pg2Sqlite {
         else {
             return Ok(None);
         };
-        let mut owner = table.name.clone();
+        let mut owner = stored_table_name(table);
         if owner.0.len() == 1 {
             owner.0.insert(0, ObjectNamePart::Identifier(Ident::new("public")));
         }
@@ -2497,7 +2497,7 @@ impl Pg2Sqlite {
                     Ok(ColumnManifestEntry {
                         name: column.column_name().to_string(),
                         storage: crate::impls::shared_helpers::column_storage(
-                            &column.attribute().data_type,
+                            column.data_type(schema),
                             schema,
                             options,
                         )?,

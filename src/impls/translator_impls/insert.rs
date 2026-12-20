@@ -4,7 +4,7 @@
 use pg2sqlite_runtime::write_guard::{permission_denied, sequence_permission_denied};
 use sql_traits::{
     structs::{ColumnScope, IdentifierCase, ParserDB, QueryOutput},
-    traits::{ColumnLike, DatabaseLike, TableIndexLike, TableLike, UniqueIndexLike},
+    traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike, UniqueIndexLike},
 };
 use sqlparser::ast::{
     AssignmentTarget, DataType, Expr, Ident, Insert, ObjectName, Query, SelectItem, SetExpr,
@@ -567,7 +567,7 @@ fn resolve_on_constraint(
             continue;
         }
 
-        let declared = declared_constraint_name(unique_index.attribute());
+        let declared = unique_index.name();
         let generated = postgres_constraint_name(
             resolved_table.table_name(),
             &columns,
@@ -646,20 +646,27 @@ fn resolve_arbiter_predicate(
     let unresolvable = || unresolvable_arbiter(columns, predicate, table);
     let resolved_table = target.required(unresolvable)?;
     let written = conjuncts(predicate);
-    let mut arbiters = resolved_table.indices(schema)?.filter_map(|index| {
-        let create = index.attribute();
-        let index_predicate = create.predicate.as_ref()?;
-        let same_columns = create.unique
-            && create.columns.len() == columns.len()
-            && create.columns.iter().all(|indexed| {
-                matches!(&indexed.column.expr, sqlparser::ast::Expr::Identifier(name)
-                    if columns.iter().any(|column| column.value.eq_ignore_ascii_case(&name.value)))
-            });
-        (same_columns && conjuncts(index_predicate).iter().all(|term| written.contains(term)))
-            .then_some(index_predicate)
-    });
-    match (arbiters.next(), arbiters.next()) {
-        (Some(index_predicate), None) => {
+    let mut arbiter = None;
+    for index in resolved_table.indices(schema)? {
+        let Some(index_predicate) = index.predicate() else { continue };
+        if !index.is_unique() {
+            continue;
+        }
+        let mut count = 0;
+        let same_columns = index.keys(schema)?.all(|indexed| {
+            count += 1;
+            matches!(indexed.expression(), sqlparser::ast::Expr::Identifier(name)
+                if columns.iter().any(|column| column.value.eq_ignore_ascii_case(&name.value)))
+        }) && count == columns.len();
+        if same_columns
+            && conjuncts(index_predicate).iter().all(|term| written.contains(term))
+            && arbiter.replace(index_predicate).is_some()
+        {
+            return Err(unresolvable());
+        }
+    }
+    match arbiter {
+        Some(index_predicate) => {
             Ok(Some(sqlparser::ast::ConflictTarget::Columns {
                 columns: columns.to_vec(),
                 predicate: Some(index_predicate.clone()),
@@ -695,19 +702,6 @@ fn unresolvable_arbiter(
          Write the index predicate itself as the conflict target predicate.",
         columns.join(", ")
     ))
-}
-
-/// The name a unique constraint was declared with, or `None` when it was
-/// anonymous.
-///
-/// Read off the constraint rather than through `IndexLike::name()`, which
-/// looks like the accessor for this and always returns `None` for a unique
-/// constraint: the declared name is an `Ident` while that accessor returns an
-/// `ObjectName`, so `sql-traits` documents the omission rather than lying about
-/// the shape. PostgreSQL spells the name `CONSTRAINT uq UNIQUE (..)` and MySQL
-/// spells it `UNIQUE KEY uq (..)`, which `sqlparser` keeps in separate fields.
-fn declared_constraint_name(constraint: &sqlparser::ast::UniqueConstraint) -> Option<&str> {
-    constraint.name.as_ref().or(constraint.index_name.as_ref()).map(|name| name.value.as_str())
 }
 
 /// The name PostgreSQL gives an unnamed constraint, verified against
@@ -806,7 +800,7 @@ fn reject_explicit_identity_values(
     let Some(table) = resolve_translation_table(schema, table_name)? else { return Ok(()) };
     let always_generated: Vec<String> = table
         .columns(schema)?
-        .filter(|column| declares_always_identity(&column.attribute().options))
+        .filter(|column| declares_always_identity(column, schema))
         .map(|column| column.column_name().to_owned())
         .collect();
     if always_generated.is_empty() {
@@ -924,12 +918,10 @@ pub(crate) fn default_expr_for_column(
     };
 
     // The raw default goes untranslated, through the caller's expression path.
-    if !column.is_serial(schema) {
-        for option in &column.attribute().options {
-            if let sqlparser::ast::ColumnOption::Default(expr) = &option.option {
-                return Ok(expr.clone());
-            }
-        }
+    if !column.is_serial(schema)
+        && let Some(expr) = column.default_expression()
+    {
+        return Ok(expr.clone());
     }
 
     if column.is_nullable(schema)?
@@ -971,7 +963,7 @@ fn is_generated_primary_key(
     // only the translator knows it becomes `INTEGER`, which is what makes
     // the column a rowid alias.
     Ok(matches!(
-        only.attribute().data_type.translate_with_warnings(schema, options, emit)?,
+        only.data_type(schema).translate_with_warnings(schema, options, emit)?,
         sqlparser::ast::DataType::Int(_)
             | sqlparser::ast::DataType::Integer(_)
             | sqlparser::ast::DataType::BigInt(_)
@@ -1071,9 +1063,9 @@ fn apply_column_type_conversions(
     let Some(table) = table else { return Ok(()) };
     let column_names = insert_column_names(insert, table, schema)?;
     let Some(source) = insert.source.as_deref_mut() else { return Ok(()) };
-    let col_types: Vec<(String, DataType)> = table
+    let col_types: Vec<(&str, &DataType)> = table
         .columns(schema)?
-        .map(|col| (col.column_name().to_string(), col.attribute().data_type.clone()))
+        .map(|column| (column.column_name(), column.data_type(schema)))
         .collect();
     for_each_insert_position(source.body.as_mut(), &column_names, &mut |col_name, expr| {
         if let Some((_, data_type)) =
@@ -1476,13 +1468,9 @@ fn database_filled_column(
         let Some(column) = table.column(&name, schema, COLUMN_LOOKUP_CASE)? else {
             continue;
         };
-        let filled = column.attribute().options.iter().any(|option| {
-            matches!(
-                option.option,
-                sqlparser::ast::ColumnOption::Default(_)
-                    | sqlparser::ast::ColumnOption::Generated { generation_expr: Some(_), .. }
-            )
-        }) || is_generated_primary_key(table, &name, schema, options, emit)?;
+        let filled = column.default_expression().is_some()
+            || column.generation_expression().is_some()
+            || is_generated_primary_key(table, &name, schema, options, emit)?;
         if filled {
             return Ok(Some(name));
         }
