@@ -26,13 +26,13 @@ jobs:
   test:
     name: Test and coverage (stable)
     runs-on: ubuntu-26.04
-    # One job without debug info keeps the instrumented build under the runner's 16 GB.
-    # Two jobs compile pg2sqlite's instrumented test crates side by side at about 13 GB.
+    # Four jobs without debug info peak at about 9 GiB of the runner's 16 GB,
+    # of which the instrumented `tests/it` crate takes about 7.5 GiB.
+    # Crate-local ThinLTO is about a quarter of this build's compile time.
     env:
-      CARGO_BUILD_JOBS: 1
-      CARGO_PROFILE_DEV_DEBUG: false
-      CARGO_PROFILE_TEST_DEBUG: false
+      CARGO_BUILD_JOBS: 4
       CARGO_PROFILE_RELEASE_DEBUG: false
+      CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -78,9 +78,12 @@ jobs:
           files: lcov.info
           fail_ci_if_error: true
 
-      # Instrumenting doctests needs a nightly toolchain, so they run uninstrumented.
+      # The doctests link the libraries the coverage run built, under its
+      # environment and target directory. Instrumenting the doctests themselves needs nightly.
       - name: Run doc tests
-        run: cargo test --doc --release --all-features --workspace
+        run: |
+          source <(cargo llvm-cov show-env --sh)
+          CARGO_TARGET_DIR=target/llvm-cov-target cargo test --doc --release --all-features --workspace
 
   fmt:
     name: Formatting
