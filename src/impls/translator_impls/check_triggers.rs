@@ -24,7 +24,7 @@
 use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, traits::TableLike, utils::walk::walk_expressions_mut};
+use sql_traits::{traits::TableLike, utils::walk::walk_expressions_mut};
 use sqlparser::ast::{
     BinaryOperator, CreateTable, Expr, Ident, ObjectName, Statement, TriggerEvent, TriggerPeriod,
 };
@@ -133,10 +133,10 @@ pub(crate) struct TriggerConstraints {
 /// Propagates a failed schema lookup, a trigger function whose body cannot be
 /// read, a check that does not translate, and a check the schema holds no
 /// name for that triggers enforce.
-pub(crate) fn split<'t>(
+pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
-    (schema, written): (&ParserDB, &ParserDB),
-    options: &TranslationContext<'_>,
+    (schema, written): (&DB, &DB),
+    options: &TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(Cow<'t, CreateTable>, TriggerConstraints), Error> {
     let stored = resolve_declared_table(written, create_table)?;
@@ -235,10 +235,10 @@ impl TriggerConstraints {
     }
 
     /// The triggers enforcing each constraint on the emitted `table`.
-    pub(crate) fn into_triggers(
+    pub(crate) fn into_triggers<DB: sql_traits::traits::DatabaseLike>(
         self,
         table: &ObjectName,
-        options: &TranslationContext<'_>,
+        options: &TranslationContext<'_, DB>,
     ) -> Vec<Statement> {
         let Self { relation, marker, constraints } = self;
         constraints

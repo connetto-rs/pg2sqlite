@@ -1,7 +1,6 @@
 //! Shared helper functions for reverse translation of table references,
 //! joins, and select items.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::{
     ast::{
         Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, TableWithJoins,
@@ -27,8 +26,8 @@ use crate::{
 /// Reverse (SQLite → PostgreSQL) translation direction.
 pub(crate) struct Reverse;
 
-impl TranslationDirection for Reverse {
-    type Options<'a> = crate::options::TranslationContext<'a>;
+impl<DB: sql_traits::traits::DatabaseLike> TranslationDirection<DB> for Reverse {
+    type Options<'a> = crate::options::TranslationContext<'a, DB>;
 
     fn cte_clause<'options>(
         options: &'options Self::Options<'_>,
@@ -38,11 +37,7 @@ impl TranslationDirection for Reverse {
 
     fn with_scope<'scope>(
         options: &'scope Self::Options<'_>,
-        scope: &'scope sql_traits::structs::ColumnScope<
-            'scope,
-            'scope,
-            sql_traits::structs::ParserDB,
-        >,
+        scope: &'scope sql_traits::structs::ColumnScope<'scope, 'scope, DB>,
     ) -> Self::Options<'scope> {
         options.with_scope(scope)
     }
@@ -59,8 +54,8 @@ impl TranslationDirection for Reverse {
 
     fn translate_expr(
         expr: &Expr,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         _emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Expr, Error> {
         expr.reverse_translate(schema, options)
@@ -68,8 +63,8 @@ impl TranslationDirection for Reverse {
 
     fn translate_query(
         query: &Query,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         _emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Query, Error> {
         query.reverse_translate(schema, options)
@@ -77,8 +72,8 @@ impl TranslationDirection for Reverse {
 
     fn translate_insert(
         insert: &sqlparser::ast::Insert,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         _emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Insert, Error> {
         insert.reverse_translate(schema, options)
@@ -86,8 +81,8 @@ impl TranslationDirection for Reverse {
 
     fn translate_update(
         update: &sqlparser::ast::Update,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         _emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Update, Error> {
         update.reverse_translate(schema, options)
@@ -95,8 +90,8 @@ impl TranslationDirection for Reverse {
 
     fn translate_delete(
         delete: &sqlparser::ast::Delete,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         _emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Delete, Error> {
         delete.reverse_translate(schema, options)
@@ -111,8 +106,8 @@ impl TranslationDirection for Reverse {
     /// refused, for consistency with the INSERT path.
     fn translate_object_name(
         name: &sqlparser::ast::ObjectName,
-        schema: &ParserDB,
-        _options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        _options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<sqlparser::ast::ObjectName, Error> {
         refuse_sqlite_specific_names(name)?;
         validate_schema_qualified_object_name_for_sqlite(schema, name)?;

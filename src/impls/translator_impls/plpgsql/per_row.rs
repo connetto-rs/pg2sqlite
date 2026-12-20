@@ -3,8 +3,7 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, TableLike, ViewLike},
+    traits::{TableLike, ViewLike},
     utils::walk::walk_expressions_mut,
 };
 use sqlparser::{
@@ -50,7 +49,10 @@ fn column(index: usize) -> Ident {
 
 /// The row a variable declared as `declared` holds before any assignment,
 /// `None` for a scalar.
-pub(super) fn unassigned_row(declared: &DeclaredType, schema: &ParserDB) -> Option<RowValue> {
+pub(super) fn unassigned_row<DB: sql_traits::traits::DatabaseLike>(
+    declared: &DeclaredType,
+    schema: &DB,
+) -> Option<RowValue> {
     match declared {
         DeclaredType::RowType { .. } => Some(RowValue::Null),
         DeclaredType::Data(DataType::Custom(name, _)) => {
@@ -79,12 +81,12 @@ impl PlPgSqlTranslator {
     /// Refuses a loop that is no `FOR ... IN query`, one whose statements
     /// jump out of it, write or assign a variable declared outside it, and a
     /// record target.
-    pub(super) fn translate_loop(
+    pub(super) fn translate_loop<DB: sql_traits::traits::DatabaseLike>(
         function: &str,
         looped: &Loop,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let LoopControl::Query { targets, query } = &looped.control else {
@@ -177,11 +179,11 @@ impl PlPgSqlTranslator {
     ///
     /// Refuses rows read through a PL/pgSQL helper or a write, a write among
     /// the statements, and a statement grouping its own rows.
-    pub(super) fn per_row(
+    pub(super) fn per_row<DB: sql_traits::traits::DatabaseLike>(
         rows: &Query,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
         body: impl FnOnce(&mut BodyScope, Vec<Expr>, WarningSink<'_>) -> Result<Vec<Statement>, Error>,
     ) -> Result<Vec<Statement>, Error> {
@@ -286,10 +288,10 @@ fn conjunction(left: Expr, right: Expr) -> Expr {
     }
 }
 
-fn input_type(
+fn input_type<DB: sql_traits::traits::DatabaseLike>(
     expression: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<DataType, Error> {
     let Some(data_type) = type_name(expression, schema, options)
         .ok()
@@ -340,10 +342,10 @@ impl<'query> SourceProjection<'query> {
         }
     }
 
-    fn input_types(
+    fn input_types<DB: sql_traits::traits::DatabaseLike>(
         self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Vec<DataType>, Error> {
         let scope = query_column_scope(self.rows, schema).ok();
         let scoped = scope.as_ref().map(|scope| options.with_scope(scope));
@@ -359,15 +361,15 @@ impl<'query> SourceProjection<'query> {
     clippy::too_many_arguments,
     reason = "A dispatcher needs its input and enclosing iteration context."
 )]
-fn dispatch_rows(
+fn dispatch_rows<DB: sql_traits::traits::DatabaseLike>(
     rows: Box<Query>,
     mut statements: Vec<Statement>,
     site: usize,
     qualifier: &str,
     previous_iteration: Option<(Expr, Expr)>,
     types: Vec<DataType>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let registered = options.body_tables();
     for statement in &statements {

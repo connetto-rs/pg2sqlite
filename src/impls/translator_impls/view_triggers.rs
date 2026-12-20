@@ -8,7 +8,7 @@
 
 use pg2sqlite_runtime::write_guard::sequence_permission_denied;
 use sql_traits::{
-    structs::{ParserDB, View, ViewCheckOption, WrittenRelation},
+    structs::{ViewCheckOption, WrittenRelation},
     traits::{ColumnLike, DatabaseLike, RoleLike, TableLike, ViewLike},
     utils::walk::walk_mut,
 };
@@ -42,15 +42,15 @@ use crate::{
     sqlstate::message_prefix,
 };
 
-type Role = <ParserDB as DatabaseLike>::Role;
+type Role<DB> = <DB as DatabaseLike>::Role;
 
 /// The role a write through the view runs as.
-pub(super) enum Runner<'s> {
+pub(super) enum Runner<'s, DB: sql_traits::traits::DatabaseLike> {
     /// The caller, for a `security_invoker` view, a view the acting role owns,
     /// and a translation naming no acting role.
     Caller,
     /// The view's owner, a role the schema declares.
-    Owner(&'s Role),
+    Owner(&'s Role<DB>),
     /// A superuser, the owner of a view whose owner the schema never
     /// declares.
     Superuser,
@@ -106,15 +106,15 @@ struct Output {
 }
 
 /// The view as the triggers of one command write through it.
-struct Written<'s> {
-    view: &'s View,
+struct Written<'s, DB: sql_traits::traits::DatabaseLike> {
+    view: &'s DB::View,
     /// The view on the replica, or the table holding it there.
     sqlite_name: &'s ObjectName,
     /// The view's body its check option reads a new row back through, `None`
     /// where the view itself serves.
     checked: Option<&'s Query>,
     outputs: Vec<Output>,
-    base: WrittenRelation<'s, ParserDB>,
+    base: WrittenRelation<'s, DB>,
     /// The relation written, as a PostgreSQL statement names it.
     relation: ObjectName,
     event: Event,
@@ -135,12 +135,12 @@ struct Written<'s> {
 /// a table other than the one the view writes, and a write that cannot be
 /// translated as a trigger body, and returns the lookup errors resolving the
 /// view runs into.
-pub(crate) fn view_triggers(
-    view: &View,
+pub(crate) fn view_triggers<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     sqlite_name: &ObjectName,
     checked: Option<&Query>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     if view.updatable_base(schema)?.is_none() {
@@ -186,11 +186,11 @@ pub(crate) fn view_triggers(
 /// which is not automatically updatable, that no `INSTEAD OF` trigger takes,
 /// as PostgreSQL's rewriter does when the write runs. SQLite refuses a write
 /// to a view without a trigger in words of its own, which carry no SQLSTATE.
-fn not_updatable(
-    view: &View,
+fn not_updatable<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     sqlite_name: &ObjectName,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Vec<Statement> {
     [Event::Insert, Event::Update, Event::Delete]
         .into_iter()
@@ -227,12 +227,12 @@ fn not_updatable(
 /// Refuses a check option whose condition reads a column the view does not
 /// pass through or another relation, and returns the lookup errors resolving
 /// the view runs into.
-pub(super) fn table_guards(
-    view: &View,
+pub(super) fn table_guards<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     sqlite_name: &ObjectName,
     names: &[String],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let runner = runner(view, schema, options)?;
     let caller = caller_privileges(view, names.len(), schema, options)?;
@@ -298,12 +298,12 @@ pub(super) fn table_guards(
 /// # Errors
 ///
 /// Returns the lookup errors resolving the views runs into.
-pub(super) fn trigger_reason<'s>(
-    view: &'s View,
+pub(super) fn trigger_reason<'s, DB: sql_traits::traits::DatabaseLike>(
+    view: &'s DB::View,
     event: Option<Event>,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Option<(&'static str, &'s View)>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<(&'static str, &'s DB::View)>, Error> {
     if super::view_table::writes_past_replica(view, schema, options)? {
         return Ok(None);
     }
@@ -339,7 +339,10 @@ pub(super) fn trigger_reason<'s>(
 /// the rows without a check option of its own. PostgreSQL checks only the
 /// outer view's condition then, and the replica reads the row back through
 /// the outer view, which applies the inner condition as well.
-fn refuse_local_over_conditions(view: &View, schema: &ParserDB) -> Result<(), Error> {
+fn refuse_local_over_conditions<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+) -> Result<(), Error> {
     let mut written = view.updatable_base(schema)?.map(|base| base.relation);
     while let Some(WrittenRelation::View { view: inner, .. }) = written {
         if inner.check_option().is_some() {
@@ -363,7 +366,7 @@ fn refuse_local_over_conditions(view: &View, schema: &ParserDB) -> Result<(), Er
 }
 
 /// Whether the view's definition narrows the rows it reads.
-fn has_condition(view: &View) -> bool {
+fn has_condition<T: ViewLike>(view: &T) -> bool {
     let mut body = view.definition().body.as_ref();
     while let sqlparser::ast::SetExpr::Query(inner) = body {
         body = inner.body.as_ref();
@@ -372,11 +375,11 @@ fn has_condition(view: &View) -> bool {
 }
 
 /// The role a write through `view` runs as.
-pub(super) fn runner<'s>(
-    view: &'s View,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Runner<'s>, Error> {
+pub(super) fn runner<'s, DB: sql_traits::traits::DatabaseLike>(
+    view: &'s DB::View,
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Runner<'s, DB>, Error> {
     if view.is_security_invoker() {
         return Ok(Runner::Caller);
     }
@@ -391,11 +394,11 @@ pub(super) fn runner<'s>(
 
 /// What the acting role holds on the view's output columns, `None` without
 /// an acting role, which holds every privilege.
-fn caller_privileges(
-    view: &View,
+fn caller_privileges<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
     width: usize,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Held>, Error> {
     let Some(acting) = session_variable::acting_role(schema, options)? else { return Ok(None) };
     Ok(Some(view_privileges(view, acting, width, schema)?))
@@ -408,10 +411,10 @@ fn caller_privileges(
 /// # Errors
 ///
 /// Returns the lookup errors resolving a view runs into.
-pub(super) fn view_owners<'s>(
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<(Vec<&'s Role>, bool), Error> {
+pub(super) fn view_owners<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<(Vec<&'s Role<DB>>, bool), Error> {
     let mut roles = Vec::new();
     let mut superuser = false;
     for view in schema.views() {
@@ -428,11 +431,11 @@ pub(super) fn view_owners<'s>(
 }
 
 /// What `role` holds on the output columns of `view`, `width` of them.
-fn view_privileges(
-    view: &View,
-    role: &Role,
+fn view_privileges<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    role: &Role<DB>,
     width: usize,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Held, Error> {
     let held = view.privileges(role, schema)?;
     Ok(Held {
@@ -450,10 +453,10 @@ fn view_privileges(
 /// # Errors
 ///
 /// Returns the lookup errors resolving the views runs into.
-pub(super) fn undrawn_outputs(
-    view: &View,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(super) fn undrawn_outputs<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<(Option<usize>, String)>, Error> {
     let mut outer: Vec<Option<usize>> = (0..output_names(view, schema)?.len()).map(Some).collect();
     let mut level = view;
@@ -493,15 +496,15 @@ pub(super) fn undrawn_outputs(
     }
 }
 
-impl Written<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
     /// The triggers of the command, the write's first and the refusals after
     /// it in the reverse of the order PostgreSQL makes them.
     fn triggers(
         &self,
-        runner: &Runner<'_>,
+        runner: &Runner<'_, DB>,
         caller: Option<&Held>,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let mut triggers = Vec::new();
@@ -517,10 +520,10 @@ impl Written<'_> {
     /// `computed_guard` does.
     fn refusals(
         &self,
-        runner: &Runner<'_>,
+        runner: &Runner<'_, DB>,
         caller: Option<&Held>,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         computed_guard: Option<&Expr>,
     ) -> Result<Vec<Statement>, Error> {
         let mut triggers: Vec<Statement> =
@@ -599,8 +602,8 @@ impl Written<'_> {
     /// draws.
     fn sequence_refusal(
         &self,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Statement>, Error> {
         if self.event != Event::Insert {
             return Ok(None);
@@ -653,7 +656,7 @@ impl Written<'_> {
     /// Refuses a condition reading a column the view does not pass through
     /// or another relation, since the row holds no value of either, and
     /// returns the lookup errors resolving the views runs into.
-    fn row_condition(&self, schema: &ParserDB) -> Result<Option<Expr>, Error> {
+    fn row_condition(&self, schema: &DB) -> Result<Option<Expr>, Error> {
         let mut names: Vec<Option<String>> =
             self.outputs.iter().map(|output| Some(output.name.clone())).collect();
         let mut level = self.view;
@@ -693,10 +696,10 @@ impl Written<'_> {
     fn over_row(
         &self,
         condition: &Expr,
-        relation: &WrittenRelation<'_, ParserDB>,
+        relation: &WrittenRelation<'_, DB>,
         names: &[Option<String>],
-        level: &View,
-        schema: &ParserDB,
+        level: &DB::View,
+        schema: &DB,
     ) -> Result<Expr, Error> {
         if let Some(read) = crate::impls::scoped_relations::relation_occurrences(condition).first()
         {
@@ -727,7 +730,7 @@ impl Written<'_> {
                 }
             }
             WrittenRelation::View { view: inner, columns, condition_columns } => {
-                let inner_names = output_names(inner, schema)?;
+                let inner_names = output_names(*inner, schema)?;
                 for (index, inner_position) in condition_columns {
                     let name = columns
                         .iter()
@@ -790,7 +793,7 @@ const fn verb(event: Event) -> &'static str {
 
 /// The refusal of a check option of `level`, reached through `view`, whose
 /// condition reads `column`, which `view` does not pass through.
-fn hidden_condition_column(level: &View, view: &View, column: &str) -> Error {
+fn hidden_condition_column<T: ViewLike>(level: &T, view: &T, column: &str) -> Error {
     Error::forward_refusal(format!(
         "the check option of view {} reads column {column}, which view {} does not pass \
          through, so the replica holding the view as a table cannot check a row written \
@@ -824,7 +827,7 @@ impl sqlparser::ast::VisitorMut for PreOrderReplacements {
 }
 
 /// The name of the generated trigger of `event` on `view` named `suffix`.
-fn trigger_name(view: &View, event: Event, suffix: &str) -> String {
+fn trigger_name<T: ViewLike>(view: &T, event: Event, suffix: &str) -> String {
     let event = match event {
         Event::Insert => "insert",
         Event::Update => "update",
@@ -845,9 +848,9 @@ fn trigger_name(view: &View, event: Event, suffix: &str) -> String {
 /// # Errors
 ///
 /// Returns the lookup errors resolving the view runs into.
-pub(crate) fn superseded(
+pub(crate) fn superseded<DB: sql_traits::traits::DatabaseLike>(
     trigger: &sqlparser::ast::CreateTrigger,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Vec<Statement>, Error> {
     if trigger.period != Some(TriggerPeriod::InsteadOf) {
         return Ok(Vec::new());
@@ -877,7 +880,7 @@ pub(crate) fn superseded(
     Ok(drops)
 }
 
-impl Written<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
     /// The trigger refusing with `message` a write reaching an output column
     /// `refused` picks, or every write when `whole`, `guard` holding.
     ///
@@ -940,14 +943,14 @@ impl Written<'_> {
     /// guards hold the caller to its privileges or every privilege holds.
     fn running_privileges(
         &self,
-        runner: &Runner<'_>,
-        schema: &ParserDB,
+        runner: &Runner<'_, DB>,
+        schema: &DB,
     ) -> Result<Option<Held>, Error> {
         let Runner::Owner(owner) = runner else { return Ok(None) };
         let held = match &self.base {
             WrittenRelation::Table { table, columns, .. }
             | WrittenRelation::ForeignTable { table, columns, .. } => {
-                let grants = RoleTable::of(table, Some(owner), schema)?;
+                let grants = RoleTable::of(*table, Some(*owner), schema)?;
                 let column = |position: usize| {
                     columns.get(position).copied().flatten().map(ColumnLike::column_name)
                 };
@@ -962,8 +965,8 @@ impl Written<'_> {
                 }
             }
             WrittenRelation::View { view: inner, columns, .. } => {
-                let width = output_names(inner, schema)?.len();
-                let inner_held = view_privileges(inner, owner, width, schema)?;
+                let width = output_names(*inner, schema)?.len();
+                let inner_held = view_privileges(*inner, *owner, width, schema)?;
                 let reaches = |held: &[bool], position: usize| {
                     columns
                         .get(position)
@@ -990,9 +993,9 @@ impl Written<'_> {
     /// runs as, then the check option's read back.
     fn body(
         &self,
-        runner: &Runner<'_>,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        runner: &Runner<'_, DB>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Option<Vec<Statement>>, Error> {
         let key = self.key(schema)?;
@@ -1032,9 +1035,9 @@ impl Written<'_> {
         &self,
         write: &str,
         key: Option<&[(usize, Ident)]>,
-        runner: &Runner<'_>,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        runner: &Runner<'_, DB>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let returned = if self.event == Event::Delete { "OLD" } else { "NEW" };
@@ -1055,7 +1058,6 @@ impl Written<'_> {
             skip_clears: None,
         };
         let function = format!("{view_name} view write");
-        let superuser = definer::key_action_superuser();
         let owner = match runner {
             Runner::Caller => {
                 return PlPgSqlTranslator::translate_body(
@@ -1068,8 +1070,8 @@ impl Written<'_> {
                     emit,
                 );
             }
-            Runner::Owner(owner) => *owner,
-            Runner::Superuser => &superuser,
+            Runner::Owner(owner) => definer::ActionOwner::Declared(*owner),
+            Runner::Superuser => definer::ActionOwner::Undeclared,
         };
         let running_as = options.with_running_as(owner);
         let mut translated = PlPgSqlTranslator::translate_body(
@@ -1081,19 +1083,26 @@ impl Written<'_> {
             &running_as.with_trigger_events(&events),
             &mut *emit,
         )?;
-        let bound = self.bound_table(owner, schema)?;
-        if let Some(table) = bound {
-            let write = super::rls::OwnerWrite {
-                table,
-                owner,
-                event: self.event,
-                existing: key.and_then(|key| self.keyed(key, "OLD", |(_, column)| column.clone())),
-                written: key.and_then(|key| self.keyed(key, "NEW", |(_, column)| column.clone())),
-            };
-            let (before, after) = write.guards(schema, options, emit)?;
-            translated = before.into_iter().chain(translated).chain(after).collect();
-        }
-        let refusal = |table: &sqlparser::ast::CreateTable| {
+        let bound = if let Some(role) = owner.declared() {
+            let bound = self.bound_table(role, schema)?;
+            if let Some(table) = bound {
+                let write = super::rls::OwnerWrite {
+                    table,
+                    owner: role,
+                    event: self.event,
+                    existing: key
+                        .and_then(|key| self.keyed(key, "OLD", |(_, column)| column.clone())),
+                    written: key
+                        .and_then(|key| self.keyed(key, "NEW", |(_, column)| column.clone())),
+                };
+                let (before, after) = write.guards(schema, options, emit)?;
+                translated = before.into_iter().chain(translated).chain(after).collect();
+            }
+            bound
+        } else {
+            None
+        };
+        let refusal = |table: &DB::Table| {
             (!bound.is_some_and(|bound| core::ptr::eq(bound, table))).then(|| {
                 format!(
                     "view '{view_name}' reaches table '{}' as its owner '{}', whom that table's \
@@ -1111,13 +1120,9 @@ impl Written<'_> {
 
     /// The table the write lands on when its row-level security policies bind
     /// `owner`, the view's owner, whose policies the trigger applies itself.
-    fn bound_table(
-        &self,
-        owner: &Role,
-        schema: &ParserDB,
-    ) -> Result<Option<&sqlparser::ast::CreateTable>, Error> {
+    fn bound_table(&self, owner: &Role<DB>, schema: &DB) -> Result<Option<&DB::Table>, Error> {
         let WrittenRelation::Table { table, .. } = &self.base else { return Ok(None) };
-        Ok((table.has_row_level_security(schema)? && !definer::exempts(table, owner, schema))
+        Ok((table.has_row_level_security(schema)? && !definer::exempts(*table, owner, schema))
             .then_some(*table))
     }
 
@@ -1197,7 +1202,7 @@ impl Written<'_> {
     /// The insert PostgreSQL makes on the relation, of every column the view
     /// passes through that the writing role may insert into, a column the
     /// insert leaves `NULL` taking the relation's default, `None` for none.
-    fn insert(&self, held: &Held, schema: &ParserDB) -> Option<String> {
+    fn insert(&self, held: &Held, schema: &DB) -> Option<String> {
         let mut columns = Vec::new();
         let mut values = Vec::new();
         for (position, output) in self.outputs.iter().enumerate() {
@@ -1225,7 +1230,7 @@ impl Written<'_> {
     /// The default of the table column the output column at `position`
     /// writes, `None` for a view, a serial, whose rowid alias draws its value,
     /// and a column without one.
-    fn default(&self, position: usize, schema: &ParserDB) -> Option<&Expr> {
+    fn default(&self, position: usize, schema: &DB) -> Option<&Expr> {
         let (WrittenRelation::Table { columns, .. }
         | WrittenRelation::ForeignTable { columns, .. }) = &self.base
         else {
@@ -1241,7 +1246,7 @@ impl Written<'_> {
     /// The output column at each position passing a column of the written
     /// relation's key through, with that column: its primary key, or every
     /// column of a table without one. `None` when the view leaves one out.
-    fn key(&self, schema: &ParserDB) -> Result<Option<Vec<(usize, Ident)>>, Error> {
+    fn key(&self, schema: &DB) -> Result<Option<Vec<(usize, Ident)>>, Error> {
         let Some(key) = relation_key(&self.base, schema)? else { return Ok(None) };
         let mut found = Vec::with_capacity(key.len());
         for column in key {
@@ -1321,9 +1326,9 @@ impl Written<'_> {
 /// names its columns: a table's primary key, or every column of a table
 /// without one, and for a view the output columns passing its own relation's
 /// key through. `None` when a view leaves a key column out.
-fn relation_key(
-    base: &WrittenRelation<'_, ParserDB>,
-    schema: &ParserDB,
+fn relation_key<DB: sql_traits::traits::DatabaseLike>(
+    base: &WrittenRelation<'_, DB>,
+    schema: &DB,
 ) -> Result<Option<Vec<Ident>>, Error> {
     match base {
         WrittenRelation::Table { table, .. } | WrittenRelation::ForeignTable { table, .. } => {
@@ -1341,7 +1346,7 @@ fn relation_key(
             };
             let Some(key) = relation_key(&inner_base, schema)? else { return Ok(None) };
             let (_, columns) = written_relation(&inner_base, schema)?;
-            let names = output_names(inner, schema)?;
+            let names = output_names(*inner, schema)?;
             let mut passed = Vec::with_capacity(key.len());
             for column in key {
                 let Some(position) = columns.iter().position(|written| {
@@ -1357,7 +1362,7 @@ fn relation_key(
     }
 }
 
-fn declared_ident(column: &<ParserDB as DatabaseLike>::Column) -> Ident {
+fn declared_ident<T: ColumnLike>(column: &T) -> Ident {
     crate::impls::object_name::declared_column_ident(column)
 }
 
@@ -1398,7 +1403,7 @@ fn and(left: Option<Expr>, right: Option<Expr>) -> Option<Expr> {
 
 /// The refusal PostgreSQL reports when the view's owner lacks a privilege on
 /// the relation `base` the view writes.
-fn relation_denied(base: &WrittenRelation<'_, ParserDB>) -> String {
+fn relation_denied<DB: sql_traits::traits::DatabaseLike>(base: &WrittenRelation<'_, DB>) -> String {
     match base {
         WrittenRelation::Table { table, .. } | WrittenRelation::ForeignTable { table, .. } => {
             pg2sqlite_runtime::write_guard::permission_denied(table.table_name())

@@ -18,10 +18,7 @@
 
 use alloc::borrow::Cow;
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{CheckConstraintLike, ColumnLike, TableLike},
-};
+use sql_traits::traits::{CheckConstraintLike, ColumnLike, TableLike};
 use sqlparser::ast::{
     BinaryOperator, ColumnDef, ColumnOption, CreateTable, Expr, Ident, NullsDistinctOption,
     ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod, UniqueConstraint,
@@ -59,9 +56,9 @@ impl Withheld {
     /// # Errors
     ///
     /// Propagates a lookup failure.
-    pub(crate) fn of(
-        table: &CreateTable,
-        schema: &ParserDB,
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+        table: &DB::Table,
+        schema: &DB,
         grants: &RoleTable,
     ) -> Result<Self, Error> {
         let key: Vec<Ident> =
@@ -83,10 +80,10 @@ impl Withheld {
     ///
     /// Refuses an acting role the deployment or the schema does not declare,
     /// and propagates a lookup failure.
-    pub(crate) fn of_named(
+    pub(crate) fn of_named<DB: sql_traits::traits::DatabaseLike>(
         name: &ObjectName,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
         match resolve_translation_table(schema, name)? {
             Some(table) => Self::of_table(table, schema, options),
@@ -100,10 +97,10 @@ impl Withheld {
     /// # Errors
     ///
     /// Fails as [`Self::of_named`] does.
-    fn of_table(
-        table: &CreateTable,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+    fn of_table<DB: sql_traits::traits::DatabaseLike>(
+        table: &DB::Table,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
         if session_variable::acting_role(schema, options)?.is_none()
             || !has_backing_table(table, schema, options)?
@@ -124,11 +121,11 @@ impl Withheld {
     /// # Errors
     ///
     /// Fails as [`Self::of_named`] does.
-    pub(crate) fn referenced_by<'name>(
+    pub(crate) fn referenced_by<'name, DB: sql_traits::traits::DatabaseLike>(
         target: &ObjectName,
         columns: impl Iterator<Item = (&'name str, bool)>,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Vec<Ident>, Error> {
         // A key naming no columns references the primary key, which is never
         // withheld.
@@ -240,12 +237,12 @@ impl Withheld {
     ///
     /// Refuses a check that does not translate, unless the options drop
     /// unsupported checks, and propagates a lookup failure.
-    pub(crate) fn guards(
+    pub(crate) fn guards<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        table: &CreateTable,
+        table: &DB::Table,
         backing: &str,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         if self.is_empty() {

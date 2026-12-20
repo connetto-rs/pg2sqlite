@@ -8,7 +8,7 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{ParserDB, RowField},
+    structs::RowField,
     utils::{
         quote_identifier,
         walk::{WalkMut, walk, walk_mut},
@@ -41,21 +41,21 @@ const JSON_EACH_COLUMNS: [&str; 10] =
     ["key", "value", "type", "atom", "id", "parent", "fullkey", "path", "json", "root"];
 
 /// The rows a select walks through `json_each` over a paired set of rows.
-pub(crate) struct PresentedRows<'o> {
+pub(crate) struct PresentedRows<'o, DB: sql_traits::traits::DatabaseLike> {
     /// The name the row source answers to, its alias or `json_each`.
     relation: Ident,
     rows: ReversedRowSet<'o>,
-    schema: &'o ParserDB,
+    schema: &'o DB,
     options: &'o Pg2SqliteOptions,
 }
 
 /// The rows `select` walks when its one row source is `json_each` over a
 /// paired function, `None` when it is not.
-pub(crate) fn presented_rows<'o>(
+pub(crate) fn presented_rows<'o, DB: sql_traits::traits::DatabaseLike>(
     select: &Select,
-    schema: &'o ParserDB,
+    schema: &'o DB,
     options: &'o Pg2SqliteOptions,
-) -> Option<Result<PresentedRows<'o>, Error>> {
+) -> Option<Result<PresentedRows<'o, DB>, Error>> {
     let [
         TableWithJoins {
             relation: TableFactor::Table { name, args: Some(args), alias, .. },
@@ -135,9 +135,9 @@ fn positional(args: &FunctionArguments) -> Option<[&Expr; 2]> {
 /// # Errors
 ///
 /// Refuses what [`PresentedRows::rewrite`] refuses.
-pub(crate) fn presented_order_by(
+pub(crate) fn presented_order_by<DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<OrderBy>, Error> {
     let (Some(order_by), SetExpr::Select(select)) = (&query.order_by, query.body.as_ref()) else {
@@ -155,7 +155,7 @@ pub(crate) fn presented_order_by(
     Ok(Some(order_by))
 }
 
-impl PresentedRows<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> PresentedRows<'_, DB> {
     /// The `FROM` PostgreSQL reads the rows from.
     pub(crate) fn into_relation(self) -> Vec<TableWithJoins> {
         let columns = self
@@ -281,11 +281,11 @@ fn field_ident(field: &RowField) -> Ident {
 }
 
 /// Finds the first text read of a declared field.
-struct FirstRead<'r, 'o> {
-    rows: &'r PresentedRows<'o>,
+struct FirstRead<'r, 'o, DB: sql_traits::traits::DatabaseLike> {
+    rows: &'r PresentedRows<'o, DB>,
 }
 
-impl<'r> Visitor for FirstRead<'r, '_> {
+impl<'r, DB: sql_traits::traits::DatabaseLike> Visitor for FirstRead<'r, '_, DB> {
     type Break = (Expr, &'r RowField);
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
@@ -298,12 +298,12 @@ impl<'r> Visitor for FirstRead<'r, '_> {
 
 /// Rewrites declared field reads outside nested queries and refuses every
 /// other read of the rows.
-struct Reads<'r, 'o> {
-    rows: &'r PresentedRows<'o>,
+struct Reads<'r, 'o, DB: sql_traits::traits::DatabaseLike> {
+    rows: &'r PresentedRows<'o, DB>,
     depth: usize,
 }
 
-impl VisitorMut for Reads<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for Reads<'_, '_, DB> {
     type Break = Error;
 
     fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {

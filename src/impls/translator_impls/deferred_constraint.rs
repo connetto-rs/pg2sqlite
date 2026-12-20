@@ -275,10 +275,10 @@ pub(crate) fn drain() -> Statement {
 /// Returns [`Error::TranslationRefusal`] when the trigger's clauses or body
 /// are refused, or when the body reads `NEW` or `OLD` other than one column at
 /// a time.
-pub(crate) fn translate(
+pub(crate) fn translate<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
-    schema: &sql_traits::structs::ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     check_clauses(trigger)?;
@@ -374,11 +374,11 @@ pub(crate) fn queued(
 
 /// The trigger as PostgreSQL would fire it immediately on `event` alone,
 /// translated as such.
-fn immediate(
+fn immediate<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
     event: &TriggerEvent,
-    schema: &sql_traits::structs::ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<CreateTrigger, Error> {
     let mut single = trigger.clone();

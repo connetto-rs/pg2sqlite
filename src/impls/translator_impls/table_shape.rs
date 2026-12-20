@@ -3,8 +3,8 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{IdentifierCase, ParserDB, View},
-    traits::{DatabaseLike, ForeignKeyLike, TableLike, ViewLike},
+    structs::IdentifierCase,
+    traits::{ForeignKeyLike, TableLike, ViewLike},
     utils::walk::walk_relations,
 };
 use sqlparser::ast::{
@@ -20,10 +20,7 @@ use super::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::{
-        ast_builder,
-        object_name::{resolve_declared_table, sqlite_unqualified_object_name},
-    },
+    impls::{ast_builder, object_name::sqlite_unqualified_object_name},
     options::TranslationContext,
     warnings::{TranslationWarning, WarningSink},
 };
@@ -36,17 +33,13 @@ pub(crate) enum ReplicaSide {
 
 /// Translates a statement against a schema, answering what it emits and the
 /// warnings it raises.
-pub(crate) type Translate<'t> = dyn FnMut(
-        &Statement,
-        &ParserDB,
-        ReplicaSide,
-    ) -> Result<(Vec<Statement>, Vec<TranslationWarning>), Error>
+pub(crate) type Translate<'t, DB> = dyn FnMut(&Statement, &DB, ReplicaSide) -> Result<(Vec<Statement>, Vec<TranslationWarning>), Error>
     + 't;
 
 /// One table whose translation differs between the two schemas.
-struct Change<'s> {
+struct Change<'s, DB: sql_traits::traits::DatabaseLike> {
     /// The table as the new schema declares it.
-    table: &'s CreateTable,
+    table: &'s DB::Table,
     /// The generated objects the replica holds that the new translation
     /// does not.
     dropped: Vec<Statement>,
@@ -152,7 +145,10 @@ impl Touched {
     }
 
     /// The captured tables and the tables referencing them.
-    fn reached<'s>(&self, before: &'s ParserDB) -> Result<Vec<&'s CreateTable>, Error> {
+    fn reached<'s, DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        before: &'s DB,
+    ) -> Result<Vec<&'s DB::Table>, Error> {
         let mut reached = Vec::new();
         for table in before.tables() {
             if self.captured.contains(&fold(&crate::impls::object_name::stored_table_name(table)))
@@ -179,15 +175,21 @@ impl Touched {
 /// # Errors
 ///
 /// Returns a refused translation.
-fn change<'s>(
-    table: &CreateTable,
-    (before, after): (&ParserDB, &'s ParserDB),
+fn change<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    (before, after): (&DB, &'s DB),
     boundary: &[Statement],
-    translate: &mut Translate<'_>,
+    translate: &mut Translate<'_, DB>,
     emit: WarningSink<'_>,
-) -> Result<Option<Change<'s>>, Error> {
+) -> Result<Option<Change<'s, DB>>, Error> {
     let source = Statement::CreateTable(drop_column_rebuild::as_declared(table, before)?);
-    let Some(declared) = resolve_declared_table(after, table)? else { return Ok(None) };
+    let Some(declared) = crate::impls::object_name::resolve_stored_table(
+        after,
+        &crate::impls::object_name::stored_table_name(table),
+    )?
+    else {
+        return Ok(None);
+    };
     let (was, held_warnings) = translate(&source, before, ReplicaSide::Held)?;
     let (now, warnings) = translate(&source, after, ReplicaSide::Target)?;
     let ((_, held), (_, generated)) = (split(was), split(now));
@@ -249,12 +251,12 @@ fn change<'s>(
 ///
 /// Returns a refused translation, and the refusal for a change the replica
 /// cannot carry out.
-pub(crate) fn reshaped(
-    (before, after): (&ParserDB, &ParserDB),
+pub(crate) fn reshaped<DB: sql_traits::traits::DatabaseLike>(
+    (before, after): (&DB, &DB),
     touched: &Touched,
     boundary: &[Statement],
-    options: &TranslationContext<'_>,
-    translate: &mut Translate<'_>,
+    options: &TranslationContext<'_, DB>,
+    translate: &mut Translate<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<(Vec<Statement>, Vec<ObjectName>), Error> {
     let (view_drops, view_creations) =
@@ -297,11 +299,11 @@ pub(crate) fn reshaped(
 /// # Errors
 ///
 /// Returns a refused translation.
-fn reshaped_views(
-    (before, after): (&ParserDB, &ParserDB),
+fn reshaped_views<DB: sql_traits::traits::DatabaseLike>(
+    (before, after): (&DB, &DB),
     boundary: &[Statement],
-    options: &TranslationContext<'_>,
-    translate: &mut Translate<'_>,
+    options: &TranslationContext<'_, DB>,
+    translate: &mut Translate<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<(Vec<Statement>, Vec<Statement>), Error> {
     let gone: Vec<String> = boundary.iter().flat_map(dropped_names).collect();
@@ -385,7 +387,7 @@ fn reshaped_views(
 }
 
 /// The `CREATE VIEW` declaring `view` as its schema holds it.
-pub(crate) fn creation(view: &View) -> Statement {
+pub(crate) fn creation<T: ViewLike>(view: &T) -> Statement {
     let spelled = |name: &str, quoted: bool| {
         if quoted { Ident::with_quote('"', name) } else { Ident::new(name) }
     };

@@ -12,15 +12,14 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
     traits::{FunctionLike, RoleLike},
     utils::walk::{Walk, walk_expressions, walk_expressions_mut, walk_relations},
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, CastKind, CreateFunction, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArguments, FunctionSecurity, GroupByExpr, ObjectName, Query, SelectItem, SetExpr,
-        Statement, UnaryOperator, Value,
+        BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+        FunctionSecurity, GroupByExpr, ObjectName, Query, SelectItem, SetExpr, Statement,
+        UnaryOperator, Value,
     },
     tokenizer::Span,
 };
@@ -52,11 +51,11 @@ use crate::{
 const RESULT: &str = "RESULT";
 
 /// The PL/pgSQL function the schema declares under the name `call` calls.
-fn plpgsql_helper<'s>(
+fn plpgsql_helper<'s, DB: sql_traits::traits::DatabaseLike>(
     call: &Function,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Option<&'s CreateFunction>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<&'s DB::Function>, Error> {
     Ok(declared_helper(&call.name, schema, options)?
         .filter(|helper| helper.stored_language().as_deref() == Some("plpgsql")))
 }
@@ -80,11 +79,11 @@ impl PlPgSqlTranslator {
     /// Refuses a query calling a helper other than as its one column, a
     /// helper whose body does not inline, and what [`Self::per_row`]
     /// refuses.
-    pub(super) fn perform_helper(
+    pub(super) fn perform_helper<DB: sql_traits::traits::DatabaseLike>(
         statement: &Statement,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Option<Vec<Statement>>, Error> {
         let Statement::Query(query) = statement else { return Ok(None) };
@@ -125,13 +124,13 @@ impl PlPgSqlTranslator {
     /// The statements of `PERFORM <call> FROM ...`, `query`, which runs
     /// `helper`'s body over each row the query reads, its arguments read from
     /// the row.
-    fn perform_per_row(
+    fn perform_per_row<DB: sql_traits::traits::DatabaseLike>(
         query: &Query,
         call: &Function,
-        helper: &CreateFunction,
+        helper: &DB::Function,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let mut arguments = Vec::new();
@@ -188,11 +187,11 @@ impl PlPgSqlTranslator {
     ///
     /// Refuses a call PostgreSQL may skip, one returning no value, and a
     /// helper whose body does not inline.
-    pub(super) fn inline_helper_calls(
+    pub(super) fn inline_helper_calls<DB: sql_traits::traits::DatabaseLike>(
         expr: &mut Expr,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let mut statements = Vec::new();
@@ -208,11 +207,11 @@ impl PlPgSqlTranslator {
     /// Refuses a helper called by a query reading rows, which PostgreSQL
     /// calls once per row, and whatever [`Self::inline_helper_calls`]
     /// refuses.
-    pub(super) fn inline_selected_calls(
+    pub(super) fn inline_selected_calls<DB: sql_traits::traits::DatabaseLike>(
         query: &mut Query,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let Some(called) = first_helper_call(&*query, schema, options)? else {
@@ -254,13 +253,13 @@ impl PlPgSqlTranslator {
     /// Replaces each helper call in `expr` by its returned value, pushing the
     /// statements of its body to `statements`. `evaluated` tells whether
     /// PostgreSQL evaluates `expr` whenever it tests the condition.
-    fn inline_calls_in(
+    fn inline_calls_in<DB: sql_traits::traits::DatabaseLike>(
         expr: &mut Expr,
         evaluated: bool,
         statements: &mut Vec<Statement>,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<(), Error> {
         let mut inline = |expr: &mut Expr, evaluated: bool, scope: &mut BodyScope| {
@@ -322,7 +321,12 @@ impl PlPgSqlTranslator {
                 // A set-returning or `OUT`-parameter helper is refused before
                 // it is inlined.
                 if let Some(returned) = helper.return_type(schema) {
-                    value = Self::converted_to(value, returned, schema, options);
+                    value = Self::converted_to(
+                        value,
+                        sql_traits::traits::DataTypeLike::spelled(returned, schema).as_ref(),
+                        schema,
+                        options,
+                    );
                 }
                 *expr = Expr::Nested(Box::new(value));
                 Ok(())
@@ -362,12 +366,12 @@ impl PlPgSqlTranslator {
     /// Refuses a recursive call, a call PostgreSQL would refuse, a helper
     /// returning a set or declared `STRICT`, and a body that does not
     /// translate.
-    fn inline_call(
+    fn inline_call<DB: sql_traits::traits::DatabaseLike>(
         call: &Function,
-        helper: &CreateFunction,
+        helper: &DB::Function,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Inlined, Error> {
         let name = &call.name;
@@ -375,34 +379,7 @@ impl PlPgSqlTranslator {
         if scope.inlines(&identity) {
             return Err(refusal(name, "calls itself, directly or through other functions"));
         }
-        if call.over.is_some()
-            || call.filter.is_some()
-            || call.null_treatment.is_some()
-            || call.keep.is_some()
-            || !call.within_group.is_empty()
-            || !matches!(call.parameters, FunctionArguments::None)
-        {
-            return Err(refusal(
-                name,
-                "carries a clause only an aggregate or a window function takes",
-            ));
-        }
-        if helper.returns_set() {
-            return Err(refusal(
-                name,
-                "returns a set, whose rows a trigger body has nowhere to keep",
-            ));
-        }
-        if !matches!(
-            helper.null_input_behavior(),
-            sqlparser::ast::FunctionCalledOnNull::CalledOnNullInput
-        ) {
-            return Err(refusal(
-                name,
-                "is STRICT, so PostgreSQL skips its body for a NULL argument, which the inlined \
-                 body does not test",
-            ));
-        }
+        refuse_uninlinable(call, helper)?;
         check_call_privileges(name, helper, schema, options)?;
         let owner = match helper.security_mode() {
             FunctionSecurity::Definer => Some(sql_helper::owner(name, helper, schema)?),
@@ -410,7 +387,9 @@ impl PlPgSqlTranslator {
         };
         let (body, returns_value) = callee_body(name, helper, schema)?;
         let body = super::unresolved::helper_raising_unresolved(body, helper, schema);
-        let body = match owner.or_else(|| options.running_as()) {
+        let body = match owner
+            .or_else(|| options.running_as().and_then(definer::ActionOwner::declared))
+        {
             Some(role) => {
                 super::unresolved::helper_raising_denied_calls(body, helper, role, schema, options)?
             }
@@ -420,7 +399,10 @@ impl PlPgSqlTranslator {
         let mut callee = scope.for_callee(identity.clone());
         Self::open_body(&body, &mut callee, options)?;
         if let Some(data_type) = helper.return_type(schema) {
-            callee.declare(RESULT, Some(data_type.clone()));
+            callee.declare(
+                RESULT,
+                Some(sql_traits::traits::DataTypeLike::spelled(data_type, schema).into_owned()),
+            );
         }
         let (parameters, prerequisites) =
             Self::bind_call_arguments(call, helper, scope, &mut callee, schema, options, emit)?;
@@ -477,11 +459,11 @@ impl PlPgSqlTranslator {
 
     /// Captures a generated return expression before the callee's bindings
     /// leave scope.
-    fn returned_binding(
+    fn returned_binding<DB: sql_traits::traits::DatabaseLike>(
         callee: &BodyScope,
         other_owner: bool,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<BoundValue, Error> {
         let returned = callee.bindings().find(|binding| binding.name == RESULT);
@@ -505,13 +487,13 @@ impl PlPgSqlTranslator {
     }
 
     /// Binds caller expressions to the helper's typed parameters.
-    fn bind_call_arguments(
+    fn bind_call_arguments<DB: sql_traits::traits::DatabaseLike>(
         call: &Function,
-        helper: &CreateFunction,
+        helper: &DB::Function,
         scope: &mut BodyScope,
         callee: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<(Vec<String>, Vec<Statement>), Error> {
         let name = &call.name;
@@ -532,7 +514,7 @@ impl PlPgSqlTranslator {
             let value = if Self::depends_on_generated(&written, scope, schema, options)? {
                 let (reference, capture) = Self::capture_value(
                     written,
-                    Some(data_type.clone()),
+                    Some(sql_traits::traits::DataTypeLike::spelled(data_type, schema).into_owned()),
                     scope,
                     schema,
                     options,
@@ -547,20 +529,27 @@ impl PlPgSqlTranslator {
                     &options.with_variables(&variables),
                     emit,
                 )?;
-                callee.hold_stored(translated, Some(data_type.clone()))
+                callee.hold_stored(
+                    translated,
+                    Some(sql_traits::traits::DataTypeLike::spelled(data_type, schema).into_owned()),
+                )
             } else {
                 resolved(
                     Expr::Cast {
                         kind: CastKind::Cast,
                         expr: Box::new(written),
-                        data_type: data_type.clone(),
+                        data_type: sql_traits::traits::DataTypeLike::spelled(data_type, schema)
+                            .into_owned(),
                         format: None,
                     },
                     scope,
                 )?
             };
             let parameter = fold(&parameter);
-            callee.declare(&parameter, Some(data_type.clone()));
+            callee.declare(
+                &parameter,
+                Some(sql_traits::traits::DataTypeLike::spelled(data_type, schema).into_owned()),
+            );
             callee.bind_persistent(Binding {
                 name: parameter.clone(),
                 value: BoundValue::Expr(value),
@@ -577,11 +566,11 @@ impl PlPgSqlTranslator {
     /// # Errors
     ///
     /// Refuses a returned value that does not translate.
-    pub(super) fn callee_return(
+    pub(super) fn callee_return<DB: sql_traits::traits::DatabaseLike>(
         value: Option<&sqlparser::ast::Query>,
         scope: &mut BodyScope,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let Some(value) = value else { return Ok(Vec::new()) };
@@ -610,10 +599,10 @@ impl PlPgSqlTranslator {
 /// `helper`'s body, called as `name`, with no statement after a `RETURN`,
 /// and whether it returns a value, a body returning one raising where it
 /// runs off its end as PostgreSQL does.
-fn callee_body(
+fn callee_body<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    helper: &CreateFunction,
-    schema: &ParserDB,
+    helper: &DB::Function,
+    schema: &DB,
 ) -> Result<(Block, bool), Error> {
     let Some(text) = helper.body() else {
         return Err(refusal(name, "has no body"));
@@ -624,7 +613,9 @@ fn callee_body(
     let returns_value = !matches!(
         helper.return_type(schema),
         Some(returned)
-            if returned.to_string().eq_ignore_ascii_case("void")
+            if sql_traits::traits::DataTypeLike::spelled(returned, schema)
+                .to_string()
+                .eq_ignore_ascii_case("void")
     );
     body.statements = without_early_returns(core::mem::take(&mut body.statements));
     if returns_value {
@@ -670,10 +661,10 @@ fn returned_value(callee: &BodyScope, as_other_owner: bool) -> BoundValue {
 }
 
 /// The name of the first PL/pgSQL helper `node` calls.
-fn first_helper_call<N: Walk>(
+fn first_helper_call<N: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &N,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<ObjectName>, Error> {
     let flow = walk_expressions(node, |expr| {
         let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
@@ -691,10 +682,10 @@ fn first_helper_call<N: Walk>(
 
 /// Refuses a PL/pgSQL helper `node` calls where PostgreSQL may skip the
 /// call or run it once per row.
-pub(super) fn refuse_skippable_calls<N: Walk>(
+pub(super) fn refuse_skippable_calls<N: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &N,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     match first_helper_call(node, schema, options)? {
         Some(name) => {
@@ -762,4 +753,32 @@ pub(super) fn substitute(expr: &mut Expr, values: &[(String, BoundValue)]) -> Re
         ControlFlow::Break(reason) => Err(Error::forward_refusal(reason)),
         ControlFlow::Continue(()) => Ok(()),
     }
+}
+/// Refuses `call` to `helper` when it carries a clause only an aggregate or
+/// a window function takes, or `helper` returns a set or is `STRICT`.
+fn refuse_uninlinable<F: FunctionLike>(call: &Function, helper: &F) -> Result<(), Error> {
+    let name = &call.name;
+    if call.over.is_some()
+        || call.filter.is_some()
+        || call.null_treatment.is_some()
+        || call.keep.is_some()
+        || !call.within_group.is_empty()
+        || !matches!(call.parameters, FunctionArguments::None)
+    {
+        return Err(refusal(name, "carries a clause only an aggregate or a window function takes"));
+    }
+    if helper.returns_set() {
+        return Err(refusal(name, "returns a set, whose rows a trigger body has nowhere to keep"));
+    }
+    if !matches!(
+        helper.null_input_behavior(),
+        sqlparser::ast::FunctionCalledOnNull::CalledOnNullInput
+    ) {
+        return Err(refusal(
+            name,
+            "is STRICT, so PostgreSQL skips its body for a NULL argument, which the inlined body \
+             does not test",
+        ));
+    }
+    Ok(())
 }

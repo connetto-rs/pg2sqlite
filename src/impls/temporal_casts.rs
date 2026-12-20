@@ -7,7 +7,6 @@
 //! fraction digits past milliseconds. A value of unknown kind has no stored
 //! form to slice, so the date functions read it.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{BinaryOperator, DataType, Expr};
 use sqlparser_expr_eval::{
     Type,
@@ -33,10 +32,10 @@ use crate::{
 
 /// The temporal kind of a non-literal cast operand, as PostgreSQL types it
 /// over the statement's scope.
-pub(crate) fn cast_source_kind(
+pub(crate) fn cast_source_kind<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<TemporalLiteralKind>, Error> {
     // Six digits keep every digit, so only zero to five round.
     let rounding = |precision: Option<TimePrecision>| {
@@ -83,14 +82,14 @@ pub(crate) fn is_interval_expr(expr: &Expr) -> bool {
 /// Refuses the pairs PostgreSQL refuses, a conversion into an instant or an
 /// offset whose request zone does not resolve, and an operand the conversion
 /// reads twice that cannot be replayed.
-pub(crate) fn translate_temporal_kind_cast(
+pub(crate) fn translate_temporal_kind_cast<DB: sql_traits::traits::DatabaseLike>(
     target: TemporalLiteralKind,
     source: TemporalLiteralKind,
     operand: &Expr,
     written: &Expr,
     operation: &str,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Expr>, Error> {
     use TemporalLiteralKind::{Date, Time, Timestamp};
     let zoned = || {
@@ -165,9 +164,9 @@ fn date_part(operand: &Expr) -> Expr {
 
 /// The wall-clock part of a `HH:MM:SS[.f]±HH:MM` text, with the six offset
 /// characters off the end.
-fn wall_time(
+fn wall_time<DB: sql_traits::traits::DatabaseLike>(
     operand: &Expr,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     if !is_replayable(operand, options) {
         return Err(reject_duplicated_operand("a TIMETZ to TIME cast", operand));
@@ -247,10 +246,10 @@ fn read_subsec(function: &str, operand: Expr) -> Expr {
 
 /// Reports that `operand` is read by SQLite's date functions on its way to
 /// `data_type`, in the object `options` translates.
-pub(crate) fn warn_text_read_by_date_functions(
+pub(crate) fn warn_text_read_by_date_functions<DB: sql_traits::traits::DatabaseLike>(
     operand: &Expr,
     data_type: &DataType,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) {
     emit(TranslationWarning::LossyDowngrade {

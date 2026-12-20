@@ -1,11 +1,11 @@
 //! Table names and the declarations rebuilt from the catalog.
 
 use sql_traits::{
-    structs::{ConstraintDeferral, ParserDB, SequenceParameters, TargetName},
+    structs::{ConstraintDeferral, SequenceParameters, TargetName},
     traits::{
-        CheckConstraintLike, ColumnCollation, ColumnLike, DatabaseLike, ForeignKeyLike,
-        IdentityGeneration, IndexLike, SequenceLike, TableIndexLike, TableLike, UniqueIndexLike,
-        UserDefinedTypeLike,
+        CheckConstraintLike, ColumnCollation, ColumnLike, DataTypeLike, DatabaseLike,
+        ForeignKeyLike, IdentityGeneration, IndexLike, SequenceLike, TableIndexLike, TableLike,
+        UniqueIndexLike, UserDefinedTypeLike,
     },
 };
 use sqlparser::ast::{
@@ -37,8 +37,8 @@ pub(crate) fn fold(name: &ObjectName) -> String {
     last_ident_value_or_display(name).to_ascii_lowercase()
 }
 
-type Table = <ParserDB as DatabaseLike>::Table;
-type Column = <ParserDB as DatabaseLike>::Column;
+type Table<DB> = <DB as DatabaseLike>::Table;
+type Column<DB> = <DB as DatabaseLike>::Column;
 
 /// The `CREATE TABLE` the catalog holds for `table`, with its serial columns
 /// declared serial.
@@ -53,7 +53,10 @@ type Column = <ParserDB as DatabaseLike>::Column;
 /// Returns the refusal of a table SQLite has no form for, inheriting,
 /// typed, partitioned, a partition or one with an exclusion constraint, and
 /// the lookup errors reading the table.
-pub(crate) fn as_declared(table: &Table, schema: &ParserDB) -> Result<CreateTable, Error> {
+pub(crate) fn as_declared<DB: sql_traits::traits::DatabaseLike>(
+    table: &Table<DB>,
+    schema: &DB,
+) -> Result<CreateTable, Error> {
     let name = stored_table_name(table);
     refuse_unbuildable(table, &name, schema)?;
     let mut declared = blank_create_table(name);
@@ -95,7 +98,11 @@ pub(crate) fn as_declared(table: &Table, schema: &ParserDB) -> Result<CreateTabl
 /// Refuses `table`, stored as `name`, when SQLite has no form for it, as
 /// inheriting, typed, partitioned, a partition or holding an exclusion
 /// constraint.
-fn refuse_unbuildable(table: &Table, name: &ObjectName, schema: &ParserDB) -> Result<(), Error> {
+fn refuse_unbuildable<DB: sql_traits::traits::DatabaseLike>(
+    table: &Table<DB>,
+    name: &ObjectName,
+    schema: &DB,
+) -> Result<(), Error> {
     let of_type = table.of_type(schema)?.map(|of_type| {
         let target = TargetName::new(of_type.name(), of_type.name_is_quoted());
         target_object_name(&match of_type.schema() {
@@ -125,9 +132,9 @@ fn refuse_unbuildable(table: &Table, name: &ObjectName, schema: &ParserDB) -> Re
 }
 
 /// The `PRIMARY KEY` or `UNIQUE` table constraint `index` declares.
-fn unique_constraint(
-    index: &<ParserDB as DatabaseLike>::UniqueIndex,
-    schema: &ParserDB,
+fn unique_constraint<DB: sql_traits::traits::DatabaseLike>(
+    index: &<DB as DatabaseLike>::UniqueIndex,
+    schema: &DB,
 ) -> Result<TableConstraint, Error> {
     let name = index.constraint_name(schema)?.map(|name| quoted_ident(&name));
     let columns = index
@@ -178,9 +185,9 @@ fn unique_constraint(
 
 /// The `FOREIGN KEY` table constraint `key` declares, its defaults left
 /// unwritten.
-fn foreign_key_constraint(
-    key: &<ParserDB as DatabaseLike>::ForeignKey,
-    schema: &ParserDB,
+fn foreign_key_constraint<DB: sql_traits::traits::DatabaseLike>(
+    key: &<DB as DatabaseLike>::ForeignKey,
+    schema: &DB,
 ) -> Result<TableConstraint, Error> {
     let action = |action| (action != ReferentialAction::NoAction).then_some(action);
     Ok(TableConstraint::ForeignKey(ForeignKeyConstraint {
@@ -219,12 +226,15 @@ fn characteristics(
 }
 
 /// The declaration of `column`, a serial one as `serial`.
-fn column_def(column: &Column, schema: &ParserDB) -> Result<ColumnDef, Error> {
+fn column_def<DB: sql_traits::traits::DatabaseLike>(
+    column: &Column<DB>,
+    schema: &DB,
+) -> Result<ColumnDef, Error> {
     let serial = column.is_serial(schema);
     let data_type = if serial {
         DataType::Custom(ObjectName::from(vec![Ident::new("serial")]), Vec::new())
     } else {
-        column.data_type(schema).clone()
+        column.data_type(schema).spelled(schema).into_owned()
     };
     let mut options = Vec::new();
     let mut push = |name: Option<Ident>, option| options.push(ColumnOptionDef { name, option });
@@ -280,10 +290,10 @@ fn column_def(column: &Column, schema: &ParserDB) -> Result<ColumnDef, Error> {
 ///
 /// The defaults follow the column type, since a `LIKE ... INCLUDING
 /// IDENTITY` copy keeps the maximum of its source in a `bigint` sequence.
-fn unlike_defaults(
+fn unlike_defaults<DB: sql_traits::traits::DatabaseLike>(
     parameters: SequenceParameters,
-    data_type: &DataType,
-    schema: &ParserDB,
+    data_type: &DB::DataType,
+    schema: &DB,
 ) -> Vec<SequenceOptions> {
     let number = |value: i64| number_literal(&value.to_string());
     let type_max = matches!(
@@ -314,7 +324,7 @@ fn unlike_defaults(
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sql_traits::traits::DatabaseLike;
+    use sql_traits::{structs::ParserDB, traits::DatabaseLike};
     use sqlparser::{ast::SqliteTableOption, dialect::PostgreSqlDialect};
 
     use super::*;
@@ -348,7 +358,7 @@ mod tests {
     }
 
     /// The stored table `name` of `schema`.
-    fn stored<'s>(schema: &'s ParserDB, name: &str) -> &'s Table {
+    fn stored<'s>(schema: &'s ParserDB, name: &str) -> &'s Table<ParserDB> {
         schema.tables().find(|table| table.table_name() == name).expect("stored table")
     }
 

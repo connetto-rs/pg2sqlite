@@ -6,10 +6,7 @@
 
 use alloc::collections::BTreeMap;
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, IndexLike, TableLike, TriggerLike, ViewLike},
-};
+use sql_traits::traits::{IndexLike, TableLike, TriggerLike, ViewLike};
 use sqlparser::ast::{AlterTableOperation, ObjectName, ObjectType, RenameTableNameKind, Statement};
 
 use super::{
@@ -65,8 +62,8 @@ impl Source<'_> {
 
 /// Refuses the first emitted definition that lands on a name the script already
 /// holds, `functions` naming the helper functions every connection registers.
-pub(crate) fn reject_name_collisions<'a>(
-    initial_schema: Option<&ParserDB>,
+pub(crate) fn reject_name_collisions<'a, DB: sql_traits::traits::DatabaseLike>(
+    initial_schema: Option<&DB>,
     functions: impl IntoIterator<Item = String>,
     emitted: impl IntoIterator<Item = (Source<'a>, &'a Statement)>,
 ) -> Result<(), Error> {
@@ -98,7 +95,7 @@ struct Databases<'a> {
 }
 
 impl<'a> Databases<'a> {
-    fn seed(&mut self, schema: &ParserDB) -> Result<(), Error> {
+    fn seed<DB: sql_traits::traits::DatabaseLike>(&mut self, schema: &DB) -> Result<(), Error> {
         for table in schema.tables() {
             let name = table.stored_table_name();
             self.namespace(table.is_temporary()).define_object_key(

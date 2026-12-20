@@ -1,7 +1,6 @@
 //! Implementation of the [`crate::traits::ReverseTranslator`] trait for the
 //! `Function` type.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, DateTimeField, Expr, ExtractSyntax, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, TimezoneInfo,
@@ -301,9 +300,9 @@ fn multi_argument(args: &FunctionArguments) -> bool {
 }
 
 /// The reversal of a call to a registered zone function.
-fn zone_conversion(
+fn zone_conversion<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> FunctionReversal {
     FunctionReversal::ToZoneConversion {
         to_local: options
@@ -313,10 +312,10 @@ fn zone_conversion(
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn reverse_function(
+pub fn reverse_function<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     args: &FunctionArguments,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> FunctionReversal {
     let func_name = name.0.last().and_then(|part| part.as_ident()).map_or_else(
         || name.to_string().to_ascii_lowercase(),
@@ -839,10 +838,10 @@ const SQLITE_ONLY: &[(&str, &str)] = &[
 /// are evidence PostgreSQL has the name: this crate's inventory says the two
 /// engines share it, its inventory says PostgreSQL has it while SQLite does
 /// not, or the caller declared it.
-fn classify_unreversed(
+fn classify_unreversed<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     args: &FunctionArguments,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> FunctionReversal {
     let class = classify(name);
     if class.shared_with_postgres
@@ -890,12 +889,12 @@ pub(crate) fn sqlite_only_reason(name: &str) -> Option<String> {
 ///
 /// `sqlite_name` names the call in the refusal, `pg_type` is the pgvector type
 /// the cast lands on; the two element widths differ in nothing else.
-fn reverse_element_cast(
+fn reverse_element_cast<DB: sql_traits::traits::DatabaseLike>(
     sqlite_name: &str,
     pg_type: &str,
     func: &Function,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     if let FunctionArguments::List(list) = &func.args
         && list.args.len() == 1
@@ -922,12 +921,12 @@ fn reverse_element_cast(
 /// two-argument `json_type`, which asks for the type at a path that PostgreSQL
 /// takes outside the call. `caller` names the SQLite function in the refusals,
 /// so a path this crate cannot convert says which call it came from.
-fn json_path_extraction(
+fn json_path_extraction<DB: sql_traits::traits::DatabaseLike>(
     value: &Expr,
     path: &Expr,
     caller: &str,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(literal), .. }) = path else {
         return Err(Error::reverse_refusal(format!(
@@ -966,25 +965,25 @@ fn reject_keep(func: &Function) -> Result<(), Error> {
 
 /// Build a reverse-translated function: translate `args`, params, window,
 /// filter and within_group, then wrap in `Expr::Function` with the given name.
-fn build_reverse_function(
+fn build_reverse_function<DB: sql_traits::traits::DatabaseLike>(
     name: ObjectName,
     func: &Function,
     args: &FunctionArguments,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     reject_keep(func)?;
     Ok(Expr::Function(Function {
         name,
         uses_odbc_syntax: func.uses_odbc_syntax,
         keep: func.keep.clone(),
-        parameters: translate_function_arguments::<Reverse>(
+        parameters: translate_function_arguments::<Reverse, DB>(
             &func.parameters,
             schema,
             options,
             &mut |_| {},
         )?,
-        args: translate_function_arguments::<Reverse>(args, schema, options, &mut |_| {})?,
+        args: translate_function_arguments::<Reverse, DB>(args, schema, options, &mut |_| {})?,
         filter: func
             .filter
             .as_ref()
@@ -998,7 +997,7 @@ fn build_reverse_function(
         within_group: func
             .within_group
             .iter()
-            .map(|e| translate_order_by_expr::<Reverse>(e, None, schema, options, &mut |_| {}))
+            .map(|e| translate_order_by_expr::<Reverse, DB>(e, None, schema, options, &mut |_| {}))
             .collect::<Result<Vec<_>, _>>()?,
     }))
 }
@@ -1042,10 +1041,10 @@ fn with_default_separator(mut reversed: Expr) -> Expr {
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn reverse_translate_function(
+pub fn reverse_translate_function<DB: sql_traits::traits::DatabaseLike>(
     func: &Function,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     if func.uses_odbc_syntax {
         return Err(Error::reverse_refusal(format!(
@@ -1554,7 +1553,11 @@ pub fn reverse_translate_function(
             // measured, both engines answer
             // 550E8400E29B41D4A716446655440000. The server refuses the bytea
             // cast outright with `cannot cast type uuid to bytea`.
-            let declared_kind = declared.as_ref().map(|declared| TypeKind::of(declared, schema));
+            let declared = declared
+                .as_ref()
+                .map(|declared| crate::impls::type_kind::written_type(declared, schema));
+            let declared_kind =
+                declared.as_ref().map(|declared| TypeKind::of(declared.as_ref(), schema));
             if declared_kind == Some(TypeKind::Uuid)
                 && matches!(
                     options.get_uuid_representation(),

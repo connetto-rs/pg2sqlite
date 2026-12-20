@@ -8,13 +8,13 @@ macro_rules! define_direction_wrappers {
         )+
     ) => {
         $(
-            pub(super) fn $fn_name(
+            pub(super) fn $fn_name<DB: sql_traits::traits::DatabaseLike>(
                 $arg_name: $arg_ty,
-                schema: &sql_traits::structs::ParserDB,
-                options: &<$direction as crate::impls::shared_helpers::TranslationDirection>::Options<'_>,
+                schema: &DB,
+                options: &<$direction as crate::impls::shared_helpers::TranslationDirection<DB>>::Options<'_>,
                 emit: crate::warnings::WarningSink<'_>,
             ) -> Result<$ret_ty, crate::errors::Error> {
-                crate::impls::shared_helpers::$shared_fn::<$direction>(
+                crate::impls::shared_helpers::$shared_fn::<$direction, DB>(
                     $arg_name, schema, options, emit,
                 )
             }

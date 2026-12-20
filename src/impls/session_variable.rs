@@ -13,7 +13,7 @@ use core::fmt;
 
 use sql_traits::{
     structs::{
-        Deployment, JsonField, ParserDB, RowField, SessionSetting, SetPacking, SettingContent,
+        Deployment, JsonField, RowField, SessionSetting, SetPacking, SettingContent,
         SettingPresence, SettingValue,
     },
     traits::DatabaseLike,
@@ -38,7 +38,7 @@ use crate::{
         query_builder::{
             from_relation, make_query, make_simple_select, single_expr_query, table_function_factor,
         },
-        type_kind::TypeKind,
+        type_kind::{TypeKind, written_type},
     },
     options::Pg2SqliteOptions,
     traits::SessionVariableMapping,
@@ -158,7 +158,10 @@ fn acting_role_in_deployment(
 
 /// Refuses a deployment naming a role `schema` does not declare, the login
 /// role first.
-fn resolve_roles(deployment: &Deployment, schema: &ParserDB) -> Result<(), Error> {
+fn resolve_roles<DB: sql_traits::traits::DatabaseLike>(
+    deployment: &Deployment,
+    schema: &DB,
+) -> Result<(), Error> {
     match core::iter::once(deployment.login_role())
         .chain(deployment.acting_roles())
         .find(|role| schema.role(role).is_none())
@@ -169,19 +172,19 @@ fn resolve_roles(deployment: &Deployment, schema: &ParserDB) -> Result<(), Error
 }
 
 /// The acting role this translation runs as, declared in `schema`.
-pub(crate) fn acting_role<'s>(
-    schema: &'s ParserDB,
+pub(crate) fn acting_role<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
     options: &Pg2SqliteOptions,
-) -> Result<Option<&'s <ParserDB as DatabaseLike>::Role>, Error> {
+) -> Result<Option<&'s <DB as DatabaseLike>::Role>, Error> {
     Ok(acting_role_and_deployment(schema, options)?.map(|(role, _)| role))
 }
 
 /// The acting role this translation runs as, declared in `schema`, and the
 /// deployment declaring it among its acting roles.
-pub(crate) fn acting_role_and_deployment<'s, 'o>(
-    schema: &'s ParserDB,
+pub(crate) fn acting_role_and_deployment<'s, 'o, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
     options: &'o Pg2SqliteOptions,
-) -> Result<Option<(&'s <ParserDB as DatabaseLike>::Role, &'o Deployment)>, Error> {
+) -> Result<Option<(&'s <DB as DatabaseLike>::Role, &'o Deployment)>, Error> {
     let Some((role, deployment)) = acting_role_in_deployment(options)? else { return Ok(None) };
     resolve_roles(deployment, schema)?;
     Ok(schema.role(role).map(|role| (role, deployment)))
@@ -236,7 +239,11 @@ pub(crate) fn check_read(
 
 /// `name` as the text PostgreSQL answers for a role, once `schema` is checked
 /// to declare the deployment's roles.
-fn role_literal(name: &str, deployment: &Deployment, schema: &ParserDB) -> Result<Expr, Error> {
+fn role_literal<DB: sql_traits::traits::DatabaseLike>(
+    name: &str,
+    deployment: &Deployment,
+    schema: &DB,
+) -> Result<Expr, Error> {
     resolve_roles(deployment, schema)?;
     Ok(string_literal(name))
 }
@@ -293,7 +300,11 @@ impl<'o> Setting<'o> {
     /// What the setting holds read as one value, `cast` being the type the
     /// statement casts it to, refusing a set read other than as its joined
     /// text.
-    fn one_value(self, cast: Option<&DataType>, schema: &ParserDB) -> Result<OneValue<'o>, Error> {
+    fn one_value<DB: sql_traits::traits::DatabaseLike>(
+        self,
+        cast: Option<&DataType>,
+        schema: &DB,
+    ) -> Result<OneValue<'o>, Error> {
         match self.declared.content() {
             SettingContent::Value(value) => {
                 one_value_type(&self.pattern(), value, cast, schema).map(OneValue::Typed)
@@ -325,18 +336,24 @@ static JOINED_TEXT: DataType = DataType::Text;
 /// statement casts it to: the declared type of one value, or text for a set
 /// joined by a delimiter, which the setting holds as that joined text. A set
 /// read as another type, and a set packed as JSON, is refused.
-fn one_value_type<'v>(
+fn one_value_type<'v, DB: sql_traits::traits::DatabaseLike>(
     pattern: &str,
     value: &'v SettingValue,
     cast: Option<&DataType>,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<&'v DataType, Error> {
     let packing = match value {
         SettingValue::Caller(declared)
         | SettingValue::Principal { identity: declared, .. }
         | SettingValue::Scalar(declared) => return Ok(declared),
         SettingValue::Set { packing: SetPacking::Delimited(_), .. }
-            if cast.is_none_or(|cast| same_postgres_type(cast, &JOINED_TEXT, schema)) =>
+            if cast.is_none_or(|cast| {
+                same_postgres_type(
+                    written_type(cast, schema).as_ref(),
+                    written_type(&JOINED_TEXT, schema).as_ref(),
+                    schema,
+                )
+            }) =>
         {
             return Ok(&JOINED_TEXT);
         }
@@ -481,16 +498,16 @@ fn path_display(path: &[String]) -> String {
 /// What reading the session as one value becomes. The role a definer body
 /// runs as is its owner, while the role a request selected stays the acting
 /// role there.
-pub(crate) fn translate_session_read(
+pub(crate) fn translate_session_read<DB: sql_traits::traits::DatabaseLike>(
     read: &SessionRead,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     let name = match read {
         SessionRead::ActingRole(spelling) => {
             let (role, deployment) = acting_role_in_deployment(options)?
                 .ok_or_else(|| Error::ActingRoleRequired { reading: (*spelling).to_string() })?;
-            let role = options.running_as().map_or(role, sql_traits::traits::RoleLike::name);
+            let role = options.running_as().map_or(role, |owner| owner.name());
             return role_literal(role, deployment, schema);
         }
         SessionRead::LoginRole => {
@@ -513,10 +530,10 @@ pub(crate) fn translate_session_read(
 
 /// What `expr` becomes when it reads the session as one value, or `None` when
 /// it reads nothing of the session.
-pub(crate) fn translate_expr_read(
+pub(crate) fn translate_expr_read<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Expr>, Error> {
     if let Some(read) = session_read(expr) {
         return translate_session_read(&read, schema, options).map(Some);
@@ -530,10 +547,10 @@ pub(crate) fn translate_expr_read(
 /// What a cast over a session reading becomes, or `None` when the inner
 /// expression reads nothing of the session or reads `NULLIF(<setting>, '')`
 /// of a type whose stored form of `''` [`stored_empty`] cannot tell apart.
-pub(crate) fn translate_cast(
+pub(crate) fn translate_cast<DB: sql_traits::traits::DatabaseLike>(
     inner: &Expr,
     data_type: &DataType,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     if let Some(read) = json_read(inner) {
@@ -542,7 +559,13 @@ pub(crate) fn translate_cast(
     let Some((name, empty_is_null)) = setting_text(inner) else { return Ok(None) };
     let setting = setting(&name, options)?;
     match setting.one_value(Some(data_type), schema)? {
-        OneValue::Typed(declared) if same_postgres_type(declared, data_type, schema) => {
+        OneValue::Typed(declared)
+            if same_postgres_type(
+                written_type(declared, schema).as_ref(),
+                written_type(data_type, schema).as_ref(),
+                schema,
+            ) =>
+        {
             if !empty_is_null {
                 return Ok(Some(setting.call()));
             }
@@ -744,10 +767,10 @@ fn json_operator(document: Expr, op: BinaryOperator, path: &str) -> Expr {
 ///
 /// The field is text inside the document, so its cast is kept as the rule
 /// turning that text into the stored form.
-pub(crate) fn translate_json_read(
+pub(crate) fn translate_json_read<DB: sql_traits::traits::DatabaseLike>(
     read: &JsonRead,
     cast: Option<&DataType>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(&read.name, options)?;
@@ -771,16 +794,22 @@ pub(crate) fn translate_json_read(
 
 /// The stored form of a text the statement reads as `declared`, `cast` being
 /// the type it casts the text to.
-fn typed_reading(
+fn typed_reading<DB: sql_traits::traits::DatabaseLike>(
     pattern: &str,
     declared: &DataType,
     cast: Option<&DataType>,
     text: Expr,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     match cast {
-        Some(written) if !same_postgres_type(declared, written, schema) => {
+        Some(written)
+            if !same_postgres_type(
+                written_type(declared, schema).as_ref(),
+                written_type(written, schema).as_ref(),
+                schema,
+            ) =>
+        {
             Err(Error::SessionVariableTypeDisagrees {
                 pattern: pattern.to_string(),
                 declared: declared.to_string(),
@@ -799,23 +828,26 @@ fn typed_reading(
 }
 
 /// Whether `data_type` is stored as the text that renders it.
-fn is_text_type(data_type: &DataType, schema: &ParserDB) -> bool {
-    matches!(TypeKind::of(data_type, schema), TypeKind::Text | TypeKind::VarChar { .. })
+fn is_text_type<DB: sql_traits::traits::DatabaseLike>(data_type: &DataType, schema: &DB) -> bool {
+    matches!(
+        TypeKind::of(written_type(data_type, schema).as_ref(), schema),
+        TypeKind::Text | TypeKind::VarChar { .. }
+    )
 }
 
 /// How the replica stores a value of `declared` from the canonical
 /// PostgreSQL rendering `text` holds, which is all the deployment promises.
-pub(crate) fn stored_value(
+pub(crate) fn stored_value<DB: sql_traits::traits::DatabaseLike>(
     pattern: &str,
     declared: &DataType,
     text: Expr,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     use crate::impls::translator_impls::uuid::{
         is_blob_uuid_representation, make_uuid_conversion_call,
     };
-    match TypeKind::of(declared, schema) {
+    match TypeKind::of(written_type(declared, schema).as_ref(), schema) {
         TypeKind::Uuid if is_blob_uuid_representation(options) => {
             Ok(make_uuid_conversion_call(text, options))
         }
@@ -840,10 +872,10 @@ pub(crate) fn stored_value(
 
 /// The stored form of `''` as `declared`, or `None` where the replica keeps
 /// none apart from the values.
-fn stored_empty(
+fn stored_empty<DB: sql_traits::traits::DatabaseLike>(
     pattern: &str,
     declared: &DataType,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     if !stores_empty_apart(declared, schema) {
@@ -854,9 +886,12 @@ fn stored_empty(
 
 /// Whether the replica stores `''` as `declared` apart from the values, an
 /// integer `''` being stored as `0` and a boolean `''` raising.
-pub(crate) fn stores_empty_apart(declared: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn stores_empty_apart<DB: sql_traits::traits::DatabaseLike>(
+    declared: &DataType,
+    schema: &DB,
+) -> bool {
     matches!(
-        TypeKind::of(declared, schema),
+        TypeKind::of(written_type(declared, schema).as_ref(), schema),
         TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Uuid
     )
 }
@@ -866,10 +901,10 @@ pub(crate) fn stores_empty_apart(declared: &DataType, schema: &ParserDB) -> bool
 /// rendering. One value takes the form the replica stores it in, and a set or
 /// a document stays the text.
 #[cfg(feature = "parity")]
-pub(crate) fn paired_answer(
+pub(crate) fn paired_answer<DB: sql_traits::traits::DatabaseLike>(
     mapping: &SessionVariableMapping,
     text: &str,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(&mapping.setting, options)?;
@@ -1143,11 +1178,11 @@ fn names_the_element(expr: &Expr, alias: Option<&TableAlias>) -> bool {
 ///
 /// Both engines expand a NULL document into no row, so an unset setting is
 /// an empty set and needs no guard.
-pub(crate) fn json_set_membership(
+pub(crate) fn json_set_membership<DB: sql_traits::traits::DatabaseLike>(
     translated_left: impl FnOnce() -> Result<Expr, Error>,
     query: &Query,
     negated: bool,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     let Some(SetSubquery { document, cast }) = set_subquery(query) else {
@@ -1176,11 +1211,11 @@ pub(crate) fn json_set_membership(
 /// `(x, ...) IN (SELECT <stored field>, ... FROM json_each(<array>))` for a
 /// membership test over a set of rows packed as a JSON array of objects, or
 /// `None` when `query` expands no setting into rows.
-fn json_rows_membership(
+fn json_rows_membership<DB: sql_traits::traits::DatabaseLike>(
     translated_left: impl FnOnce() -> Result<Expr, Error>,
     query: &Query,
     negated: bool,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     let Some(rows) = rows_subquery(query) else { return Ok(None) };
@@ -1204,10 +1239,10 @@ fn json_rows_membership(
 /// Refuses a call defining no column or a column without its type, since
 /// PostgreSQL returns a record's fields only through a column definition
 /// list, and the rows [`json_rows`] refuses.
-pub(crate) fn json_rows_relation(
+pub(crate) fn json_rows_relation<DB: sql_traits::traits::DatabaseLike>(
     arguments: &[FunctionArg],
     alias: Option<&TableAlias>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Option<Result<Query, Error>> {
     let (root, steps) = document_spine(sole_argument(arguments)?)?;
@@ -1246,12 +1281,12 @@ pub(crate) fn json_rows_relation(
 /// scalar as one row, so the replica raises PostgreSQL's message for both. A
 /// key an object lacks or holds `null` under reads as `NULL`, which matches
 /// no row on either engine.
-fn json_rows<'n>(
+fn json_rows<'n, DB: sql_traits::traits::DatabaseLike>(
     root: &DocumentRoot,
     steps: &[Step<'_>],
     definitions: &[(String, &DataType)],
     projected: impl IntoIterator<Item = (usize, Option<&'n Ident>)>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Query, Error> {
     let (value, array, pattern) = json_document(root, steps, options)?;
@@ -1269,7 +1304,11 @@ fn json_rows<'n>(
                     .join(", "),
             }
         })?;
-        if !same_postgres_type(&field.data_type, written, schema) {
+        if !same_postgres_type(
+            written_type(&field.data_type, schema).as_ref(),
+            written_type(written, schema).as_ref(),
+            schema,
+        ) {
             return Err(Error::SessionVariableTypeDisagrees {
                 pattern: field_pattern(key),
                 declared: field.data_type.to_string(),
@@ -1328,14 +1367,14 @@ fn json_rows<'n>(
     clippy::too_many_arguments,
     reason = "The membership test needs its operand, the setting split and the schema typing it."
 )]
-pub(crate) fn delimited_set_membership(
+pub(crate) fn delimited_set_membership<DB: sql_traits::traits::DatabaseLike>(
     translated_left: Expr,
     name: &str,
     written: &str,
     empty_is_null: bool,
     cast: Option<&DataType>,
     negated: bool,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(name, options)?;
@@ -1380,12 +1419,12 @@ pub(crate) fn delimited_set_membership(
 ///
 /// Refuses a setting the deployment declares as no set joined by `written`
 /// and a cast to another type than its elements'.
-pub(crate) fn delimited_set_rows(
+pub(crate) fn delimited_set_rows<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     written: &str,
     cast: Option<&DataType>,
     column: Ident,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Query, Error> {
     let setting = setting(name, options)?;
@@ -1531,9 +1570,9 @@ pub(crate) fn reverse_pattern(setting: Setting<'_>) -> Expr {
 /// The PostgreSQL expression a paired function stands for when read as one
 /// value: the setting, cast to its declared type unless that is text, as a
 /// set joined by a delimiter reads, or to `jsonb` for a document.
-pub(crate) fn reverse_expression(
+pub(crate) fn reverse_expression<DB: sql_traits::traits::DatabaseLike>(
     mapping: &SessionVariableMapping,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(&mapping.setting, options)?;
@@ -1546,7 +1585,9 @@ pub(crate) fn reverse_expression(
         }
     };
     Ok(match setting.one_value(None, schema)? {
-        OneValue::Typed(declared) if TypeKind::of(declared, schema) == TypeKind::Text => {
+        OneValue::Typed(declared)
+            if TypeKind::of(written_type(declared, schema).as_ref(), schema) == TypeKind::Text =>
+        {
             reverse_pattern(setting)
         }
         OneValue::Typed(declared) => cast(declared.clone()),
@@ -1598,10 +1639,10 @@ pub(crate) fn reverse_row_set<'o>(
 
 /// The setting a reversed `instr()` search splits on `written`, which the
 /// forward direction emits only for a set of text joined by it.
-pub(crate) fn reverse_delimited_set(
+pub(crate) fn reverse_delimited_set<DB: sql_traits::traits::DatabaseLike>(
     mapping: &SessionVariableMapping,
     written: char,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let setting = setting(&mapping.setting, options)?;
@@ -1649,7 +1690,11 @@ pub(crate) fn call_has_no_arguments(args: &FunctionArguments) -> bool {
 /// is what lets a statement keep its own spelling while the deployment
 /// declares another.
 #[must_use]
-pub(crate) fn same_postgres_type(left: &DataType, right: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn same_postgres_type<DB: sql_traits::traits::DatabaseLike>(
+    left: &DB::DataType,
+    right: &DB::DataType,
+    schema: &DB,
+) -> bool {
     match (TypeKind::of(left, schema), TypeKind::of(right, schema)) {
         (TypeKind::Array(Some(left)), TypeKind::Array(Some(right))) => {
             same_postgres_type(left, right, schema)

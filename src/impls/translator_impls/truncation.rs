@@ -26,10 +26,7 @@
 //! connection. A translation emitting such an `ALTER TABLE` drops them first
 //! too, through [`leftover_drop`].
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, ForeignKeyLike, TableLike},
-};
+use sql_traits::traits::{DatabaseLike, ForeignKeyLike, TableLike};
 use sqlparser::ast::{
     AlterTableOperation, Expr, Ident, ObjectName, ObjectNamePart, ReferentialAction, Statement,
     TriggerEvent, TriggerPeriod, Value,
@@ -125,10 +122,10 @@ pub(crate) fn checks_every_trigger(statement: &Statement) -> bool {
 /// # Errors
 ///
 /// Propagates a lookup failure.
-pub(crate) fn fires_on_truncation(
+pub(crate) fn fires_on_truncation<DB: sql_traits::traits::DatabaseLike>(
     event: &TriggerEvent,
-    table: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
+    table: &<DB as DatabaseLike>::Table,
+    schema: &DB,
 ) -> Result<bool, Error> {
     match event {
         TriggerEvent::Delete => Ok(true),

@@ -7,9 +7,11 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::{
         ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope, FunctionResultType,
-        ParserDB, QueryOutput,
+        QueryOutput,
     },
-    traits::{ColumnCollation, ColumnLike, DatabaseLike, IdentityGeneration, TableLike},
+    traits::{
+        ColumnCollation, ColumnLike, DataTypeLike as _, DatabaseLike, IdentityGeneration, TableLike,
+    },
     utils::walk::{walk, walk_expressions},
 };
 use sql_values::postgres::{CastValue, PgNumeric, PgValue, number_constant};
@@ -65,7 +67,7 @@ use crate::{
 /// Abstracts the direction of translation so that shared helper functions
 /// can work for both forward (`Translator`) and reverse (`ReverseTranslator`)
 /// translation.
-pub(crate) trait TranslationDirection {
+pub(crate) trait TranslationDirection<DB: sql_traits::traits::DatabaseLike> {
     /// `true` for forward (PostgreSQL → SQLite) translation, `false` for
     /// reverse.
     const IS_FORWARD: bool = false;
@@ -74,7 +76,7 @@ pub(crate) trait TranslationDirection {
 
     fn forward_context<'options, 'config>(
         _options: &'options Self::Options<'config>,
-    ) -> Option<&'options crate::options::TranslationContext<'config>> {
+    ) -> Option<&'options crate::options::TranslationContext<'config, DB>> {
         None
     }
 
@@ -90,7 +92,7 @@ pub(crate) trait TranslationDirection {
     /// own relations in scope for the expressions inside it.
     fn with_scope<'scope>(
         options: &'scope Self::Options<'_>,
-        scope: &'scope sql_traits::structs::ColumnScope<'scope, 'scope, ParserDB>,
+        scope: &'scope sql_traits::structs::ColumnScope<'scope, 'scope, DB>,
     ) -> Self::Options<'scope>;
 
     /// The same options for the body of a derived table `item` that is not
@@ -103,46 +105,51 @@ pub(crate) trait TranslationDirection {
 
     fn translate_expr(
         expr: &Expr,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Self::Options<'_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Expr, Error>;
     fn translate_query(
         query: &Query,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Self::Options<'_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Query, Error>;
     fn translate_insert(
         insert: &sqlparser::ast::Insert,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Self::Options<'_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Insert, Error>;
     fn translate_update(
         update: &sqlparser::ast::Update,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Self::Options<'_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Update, Error>;
     fn translate_delete(
         delete: &sqlparser::ast::Delete,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Self::Options<'_>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Delete, Error>;
 
     fn translate_object_name(
         name: &ObjectName,
-        _schema: &ParserDB,
+        _schema: &DB,
         _options: &Self::Options<'_>,
     ) -> Result<ObjectName, Error> {
         Ok(name.clone())
     }
 }
-fn required_forward_context<'options, 'config, D: TranslationDirection>(
+fn required_forward_context<
+    'options,
+    'config,
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     options: &'options D::Options<'config>,
-) -> &'options crate::options::TranslationContext<'config> {
+) -> &'options crate::options::TranslationContext<'config, DB> {
     D::forward_context(options).expect("forward translation context")
 }
 
@@ -338,10 +345,10 @@ pub(crate) fn bare_identifier_name(expr: &Expr) -> Option<&str> {
 /// comparison against major units where the column holds minor ones. A bare
 /// `NEW` or `OLD` a row trigger reads whole names the row itself, which has
 /// no column declaration.
-pub(crate) fn scope_declines_column(
+pub(crate) fn scope_declines_column<DB: sql_traits::traits::DatabaseLike>(
     reference: &Expr,
     column_name: &str,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     column_name.eq_ignore_ascii_case("rowid")
         || column_name == crate::impls::translator_impls::plpgsql::VARIABLE_VALUE_COLUMN
@@ -351,22 +358,22 @@ pub(crate) fn scope_declines_column(
 
 /// The declaration a bare reference to a PL/pgSQL variable reads, as a
 /// reference to a column reads the column's.
-pub(crate) fn variable_declaration<'o>(
+pub(crate) fn variable_declaration<'o, DB: sql_traits::traits::DatabaseLike>(
     reference: &Expr,
-    options: &'o crate::options::TranslationContext<'_>,
+    options: &'o crate::options::TranslationContext<'_, DB>,
 ) -> Option<&'o sqlparser::ast::ColumnDef> {
     options.variable_declaration(bare_identifier_name(unnest(reference))?)
 }
 
 /// What a column's declaration says about it, its type and where its
 /// collation comes from, as the readers of a declared column read it.
-pub(crate) struct ColumnDeclaration<'d> {
-    data_type: Cow<'d, DataType>,
-    collation: DeclaredCollation<'d>,
+pub(crate) struct ColumnDeclaration<'d, DB: sql_traits::traits::DatabaseLike> {
+    data_type: Cow<'d, DB::DataType>,
+    collation: DeclaredCollation<'d, DB>,
 }
 
 /// Where the collation of a declared column comes from.
-pub(crate) enum DeclaredCollation<'d> {
+pub(crate) enum DeclaredCollation<'d, DB: sql_traits::traits::DatabaseLike> {
     /// The default collation of the column's type.
     TypeDefault,
     /// The collation a `COLLATE` clause names.
@@ -374,35 +381,32 @@ pub(crate) enum DeclaredCollation<'d> {
     /// The collation PostgreSQL derives for a call from the arguments it
     /// writes, read in `scope`, which the column of a function of one output
     /// called in `FROM` takes.
-    Call { arguments: &'d [FunctionArg], scope: ColumnDefinitionScope<'d, 'd, 'd, ParserDB> },
+    Call { arguments: &'d [FunctionArg], scope: ColumnDefinitionScope<'d, 'd, 'd, DB> },
     /// A collation the declaration changes without naming it.
     Unnamed,
 }
 
-impl<'d> ColumnDeclaration<'d> {
+impl<'d, DB: sql_traits::traits::DatabaseLike> ColumnDeclaration<'d, DB> {
     /// A column of `data_type` under its type's default collation, which no
     /// statement declares.
-    fn implied(data_type: DataType) -> Self {
+    fn implied(data_type: DB::DataType) -> Self {
         Self { data_type: Cow::Owned(data_type), collation: DeclaredCollation::TypeDefault }
     }
 
     /// The type the column declares.
-    pub(crate) fn data_type(&self) -> &DataType {
+    pub(crate) fn data_type(&self) -> &DB::DataType {
         &self.data_type
     }
 
     /// Where the column's collation comes from.
-    pub(crate) const fn collation(&self) -> &DeclaredCollation<'d> {
+    pub(crate) const fn collation(&self) -> &DeclaredCollation<'d, DB> {
         &self.collation
     }
 }
 
-impl<'d> ColumnDeclaration<'d> {
+impl<'d, DB: sql_traits::traits::DatabaseLike> ColumnDeclaration<'d, DB> {
     /// Reads the catalog column's type and collation.
-    fn stored(
-        column: &'d <ParserDB as DatabaseLike>::Column,
-        schema: &'d ParserDB,
-    ) -> Result<Self, Error> {
+    fn stored(column: &'d <DB as DatabaseLike>::Column, schema: &'d DB) -> Result<Self, Error> {
         let collation = match column.collation(schema)? {
             ColumnCollation::DatabaseDefault => DeclaredCollation::TypeDefault,
             ColumnCollation::Named(named) => {
@@ -414,8 +418,8 @@ impl<'d> ColumnDeclaration<'d> {
     }
 }
 
-impl<'d> From<&'d sqlparser::ast::ColumnDef> for ColumnDeclaration<'d> {
-    fn from(column: &'d sqlparser::ast::ColumnDef) -> Self {
+impl<'d, DB: sql_traits::traits::DatabaseLike> ColumnDeclaration<'d, DB> {
+    fn written(column: &'d sqlparser::ast::ColumnDef, schema: &'d DB) -> Self {
         let collation = column
             .options
             .iter()
@@ -428,24 +432,31 @@ impl<'d> From<&'d sqlparser::ast::ColumnDef> for ColumnDeclaration<'d> {
                 }
             })
             .unwrap_or(DeclaredCollation::TypeDefault);
-        Self { data_type: Cow::Borrowed(&column.data_type), collation }
+        Self {
+            data_type: crate::impls::type_kind::written_type(&column.data_type, schema),
+            collation,
+        }
     }
 }
 
 /// What decides the type and collation of a column of a function's result,
 /// its own declaration or, for a row type, the column of the definition it
 /// names.
-enum FunctionResultDeclaration<'d> {
-    Column(ColumnDeclaration<'d>),
-    Row(ColumnDefinition<'d, 'd, 'd, ParserDB>),
+enum FunctionResultDeclaration<'d, DB: sql_traits::traits::DatabaseLike> {
+    Column(ColumnDeclaration<'d, DB>),
+    Row(ColumnDefinition<'d, 'd, 'd, DB>),
 }
 
 /// The declaration or row column that determines a function result's type.
-fn function_result_declaration<'d>(
-    data_type: &FunctionResultType<'d, 'd, 'd, ParserDB>,
-) -> Option<FunctionResultDeclaration<'d>> {
-    let declared =
-        |name: &str| crate::impls::expression_type::parse_type_name(name).map(Cow::Owned);
+fn function_result_declaration<'d, DB: sql_traits::traits::DatabaseLike>(
+    data_type: &FunctionResultType<'d, 'd, 'd, DB>,
+    schema: &'d DB,
+) -> Option<FunctionResultDeclaration<'d, DB>> {
+    let declared = |name: &str| {
+        crate::impls::expression_type::parse_type_name(name).map(|data_type| {
+            Cow::Owned(crate::impls::type_kind::written_type(&data_type, schema).into_owned())
+        })
+    };
     Some(FunctionResultDeclaration::Column(match data_type {
         FunctionResultType::Signature(name) => {
             ColumnDeclaration {
@@ -471,7 +482,7 @@ fn function_result_declaration<'d>(
         }
         FunctionResultType::DefinitionList(data_type) => {
             ColumnDeclaration {
-                data_type: Cow::Borrowed(*data_type),
+                data_type: crate::impls::type_kind::written_type(data_type, schema),
                 collation: DeclaredCollation::TypeDefault,
             }
         }
@@ -482,15 +493,15 @@ fn function_result_declaration<'d>(
 }
 
 /// Resolves a column declaration and requires an inspectable definition.
-pub(crate) fn declared_in_scope<T: PartialEq>(
+pub(crate) fn declared_in_scope<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, crate::errors::Error>,
 ) -> Result<Option<T>, crate::errors::Error> {
     read_scoped_declaration(
@@ -507,15 +518,15 @@ pub(crate) fn declared_in_scope<T: PartialEq>(
 /// [`declared_in_scope`] with the arms of a set operation and the rows of a
 /// `VALUES` list settled by `combine`, where they otherwise settle only on a
 /// value every one of them carries.
-pub(crate) fn combined_in_scope<T>(
+pub(crate) fn combined_in_scope<T, DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, crate::errors::Error>,
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, crate::errors::Error> {
@@ -523,15 +534,15 @@ pub(crate) fn combined_in_scope<T>(
 }
 
 /// Inspects a column declaration without claiming a type for opaque bindings.
-pub(crate) fn inspect_declared_in_scope<T: PartialEq>(
+pub(crate) fn inspect_declared_in_scope<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, crate::errors::Error>,
 ) -> Result<Option<T>, crate::errors::Error> {
     read_scoped_declaration(
@@ -546,30 +557,30 @@ pub(crate) fn inspect_declared_in_scope<T: PartialEq>(
 }
 
 /// [`combined_in_scope`] without claiming a value for opaque bindings.
-pub(crate) fn inspect_combined_in_scope<T>(
+pub(crate) fn inspect_combined_in_scope<T, DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, crate::errors::Error>,
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, crate::errors::Error> {
     read_scoped_declaration(expr, schema, options, read_column, read_expression, false, combine)
 }
 
-fn read_scoped_declaration<T>(
+fn read_scoped_declaration<T, DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, crate::errors::Error>,
     opaque_is_error: bool,
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
@@ -591,7 +602,7 @@ fn read_scoped_declaration<T>(
         return Ok(None);
     };
     if let Some(declaration) = variable_declaration(reference, options) {
-        return Ok(read_column(&ColumnDeclaration::from(declaration)));
+        return Ok(read_column(&ColumnDeclaration::written(declaration, schema)));
     }
     if scope_declines_column(reference, column_name, options) {
         return Ok(None);
@@ -644,24 +655,24 @@ enum DefinitionValue<T> {
 }
 
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn evaluate_definition<T>(
-    definition: &ColumnDefinition<'_, '_, '_, ParserDB>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: &impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+fn evaluate_definition<T, DB: sql_traits::traits::DatabaseLike>(
+    definition: &ColumnDefinition<'_, '_, '_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: &impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: &impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, crate::errors::Error>,
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<DefinitionValue<T>, crate::errors::Error> {
-    let evaluate = |definition: &ColumnDefinition<'_, '_, '_, ParserDB>| {
+    let evaluate = |definition: &ColumnDefinition<'_, '_, '_, DB>| {
         evaluate_definition(definition, schema, options, read_column, read_expression, combine)
     };
     match definition {
         ColumnDefinition::Base { column, .. } => {
-            Ok(DefinitionValue::Known(read_column(&ColumnDeclaration::stored(column, schema)?)))
+            Ok(DefinitionValue::Known(read_column(&ColumnDeclaration::stored(*column, schema)?)))
         }
         ColumnDefinition::Expression { expression, scope } => {
             let scoped = options.with_definition_scope(*scope);
@@ -698,11 +709,11 @@ fn evaluate_definition<T>(
             })
         }
         ColumnDefinition::Ordinality => {
-            Ok(DefinitionValue::Known(read_column(&ordinality_column())))
+            Ok(DefinitionValue::Known(read_column(&ordinality_column(schema))))
         }
         ColumnDefinition::RecursiveUnion { anchor, .. } => evaluate(&anchor.definition()),
         ColumnDefinition::FunctionResult { data_type, .. } => {
-            Ok(match function_result_declaration(data_type) {
+            Ok(match function_result_declaration(data_type, schema) {
                 Some(FunctionResultDeclaration::Column(declaration)) => {
                     DefinitionValue::Known(read_column(&declaration))
                 }
@@ -755,12 +766,12 @@ fn equal_values<T: PartialEq>(_combination: Combination, values: Vec<Option<T>>)
 /// The column an element of `array`, the argument `unnest` expands, stands
 /// for, typed as the array's element. `None` when the array's type is not
 /// known.
-fn element_column<'s>(
+fn element_column<'s, DB: sql_traits::traits::DatabaseLike>(
     array: &Expr,
-    scope: ColumnDefinitionScope<'s, 's, 's, ParserDB>,
-    schema: &ParserDB,
-    options: &'s crate::options::TranslationContext<'_>,
-) -> Result<Option<ColumnDeclaration<'static>>, Error> {
+    scope: ColumnDefinitionScope<'s, 's, 's, DB>,
+    schema: &DB,
+    options: &'s crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<ColumnDeclaration<'static, DB>>, Error> {
     let scoped = options.with_definition_scope(scope);
     let Some(name) = crate::impls::expression_type::type_name(array, schema, &scoped)? else {
         return Ok(None);
@@ -770,23 +781,31 @@ fn element_column<'s>(
             sqlparser::ast::ArrayElemTypeDef::SquareBracket(element, _)
             | sqlparser::ast::ArrayElemTypeDef::AngleBracket(element)
             | sqlparser::ast::ArrayElemTypeDef::Parenthesis(element),
-        )) => Some(ColumnDeclaration::implied(*element)),
+        )) => {
+            Some(ColumnDeclaration::implied(
+                crate::impls::type_kind::written_type(&element, schema).into_owned(),
+            ))
+        }
         _ => None,
     })
 }
 
 /// The `bigint` column `WITH ORDINALITY` adds.
-fn ordinality_column() -> ColumnDeclaration<'static> {
-    ColumnDeclaration::implied(DataType::BigInt(None))
+fn ordinality_column<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+) -> ColumnDeclaration<'static, DB> {
+    ColumnDeclaration::implied(
+        crate::impls::type_kind::written_type(&DataType::BigInt(None), schema).into_owned(),
+    )
 }
 
 /// Runs `inspect` over the output scope of `query`, recorded or built from the
 /// enclosing statement, or over [`None`] when the statement records none.
-fn with_output_scope<R>(
+fn with_output_scope<R, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    inspect: impl FnOnce(Option<ColumnQueryScope<'_, '_, '_, ParserDB>>) -> Result<R, Error>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    inspect: impl FnOnce(Option<ColumnQueryScope<'_, '_, '_, DB>>) -> Result<R, Error>,
 ) -> Result<R, Error> {
     if let Some(scope) = options.query_scope(query) {
         return inspect(Some(scope));
@@ -804,15 +823,15 @@ fn with_output_scope<R>(
 ///
 /// A query the statement records no scope for answers [`None`], as an opaque
 /// output does.
-pub(crate) fn query_output_find<T>(
+pub(crate) fn query_output_find<T, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
     with_output_scope(query, schema, options, |scope| {
@@ -837,15 +856,15 @@ pub(crate) fn query_output_find<T>(
 ///
 /// Propagates the refusal a scope that cannot be built answers, and the error
 /// `read_expression` answers.
-pub(crate) fn query_output_carries<T>(
+pub(crate) fn query_output_carries<T, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
 ) -> Result<bool, Error> {
     let graph =
@@ -874,15 +893,15 @@ pub(crate) type QueryOutputs<T> = Vec<(Option<String>, Option<T>)>;
 ///
 /// Propagates the refusal a scope that cannot be built answers, and the error
 /// `read_expression` answers.
-pub(crate) fn query_outputs<T>(
+pub(crate) fn query_outputs<T, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
 ) -> Result<Option<QueryOutputs<T>>, Error> {
     let graph =
@@ -905,15 +924,15 @@ pub(crate) fn query_outputs<T>(
 /// answers, or [`None`] when the statement records no scope for it or that
 /// output has no inspectable definition. `combine` settles the arms of a set
 /// operation and the rows of a `VALUES` list, as [`combined_in_scope`] does.
-pub(crate) fn first_query_output<T>(
+pub(crate) fn first_query_output<T, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, Error> {
@@ -946,15 +965,15 @@ pub(crate) fn first_query_output<T>(
 /// Refuses a query that does not answer exactly one column, which PostgreSQL
 /// refuses as a scalar subquery too, and an output with no inspectable
 /// definition.
-pub(crate) fn scalar_query_declared<T: PartialEq>(
+pub(crate) fn scalar_query_declared<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
     let graph =
@@ -988,20 +1007,20 @@ pub(crate) fn scalar_query_declared<T: PartialEq>(
 }
 
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn definition_find<T>(
-    definition: &ColumnDefinition<'_, '_, '_, ParserDB>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-    read_column: &impl Fn(&ColumnDeclaration<'_>) -> Option<T>,
+fn definition_find<T, DB: sql_traits::traits::DatabaseLike>(
+    definition: &ColumnDefinition<'_, '_, '_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read_column: &impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: &impl Fn(
         &Expr,
-        &ParserDB,
-        &crate::options::TranslationContext<'_>,
+        &DB,
+        &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
     match definition {
         ColumnDefinition::Base { column, .. } => {
-            Ok(read_column(&ColumnDeclaration::stored(column, schema)?))
+            Ok(read_column(&ColumnDeclaration::stored(*column, schema)?))
         }
         ColumnDefinition::Expression { expression, scope } => {
             read_expression(expression, schema, &options.with_definition_scope(*scope))
@@ -1048,9 +1067,9 @@ fn definition_find<T>(
             Ok(element_column(array, *scope, schema, options)?
                 .and_then(|column| read_column(&column)))
         }
-        ColumnDefinition::Ordinality => Ok(read_column(&ordinality_column())),
+        ColumnDefinition::Ordinality => Ok(read_column(&ordinality_column(schema))),
         ColumnDefinition::FunctionResult { data_type, .. } => {
-            match function_result_declaration(data_type) {
+            match function_result_declaration(data_type, schema) {
                 Some(FunctionResultDeclaration::Column(column)) => Ok(read_column(&column)),
                 Some(FunctionResultDeclaration::Row(definition)) => {
                     definition_find(&definition, schema, options, read_column, read_expression)
@@ -1312,17 +1331,17 @@ fn unresolved_reference(reference: &Expr, reason: &str) -> crate::errors::Error 
 /// True when the column `expr` names is declared with a type `predicate`
 /// accepts.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn declared_type_matches(
+pub(crate) fn declared_type_matches<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     predicate: impl Fn(&str) -> bool + Copy,
 ) -> Result<bool, crate::errors::Error> {
     Ok(declared_in_scope(
         expr,
         schema,
         options,
-        |column| predicate(&column.data_type().to_string()).then_some(()),
+        |column| predicate(&column.data_type().spelled(schema).to_string()).then_some(()),
         |expression, schema, options| {
             Ok(declared_type_matches(expression, schema, options, predicate)?.then_some(()))
         },
@@ -1332,10 +1351,10 @@ pub(crate) fn declared_type_matches(
 
 /// True when `expr` is a whole number by construction, so its scale is 0.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn is_integral_expression(
+pub(crate) fn is_integral_expression<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, crate::errors::Error> {
     match expr {
         Expr::Nested(inner) => is_integral_expression(inner, schema, options),
@@ -1347,7 +1366,10 @@ pub(crate) fn is_integral_expression(
         }
         Expr::Cast { data_type, .. } => {
             Ok(matches!(
-                TypeKind::of(data_type, schema),
+                TypeKind::of(
+                    crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+                    schema
+                ),
                 TypeKind::Integer(_) | TypeKind::ForeignInteger
             ))
         }
@@ -1370,10 +1392,10 @@ pub(crate) fn is_integral_expression(
 }
 
 /// The upper bound on the numeric display scale of `expr`.
-pub(crate) fn numeric_scale(
+pub(crate) fn numeric_scale<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<u32>, crate::errors::Error> {
     let evaluation = crate::impls::scope_context::expression_evaluation(expr, schema, options)?;
     Ok(match evaluation.numeric_scale_range().high {
@@ -1385,10 +1407,10 @@ pub(crate) fn numeric_scale(
 
 /// The minor-unit storage scale, leaving plain decimal expressions unscaled.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn scale_of(
+pub(crate) fn scale_of<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<u32> {
     let scale = numeric_scale(expr, schema, options).ok().flatten()?;
     if scale == 0 {
@@ -1418,8 +1440,8 @@ pub(crate) fn scale_of(
         Expr::Subquery(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             let read_expression =
                 |expression: &Expr,
-                 schema: &ParserDB,
-                 options: &crate::options::TranslationContext<'_>| {
+                 schema: &DB,
+                 options: &crate::options::TranslationContext<'_, DB>| {
                     Ok(scale_of(expression, schema, options).map(|_| true))
                 };
             let declared = if let Expr::Subquery(query) = expr {
@@ -1435,10 +1457,10 @@ pub(crate) fn scale_of(
 }
 
 /// An upper bound on the minor-unit digits needed by `expr`.
-pub(crate) fn declared_numeric_precision(
+pub(crate) fn declared_numeric_precision<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<u64>, crate::errors::Error> {
     use sql_values::postgres::BuiltinType;
     use sqlparser_expr_eval::Type;
@@ -1623,7 +1645,10 @@ pub(crate) fn scale_decimal_literal(expr: &Expr, scale: u32) -> Result<Option<Ex
 
 /// The minor-unit scale of a declared type, or `None` when it is not a
 /// `NUMERIC` that carries one.
-pub(crate) fn minor_unit_scale(data_type: &DataType, schema: &ParserDB) -> Option<u32> {
+pub(crate) fn minor_unit_scale<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> Option<u32> {
     let (_, scale) =
         crate::impls::translator_impls::data_type::scaled_numeric(data_type, schema)?.ok()?;
     (scale > 0).then_some(scale)
@@ -1634,9 +1659,9 @@ pub(crate) fn minor_unit_scale(data_type: &DataType, schema: &ParserDB) -> Optio
 /// Table-based like its siblings `vector_columns_of_table` and
 /// `uuid_columns_of_table`, so a caller that already resolved the table does
 /// not resolve it again.
-pub(crate) fn numeric_minor_unit_scales_of_table(
-    table: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
+pub(crate) fn numeric_minor_unit_scales_of_table<DB: sql_traits::traits::DatabaseLike>(
+    table: &<DB as DatabaseLike>::Table,
+    schema: &DB,
 ) -> Vec<(String, u32)> {
     let Ok(columns) = table.columns(schema) else { return Vec::new() };
     columns
@@ -1649,8 +1674,7 @@ pub(crate) fn numeric_minor_unit_scales_of_table(
 
 /// Storage-representation conversions applied to values written into typed
 /// columns.
-#[derive(Default)]
-pub(crate) struct ColumnRewrites {
+pub(crate) struct ColumnRewrites<DB: sql_traits::traits::DatabaseLike> {
     vector_cols: Vec<(String, sql_traits::traits::VectorKind)>,
     uuid_cols: Vec<String>,
     pub(crate) numeric_scales: Vec<(String, u32)>,
@@ -1660,20 +1684,20 @@ pub(crate) struct ColumnRewrites {
     /// Columns whose written value has to be read before it is emitted: a
     /// float special SQLite cannot hold, a bit string in PostgreSQL's own
     /// spelling, or a temporal value to bring to the text the column holds.
-    literal_checked_cols: Vec<(String, DataType)>,
+    literal_checked_cols: Vec<(String, DB::DataType)>,
     /// Boolean and scaled `NUMERIC` columns, where a string literal stands for
     /// the boolean or number PostgreSQL reads it as.
-    typed_text_cols: Vec<(String, DataType)>,
+    typed_text_cols: Vec<(String, DB::DataType)>,
     /// Columns an assigned number reaches through a cast that changes how
     /// the replica holds it, with their types.
-    number_cols: Vec<(String, DataType)>,
+    number_cols: Vec<(String, DB::DataType)>,
 }
 
-impl ColumnRewrites {
+impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
     /// The rewrites `table`'s declared columns require.
     pub(crate) fn of_table(
-        table: &<ParserDB as DatabaseLike>::Table,
-        schema: &ParserDB,
+        table: &<DB as DatabaseLike>::Table,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Self {
         let array_cols =
@@ -1726,7 +1750,7 @@ impl ColumnRewrites {
 
     /// The rewrites for the named table, or none when it does not resolve.
     pub(crate) fn for_named_table(
-        schema: &ParserDB,
+        schema: &DB,
         table_name: &ObjectName,
         options: &Pg2SqliteOptions,
     ) -> Self {
@@ -1752,9 +1776,9 @@ impl ColumnRewrites {
         &self,
         column: &str,
         value: Expr,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
-        site: Option<ZoneSite<'_, '_>>,
+        site: Option<ZoneSite<'_, '_, DB>>,
     ) -> Result<Expr, Error> {
         let is_param = is_bound_parameter(&value);
         if is_param && self.array_cols.iter().any(|col| col.eq_ignore_ascii_case(column)) {
@@ -1820,9 +1844,9 @@ impl ColumnRewrites {
         &self,
         target: &AssignmentTarget,
         value: Expr,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
-        site: Option<ZoneSite<'_, '_>>,
+        site: Option<ZoneSite<'_, '_, DB>>,
     ) -> Result<Expr, Error> {
         if self.is_empty() {
             return Ok(value);
@@ -1862,7 +1886,7 @@ impl ColumnRewrites {
         &self,
         column: &str,
         value: &Expr,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Result<(), Error> {
         let Some((name, data_type)) =
             self.literal_checked_cols.iter().find(|(name, _)| name.eq_ignore_ascii_case(column))
@@ -1879,7 +1903,7 @@ impl ColumnRewrites {
         &self,
         target: &AssignmentTarget,
         value: &Expr,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Result<(), Error> {
         let reject = |name: &ObjectName, value: &Expr| {
             last_ident(name)
@@ -1914,8 +1938,8 @@ impl ColumnRewrites {
         &self,
         target: &AssignmentTarget,
         value: &Expr,
-        schema: &ParserDB,
-        context: Option<&crate::options::TranslationContext<'_>>,
+        schema: &DB,
+        context: Option<&crate::options::TranslationContext<'_, DB>>,
     ) -> Result<Option<Expr>, Error> {
         let AssignmentTarget::ColumnName(name) = target else { return Ok(None) };
         let Some(column) = last_ident(name) else { return Ok(None) };
@@ -1933,8 +1957,8 @@ impl ColumnRewrites {
         &self,
         column: &str,
         value: &Expr,
-        schema: &ParserDB,
-        context: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        context: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<Expr>, Error> {
         if let Some(cast) = self.number_cast(column, value, schema, context) {
             return Ok(Some(cast));
@@ -1958,8 +1982,8 @@ impl ColumnRewrites {
         &self,
         column: &str,
         value: &Expr,
-        schema: &ParserDB,
-        context: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        context: &crate::options::TranslationContext<'_, DB>,
     ) -> Option<Expr> {
         let (_, data_type) =
             self.number_cols.iter().find(|(name, _)| name.eq_ignore_ascii_case(column))?;
@@ -1987,10 +2011,24 @@ impl ColumnRewrites {
             Expr::Cast {
                 kind: CastKind::Cast,
                 expr: Box::new(value.clone()),
-                data_type: data_type.clone(),
+                data_type: data_type.spelled(schema).into_owned(),
                 format: None,
             }
         })
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Default for ColumnRewrites<DB> {
+    fn default() -> Self {
+        Self {
+            vector_cols: Vec::new(),
+            uuid_cols: Vec::new(),
+            numeric_scales: Vec::new(),
+            array_cols: Vec::new(),
+            literal_checked_cols: Vec::new(),
+            typed_text_cols: Vec::new(),
+            number_cols: Vec::new(),
+        }
     }
 }
 
@@ -2004,7 +2042,10 @@ enum NumberTarget {
 
 /// How a column of `data_type` holds an assigned number, or `None` for a type
 /// no number is assigned to by a cast that changes the replica's value.
-fn number_target(data_type: &DataType, schema: &ParserDB) -> Option<NumberTarget> {
+fn number_target<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> Option<NumberTarget> {
     match TypeKind::of(data_type, schema) {
         TypeKind::Numeric { precision, scale } => {
             let (_, scale) =
@@ -2034,11 +2075,11 @@ fn is_number_literal(expr: &Expr) -> bool {
 
 /// Refuses the precision rounding of a non-literal temporal value when
 /// re-reading the value would not answer the same way.
-pub(crate) fn temporal_precision_replay_refusal(
+pub(crate) fn temporal_precision_replay_refusal<DB: sql_traits::traits::DatabaseLike>(
     value: &Expr,
-    data_type: &DataType,
-    schema: &ParserDB,
-    context: &crate::options::TranslationContext<'_>,
+    data_type: &DB::DataType,
+    schema: &DB,
+    context: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(kind) =
         crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(data_type, schema))
@@ -2066,11 +2107,11 @@ pub(crate) fn temporal_precision_replay_refusal(
 /// PostgreSQL applies that cast on assignment, and on the replica it changes
 /// the text: a zoneless timestamp into a `timestamptz` column has to become the
 /// canonical text, and an instant into a zoneless column has to drop it.
-pub(crate) fn temporal_assignment_cast(
+pub(crate) fn temporal_assignment_cast<DB: sql_traits::traits::DatabaseLike>(
     value: &Expr,
-    data_type: &DataType,
-    schema: &ParserDB,
-    context: &crate::options::TranslationContext<'_>,
+    data_type: &DB::DataType,
+    schema: &DB,
+    context: &crate::options::TranslationContext<'_, DB>,
 ) -> Option<Expr> {
     use crate::impls::{temporal_literals::TemporalLiteralKind, timezone::TimestampAwareness};
     let kind =
@@ -2083,7 +2124,7 @@ pub(crate) fn temporal_assignment_cast(
         Expr::Cast {
             kind: CastKind::Cast,
             expr: Box::new(value.clone()),
-            data_type: data_type.clone(),
+            data_type: data_type.spelled(schema).into_owned(),
             format: None,
         }
     })
@@ -2121,12 +2162,12 @@ pub(crate) fn scale_parameter(expr: Expr, scale: u32) -> Expr {
 
 /// Applies the storage-representation conversion for a typed column position,
 /// a temporal literal read in the zone `site` settles.
-pub(crate) fn convert_value_for_column_type(
-    data_type: &DataType,
+pub(crate) fn convert_value_for_column_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
     expr: Expr,
-    schema: &ParserDB,
+    schema: &DB,
     options: &Pg2SqliteOptions,
-    site: Option<ZoneSite<'_, '_>>,
+    site: Option<ZoneSite<'_, '_, DB>>,
 ) -> Result<Expr, Error> {
     let kind = TypeKind::of(data_type, schema);
     let expr = typed_text_literal(data_type, schema, &expr)?.unwrap_or(expr);
@@ -2181,7 +2222,7 @@ pub(crate) fn convert_value_for_column_type(
     if matches!(kind, TypeKind::Array(_))
         && crate::impls::function_helpers::single_quoted_literal(&expr).is_some()
     {
-        return Err(array_text_literal_refusal(data_type));
+        return Err(array_text_literal_refusal(&data_type.spelled(schema).to_string()));
     }
     if kind == TypeKind::Bytea {
         return convert_bytea_hex_literal(expr);
@@ -2193,17 +2234,25 @@ pub(crate) fn convert_value_for_column_type(
         return convert_temporal_value(temporal, expr, None, None, None, None, site);
     }
     if kind == TypeKind::Interval {
-        return normalize_interval_literal_expr(expr, data_type, schema);
+        return normalize_interval_literal_expr(expr, &data_type.spelled(schema), schema);
     }
     if matches!(kind, TypeKind::Json | TypeKind::Jsonb) {
-        return check_json_document_literal(data_type, kind == TypeKind::Jsonb, expr, options);
+        return check_json_document_literal(
+            &data_type.spelled(schema).to_string(),
+            kind == TypeKind::Jsonb,
+            expr,
+            options,
+        );
     }
     Ok(expr)
 }
 
 /// Whether a string literal written into a column of this type stands for a
 /// boolean or a number, which the column stores as an integer.
-pub(crate) fn reads_typed_text(data_type: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn reads_typed_text<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> bool {
     minor_unit_scale(data_type, schema).is_some()
         || TypeKind::of(data_type, schema) == TypeKind::Boolean
 }
@@ -2216,9 +2265,9 @@ pub(crate) fn reads_typed_text(data_type: &DataType, schema: &ParserDB) -> bool 
 ///
 /// Returns [`Error::TranslationRefusal`] for text the input function rejects,
 /// and for `NaN` and the infinities, which a column of minor units cannot hold.
-pub(crate) fn typed_text_literal(
-    data_type: &DataType,
-    schema: &ParserDB,
+pub(crate) fn typed_text_literal<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
     expr: &Expr,
 ) -> Result<Option<Expr>, Error> {
     if minor_unit_scale(data_type, schema).is_some() {
@@ -2314,7 +2363,7 @@ pub(crate) fn convert_bytea_hex_literal(expr: Expr) -> Result<Expr, Error> {
 /// column answers `column "j" is of type jsonb but expression is of type
 /// integer`, where the replica's `TEXT` column would take the number.
 pub(crate) fn check_json_document_literal(
-    data_type: &DataType,
+    data_type: &impl core::fmt::Display,
     jsonb: bool,
     expr: Expr,
     options: &Pg2SqliteOptions,
@@ -2360,10 +2409,10 @@ pub(crate) fn alter_view_as_refusal(statement: &Statement) -> Error {
 
 /// Rewrites a string literal in an interval column or cast position to the
 /// text PostgreSQL stores for that type, or refuses what PostgreSQL refuses.
-pub(crate) fn normalize_interval_literal_expr(
+pub(crate) fn normalize_interval_literal_expr<DB: sql_traits::traits::DatabaseLike>(
     expr: Expr,
     data_type: &DataType,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Expr, Error> {
     let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), span }) = &expr else {
         return Ok(expr);
@@ -2376,11 +2425,19 @@ pub(crate) fn normalize_interval_literal_expr(
 
 /// Where a temporal value is translated, the schema and the request that
 /// settle the zone a conversion reads.
-#[derive(Clone, Copy)]
-pub(crate) struct ZoneSite<'s, 'o> {
-    pub(crate) schema: &'s ParserDB,
-    pub(crate) options: &'s crate::options::TranslationContext<'o>,
+pub(crate) struct ZoneSite<'s, 'o, DB: sql_traits::traits::DatabaseLike> {
+    pub(crate) schema: &'s DB,
+    pub(crate) options: &'s crate::options::TranslationContext<'o, DB>,
 }
+
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for ZoneSite<'_, '_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for ZoneSite<'_, '_, DB> {}
 
 /// Rewrites a string literal in a temporal column position to the text
 /// PostgreSQL prints for it, or refuses what PostgreSQL refuses.
@@ -2391,10 +2448,10 @@ pub(crate) struct ZoneSite<'s, 'o> {
 /// which holds an instant in UTC. Anything that is not a string literal
 /// passes through: a function call, a parameter or an already-translated
 /// expression carries no text to read.
-pub(crate) fn normalize_temporal_literal_expr(
+pub(crate) fn normalize_temporal_literal_expr<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     expr: Expr,
-    site: Option<ZoneSite<'_, '_>>,
+    site: Option<ZoneSite<'_, '_, DB>>,
 ) -> Result<Expr, Error> {
     use crate::impls::{
         expr_helpers::concat,
@@ -2469,14 +2526,14 @@ pub(crate) fn round_column_text(
 /// `written` and `operation` name the operand and the read as written, so a
 /// refusal for an operand the read names twice can show both, and `site`
 /// settles the zone a literal reads in, none reading the replica's own text.
-pub(crate) fn convert_temporal_value(
+pub(crate) fn convert_temporal_value<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     mut expr: Expr,
     source: Option<crate::impls::timezone::TimestampAwareness>,
     zone: Option<crate::impls::zone_clock::ZonedWallClock<'_>>,
     written: Option<&Expr>,
     operation: Option<&str>,
-    site: Option<ZoneSite<'_, '_>>,
+    site: Option<ZoneSite<'_, '_, DB>>,
 ) -> Result<Expr, Error> {
     use crate::impls::{
         datetime_helpers::{
@@ -2588,10 +2645,10 @@ pub(crate) fn convert_temporal_value(
 /// parameter, which is stored as bound, and a value with no options to judge
 /// it by. One of those holding a `±HH` offset then fails the column's
 /// `CHECK`.
-fn stored_timetz_offset(
+fn stored_timetz_offset<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     value: Expr,
-    options: Option<&crate::options::TranslationContext<'_>>,
+    options: Option<&crate::options::TranslationContext<'_, DB>>,
 ) -> Expr {
     use crate::impls::{
         function_helpers::{number_literal, simple_function_expr, string_literal},
@@ -2678,14 +2735,14 @@ fn utc_temporal_value(
 /// # Errors
 ///
 /// Refuses an operand the wall clock reads twice that cannot be replayed.
-fn zoned_temporal_value(
+fn zoned_temporal_value<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     instant: Expr,
     is_text: bool,
     clock: crate::impls::zone_clock::ZoneClock<'_>,
     written: Option<&Expr>,
     operation: Option<&str>,
-    options: Option<&crate::options::TranslationContext<'_>>,
+    options: Option<&crate::options::TranslationContext<'_, DB>>,
 ) -> Result<Expr, Error> {
     use crate::impls::{
         datetime_helpers::{round_instant, round_time_of_instant, time_of_day},
@@ -2786,9 +2843,9 @@ fn shifted(function: &str, mut args: Vec<Expr>, offset: i32) -> Expr {
 ///
 /// Returns an error when a `NUMERIC` column's precision and scale cannot be
 /// read, which is the same refusal its translation gives.
-pub(crate) fn column_storage(
-    data_type: &DataType,
-    schema: &ParserDB,
+pub(crate) fn column_storage<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<crate::manifest::ColumnStorage, Error> {
     use crate::manifest::{ColumnStorage, VectorElement};
@@ -2830,7 +2887,10 @@ pub(crate) fn column_storage(
 /// normalise. An array column joins them because PostgreSQL array text lands
 /// in a column holding JSON.
 #[must_use]
-pub(crate) fn literal_checks_apply(data_type: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn literal_checks_apply<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> bool {
     matches!(
         TypeKind::of(data_type, schema),
         TypeKind::Float(_)
@@ -2852,9 +2912,9 @@ pub(crate) fn literal_checks_apply(data_type: &DataType, schema: &ParserDB) -> b
 ///
 /// The infinities become SQLite's REAL infinity. `NaN` is refused, since
 /// `CAST('NaN' AS REAL)` is `0.0`, which silently matches `WHERE col = 0`.
-pub(crate) fn float_special_value(
-    data_type: &DataType,
-    schema: &ParserDB,
+pub(crate) fn float_special_value<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
     expr: &Expr,
 ) -> Option<Result<Expr, Error>> {
     if !matches!(TypeKind::of(data_type, schema), TypeKind::Float(_)) {
@@ -2888,7 +2948,7 @@ pub(crate) fn is_float_special(text: &str) -> bool {
 /// The replica stores an array as JSON, so PostgreSQL's own array text lands
 /// in a column every later `json_extract` reads, and each one fails with
 /// `malformed JSON`.
-pub(crate) fn array_text_literal_refusal(data_type: &DataType) -> Error {
+pub(crate) fn array_text_literal_refusal(data_type: &impl core::fmt::Display) -> Error {
     Error::forward_refusal(format!(
         "a string literal cannot be written into {data_type}: the replica stores arrays as JSON \
          and has no way to parse PostgreSQL array syntax. Use an ARRAY[...] constructor instead."
@@ -2903,11 +2963,11 @@ pub(crate) fn array_text_literal_refusal(data_type: &DataType) -> Error {
 /// type. `ARRAY['2024-01-01']` into a `date[]` column answers `expression is of
 /// type text[]`. A custom element type may be a domain over `text`, which takes
 /// it, so it is left alone.
-pub(crate) fn untyped_array_refusal(
+pub(crate) fn untyped_array_refusal<DB: sql_traits::traits::DatabaseLike>(
     column: &str,
-    data_type: &DataType,
+    data_type: &DB::DataType,
     value: &Expr,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Option<Error> {
     let element = crate::impls::translator_impls::data_type::array_element_type(data_type, schema)?;
     if matches!(
@@ -2923,6 +2983,8 @@ pub(crate) fn untyped_array_refusal(
     {
         return None;
     }
+    let data_type = data_type.spelled(schema);
+    let element = element.spelled(schema);
     Some(Error::forward_refusal(format!(
         "column {column} is {data_type}, and PostgreSQL reads an ARRAY[...] of untyped literals as \
          text[], which it does not assign to {data_type}, so it refuses the value. Type the \
@@ -3021,10 +3083,10 @@ pub(crate) enum NumericText {
 impl NumericText {
     /// The text form of `expr`, or `None` where SQLite's text already reads
     /// as PostgreSQL's or the display scale is not one value.
-    pub(crate) fn of(
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
         expr: &Expr,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Option<Self> {
         if let Some(scale) = scale_of(expr, schema, options).filter(|scale| *scale > 0) {
             return Some(Self::MinorUnits(scale));
@@ -3176,12 +3238,15 @@ fn is_decimal_number_literal(expr: &Expr) -> bool {
 
 /// Translates one `SET` assignment of an `UPDATE` or a `DO UPDATE` into the
 /// columns `rewrites` describes, `source` being the value as written.
-fn translate_column_assignment<D: TranslationDirection>(
+fn translate_column_assignment<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     target: &AssignmentTarget,
     source: &Expr,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
-    rewrites: &ColumnRewrites,
+    rewrites: &ColumnRewrites<DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Assignment, Error> {
     rewrites.reject_untyped_array_assignment(target, source, schema)?;
@@ -3200,18 +3265,23 @@ fn translate_column_assignment<D: TranslationDirection>(
 }
 
 /// Translates the assignments and `WHERE` of a conflict update.
-pub(crate) fn translate_on_conflict_do_update<D: TranslationDirection>(
+pub(crate) fn translate_on_conflict_do_update<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     do_update: &sqlparser::ast::DoUpdate,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
-    rewrites: &ColumnRewrites,
+    rewrites: &ColumnRewrites<DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::DoUpdate, Error> {
     let assignments = do_update
         .assignments
         .iter()
         .map(|a| {
-            translate_column_assignment::<D>(&a.target, &a.value, schema, options, rewrites, emit)
+            translate_column_assignment::<D, DB>(
+                &a.target, &a.value, schema, options, rewrites, emit,
+            )
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let selection = do_update
@@ -3227,9 +3297,12 @@ pub(crate) fn translate_on_conflict_do_update<D: TranslationDirection>(
 /// translates without subqueries, since SQLite compares it structurally
 /// against the partial index's own predicate, which carries the inline key
 /// the DDL emits.
-pub(crate) fn translate_conflict_predicate<D: TranslationDirection>(
+pub(crate) fn translate_conflict_predicate<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     conflict_target: &mut Option<sqlparser::ast::ConflictTarget>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(), Error> {
@@ -3237,7 +3310,7 @@ pub(crate) fn translate_conflict_predicate<D: TranslationDirection>(
         conflict_target
     {
         if D::IS_FORWARD {
-            let ctx = required_forward_context::<D>(options);
+            let ctx = required_forward_context::<D, DB>(options);
             let without = ctx.without_subqueries();
             *predicate = <sqlparser::ast::Expr as crate::traits::translator::TranslatorWithContext>::translate_with_warnings(
                 predicate,
@@ -3286,12 +3359,12 @@ pub(crate) fn carries_default_keyword(expr: &Expr) -> bool {
 /// on PostgreSQL 16. The substituted expression is the raw PostgreSQL default,
 /// so the caller's ordinary translate and finish pipeline scales and wraps it
 /// like any written value. The tuple spelling substitutes per position.
-pub(crate) fn substituted_assignment_default(
+pub(crate) fn substituted_assignment_default<DB: sql_traits::traits::DatabaseLike>(
     target: &AssignmentTarget,
     value: &Expr,
-    table: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &<DB as DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     let mut default_for = |name: &ObjectName| -> Result<Expr, Error> {
@@ -3342,10 +3415,10 @@ pub(crate) fn substituted_assignment_default(
 /// # Errors
 ///
 /// Returns an error when the schema cannot look the column up.
-pub(crate) fn is_generated_expression_column(
+pub(crate) fn is_generated_expression_column<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    table: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
+    table: &<DB as DatabaseLike>::Table,
+    schema: &DB,
 ) -> Result<bool, Error> {
     let Some(column) = last_ident(name) else { return Ok(false) };
     Ok(table
@@ -3365,11 +3438,11 @@ pub(crate) fn is_generated_expression_column(
 ///
 /// Returns an error when the schema cannot look a column up, or when every
 /// assignment is such a `DEFAULT`, which leaves SQLite nothing to assign.
-pub(crate) fn without_generated_defaults<'a>(
+pub(crate) fn without_generated_defaults<'a, DB: sql_traits::traits::DatabaseLike>(
     assignments: &'a [Assignment],
-    table: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &<DB as DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Cow<'a, [Assignment]>, Error> {
     let generated_default = |name: &ObjectName, value: &Expr| -> Result<bool, Error> {
         Ok(is_default_keyword(value) && is_generated_expression_column(name, table, schema)?)
@@ -3457,9 +3530,9 @@ pub(crate) fn declares_identity(options: &[sqlparser::ast::ColumnOptionDef]) -> 
 
 /// Whether the column declares `GENERATED ALWAYS AS IDENTITY`, the
 /// spelling PostgreSQL lets no statement write a value into.
-pub(crate) fn declares_always_identity(
-    column: &<ParserDB as DatabaseLike>::Column,
-    schema: &ParserDB,
+pub(crate) fn declares_always_identity<DB: sql_traits::traits::DatabaseLike>(
+    column: &<DB as DatabaseLike>::Column,
+    schema: &DB,
 ) -> bool {
     column.identity_generation(schema) == Some(IdentityGeneration::Always)
 }
@@ -3499,11 +3572,11 @@ fn reject_data_modifying_cte(name: &sqlparser::ast::Ident, body: &SetExpr) -> Re
 /// nothing, so the assignment became `id = NULL` and SQLite answers
 /// `datatype mismatch` on a rowid alias. A key the caller may write,
 /// `SERIAL` or `GENERATED BY DEFAULT AS IDENTITY`, still takes a value.
-pub(crate) fn reject_generated_key_assignment(
+pub(crate) fn reject_generated_key_assignment<DB: sql_traits::traits::DatabaseLike>(
     target: &AssignmentTarget,
     value: &Expr,
-    table: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
+    table: &<DB as DatabaseLike>::Table,
+    schema: &DB,
 ) -> Result<(), Error> {
     let check = |name: &ObjectName, value: &Expr| -> Result<(), Error> {
         let Some(column) = last_ident(name) else { return Ok(()) };
@@ -3580,9 +3653,12 @@ pub(crate) fn debug_variant_name(value: &impl core::fmt::Debug) -> String {
 /// Translates `expr` using direction `D`, delegating structural recursion to
 /// [`crate::impls::expr_helpers::try_map_expr_children`]. Callers should handle
 /// direction-specific semantic transforms before falling through.
-pub(crate) fn translate_expr_recursive<D: TranslationDirection>(
+pub(crate) fn translate_expr_recursive<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     expr: &Expr,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
@@ -3597,9 +3673,12 @@ pub(crate) fn translate_expr_recursive<D: TranslationDirection>(
 /// Translate the core fields shared by forward and reverse `Delete`
 /// translation: `selection`, `from`, `returning`, `order_by`, and `limit`.
 #[allow(clippy::type_complexity)]
-pub(crate) fn translate_delete_core<D: TranslationDirection>(
+pub(crate) fn translate_delete_core<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     delete: &sqlparser::ast::Delete,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(Option<Expr>, FromTable, Option<Vec<SelectItem>>, Vec<OrderByExpr>, Option<Expr>), Error>
@@ -3610,16 +3689,16 @@ pub(crate) fn translate_delete_core<D: TranslationDirection>(
         .map(|e| D::translate_expr(e, schema, options, emit))
         .transpose()?;
     let from = map_from_table(&delete.from, |table| {
-        translate_table_with_joins::<D>(table, schema, options, emit)
+        translate_table_with_joins::<D, DB>(table, schema, options, emit)
     })?;
     let target = (delete_target(&delete.from).and_then(aliased_target), "DELETE");
     let (rows, returning) = (ReturningRows::delete(delete), delete.returning.as_deref());
     let returning =
-        translate_target_returning::<D>(&rows, returning, target, schema, options, emit)?;
+        translate_target_returning::<D, DB>(&rows, returning, target, schema, options, emit)?;
     let order_by = delete
         .order_by
         .iter()
-        .map(|expr| translate_order_by_expr::<D>(expr, None, schema, options, emit))
+        .map(|expr| translate_order_by_expr::<D, DB>(expr, None, schema, options, emit))
         .collect::<Result<Vec<_>, _>>()?;
     let limit = delete
         .limit
@@ -3651,21 +3730,27 @@ pub(crate) fn function_argument_exprs(args: &FunctionArguments) -> Vec<&Expr> {
 
 /// Translates all function arguments, recursively translating any expression or
 /// subquery payloads.
-pub(crate) fn translate_function_arguments<D: TranslationDirection>(
+pub(crate) fn translate_function_arguments<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     args: &FunctionArguments,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<FunctionArguments, Error> {
-    translate_function_arguments_with::<D>(args, schema, options, emit, &|expression, emit| {
+    translate_function_arguments_with::<D, DB>(args, schema, options, emit, &|expression, emit| {
         D::translate_expr(expression, schema, options, emit)
     })
 }
 
 /// Translates argument payloads with `translate`, leaving clauses to `D`.
-pub(crate) fn translate_function_arguments_with<D: TranslationDirection>(
+pub(crate) fn translate_function_arguments_with<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     args: &FunctionArguments,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
     translate: &impl Fn(&Expr, crate::warnings::WarningSink<'_>) -> Result<Expr, Error>,
@@ -3681,12 +3766,14 @@ pub(crate) fn translate_function_arguments_with<D: TranslationDirection>(
             let translated = list
                 .args
                 .iter()
-                .map(|arg| translate_function_arg_with::<D>(arg, schema, options, emit, translate))
+                .map(|arg| {
+                    translate_function_arg_with::<D, DB>(arg, schema, options, emit, translate)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(FunctionArguments::List(FunctionArgumentList {
                 duplicate_treatment: list.duplicate_treatment,
                 args: translated,
-                clauses: translate_function_argument_clauses::<D>(
+                clauses: translate_function_argument_clauses::<D, DB>(
                     &list.clauses,
                     schema,
                     options,
@@ -3714,20 +3801,23 @@ fn translate_function_arg_expr(
     })
 }
 
-fn translate_function_arg<D: TranslationDirection>(
+fn translate_function_arg<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     arg: &FunctionArg,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<FunctionArg, Error> {
-    translate_function_arg_with::<D>(arg, schema, options, emit, &|expression, emit| {
+    translate_function_arg_with::<D, DB>(arg, schema, options, emit, &|expression, emit| {
         D::translate_expr(expression, schema, options, emit)
     })
 }
 
-fn translate_function_arg_with<D: TranslationDirection>(
+fn translate_function_arg_with<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     arg: &FunctionArg,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
     translate: &impl Fn(&Expr, crate::warnings::WarningSink<'_>) -> Result<Expr, Error>,
@@ -3753,9 +3843,12 @@ fn translate_function_arg_with<D: TranslationDirection>(
     })
 }
 
-pub(crate) fn translate_setting<D: TranslationDirection>(
+pub(crate) fn translate_setting<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     setting: &Setting,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Setting, Error> {
@@ -3765,9 +3858,12 @@ pub(crate) fn translate_setting<D: TranslationDirection>(
     })
 }
 
-fn translate_table_function_args<D: TranslationDirection>(
+fn translate_table_function_args<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     args: &TableFunctionArgs,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableFunctionArgs, Error> {
@@ -3775,15 +3871,15 @@ fn translate_table_function_args<D: TranslationDirection>(
         args: args
             .args
             .iter()
-            .map(|arg| translate_function_arg::<D>(arg, schema, options, emit))
+            .map(|arg| translate_function_arg::<D, DB>(arg, schema, options, emit))
             .collect::<Result<Vec<_>, _>>()?,
-        settings: translate_query_settings::<D>(args.settings.as_ref(), schema, options, emit)?,
+        settings: translate_query_settings::<D, DB>(args.settings.as_ref(), schema, options, emit)?,
     })
 }
 
-fn translate_table_version<D: TranslationDirection>(
+fn translate_table_version<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     version: &TableVersion,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableVersion, Error> {
@@ -3813,9 +3909,12 @@ fn translate_table_version<D: TranslationDirection>(
     })
 }
 
-fn translate_table_sample_quantity<D: TranslationDirection>(
+fn translate_table_sample_quantity<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     quantity: &TableSampleQuantity,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableSampleQuantity, Error> {
@@ -3826,9 +3925,12 @@ fn translate_table_sample_quantity<D: TranslationDirection>(
     })
 }
 
-fn translate_table_sample_bucket<D: TranslationDirection>(
+fn translate_table_sample_bucket<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     bucket: &TableSampleBucket,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableSampleBucket, Error> {
@@ -3843,9 +3945,9 @@ fn translate_table_sample_bucket<D: TranslationDirection>(
     })
 }
 
-fn translate_table_sample<D: TranslationDirection>(
+fn translate_table_sample<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     sample: &TableSample,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableSample, Error> {
@@ -3855,13 +3957,15 @@ fn translate_table_sample<D: TranslationDirection>(
         quantity: sample
             .quantity
             .as_ref()
-            .map(|quantity| translate_table_sample_quantity::<D>(quantity, schema, options, emit))
+            .map(|quantity| {
+                translate_table_sample_quantity::<D, DB>(quantity, schema, options, emit)
+            })
             .transpose()?,
         seed: sample.seed.clone(),
         bucket: sample
             .bucket
             .as_ref()
-            .map(|bucket| translate_table_sample_bucket::<D>(bucket, schema, options, emit))
+            .map(|bucket| translate_table_sample_bucket::<D, DB>(bucket, schema, options, emit))
             .transpose()?,
         offset: sample
             .offset
@@ -3871,29 +3975,32 @@ fn translate_table_sample<D: TranslationDirection>(
     })
 }
 
-fn translate_table_sample_kind<D: TranslationDirection>(
+fn translate_table_sample_kind<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     sample: &TableSampleKind,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableSampleKind, Error> {
     Ok(match sample {
         TableSampleKind::BeforeTableAlias(sample) => {
-            TableSampleKind::BeforeTableAlias(Box::new(translate_table_sample::<D>(
+            TableSampleKind::BeforeTableAlias(Box::new(translate_table_sample::<D, DB>(
                 sample, schema, options, emit,
             )?))
         }
         TableSampleKind::AfterTableAlias(sample) => {
-            TableSampleKind::AfterTableAlias(Box::new(translate_table_sample::<D>(
+            TableSampleKind::AfterTableAlias(Box::new(translate_table_sample::<D, DB>(
                 sample, schema, options, emit,
             )?))
         }
     })
 }
 
-fn translate_with_fill<D: TranslationDirection>(
+fn translate_with_fill<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     with_fill: &WithFill,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<WithFill, Error> {
@@ -3916,10 +4023,13 @@ fn translate_with_fill<D: TranslationDirection>(
     })
 }
 
-pub(crate) fn translate_order_by_expr<D: TranslationDirection>(
+pub(crate) fn translate_order_by_expr<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     order_by_expr: &OrderByExpr,
     projection: Option<&[sqlparser::ast::SelectItem]>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<OrderByExpr, Error> {
@@ -3958,14 +4068,14 @@ pub(crate) fn translate_order_by_expr<D: TranslationDirection>(
         with_fill: order_by_expr
             .with_fill
             .as_ref()
-            .map(|with_fill| translate_with_fill::<D>(with_fill, schema, options, emit))
+            .map(|with_fill| translate_with_fill::<D, DB>(with_fill, schema, options, emit))
             .transpose()?,
     })
 }
 
-fn translate_expr_with_alias<D: TranslationDirection>(
+fn translate_expr_with_alias<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     expr_with_alias: &ExprWithAlias,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<ExprWithAlias, Error> {
@@ -3975,9 +4085,12 @@ fn translate_expr_with_alias<D: TranslationDirection>(
     })
 }
 
-fn translate_pivot_value_source<D: TranslationDirection>(
+fn translate_pivot_value_source<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     value_source: &PivotValueSource,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<PivotValueSource, Error> {
@@ -3986,7 +4099,7 @@ fn translate_pivot_value_source<D: TranslationDirection>(
             PivotValueSource::List(
                 values
                     .iter()
-                    .map(|value| translate_expr_with_alias::<D>(value, schema, options, emit))
+                    .map(|value| translate_expr_with_alias::<D, DB>(value, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
             )
         }
@@ -3995,7 +4108,7 @@ fn translate_pivot_value_source<D: TranslationDirection>(
                 order_by
                     .iter()
                     .map(|order_by_expr| {
-                        translate_order_by_expr::<D>(order_by_expr, None, schema, options, emit)
+                        translate_order_by_expr::<D, DB>(order_by_expr, None, schema, options, emit)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             )
@@ -4006,14 +4119,17 @@ fn translate_pivot_value_source<D: TranslationDirection>(
     })
 }
 
-fn translate_expr_with_alias_and_order_by<D: TranslationDirection>(
+fn translate_expr_with_alias_and_order_by<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     expr_with_alias_and_order_by: &ExprWithAliasAndOrderBy,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<ExprWithAliasAndOrderBy, Error> {
     Ok(ExprWithAliasAndOrderBy {
-        expr: translate_expr_with_alias::<D>(
+        expr: translate_expr_with_alias::<D, DB>(
             &expr_with_alias_and_order_by.expr,
             schema,
             options,
@@ -4023,9 +4139,9 @@ fn translate_expr_with_alias_and_order_by<D: TranslationDirection>(
     })
 }
 
-fn translate_assignment<D: TranslationDirection>(
+fn translate_assignment<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     assignment: &Assignment,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Assignment, Error> {
@@ -4036,9 +4152,9 @@ fn translate_assignment<D: TranslationDirection>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn translate_pipe_operator<D: TranslationDirection>(
+fn translate_pipe_operator<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     pipe_operator: &PipeOperator,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<PipeOperator, Error> {
@@ -4059,7 +4175,7 @@ fn translate_pipe_operator<D: TranslationDirection>(
             PipeOperator::OrderBy {
                 exprs: exprs
                     .iter()
-                    .map(|expr| translate_order_by_expr::<D>(expr, None, schema, options, emit))
+                    .map(|expr| translate_order_by_expr::<D, DB>(expr, None, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
             }
         }
@@ -4067,7 +4183,7 @@ fn translate_pipe_operator<D: TranslationDirection>(
             PipeOperator::Select {
                 exprs: exprs
                     .iter()
-                    .map(|expr| translate_select_item::<D>(expr, schema, options, emit))
+                    .map(|expr| translate_select_item::<D, DB>(expr, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
             }
         }
@@ -4075,7 +4191,7 @@ fn translate_pipe_operator<D: TranslationDirection>(
             PipeOperator::Extend {
                 exprs: exprs
                     .iter()
-                    .map(|expr| translate_select_item::<D>(expr, schema, options, emit))
+                    .map(|expr| translate_select_item::<D, DB>(expr, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
             }
         }
@@ -4083,7 +4199,9 @@ fn translate_pipe_operator<D: TranslationDirection>(
             PipeOperator::Set {
                 assignments: assignments
                     .iter()
-                    .map(|assignment| translate_assignment::<D>(assignment, schema, options, emit))
+                    .map(|assignment| {
+                        translate_assignment::<D, DB>(assignment, schema, options, emit)
+                    })
                     .collect::<Result<Vec<_>, _>>()?,
             }
         }
@@ -4094,20 +4212,20 @@ fn translate_pipe_operator<D: TranslationDirection>(
                 full_table_exprs: full_table_exprs
                     .iter()
                     .map(|expr| {
-                        translate_expr_with_alias_and_order_by::<D>(expr, schema, options, emit)
+                        translate_expr_with_alias_and_order_by::<D, DB>(expr, schema, options, emit)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
                 group_by_expr: group_by_expr
                     .iter()
                     .map(|expr| {
-                        translate_expr_with_alias_and_order_by::<D>(expr, schema, options, emit)
+                        translate_expr_with_alias_and_order_by::<D, DB>(expr, schema, options, emit)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             }
         }
         PipeOperator::TableSample { sample } => {
             PipeOperator::TableSample {
-                sample: Box::new(translate_table_sample::<D>(
+                sample: Box::new(translate_table_sample::<D, DB>(
                     sample.as_ref(),
                     schema,
                     options,
@@ -4163,7 +4281,7 @@ fn translate_pipe_operator<D: TranslationDirection>(
             let translated_expr =
                 D::translate_expr(&Expr::Function(function.clone()), schema, options, emit)?;
             let Expr::Function(translated_function) = translated_expr else {
-                return Err(semantic_refusal_for::<D>(format!(
+                return Err(semantic_refusal_for::<D, DB>(format!(
                     "Pipe CALL translation expected function expression, got {}",
                     debug_variant_name(&translated_expr)
                 )));
@@ -4174,10 +4292,10 @@ fn translate_pipe_operator<D: TranslationDirection>(
             PipeOperator::Pivot {
                 aggregate_functions: aggregate_functions
                     .iter()
-                    .map(|expr| translate_expr_with_alias::<D>(expr, schema, options, emit))
+                    .map(|expr| translate_expr_with_alias::<D, DB>(expr, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
                 value_column: value_column.clone(),
-                value_source: translate_pivot_value_source::<D>(
+                value_source: translate_pivot_value_source::<D, DB>(
                     value_source,
                     schema,
                     options,
@@ -4195,14 +4313,17 @@ fn translate_pipe_operator<D: TranslationDirection>(
             }
         }
         PipeOperator::Join(join) => {
-            PipeOperator::Join(translate_join::<D>(join, schema, options, emit)?)
+            PipeOperator::Join(translate_join::<D, DB>(join, schema, options, emit)?)
         }
     })
 }
 
-pub(crate) fn translate_query_settings<D: TranslationDirection>(
+pub(crate) fn translate_query_settings<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     settings: Option<&Vec<Setting>>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Vec<Setting>>, Error> {
@@ -4210,15 +4331,18 @@ pub(crate) fn translate_query_settings<D: TranslationDirection>(
         .map(|settings| {
             settings
                 .iter()
-                .map(|setting| translate_setting::<D>(setting, schema, options, emit))
+                .map(|setting| translate_setting::<D, DB>(setting, schema, options, emit))
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()
 }
 
-pub(crate) fn translate_with_clause<D: TranslationDirection>(
+pub(crate) fn translate_with_clause<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     with: Option<&With>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<With>, Error> {
@@ -4242,10 +4366,13 @@ pub(crate) fn translate_with_clause<D: TranslationDirection>(
     .transpose()
 }
 
-pub(crate) fn translate_order_by_clause<D: TranslationDirection>(
+pub(crate) fn translate_order_by_clause<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     order_by: Option<&OrderBy>,
     projection: Option<&[sqlparser::ast::SelectItem]>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<OrderBy>, Error> {
@@ -4257,7 +4384,7 @@ pub(crate) fn translate_order_by_clause<D: TranslationDirection>(
                         exprs
                             .iter()
                             .map(|expr| {
-                                translate_order_by_expr::<D>(
+                                translate_order_by_expr::<D, DB>(
                                     expr, projection, schema, options, emit,
                                 )
                             })
@@ -4287,9 +4414,12 @@ fn is_negative_integer_limit(expr: &Expr) -> bool {
     }
 }
 
-pub(crate) fn translate_limit_clause<D: TranslationDirection>(
+pub(crate) fn translate_limit_clause<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     limit_clause: Option<&LimitClause>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<LimitClause>, Error> {
@@ -4347,9 +4477,12 @@ pub(crate) fn translate_limit_clause<D: TranslationDirection>(
         .transpose()
 }
 
-pub(crate) fn translate_fetch_clause<D: TranslationDirection>(
+pub(crate) fn translate_fetch_clause<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     fetch: Option<&Fetch>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Fetch>, Error> {
@@ -4368,10 +4501,13 @@ pub(crate) fn translate_fetch_clause<D: TranslationDirection>(
         .transpose()
 }
 
-pub(crate) fn translate_group_by_expr<D: TranslationDirection>(
+pub(crate) fn translate_group_by_expr<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     group_by: &GroupByExpr,
     projection: Option<&[sqlparser::ast::SelectItem]>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<GroupByExpr, Error> {
@@ -4407,9 +4543,9 @@ pub(crate) fn translate_group_by_expr<D: TranslationDirection>(
 /// # Errors
 ///
 /// Propagates the key's refusal or the plain translation's.
-fn window_partition_expr<D: TranslationDirection>(
+fn window_partition_expr<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     e: &Expr,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
@@ -4419,9 +4555,12 @@ fn window_partition_expr<D: TranslationDirection>(
     crate::impls::interval::keys::position_key(e, None, false, schema, ctx, emit)
 }
 
-pub(crate) fn translate_window_spec<D: TranslationDirection>(
+pub(crate) fn translate_window_spec<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     spec: &WindowSpec,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<WindowSpec, Error> {
@@ -4430,24 +4569,29 @@ pub(crate) fn translate_window_spec<D: TranslationDirection>(
         partition_by: spec
             .partition_by
             .iter()
-            .map(|e| window_partition_expr::<D>(e, schema, options, emit))
+            .map(|e| window_partition_expr::<D, DB>(e, schema, options, emit))
             .collect::<Result<Vec<_>, _>>()?,
         order_by: spec
             .order_by
             .iter()
-            .map(|e| translate_order_by_expr::<D>(e, None, schema, options, emit))
+            .map(|e| translate_order_by_expr::<D, DB>(e, None, schema, options, emit))
             .collect::<Result<Vec<_>, _>>()?,
         window_frame: spec
             .window_frame
             .as_ref()
-            .map(|frame| translate_window_frame::<D>(frame, schema, options, emit, &spec.order_by))
+            .map(|frame| {
+                translate_window_frame::<D, DB>(frame, schema, options, emit, &spec.order_by)
+            })
             .transpose()?,
     })
 }
 
-pub(crate) fn translate_window_type<D: TranslationDirection>(
+pub(crate) fn translate_window_type<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     over: Option<&WindowType>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<WindowType>, Error> {
@@ -4455,7 +4599,7 @@ pub(crate) fn translate_window_type<D: TranslationDirection>(
         None => Ok(None),
         Some(WindowType::NamedWindow(name)) => Ok(Some(WindowType::NamedWindow(name.clone()))),
         Some(WindowType::WindowSpec(spec)) => {
-            Ok(Some(WindowType::WindowSpec(translate_window_spec::<D>(
+            Ok(Some(WindowType::WindowSpec(translate_window_spec::<D, DB>(
                 spec, schema, options, emit,
             )?)))
         }
@@ -4468,9 +4612,12 @@ pub(crate) fn translate_window_type<D: TranslationDirection>(
 /// A RANGE offset of 1 over NUMERIC(10,2) means "within 1.00 unit" = 100
 /// minor units. Non-literal bounds are refused; they may already be in
 /// minor-unit scale and double-scaling would silently corrupt results.
-fn translate_window_frame_bound<D: TranslationDirection>(
+fn translate_window_frame_bound<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     bound: &WindowFrameBound,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
     range_numeric_scale: Option<u32>,
@@ -4502,9 +4649,9 @@ fn translate_window_frame_bound<D: TranslationDirection>(
     })
 }
 
-fn translate_window_frame<D: TranslationDirection>(
+fn translate_window_frame<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     frame: &WindowFrame,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
     order_by: &[OrderByExpr],
@@ -4524,7 +4671,7 @@ fn translate_window_frame<D: TranslationDirection>(
     };
     Ok(WindowFrame {
         units: frame.units,
-        start_bound: translate_window_frame_bound::<D>(
+        start_bound: translate_window_frame_bound::<D, DB>(
             &frame.start_bound,
             schema,
             options,
@@ -4535,7 +4682,7 @@ fn translate_window_frame<D: TranslationDirection>(
             .end_bound
             .as_ref()
             .map(|b| {
-                translate_window_frame_bound::<D>(b, schema, options, emit, range_numeric_scale)
+                translate_window_frame_bound::<D, DB>(b, schema, options, emit, range_numeric_scale)
             })
             .transpose()?,
         exclusion: frame.exclusion,
@@ -4544,21 +4691,27 @@ fn translate_window_frame<D: TranslationDirection>(
 
 /// Translate all [`FunctionArgumentClause`] items, recursively translating
 /// any [`Expr`] payloads they contain.
-pub(crate) fn translate_function_argument_clauses<D: TranslationDirection>(
+pub(crate) fn translate_function_argument_clauses<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     clauses: &[FunctionArgumentClause],
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<FunctionArgumentClause>, Error> {
     clauses
         .iter()
-        .map(|clause| translate_function_argument_clause::<D>(clause, schema, options, emit))
+        .map(|clause| translate_function_argument_clause::<D, DB>(clause, schema, options, emit))
         .collect()
 }
 
-fn translate_function_argument_clause<D: TranslationDirection>(
+fn translate_function_argument_clause<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     clause: &FunctionArgumentClause,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<FunctionArgumentClause, Error> {
@@ -4567,7 +4720,7 @@ fn translate_function_argument_clause<D: TranslationDirection>(
             FunctionArgumentClause::OrderBy(
                 order_by_exprs
                     .iter()
-                    .map(|e| translate_order_by_expr::<D>(e, None, schema, options, emit))
+                    .map(|e| translate_order_by_expr::<D, DB>(e, None, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
             )
         }
@@ -4593,9 +4746,12 @@ fn translate_function_argument_clause<D: TranslationDirection>(
     })
 }
 
-pub(crate) fn translate_named_windows<D: TranslationDirection>(
+pub(crate) fn translate_named_windows<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     named_windows: &[NamedWindowDefinition],
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<NamedWindowDefinition>, Error> {
@@ -4605,7 +4761,7 @@ pub(crate) fn translate_named_windows<D: TranslationDirection>(
             let translated_expr = match &nwd.1 {
                 NamedWindowExpr::NamedWindow(ident) => NamedWindowExpr::NamedWindow(ident.clone()),
                 NamedWindowExpr::WindowSpec(spec) => {
-                    NamedWindowExpr::WindowSpec(translate_window_spec::<D>(
+                    NamedWindowExpr::WindowSpec(translate_window_spec::<D, DB>(
                         spec, schema, options, emit,
                     )?)
                 }
@@ -4615,9 +4771,12 @@ pub(crate) fn translate_named_windows<D: TranslationDirection>(
         .collect()
 }
 
-pub(crate) fn translate_values_rows<D: TranslationDirection>(
+pub(crate) fn translate_values_rows<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     values: &Values,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Values, Error> {
@@ -4697,11 +4856,11 @@ where
 /// Forward-only. Reverse receives an already-rewritten input, and it never
 /// unwraps or unscales, so rewriting there would put the two directions out
 /// of step rather than into it.
-fn update_target<'schema, D: TranslationDirection>(
+fn update_target<'schema, D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     update: &sqlparser::ast::Update,
-    schema: &'schema ParserDB,
+    schema: &'schema DB,
     options: &D::Options<'_>,
-) -> (ColumnRewrites, Option<&'schema <ParserDB as DatabaseLike>::Table>) {
+) -> (ColumnRewrites<DB>, Option<&'schema <DB as DatabaseLike>::Table>) {
     if !D::IS_FORWARD {
         return (ColumnRewrites::default(), None);
     }
@@ -4719,9 +4878,12 @@ fn update_target<'schema, D: TranslationDirection>(
 }
 
 /// Shared UPDATE translation. Forward rejects joins on the target table.
-pub(crate) fn translate_update<D: TranslationDirection>(
+pub(crate) fn translate_update<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     update: &sqlparser::ast::Update,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::Update, Error> {
@@ -4732,11 +4894,11 @@ pub(crate) fn translate_update<D: TranslationDirection>(
         ));
     }
 
-    let (rewrites, target_table) = update_target::<D>(update, schema, options);
+    let (rewrites, target_table) = update_target::<D, DB>(update, schema, options);
 
     let written = match target_table {
         Some(table) => {
-            let context = required_forward_context::<D>(options);
+            let context = required_forward_context::<D, DB>(options);
             without_generated_defaults(&update.assignments, table, schema, context)?
         }
         None => Cow::Borrowed(update.assignments.as_slice()),
@@ -4759,7 +4921,7 @@ pub(crate) fn translate_update<D: TranslationDirection>(
                         &a.value,
                         table,
                         schema,
-                        required_forward_context::<D>(options),
+                        required_forward_context::<D, DB>(options),
                         emit,
                     )?
                 }
@@ -4769,7 +4931,9 @@ pub(crate) fn translate_update<D: TranslationDirection>(
                 return Err(default_outside_an_insert_error());
             }
             let source = substituted.as_ref().unwrap_or(&a.value);
-            translate_column_assignment::<D>(&a.target, source, schema, options, &rewrites, emit)
+            translate_column_assignment::<D, DB>(
+                &a.target, source, schema, options, &rewrites, emit,
+            )
         })
         .collect::<Result<Vec<_>, Error>>()?;
 
@@ -4784,7 +4948,7 @@ pub(crate) fn translate_update<D: TranslationDirection>(
         .as_ref()
         .map(|f| {
             map_update_table_from_kind(f, |table| {
-                translate_table_with_joins::<D>(table, schema, options, emit)
+                translate_table_with_joins::<D, DB>(table, schema, options, emit)
             })
         })
         .transpose()?;
@@ -4792,7 +4956,7 @@ pub(crate) fn translate_update<D: TranslationDirection>(
     let target = (aliased_target(&update.table.relation), "UPDATE");
     let (rows, returning) = (ReturningRows::update(update), update.returning.as_deref());
     let returning =
-        translate_target_returning::<D>(&rows, returning, target, schema, options, emit)?;
+        translate_target_returning::<D, DB>(&rows, returning, target, schema, options, emit)?;
     let limit = update
         .limit
         .as_ref()
@@ -4802,7 +4966,7 @@ pub(crate) fn translate_update<D: TranslationDirection>(
     let translated = sqlparser::ast::Update {
         update_token: update.update_token.clone(),
         optimizer_hints: update.optimizer_hints.clone(),
-        table: translate_table_with_joins::<D>(&update.table, schema, options, emit)?,
+        table: translate_table_with_joins::<D, DB>(&update.table, schema, options, emit)?,
         assignments,
         from,
         selection,
@@ -4821,7 +4985,7 @@ pub(crate) fn translate_update<D: TranslationDirection>(
     if D::IS_FORWARD
         && let Some(rewritten) = crate::impls::translator_impls::postgis::try_rewrite_spatial_update(
             &translated,
-            required_forward_context::<D>(options),
+            required_forward_context::<D, DB>(options),
         )
     {
         return Ok(rewritten);
@@ -4831,9 +4995,12 @@ pub(crate) fn translate_update<D: TranslationDirection>(
 
 /// Shared DISTINCT translation. Forward rejects `DISTINCT ON` because SQLite
 /// does not support it. Reverse translates `DISTINCT ON` expressions.
-pub(crate) fn translate_distinct_shared<D: TranslationDirection>(
+pub(crate) fn translate_distinct_shared<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     distinct: Option<&sqlparser::ast::Distinct>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Distinct>, Error> {
@@ -4861,9 +5028,12 @@ pub(crate) fn translate_distinct_shared<D: TranslationDirection>(
 }
 
 /// Shared TOP translation. Forward clones as-is. Reverse translates quantity.
-pub(crate) fn translate_top_shared<D: TranslationDirection>(
+pub(crate) fn translate_top_shared<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     top: Option<&sqlparser::ast::Top>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Top>, Error> {
@@ -4899,45 +5069,48 @@ pub(crate) fn translate_top_shared<D: TranslationDirection>(
 /// syntax error, measured while fixing R122. Each message names the clause and
 /// its home dialect. The empty fields in the rebuilt `Select` below are this
 /// guard's postcondition.
-fn reject_foreign_select_clauses<D: TranslationDirection>(
+fn reject_foreign_select_clauses<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     select: &sqlparser::ast::Select,
 ) -> Result<(), Error> {
     if !select.lateral_views.is_empty() {
-        return Err(unsupported_source_syntax_for::<D>(
+        return Err(unsupported_source_syntax_for::<D, DB>(
             "LATERAL VIEW is HiveQL, and neither PostgreSQL nor SQLite has the clause. \
          PostgreSQL spells lateral iteration as a FROM item, `FROM t, LATERAL (...)`."
                 .to_string(),
         ));
     }
     if !select.cluster_by.is_empty() {
-        return Err(unsupported_source_syntax_for::<D>(
+        return Err(unsupported_source_syntax_for::<D, DB>(
             "CLUSTER BY is HiveQL, and neither PostgreSQL nor SQLite has the clause. \
          Use ORDER BY."
                 .to_string(),
         ));
     }
     if !select.distribute_by.is_empty() {
-        return Err(unsupported_source_syntax_for::<D>(
+        return Err(unsupported_source_syntax_for::<D, DB>(
             "DISTRIBUTE BY is HiveQL, and neither PostgreSQL nor SQLite has the clause."
                 .to_string(),
         ));
     }
     if !select.sort_by.is_empty() {
-        return Err(unsupported_source_syntax_for::<D>(
+        return Err(unsupported_source_syntax_for::<D, DB>(
             "SORT BY is HiveQL, and neither PostgreSQL nor SQLite has the clause. \
          Use ORDER BY."
                 .to_string(),
         ));
     }
     if select.qualify.is_some() {
-        return Err(unsupported_source_syntax_for::<D>(
+        return Err(unsupported_source_syntax_for::<D, DB>(
             "QUALIFY is Snowflake and Teradata grammar, and neither PostgreSQL nor SQLite has \
          the clause. Filter window function results in an outer query's WHERE."
                 .to_string(),
         ));
     }
     if !select.connect_by.is_empty() {
-        return Err(unsupported_source_syntax_for::<D>(
+        return Err(unsupported_source_syntax_for::<D, DB>(
             "CONNECT BY is Oracle grammar, and neither PostgreSQL nor SQLite has the clause. \
          Use a recursive CTE, WITH RECURSIVE, for hierarchical queries."
                 .to_string(),
@@ -4947,9 +5120,12 @@ fn reject_foreign_select_clauses<D: TranslationDirection>(
 }
 
 /// Shared SELECT translation used by both forward and reverse paths.
-pub(crate) fn translate_select_shared<D: TranslationDirection>(
+pub(crate) fn translate_select_shared<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     select: &sqlparser::ast::Select,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::Select, Error> {
@@ -4963,7 +5139,7 @@ pub(crate) fn translate_select_shared<D: TranslationDirection>(
         let rows = rows?;
         let mut rewritten = select.clone();
         rows.rewrite(&mut rewritten)?;
-        return translate_select_with_from::<D>(
+        return translate_select_with_from::<D, DB>(
             &rewritten,
             schema,
             options,
@@ -4974,15 +5150,15 @@ pub(crate) fn translate_select_shared<D: TranslationDirection>(
     let from = select
         .from
         .iter()
-        .map(|twj| translate_table_with_joins::<D>(twj, schema, options, emit))
+        .map(|twj| translate_table_with_joins::<D, DB>(twj, schema, options, emit))
         .collect::<Result<Vec<_>, _>>()?;
-    translate_select_with_from::<D>(select, schema, options, emit, from)
+    translate_select_with_from::<D, DB>(select, schema, options, emit, from)
 }
 
-pub(crate) fn translate_select_forward(
+pub(crate) fn translate_select_forward<DB: sql_traits::traits::DatabaseLike>(
     select: &sqlparser::ast::Select,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::Select, Error> {
     use crate::impls::translator_impls::Forward;
@@ -4991,7 +5167,7 @@ pub(crate) fn translate_select_forward(
     let from = select
         .from
         .iter()
-        .map(|twj| translate_table_with_joins::<Forward>(twj, schema, options, emit))
+        .map(|twj| translate_table_with_joins::<Forward, DB>(twj, schema, options, emit))
         .collect::<Result<Vec<_>, _>>()?;
     let scope_query = scope_query_after_factor_rewrites(
         select,
@@ -5008,19 +5184,19 @@ pub(crate) fn translate_select_forward(
         let whole_rows =
             crate::impls::translator_impls::array::WholeRow::of_relations(&select.from);
         let scoped = options.with_select_scope(&scope, &whole_rows);
-        return translate_select_with_from::<Forward>(select, schema, &scoped, emit, from);
+        return translate_select_with_from::<Forward, DB>(select, schema, &scoped, emit, from);
     }
-    translate_select_with_from::<Forward>(select, schema, options, emit, from)
+    translate_select_with_from::<Forward, DB>(select, schema, options, emit, from)
 }
 
-fn translate_select_with_from<D: TranslationDirection>(
+fn translate_select_with_from<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     select: &sqlparser::ast::Select,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
     from: Vec<sqlparser::ast::TableWithJoins>,
 ) -> Result<sqlparser::ast::Select, Error> {
-    reject_foreign_select_clauses::<D>(select)?;
+    reject_foreign_select_clauses::<D, DB>(select)?;
     if D::IS_FORWARD && select.projection.is_empty() {
         return Err(Error::forward_refusal(
             "SQLite queries require at least one output column".to_string(),
@@ -5030,7 +5206,7 @@ fn translate_select_with_from<D: TranslationDirection>(
     // INTO of its own, and SQLiteDialect parses it only by leniency.
     if let Some(into) = &select.into {
         let targets = into.targets.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-        return Err(unsupported_source_syntax_for::<D>(format!(
+        return Err(unsupported_source_syntax_for::<D, DB>(format!(
             "SELECT ... INTO {targets} is PostgreSQL's CREATE TABLE AS shorthand, and SQLite \
              has no SELECT INTO. Write CREATE TABLE {targets} AS SELECT ... instead."
         )));
@@ -5048,7 +5224,7 @@ fn translate_select_with_from<D: TranslationDirection>(
     let projection = select
         .projection
         .iter()
-        .map(|item| translate_select_item::<D>(item, schema, options, emit))
+        .map(|item| translate_select_item::<D, DB>(item, schema, options, emit))
         .collect::<Result<Vec<_>, _>>()?;
     let prewhere = select
         .prewhere
@@ -5058,8 +5234,13 @@ fn translate_select_with_from<D: TranslationDirection>(
 
     let translated = sqlparser::ast::Select {
         select_token: select.select_token.clone(),
-        distinct: translate_distinct_shared::<D>(select.distinct.as_ref(), schema, options, emit)?,
-        top: translate_top_shared::<D>(select.top.as_ref(), schema, options, emit)?,
+        distinct: translate_distinct_shared::<D, DB>(
+            select.distinct.as_ref(),
+            schema,
+            options,
+            emit,
+        )?,
+        top: translate_top_shared::<D, DB>(select.top.as_ref(), schema, options, emit)?,
         top_before_distinct: select.top_before_distinct,
         projection,
         into: None,
@@ -5067,7 +5248,7 @@ fn translate_select_with_from<D: TranslationDirection>(
         lateral_views: Vec::new(),
         prewhere,
         selection,
-        group_by: translate_group_by_expr::<D>(
+        group_by: translate_group_by_expr::<D, DB>(
             &select.group_by,
             Some(&select.projection),
             schema,
@@ -5078,7 +5259,12 @@ fn translate_select_with_from<D: TranslationDirection>(
         distribute_by: Vec::new(),
         sort_by: Vec::new(),
         having,
-        named_window: translate_named_windows::<D>(&select.named_window, schema, options, emit)?,
+        named_window: translate_named_windows::<D, DB>(
+            &select.named_window,
+            schema,
+            options,
+            emit,
+        )?,
         qualify: None,
         window_before_qualify: select.window_before_qualify,
         value_table_mode: select.value_table_mode,
@@ -5094,7 +5280,7 @@ fn translate_select_with_from<D: TranslationDirection>(
             select,
             &translated,
             schema,
-            required_forward_context::<D>(options),
+            required_forward_context::<D, DB>(options),
         )?
     {
         return Ok(rewritten);
@@ -5104,7 +5290,7 @@ fn translate_select_with_from<D: TranslationDirection>(
     if D::IS_FORWARD
         && let Some(rewritten) = crate::impls::translator_impls::postgis::try_rewrite_spatial_select(
             &translated,
-            required_forward_context::<D>(options),
+            required_forward_context::<D, DB>(options),
         )
     {
         return Ok(rewritten);
@@ -5217,16 +5403,21 @@ fn relabel_union_chain(expr: &mut sqlparser::ast::SetExpr, quantifier: SetQuanti
 
 /// Shared `SetExpr` translation. Forward errors on `Table` and `Merge`.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn translate_set_expr_shared<D: TranslationDirection>(
+pub(crate) fn translate_set_expr_shared<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     set_expr: &sqlparser::ast::SetExpr,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::SetExpr, Error> {
     use sqlparser::ast::SetExpr;
     Ok(match set_expr {
         SetExpr::Select(select) if select.from.is_empty() => {
-            SetExpr::Select(Box::new(translate_select_shared::<D>(select, schema, options, emit)?))
+            SetExpr::Select(Box::new(translate_select_shared::<D, DB>(
+                select, schema, options, emit,
+            )?))
         }
         SetExpr::Select(select) => {
             // Each SELECT resolves against its own FROM, so nested subqueries
@@ -5242,7 +5433,7 @@ pub(crate) fn translate_set_expr_shared<D: TranslationDirection>(
             let scoped = D::with_scope(options, &scope);
             let translated = match D::forward_context(&scoped) {
                 Some(context) => translate_select_forward(select, schema, context, emit)?,
-                None => translate_select_shared::<D>(select, schema, &scoped, emit)?,
+                None => translate_select_shared::<D, DB>(select, schema, &scoped, emit)?,
             };
             SetExpr::Select(Box::new(translated))
         }
@@ -5262,11 +5453,12 @@ pub(crate) fn translate_set_expr_shared<D: TranslationDirection>(
             if D::IS_FORWARD
                 && !matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName)
             {
-                refuse_set_operation_over_interval::<D>(*op, left, right, schema, options)?;
+                refuse_set_operation_over_interval::<D, DB>(*op, left, right, schema, options)?;
             }
-            let mut translated_left = translate_set_expr_shared::<D>(left, schema, options, emit)?;
+            let mut translated_left =
+                translate_set_expr_shared::<D, DB>(left, schema, options, emit)?;
             let mut translated_right =
-                translate_set_expr_shared::<D>(right, schema, options, emit)?;
+                translate_set_expr_shared::<D, DB>(right, schema, options, emit)?;
             if D::IS_FORWARD {
                 translated_left = unparenthesize_compound_operand(translated_left);
                 translated_right = grouped_right_operand(
@@ -5283,7 +5475,7 @@ pub(crate) fn translate_set_expr_shared<D: TranslationDirection>(
             }
         }
         SetExpr::Values(values) => {
-            SetExpr::Values(translate_values_rows::<D>(values, schema, options, emit)?)
+            SetExpr::Values(translate_values_rows::<D, DB>(values, schema, options, emit)?)
         }
         SetExpr::Insert(Statement::Insert(ins)) => {
             SetExpr::Insert(Statement::Insert(D::translate_insert(ins, schema, options, emit)?))
@@ -5313,14 +5505,17 @@ pub(crate) fn translate_set_expr_shared<D: TranslationDirection>(
 /// # Errors
 ///
 /// Propagates the refusal a scope that cannot be built answers.
-fn refuse_set_operation_over_interval<D: TranslationDirection>(
+fn refuse_set_operation_over_interval<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     op: SetOperator,
     left: &SetExpr,
     right: &SetExpr,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
 ) -> Result<(), Error> {
-    let options = required_forward_context::<D>(options);
+    let options = required_forward_context::<D, DB>(options);
     for branch in [left, right] {
         if set_branch_output_carries_interval(branch, schema, options)? {
             return Err(Error::forward_refusal(format!(
@@ -5338,10 +5533,10 @@ fn refuse_set_operation_over_interval<D: TranslationDirection>(
 /// any row settles to the `interval` type. PostgreSQL settles the column on
 /// the type of any row, and the scope leaves a `VALUES` column opaque, so
 /// `query_output_carries` cannot read the type off the relation.
-fn values_relation_carries_interval(
+fn values_relation_carries_interval<DB: sql_traits::traits::DatabaseLike>(
     select: &Select,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
         return false;
@@ -5418,10 +5613,10 @@ fn values_relation_carries_interval(
 /// # Errors
 ///
 /// Propagates the refusal a scope that cannot be built answers.
-pub(crate) fn set_branch_output_carries_interval(
+pub(crate) fn set_branch_output_carries_interval<DB: sql_traits::traits::DatabaseLike>(
     branch: &SetExpr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     match branch {
         SetExpr::SetOperation { left, right, .. } => {
@@ -5469,9 +5664,12 @@ pub(crate) fn set_branch_output_carries_interval(
 
 /// Shared `Query` translation. Forward strips row locks and `for_clause`.
 /// Callers may apply DISTINCT ON and GROUPING SETS rewrites first.
-pub(crate) fn translate_query_shared<D: TranslationDirection>(
+pub(crate) fn translate_query_shared<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     query: &Query,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Query, Error> {
@@ -5479,19 +5677,25 @@ pub(crate) fn translate_query_shared<D: TranslationDirection>(
         sqlparser::ast::SetExpr::Select(select) => Some(select.projection.as_slice()),
         _ => None,
     };
-    let order_by =
-        translate_order_by_clause::<D>(query.order_by.as_ref(), projection, schema, options, emit)?;
-    let settings = translate_query_settings::<D>(query.settings.as_ref(), schema, options, emit)?;
+    let order_by = translate_order_by_clause::<D, DB>(
+        query.order_by.as_ref(),
+        projection,
+        schema,
+        options,
+        emit,
+    )?;
+    let settings =
+        translate_query_settings::<D, DB>(query.settings.as_ref(), schema, options, emit)?;
     let pipe_operators =
-        translate_pipe_operators::<D>(&query.pipe_operators, schema, options, emit)?;
-    let with = translate_with_clause::<D>(query.with.as_ref(), schema, options, emit)?;
+        translate_pipe_operators::<D, DB>(&query.pipe_operators, schema, options, emit)?;
+    let with = translate_with_clause::<D, DB>(query.with.as_ref(), schema, options, emit)?;
     let limit_clause =
-        translate_limit_clause::<D>(query.limit_clause.as_ref(), schema, options, emit)?;
-    let fetch = translate_fetch_clause::<D>(query.fetch.as_ref(), schema, options, emit)?;
+        translate_limit_clause::<D, DB>(query.limit_clause.as_ref(), schema, options, emit)?;
+    let fetch = translate_fetch_clause::<D, DB>(query.fetch.as_ref(), schema, options, emit)?;
 
     Ok(Query {
         with,
-        body: Box::new(translate_set_expr_shared::<D>(&query.body, schema, options, emit)?),
+        body: Box::new(translate_set_expr_shared::<D, DB>(&query.body, schema, options, emit)?),
         order_by,
         limit_clause,
         fetch,
@@ -5505,21 +5709,24 @@ pub(crate) fn translate_query_shared<D: TranslationDirection>(
     })
 }
 
-pub(crate) fn translate_pipe_operators<D: TranslationDirection>(
+pub(crate) fn translate_pipe_operators<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     pipe_operators: &[PipeOperator],
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<PipeOperator>, Error> {
     pipe_operators
         .iter()
-        .map(|pipe_operator| translate_pipe_operator::<D>(pipe_operator, schema, options, emit))
+        .map(|pipe_operator| translate_pipe_operator::<D, DB>(pipe_operator, schema, options, emit))
         .collect::<Result<Vec<_>, _>>()
 }
 
-fn translate_measure<D: TranslationDirection>(
+fn translate_measure<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     measure: &Measure,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Measure, Error> {
@@ -5529,9 +5736,12 @@ fn translate_measure<D: TranslationDirection>(
     })
 }
 
-fn translate_symbol_definition<D: TranslationDirection>(
+fn translate_symbol_definition<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     symbol: &SymbolDefinition,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<SymbolDefinition, Error> {
@@ -5542,9 +5752,12 @@ fn translate_symbol_definition<D: TranslationDirection>(
 }
 
 #[allow(clippy::only_used_in_recursion)]
-fn translate_json_table_column<D: TranslationDirection>(
+fn translate_json_table_column<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     column: &sqlparser::ast::JsonTableColumn,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::JsonTableColumn, Error> {
@@ -5561,16 +5774,21 @@ fn translate_json_table_column<D: TranslationDirection>(
                 columns: nested
                     .columns
                     .iter()
-                    .map(|column| translate_json_table_column::<D>(column, schema, options, emit))
+                    .map(|column| {
+                        translate_json_table_column::<D, DB>(column, schema, options, emit)
+                    })
                     .collect::<Result<Vec<_>, _>>()?,
             })
         }
     })
 }
 
-fn translate_xml_passing_argument<D: TranslationDirection>(
+fn translate_xml_passing_argument<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     argument: &XmlPassingArgument,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<XmlPassingArgument, Error> {
@@ -5581,9 +5799,12 @@ fn translate_xml_passing_argument<D: TranslationDirection>(
     })
 }
 
-fn translate_xml_passing_clause<D: TranslationDirection>(
+fn translate_xml_passing_clause<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     passing: &XmlPassingClause,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<XmlPassingClause, Error> {
@@ -5591,14 +5812,19 @@ fn translate_xml_passing_clause<D: TranslationDirection>(
         arguments: passing
             .arguments
             .iter()
-            .map(|argument| translate_xml_passing_argument::<D>(argument, schema, options, emit))
+            .map(|argument| {
+                translate_xml_passing_argument::<D, DB>(argument, schema, options, emit)
+            })
             .collect::<Result<Vec<_>, _>>()?,
     })
 }
 
-fn translate_xml_table_column_option<D: TranslationDirection>(
+fn translate_xml_table_column_option<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     option: &XmlTableColumnOption,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<XmlTableColumnOption, Error> {
@@ -5621,21 +5847,24 @@ fn translate_xml_table_column_option<D: TranslationDirection>(
     })
 }
 
-fn translate_xml_table_column<D: TranslationDirection>(
+fn translate_xml_table_column<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     column: &XmlTableColumn,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<XmlTableColumn, Error> {
     Ok(XmlTableColumn {
         name: column.name.clone(),
-        option: translate_xml_table_column_option::<D>(&column.option, schema, options, emit)?,
+        option: translate_xml_table_column_option::<D, DB>(&column.option, schema, options, emit)?,
     })
 }
 
-fn translate_xml_namespace_definition<D: TranslationDirection>(
+fn translate_xml_namespace_definition<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     namespace: &XmlNamespaceDefinition,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<XmlNamespaceDefinition, Error> {
@@ -5645,33 +5874,46 @@ fn translate_xml_namespace_definition<D: TranslationDirection>(
     })
 }
 
-pub(crate) fn translate_table_with_joins<D: TranslationDirection>(
+pub(crate) fn translate_table_with_joins<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     table_with_joins: &TableWithJoins,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableWithJoins, Error> {
     let mut translated_joins = Vec::with_capacity(table_with_joins.joins.len());
     for join in &table_with_joins.joins {
-        translated_joins.push(translate_join::<D>(join, schema, options, emit)?);
+        translated_joins.push(translate_join::<D, DB>(join, schema, options, emit)?);
     }
 
     Ok(TableWithJoins {
-        relation: translate_table_factor::<D>(&table_with_joins.relation, schema, options, emit)?,
+        relation: translate_table_factor::<D, DB>(
+            &table_with_joins.relation,
+            schema,
+            options,
+            emit,
+        )?,
         joins: translated_joins,
     })
 }
 
-pub(crate) fn translate_join<D: TranslationDirection>(
+pub(crate) fn translate_join<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
     join: &Join,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Join, Error> {
     Ok(Join {
-        relation: translate_table_factor::<D>(&join.relation, schema, options, emit)?,
+        relation: translate_table_factor::<D, DB>(&join.relation, schema, options, emit)?,
         global: join.global,
-        join_operator: translate_join_operator::<D>(&join.join_operator, schema, options, emit)?,
+        join_operator: translate_join_operator::<D, DB>(
+            &join.join_operator,
+            schema,
+            options,
+            emit,
+        )?,
     })
 }
 
@@ -5761,23 +6003,29 @@ pub(crate) fn join_constraint_mut(op: &mut JoinOperator) -> Option<&mut JoinCons
     join_constraint_arms!(op)
 }
 
-pub(crate) fn translate_join_operator<D: TranslationDirection>(
+pub(crate) fn translate_join_operator<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     join_operator: &JoinOperator,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<JoinOperator, Error> {
     let emit = core::cell::RefCell::new(emit);
     map_join_operator(
         join_operator,
-        &|c| translate_join_constraint::<D>(c, schema, options, &mut **emit.borrow_mut()),
+        &|c| translate_join_constraint::<D, DB>(c, schema, options, &mut **emit.borrow_mut()),
         &|e| D::translate_expr(e, schema, options, &mut **emit.borrow_mut()),
     )
 }
 
-pub(crate) fn translate_join_constraint<D: TranslationDirection>(
+pub(crate) fn translate_join_constraint<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     constraint: &JoinConstraint,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<JoinConstraint, Error> {
@@ -5842,9 +6090,12 @@ fn subquery_is_trivially_uncorrelated(query: &Query) -> bool {
 
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn translate_table_factor<D: TranslationDirection>(
+pub(crate) fn translate_table_factor<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     table_factor: &TableFactor,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableFactor, Error> {
@@ -5891,7 +6142,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                     &args.args,
                     alias.as_ref(),
                     schema,
-                    required_forward_context::<D>(options),
+                    required_forward_context::<D, DB>(options),
                     emit,
                 );
             }
@@ -5941,7 +6192,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                 alias: alias.clone(),
                 args: args
                     .as_ref()
-                    .map(|args| translate_table_function_args::<D>(args, schema, options, emit))
+                    .map(|args| translate_table_function_args::<D, DB>(args, schema, options, emit))
                     .transpose()?,
                 with_hints: with_hints
                     .iter()
@@ -5949,14 +6200,16 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                     .collect::<Result<Vec<_>, _>>()?,
                 version: version
                     .as_ref()
-                    .map(|version| translate_table_version::<D>(version, schema, options, emit))
+                    .map(|version| translate_table_version::<D, DB>(version, schema, options, emit))
                     .transpose()?,
                 with_ordinality: *with_ordinality,
                 partitions: partitions.clone(),
                 json_path: json_path.clone(),
                 sample: sample
                     .as_ref()
-                    .map(|sample| translate_table_sample_kind::<D>(sample, schema, options, emit))
+                    .map(|sample| {
+                        translate_table_sample_kind::<D, DB>(sample, schema, options, emit)
+                    })
                     .transpose()?,
                 index_directives: index_directives.clone(),
                 inheritance: None,
@@ -5990,7 +6243,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
             if D::IS_FORWARD
                 && let Some(alias) = alias.as_ref().filter(|alias| !alias.columns.is_empty())
             {
-                return renamed_derived_factor::<D>(
+                return renamed_derived_factor::<D, DB>(
                     subquery,
                     alias,
                     None,
@@ -6007,7 +6260,9 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                 alias: alias.clone(),
                 sample: sample
                     .as_ref()
-                    .map(|sample| translate_table_sample_kind::<D>(sample, schema, options, emit))
+                    .map(|sample| {
+                        translate_table_sample_kind::<D, DB>(sample, schema, options, emit)
+                    })
                     .transpose()?,
             }
         }
@@ -6030,7 +6285,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                     args,
                     alias.as_ref(),
                     schema,
-                    required_forward_context::<D>(options),
+                    required_forward_context::<D, DB>(options),
                     emit,
                 );
             }
@@ -6039,7 +6294,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                 name: name.clone(),
                 args: args
                     .iter()
-                    .map(|arg| translate_function_arg::<D>(arg, schema, options, emit))
+                    .map(|arg| translate_function_arg::<D, DB>(arg, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
                 with_ordinality: *with_ordinality,
                 alias: alias.clone(),
@@ -6061,7 +6316,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                     *with_offset,
                     *with_ordinality,
                     schema,
-                    required_forward_context::<D>(options),
+                    required_forward_context::<D, DB>(options),
                     emit,
                 );
             }
@@ -6082,7 +6337,9 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                 json_path: json_path.clone(),
                 columns: columns
                     .iter()
-                    .map(|column| translate_json_table_column::<D>(column, schema, options, emit))
+                    .map(|column| {
+                        translate_json_table_column::<D, DB>(column, schema, options, emit)
+                    })
                     .collect::<Result<Vec<_>, _>>()?,
                 alias: alias.clone(),
             }
@@ -6097,7 +6354,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
             TableFactor::NestedJoin {
-                table_with_joins: Box::new(translate_table_with_joins::<D>(
+                table_with_joins: Box::new(translate_table_with_joins::<D, DB>(
                     table_with_joins,
                     schema,
                     options,
@@ -6115,18 +6372,18 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
             alias,
         } => {
             TableFactor::Pivot {
-                table: Box::new(translate_table_factor::<D>(table, schema, options, emit)?),
+                table: Box::new(translate_table_factor::<D, DB>(table, schema, options, emit)?),
                 aggregate_functions: aggregate_functions
                     .iter()
                     .map(|expr_with_alias| {
-                        translate_expr_with_alias::<D>(expr_with_alias, schema, options, emit)
+                        translate_expr_with_alias::<D, DB>(expr_with_alias, schema, options, emit)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
                 value_column: value_column
                     .iter()
                     .map(|expr| D::translate_expr(expr, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
-                value_source: translate_pivot_value_source::<D>(
+                value_source: translate_pivot_value_source::<D, DB>(
                     value_source,
                     schema,
                     options,
@@ -6141,13 +6398,13 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
         }
         TableFactor::Unpivot { table, value, name, columns, null_inclusion, alias } => {
             TableFactor::Unpivot {
-                table: Box::new(translate_table_factor::<D>(table, schema, options, emit)?),
+                table: Box::new(translate_table_factor::<D, DB>(table, schema, options, emit)?),
                 value: D::translate_expr(value, schema, options, emit)?,
                 name: name.clone(),
                 columns: columns
                     .iter()
                     .map(|expr_with_alias| {
-                        translate_expr_with_alias::<D>(expr_with_alias, schema, options, emit)
+                        translate_expr_with_alias::<D, DB>(expr_with_alias, schema, options, emit)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
                 null_inclusion: null_inclusion.clone(),
@@ -6155,7 +6412,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
             }
         }
         TableFactor::UnpivotExpr { .. } => {
-            return Err(unsupported_source_syntax_for::<D>(
+            return Err(unsupported_source_syntax_for::<D, DB>(
                 "UNPIVOT over an expression (Redshift object unpivoting) is not supported. \
                      Neither PostgreSQL nor SQLite has this construct. Unpivot a JSON document \
                      with json_each instead."
@@ -6174,7 +6431,7 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
             alias,
         } => {
             TableFactor::MatchRecognize {
-                table: Box::new(translate_table_factor::<D>(table, schema, options, emit)?),
+                table: Box::new(translate_table_factor::<D, DB>(table, schema, options, emit)?),
                 partition_by: partition_by
                     .iter()
                     .map(|expr| D::translate_expr(expr, schema, options, emit))
@@ -6182,19 +6439,21 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                 order_by: order_by
                     .iter()
                     .map(|order_by_expr| {
-                        translate_order_by_expr::<D>(order_by_expr, None, schema, options, emit)
+                        translate_order_by_expr::<D, DB>(order_by_expr, None, schema, options, emit)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
                 measures: measures
                     .iter()
-                    .map(|measure| translate_measure::<D>(measure, schema, options, emit))
+                    .map(|measure| translate_measure::<D, DB>(measure, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?,
                 rows_per_match: rows_per_match.clone(),
                 after_match_skip: after_match_skip.clone(),
                 pattern: pattern.clone(),
                 symbols: symbols
                     .iter()
-                    .map(|symbol| translate_symbol_definition::<D>(symbol, schema, options, emit))
+                    .map(|symbol| {
+                        translate_symbol_definition::<D, DB>(symbol, schema, options, emit)
+                    })
                     .collect::<Result<Vec<_>, _>>()?,
                 alias: alias.clone(),
             }
@@ -6204,14 +6463,18 @@ pub(crate) fn translate_table_factor<D: TranslationDirection>(
                 namespaces: namespaces
                     .iter()
                     .map(|namespace| {
-                        translate_xml_namespace_definition::<D>(namespace, schema, options, emit)
+                        translate_xml_namespace_definition::<D, DB>(
+                            namespace, schema, options, emit,
+                        )
                     })
                     .collect::<Result<Vec<_>, _>>()?,
                 row_expression: D::translate_expr(row_expression, schema, options, emit)?,
-                passing: translate_xml_passing_clause::<D>(passing, schema, options, emit)?,
+                passing: translate_xml_passing_clause::<D, DB>(passing, schema, options, emit)?,
                 columns: columns
                     .iter()
-                    .map(|column| translate_xml_table_column::<D>(column, schema, options, emit))
+                    .map(|column| {
+                        translate_xml_table_column::<D, DB>(column, schema, options, emit)
+                    })
                     .collect::<Result<Vec<_>, _>>()?,
                 alias: alias.clone(),
             }
@@ -6269,18 +6532,21 @@ fn refuse_typed_alias_columns(
 /// outputs differently from PostgreSQL (`count(*)` against `count`). Outputs
 /// past the list keep PostgreSQL's names, and `c` is a name the subquery does
 /// not read, which SQLite would take as a reference to the CTE itself.
-pub(crate) fn renamed_derived_factor<D: TranslationDirection>(
+pub(crate) fn renamed_derived_factor<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     subquery: &Query,
     alias: &TableAlias,
     materialized: Option<CteAsMaterialized>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<TableFactor, Error> {
     refuse_typed_alias_columns("(...)", alias)?;
 
     let outputs =
-        with_output_scope(subquery, schema, required_forward_context::<D>(options), |scope| {
+        with_output_scope(subquery, schema, required_forward_context::<D, DB>(options), |scope| {
             Ok(scope.and_then(|scope| {
                 scope
                     .outputs()
@@ -6381,11 +6647,11 @@ pub(crate) fn renamed_derived_factor<D: TranslationDirection>(
 /// names when SQLite rewrites a renamed column inside it. The declared idents
 /// are rebuilt with their quoting so a quoted column name stays quoted in the
 /// projection.
-pub(crate) fn renamed_relation_factor(
+pub(crate) fn renamed_relation_factor<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     alias: &TableAlias,
     relation: TableFactor,
-    written: &ParserDB,
+    written: &DB,
 ) -> Result<TableFactor, Error> {
     refuse_typed_alias_columns(name, alias)?;
 
@@ -6450,9 +6716,12 @@ pub(crate) fn renamed_relation_factor(
     })
 }
 
-pub(crate) fn translate_select_item<D: TranslationDirection>(
+pub(crate) fn translate_select_item<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     item: &SelectItem,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<SelectItem, Error> {
@@ -6481,9 +6750,12 @@ pub(crate) fn translate_select_item<D: TranslationDirection>(
     })
 }
 
-pub(crate) fn translate_returning<D: TranslationDirection>(
+pub(crate) fn translate_returning<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     returning: Option<&[SelectItem]>,
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Vec<SelectItem>>, Error> {
@@ -6491,18 +6763,25 @@ pub(crate) fn translate_returning<D: TranslationDirection>(
         Some(items) => {
             let mut translated = Vec::with_capacity(items.len());
             for item in items {
-                translated.push(translate_select_item::<D>(item, schema, options, emit)?);
+                translated.push(translate_select_item::<D, DB>(item, schema, options, emit)?);
             }
             Ok(Some(translated))
         }
         None => Ok(None),
     }
 }
-fn semantic_refusal_for<D: TranslationDirection>(detail: impl Into<String>) -> Error {
+fn semantic_refusal_for<D: TranslationDirection<DB>, DB: sql_traits::traits::DatabaseLike>(
+    detail: impl Into<String>,
+) -> Error {
     if D::IS_FORWARD { Error::forward_refusal(detail) } else { Error::reverse_refusal(detail) }
 }
 
-fn unsupported_source_syntax_for<D: TranslationDirection>(detail: impl Into<String>) -> Error {
+fn unsupported_source_syntax_for<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
+    detail: impl Into<String>,
+) -> Error {
     if D::IS_FORWARD {
         Error::unsupported_source_syntax(detail)
     } else {
@@ -6560,7 +6839,7 @@ mod tests {
     /// `NESTS`.
     struct TestDirection<const NESTS: bool>;
 
-    impl<const NESTS: bool> TranslationDirection for TestDirection<NESTS> {
+    impl<const NESTS: bool> TranslationDirection<ParserDB> for TestDirection<NESTS> {
         type Options<'a> = Pg2SqliteOptions;
 
         fn with_scope<'scope>(
@@ -6646,7 +6925,7 @@ mod tests {
             panic!("expected select");
         };
 
-        let translated = translate_table_with_joins::<TestDirection<false>>(
+        let translated = translate_table_with_joins::<TestDirection<false>, ParserDB>(
             select.from.first().unwrap(),
             &schema,
             &options,
@@ -6661,13 +6940,23 @@ mod tests {
             alias: sqlparser::ast::Ident::new("b1"),
         };
         assert!(matches!(
-            translate_select_item::<TestDirection<false>>(&unnamed, &schema, &options, &mut |_| {},)
-                .unwrap(),
+            translate_select_item::<TestDirection<false>, ParserDB>(
+                &unnamed,
+                &schema,
+                &options,
+                &mut |_| {},
+            )
+            .unwrap(),
             SelectItem::UnnamedExpr(_)
         ));
         assert!(matches!(
-            translate_select_item::<TestDirection<false>>(&named, &schema, &options, &mut |_| {},)
-                .unwrap(),
+            translate_select_item::<TestDirection<false>, ParserDB>(
+                &named,
+                &schema,
+                &options,
+                &mut |_| {},
+            )
+            .unwrap(),
             SelectItem::ExprWithAlias { .. }
         ));
     }
@@ -6708,14 +6997,22 @@ mod tests {
         ];
 
         for op in &operators {
-            let _ =
-                translate_join_operator::<TestDirection<false>>(op, &schema, &options, &mut |_| {})
-                    .unwrap();
+            let _ = translate_join_operator::<TestDirection<false>, ParserDB>(
+                op,
+                &schema,
+                &options,
+                &mut |_| {},
+            )
+            .unwrap();
         }
 
-        let _ =
-            translate_join_constraint::<TestDirection<false>>(&on, &schema, &options, &mut |_| {})
-                .unwrap();
+        let _ = translate_join_constraint::<TestDirection<false>, ParserDB>(
+            &on,
+            &schema,
+            &options,
+            &mut |_| {},
+        )
+        .unwrap();
     }
 
     #[test]
@@ -6728,9 +7025,13 @@ mod tests {
         };
 
         let derived = &select.from[0].relation;
-        let _ =
-            translate_table_factor::<TestDirection<false>>(derived, &schema, &options, &mut |_| {})
-                .unwrap();
+        let _ = translate_table_factor::<TestDirection<false>, ParserDB>(
+            derived,
+            &schema,
+            &options,
+            &mut |_| {},
+        )
+        .unwrap();
 
         let nested_query = parse_query("SELECT * FROM (t JOIN u ON t.id = u.id) AS z");
         let sqlparser::ast::SetExpr::Select(nested_select) = nested_query.body.as_ref() else {
@@ -6738,7 +7039,7 @@ mod tests {
         };
         let nested_factor = &nested_select.from[0].relation;
         if let TableFactor::NestedJoin { .. } = nested_factor {
-            let _ = translate_table_factor::<TestDirection<false>>(
+            let _ = translate_table_factor::<TestDirection<false>, ParserDB>(
                 nested_factor,
                 &schema,
                 &options,
@@ -6755,7 +7056,7 @@ mod tests {
             table_with_joins: Box::new(joined_select.from[0].clone()),
             alias: None,
         };
-        let translated_manual = translate_table_factor::<TestDirection<false>>(
+        let translated_manual = translate_table_factor::<TestDirection<false>, ParserDB>(
             &manual_nested,
             &schema,
             &options,
@@ -6772,7 +7073,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            translate_returning::<TestDirection<false>>(
+            translate_returning::<TestDirection<false>, ParserDB>(
                 Some(&returning_items),
                 &schema,
                 &options,
@@ -6784,9 +7085,14 @@ mod tests {
             2
         );
         assert!(
-            translate_returning::<TestDirection<false>>(None, &schema, &options, &mut |_| {},)
-                .unwrap()
-                .is_none()
+            translate_returning::<TestDirection<false>, ParserDB>(
+                None,
+                &schema,
+                &options,
+                &mut |_| {},
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -6801,7 +7107,8 @@ mod tests {
         let mut join = select.from[0].joins[0].clone();
         join.global = true;
         let translated =
-            translate_join::<TestDirection<false>>(&join, &schema, &options, &mut |_| {}).unwrap();
+            translate_join::<TestDirection<false>, ParserDB>(&join, &schema, &options, &mut |_| {})
+                .unwrap();
         assert!(translated.global);
     }
 
@@ -6813,9 +7120,13 @@ mod tests {
             constraint: JoinConstraint::On(parse_expr("t.id = u.id")),
             match_condition: parse_expr("t.id > u.id"),
         };
-        let translated_as_of =
-            translate_join_operator::<TestDirection<true>>(&as_of, &schema, &options, &mut |_| {})
-                .unwrap();
+        let translated_as_of = translate_join_operator::<TestDirection<true>, ParserDB>(
+            &as_of,
+            &schema,
+            &options,
+            &mut |_| {},
+        )
+        .unwrap();
         let JoinOperator::AsOf { match_condition, .. } = translated_as_of else {
             panic!("expected AS OF join");
         };
@@ -6825,7 +7136,7 @@ mod tests {
             expr: parse_expr("a"),
             alias: sqlparser::ast::Ident::new("a1"),
         };
-        let translated_alias = translate_select_item::<TestDirection<true>>(
+        let translated_alias = translate_select_item::<TestDirection<true>, ParserDB>(
             &alias_item,
             &schema,
             &options,
@@ -6928,7 +7239,7 @@ mod tests {
     fn expected_order_by_over_interval(
         order_by_expr: &sqlparser::ast::OrderByExpr,
         schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, ParserDB>,
     ) -> sqlparser::ast::OrderByExpr {
         use crate::impls::interval::keys::position_key;
 
@@ -6952,8 +7263,9 @@ mod tests {
         };
         let pipe = sqlparser::ast::PipeOperator::OrderBy { exprs: vec![order_by_expr.clone()] };
         let expected = expected_order_by_over_interval(&order_by_expr, &schema, &options);
-        let translated = translate_pipe_operator::<Forward>(&pipe, &schema, &options, &mut |_| {})
-            .expect("a pipe ORDER BY over an interval keeps the position key");
+        let translated =
+            translate_pipe_operator::<Forward, ParserDB>(&pipe, &schema, &options, &mut |_| {})
+                .expect("a pipe ORDER BY over an interval keeps the position key");
         assert_eq!(translated, sqlparser::ast::PipeOperator::OrderBy { exprs: vec![expected] });
     }
 
@@ -6991,8 +7303,9 @@ mod tests {
             alias: None,
         };
         let expected = expected_order_by_over_interval(&order_by_expr, &schema, &options);
-        let translated = translate_table_factor::<Forward>(&table, &schema, &options, &mut |_| {})
-            .expect("a MATCH_RECOGNIZE order by over an interval keeps the position key");
+        let translated =
+            translate_table_factor::<Forward, ParserDB>(&table, &schema, &options, &mut |_| {})
+                .expect("a MATCH_RECOGNIZE order by over an interval keeps the position key");
         assert_eq!(
             translated,
             TableFactor::MatchRecognize {
@@ -7032,9 +7345,13 @@ mod tests {
         };
         let expected = ob.clone();
         let source = PivotValueSource::Any(vec![ob]);
-        let got =
-            translate_pivot_value_source::<TestDirection<false>>(&source, &s, &o, &mut |_| {})
-                .expect("a pivot ANY value source translates its order by");
+        let got = translate_pivot_value_source::<TestDirection<false>, ParserDB>(
+            &source,
+            &s,
+            &o,
+            &mut |_| {},
+        )
+        .expect("a pivot ANY value source translates its order by");
         assert_eq!(got, PivotValueSource::Any(vec![expected]));
     }
 
@@ -7063,7 +7380,7 @@ mod tests {
 
     /// Answers `"column"` for every table column a definition reads.
     #[expect(clippy::unnecessary_wraps, reason = "the reader `evaluate_definition` takes")]
-    fn read_column(_: &super::ColumnDeclaration<'_>) -> Option<&'static str> {
+    fn read_column(_: &super::ColumnDeclaration<'_, ParserDB>) -> Option<&'static str> {
         Some("column")
     }
 
@@ -7072,7 +7389,7 @@ mod tests {
     fn read_expression(
         _: &Expr,
         _: &ParserDB,
-        _: &crate::options::TranslationContext<'_>,
+        _: &crate::options::TranslationContext<'_, ParserDB>,
     ) -> Result<Option<&'static str>, crate::errors::Error> {
         Ok(Some("expression"))
     }
@@ -7257,7 +7574,7 @@ mod tests {
 
         /// Answers the type of every column a definition reads.
         #[expect(clippy::unnecessary_wraps, reason = "the reader `evaluate_definition` takes")]
-        fn read_type(column: &super::ColumnDeclaration<'_>) -> Option<DataType> {
+        fn read_type(column: &super::ColumnDeclaration<'_, ParserDB>) -> Option<DataType> {
             Some(column.data_type().clone())
         }
         /// Answers no type for an expression, which no case here reads.
@@ -7265,7 +7582,7 @@ mod tests {
         fn read_no_expression(
             _: &Expr,
             _: &ParserDB,
-            _: &crate::options::TranslationContext<'_>,
+            _: &crate::options::TranslationContext<'_, ParserDB>,
         ) -> Result<Option<DataType>, crate::errors::Error> {
             Ok(None)
         }

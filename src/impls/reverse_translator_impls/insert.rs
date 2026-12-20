@@ -3,7 +3,7 @@
 
 use sql_traits::{
     errors::LookupError,
-    structs::{ColumnScope, IdentifierCase, ParserDB, QueryOutput},
+    structs::{ColumnScope, IdentifierCase, QueryOutput},
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike, TriggerLike},
 };
 use sqlparser::ast::{
@@ -46,9 +46,9 @@ use crate::{
 /// row is deleted or blanked on one side and untouched on the other, and a
 /// second unique constraint lets SQLite delete two rows where PostgreSQL raises
 /// a duplicate key.
-fn reject_unfaithful_replace(
-    schema: &ParserDB,
-    table: &<ParserDB as DatabaseLike>::Table,
+fn reject_unfaithful_replace<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    table: &<DB as DatabaseLike>::Table,
 ) -> Result<(), Error> {
     let name = table.table_name();
 
@@ -97,9 +97,9 @@ fn reject_unfaithful_replace(
 }
 
 /// The `ON DELETE` actions that change a child row, spelled as written.
-fn row_changing_delete_action(
-    foreign_key: &<ParserDB as DatabaseLike>::ForeignKey,
-    schema: &ParserDB,
+fn row_changing_delete_action<DB: sql_traits::traits::DatabaseLike>(
+    foreign_key: &<DB as DatabaseLike>::ForeignKey,
+    schema: &DB,
 ) -> Option<&'static str> {
     match foreign_key.on_delete(schema) {
         ReferentialAction::Cascade => Some("CASCADE"),
@@ -119,10 +119,10 @@ fn unfaithful_replace(table: &str, because: &str) -> Error {
 }
 
 /// Resolves the target table for reverse upsert reconstruction.
-fn resolve_insert_table<'a>(
-    schema: &'a ParserDB,
+fn resolve_insert_table<'a, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'a DB,
     table: &TableObject,
-) -> Result<&'a <ParserDB as DatabaseLike>::Table, Error> {
+) -> Result<&'a <DB as DatabaseLike>::Table, Error> {
     let TableObject::TableName(table_name) = table else {
         return Err(Error::reverse_refusal(
             "INSERT OR REPLACE with table function is not supported".to_string(),
@@ -133,9 +133,9 @@ fn resolve_insert_table<'a>(
         .ok_or_else(|| Error::TableNotFoundInSchema { table_name: table_name.to_string() })
 }
 
-fn get_primary_key_columns(
-    schema: &ParserDB,
-    table: &<ParserDB as DatabaseLike>::Table,
+fn get_primary_key_columns<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    table: &<DB as DatabaseLike>::Table,
 ) -> Result<Vec<String>, LookupError> {
     Ok(table.primary_key_columns(schema)?.map(|c| c.column_name().to_string()).collect())
 }
@@ -145,9 +145,9 @@ fn get_primary_key_columns(
 /// SQLite allows `INSERT ... VALUES (...)` without an explicit column list.
 /// For upsert reconstruction, we treat that form as "all table columns in
 /// schema order".
-fn resolve_insert_columns(
-    schema: &ParserDB,
-    table: &<ParserDB as DatabaseLike>::Table,
+fn resolve_insert_columns<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    table: &<DB as DatabaseLike>::Table,
     explicit_columns: &[Ident],
 ) -> Result<Vec<Ident>, LookupError> {
     if !explicit_columns.is_empty() {
@@ -247,9 +247,9 @@ fn build_upsert_on_conflict(
 /// The relation `insert` writes, a table or a view, under the name the
 /// statement exposes it by, with the query a scope over its columns is built
 /// from.
-fn written_relation<'i>(
+fn written_relation<'i, DB: sql_traits::traits::DatabaseLike>(
     insert: &'i Insert,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Option<(&'i Ident, Query)>, Error> {
     let TableObject::TableName(name) = &insert.table else { return Ok(None) };
     let Some(table_name) = last_ident(name) else { return Ok(None) };
@@ -262,10 +262,10 @@ fn written_relation<'i>(
 
 /// The column each value of `insert`'s rows fills, in order, the columns
 /// `query` selects from the written relation when the statement lists none.
-fn written_columns(
+fn written_columns<DB: sql_traits::traits::DatabaseLike>(
     insert: &Insert,
     query: &Query,
-    scope: &ColumnScope<'_, '_, ParserDB>,
+    scope: &ColumnScope<'_, '_, DB>,
 ) -> Vec<Option<Ident>> {
     if !insert.columns.is_empty() {
         return insert.columns.iter().map(|column| last_ident(column).cloned()).collect();
@@ -293,7 +293,10 @@ fn written_columns(
 /// SQLite fills the primary key from its implicit rowid, which PostgreSQL has
 /// no counterpart for, so the emitted statement would fail at the server with
 /// a not-null violation.
-fn refuse_default_values_without_defaults(insert: &Insert, schema: &ParserDB) -> Result<(), Error> {
+fn refuse_default_values_without_defaults<DB: sql_traits::traits::DatabaseLike>(
+    insert: &Insert,
+    schema: &DB,
+) -> Result<(), Error> {
     if insert.source.is_some() || !insert.columns.is_empty() || !insert.assignments.is_empty() {
         return Ok(());
     }
@@ -318,14 +321,13 @@ fn refuse_default_values_without_defaults(insert: &Insert, schema: &ParserDB) ->
 }
 
 impl ReverseTranslator for Insert {
-    type Schema = ParserDB;
     type PostgresEntry = Insert;
 
     #[allow(clippy::too_many_lines)]
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, Error> {
         // Databricks SQL, parseable in every dialect since upstream #2403;
         // the rebuild below would silently drop the name-matched columns.
@@ -389,7 +391,7 @@ impl ReverseTranslator for Insert {
             .transpose()?;
 
         // Reverse translate RETURNING clause if present
-        let returning = translate_returning::<Reverse>(
+        let returning = translate_returning::<Reverse, DB>(
             self.returning.as_deref(),
             schema,
             options,
@@ -515,7 +517,7 @@ impl ReverseTranslator for Insert {
         if let Some(OnInsert::OnConflict(on_conflict)) = &self.on
             && let OnConflictAction::DoUpdate(do_update) = &on_conflict.action
         {
-            let mut translated = translate_on_conflict_do_update::<Reverse>(
+            let mut translated = translate_on_conflict_do_update::<Reverse, DB>(
                 do_update,
                 schema,
                 options,
@@ -523,7 +525,7 @@ impl ReverseTranslator for Insert {
                 &mut |_| {},
             )?;
             let mut conflict_target = on_conflict.conflict_target.clone();
-            translate_conflict_predicate::<Reverse>(
+            translate_conflict_predicate::<Reverse, DB>(
                 &mut conflict_target,
                 schema,
                 options,
@@ -544,7 +546,12 @@ impl ReverseTranslator for Insert {
             action: OnConflictAction::DoNothing,
         })) = &mut insert.on
         {
-            translate_conflict_predicate::<Reverse>(conflict_target, schema, options, &mut |_| {})?;
+            translate_conflict_predicate::<Reverse, DB>(
+                conflict_target,
+                schema,
+                options,
+                &mut |_| {},
+            )?;
         }
 
         // Minor units back to decimals, storage wrappers back to the declared

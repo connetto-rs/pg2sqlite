@@ -23,21 +23,21 @@ use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{
         ActingRole, ExpressionContext, ExpressionScope, GateTerm, GatedCommand, IdentifierCase,
-        ParserDB, RowGate, RowSecurity, RowStatement, RowVersion, TargetName,
+        RowGate, RowSecurity, RowStatement, RowVersion, TargetName,
     },
-    traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike, TriggerLike},
+    traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike},
     utils::walk::{walk_expressions, walk_mut},
 };
 use sqlparser::{
     ast::{
         Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
-        CreatePolicy, CreateTable, CreateTrigger, DataType, Expr, Function, FunctionArg,
-        FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
-        FunctionDesc, HavingBound, Ident, InTarget, JoinConstraint, JoinOperator,
-        ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction, OnInsert,
-        SelectItem, SetExpr, Statement, TableAlias, TableFactor, TriggerEvent, TriggerExecBody,
-        TriggerExecBodyType, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator, Value,
-        ValueWithSpan, VisitorMut, WindowType,
+        CreateTable, CreateTrigger, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+        FunctionArgumentClause, FunctionArgumentList, FunctionArguments, FunctionDesc, HavingBound,
+        Ident, InTarget, JoinConstraint, JoinOperator, ListAggOnOverflow, ObjectName,
+        ObjectNamePart, OnConflict, OnConflictAction, OnInsert, SelectItem, SetExpr, Statement,
+        TableAlias, TableFactor, TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject,
+        TriggerObjectKind, TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut,
+        WindowType,
     },
     tokenizer::{Token, Word},
 };
@@ -134,10 +134,10 @@ impl TriggerColumn {
 ///
 /// Propagates a lookup failure, and a default that cannot be expressed at the
 /// column's scale, or a UUID BLOB column whose default is not a valid UUID.
-pub(super) fn trigger_columns(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: Option<&RoleTable>,
 ) -> Result<Vec<TriggerColumn>, Error> {
     table
@@ -256,11 +256,11 @@ fn reads_prefixed_column(expr: &Expr, prefix: &str, column: &str) -> bool {
 /// # Errors
 ///
 /// Returns the lookup errors resolving the names runs into.
-fn qualify_row_columns(
+fn qualify_row_columns<DB: sql_traits::traits::DatabaseLike>(
     expression: &mut Expr,
     prefix: &str,
-    table: &CreateTable,
-    schema: &ParserDB,
+    table: &DB::Table,
+    schema: &DB,
 ) -> Result<(), Error> {
     let row_reads = {
         let context = ExpressionContext::for_expression(
@@ -350,12 +350,12 @@ enum GuardKind {
 /// # Errors
 ///
 /// Propagates a schema lookup failure.
-fn guard_substitutions(
+fn guard_substitutions<DB: sql_traits::traits::DatabaseLike>(
     columns: &[TriggerColumn],
     kind: GuardKind,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
 ) -> Result<Vec<GuardSubstitution>, Error> {
     let supplied: Vec<GuardSubstitution> = if kind == GuardKind::Insert {
         columns
@@ -410,10 +410,10 @@ fn guard_substitutions(
 /// # Errors
 ///
 /// Propagates a schema lookup failure.
-fn stored_substitutions(
+fn stored_substitutions<DB: sql_traits::traits::DatabaseLike>(
     columns: &[TriggerColumn],
-    table: &CreateTable,
-    schema: &ParserDB,
+    table: &DB::Table,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Vec<GuardSubstitution>, Error> {
     if columns.iter().all(|column| column.projected) {
@@ -493,7 +493,7 @@ fn constant_truth(expr: &Expr) -> Option<bool> {
 
 /// The policies one row version passes, as `sql-traits` settles them for the
 /// acting role.
-type PolicyGate<'s> = RowGate<'s, CreatePolicy>;
+type PolicyGate<'s, DB> = RowGate<'s, <DB as DatabaseLike>::Policy>;
 
 /// How a policy set constrains rows once permissive and restrictive policies
 /// are combined.
@@ -510,11 +510,11 @@ enum PolicyPredicate {
 /// # Errors
 ///
 /// Fails as `decided_condition` does.
-fn decided_term<'db>(
-    term: &GateTerm<'db, CreatePolicy>,
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'db, DB::Policy>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Cow<'db, Expr>, Error> {
     let scope =
         sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
@@ -532,12 +532,12 @@ fn decided_term<'db>(
 ///
 /// `bindings` says what a `NEW.<column>` or `OLD.<column>` reference stands
 /// for where the value reaching the trigger is not the value the row carries.
-fn combine_policy_predicates(
-    gate: Option<&PolicyGate<'_>>,
+fn combine_policy_predicates<DB: sql_traits::traits::DatabaseLike>(
+    gate: Option<&PolicyGate<'_, DB>>,
     bindings: PolicyBindings<'_>,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<PolicyPredicate, Error> {
     let Some(gate) = gate else { return Ok(PolicyPredicate::AllowAll) };
@@ -663,12 +663,12 @@ fn combine_policy_predicates(
 /// # Errors
 ///
 /// Fails as [`decided_term`] and [`qualify_row_columns`] do.
-fn row_term(
-    term: &GateTerm<'_, CreatePolicy>,
+fn row_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB::Policy>,
     prefix: Option<&str>,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
 ) -> Result<Expr, Error> {
     let mut expr = decided_term(term, table, schema, options)?;
     if let Some(prefix) = prefix {
@@ -678,16 +678,16 @@ fn row_term(
     Ok(transform_expr(&expr, options, table, schema, prefix, Some(ctx.as_rename_tuple())))
 }
 
-fn collect_column_names(
-    table: &CreateTable,
-    schema: &ParserDB,
+fn collect_column_names<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
 ) -> Result<Vec<String>, LookupError> {
     Ok(table.columns(schema)?.map(|c| c.column_name().to_string()).collect())
 }
 
-fn collect_pk_column_names(
-    table: &CreateTable,
-    schema: &ParserDB,
+fn collect_pk_column_names<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
 ) -> Result<Vec<String>, LookupError> {
     Ok(table.primary_key_columns(schema)?.map(|c| c.column_name().to_string()).collect())
 }
@@ -695,14 +695,14 @@ fn collect_pk_column_names(
 /// Returns `expr` with session-variable calls, subqueries, and caller-declared
 /// functions replaced by replayable placeholders, so `is_replayable` focuses
 /// on scalar volatile calls rather than flagging these stable constructs.
-fn scrub_policy_stable_exprs(
+fn scrub_policy_stable_exprs<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Expr {
-    struct Scrubber<'a, 'o> {
-        options: &'a crate::options::TranslationContext<'o>,
+    struct Scrubber<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
+        options: &'a crate::options::TranslationContext<'o, DB>,
     }
-    impl VisitorMut for Scrubber<'_, '_> {
+    impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for Scrubber<'_, '_, DB> {
         type Break = ();
         fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
             match expr {
@@ -758,12 +758,12 @@ struct WriteGuard {
 /// # Errors
 ///
 /// Returns the refusal, or the errors resolving the check's names.
-fn refuse_volatile_checked_defaults(
+fn refuse_volatile_checked_defaults<DB: sql_traits::traits::DatabaseLike>(
     columns: &[TriggerColumn],
-    gate: Option<&PolicyGate<'_>>,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    gate: Option<&PolicyGate<'_, DB>>,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
 ) -> Result<(), Error> {
     let Some(gate) = gate else { return Ok(()) };
     let volatile: Vec<_> = columns
@@ -795,12 +795,12 @@ fn refuse_volatile_checked_defaults(
 /// Builds the write-guard predicates for one DML event from `rows`, the
 /// answer for the statement the event stands for, on the view `grants`
 /// projects, or on the backing table when `grants` is `None`.
-fn build_write_guard(
-    rows: &Rows<'_>,
+fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
+    rows: &Rows<'_, DB>,
     kind: GuardKind,
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: Option<&RoleTable>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<WriteGuard, Error> {
@@ -862,7 +862,7 @@ fn build_write_guard(
             ));
         }
     }
-    let mut combine = |gate: Option<&PolicyGate<'_>>, prefix, substitutions| {
+    let mut combine = |gate: Option<&PolicyGate<'_, DB>>, prefix, substitutions| {
         combine_policy_predicates(
             gate,
             PolicyBindings { prefix: Some(prefix), substitutions, stored: &stored },
@@ -895,10 +895,10 @@ fn build_write_guard(
 /// # Errors
 ///
 /// As [`has_backing_table`].
-pub(crate) fn table_has_backing(
+pub(crate) fn table_has_backing<DB: sql_traits::traits::DatabaseLike>(
     table_name: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     match schema.table_by_target(TargetName::new(table_name, false), IdentifierCase::AsWritten)? {
         Some(table) => has_backing_table(table, schema, options),
@@ -917,11 +917,11 @@ pub(crate) fn table_has_backing(
 /// # Errors
 ///
 /// As [`has_backing_table`] and [`super::overlay::is_overlaid`].
-pub(crate) fn resolve_trigger_table_name(
+pub(crate) fn resolve_trigger_table_name<DB: sql_traits::traits::DatabaseLike>(
     base_name: &str,
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<String, Error> {
     let rows = if has_backing_table(table, schema, options)? {
         let suffix = options.get_rls_table_suffix();
@@ -982,17 +982,17 @@ fn build_row_identity_clause(columns: &[String], pk_columns: &[String]) -> Expr 
 
 /// What row-level security applies to one statement shape, for the acting
 /// role.
-enum Rows<'s> {
+enum Rows<'s, DB: DatabaseLike> {
     /// The role is exempt, so every row passes.
     Exempt,
     /// The gates a row passes.
-    Gated(Vec<PolicyGate<'s>>),
+    Gated(Vec<PolicyGate<'s, DB>>),
 }
 
-impl<'s> Rows<'s> {
+impl<'s, DB: DatabaseLike> Rows<'s, DB> {
     /// The gate `command`'s policies put on `row`, or `None` where the role is
     /// exempt or the statement puts no such gate.
-    fn gate(&self, command: GatedCommand, row: RowVersion) -> Option<&PolicyGate<'s>> {
+    fn gate(&self, command: GatedCommand, row: RowVersion) -> Option<&PolicyGate<'s, DB>> {
         match self {
             Self::Exempt => None,
             Self::Gated(gates) => {
@@ -1014,10 +1014,10 @@ impl<'s> Rows<'s> {
 ///
 /// The schema owner role owns what the schema creates, and has to be declared
 /// too.
-fn acting_role<'s>(
-    schema: &'s ParserDB,
+fn acting_role<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
     options: &Pg2SqliteOptions,
-) -> Result<ActingRole<'s, <ParserDB as DatabaseLike>::Role>, Error> {
+) -> Result<ActingRole<'s, <DB as DatabaseLike>::Role>, Error> {
     if let Some(name) = options.get_schema_owner_role()
         && schema.role(name).is_none()
     {
@@ -1034,22 +1034,22 @@ fn acting_role<'s>(
 
 /// What row-level security applies to `statement` on `table`, as `sql-traits`
 /// answers it for the acting role.
-fn row_security<'s>(
-    table: &'s CreateTable,
-    schema: &'s ParserDB,
+fn row_security<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &'s DB::Table,
+    schema: &'s DB,
     statement: RowStatement,
     options: &Pg2SqliteOptions,
-) -> Result<Rows<'s>, Error> {
+) -> Result<Rows<'s, DB>, Error> {
     settled_rows(table, schema, statement, acting_role(schema, options)?)
 }
 
 /// What row-level security applies to `statement` on `table` for `role`.
-fn settled_rows<'s>(
-    table: &'s CreateTable,
-    schema: &'s ParserDB,
+fn settled_rows<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &'s DB::Table,
+    schema: &'s DB,
     statement: RowStatement,
-    role: ActingRole<'s, <ParserDB as DatabaseLike>::Role>,
-) -> Result<Rows<'s>, Error> {
+    role: ActingRole<'s, <DB as DatabaseLike>::Role>,
+) -> Result<Rows<'s, DB>, Error> {
     let answer = table.row_security(statement, role, schema);
     let refusal = |reason: String| Err(Error::forward_refusal(reason));
     match answer {
@@ -1090,7 +1090,7 @@ struct RlsTriggerContext<'a> {
 }
 
 impl<'a> RlsTriggerContext<'a> {
-    fn new(table: &'a CreateTable, options: &Pg2SqliteOptions) -> Self {
+    fn new<T: TableLike>(table: &'a T, options: &Pg2SqliteOptions) -> Self {
         let table_name = table.table_name();
         let inner_table_name = format!("{}{}", table_name, options.get_rls_table_suffix());
         Self { table_name, inner_table_name }
@@ -1103,12 +1103,12 @@ impl<'a> RlsTriggerContext<'a> {
 
 /// The trigger context and the row-security answer a write trigger generator
 /// reads for `statement` on `table`.
-fn write_trigger_prologue<'s>(
-    table: &'s CreateTable,
-    schema: &'s ParserDB,
+fn write_trigger_prologue<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &'s DB::Table,
+    schema: &'s DB,
     statement: RowStatement,
     options: &Pg2SqliteOptions,
-) -> Result<(RlsTriggerContext<'s>, Rows<'s>), Error> {
+) -> Result<(RlsTriggerContext<'s>, Rows<'s, DB>), Error> {
     Ok((RlsTriggerContext::new(table, options), row_security(table, schema, statement, options)?))
 }
 
@@ -1339,9 +1339,9 @@ pub fn validate_session_variables(
 /// literal whose stored value the input does not settle, and
 /// `Error::SessionVariableMappingNotFound` if any policy contains a session
 /// variable pattern without a corresponding SQLite function mapping.
-pub fn validate_table_policies(
-    table: &CreateTable,
-    schema: &ParserDB,
+pub fn validate_table_policies<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<(), Error> {
     for policy in table.policies(schema)? {
@@ -1406,11 +1406,11 @@ impl ColumnRefStrategy<'_> {
     }
 }
 
-fn transform_function_argument_clause_rls(
+fn transform_function_argument_clause_rls<DB: sql_traits::traits::DatabaseLike>(
     clause: &FunctionArgumentClause,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
     strategy: &ColumnRefStrategy<'_>,
 ) -> FunctionArgumentClause {
     match clause {
@@ -1450,11 +1450,11 @@ fn transform_function_argument_clause_rls(
     }
 }
 
-fn transform_window_frame_bound_rls(
+fn transform_window_frame_bound_rls<DB: sql_traits::traits::DatabaseLike>(
     bound: &sqlparser::ast::WindowFrameBound,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
     strategy: &ColumnRefStrategy<'_>,
 ) -> sqlparser::ast::WindowFrameBound {
     match bound {
@@ -1474,11 +1474,11 @@ fn transform_window_frame_bound_rls(
 
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn transform_expr_generic(
+fn transform_expr_generic<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
     strategy: &ColumnRefStrategy<'_>,
 ) -> Expr {
     let recurse = |e: &Expr| transform_expr_generic(e, options, table, schema, strategy);
@@ -1668,11 +1668,11 @@ fn transform_expr_generic(
     }
 }
 
-fn transform_expr(
+fn transform_expr<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
     prefix: Option<&str>,
     table_rename: Option<(&str, &str)>,
 ) -> Expr {
@@ -1685,11 +1685,11 @@ fn transform_expr(
     )
 }
 
-fn transform_query(
+fn transform_query<DB: sql_traits::traits::DatabaseLike>(
     query: &sqlparser::ast::Query,
-    options: &crate::options::TranslationContext<'_>,
-    table: &CreateTable,
-    schema: &ParserDB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
     prefix: Option<&str>,
     outer_table: Option<(&str, &str)>,
 ) -> sqlparser::ast::Query {
@@ -1749,9 +1749,9 @@ fn transform_query(
 /// table reference inside any arm (e.g. a `UNION ALL`) is reached; the `Query`
 /// case calls `transform_query` on the nested query.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn transform_set_expr(
+fn transform_set_expr<DB: sql_traits::traits::DatabaseLike>(
     set_expr: &sqlparser::ast::SetExpr,
-    context: &SubqueryTransformContext<'_>,
+    context: &SubqueryTransformContext<'_, DB>,
 ) -> sqlparser::ast::SetExpr {
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
@@ -1818,7 +1818,10 @@ fn transform_set_expr(
     }
 }
 
-fn transform_subquery_expression(expr: &Expr, context: &SubqueryTransformContext<'_>) -> Expr {
+fn transform_subquery_expression<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    context: &SubqueryTransformContext<'_, DB>,
+) -> Expr {
     transform_expr_generic(
         expr,
         context.options,
@@ -1828,18 +1831,26 @@ fn transform_subquery_expression(expr: &Expr, context: &SubqueryTransformContext
     )
 }
 
-#[derive(Clone, Copy)]
-struct SubqueryTransformContext<'a> {
-    options: &'a crate::options::TranslationContext<'a>,
-    table: &'a CreateTable,
-    schema: &'a ParserDB,
+struct SubqueryTransformContext<'a, DB: sql_traits::traits::DatabaseLike> {
+    options: &'a crate::options::TranslationContext<'a, DB>,
+    table: &'a DB::Table,
+    schema: &'a DB,
     prefix: Option<&'a str>,
     /// The guarded table's name and its backing table's, `None` once a `FROM`
     /// item in scope exposes the name and so shadows the guarded row.
     outer_table: Option<(&'a str, &'a str)>,
 }
 
-impl SubqueryTransformContext<'_> {
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for SubqueryTransformContext<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for SubqueryTransformContext<'_, DB> {}
+
+impl<DB: sql_traits::traits::DatabaseLike> SubqueryTransformContext<'_, DB> {
     /// The context of the expressions a `SELECT` reading `from` holds.
     fn within(&self, from: &[sqlparser::ast::TableWithJoins]) -> Self {
         let Some((outer_name, _)) = self.outer_table else { return *self };
@@ -1857,10 +1868,10 @@ impl SubqueryTransformContext<'_> {
 
 /// Transforms the items of `table_with_joins`, whose `FROM` list `inner` is
 /// the scope of and `context` the enclosing one.
-fn transform_table_with_joins_for_subquery(
+fn transform_table_with_joins_for_subquery<DB: sql_traits::traits::DatabaseLike>(
     table_with_joins: &mut sqlparser::ast::TableWithJoins,
-    context: &SubqueryTransformContext<'_>,
-    inner: &SubqueryTransformContext<'_>,
+    context: &SubqueryTransformContext<'_, DB>,
+    inner: &SubqueryTransformContext<'_, DB>,
 ) {
     transform_table_factor_for_subquery(&mut table_with_joins.relation, context, inner);
 
@@ -1870,10 +1881,10 @@ fn transform_table_with_joins_for_subquery(
     }
 }
 
-fn transform_table_factor_for_subquery(
+fn transform_table_factor_for_subquery<DB: sql_traits::traits::DatabaseLike>(
     factor: &mut TableFactor,
-    context: &SubqueryTransformContext<'_>,
-    inner: &SubqueryTransformContext<'_>,
+    context: &SubqueryTransformContext<'_, DB>,
+    inner: &SubqueryTransformContext<'_, DB>,
 ) {
     match factor {
         TableFactor::Derived { lateral, subquery, .. } => {
@@ -1895,9 +1906,9 @@ fn transform_table_factor_for_subquery(
     }
 }
 
-fn transform_join_operator_for_subquery(
+fn transform_join_operator_for_subquery<DB: sql_traits::traits::DatabaseLike>(
     join_operator: &mut JoinOperator,
-    context: &SubqueryTransformContext<'_>,
+    context: &SubqueryTransformContext<'_, DB>,
 ) {
     if let Some(JoinConstraint::On(expr)) = join_constraint_mut(join_operator) {
         *expr = transform_subquery_expression(expr, context);
@@ -1979,10 +1990,10 @@ fn transform_outer_table_refs(
 /// Single source of truth for whether a table's view denies every row, shared
 /// by the view generator and the decision to emit validation triggers, so the
 /// two cannot drift into disagreeing about the same table.
-fn rls_read_predicate(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn rls_read_predicate<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<PolicyPredicate, Error> {
     let rows = row_security(table, schema, RowStatement::Select, options)?;
@@ -2006,10 +2017,10 @@ fn rls_read_predicate(
 /// # Errors
 ///
 /// Fails as [`rls_read_predicate`] does.
-pub(crate) fn hiding_policies(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn hiding_policies<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Vec<String>>, Error> {
     if !table.has_row_level_security(schema)? {
         return Ok(None);
@@ -2049,10 +2060,10 @@ pub(crate) struct EnforcedClause<'s> {
 /// # Errors
 ///
 /// Fails as [`row_security`] and [`decided_term`] do.
-pub(crate) fn enforced_policy_clauses<'s>(
-    table: &'s CreateTable,
-    schema: &'s ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &'s DB::Table,
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<EnforcedClause<'s>>, Error> {
     let mut clauses = Vec::new();
     if !table.has_row_level_security(schema)? {
@@ -2087,10 +2098,10 @@ fn generated_object_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
 
-fn generate_rls_view_statement_with_context(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_rls_view_statement_with_context<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Statement, Error> {
@@ -2154,12 +2165,12 @@ fn rows_of(
 /// # Errors
 ///
 /// Fails as [`rls_read_predicate`] does.
-pub(crate) fn owner_read_rows(
-    table: &CreateTable,
-    owner: &<ParserDB as DatabaseLike>::Role,
+pub(crate) fn owner_read_rows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    owner: &<DB as DatabaseLike>::Role,
     backing: &ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Query>, Error> {
     let rows = settled_rows(table, schema, RowStatement::Select, ActingRole::Declared(owner))?;
@@ -2179,11 +2190,11 @@ pub(crate) fn owner_read_rows(
 }
 
 /// A write through a view running as `owner`, whom `table`'s policies bind.
-pub(crate) struct OwnerWrite<'a> {
+pub(crate) struct OwnerWrite<'a, DB: sql_traits::traits::DatabaseLike> {
     /// The table the write lands on.
-    pub(crate) table: &'a CreateTable,
+    pub(crate) table: &'a DB::Table,
     /// The view's owner.
-    pub(crate) owner: &'a <ParserDB as DatabaseLike>::Role,
+    pub(crate) owner: &'a <DB as DatabaseLike>::Role,
     /// The command written.
     pub(crate) event: crate::impls::derived_writes::Event,
     /// The condition picking the backing row the trigger's `OLD` stands for,
@@ -2194,7 +2205,7 @@ pub(crate) struct OwnerWrite<'a> {
     pub(crate) written: Option<Expr>,
 }
 
-impl OwnerWrite<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> OwnerWrite<'_, DB> {
     /// The statements holding the write to `owner`'s policies, the first to
     /// run before the write and the second after it.
     ///
@@ -2215,8 +2226,8 @@ impl OwnerWrite<'_> {
     /// Fails as [`row_security`] and translating the policies do.
     pub(crate) fn guards(
         mut self,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<(Vec<Statement>, Vec<Statement>), Error> {
         use crate::impls::derived_writes::Event;
@@ -2388,10 +2399,10 @@ impl OwnerWrite<'_> {
 ///
 /// Refuses policies PostgreSQL cannot settle for `owner`, and returns the
 /// lookup errors settling them meets.
-pub(crate) fn binds_owner(
-    table: &CreateTable,
-    owner: &<ParserDB as DatabaseLike>::Role,
-    schema: &ParserDB,
+pub(crate) fn binds_owner<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    owner: &<DB as DatabaseLike>::Role,
+    schema: &DB,
 ) -> Result<bool, Error> {
     let rows = settled_rows(table, schema, RowStatement::Select, ActingRole::Declared(owner))?;
     Ok(!matches!(rows, Rows::Exempt))
@@ -2404,11 +2415,11 @@ pub(crate) fn binds_owner(
 /// # Errors
 ///
 /// Fails as [`rls_read_predicate`] does.
-pub(crate) fn owner_lock_narrows(
-    table: &CreateTable,
-    owner: &<ParserDB as DatabaseLike>::Role,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn owner_lock_narrows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    owner: &<DB as DatabaseLike>::Role,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     let rows =
         settled_rows(table, schema, RowStatement::SelectLocking, ActingRole::Declared(owner))?;
@@ -2438,10 +2449,10 @@ pub(crate) fn owner_lock_narrows(
 /// # Errors
 ///
 /// Fails as [`rls_read_predicate`] does.
-pub(crate) fn locking_read_rows(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn locking_read_rows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Query>, Error> {
     let rows = row_security(table, schema, RowStatement::SelectLocking, options)?;
@@ -2493,10 +2504,10 @@ pub(crate) fn locking_read_rows(
 /// # Errors
 ///
 /// Propagates a lookup failure and a default that cannot be translated.
-pub(crate) fn generate_pass_through_view_statements(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn generate_pass_through_view_statements<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let grants = RoleTable::of(table, None, schema)?;
@@ -2572,11 +2583,11 @@ fn sequence_draw_gates<'a>(
 /// # Errors
 ///
 /// Propagates a default that cannot be translated.
-fn forwarding_insert(
+fn forwarding_insert<DB: sql_traits::traits::DatabaseLike>(
     backing: &str,
     columns: &[TriggerColumn],
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Statement, Error> {
     let written: Vec<&TriggerColumn> =
@@ -2610,9 +2621,9 @@ pub(crate) fn conflict_skipping_view(table: &str) -> String {
 /// # Errors
 ///
 /// Propagates a failed lookup of the table's row-level security.
-pub(crate) fn marks_forwarding(
-    table: &CreateTable,
-    schema: &ParserDB,
+pub(crate) fn marks_forwarding<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<bool, Error> {
     Ok(options.is_strict_rls_validation() && table.has_row_level_security(schema)?)
@@ -2622,10 +2633,10 @@ pub(crate) fn marks_forwarding(
 /// holds, the [`conflict_skipping_view`] with its own, forwarding the row
 /// `ON CONFLICT DO NOTHING`. PostgreSQL holds neither insert to the `SELECT`
 /// policies, so both triggers mark the row they forward.
-fn generate_insert_trigger_sql(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -2718,7 +2729,7 @@ fn generate_insert_trigger_sql(
 /// Whether the view holds a written row to `WITH CHECK` before the table's
 /// `BEFORE` triggers, which only an overlay, whose `TEMP` triggers fire oldest
 /// first, needs.
-fn view_checks_new_row(table: &CreateTable, options: &Pg2SqliteOptions) -> bool {
+fn view_checks_new_row<T: TableLike>(table: &T, options: &Pg2SqliteOptions) -> bool {
     super::overlay::is_overlaid(table, options)
 }
 
@@ -2947,10 +2958,10 @@ fn backing_abort_trigger(
 /// and, where [`marks_forwarding`] holds, a row the view did not forward to
 /// the `SELECT` policies too, as PostgreSQL does for the inserts strict
 /// validation sends past the view. That guard clears the view's mark.
-fn generate_insert_check_trigger_sql(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Statement>, Error> {
     let marks = marks_forwarding(table, schema, options)?;
@@ -3008,12 +3019,11 @@ fn generate_insert_check_trigger_sql(
 /// The prewalk stores the table, function and event of each `BEFORE` row
 /// trigger so this function can reach the maintenance assignments through
 /// the batch's schema, which has functions and tables but not triggers. A
-/// synthetic `CreateTrigger` carrying only the table and function fields lets
-/// `TriggerLike` do the lookup.
-fn maintains(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+/// synthetic `CreateTrigger` supplies the written trigger facts.
+fn maintains<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     event: MaintainedEvent,
 ) -> bool {
     let table_name = super::trigger_slots::TableKey::from(table);
@@ -3022,8 +3032,6 @@ fn maintains(
         .iter()
         .filter(|(trig_table, _, fired)| *trig_table == table_name && *fired == event)
         .any(|(_, fn_name, _)| {
-            // Synthetic trigger: only table_name and exec_body matter for
-            // TriggerLike; the rest are inert defaults.
             let synthetic = CreateTrigger {
                 or_alter: false,
                 temporary: false,
@@ -3033,7 +3041,7 @@ fn maintains(
                 period: Some(TriggerPeriod::Before),
                 period_before_table: true,
                 events: Vec::new(),
-                table_name: table.name.clone(),
+                table_name: crate::impls::object_name::stored_table_name(table),
                 referenced_table_name: None,
                 referencing: Vec::new(),
                 trigger_object: Some(TriggerObjectKind::ForEach(TriggerObject::Row)),
@@ -3046,7 +3054,14 @@ fn maintains(
                 statements: None,
                 characteristics: None,
             };
-            synthetic.is_maintenance_trigger(schema).unwrap_or(false)
+            let Ok(function) =
+                crate::impls::derived_writes::written_trigger_function(&synthetic, schema)
+            else {
+                return false;
+            };
+            crate::impls::written_trigger::written_facts(&synthetic, function, schema)
+                .is_maintenance_trigger(schema)
+                .unwrap_or(false)
         })
 }
 
@@ -3060,10 +3075,10 @@ fn maintains(
 /// row, while the existing row is the one the caller's `UPDATE` already
 /// answered `USING` for, so the guard holds the write of the `UPDATE` body
 /// to every predicate but `USING`.
-fn generate_update_check_trigger_sql(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Statement>, Error> {
     // Triggers cannot tell a blind write from one reading a column.
@@ -3114,10 +3129,10 @@ fn generate_update_check_trigger_sql(
     )))
 }
 
-fn generate_delete_check_trigger_sql(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_delete_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Statement>, Error> {
     if options.get_rls_exemption_function().is_none() {
@@ -3190,9 +3205,9 @@ fn ignored_write_body(exemption: Option<Expr>) -> Vec<Statement> {
 /// # Errors
 ///
 /// Propagates a schema lookup failure.
-fn unreadable_key_column(
-    table: &CreateTable,
-    schema: &ParserDB,
+fn unreadable_key_column<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
     grants: &RoleTable,
 ) -> Result<Option<String>, Error> {
     let primary_key = collect_pk_column_names(table, schema)?;
@@ -3222,10 +3237,10 @@ fn view_trigger(
 /// assignment to a column the role may not update, which SQLite fires first
 /// since it fires the newest trigger first, as PostgreSQL checks privileges
 /// before policies.
-fn generate_update_trigger_sql(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_update_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -3262,10 +3277,10 @@ fn generate_update_trigger_sql(
     Ok(triggers)
 }
 
-fn update_body(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn update_body<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -3338,10 +3353,10 @@ fn update_body(
     })
 }
 
-fn generate_delete_trigger_sql(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_delete_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Statement, Error> {
@@ -3369,10 +3384,10 @@ fn generate_delete_trigger_sql(
     ))
 }
 
-fn delete_body(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn delete_body<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -3439,10 +3454,10 @@ fn delete_body(
 /// # Errors
 ///
 /// Propagates a lookup failure and a default that cannot be translated.
-fn generate_readonly_view_trigger_sql(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_readonly_view_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -3463,10 +3478,10 @@ fn generate_readonly_view_trigger_sql(
 /// # Errors
 ///
 /// Propagates a lookup failure and a default that cannot be translated.
-fn forwarding_view_triggers(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn forwarding_view_triggers<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     refusal: Option<&Statement>,
     emit: crate::warnings::WarningSink<'_>,
@@ -3539,10 +3554,10 @@ fn forwarding_view_triggers(
 /// # Errors
 ///
 /// Fails as [`super::definer::and_system_frames`] does.
-fn generate_readonly_backing_guard_sql(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn generate_readonly_backing_guard_sql<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     if options.get_rls_exemption_function().is_none() {
         return Ok(Vec::new());
@@ -3583,10 +3598,10 @@ fn generate_readonly_backing_guard_sql(
 ///
 /// Returns an error if table metadata or policy expressions cannot be
 /// resolved, or a table with row-level security has no audit table.
-pub(crate) fn generate_view_statements(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -3667,10 +3682,10 @@ pub(crate) fn generate_view_statements(
 /// # Errors
 ///
 /// Returns an error if table metadata or policy expressions cannot be resolved.
-pub(crate) fn generate_rls_statements_with_context(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+pub(crate) fn generate_rls_statements_with_context<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let grants = RoleTable::of(table, None, schema)?;
@@ -3680,7 +3695,7 @@ pub(crate) fn generate_rls_statements_with_context(
 #[cfg(test)]
 fn generate_rls_statements(
     table: &CreateTable,
-    schema: &ParserDB,
+    schema: &sql_traits::structs::ParserDB,
     options: &Pg2SqliteOptions,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -3691,10 +3706,10 @@ fn generate_rls_statements(
 /// Renames a CREATE TABLE statement to use the inner table name for RLS.
 /// Also updates any foreign key references to other RLS tables.
 #[must_use]
-pub(crate) fn rename_table_for_rls(
+pub(crate) fn rename_table_for_rls<DB: sql_traits::traits::DatabaseLike>(
     create_table: &CreateTable,
     options: &Pg2SqliteOptions,
-    _schema: &ParserDB,
+    _schema: &DB,
 ) -> CreateTable {
     let suffix = options.get_rls_table_suffix();
     let mut renamed = create_table.clone();
@@ -3997,9 +4012,9 @@ fn audit_id_column() -> ColumnDef {
 /// # Errors
 ///
 /// Returns an error if the table metadata cannot be resolved.
-pub fn generate_rls_validation_statements(
-    table: &CreateTable,
-    schema: &ParserDB,
+pub fn generate_rls_validation_statements<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
     options: &Pg2SqliteOptions,
     audit_table_name: &str,
 ) -> Result<Vec<Statement>, Error> {
@@ -4111,7 +4126,7 @@ mod tests {
     /// by `prefix` and then transformed, as `combine_policy_predicates` does.
     fn guarded(
         expr: &Expr,
-        options: &crate::options::TranslationContext<'_>,
+        options: &crate::options::TranslationContext<'_, ParserDB>,
         table: &<ParserDB as DatabaseLike>::Table,
         schema: &ParserDB,
         prefix: &str,

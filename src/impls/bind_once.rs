@@ -27,22 +27,22 @@ use crate::{
 /// where SQLite allows one and no operand holds an aggregate or window call,
 /// which the subquery would evaluate over its own single row. Elsewhere they
 /// repeat when they hold no other repeating lowering.
-pub(crate) fn bind_once<const N: usize>(
+pub(crate) fn bind_once<const N: usize, DB: sql_traits::traits::DatabaseLike>(
     construct: &str,
     sources: [&Expr; N],
     translated: [Expr; N],
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
     form: impl FnOnce(&[Expr; N]) -> Expr,
 ) -> Result<Expr, Error> {
     try_bind_once(construct, sources, translated, options, |operands| Ok(form(operands)))
 }
 
 /// [`bind_once`] of a `form` that may refuse its operands.
-pub(crate) fn try_bind_once<const N: usize>(
+pub(crate) fn try_bind_once<const N: usize, DB: sql_traits::traits::DatabaseLike>(
     construct: &str,
     sources: [&Expr; N],
     translated: [Expr; N],
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
     form: impl FnOnce(&[Expr; N]) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
     let compound = || sources.iter().zip(&translated).filter(|(_, operand)| !is_atomic(operand));

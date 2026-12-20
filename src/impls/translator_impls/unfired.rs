@@ -13,7 +13,6 @@ use alloc::{collections::BTreeSet, rc::Rc};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
     traits::{DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, ViewLike},
     utils::walk::walk_relations,
 };
@@ -36,7 +35,7 @@ use crate::{
     traits::schema::trigger_function,
 };
 
-type Role = <ParserDB as DatabaseLike>::Role;
+type Role<DB> = <DB as DatabaseLike>::Role;
 
 /// The triggers of one schema the acting role never fires, by their table
 /// and their folded name.
@@ -66,9 +65,9 @@ impl Unfired {
 ///
 /// Refuses an acting role the deployment or the schema does not declare, and
 /// propagates a lookup failure.
-pub(crate) fn unfired(
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn unfired<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Rc<Unfired>, Error> {
     let Some(role) = session_variable::acting_role(schema, options)? else {
         return Ok(Rc::default());
@@ -90,10 +89,10 @@ pub(crate) fn unfired(
 /// # Errors
 ///
 /// Fails as [`unfired`] does.
-pub(crate) fn is_unfired(
+pub(crate) fn is_unfired<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     Ok(unfired(schema, options)?.holds(&table_key(&trigger.table_name), &folded(&trigger.name)))
 }
@@ -104,10 +103,10 @@ pub(crate) fn is_unfired(
 /// writes cannot be read runs, since it may write any table. The writes of a
 /// body are read as [`function_writes`] reads them for a write left off the
 /// replica.
-fn read(
-    schema: &ParserDB,
-    role: &Role,
-    options: &TranslationContext<'_>,
+fn read<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    role: &Role<DB>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Unfired, Error> {
     // The relations, folded, a write the role makes reaches, so that every
     // trigger on one fires.
@@ -203,12 +202,12 @@ fn read(
 /// Whether a write `role` makes fires `trigger`, its table being reached or
 /// the role holding the privilege for one of its events there. An
 /// `INSTEAD OF` trigger, on a view, fires.
-fn fires(
+fn fires<DB: sql_traits::traits::DatabaseLike>(
     trigger: &TableTrigger,
     reached: &BTreeSet<String>,
-    role: &Role,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    role: &Role<DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     if matches!(trigger.period, Some(TriggerPeriod::InsteadOf))
         || reached.contains(&trigger.table.name)

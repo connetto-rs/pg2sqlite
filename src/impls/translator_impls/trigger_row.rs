@@ -12,7 +12,6 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, TableLike},
     utils::walk::{WalkMut, walk_mut},
 };
@@ -66,19 +65,24 @@ impl PseudoRow {
 
 /// The table a row trigger fires on, and which of `NEW` and `OLD` its events
 /// give it.
-#[derive(Clone, Copy)]
-pub(crate) struct TriggerRows<'a> {
-    table: &'a <ParserDB as DatabaseLike>::Table,
+pub(crate) struct TriggerRows<'a, DB: sql_traits::traits::DatabaseLike> {
+    table: &'a <DB as DatabaseLike>::Table,
     new: bool,
     old: bool,
 }
 
-impl<'a> TriggerRows<'a> {
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for TriggerRows<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for TriggerRows<'_, DB> {}
+
+impl<'a, DB: sql_traits::traits::DatabaseLike> TriggerRows<'a, DB> {
     /// The rows a trigger on `table` firing for `events` reads.
-    pub(crate) fn new(
-        table: &'a <ParserDB as DatabaseLike>::Table,
-        events: &[TriggerEvent],
-    ) -> Self {
+    pub(crate) fn new(table: &'a <DB as DatabaseLike>::Table, events: &[TriggerEvent]) -> Self {
         let any = |wanted: fn(&TriggerEvent) -> bool| events.iter().any(wanted);
         Self {
             table,
@@ -94,7 +98,7 @@ impl<'a> TriggerRows<'a> {
     }
 
     /// The whole row `expr` reads, or `None` when it reads something else.
-    pub(crate) fn row(self, expr: &Expr) -> Option<TriggerRow<'a>> {
+    pub(crate) fn row(self, expr: &Expr) -> Option<TriggerRow<'a, DB>> {
         let expr = unnest(expr);
         let Expr::Identifier(name) = expr else { return None };
         let which = PseudoRow::named(name)?;
@@ -117,7 +121,7 @@ impl<'a> TriggerRows<'a> {
         self,
         node: &mut N,
         record: &dyn Fn(&Ident) -> Option<Ident>,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Result<(), Error> {
         match walk_mut(node, &mut Unstar { rows: self, record, schema }) {
             ControlFlow::Break(error) => Err(error),
@@ -131,7 +135,7 @@ impl<'a> TriggerRows<'a> {
         self,
         name: &ObjectName,
         record: &dyn Fn(&Ident) -> Option<Ident>,
-    ) -> Option<(Ident, TriggerRow<'a>)> {
+    ) -> Option<(Ident, TriggerRow<'a, DB>)> {
         let [part] = name.0.as_slice() else { return None };
         let written = part.as_ident()?;
         let row =
@@ -142,8 +146,8 @@ impl<'a> TriggerRows<'a> {
 }
 
 /// One of a row trigger's two rows, read whole.
-pub(crate) struct TriggerRow<'a> {
-    rows: TriggerRows<'a>,
+pub(crate) struct TriggerRow<'a, DB: sql_traits::traits::DatabaseLike> {
+    rows: TriggerRows<'a, DB>,
     which: PseudoRow,
     /// Whether the event gives the trigger this row. PostgreSQL reads `OLD`
     /// in an insert and `NEW` in a delete as `NULL`, and SQLite refuses to
@@ -152,7 +156,7 @@ pub(crate) struct TriggerRow<'a> {
 }
 
 /// `column`'s name, spelled as it was declared.
-fn declared_name(column: &<ParserDB as DatabaseLike>::Column) -> Ident {
+fn declared_name<T: sql_traits::traits::ColumnLike>(column: &T) -> Ident {
     if column.column_name_is_quoted() {
         Ident::with_quote('"', column.column_name())
     } else {
@@ -160,10 +164,10 @@ fn declared_name(column: &<ParserDB as DatabaseLike>::Column) -> Ident {
     }
 }
 
-impl TriggerRow<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> TriggerRow<'_, DB> {
     /// The reference that reads `column` from this row, spelled as the column
     /// was declared.
-    fn reference(&self, column: &<ParserDB as DatabaseLike>::Column) -> Expr {
+    fn reference(&self, column: &<DB as DatabaseLike>::Column) -> Expr {
         Expr::CompoundIdentifier(vec![Ident::new(self.which.keyword()), declared_name(column)])
     }
 
@@ -173,7 +177,7 @@ impl TriggerRow<'_> {
     /// # Errors
     ///
     /// Returns an error when the schema cannot list the table's columns.
-    fn columns(&self, schema: &ParserDB) -> Result<Vec<(Ident, Expr)>, Error> {
+    fn columns(&self, schema: &DB) -> Result<Vec<(Ident, Expr)>, Error> {
         Ok(self
             .rows
             .table
@@ -196,7 +200,7 @@ impl TriggerRow<'_> {
     /// # Errors
     ///
     /// Returns an error when the schema cannot list the table's columns.
-    pub(crate) fn json_object(&self, constructor: &str, schema: &ParserDB) -> Result<Expr, Error> {
+    pub(crate) fn json_object(&self, constructor: &str, schema: &DB) -> Result<Expr, Error> {
         if !self.present {
             return Ok(Expr::Value(Value::Null.into()));
         }
@@ -226,7 +230,7 @@ impl TriggerRow<'_> {
         &self,
         other: &Self,
         is_not_distinct: bool,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Result<Expr, Error> {
         if !self.present || !other.present {
             let same = self.present == other.present;
@@ -266,13 +270,13 @@ impl TriggerRow<'_> {
 }
 
 /// The visitor behind [`TriggerRows::unstar`].
-struct Unstar<'r, 'a> {
-    rows: TriggerRows<'a>,
+struct Unstar<'r, 'a, DB: sql_traits::traits::DatabaseLike> {
+    rows: TriggerRows<'a, DB>,
     record: &'r dyn Fn(&Ident) -> Option<Ident>,
-    schema: &'r ParserDB,
+    schema: &'r DB,
 }
 
-impl Unstar<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Unstar<'_, '_, DB> {
     /// Expands each starred row at the top of `body`'s select lists and
     /// `VALUES` rows into its columns.
     fn expand(&self, body: &mut SetExpr) -> Result<(), Error> {
@@ -334,7 +338,7 @@ impl Unstar<'_, '_> {
     }
 }
 
-impl VisitorMut for Unstar<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for Unstar<'_, '_, DB> {
     type Break = Error;
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {

@@ -5,7 +5,7 @@
 //! BLOB, so a type stored as something other than PostgreSQL's value is
 //! converted first.
 
-use sql_traits::structs::ParserDB;
+use sql_traits::traits::DataTypeLike as _;
 use sql_values::postgres::PgNumeric;
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Expr, LikeKind, UnaryOperator, Value, ValueWithSpan,
@@ -92,11 +92,11 @@ impl JsonArgument {
 ///
 /// Refuses a column the schema cannot settle to one type, a BLOB with no text
 /// form here, and a conversion that would read a volatile operand twice.
-pub(crate) fn json_argument(
+pub(crate) fn json_argument<DB: sql_traits::traits::DatabaseLike>(
     argument: &Expr,
     label: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<JsonArgument, Error> {
     if let Some(number) = numeric_literal_text(argument) {
@@ -184,11 +184,11 @@ fn numeric_literal_text(expr: &Expr) -> Option<String> {
 /// # Errors
 ///
 /// As [`json_argument`].
-pub(crate) fn json_value(
+pub(crate) fn json_value<DB: sql_traits::traits::DatabaseLike>(
     argument: &Expr,
     label: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     Ok(json_argument(argument, label, schema, options, emit)?.into_value())
@@ -201,11 +201,11 @@ pub(crate) fn json_value(
 ///
 /// As [`json_argument`], and a JSON document, which PostgreSQL refuses as a
 /// key.
-pub(crate) fn json_key(
+pub(crate) fn json_key<DB: sql_traits::traits::DatabaseLike>(
     argument: &Expr,
     label: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     Ok(match json_argument(argument, label, schema, options, emit)? {
@@ -266,10 +266,10 @@ enum Stored {
 /// The conversion `expr` needs, or `None` for a column or subquery the scope
 /// answers more than one type for.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn conversion_of(
+fn conversion_of<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Conversion>, Error> {
     if let Some(column_name) = referenced_column_name(expr) {
         if scope_declines_column(expr, column_name, options)
@@ -304,8 +304,20 @@ fn conversion_of(
             Conversion::Stored(Stored::Document)
         }
         _ if is_boolean_expression(expr, schema, options)? => Conversion::Boolean,
-        Expr::Cast { data_type, .. } => conversion_of_type(data_type, schema, options),
-        Expr::TypedString(typed) => conversion_of_type(&typed.data_type, schema, options),
+        Expr::Cast { data_type, .. } => {
+            conversion_of_type(
+                crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+                schema,
+                options,
+            )
+        }
+        Expr::TypedString(typed) => {
+            conversion_of_type(
+                crate::impls::type_kind::written_type(&typed.data_type, schema).as_ref(),
+                schema,
+                options,
+            )
+        }
         Expr::Function(function)
             if last_ident(&function.name)
                 .is_some_and(|name| name.value.eq_ignore_ascii_case("decode")) =>
@@ -340,10 +352,10 @@ fn conversion_of(
 /// The conversion every result of a `CASE` but a `NULL` literal settles on
 /// alike, `NULL` taking the type of the other results as PostgreSQL types
 /// it, or `None` when they do not.
-fn case_conversion<'e>(
+fn case_conversion<'e, DB: sql_traits::traits::DatabaseLike>(
     results: impl Iterator<Item = &'e Expr>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Conversion>, Error> {
     let mut settled = None;
     for result in results {
@@ -366,17 +378,17 @@ fn case_conversion<'e>(
 /// A reference the schema cannot settle answers false rather than failing, as
 /// [`crate::impls::shared_helpers::scale_of`] does, since the reference is
 /// refused where it is translated if it cannot be.
-pub(crate) fn is_uuid_blob(
+pub(crate) fn is_uuid_blob<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> bool {
     matches!(conversion_of(expr, schema, options), Ok(Some(Conversion::Stored(Stored::UuidBlob))))
 }
 
-fn conversion_of_type(
-    data_type: &DataType,
-    schema: &ParserDB,
+fn conversion_of_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Conversion {
     match TypeKind::of(data_type, schema) {
@@ -401,9 +413,11 @@ fn conversion_of_type(
             if options.is_sqlitegis_enabled()
                 && bare_type_name(&name).eq_ignore_ascii_case("geometry") =>
         {
-            Conversion::Geometry(data_type.to_string())
+            Conversion::Geometry(data_type.spelled(schema).to_string())
         }
-        ref kind if translates_to_blob(kind) => Conversion::Unrenderable(data_type.to_string()),
+        ref kind if translates_to_blob(kind) => {
+            Conversion::Unrenderable(data_type.spelled(schema).to_string())
+        }
         _ => {
             Conversion::Stored(
                 minor_unit_scale(data_type, schema).map_or(Stored::Native, Stored::MinorUnits),

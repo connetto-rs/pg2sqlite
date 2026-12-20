@@ -30,9 +30,9 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, utils::walk::walk_mut};
+use sql_traits::utils::walk::walk_mut;
 use sqlparser::{
-    ast::{DataType, Expr, Ident, VisitorMut},
+    ast::{Expr, Ident, VisitorMut},
     dialect::SQLiteDialect,
     parser::Parser,
 };
@@ -67,10 +67,10 @@ const JSON: &str = "json_valid(pg2sqlite_stored_text)";
 /// `data_type`, or `None` for a type stored as anything else and when
 /// [`Pg2SqliteOptions::with_stored_text_checks_omitted`] leaves the checks
 /// out.
-pub(crate) fn stored_text_check(
+pub(crate) fn stored_text_check<DB: sql_traits::traits::DatabaseLike>(
     column: &Ident,
-    data_type: &DataType,
-    schema: &ParserDB,
+    data_type: &DB::DataType,
+    schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Option<Expr> {
     if options.is_stored_text_checks_omitted() {

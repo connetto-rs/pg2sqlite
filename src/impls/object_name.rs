@@ -4,8 +4,8 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{IdentifierCase, ParserDB, TargetName},
-    traits::{ColumnLike, DatabaseLike, IndexLike, TableLike, ViewLike},
+    structs::{IdentifierCase, TargetName},
+    traits::{DatabaseLike, IndexLike, TableLike, ViewLike},
     utils::{
         identifier_resolution::{identifiers_match, is_temporary_schema},
         walk::{WalkMut, walk_expressions, walk_expressions_mut},
@@ -219,14 +219,14 @@ fn parse_schema_qualified_name_parts(
     }
 }
 
-fn schema_resolves(schema: &ParserDB, schema_name: &Ident) -> bool {
+fn schema_resolves<DB: sql_traits::traits::DatabaseLike>(schema: &DB, schema_name: &Ident) -> bool {
     identifiers_match("public", false, &schema_name.value, schema_name.quote_style.is_some())
         || is_temporary_schema(&schema_name.value, schema_name.quote_style.is_some())
-        || schema.resolve_schema_ident(schema_name).is_some()
+        || schema.schema(&schema_name.to_string()).is_some()
 }
 
-fn ensure_schema_resolves(
-    schema: &ParserDB,
+fn ensure_schema_resolves<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     name: &ObjectName,
     explicit_schema: Option<&Ident>,
 ) -> Result<(), Error> {
@@ -243,8 +243,10 @@ fn ensure_schema_resolves(
 
 /// Validates schema qualification for forward translation under the
 /// "resolvable schema" policy.
-pub(crate) fn validate_schema_qualified_object_name_for_sqlite(
-    schema: &ParserDB,
+pub(crate) fn validate_schema_qualified_object_name_for_sqlite<
+    DB: sql_traits::traits::DatabaseLike,
+>(
+    schema: &DB,
     name: &ObjectName,
 ) -> Result<(), Error> {
     let parts = parse_schema_qualified_name_parts(name)?;
@@ -252,8 +254,10 @@ pub(crate) fn validate_schema_qualified_object_name_for_sqlite(
 }
 
 /// Maps relation names to SQLite's `main` and `temp` database namespaces.
-pub(crate) fn normalize_schema_qualified_object_name_for_sqlite(
-    schema: &ParserDB,
+pub(crate) fn normalize_schema_qualified_object_name_for_sqlite<
+    DB: sql_traits::traits::DatabaseLike,
+>(
+    schema: &DB,
     name: &ObjectName,
 ) -> Result<ObjectName, Error> {
     normalize_relation_name_for_sqlite(schema, name, false)
@@ -261,8 +265,8 @@ pub(crate) fn normalize_schema_qualified_object_name_for_sqlite(
 
 /// Preserves the database of a relation declaration when a temporary relation
 /// shadows its name.
-pub(crate) fn normalize_declared_relation_name_for_sqlite(
-    schema: &ParserDB,
+pub(crate) fn normalize_declared_relation_name_for_sqlite<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     name: &ObjectName,
     temporary: bool,
 ) -> Result<ObjectName, Error> {
@@ -271,9 +275,9 @@ pub(crate) fn normalize_declared_relation_name_for_sqlite(
 
 /// The name SQLite reaches `table` under, qualified with `main` when a
 /// temporary relation of `schema` shadows it.
-pub(crate) fn sqlite_table_name(
-    schema: &ParserDB,
-    table: &CreateTable,
+pub(crate) fn sqlite_table_name<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    table: &DB::Table,
 ) -> Result<ObjectName, Error> {
     normalize_declared_relation_name_for_sqlite(
         schema,
@@ -282,8 +286,8 @@ pub(crate) fn sqlite_table_name(
     )
 }
 
-fn normalize_relation_name_for_sqlite(
-    schema: &ParserDB,
+fn normalize_relation_name_for_sqlite<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     name: &ObjectName,
     permanent_declaration: bool,
 ) -> Result<ObjectName, Error> {
@@ -337,40 +341,41 @@ fn normalize_relation_name_for_sqlite(
 
 /// Resolves the table a statement names, an unqualified name searching
 /// `pg_temp` before `public` as PostgreSQL does.
-pub(crate) fn resolve_translation_table<'a>(
-    schema: &'a ParserDB,
+pub(crate) fn resolve_translation_table<'a, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'a DB,
     name: &ObjectName,
-) -> Result<Option<&'a <ParserDB as DatabaseLike>::Table>, Error> {
+) -> Result<Option<&'a <DB as DatabaseLike>::Table>, Error> {
     validate_schema_qualified_object_name_for_sqlite(schema, name)?;
-    Ok(schema.resolve_table_object_name_on_search_path(name)?)
+    let Some(target) = crate::traits::schema::lookup_target(name) else { return Ok(None) };
+    Ok(schema.resolve_target_table(target, IdentifierCase::AsWritten)?)
 }
 
 /// The table `target` names, the one its name reached when the key was
 /// declared, so no later temporary table or search path moves it, `None`
 /// when `schema` holds no such table.
-pub(crate) fn resolve_key_parent<'a>(
-    schema: &'a ParserDB,
+pub(crate) fn resolve_key_parent<'a, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'a DB,
     target: &ObjectName,
-) -> Result<Option<&'a CreateTable>, Error> {
+) -> Result<Option<&'a DB::Table>, Error> {
     resolve_stored_table(schema, target)
 }
 
 /// The table `name` names as `schema` stores it, a table's own name or the
 /// table a foreign key was bound to, without walking the search path.
-pub(crate) fn resolve_stored_table<'a>(
-    schema: &'a ParserDB,
+pub(crate) fn resolve_stored_table<'a, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'a DB,
     name: &ObjectName,
-) -> Result<Option<&'a CreateTable>, Error> {
+) -> Result<Option<&'a DB::Table>, Error> {
     validate_schema_qualified_object_name_for_sqlite(schema, name)?;
     let Some(target) = crate::traits::schema::lookup_target(name) else { return Ok(None) };
     Ok(schema.table_by_target(target, schema.identifier_case())?)
 }
 
 /// Resolves a table declaration to the catalogue node for its stored owner.
-pub(crate) fn resolve_declared_table<'a>(
-    schema: &'a ParserDB,
+pub(crate) fn resolve_declared_table<'a, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'a DB,
     create_table: &CreateTable,
-) -> Result<Option<&'a CreateTable>, LookupError> {
+) -> Result<Option<&'a DB::Table>, LookupError> {
     let target = TargetName::new(create_table.table_name(), create_table.table_name_is_quoted());
     let target = match create_table.table_schema() {
         Some(schema_name) => target.with_schema(schema_name, create_table.table_schema_is_quoted()),
@@ -421,7 +426,7 @@ pub(crate) fn target_object_name(target: &TargetName<'_>) -> ObjectName {
 }
 
 /// The name the catalog holds `table` under, schema first when it has one.
-pub(crate) fn stored_table_target(table: &<ParserDB as DatabaseLike>::Table) -> TargetName<'_> {
+pub(crate) fn stored_table_target<T: sql_traits::traits::TableLike>(table: &T) -> TargetName<'_> {
     let target = TargetName::new(table.table_name(), table.table_name_is_quoted());
     match table.table_schema() {
         Some(qualifier) => target.with_schema(qualifier, table.table_schema_is_quoted()),
@@ -430,12 +435,12 @@ pub(crate) fn stored_table_target(table: &<ParserDB as DatabaseLike>::Table) -> 
 }
 
 /// The name the catalog holds `table` under, spelled as a statement names it.
-pub(crate) fn stored_table_name(table: &<ParserDB as DatabaseLike>::Table) -> ObjectName {
+pub(crate) fn stored_table_name<T: sql_traits::traits::TableLike>(table: &T) -> ObjectName {
     target_object_name(&stored_table_target(table))
 }
 
 /// A column's name, quoted where the schema quotes it.
-pub(crate) fn declared_column_ident(column: &<ParserDB as DatabaseLike>::Column) -> Ident {
+pub(crate) fn declared_column_ident<T: sql_traits::traits::ColumnLike>(column: &T) -> Ident {
     written_ident(column.column_name(), column.column_name_is_quoted())
 }
 

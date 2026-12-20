@@ -27,7 +27,6 @@
 
 use alloc::borrow::Cow;
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     BinaryOperator, CheckConstraint, ColumnDef, ColumnOption, CreateTable, Expr, Ident,
     TableConstraint, TriggerEvent,
@@ -83,11 +82,11 @@ type Firing<'f> = Option<Vec<(&'f str, Expr)>>;
 /// Propagates a failed schema lookup, a trigger function whose body cannot be
 /// read, a check that does not translate, and refuses a check triggers enforce
 /// that the schema holds no name for.
-pub(crate) fn split<'t>(
+pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
-    (stored, relation): (Option<&CreateTable>, &str),
-    (schema, written): (&ParserDB, &ParserDB),
-    options: &TranslationContext<'_>,
+    (stored, relation): (Option<&DB::Table>, &str),
+    (schema, written): (&DB, &DB),
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<(Cow<'t, CreateTable>, Vec<TriggerConstraint>), Error> {
     let filled = server_filled(create_table, schema, options)?;
@@ -161,18 +160,18 @@ pub(crate) fn split<'t>(
 }
 
 /// The table whose constraints leave it, with what judging them reads.
-struct Site<'a, 'o> {
+struct Site<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
     /// The table's name as written.
     table: String,
     /// The table's name as PostgreSQL reports it.
     relation: &'a str,
-    stored: Option<&'a CreateTable>,
-    written: &'a ParserDB,
-    options: &'a TranslationContext<'o>,
+    stored: Option<&'a DB::Table>,
+    written: &'a DB,
+    options: &'a TranslationContext<'o, DB>,
     columns: &'a [&'a Ident],
 }
 
-impl Site<'_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
     /// Reports `check`, named `name` when the schema names it, which
     /// `fillings` fill, and answers the triggers enforcing it on the writes
     /// they do not fire on.
@@ -194,9 +193,10 @@ impl Site<'_, '_> {
             .filter(|column| reads_column(&check.expr, column))
             .map(|column| (*column).clone())
             .collect();
-        let (insert, update) = fired(fillings, *stored, written, options);
+        let (insert, update) = fired(fillings, *stored, *written, options);
         let condition = if insert.is_some() || update.is_some() {
-            match check.expr.translate_with_warnings(written, &options.without_subqueries(), emit) {
+            match check.expr.translate_with_warnings(*written, &options.without_subqueries(), emit)
+            {
                 Ok(condition) => Some(condition),
                 Err(_) if options.is_remove_unsupported_check_constraints_enabled() => None,
                 Err(error) => return Err(error),
@@ -246,7 +246,7 @@ impl Site<'_, '_> {
     ) -> Option<TriggerConstraint> {
         let Self { table, relation, stored, written, options, .. } = self;
         let reads = vec![column.name.clone()];
-        let (insert, update) = fired(fillings, *stored, written, options);
+        let (insert, update) = fired(fillings, *stored, *written, options);
         let reported = column.name.value.clone();
         let changing = Some(reads.as_slice());
         emit(left_to_server("NOT NULL", reported, table, fillings, (&insert, &update), changing));
@@ -311,11 +311,11 @@ fn is_nullable_filled(column: &ColumnDef, filled: &[Filler<'_>]) -> bool {
 
 /// The triggers of `fillings` firing on `INSERT` and on `UPDATE`, as
 /// [`firing`] answers them.
-fn fired<'f>(
+fn fired<'f, DB: sql_traits::traits::DatabaseLike>(
     fillings: &[Filling<'f, '_>],
-    stored: Option<&CreateTable>,
-    written: &ParserDB,
-    options: &TranslationContext<'_>,
+    stored: Option<&DB::Table>,
+    written: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> (Firing<'f>, Firing<'f>) {
     let on = |event| firing(fillings, &event, stored, written, options);
     (on(TriggerEvent::Insert), on(TriggerEvent::Update(Vec::new())))
@@ -328,12 +328,12 @@ fn fired<'f>(
 /// A trigger without a `WHEN`, with one that does not translate, or firing on
 /// `UPDATE OF` columns on an update, fires on every such write as far as the
 /// replica can tell.
-fn firing<'f>(
+fn firing<'f, DB: sql_traits::traits::DatabaseLike>(
     fillings: &[Filling<'f, '_>],
     event: &TriggerEvent,
-    stored: Option<&CreateTable>,
-    written: &ParserDB,
-    options: &TranslationContext<'_>,
+    stored: Option<&DB::Table>,
+    written: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Firing<'f> {
     let mut conditional = Vec::new();
     for Filling { filler, .. } in fillings {

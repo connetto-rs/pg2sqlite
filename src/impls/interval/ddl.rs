@@ -4,7 +4,6 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::ParserDB,
     traits::{ColumnLike, TableLike},
     utils::walk::walk,
 };
@@ -131,15 +130,20 @@ pub(crate) fn companion_statements(
 /// Propagates the refusal a foreign key over an interval column answers, the
 /// refusal a key template fails to parse, and the refusal a constraint
 /// expression naming an interval outside a keyed position answers.
-pub(crate) fn companions(
+pub(crate) fn companions<DB: sql_traits::traits::DatabaseLike>(
     create_table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<CompanionIndex>, Error> {
     let interval_columns: Vec<String> = create_table
         .columns
         .iter()
-        .filter(|column| is_interval_data_type(&column.data_type, schema))
+        .filter(|column| {
+            is_interval_data_type(
+                crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+                schema,
+            )
+        })
         .map(|column| column.name.value.clone())
         .collect();
     reject_foreign_keys_over_intervals(create_table, schema, &interval_columns, options)?;
@@ -156,11 +160,11 @@ pub(crate) fn companions(
 
 /// Refuses a foreign key whose local or referenced side is an interval
 /// column, which SQLite would settle on the stored text.
-fn reject_foreign_keys_over_intervals(
+fn reject_foreign_keys_over_intervals<DB: sql_traits::traits::DatabaseLike>(
     create_table: &CreateTable,
-    schema: &ParserDB,
+    schema: &DB,
     interval_columns: &[String],
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     for constraint in &create_table.constraints {
         if let TableConstraint::ForeignKey(fk) = constraint {
@@ -180,11 +184,11 @@ fn reject_foreign_keys_over_intervals(
 /// Refuses one foreign key whose local or referenced side names an interval
 /// column. A key into a table left off the replica leaves with it and is not
 /// refused, and neither is any key the replica leaves to the server.
-fn reject_foreign_key(
+fn reject_foreign_key<DB: sql_traits::traits::DatabaseLike>(
     fk: &ForeignKeyConstraint,
-    schema: &ParserDB,
+    schema: &DB,
     interval_columns: &[String],
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     if options.is_foreign_keys_omitted()
         || OffReplica::referenced_by(&fk.foreign_table, schema, options)?.is_some()
@@ -233,15 +237,18 @@ fn column_named(interval_columns: &[String], value: &str) -> bool {
 /// table with a declared primary key and applies a changeset only onto one.
 /// Equal texts are equal intervals, so it rejects nothing PostgreSQL accepts,
 /// and the companion over the comparison key settles PostgreSQL's equality.
-fn add_column_key_companions(
+fn add_column_key_companions<DB: sql_traits::traits::DatabaseLike>(
     table: &CreateTable,
     refs: &IntervalRefs,
     companions: &mut Vec<CompanionIndex>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     for column in &table.columns {
-        if !is_interval_data_type(&column.data_type, schema) {
+        if !is_interval_data_type(
+            crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+            schema,
+        ) {
             continue;
         }
         for option in &column.options {
@@ -269,11 +276,11 @@ fn add_column_key_companions(
 /// Names the companion index each table UNIQUE or PRIMARY KEY carrying an
 /// interval column earns, keeping the constraint itself on the stored text
 /// for the reason [`add_column_key_companions`] gives.
-fn add_table_key_companions(
+fn add_table_key_companions<DB: sql_traits::traits::DatabaseLike>(
     table: &CreateTable,
     refs: &IntervalRefs,
     companions: &mut Vec<CompanionIndex>,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     for constraint in &table.constraints {
         let (declared, columns, primary_key) = match constraint {
@@ -314,13 +321,13 @@ fn has_interval_column(columns: &[IndexColumn], refs: &IntervalRefs) -> bool {
 /// where a column is an interval. A column list may name its columns only
 /// bare, so a qualified entry, which PostgreSQL refuses, keeps its ordinary
 /// translation.
-fn companion_for_columns(
+fn companion_for_columns<DB: sql_traits::traits::DatabaseLike>(
     declared: Option<String>,
     table: &str,
     columns: &[IndexColumn],
     primary_key: bool,
     refs: &IntervalRefs,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<CompanionIndex, Error> {
     let names: Vec<String> = columns
         .iter()
@@ -370,9 +377,9 @@ fn declared_name(name: Option<&Ident>, index_name: Option<&Ident>) -> Option<Str
 
 /// The index column SQLite needs where the constraint's column is an
 /// interval, keeping the constraint's sort options.
-fn keyed_index_column(
+fn keyed_index_column<DB: sql_traits::traits::DatabaseLike>(
     operand: &Expr,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<IndexColumn, Error> {
     let expr = keys::key_expr(operand, &options.without_subqueries())?;
     Ok(IndexColumn {

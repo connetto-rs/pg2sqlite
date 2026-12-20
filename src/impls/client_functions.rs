@@ -12,11 +12,11 @@
 //! [`ResolvedDeployment::callable_functions`]: sql_traits::structs::ResolvedDeployment::callable_functions
 
 use sql_traits::{
-    structs::{IdentifierCase, ParserDB, TargetName},
+    structs::{IdentifierCase, TargetName},
     traits::{FunctionLike, RoleLike},
 };
 use sqlparser::{
-    ast::{ArgMode, CreateFunction, Statement},
+    ast::{ArgMode, Statement},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -46,9 +46,9 @@ use crate::{
 /// functions by one bare name or a bare call reaches another function, and
 /// [`Error::ClientFunctionUntranslatable`] naming the first function a call
 /// to which does not translate.
-pub(crate) fn client_functions(
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
+pub(crate) fn client_functions<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    context: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<HelperFunction>, Error> {
     let Some(role) = session_variable::acting_role(schema, context)? else {
@@ -79,10 +79,10 @@ pub(crate) fn client_functions(
 /// `function` as the replica registers it, its body a call to it translated
 /// as the acting role. A parameter PostgreSQL leaves unnamed is named after
 /// its position, `pg2sqlite_argument_1` for the first.
-fn client_function(
-    function: &CreateFunction,
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
+fn client_function<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    schema: &DB,
+    context: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<HelperFunction, Error> {
     let target = function.target_name();
@@ -123,7 +123,9 @@ fn client_function(
         .argument_types(schema)
         .zip(function.argument_modes())
         .filter(|(_, mode)| *mode != ArgMode::Out)
-        .map(|(data_type, _)| data_type.clone())
+        .map(|(data_type, _)| {
+            sql_traits::traits::DataTypeLike::spelled(data_type, schema).into_owned()
+        })
         .collect();
     let typed = context.with_parameter_types(&parameter_types);
     let written = typed.with_written_schema(schema);
@@ -146,7 +148,7 @@ fn stored(target: &TargetName<'_>) -> String {
 }
 
 /// `function` as PostgreSQL names it in a message, `api.search(text)`.
-fn signature(function: &CreateFunction, schema: &ParserDB) -> String {
+fn signature<DB: sql_traits::traits::DatabaseLike>(function: &DB::Function, schema: &DB) -> String {
     let types: Vec<_> = function
         .argument_type_names(schema)
         .zip(function.argument_modes())

@@ -20,7 +20,6 @@
 //! emitted table no longer carries.
 
 use sql_traits::{
-    structs::ParserDB,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, IndexLike, RoleLike, TableLike},
     utils::identifier_resolution::identifiers_match,
 };
@@ -44,8 +43,8 @@ use crate::{
     options::TranslationContext,
 };
 
-type Table = <ParserDB as DatabaseLike>::Table;
-type Role = <ParserDB as DatabaseLike>::Role;
+type Table<DB> = <DB as DatabaseLike>::Table;
+type Role<DB> = <DB as DatabaseLike>::Role;
 
 /// The table `statement` writes rows of and how, for an `INSERT`, `UPDATE` or
 /// `DELETE`.
@@ -89,12 +88,12 @@ pub(crate) fn row_write(statement: &Statement) -> Option<(&ObjectName, Write<'_>
 /// # Errors
 ///
 /// Fails as [`OffReplica::of`] does.
-pub(crate) fn drop_leaves_with_table(
+pub(crate) fn drop_leaves_with_table<DB: sql_traits::traits::DatabaseLike>(
     object_type: ObjectType,
     name: &ObjectName,
-    schema: &ParserDB,
-    written: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    written: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     let index_table;
     let table = match object_type {
@@ -123,12 +122,12 @@ pub(crate) fn drop_leaves_with_table(
 }
 
 /// A table the acting role holds no privilege on, with the role.
-pub(crate) struct OffReplica<'s> {
-    table: &'s Table,
-    role: &'s Role,
+pub(crate) struct OffReplica<'s, DB: sql_traits::traits::DatabaseLike> {
+    table: &'s Table<DB>,
+    role: &'s Role<DB>,
 }
 
-impl<'s> OffReplica<'s> {
+impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
     /// The table `name` resolves to when the acting role holds no privilege
     /// on it, or `None` when no acting role is named or `name` is no table.
     ///
@@ -139,8 +138,8 @@ impl<'s> OffReplica<'s> {
     /// failure.
     pub(crate) fn of(
         name: &ObjectName,
-        schema: &'s ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
         let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
         let Some(table) = resolve_translation_table(schema, name)? else { return Ok(None) };
@@ -155,8 +154,8 @@ impl<'s> OffReplica<'s> {
     /// Fails as [`Self::of`] does.
     pub(crate) fn referenced_by(
         target: &ObjectName,
-        schema: &'s ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
         let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
         let Some(table) = resolve_key_parent(schema, target)? else { return Ok(None) };
@@ -169,9 +168,9 @@ impl<'s> OffReplica<'s> {
     ///
     /// Fails as [`Self::of`] does.
     pub(crate) fn of_table(
-        table: &'s Table,
-        schema: &'s ParserDB,
-        options: &TranslationContext<'_>,
+        table: &'s Table<DB>,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
         let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
         Self::unread(table, role, schema, options)
@@ -179,10 +178,10 @@ impl<'s> OffReplica<'s> {
 
     /// `table` when `role` holds no privilege on it.
     fn unread(
-        table: &'s Table,
-        role: &'s Role,
-        schema: &'s ParserDB,
-        options: &TranslationContext<'_>,
+        table: &'s Table<DB>,
+        role: &'s Role<DB>,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
         let hidden = !RoleTable::in_batch(table, Some(role), schema, options)?.reads_any();
         Ok(hidden.then_some(Self { table, role }))
@@ -198,8 +197,8 @@ impl<'s> OffReplica<'s> {
     pub(crate) fn leaves_with(
         name: &ObjectName,
         write: &Write<'_>,
-        schema: &'s ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<bool, Error> {
         let Some(off_replica) = Self::of(name, schema, options)? else { return Ok(false) };
         off_replica.refuse_reaching_effects(write, schema, options)?;
@@ -214,12 +213,13 @@ impl<'s> OffReplica<'s> {
     fn refuse_reaching_effects(
         &self,
         write: &Write<'_>,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<(), Error> {
         let keys_left_to_server = options.get_server_derived_write_function().is_some()
             || options.is_foreign_keys_omitted();
-        let mut reached = vec![Reached { table: self.table, any_write: false, from: None }];
+        let mut reached: Vec<Reached<'_, DB>> =
+            vec![Reached { table: self.table, any_write: false, from: None }];
         let mut next = 0;
         while let Some(&Reached { table, any_write, .. }) = reached.get(next) {
             let index = next;
@@ -301,11 +301,11 @@ impl<'s> OffReplica<'s> {
     fn reach<'a>(
         &self,
         write: &Write<'_>,
-        reached: &mut Vec<Reached<'a>>,
-        table: &'a Table,
+        reached: &mut Vec<Reached<'a, DB>>,
+        table: &'a Table<DB>,
         from: (usize, Step<'a>),
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<(), Error> {
         if reached.iter().any(|entry| entry.any_write && core::ptr::eq(entry.table, table)) {
             return Ok(());
@@ -335,15 +335,23 @@ impl<'s> OffReplica<'s> {
 }
 
 /// A table a write left off the replica reaches.
-#[derive(Clone, Copy)]
-struct Reached<'a> {
-    table: &'a Table,
+struct Reached<'a, DB: sql_traits::traits::DatabaseLike> {
+    table: &'a Table<DB>,
     /// Whether a trigger or a key writes it, so that every trigger and key
     /// action on it may fire, rather than the statement.
     any_write: bool,
     /// The entry whose table's write reaches this one, and how.
     from: Option<(usize, Step<'a>)>,
 }
+
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for Reached<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for Reached<'_, DB> {}
 
 /// How the write to one table writes another.
 #[derive(Clone, Copy)]
@@ -356,7 +364,10 @@ enum Step<'a> {
 }
 
 /// The steps from the written table to the entry `index` of `reached`.
-fn path(reached: &[Reached<'_>], mut index: usize) -> Vec<String> {
+fn path<DB: sql_traits::traits::DatabaseLike>(
+    reached: &[Reached<'_, DB>],
+    mut index: usize,
+) -> Vec<String> {
     let mut steps = Vec::new();
     while let Some((from, step)) = reached[index].from {
         let (source, target) =
@@ -382,9 +393,9 @@ fn path(reached: &[Reached<'_>], mut index: usize) -> Vec<String> {
 
 /// The clause and action by which `key` changes its referencing rows when a
 /// write of any kind deletes or updates the rows it references.
-pub(crate) fn any_write_referential_action(
-    key: &<ParserDB as DatabaseLike>::ForeignKey,
-    schema: &ParserDB,
+pub(crate) fn any_write_referential_action<DB: sql_traits::traits::DatabaseLike>(
+    key: &<DB as DatabaseLike>::ForeignKey,
+    schema: &DB,
 ) -> Option<(&'static str, ReferentialAction)> {
     [("ON DELETE", key.on_delete(schema)), ("ON UPDATE", key.on_update(schema))]
         .into_iter()
@@ -439,10 +450,10 @@ impl Write<'_> {
 
     /// The clause and action by which `key` changes its referencing rows when
     /// the write deletes a referenced row or assigns a referenced column.
-    fn referential_action(
+    fn referential_action<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        key: &<ParserDB as DatabaseLike>::ForeignKey,
-        schema: &ParserDB,
+        key: &<DB as DatabaseLike>::ForeignKey,
+        schema: &DB,
     ) -> Result<Option<(&'static str, ReferentialAction)>, Error> {
         let (clause, action) = match self {
             Self::Delete => ("ON DELETE", key.on_delete(schema)),

@@ -29,10 +29,10 @@ pub(crate) fn update_scope_query(update: &Update) -> sqlparser::ast::Query {
 impl crate::traits::translator::TranslatorWithContext for Update {
     type SQLiteEntry = Update;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, Error> {
         // A write to an automatically updatable view is PostgreSQL's write to
@@ -54,7 +54,7 @@ impl crate::traits::translator::TranslatorWithContext for Update {
         {
             check_lateral_calls(tables, schema, options)?;
         }
-        let mut update = translate_update::<Forward>(self, schema, options, emit)?;
+        let mut update = translate_update::<Forward, DB>(self, schema, options, emit)?;
         spell_target_alias_with_as(&mut update.table.relation);
         let auxiliary = update.from.as_ref().map_or(&[][..], |from| {
             let (UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables)) =

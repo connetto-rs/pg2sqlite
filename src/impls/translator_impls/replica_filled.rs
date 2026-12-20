@@ -13,7 +13,6 @@
 
 use alloc::{borrow::Cow, collections::BTreeSet};
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     CheckConstraint, ColumnDef, ColumnOption, CreateTable, Ident, TableConstraint,
 };
@@ -51,10 +50,10 @@ impl Filled {
     /// # Errors
     ///
     /// Fails as [`replica_filled`] does.
-    pub(crate) fn of(
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
         create_table: &CreateTable,
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
         let fillers = replica_filled(create_table, schema, options)?;
         let mut filled: BTreeSet<String> = create_table
@@ -108,12 +107,12 @@ impl Filled {
     ///
     /// Propagates a check that does not translate, and refuses one the schema
     /// holds no name for.
-    pub(crate) fn split<'t>(
+    pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
         &self,
         create_table: &'t CreateTable,
-        (stored, relation): (Option<&CreateTable>, &str),
-        written: &ParserDB,
-        options: &TranslationContext<'_>,
+        (stored, relation): (Option<&DB::Table>, &str),
+        written: &DB,
+        options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<(Cow<'t, CreateTable>, Vec<TriggerConstraint>), Error> {
         let Some(stored) = stored.filter(|_| !self.0.is_empty()) else {
@@ -171,7 +170,7 @@ impl Filled {
                     "CHECK ({}) on {} reads a column a BEFORE trigger fills, and the translation \
                      schema holds no check of the table with that expression to name the \
                      triggers judging it after that trigger runs.",
-                    check.expr, stored.name
+                    check.expr, create_table.name
                 )));
             };
             warn_no_inherit_dropped("CHECK ... NO INHERIT", "CHECK", check.no_inherit, emit);

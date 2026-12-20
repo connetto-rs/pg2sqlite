@@ -15,7 +15,7 @@
 use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
-use sql_traits::{errors::LookupError, structs::ParserDB, utils::walk::walk_mut};
+use sql_traits::{errors::LookupError, utils::walk::walk_mut};
 use sql_values::postgres::IntervalTypmod;
 use sqlparser::{
     ast::{
@@ -102,10 +102,10 @@ pub(crate) enum BareLiterals {
 ///
 /// Propagates the refusal an `INTERVAL` over a non-literal operand answers,
 /// and the refusal a cast to `interval` over a non-literal answers.
-pub(super) fn interval_side(
+pub(super) fn interval_side<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<IntervalSide, Error> {
     let side = match side {
         Expr::Nested(inner) => inner.as_ref(),
@@ -139,7 +139,12 @@ pub(super) fn interval_side(
             };
             Ok(IntervalSide::TypedLiteral { text, typmod: qualifier_typmod(interval)? })
         }
-        Expr::Cast { expr, data_type, .. } if is_interval_data_type(data_type, schema) => {
+        Expr::Cast { expr, data_type, .. }
+            if is_interval_data_type(
+                crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+                schema,
+            ) =>
+        {
             interval_side_cast(expr, data_type, schema)
         }
         _ => {
@@ -157,10 +162,10 @@ pub(super) fn interval_side(
 /// the parameter holds the interval's canonical text the way a column does.
 /// A string literal is keyed through its text, and any other operand answers
 /// the refusal the cast spells.
-fn interval_side_cast(
+fn interval_side_cast<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     data_type: &sqlparser::ast::DataType,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<IntervalSide, Error> {
     match value_of(expr) {
         Some(Value::Null) => Ok(IntervalSide::Null),
@@ -209,10 +214,10 @@ pub(crate) fn message_type_name(normalized: &str) -> String {
 
 /// The PostgreSQL type name of `expr` spelled for a refusal message, or
 /// `unknown` when nothing the statement writes decides it.
-pub(crate) fn message_type_name_of(
+pub(crate) fn message_type_name_of<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> String {
     match type_name(expr, schema, options).ok().flatten() {
         Some(name) => message_type_name(&name),
@@ -222,12 +227,12 @@ pub(crate) fn message_type_name_of(
 
 /// The refusal PostgreSQL answers for a side its `interval {op}` operator has
 /// no form for.
-pub(super) fn operator_does_not_exist(
+pub(super) fn operator_does_not_exist<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
     operator: &str,
     other: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Error {
     Error::forward_refusal(format!(
         "operator does not exist: {} {} {}.",
@@ -279,7 +284,10 @@ impl VisitorMut for ReplacePlaceholder {
 ///
 /// Answers the refusal the key template fails to parse, and the refusal an
 /// inline key over a non-replayable operand answers.
-pub(crate) fn key_expr(operand: &Expr, options: &TranslationContext<'_>) -> Result<Expr, Error> {
+pub(crate) fn key_expr<DB: sql_traits::traits::DatabaseLike>(
+    operand: &Expr,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Expr, Error> {
     if options.allows_subqueries() {
         return substitute(operand, keys_templates::BOUND_KEY);
     }
@@ -296,9 +304,9 @@ pub(crate) fn key_expr(operand: &Expr, options: &TranslationContext<'_>) -> Resu
 ///
 /// Answers the refusal the key template fails to parse, and the refusal a
 /// position with no subquery answers.
-pub(crate) fn keyed_text_expr(
+pub(crate) fn keyed_text_expr<DB: sql_traits::traits::DatabaseLike>(
     operand: &Expr,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     if !options.allows_subqueries() {
         return Err(Error::forward_refusal(
@@ -337,13 +345,13 @@ pub(crate) fn literal_keyed_text(text: &str, typmod: IntervalTypmod) -> Result<E
 ///
 /// Propagates the refusal the side answers, and the refusal a side its
 /// `interval {op}` operator has no form for answers.
-pub(crate) fn operand_key(
+pub(crate) fn operand_key<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
     operator: &str,
     other: &Expr,
     bare_literals: BareLiterals,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     match interval_side(side, schema, options)? {
@@ -384,12 +392,12 @@ pub(crate) fn operand_key(
 /// # Errors
 ///
 /// Propagates the refusal the item answers.
-pub(crate) fn position_key(
+pub(crate) fn position_key<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
     projection: Option<&[SelectItem]>,
     group_by: bool,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let resolved = match interval_side(side, schema, options)? {
@@ -429,12 +437,12 @@ pub(crate) fn position_key(
 /// # Errors
 ///
 /// Propagates the refusal a name PostgreSQL refuses answers.
-fn select_list_item<'a>(
+fn select_list_item<'a, DB: sql_traits::traits::DatabaseLike>(
     item: &Expr,
     projection: &'a [SelectItem],
     group_by: bool,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<&'a Expr>, Error> {
     let Expr::Identifier(ident) = item else {
         return Ok(ordinal_projection_item(item, projection));
@@ -480,7 +488,10 @@ fn folded_name(ident: &Ident) -> Cow<'_, str> {
 
 /// Whether the relations in scope expose the name in more than one of them,
 /// the ambiguity PostgreSQL's `colNameToVar` answers for a `GROUP BY` name.
-fn scope_names_two_relations(item: &Expr, options: &TranslationContext<'_>) -> bool {
+fn scope_names_two_relations<DB: sql_traits::traits::DatabaseLike>(
+    item: &Expr,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     for definition in options.column_definitions(item, None) {
         match definition {
             Err(error) => return matches!(error, LookupError::AmbiguousTableLookup { .. }),
@@ -545,11 +556,11 @@ fn projection_item_name(item: &SelectItem) -> Option<Cow<'_, str>> {
 ///
 /// Propagates the refusal the query answers, and the refusal an inline key
 /// over a non-replayable operand answers.
-pub(crate) fn distinct_select(
+pub(crate) fn distinct_select<DB: sql_traits::traits::DatabaseLike>(
     source: &Select,
     translated: &Select,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<Select>, Error> {
     let Some(Distinct::Distinct) = translated.distinct.as_ref() else {
         return Ok(None);
@@ -678,11 +689,11 @@ fn groups_rows(group_by: &GroupByExpr) -> bool {
 ///
 /// Propagates the refusal the argument answers, and the refusal a non-
 /// replayable argument answers.
-fn extremum_argument_key(
+fn extremum_argument_key<DB: sql_traits::traits::DatabaseLike>(
     arg: &Expr,
     construct: &str,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
     match interval_side(arg, schema, options)? {
@@ -716,10 +727,10 @@ fn extremum_argument_key(
 /// # Errors
 ///
 /// Propagates the refusal the call answers.
-pub(crate) fn function(
+pub(crate) fn function<DB: sql_traits::traits::DatabaseLike>(
     func: &Function,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     if func.keep.is_some() {
@@ -777,17 +788,21 @@ pub(crate) fn function(
 
 /// Whether any of `args` carries the `interval` type, `false` when nothing
 /// settles the type of an argument.
-fn any_interval_typed(args: &[&Expr], schema: &ParserDB, options: &TranslationContext<'_>) -> bool {
+fn any_interval_typed<DB: sql_traits::traits::DatabaseLike>(
+    args: &[&Expr],
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     args.iter().any(|arg| is_interval_typed(arg, schema, options))
 }
 
 /// The refusal a pair of values passed to an aggregate answers, named with
 /// the types of the call's arguments.
-fn pair_of_values_refusal(
+fn pair_of_values_refusal<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     args: &[&Expr],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Error {
     let types = args
         .iter()
@@ -801,12 +816,12 @@ fn pair_of_values_refusal(
 }
 
 /// The interval translation of a `count` call.
-fn count(
+fn count<DB: sql_traits::traits::DatabaseLike>(
     func: &Function,
     list: &FunctionArgumentList,
     args: &[&Expr],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     if func.over.is_some() {
@@ -858,13 +873,13 @@ fn count(
 /// # Errors
 ///
 /// Propagates the refusal the call answers.
-fn interval_aggregate(
+fn interval_aggregate<DB: sql_traits::traits::DatabaseLike>(
     kind: Aggregate,
     func: &Function,
     list: &FunctionArgumentList,
     args: &[&Expr],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     if !any_interval_typed(args, schema, options) {
@@ -909,10 +924,10 @@ fn interval_aggregate(
 }
 
 /// PostgreSQL's spelling of a call's arguments, a named one as `name => type`.
-fn call_argument_types(
+fn call_argument_types<DB: sql_traits::traits::DatabaseLike>(
     list: &FunctionArgumentList,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> String {
     list.args
         .iter()
@@ -932,12 +947,12 @@ fn call_argument_types(
 }
 
 /// The interval translation of a `min` or `max` call.
-fn extremum(
+fn extremum<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     func: &Function,
     args: &[&Expr],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     if args.len() > 1 {
@@ -975,12 +990,12 @@ fn extremum(
 /// # Errors
 ///
 /// Propagates the refusal the call answers.
-fn greatest_least(
+fn greatest_least<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     func: &Function,
     args: &[&Expr],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     if args.len() < 2 {

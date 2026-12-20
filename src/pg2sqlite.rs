@@ -5,7 +5,7 @@ use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc, sync::Arc};
 use std::path::PathBuf;
 
 use sql_traits::{
-    structs::{AccessResolution, Deployment, ParseOptions, ParserDB, ParserDBIngestor},
+    structs::{Deployment, ParserDB},
     utils::walk::walk_relations,
 };
 use sqlparser::{
@@ -22,6 +22,7 @@ use sqlparser::{
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
+    catalog::sealed::{Ingestion, Ingests},
     history,
     impls::{
         batch_cache::{KeyClasses, RoleIndependent, address},
@@ -60,10 +61,10 @@ use crate::{
 /// Registers a GIN / GiST FTS index so the `@@ to_tsquery` rewrite can gate on
 /// a declared index. Without the catalog the rewrite referenced an undeclared
 /// `<table>_fts` virtual table, causing a runtime error.
-fn register_fts_index(
+fn register_fts_index<DB: crate::catalog::Catalog>(
     create_index: &CreateIndex,
-    schema: &ParserDB,
-    context: &mut TranslationContext<'_>,
+    schema: &DB,
+    context: &mut TranslationContext<'_, DB>,
 ) {
     if !matches!(
         create_index.using,
@@ -85,10 +86,10 @@ fn register_fts_index(
 ///
 /// A classification error is dropped on purpose: the per-statement translation
 /// re-runs the same classifier and reports it with full context.
-fn register_spatial_index(
+fn register_spatial_index<DB: crate::catalog::Catalog>(
     create_index: &CreateIndex,
-    schema: &ParserDB,
-    context: &mut TranslationContext<'_>,
+    schema: &DB,
+    context: &mut TranslationContext<'_, DB>,
 ) {
     if !matches!(create_index.using, Some(IndexType::GiST)) {
         return;
@@ -105,12 +106,10 @@ fn register_spatial_index(
 
 /// Registers the deferred checks of the foreign keys into rows the acting
 /// role may not read that each of `schemas` holds, so a commit drains them.
-fn register_deferred_key_checks<'s>(
-    schemas: impl Iterator<Item = &'s ParserDB>,
-    context: &mut TranslationContext<'_>,
+fn register_deferred_key_checks<'s, DB: crate::catalog::Catalog>(
+    schemas: impl Iterator<Item = &'s DB>,
+    context: &mut TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
-    use sql_traits::traits::DatabaseLike;
-
     for schema in schemas {
         let mut checks = Vec::new();
         for table in schema.tables() {
@@ -131,11 +130,11 @@ fn register_deferred_key_checks<'s>(
 /// # Errors
 ///
 /// Fails as [`overlay::record_overlaid_tables`] does.
-fn record_overlaid_tables(
+fn record_overlaid_tables<DB: crate::catalog::Catalog>(
     options: &mut Pg2SqliteOptions,
-    initial: Option<&ParserDB>,
+    initial: Option<&DB>,
     statements: &[Statement],
-    snapshots: &Snapshots,
+    snapshots: &Snapshots<DB>,
 ) -> Result<(), crate::errors::Error> {
     let declared = statements.iter().filter_map(|statement| {
         match statement {
@@ -151,22 +150,25 @@ fn record_overlaid_tables(
 /// starts from, so no deferred check is queued for one, it shares no slot,
 /// and a `DROP TRIGGER` of one drops nothing. A trigger whose reading fails
 /// counts as kept, and its translation reports why.
-fn register_left_out_triggers(
+fn register_left_out_triggers<DB: crate::catalog::Catalog>(
     statements: &[Statement],
-    snapshots: &Snapshots,
-    initial_schema: Option<&ParserDB>,
-    context: &mut TranslationContext<'_>,
+    snapshots: &Snapshots<DB>,
+    initial_schema: Option<&DB>,
+    context: &mut TranslationContext<'_, DB>,
 ) {
-    use sql_traits::traits::{DatabaseLike, TriggerLike};
+    use sql_traits::traits::TriggerLike;
 
     use crate::impls::derived_writes::{definer_hidden_read, written_trigger_function};
 
     let mut left_out = Vec::new();
     if let Some(schema) = initial_schema {
         for trigger in schema.triggers() {
-            if let Ok(Some(_)) =
-                definer_hidden_read(trigger, || Ok(trigger.function(schema)), schema, context)
-            {
+            if let Ok(Some(_)) = definer_hidden_read(
+                crate::impls::batch_cache::HeldTrigger::Stored(trigger),
+                || Ok(trigger.function(schema)),
+                schema,
+                context,
+            ) {
                 left_out.push(trigger.name().to_owned());
             }
         }
@@ -174,9 +176,9 @@ fn register_left_out_triggers(
     for statement in statements {
         if let Statement::CreateTrigger(trigger) = statement
             && let Ok(Some(_)) = definer_hidden_read(
-                trigger,
-                || written_trigger_function(trigger, &snapshots.schema),
-                &snapshots.schema,
+                crate::impls::batch_cache::HeldTrigger::Written(trigger),
+                || written_trigger_function(trigger, &*snapshots.schema),
+                &*snapshots.schema,
                 context,
             )
         {
@@ -195,14 +197,12 @@ fn register_left_out_triggers(
 /// queued for one and it shares no slot, and a `DROP TRIGGER` of one the role
 /// fires in none of some schema tolerates its absence. A schema whose reading
 /// fails fires every trigger it holds.
-fn register_unfired_triggers(
+fn register_unfired_triggers<DB: crate::catalog::Catalog>(
     statements: &[Statement],
-    snapshots: &Snapshots,
-    initial_schema: Option<&ParserDB>,
-    context: &mut TranslationContext<'_>,
+    snapshots: &Snapshots<DB>,
+    initial_schema: Option<&DB>,
+    context: &mut TranslationContext<'_, DB>,
 ) {
-    use sql_traits::traits::DatabaseLike;
-
     use crate::{
         impls::translator_impls::unfired::unfired,
         options::{
@@ -212,7 +212,7 @@ fn register_unfired_triggers(
 
     context.record_every_trigger(statements, initial_schema);
     let (mut ever, mut fired) = (BTreeSet::new(), BTreeSet::new());
-    let mut read = |triggers: &[TableTrigger], schema: &ParserDB| {
+    let mut read = |triggers: &[TableTrigger], schema: &DB| {
         if triggers.is_empty() {
             return;
         }
@@ -245,20 +245,17 @@ fn register_unfired_triggers(
     context.set_unfired_triggers(always, ever);
 }
 
-fn populate_prewalk_catalogs(
+fn populate_prewalk_catalogs<DB: crate::catalog::Catalog>(
     statements: &[Statement],
-    snapshots: &Snapshots,
-    initial_schema: Option<&ParserDB>,
-    context: &mut TranslationContext<'_>,
+    snapshots: &Snapshots<DB>,
+    initial_schema: Option<&DB>,
+    context: &mut TranslationContext<'_, DB>,
 ) {
     use crate::impls::translator_impls::deferred_constraint::DeferredTrigger;
 
     // An earlier batch's triggers still queue deferred checks and inline their
     // functions. A trigger left to the server queues nothing on the replica.
-    for trigger in initial_schema.into_iter().flat_map(|schema| {
-        use sql_traits::traits::DatabaseLike;
-        schema.triggers()
-    }) {
+    for trigger in initial_schema.into_iter().flat_map(|schema| schema.triggers()) {
         use sql_traits::traits::TriggerLike;
 
         if let Some(deferred) = DeferredTrigger::of(trigger)
@@ -273,7 +270,7 @@ fn populate_prewalk_catalogs(
     for statement in statements {
         register_declared_object_name(statement, context);
         if let Statement::CreateIndex(create_index) = statement {
-            register_fts_index(create_index, &snapshots.schema, context);
+            register_fts_index(create_index, &*snapshots.schema, context);
         }
         if let Statement::CreateTrigger(trigger) = statement {
             use sqlparser::ast::TriggerPeriod;
@@ -307,7 +304,7 @@ fn populate_prewalk_catalogs(
                 .any(|event| matches!(event, TriggerEvent::Insert | TriggerEvent::Update(_)))
             && crate::impls::translator_impls::create_trigger::is_plain_row_trigger(
                 trigger,
-                &snapshots.schema,
+                &*snapshots.schema,
             )
             .is_ok_and(|plain| !plain)
     };
@@ -320,10 +317,10 @@ fn populate_prewalk_catalogs(
     context.set_shared_slot_triggers(shared);
 }
 
-fn populate_spatial_index_catalog(
+fn populate_spatial_index_catalog<DB: crate::catalog::Catalog>(
     statements: &[Statement],
-    schema: &ParserDB,
-    context: &mut TranslationContext<'_>,
+    schema: &DB,
+    context: &mut TranslationContext<'_, DB>,
 ) {
     if !context.is_sqlitegis_enabled() {
         return;
@@ -359,15 +356,13 @@ fn pragma_on(name: &str) -> Statement {
 }
 
 /// The emitted support statements labelled for generated-name collision checks.
-fn generated_prelude<'s>(
+fn generated_prelude<'s, DB: crate::catalog::Catalog>(
     translated: &[Vec<Statement>],
-    schemas: impl Iterator<Item = &'s ParserDB>,
+    schemas: impl Iterator<Item = &'s DB>,
     options: &Pg2SqliteOptions,
     had_rls_tables: bool,
-    context: &TranslationContext<'_>,
+    context: &TranslationContext<'_, DB>,
 ) -> Result<Vec<(&'static str, Statement)>, crate::errors::Error> {
-    use sql_traits::traits::DatabaseLike;
-
     let mut first_with_rls = false;
     if !had_rls_tables {
         for schema in schemas {
@@ -518,7 +513,10 @@ fn foreign_key_pragma_warning() -> crate::warnings::TranslationWarning {
 
 /// Registers names from the raw statement because translations can need a
 /// declaration before sequential schema ingestion reaches it.
-fn register_declared_object_name(statement: &Statement, context: &mut TranslationContext<'_>) {
+fn register_declared_object_name<DB: crate::catalog::Catalog>(
+    statement: &Statement,
+    context: &mut TranslationContext<'_, DB>,
+) {
     let name = match statement {
         Statement::CreateTable(create_table) => Some(&create_table.name),
         Statement::CreateView(create_view) => Some(&create_view.name),
@@ -637,30 +635,33 @@ fn byte_offset(text: &str, line_starts: &[usize], location: Location) -> usize {
 
 /// The schemas the batch builds.
 #[derive(Clone)]
-struct Snapshots {
+struct Snapshots<DB: crate::catalog::Catalog> {
     /// The schema once every statement has run.
-    schema: Rc<ParserDB>,
+    schema: Rc<DB>,
     /// Snapshots taken before each column change, which bind the references
     /// written before that change.
-    bindings: Vec<ColumnChange>,
+    bindings: Vec<ColumnChange<DB>>,
     /// Snapshots taken before each `DROP INDEX`, which still hold its indexes.
-    before_index_drops: Vec<(usize, Rc<ParserDB>)>,
+    before_index_drops: Vec<(usize, Rc<DB>)>,
     /// Snapshots taken at each `CREATE TRIGGER`, which hold the function it
     /// runs and the names its body reaches where it fires, and after each
     /// `CREATE VIEW`, which hold the relations its query binds.
-    declarations: Vec<(usize, Rc<ParserDB>)>,
+    declarations: Vec<(usize, Rc<DB>)>,
     /// The schemas on either side of each statement a live trigger's
     /// translation can depend on.
-    events: Vec<EventSnapshots>,
+    events: Vec<EventSnapshots<DB>>,
     /// The schemas bodies bind their keys against on either side of each
     /// event, one shared snapshot for each run of snapshots binding equal
     /// keys.
-    key_bindings: Vec<(Rc<ParserDB>, Rc<ParserDB>)>,
+    key_bindings: Vec<(Rc<DB>, Rc<DB>)>,
 }
 
 /// The schema `input` finishes as, the one `snapshots` holds unless
 /// finishing rolls back a transaction left open.
-fn finished_schema(input: ParserDBIngestor, snapshots: &Snapshots) -> Rc<ParserDB> {
+fn finished_schema<DB: crate::catalog::Catalog>(
+    input: DB::Ingestor,
+    snapshots: &Snapshots<DB>,
+) -> Rc<DB> {
     if input.rolls_back_on_finish() {
         Rc::new(input.finish())
     } else {
@@ -670,46 +671,52 @@ fn finished_schema(input: ParserDBIngestor, snapshots: &Snapshots) -> Rc<ParserD
 
 /// The schemas before and after statement `index`.
 #[derive(Clone)]
-struct EventSnapshots {
+struct EventSnapshots<DB: crate::catalog::Catalog> {
     index: usize,
-    before: Rc<ParserDB>,
-    after: Rc<ParserDB>,
+    before: Rc<DB>,
+    after: Rc<DB>,
 }
 
 /// The snapshot of `snapshots` taken at statement `index`.
-fn snapshot_at(snapshots: &[(usize, Rc<ParserDB>)], index: usize) -> Option<&ParserDB> {
+fn snapshot_at<DB: crate::catalog::Catalog>(
+    snapshots: &[(usize, Rc<DB>)],
+    index: usize,
+) -> Option<&DB> {
     snapshots.iter().find(|(position, _)| *position == index).map(|(_, schema)| &**schema)
 }
 
 /// The snapshot of the state `input` holds, `current` keeping the one taken
 /// since `input` last changed.
-fn shared_snapshot(input: &ParserDBIngestor, current: &mut Option<Rc<ParserDB>>) -> Rc<ParserDB> {
+fn shared_snapshot<DB: crate::catalog::Catalog>(
+    input: &DB::Ingestor,
+    current: &mut Option<Rc<DB>>,
+) -> Rc<DB> {
     Rc::clone(current.get_or_insert_with(|| Rc::new(input.snapshot())))
 }
 
 /// A statement changing a table's columns, and the schema before it.
 #[derive(Clone)]
-struct ColumnChange {
+struct ColumnChange<DB: crate::catalog::Catalog> {
     index: usize,
-    before: Rc<ParserDB>,
+    before: Rc<DB>,
 }
 
-impl Snapshots {
+impl<DB: crate::catalog::Catalog> Snapshots<DB> {
     fn position<'s, 'c>(
         &'s self,
         index: usize,
-        context: &'s TranslationContext<'c>,
-    ) -> Position<'s, 'c> {
+        context: &'s TranslationContext<'c, DB>,
+    ) -> Position<'s, 'c, DB> {
         Position { index, schema: &self.schema, binding: self.written(index), context }
     }
 
     /// Every schema the batch builds.
-    fn schemas(&self) -> impl Iterator<Item = &ParserDB> {
+    fn schemas(&self) -> impl Iterator<Item = &DB> {
         self.held().map(|schema| &**schema)
     }
 
     /// The schemas [`Self::schemas`] reads, each shared.
-    fn held(&self) -> impl Iterator<Item = &Rc<ParserDB>> {
+    fn held(&self) -> impl Iterator<Item = &Rc<DB>> {
         core::iter::once(&self.schema)
             .chain(self.bindings.iter().map(|change| &change.before))
             .chain(self.before_index_drops.iter().map(|(_, schema)| schema))
@@ -718,7 +725,7 @@ impl Snapshots {
     }
 
     /// The schema a column reference in statement `index` binds against.
-    fn binding(&self, index: usize) -> &ParserDB {
+    fn binding(&self, index: usize) -> &DB {
         self.bindings
             .iter()
             .find(|change| change.index > index)
@@ -726,14 +733,14 @@ impl Snapshots {
     }
 
     /// The schema statement `index` was written against.
-    fn written(&self, index: usize) -> &ParserDB {
+    fn written(&self, index: usize) -> &DB {
         snapshot_at(&self.before_index_drops, index)
             .or_else(|| snapshot_at(&self.declarations, index))
             .unwrap_or_else(|| self.binding(index))
     }
 
     /// The key declarations present before statement `index`.
-    fn body_key_schema(&self, index: usize) -> &ParserDB {
+    fn body_key_schema(&self, index: usize) -> &DB {
         match self.events.iter().position(|event| event.index >= index) {
             Some(position) => &self.key_bindings[position].0,
             None => {
@@ -743,7 +750,7 @@ impl Snapshots {
     }
 
     /// The key declarations present after statement `index`.
-    fn body_key_schema_after(&self, index: usize) -> &ParserDB {
+    fn body_key_schema_after(&self, index: usize) -> &DB {
         match self.events.iter().position(|event| event.index == index) {
             Some(position) => &self.key_bindings[position].1,
             None => self.body_key_schema(index),
@@ -763,10 +770,10 @@ impl Snapshots {
         statements: &[Statement],
         classes: &mut KeyClasses,
     ) -> Result<(), crate::errors::Error> {
-        let mut settled: Vec<Rc<ParserDB>> = Vec::with_capacity(2 * self.events.len());
+        let mut settled: Vec<Rc<DB>> = Vec::with_capacity(2 * self.events.len());
         // The last settled snapshot with the class of its keys, and how many
         // statements of the batch the last snapshot holds.
-        let mut bound: Option<(Rc<ParserDB>, usize)> = None;
+        let mut bound: Option<(Rc<DB>, usize)> = None;
         let mut held = 0;
         let sides = self
             .events
@@ -777,7 +784,7 @@ impl Snapshots {
             let shared = match bound.take() {
                 Some(last) if statements[since..holds].iter().all(keeps_bound_keys) => last,
                 last => {
-                    let keys = BoundKeys::of(snapshot)?;
+                    let keys = BoundKeys::of(&**snapshot)?;
                     match last {
                         Some((last, class)) if *classes.bound(class) == keys => (last, class),
                         _ => (Rc::clone(snapshot), classes.classify(address(snapshot), keys)),
@@ -794,7 +801,7 @@ impl Snapshots {
 
     /// The schemas on either side of statement `index`, when live triggers can
     /// depend on it.
-    fn event(&self, index: usize) -> Option<&EventSnapshots> {
+    fn event(&self, index: usize) -> Option<&EventSnapshots<DB>> {
         self.events.iter().find(|event| event.index == index)
     }
 }
@@ -840,9 +847,9 @@ fn keeps_bound_keys(statement: &Statement) -> bool {
 /// The pass-through view standing for the table `create_table`, with the
 /// columns the table holds once statement `at` of the batch has run, until
 /// the relations and columns its final view reads exist.
-fn pass_through_view(
-    snapshots: &Snapshots,
-    context: &TranslationContext<'_>,
+fn pass_through_view<DB: crate::catalog::Catalog>(
+    snapshots: &Snapshots<DB>,
+    context: &TranslationContext<'_, DB>,
     at: usize,
     create_table: &sqlparser::ast::CreateTable,
 ) -> Result<Vec<Statement>, crate::errors::Error> {
@@ -861,21 +868,21 @@ fn pass_through_view(
     )
 }
 
-struct PreparedSchema<'a> {
+struct PreparedSchema<'a, DB: crate::catalog::Catalog> {
     /// The statements as written, with each unnamed index given its name.
     sources: Cow<'a, [Statement]>,
-    schema: Rc<ParserDB>,
+    schema: Rc<DB>,
     options: Pg2SqliteOptions,
-    snapshots: Snapshots,
+    snapshots: Snapshots<DB>,
     had_rls_tables: bool,
-    initial_schema: Option<ParserDB>,
+    initial_schema: Option<DB>,
     complete: bool,
     dispositions: Vec<crate::impls::transaction_blocks::Disposition>,
 }
 
-impl PreparedSchema<'_> {
+impl<DB: crate::catalog::Catalog> PreparedSchema<'_, DB> {
     /// The translation context for this batch, borrowing `options`.
-    fn context<'a>(&self, options: &'a Pg2SqliteOptions) -> TranslationContext<'a> {
+    fn context<'a>(&self, options: &'a Pg2SqliteOptions) -> TranslationContext<'a, DB> {
         if self.complete {
             TranslationContext::with_complete_schema(options)
         } else {
@@ -884,7 +891,7 @@ impl PreparedSchema<'_> {
     }
 
     /// The schemas the batch builds, each shared.
-    fn held(&self) -> Vec<Rc<ParserDB>> {
+    fn held(&self) -> Vec<Rc<DB>> {
         core::iter::once(&self.schema).chain(self.snapshots.held()).map(Rc::clone).collect()
     }
 
@@ -903,12 +910,12 @@ impl PreparedSchema<'_> {
     }
 }
 
-struct PreparedStatements<'a> {
+struct PreparedStatements<'a, DB: crate::catalog::Catalog> {
     sources: Cow<'a, [Statement]>,
-    schema: Rc<ParserDB>,
+    schema: Rc<DB>,
     /// The copy of the starting schema the statements were translated
     /// against, which results the batch cache keeps are read against.
-    initial_schema: Option<ParserDB>,
+    initial_schema: Option<DB>,
     statements: Vec<Vec<Statement>>,
     /// Tables the translation adds before the source's statements.
     prelude: Vec<Statement>,
@@ -930,27 +937,35 @@ struct PreparedTranslation {
 
 /// A translated batch once its objects are placed, before the history forms
 /// are built.
-struct PlacedBatch<'b, 'c> {
+struct PlacedBatch<'b, 'c, DB: crate::catalog::Catalog> {
     /// The schema the batch leaves.
-    schema: &'b ParserDB,
+    schema: &'b DB,
     sources: &'b [Statement],
     /// The statements each of `sources` emits.
     statements: &'b [Vec<Statement>],
     prelude: &'b [Statement],
     placed: &'b crate::history::placement::Placed,
-    context: &'b TranslationContext<'c>,
+    context: &'b TranslationContext<'c, DB>,
 }
 
 /// Where in the batch a statement is translated.
-#[derive(Clone, Copy)]
-struct Position<'s, 'c> {
+struct Position<'s, 'c, DB: crate::catalog::Catalog> {
     index: usize,
     /// The batch's schema, which holds the replica's shape.
-    schema: &'s ParserDB,
+    schema: &'s DB,
     /// The schema the statement was written against.
-    binding: &'s ParserDB,
-    context: &'s TranslationContext<'c>,
+    binding: &'s DB,
+    context: &'s TranslationContext<'c, DB>,
 }
+
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: crate::catalog::Catalog> Clone for Position<'_, '_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: crate::catalog::Catalog> Copy for Position<'_, '_, DB> {}
 
 /// What the statements translated so far leave live.
 #[derive(Default)]
@@ -964,19 +979,19 @@ struct Trackers {
 /// A reshape's statements, the schema the replica held before it with the
 /// keys bodies bound against, the tables whose shape it changes, and the
 /// captures body statements keep before and after it.
-type Reshaped<'s> =
-    (Vec<Statement>, (&'s ParserDB, &'s ParserDB), Vec<ObjectName>, (Rc<Captures>, Rc<Captures>));
+type Reshaped<'s, DB> =
+    (Vec<Statement>, (&'s DB, &'s DB), Vec<ObjectName>, (Rc<Captures>, Rc<Captures>));
 
 /// The physical shape and its written key metadata.
-type ReplicaShape<'s> = (&'s ParserDB, &'s ParserDB);
+type ReplicaShape<'s, DB> = (&'s DB, &'s DB);
 
 impl Trackers {
     /// Installs each shared slot in the last unit that contributed a key.
-    fn finish_declarations<'s, 'c: 's>(
+    fn finish_declarations<'s, 'c: 's, DB: crate::catalog::Catalog>(
         &mut self,
         translated: &mut [Vec<Statement>],
         dispatchers: &mut BTreeSet<ObjectName>,
-        position: impl Fn(usize) -> Position<'s, 'c>,
+        position: impl Fn(usize) -> Position<'s, 'c, DB>,
     ) -> Result<(), crate::errors::Error> {
         for (index, slots) in self.trigger_slots.take_pending() {
             let at = position(index);
@@ -989,10 +1004,10 @@ impl Trackers {
         Ok(())
     }
 
-    fn follow_generated(
+    fn follow_generated<DB: crate::catalog::Catalog>(
         &mut self,
         emitted: &mut Vec<Statement>,
-        at: Position<'_, '_>,
+        at: Position<'_, '_, DB>,
     ) -> Result<(), crate::errors::Error> {
         self.overlay_mirrors.follow(emitted, at.schema, at.context)?;
         self.marker_tables.create_named(emitted);
@@ -1000,9 +1015,9 @@ impl Trackers {
     }
 
     /// `statement` translated at `at`.
-    fn translate(
+    fn translate<DB: crate::catalog::Catalog>(
         statement: &Statement,
-        at: Position<'_, '_>,
+        at: Position<'_, '_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, crate::errors::Error> {
         let written = at.context.with_written_schema(at.binding);
@@ -1014,14 +1029,14 @@ impl Trackers {
 
     /// Updates generated objects for the captures moving between body-key
     /// states.
-    fn reshape<'a, 's: 'a>(
+    fn reshape<'a, 's: 'a, DB: crate::catalog::Catalog>(
         &mut self,
-        applied: &mut Option<ReplicaShape<'s>>,
-        (shape, binding): ReplicaShape<'s>,
+        applied: &mut Option<ReplicaShape<'s, DB>>,
+        (shape, binding): ReplicaShape<'s, DB>,
         boundary: &[Statement],
-        at: Position<'a, '_>,
+        at: Position<'a, '_, DB>,
         emit: crate::warnings::WarningSink<'_>,
-    ) -> Result<Option<Reshaped<'s>>, crate::errors::Error> {
+    ) -> Result<Option<Reshaped<'s, DB>>, crate::errors::Error> {
         let triggers_changed = self.shape_triggers != at.context.live_table_triggers();
         let previous_triggers = triggers_changed.then(|| {
             core::mem::replace(&mut self.shape_triggers, at.context.live_table_triggers().to_vec())
@@ -1076,10 +1091,10 @@ impl Trackers {
 
     /// The statements taking each of `reemissions` off at `before`, every
     /// drop followed before any create, as the drops run first.
-    fn drop_reemitted(
+    fn drop_reemitted<DB: crate::catalog::Catalog>(
         &mut self,
         reemissions: &[Reemission],
-        before: Position<'_, '_>,
+        before: Position<'_, '_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, crate::errors::Error> {
         let mut statements = Vec::new();
@@ -1093,10 +1108,10 @@ impl Trackers {
 
     /// The statements creating each of `reemissions` again at `after`, with
     /// the warnings their translations reported sent to `emit`.
-    fn create_reemitted(
+    fn create_reemitted<DB: crate::catalog::Catalog>(
         &mut self,
         reemissions: Vec<Reemission>,
-        after: Position<'_, '_>,
+        after: Position<'_, '_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, crate::errors::Error> {
         let mut statements = Vec::new();
@@ -1115,11 +1130,11 @@ impl Trackers {
     /// `superseded` it leaves alone.
     ///
     /// `superseded` names SQLite triggers `statement` takes off.
-    fn follow(
+    fn follow<DB: crate::catalog::Catalog>(
         &mut self,
         statement: &Statement,
         emitted: &mut Vec<Statement>,
-        at: Position<'_, '_>,
+        at: Position<'_, '_, DB>,
         superseded: &[ObjectName],
     ) -> Result<(), crate::errors::Error> {
         let written = at.context.with_written_schema(at.binding);
@@ -1158,17 +1173,17 @@ impl Trackers {
 ///
 /// `sides` are the positions before and after the statement, present when a
 /// trigger can depend on it.
-fn translate_followed(
+fn translate_followed<DB: crate::catalog::Catalog>(
     statement: &Statement,
-    at: Position<'_, '_>,
-    sides: Option<(Position<'_, '_>, Position<'_, '_>)>,
+    at: Position<'_, '_, DB>,
+    sides: Option<(Position<'_, '_, DB>, Position<'_, '_, DB>)>,
     trackers: &mut Trackers,
     follower: &mut TriggerFollower,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, crate::errors::Error> {
     let reemissions = match sides {
         Some((before, after)) if !follower.is_empty() && TriggerFollower::is_event(statement) => {
-            let captures = |side: Position<'_, '_>| {
+            let captures = |side: Position<'_, '_, DB>| {
                 Captures::of(side.schema, &side.context.with_written_schema(side.binding))
             };
             follower.reemissions(
@@ -1213,11 +1228,11 @@ fn translate_followed(
 /// trigger on a table whose shape changes, re-emitted as that shape takes it.
 ///
 /// `boundary` is what the statement being translated emitted.
-fn reshape_followed<'a, 's: 'a>(
+fn reshape_followed<'a, 's: 'a, DB: crate::catalog::Catalog>(
     (trackers, follower): (&mut Trackers, &mut TriggerFollower),
-    (applied, shape): (&mut Option<ReplicaShape<'s>>, ReplicaShape<'s>),
+    (applied, shape): (&mut Option<ReplicaShape<'s, DB>>, ReplicaShape<'s, DB>),
     boundary: &[Statement],
-    at: Position<'a, '_>,
+    at: Position<'a, '_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, crate::errors::Error> {
     let Some((mut emitted, (held, held_binding), tables, captures)) =
@@ -1270,15 +1285,22 @@ fn reshape_followed<'a, 's: 'a>(
     Ok(before_changes)
 }
 
+/// The positions before and after a statement, as [`translate_followed`]
+/// takes them.
+type Sides<'a, 'c, DB> = Option<(Position<'a, 'c, DB>, Position<'a, 'c, DB>)>;
+
 /// Translates `statement` at `at`, with the reshape moving the replica from
 /// the shape `applied` holds to `shape`.
 ///
 /// `sides` are as [`translate_followed`] takes them.
-fn translate_shaped<'a, 's: 'a>(
+fn translate_shaped<'a, 's: 'a, DB: crate::catalog::Catalog>(
     (trackers, follower): (&mut Trackers, &mut TriggerFollower),
-    (applied, (shape, binding)): (&mut Option<ReplicaShape<'s>>, (ReplicaShape<'s>, &'s ParserDB)),
+    (applied, (shape, binding)): (
+        &mut Option<ReplicaShape<'s, DB>>,
+        (ReplicaShape<'s, DB>, &'s DB),
+    ),
     statement: &Statement,
-    (at, sides): (Position<'a, '_>, Option<(Position<'a, '_>, Position<'a, '_>)>),
+    (at, sides): (Position<'a, '_, DB>, Sides<'a, '_, DB>),
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, crate::errors::Error> {
     let mut emitted = Vec::new();
@@ -1320,32 +1342,10 @@ impl Pg2Sqlite {
         }
     }
 
-    /// Starts incremental schema ingestion with external grants allowed, run
-    /// as `session_role` when one is named, which then owns what the input
-    /// creates, in a session starting in `time_zone` when one is named.
-    ///
-    /// A schema built from nothing has no role setting that could reach the
-    /// session running it, so the zone it starts in is the server's.
-    fn translation_ingestor(
-        session_role: Option<&str>,
-        time_zone: Option<&str>,
-    ) -> Result<ParserDBIngestor, crate::errors::Error> {
-        let options = ParseOptions::default().with_access_resolution(AccessResolution::OpenWorld);
-        let options = match session_role {
-            Some(role) => options.with_session_role(role),
-            None => options,
-        };
-        let options = match time_zone {
-            Some(zone) => options.with_session_time_zone(zone)?,
-            None => options,
-        };
-        Ok(options.ingestor(&PostgreSqlDialect {}, "translation_db".to_owned()))
-    }
-
     fn build_translation_schema(
         statements: Vec<Statement>,
     ) -> Result<ParserDB, crate::errors::Error> {
-        let mut input = Self::translation_ingestor(None, None)?;
+        let mut input = <ParserDB as Ingests>::fresh_ingestor(None, None)?;
         for statement in statements {
             input = input.apply_statement(statement)?;
         }
@@ -1572,14 +1572,12 @@ impl Pg2Sqlite {
 
     /// The schemas the batch builds under `options` from `initial_schema`,
     /// with the key classes they bind left in `shared`.
-    fn prepare_schema(
+    fn prepare_schema<DB: crate::catalog::Catalog>(
         &self,
         options: &Pg2SqliteOptions,
-        initial_schema: Option<&ParserDB>,
+        initial_schema: Option<&DB>,
         shared: &mut RoleIndependent,
-    ) -> Result<PreparedSchema<'_>, crate::errors::Error> {
-        use sql_traits::traits::DatabaseLike;
-
+    ) -> Result<PreparedSchema<'_, DB>, crate::errors::Error> {
         let statements = &self.pg_statements;
         crate::impls::translator_impls::rls::ensure_usable_rls_table_suffix(options)?;
         crate::impls::session_variable::check_mappings(options)?;
@@ -1601,7 +1599,7 @@ impl Pg2Sqlite {
             // Ingestion resumes the session that built the schema.
             Some(schema) => schema.clone().into_ingestor(),
             None => {
-                Self::translation_ingestor(
+                DB::fresh_ingestor(
                     options.get_schema_owner_role(),
                     options.get_deployment().and_then(Deployment::default_time_zone),
                 )?
@@ -1630,8 +1628,8 @@ impl Pg2Sqlite {
         })
     }
 
-    fn canonical_trigger_owner(
-        schema: &ParserDB,
+    fn canonical_trigger_owner<DB: crate::catalog::Catalog>(
+        schema: &DB,
         name: &ObjectName,
     ) -> Result<Option<ObjectName>, crate::errors::Error> {
         let Some(table) = crate::impls::object_name::resolve_translation_table(schema, name)?
@@ -1645,9 +1643,9 @@ impl Pg2Sqlite {
         Ok(Some(owner))
     }
 
-    fn canonical_trigger_event<'statement>(
+    fn canonical_trigger_event<'statement, DB: crate::catalog::Catalog>(
         statement: &'statement Statement,
-        schema: &ParserDB,
+        schema: &DB,
     ) -> Result<Cow<'statement, Statement>, crate::errors::Error> {
         let mut canonical = Cow::Borrowed(statement);
         match statement {
@@ -1677,12 +1675,12 @@ impl Pg2Sqlite {
     /// `input`, and the ingestor after them. `current` holds the snapshot of
     /// `input` taken since it last changed, which every snapshot of the same
     /// state shares.
-    fn prepare_snapshots(
+    fn prepare_snapshots<DB: crate::catalog::Catalog>(
         statements: &[Statement],
         sources: &mut Cow<'_, [Statement]>,
         follows_triggers: bool,
-        mut input: ParserDBIngestor,
-    ) -> Result<(ParserDBIngestor, Snapshots), crate::errors::Error> {
+        mut input: DB::Ingestor,
+    ) -> Result<(DB::Ingestor, Snapshots<DB>), crate::errors::Error> {
         let current = &mut None;
         let mut bindings = Vec::new();
         let mut before_index_drops = Vec::new();
@@ -1702,7 +1700,7 @@ impl Pg2Sqlite {
             let event_before = (follows_triggers && TriggerFollower::is_event(statement))
                 .then(|| shared_snapshot(&input, current));
             if let Some(before) = event_before.as_ref()
-                && let Cow::Owned(statement) = Self::canonical_trigger_event(statement, before)?
+                && let Cow::Owned(statement) = Self::canonical_trigger_event(statement, &**before)?
             {
                 sources.to_mut()[index] = statement;
             }
@@ -1723,7 +1721,7 @@ impl Pg2Sqlite {
                     && let Some(bound) =
                         crate::impls::translator_impls::hidden_referenced_rows::bind_declared_keys(
                             &sources[index],
-                            &shared_snapshot(&input, current),
+                            &*shared_snapshot(&input, current),
                         )?
                 {
                     sources.to_mut()[index] = bound;
@@ -1752,24 +1750,24 @@ impl Pg2Sqlite {
 
 /// The positions before and after statement `index`, when it is an event a
 /// trigger can depend on, `at` being the statement's own position.
-fn event_sides<'s, 'c>(
-    snapshots: &'s Snapshots,
+fn event_sides<'s, 'c, DB: crate::catalog::Catalog>(
+    snapshots: &'s Snapshots<DB>,
     index: usize,
-    at: Position<'s, 'c>,
-) -> Option<(Position<'s, 'c>, Position<'s, 'c>)> {
+    at: Position<'s, 'c, DB>,
+) -> Option<(Position<'s, 'c, DB>, Position<'s, 'c, DB>)> {
     let event = snapshots.event(index)?;
     Some((
         Position { binding: &event.before, ..at },
-        Position { schema: &snapshots.schema, binding: &event.after, ..at },
+        Position { schema: &*snapshots.schema, binding: &event.after, ..at },
     ))
 }
 
 impl Pg2Sqlite {
-    fn translate_prepared<'a>(
-        prepared: PreparedSchema<'a>,
-        context: &mut TranslationContext<'_>,
+    fn translate_prepared<'a, DB: crate::catalog::Catalog>(
+        prepared: PreparedSchema<'a, DB>,
+        context: &mut TranslationContext<'_, DB>,
         should_translate: impl FnMut(&Statement) -> bool,
-    ) -> Result<PreparedStatements<'a>, crate::errors::Error> {
+    ) -> Result<PreparedStatements<'a, DB>, crate::errors::Error> {
         let PreparedSchema {
             sources,
             schema,
@@ -1809,7 +1807,7 @@ impl Pg2Sqlite {
         let schemas = [&*schema, &*snapshots.schema].into_iter();
         let prelude = generated_prelude(&translated, schemas, &options, had_rls_tables, context)?;
         let client_functions =
-            crate::impls::client_functions::client_functions(&schema, context, &mut |warning| {
+            crate::impls::client_functions::client_functions(&*schema, context, &mut |warning| {
                 warnings.push(warning);
             })?;
 
@@ -1832,7 +1830,7 @@ impl Pg2Sqlite {
                 .collect()
         };
         let refusals_record =
-            crate::impls::privileges::statement_refusals::table_for(&schema, context)?;
+            crate::impls::privileges::statement_refusals::table_for(&*schema, context)?;
         reject_name_collisions(
             initial_schema.as_ref(),
             names,
@@ -1858,12 +1856,12 @@ impl Pg2Sqlite {
     /// Translates each statement of `statements` in order, over the schema
     /// `initial_schema` when given, answering its emitted statements and the
     /// warnings the translation raised.
-    fn translate_units(
+    fn translate_units<DB: crate::catalog::Catalog>(
         statements: &[Statement],
-        snapshots: &Snapshots,
+        snapshots: &Snapshots<DB>,
         dispositions: &[Disposition],
-        initial_schema: Option<&ParserDB>,
-        context: &mut TranslationContext<'_>,
+        initial_schema: Option<&DB>,
+        context: &mut TranslationContext<'_, DB>,
         mut should_translate: impl FnMut(&Statement) -> bool,
     ) -> Result<TranslatedUnits, crate::errors::Error> {
         let mut trackers = Trackers::default();
@@ -1877,7 +1875,7 @@ impl Pg2Sqlite {
         let mut emitted_dispatchers = alloc::collections::BTreeSet::new();
         let mut applied = None;
         let shape = &*snapshots.schema;
-        populate_spatial_index_catalog(statements, &snapshots.schema, context);
+        populate_spatial_index_catalog(statements, &*snapshots.schema, context);
         for (index, statement) in statements.iter().enumerate() {
             if !continues_declarations(statement) {
                 trackers.finish_declarations(
@@ -1938,11 +1936,11 @@ impl Pg2Sqlite {
 
     /// The translation of the batch under `options`, starting from
     /// `initial_schema`, with what `read` answers from the batch once placed.
-    fn prepare_translation<R>(
+    fn prepare_translation<R, DB: crate::catalog::Catalog>(
         &self,
         options: &Pg2SqliteOptions,
-        initial_schema: Option<&ParserDB>,
-        read: impl FnOnce(&PlacedBatch<'_, '_>) -> Result<R, crate::errors::Error>,
+        initial_schema: Option<&DB>,
+        read: impl FnOnce(&PlacedBatch<'_, '_, DB>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
             self.prepare_translation_here(options, initial_schema, read)
@@ -1951,11 +1949,11 @@ impl Pg2Sqlite {
 
     /// The translation [`prepare_translation`](Self::prepare_translation)
     /// answers, run on the current stack.
-    fn prepare_translation_here<R>(
+    fn prepare_translation_here<R, DB: crate::catalog::Catalog>(
         &self,
         options: &Pg2SqliteOptions,
-        initial_schema: Option<&ParserDB>,
-        read: impl FnOnce(&PlacedBatch<'_, '_>) -> Result<R, crate::errors::Error>,
+        initial_schema: Option<&DB>,
+        read: impl FnOnce(&PlacedBatch<'_, '_, DB>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         let mut shared = RoleIndependent::default();
         let prepared = self.prepare_schema(options, initial_schema, &mut shared)?;
@@ -1967,11 +1965,11 @@ impl Pg2Sqlite {
     /// The results `shared` holds from translating the same preparation
     /// under another acting role are read again, and those of this
     /// translation left in it.
-    fn translate_schema<R>(
-        prepared: PreparedSchema<'_>,
-        initial_schema: Option<&ParserDB>,
+    fn translate_schema<R, DB: crate::catalog::Catalog>(
+        prepared: PreparedSchema<'_, DB>,
+        initial_schema: Option<&DB>,
         shared: &mut RoleIndependent,
-        read: impl FnOnce(&PlacedBatch<'_, '_>) -> Result<R, crate::errors::Error>,
+        read: impl FnOnce(&PlacedBatch<'_, '_, DB>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         // The prepared options carry what the batch's triggers decide.
         let options = &prepared.options.clone();
@@ -2000,7 +1998,7 @@ impl Pg2Sqlite {
         let left_to_server = if initial_schema.is_some() {
             Ok(Vec::new())
         } else {
-            crate::impls::derived_writes::reads_left_to_server(&schema, &sources, &context)
+            crate::impls::derived_writes::reads_left_to_server(&*schema, &sources, &context)
         };
         let mut cache = context.batch_cache().borrow_mut();
         *shared = cache.take_role_independent();
@@ -2008,11 +2006,11 @@ impl Pg2Sqlite {
         drop(cache);
         warnings.extend(left_to_server?);
         let record =
-            Record::of(&schema, &sources, &dispositions, initial_schema.is_some(), &context)?;
+            Record::of(&*schema, &sources, &dispositions, initial_schema.is_some(), &context)?;
         let placed = crate::history::placement::place(
             &sources,
             &mut statements,
-            &schema,
+            &*schema,
             initial_schema,
             record.relations(),
             options,
@@ -2115,7 +2113,7 @@ impl Pg2Sqlite {
     /// assert_eq!(script.files.len(), 1);
     /// ```
     pub fn translate(&self, options: &Pg2SqliteOptions) -> Result<Script, crate::errors::Error> {
-        Ok(self.prepare_translation(options, None, |_| Ok(()))?.0.script)
+        Ok(self.prepare_translation(options, None::<&ParserDB>, |_| Ok(()))?.0.script)
     }
 
     /// Translates loaded PostgreSQL statements using `schema` as the complete
@@ -2134,9 +2132,9 @@ impl Pg2Sqlite {
     ///
     /// Returns an error if a statement may change `schema`, or if translation
     /// fails.
-    pub fn translate_with_schema(
+    pub fn translate_with_schema<DB: crate::catalog::Catalog>(
         &self,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Result<Script, crate::errors::Error> {
         Ok(self.prepare_translation(options, Some(schema), |_| Ok(()))?.0.script)
@@ -2169,7 +2167,7 @@ impl Pg2Sqlite {
         options: &Pg2SqliteOptions,
     ) -> Result<crate::warnings::TranslationReport, crate::errors::Error> {
         let (PreparedTranslation { script, warnings }, ()) =
-            self.prepare_translation(options, None, |_| Ok(()))?;
+            self.prepare_translation(options, None::<&ParserDB>, |_| Ok(()))?;
         Ok(crate::warnings::TranslationReport { script, warnings })
     }
 
@@ -2206,7 +2204,7 @@ impl Pg2Sqlite {
         crate::errors::Error,
     > {
         let (PreparedTranslation { script, warnings }, manifest) =
-            self.prepare_translation(options, None, Self::manifest)?;
+            self.prepare_translation(options, None::<&ParserDB>, Self::manifest)?;
         Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
     }
 
@@ -2243,7 +2241,7 @@ impl Pg2Sqlite {
     > {
         crate::impls::stack_headroom::on_deep_stack(|| {
             let mut shared = RoleIndependent::default();
-            let prepared = self.prepare_schema(options, None, &mut shared)?;
+            let prepared = self.prepare_schema(options, None::<&ParserDB>, &mut shared)?;
             roles
                 .into_iter()
                 .map(|role| {
@@ -2266,9 +2264,9 @@ impl Pg2Sqlite {
     /// # Errors
     ///
     /// Returns an error if schema ingestion or translation fails.
-    pub fn translate_with_report_and_schema(
+    pub fn translate_with_report_and_schema<DB: crate::catalog::Catalog>(
         &self,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::warnings::TranslationReport, crate::errors::Error> {
         let (PreparedTranslation { script, warnings }, ()) =
@@ -2319,9 +2317,9 @@ impl Pg2Sqlite {
     /// # Errors
     ///
     /// Returns an error if schema ingestion or translation fails.
-    pub fn translate_to_sql_with_schema(
+    pub fn translate_to_sql_with_schema<DB: crate::catalog::Catalog>(
         &self,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Result<Script<String>, crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
@@ -2430,7 +2428,7 @@ impl Pg2Sqlite {
         options: &Pg2SqliteOptions,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
         let mut shared = RoleIndependent::default();
-        let prepared = self.prepare_schema(options, None, &mut shared)?;
+        let prepared = self.prepare_schema(options, None::<&ParserDB>, &mut shared)?;
         let recorded = prepared.options.clone();
         let mut context = prepared.context(&recorded);
         context.batch_cache().borrow_mut().adopt(shared);
@@ -2444,13 +2442,13 @@ impl Pg2Sqlite {
         let placed = crate::history::placement::place(
             &sources,
             &mut statements,
-            &schema,
+            &*schema,
             None,
             [],
             &context,
         )?;
         Self::manifest(&PlacedBatch {
-            schema: &schema,
+            schema: &*schema,
             sources: &sources,
             statements: &statements,
             prelude: &prelude,
@@ -2461,10 +2459,10 @@ impl Pg2Sqlite {
 
     /// The tables `batch` stores the source's rows in and the tables it adds
     /// for its own bookkeeping.
-    fn manifest(
-        batch: &PlacedBatch<'_, '_>,
+    fn manifest<DB: crate::catalog::Catalog>(
+        batch: &PlacedBatch<'_, '_, DB>,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
-        use sql_traits::traits::{ColumnLike, DatabaseLike, TableLike};
+        use sql_traits::traits::{ColumnLike, TableLike};
 
         use crate::{
             impls::translator_impls::rls::resolve_trigger_table_name,
@@ -2591,10 +2589,10 @@ impl Pg2Sqlite {
     /// assert_eq!(reversed.parameters[&1].data_type, DataType::Uuid);
     /// assert_eq!(reversed.parameters[&1].storage, ColumnStorage::UuidBlob);
     /// ```
-    pub fn reverse_translate(
+    pub fn reverse_translate<DB: crate::catalog::Catalog>(
         &self,
         sqlite_stmt: &Statement,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Result<ReversedStatement, crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
@@ -2683,10 +2681,10 @@ impl Pg2Sqlite {
     ///     .unwrap();
     /// assert_eq!(pg_stmts.len(), 2);
     /// ```
-    pub fn reverse_sql(
+    pub fn reverse_sql<DB: crate::catalog::Catalog>(
         &self,
         sqlite_sql: &str,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Result<Vec<ReversedStatement>, crate::errors::Error> {
         let stmts =

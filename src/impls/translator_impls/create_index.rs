@@ -1,10 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `CreateIndex` type.
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, TableLike},
-};
+use sql_traits::traits::{ColumnLike, DatabaseLike, TableLike};
 use sqlparser::{
     ast::{
         BinaryOperator, CreateIndex, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -87,12 +84,18 @@ fn lower_argument(function: &Function) -> Option<&Expr> {
 }
 
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn is_reproducible_fts_document(expr: &Expr, schema: &ParserDB) -> bool {
+fn is_reproducible_fts_document<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+) -> bool {
     match expr {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
         Expr::Nested(inner) => is_reproducible_fts_document(inner, schema),
         Expr::Cast { expr, data_type, .. } => {
-            is_string_type(data_type, schema) && is_reproducible_fts_document(expr, schema)
+            is_string_type(
+                crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+                schema,
+            ) && is_reproducible_fts_document(expr, schema)
         }
         Expr::BinaryOp { left, op: BinaryOperator::StringConcat, right } => {
             is_reproducible_fts_document(left, schema)
@@ -111,7 +114,10 @@ fn is_reproducible_fts_document(expr: &Expr, schema: &ParserDB) -> bool {
 
 /// Returns the columns in a `to_tsvector` document that FTS5 can reproduce.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn analyze_fts_expression(expr: &Expr, schema: &ParserDB) -> Option<Vec<String>> {
+fn analyze_fts_expression<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+) -> Option<Vec<String>> {
     match expr {
         Expr::Function(function) => {
             if postgres_catalog_function_name(&function.name)
@@ -134,7 +140,10 @@ fn analyze_fts_expression(expr: &Expr, schema: &ParserDB) -> Option<Vec<String>>
 }
 
 /// Analyze a GIN/GiST index and return how to translate it as FTS5.
-pub(crate) fn analyze_fts_index(create_index: &CreateIndex, schema: &ParserDB) -> FtsTranslation {
+pub(crate) fn analyze_fts_index<DB: sql_traits::traits::DatabaseLike>(
+    create_index: &CreateIndex,
+    schema: &DB,
+) -> FtsTranslation {
     let table_name = create_index.table_name.clone();
     let index_type = match create_index.using {
         Some(IndexType::GIN) => "GIN",
@@ -203,9 +212,9 @@ impl<'db> FtsKey<'db> {
     ///
     /// Refuses a table without a primary key, which leaves nothing to tie the
     /// FTS5 rows to.
-    pub(crate) fn of(
-        table: &'db <ParserDB as DatabaseLike>::Table,
-        schema: &'db ParserDB,
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+        table: &'db <DB as DatabaseLike>::Table,
+        schema: &'db DB,
         base_name: &str,
     ) -> Result<Self, Error> {
         let key: Vec<_> = table.primary_key_columns(schema)?.collect();
@@ -369,7 +378,10 @@ impl<'db> FtsKey<'db> {
 
 /// True when every value of `data_type` is an integer, which a single key
 /// column needs to be the FTS5 rowid.
-fn is_rowid_type(data_type: &DataType, schema: &ParserDB) -> bool {
+fn is_rowid_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> bool {
     matches!(TypeKind::of(data_type, schema), TypeKind::Integer(_) | TypeKind::Serial(_))
 }
 
@@ -486,11 +498,11 @@ fn create_fts5_triggers(
 
 /// Generate all FTS5 statements: the keys table of a mapped key, the virtual
 /// table, the sync triggers and the backfill of the rows already present.
-fn create_fts5_statements(
+fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
     table_name: &ObjectName,
     columns: &[String],
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let base_name = table_name
         .0
@@ -561,10 +573,10 @@ fn create_fts5_statements(
 ///   honor partial indexes).
 /// - the GiST mixes spatial and non-spatial columns (silently dropping the
 ///   non-spatial side would change query semantics).
-fn try_spatial_index_routing(
+fn try_spatial_index_routing<DB: sql_traits::traits::DatabaseLike>(
     create_index: &CreateIndex,
     sqlite_table_name: &ObjectName,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Option<Vec<Statement>>, Error> {
     let Some(spatial_columns) = postgis::classify_gist_spatial_columns(create_index, schema)?
     else {
@@ -591,10 +603,10 @@ fn try_spatial_index_routing(
 
 /// One CREATE INDEX column, settled on the comparison key when it is an
 /// interval, since the key's byte order is PostgreSQL's interval order.
-fn translate_index_column(
+fn translate_index_column<DB: sql_traits::traits::DatabaseLike>(
     column: &IndexColumn,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<IndexColumn, crate::errors::Error> {
     use crate::traits::translator::TranslatorWithContext;
@@ -701,10 +713,10 @@ fn report_dropped_index_clauses(
 ///
 /// The FTS5 index holds every row, so a partial index's predicate is reported
 /// as dropped.
-fn translate_full_text_index(
+fn translate_full_text_index<DB: sql_traits::traits::DatabaseLike>(
     index: &CreateIndex,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let (table_name, columns) = match analyze_fts_index(index, schema) {
@@ -728,10 +740,10 @@ fn translate_full_text_index(
 impl crate::traits::translator::TranslatorWithContext for CreateIndex {
     type SQLiteEntry = Vec<Statement>;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         // An index expression and a partial index predicate name the indexed

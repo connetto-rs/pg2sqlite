@@ -4,12 +4,11 @@ use alloc::{collections::BTreeSet, rc::Rc};
 use core::fmt::Write as _;
 
 use sql_traits::{
-    structs::{ConstraintDeferral, ParserDB},
-    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike},
+    structs::ConstraintDeferral,
+    traits::{ColumnLike, ForeignKeyLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    ConstraintReferenceMatchKind, CreateTable, Ident, ObjectName, ReferentialAction, Statement,
-    TriggerEvent,
+    ConstraintReferenceMatchKind, Ident, ObjectName, ReferentialAction, Statement, TriggerEvent,
 };
 
 use super::{Key, Names, Parts, no_sqlite_key, quoted_name, sqlite, string_literal};
@@ -35,7 +34,9 @@ const SUFFIX: &str = "_body_records";
 
 /// The functions the live triggers run, folded, which decide the tables
 /// [`observed`] answers alongside the replica.
-fn live_functions(options: &TranslationContext<'_>) -> Vec<String> {
+fn live_functions<DB: sql_traits::traits::DatabaseLike>(
+    options: &TranslationContext<'_, DB>,
+) -> Vec<String> {
     let mut functions: Vec<String> = options
         .live_table_triggers()
         .iter()
@@ -49,10 +50,10 @@ fn live_functions(options: &TranslationContext<'_>) -> Vec<String> {
 
 /// The tables, folded, the body of the function `name`, declared as
 /// `declared`, writes, every table of `schema` when the body cannot be read.
-fn written_by(
+fn written_by<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    declared: Option<&sqlparser::ast::CreateFunction>,
-    schema: &ParserDB,
+    declared: Option<&DB::Function>,
+    schema: &DB,
 ) -> BTreeSet<String> {
     use super::super::plpgsql::{ReadBodies, body_reach};
     body_reach(name, declared, schema, &mut ReadBodies::default()).map_or_else(
@@ -69,14 +70,14 @@ fn written_by(
 /// the acting role may execute, every definer function when the translation
 /// names no acting role. A call made outside a body needs the acting role's
 /// `EXECUTE`, and the bodies a body calls count with it.
-fn observed(
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn observed<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     kept: bool,
 ) -> Result<BTreeSet<String>, Error> {
     use super::super::trigger_slots::folded;
     let mut tables = BTreeSet::new();
-    let mut include = |name: &ObjectName, declared: Option<&sqlparser::ast::CreateFunction>| {
+    let mut include = |name: &ObjectName, declared: Option<&DB::Function>| {
         if !kept {
             tables.extend(written_by(name, declared, schema));
             return;
@@ -148,7 +149,10 @@ fn active_frame() -> String {
 
 /// Columns identifying a physical row, absent when every hidden alias is
 /// shadowed.
-fn identity(table: &CreateTable, schema: &ParserDB) -> Result<Option<Vec<Ident>>, Error> {
+fn identity<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+) -> Result<Option<Vec<Ident>>, Error> {
     let primary: Vec<_> = table
         .primary_key_columns(schema)?
         .map(|column| quoted_ident(column.column_name()))
@@ -198,7 +202,10 @@ struct KeyDefinition {
 
 impl KeyDefinition {
     /// Captures a catalog key's definition.
-    fn of(key: &super::ForeignKey, schema: &ParserDB) -> Result<Self, Error> {
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        key: &super::ForeignKey<DB>,
+        schema: &DB,
+    ) -> Result<Self, Error> {
         Ok(Self {
             host: key
                 .host_columns(schema)?
@@ -233,7 +240,7 @@ impl BoundKeys {
     /// # Errors
     ///
     /// Fails when the schema cannot resolve a foreign key.
-    pub(crate) fn of(schema: &ParserDB) -> Result<Self, Error> {
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(schema: &DB) -> Result<Self, Error> {
         let mut keys = Vec::new();
         for table in schema.tables() {
             keys.extend(Key::read(table, schema)?);
@@ -287,19 +294,19 @@ struct Capture {
 
 /// Whether SQLite keeps no key for a foreign key, as [`no_sqlite_key`]
 /// answers.
-type NoKey<'n> = dyn FnMut(&super::ForeignKey) -> Result<bool, Error> + 'n;
+type NoKey<'n, DB> = dyn FnMut(&super::ForeignKey<DB>) -> Result<bool, Error> + 'n;
 
 impl Capture {
     /// The capture of `key`, the key at `position` of its table, absent when
     /// no body statement records its events. `options` is the context its
     /// table is declared in, `observed` the tables live bodies write and
     /// `no_key` whether SQLite keeps no key for a foreign key.
-    fn of(
-        (key, position): (&Key<'_>, usize),
-        schema: &ParserDB,
-        replica: &ParserDB,
-        options: &TranslationContext<'_>,
-        (observed, no_key): (&BTreeSet<String>, &mut NoKey<'_>),
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        (key, position): (&Key<'_, DB>, usize),
+        schema: &DB,
+        replica: &DB,
+        options: &TranslationContext<'_, DB>,
+        (observed, no_key): (&BTreeSet<String>, &mut NoKey<'_, DB>),
     ) -> Result<Option<Self>, Error> {
         let Some(parent) = key.parent(schema)? else { return Ok(None) };
         let observed_child = observed.contains(key.table.stored_table_name().as_ref());
@@ -675,9 +682,9 @@ impl Captures {
     /// # Errors
     ///
     /// Fails when the schema cannot resolve a foreign key.
-    pub(crate) fn of(
-        schema: &ParserDB,
-        options: &TranslationContext<'_>,
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Rc<Self>, Error> {
         let options = options.declaring();
         let written = options.body_key_schema().unwrap_or(schema);
@@ -725,10 +732,10 @@ impl Captures {
     /// The captures of the keys `written` binds, with the replica in
     /// `schema`, under `options`, the context their tables are declared in,
     /// live bodies writing `observed`.
-    fn decided(
-        schema: &ParserDB,
-        written: &ParserDB,
-        options: &TranslationContext<'_>,
+    fn decided<DB: sql_traits::traits::DatabaseLike>(
+        schema: &DB,
+        written: &DB,
+        options: &TranslationContext<'_, DB>,
         observed: &BTreeSet<String>,
     ) -> Result<Self, Error> {
         if options.is_foreign_keys_omitted() {
@@ -738,7 +745,7 @@ impl Captures {
         let batch = options.batch_triggers();
         let cache = options.batch_cache();
         let held = cache.borrow().holds(replica);
-        let mut no_key = |key: &super::ForeignKey| {
+        let mut no_key = |key: &super::ForeignKey<DB>| {
             let name = super::super::trigger_slots::table_key(&target_object_name(
                 &key.referenced_table_name(),
             ));
@@ -769,7 +776,7 @@ impl Captures {
     }
 
     /// The captures of the keys `table` declares.
-    fn of_table<'c>(&'c self, table: &'c CreateTable) -> impl Iterator<Item = &'c Capture> {
+    fn of_table<'c, T: TableLike>(&'c self, table: &'c T) -> impl Iterator<Item = &'c Capture> {
         let table = stored_table_name(table);
         self.0.iter().filter(move |capture| capture.table == table)
     }
@@ -791,11 +798,11 @@ impl Captures {
 /// # Errors
 ///
 /// Fails when the schema cannot resolve a foreign key.
-pub(crate) fn record(
+pub(crate) fn record<DB: sql_traits::traits::DatabaseLike>(
     table: &ObjectName,
     event: &TriggerEvent,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let mut body = String::new();
     for capture in &Captures::of(schema, options)?.0 {
@@ -809,9 +816,9 @@ pub(crate) fn record(
 /// # Errors
 ///
 /// Fails when the schema cannot resolve a foreign key.
-pub(crate) fn checks(
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn checks<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let mut statements = Vec::new();
     for capture in &Captures::of(schema, options)?.0 {
@@ -825,11 +832,11 @@ pub(crate) fn checks(
 /// # Errors
 ///
 /// Fails when the schema cannot resolve a foreign key.
-pub(crate) fn declared(
+pub(crate) fn declared<DB: sql_traits::traits::DatabaseLike>(
     table: &ObjectName,
     added: Option<usize>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let captures = Captures::of(schema, options)?;
     let written = options.body_key_schema().unwrap_or(schema);

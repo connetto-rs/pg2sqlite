@@ -23,25 +23,25 @@ use sql_traits::{
     errors::HelperSetError,
     structs::{
         AntiJoin, BodyItem, CalledArm, CallerGate, CapOperand, ComparisonOperands, ExcludedSet,
-        GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, ParserDB,
-        RequestNormalization, Restriction, Returned, RowCap, RowField, SessionSetting,
-        SetCapOperand, SetColumn, SetPacking, SetSetting, SetSource, SettingArm, SettingComparison,
-        SettingContent, SettingRows, SettingValue, TableTest, TimeBound, TimeComparison,
-        UnsetSetting, WalkArm, WalkDirection,
+        GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, RequestNormalization,
+        Restriction, Returned, RowCap, RowField, SessionSetting, SetCapOperand, SetColumn,
+        SetPacking, SetSetting, SetSource, SettingArm, SettingComparison, SettingContent,
+        SettingRows, SettingValue, TableTest, TimeBound, TimeComparison, UnsetSetting, WalkArm,
+        WalkDirection,
     },
-    traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
+    traits::{DatabaseLike, FunctionLike, TableLike},
     utils::{
         identifier_resolution::SearchPath,
         walk::{walk, walk_expressions, walk_mut},
     },
 };
 use sqlparser::ast::{
-    ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, CreateTable, Cte, DataType, Distinct,
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    InTarget, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, SelectItem,
-    SetExpr, SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor,
-    TableFunctionArgs, TableWithJoins, Value, ValueWithSpan, Visitor, VisitorMut,
-    WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
+    ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, Cte, DataType, Distinct, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, InTarget, Join,
+    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, SelectItem, SetExpr,
+    SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
+    TableWithJoins, Value, ValueWithSpan, Visitor, VisitorMut, WildcardAdditionalOptions, With,
+    helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -89,10 +89,10 @@ use crate::{
 /// set it excludes reads a table the acting role holds no privilege on, which
 /// the translation leaves out of the replica, and when the query over its
 /// tables does not translate.
-pub(crate) fn helper_membership(
+pub(crate) fn helper_membership<DB: sql_traits::traits::DatabaseLike>(
     subquery: &Query,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Query>, Error> {
     let Some((call, helper)) = set_call(subquery, schema, options)? else { return Ok(None) };
@@ -111,10 +111,10 @@ pub(crate) fn helper_membership(
 ///
 /// Refuses the call as [`helper_membership`] does, and a helper returning rows
 /// of several columns, each of which the subquery answers as one record.
-pub(crate) fn helper_value(
+pub(crate) fn helper_value<DB: sql_traits::traits::DatabaseLike>(
     subquery: &Query,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     let Some((call, helper)) = set_call(subquery, schema, options)? else { return Ok(None) };
@@ -168,11 +168,11 @@ pub(crate) fn helper_value(
 /// # Errors
 ///
 /// Propagates a lookup failure, an overloaded name among them.
-fn set_call<'q, 's>(
+fn set_call<'q, 's, DB: sql_traits::traits::DatabaseLike>(
     subquery: &'q Query,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Option<(&'q Function, &'s <ParserDB as DatabaseLike>::Function)>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<(&'q Function, &'s <DB as DatabaseLike>::Function)>, Error> {
     let Some(Expr::Function(call)) = query_projection(subquery) else { return Ok(None) };
     // A helper returning one value stands for its body, which the call's
     // ordinary translation writes in place of it.
@@ -182,11 +182,11 @@ fn set_call<'q, 's>(
 
 /// The literals `call` passes to `helper`, read on `search_path`, or the
 /// refusal of the first argument that is none.
-fn call_arguments(
+fn call_arguments<DB: sql_traits::traits::DatabaseLike>(
     call: &Function,
-    helper: &<ParserDB as DatabaseLike>::Function,
+    helper: &<DB as DatabaseLike>::Function,
     search_path: &SearchPath<'_>,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Vec<Value>, HelperSetError> {
     match &call.args {
         FunctionArguments::List(list) if list.clauses.is_empty() => {
@@ -212,12 +212,12 @@ fn call_arguments(
 /// Refuses the call as [`helper_membership`] or [`inlined_rows`] does, and an
 /// alias carrying a data type or naming more columns than the helper
 /// returns, both of which PostgreSQL refuses too.
-pub(crate) fn helper_rows(
+pub(crate) fn helper_rows<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     arguments: &[FunctionArg],
     alias: Option<&TableAlias>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<TableFactor>, Error> {
     let Some(helper) = declared_helper(name, schema, options)? else { return Ok(None) };
@@ -280,10 +280,10 @@ pub(crate) fn helper_rows(
 /// # Errors
 ///
 /// Refuses the first such call, naming it.
-pub(crate) fn check_lateral_calls(
+pub(crate) fn check_lateral_calls<DB: sql_traits::traits::DatabaseLike>(
     from: &[TableWithJoins],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let factors = leaf_factors(from);
     if factors.len() < 2 {
@@ -353,13 +353,13 @@ fn untranslatable(name: &ObjectName, error: &HelperSetError) -> Error {
 /// by `names`, a column past the end of `names` by its own. A set reading
 /// the table the enclosing `INSERT` writes is written in place, so SQLite
 /// copies the source before writing a row of it.
-fn helper_query(
-    helper: &<ParserDB as DatabaseLike>::Function,
+fn helper_query<DB: sql_traits::traits::DatabaseLike>(
+    helper: &<DB as DatabaseLike>::Function,
     name: &ObjectName,
     arguments: Result<Vec<Value>, HelperSetError>,
     names: &[Ident],
-    schema: &ParserDB,
-    caller: &TranslationContext<'_>,
+    schema: &DB,
+    caller: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Query, Error> {
     // A set an `INSERT` source reads may be written in place, so it is never
@@ -419,13 +419,13 @@ fn helper_query(
 
 /// The SQLite query answering `set`, the set a call to `name` returns in
 /// columns of the `declared` types, under `names`.
-fn lower<'db>(
-    set: &HelperSet<'db, ParserDB>,
+fn lower<'db, DB: sql_traits::traits::DatabaseLike>(
+    set: &HelperSet<'db, DB>,
     name: &ObjectName,
-    declared: &[&DataType],
+    declared: &[&DB::DataType],
     names: &[Ident],
-    schema: &'db ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &'db DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Query, Error> {
     let mut lowering =
@@ -464,9 +464,9 @@ fn lower<'db>(
 
 /// The columns `RETURNS TABLE (...)` declares on `helper`, none for a
 /// function returning a scalar type or a set of one.
-fn returned_columns(
-    helper: &<ParserDB as DatabaseLike>::Function,
-    schema: &ParserDB,
+fn returned_columns<DB: sql_traits::traits::DatabaseLike>(
+    helper: &<DB as DatabaseLike>::Function,
+    schema: &DB,
 ) -> Vec<Ident> {
     helper
         .returned_columns(schema)
@@ -482,11 +482,11 @@ fn returned_columns(
 
 /// The type `helper` declares each column it returns in, or the one type of
 /// a set of a scalar type.
-fn returned_types<'db>(
-    helper: &'db <ParserDB as DatabaseLike>::Function,
-    schema: &'db ParserDB,
-) -> Vec<&'db DataType> {
-    let mut declared: Vec<&DataType> =
+fn returned_types<'db, DB: sql_traits::traits::DatabaseLike>(
+    helper: &'db <DB as DatabaseLike>::Function,
+    schema: &'db DB,
+) -> Vec<&'db DB::DataType> {
+    let mut declared: Vec<&DB::DataType> =
         helper.returned_columns(schema).map(|(_, declared)| declared).collect();
     if declared.is_empty() {
         declared.extend(helper.return_type(schema));
@@ -495,9 +495,9 @@ fn returned_types<'db>(
 }
 
 /// The query kept for `call`, raising the warnings its translation raised.
-fn kept_query(
+fn kept_query<DB: sql_traits::traits::DatabaseLike>(
     call: &HelperCall,
-    caller: &TranslationContext<'_>,
+    caller: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Option<Query> {
     let cache = caller.batch_cache().borrow();
@@ -584,13 +584,13 @@ impl Visitor for Nesting {
 /// The call of `helper` as `name` with `arguments` under `names`, which a
 /// translation in `context` can keep, boxed so the recursion through a
 /// helper's set holds no copy of it.
-fn helper_call(
-    helper: &<ParserDB as DatabaseLike>::Function,
+fn helper_call<DB: sql_traits::traits::DatabaseLike>(
+    helper: &<DB as DatabaseLike>::Function,
     name: &ObjectName,
     arguments: Option<&[Value]>,
     names: &[Ident],
-    schema: &ParserDB,
-    context: &TranslationContext<'_>,
+    schema: &DB,
+    context: &TranslationContext<'_, DB>,
 ) -> Option<Box<HelperCall>> {
     if context.inlined_body().is_some() {
         return None;
@@ -636,11 +636,11 @@ struct TranslatedSet {
 
 /// The literals a call to `helper` passes, one per argument, as
 /// `FunctionLike::helper_argument` reads each on `search_path`.
-fn arguments(
-    helper: &<ParserDB as DatabaseLike>::Function,
+fn arguments<DB: sql_traits::traits::DatabaseLike>(
+    helper: &<DB as DatabaseLike>::Function,
     arguments: &[FunctionArg],
     search_path: &SearchPath<'_>,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Vec<Value>, HelperSetError> {
     arguments
         .iter()
@@ -652,9 +652,9 @@ fn arguments(
 /// The path an unqualified name a call writes resolves on, the `search_path`
 /// of the innermost function translated in place of a call that sets one,
 /// and the session's otherwise.
-fn call_search_path<'s>(
-    schema: &'s ParserDB,
-    context: &'s TranslationContext<'_>,
+fn call_search_path<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    context: &'s TranslationContext<'_, DB>,
 ) -> Result<SearchPath<'s>, Error> {
     for function in context.inlined_body().into_iter().flat_map(InlinedBody::chain) {
         if let Some(path) = function.search_path(schema)? {
@@ -697,12 +697,12 @@ const VALUE: &str = "value";
 
 /// Writes a helper's set as a PostgreSQL query over the tables its arms read,
 /// under their declared names so the translation resolves their columns.
-struct Lowering<'h, 'db> {
+struct Lowering<'h, 'db, DB: sql_traits::traits::DatabaseLike> {
     /// The helper, as refusals name it.
     helper: &'h ObjectName,
-    schema: &'db ParserDB,
+    schema: &'db DB,
     /// Every table the query reads, in the order it reads them.
-    read: Vec<&'db CreateTable>,
+    read: Vec<&'db DB::Table>,
     /// How many walks and items the query names so far.
     named: usize,
     /// The body items the query reads, each ahead of the items reading it.
@@ -719,7 +719,7 @@ struct LoweredItem {
     cte: Cte,
 }
 
-impl<'db> Lowering<'_, 'db> {
+impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
     /// The set as one query: its arms joined by `UNION`, grown along its
     /// walks, and kept to the rows its selection keeps, projecting its
     /// columns, of the `declared` types, under `names`, or unnamed where
@@ -727,8 +727,8 @@ impl<'db> Lowering<'_, 'db> {
     #[cfg_attr(feature = "std", recursive::recursive)]
     fn set(
         &mut self,
-        set: &HelperSet<'db, ParserDB>,
-        declared: &[&DataType],
+        set: &HelperSet<'db, DB>,
+        declared: &[&DB::DataType],
         names: &[Ident],
     ) -> Result<Query, Error> {
         // A walk reads the arms' rows as its own column and names what it
@@ -807,7 +807,7 @@ impl<'db> Lowering<'_, 'db> {
     /// and the translation reads it through the helper function holding the
     /// called set.
     fn call(
-        function: &<ParserDB as DatabaseLike>::Function,
+        function: &<DB as DatabaseLike>::Function,
         arguments: &[Value],
     ) -> (ObjectName, Vec<FunctionArg>) {
         let target = function.target_name();
@@ -829,11 +829,7 @@ impl<'db> Lowering<'_, 'db> {
     /// The set a call to `function` with `arguments` returns for a membership
     /// test, `SELECT f(...)` for a set of a scalar type and `SELECT * FROM
     /// f(...)` for rows of declared columns.
-    fn called_set(
-        &self,
-        function: &<ParserDB as DatabaseLike>::Function,
-        arguments: &[Value],
-    ) -> Query {
+    fn called_set(&self, function: &<DB as DatabaseLike>::Function, arguments: &[Value]) -> Query {
         if function.returned_columns(self.schema).next().is_some() {
             return every_row(Self::called_relation(function, arguments, None));
         }
@@ -860,8 +856,8 @@ impl<'db> Lowering<'_, 'db> {
     /// arms.
     fn source_set(
         &mut self,
-        source: &SetSource<'db, ParserDB>,
-        set: &HelperSet<'db, ParserDB>,
+        source: &SetSource<'db, DB>,
+        set: &HelperSet<'db, DB>,
     ) -> Result<Query, Error> {
         match source {
             SetSource::Helper(call) => Ok(self.called_set(call.function(), call.arguments())),
@@ -877,8 +873,8 @@ impl<'db> Lowering<'_, 'db> {
     /// item's own are.
     fn source_relation(
         &mut self,
-        source: &SetSource<'db, ParserDB>,
-        set: &HelperSet<'db, ParserDB>,
+        source: &SetSource<'db, DB>,
+        set: &HelperSet<'db, DB>,
         columns: &[Ident],
     ) -> Result<TableFactor, Error> {
         match source {
@@ -899,11 +895,7 @@ impl<'db> Lowering<'_, 'db> {
     /// The name of the item of the query's `WITH` holding the rows of
     /// `item`, whose arms are `set`, written once per helper, arguments and
     /// item with its columns numbered as a called arm reads them.
-    fn item(
-        &mut self,
-        item: &BodyItem<'db, ParserDB>,
-        set: &HelperSet<'db, ParserDB>,
-    ) -> Result<Ident, Error> {
+    fn item(&mut self, item: &BodyItem<'db, DB>, set: &HelperSet<'db, DB>) -> Result<Ident, Error> {
         let key = item_key(item);
         if let Some(held) = self.items.iter().find(|held| held.key() == key) {
             return Ok(held.cte.alias.name.clone());
@@ -940,7 +932,7 @@ impl<'db> Lowering<'_, 'db> {
     /// `f(...) [AS <alias> (<columns>)]`, the rows a call to `function` with
     /// `arguments` returns as a `FROM` item.
     fn called_relation(
-        function: &<ParserDB as DatabaseLike>::Function,
+        function: &<DB as DatabaseLike>::Function,
         arguments: &[Value],
         alias: Option<(&str, &[Ident])>,
     ) -> TableFactor {
@@ -1068,7 +1060,7 @@ impl<'db> Lowering<'_, 'db> {
     /// previous_0, ... FROM <table> [WHERE <conditions>]`, each from the row
     /// the walk holds to the row it adds by every column of the key, kept to
     /// the rows the walk's term follows.
-    fn edge(&mut self, walk: &WalkArm<'db, ParserDB>) -> Result<SetExpr, Error> {
+    fn edge(&mut self, walk: &WalkArm<'db, DB>) -> Result<SetExpr, Error> {
         self.read.push(walk.table());
         let (next, previous) = match walk.direction() {
             WalkDirection::Down => (walk.child(), walk.parent()),
@@ -1096,11 +1088,7 @@ impl<'db> Lowering<'_, 'db> {
 
     /// `SELECT <key> FROM <table> WHERE <column> IN (<parents>) [AND
     /// <conditions>]`.
-    fn parent(
-        &mut self,
-        parent: &ParentArm<'db, ParserDB>,
-        names: &[Ident],
-    ) -> Result<SetExpr, Error> {
+    fn parent(&mut self, parent: &ParentArm<'db, DB>, names: &[Ident]) -> Result<SetExpr, Error> {
         self.read.push(parent.table());
         let parents = self.source_set(parent.source(), parent.set())?;
         let mut conditions =
@@ -1136,8 +1124,8 @@ impl<'db> Lowering<'_, 'db> {
     /// function once for every column.
     fn memberships(
         &mut self,
-        membership: &Membership<'_, 'db>,
-        columns: &[&'db <ParserDB as DatabaseLike>::Column],
+        membership: &Membership<'_, 'db, DB>,
+        columns: &[&'db <DB as DatabaseLike>::Column],
         names: &[Ident],
     ) -> Result<SetExpr, Error> {
         self.read.push(membership.table);
@@ -1175,8 +1163,8 @@ impl<'db> Lowering<'_, 'db> {
     /// condition the arm holds keeps.
     fn called(
         &mut self,
-        called: &CalledArm<'db, ParserDB>,
-        declared: &[&DataType],
+        called: &CalledArm<'db, DB>,
+        declared: &[&DB::DataType],
         names: &[Ident],
     ) -> Result<SetExpr, Error> {
         let arity = match called.source() {
@@ -1206,9 +1194,10 @@ impl<'db> Lowering<'_, 'db> {
         for exclusion in called.exclusions() {
             conditions.push(self.exclusion(exclusion, set_column)?);
         }
-        let (returned, labels) = returned_values(called.returned(), declared, |position| {
-            set_column(SetColumn::Set(*position))
-        });
+        let (returned, labels) =
+            returned_values(called.returned(), declared, self.schema, |position| {
+                set_column(SetColumn::Set(*position))
+            });
         Ok(SetExpr::Select(Box::new(make_simple_select(
             projection(returned, names),
             vec![TableWithJoins { relation, joins: labels }],
@@ -1221,8 +1210,8 @@ impl<'db> Lowering<'_, 'db> {
     /// holds written out, so the arm keeps no row its helper does not return.
     fn grant(
         &mut self,
-        grant: &GrantArm<'db, ParserDB>,
-        declared: &[&DataType],
+        grant: &GrantArm<'db, DB>,
+        declared: &[&DB::DataType],
         names: &[Ident],
     ) -> Result<SetExpr, Error> {
         self.read.push(grant.table());
@@ -1278,9 +1267,10 @@ impl<'db> Lowering<'_, 'db> {
         for exclusion in grant.exclusions() {
             conditions.push(self.exclusion(exclusion, table_column(ARM))?);
         }
-        let (returned, labels) = returned_values(grant.returned(), declared, |column| {
-            qualified(ARM, declared_column_ident(column))
-        });
+        let (returned, labels) =
+            returned_values(grant.returned(), declared, self.schema, |column| {
+                qualified(ARM, declared_column_ident(column))
+            });
         joins.extend(labels);
         Ok(SetExpr::Select(Box::new(make_simple_select(
             projection(returned, names),
@@ -1324,7 +1314,7 @@ impl<'db> Lowering<'_, 'db> {
     /// each operand.
     fn cap<O>(
         &mut self,
-        cap: &RowCap<'db, ParserDB, O>,
+        cap: &RowCap<'db, DB, O>,
         operand: impl Fn(&O) -> Expr,
     ) -> Result<Expr, Error> {
         let row = row(cap.operands().iter().map(operand).collect());
@@ -1351,7 +1341,7 @@ impl<'db> Lowering<'_, 'db> {
     /// <conditions>)`, `arm_column` writing a column of the arm's row.
     fn anti_join<C: Copy>(
         &mut self,
-        anti_join: &AntiJoin<'db, ParserDB, C>,
+        anti_join: &AntiJoin<'db, DB, C>,
         arm_column: impl Fn(C) -> Expr,
     ) -> Expr {
         self.read.push(anti_join.table());
@@ -1370,7 +1360,7 @@ impl<'db> Lowering<'_, 'db> {
     /// `EXISTS (SELECT 1 FROM <table> WHERE <correlations> [AND
     /// <conditions>])`, the row a called arm joins at `index` in its joined
     /// rows.
-    fn semi_join(&mut self, index: usize, joined: &JoinedRow<'db, ParserDB, SetColumn>) -> Expr {
+    fn semi_join(&mut self, index: usize, joined: &JoinedRow<'db, DB, SetColumn>) -> Expr {
         self.read.push(joined.table());
         let name = joined_alias(index);
         let correlations = joined.columns().iter().map(|(column, referenced)| {
@@ -1383,7 +1373,7 @@ impl<'db> Lowering<'_, 'db> {
     }
 
     /// `[NOT] EXISTS (SELECT 1 FROM <table> [WHERE <conditions>])`.
-    fn table_test(&mut self, test: &TableTest<'db, ParserDB>) -> Expr {
+    fn table_test(&mut self, test: &TableTest<'db, DB>) -> Expr {
         self.read.push(test.table());
         let conditions = test
             .comparisons()
@@ -1403,7 +1393,7 @@ impl<'db> Lowering<'_, 'db> {
     /// as many columns as the row holds.
     fn exclusion<C: Copy>(
         &mut self,
-        exclusion: &ExcludedSet<'db, ParserDB, C>,
+        exclusion: &ExcludedSet<'db, DB, C>,
         column: impl Fn(C) -> Expr,
     ) -> Result<Expr, Error> {
         let excluded = match exclusion.source() {
@@ -1420,9 +1410,9 @@ impl<'db> Lowering<'_, 'db> {
 
 /// An operand of a cap on a table's row, a column of the arm's row or of a
 /// row it joins, or a value.
-fn cap_operand(operand: &CapOperand<'_, ParserDB>) -> Expr {
+fn cap_operand<DB: sql_traits::traits::DatabaseLike>(operand: &CapOperand<'_, DB>) -> Expr {
     match operand {
-        CapOperand::Column(column) => qualified(ARM, declared_column_ident(column)),
+        CapOperand::Column(column) => qualified(ARM, declared_column_ident(*column)),
         CapOperand::Joined { row, column } => {
             qualified(&joined_alias(*row), declared_column_ident(column))
         }
@@ -1450,13 +1440,13 @@ fn set_column(column: SetColumn) -> Expr {
 
 /// `<relation>.<column>`, written for a column of the table row `relation`
 /// names.
-fn table_column(relation: &str) -> impl Fn(&<ParserDB as DatabaseLike>::Column) -> Expr + '_ {
+fn table_column<C: sql_traits::traits::ColumnLike>(relation: &str) -> impl Fn(&C) -> Expr + '_ {
     move |column| qualified(relation, declared_column_ident(column))
 }
 
 /// `[NOT] EXISTS (SELECT 1 FROM <table> AS <name> [WHERE <conditions>])`.
-fn exists(
-    table: &CreateTable,
+fn exists<T: TableLike>(
+    table: &T,
     name: &str,
     conditions: impl IntoIterator<Item = Expr>,
     negated: bool,
@@ -1473,20 +1463,20 @@ fn exists(
 
 /// An arm returning the key of each row of its table whose column holds a
 /// value of another set, and keeping rows on nothing else.
-struct Membership<'a, 'db> {
-    table: &'db CreateTable,
-    key: &'db <ParserDB as DatabaseLike>::Column,
-    column: &'db <ParserDB as DatabaseLike>::Column,
-    source: &'a SetSource<'db, ParserDB>,
+struct Membership<'a, 'db, DB: sql_traits::traits::DatabaseLike> {
+    table: &'db DB::Table,
+    key: &'db <DB as DatabaseLike>::Column,
+    column: &'db <DB as DatabaseLike>::Column,
+    source: &'a SetSource<'db, DB>,
     /// The arms of the set `source` returns.
-    set: &'a HelperSet<'db, ParserDB>,
+    set: &'a HelperSet<'db, DB>,
 }
 
-impl<'a, 'db> Membership<'a, 'db> {
+impl<'a, 'db, DB: sql_traits::traits::DatabaseLike> Membership<'a, 'db, DB> {
     /// `arm` as a membership, a parent arm keeping rows on nothing else or a
     /// grant arm whose one condition is its grantee set or a cap on one of
     /// its columns, or `None` for any other arm.
-    fn of(arm: &'a HelperArm<'db, ParserDB>) -> Option<Self> {
+    fn of(arm: &'a HelperArm<'db, DB>) -> Option<Self> {
         match arm {
             HelperArm::Parent(parent) => {
                 let unconditioned = parent.restrictions().is_empty()
@@ -1564,12 +1554,16 @@ impl LoweredItem {
 }
 
 /// The address of the helper `call` calls and the arguments it passes.
-fn call_key<'c>(call: &'c sql_traits::structs::HelperCall<'_, ParserDB>) -> (usize, &'c [Value]) {
+fn call_key<'c, DB: sql_traits::traits::DatabaseLike>(
+    call: &'c sql_traits::structs::HelperCall<'_, DB>,
+) -> (usize, &'c [Value]) {
     (address(call.function()), call.arguments())
 }
 
 /// The call answering `item` and its name, which together tell it apart.
-fn item_key<'i>(item: &'i BodyItem<'_, ParserDB>) -> ((usize, &'i [Value]), &'i str, bool) {
+fn item_key<'i, DB: sql_traits::traits::DatabaseLike>(
+    item: &'i BodyItem<'_, DB>,
+) -> ((usize, &'i [Value]), &'i str, bool) {
     (call_key(item.helper()), item.name(), item.name_is_quoted())
 }
 
@@ -1597,13 +1591,13 @@ fn numbered(name: &str, position: usize) -> Ident {
 
 /// `arm.<column> AS <name>_<position>` for the column at each position of
 /// `columns`.
-fn numbered_columns<'c>(
-    columns: &'c [&<ParserDB as DatabaseLike>::Column],
+fn numbered_columns<'c, C: sql_traits::traits::ColumnLike>(
+    columns: &'c [&C],
     name: &'c str,
 ) -> impl Iterator<Item = SelectItem> + 'c {
     columns.iter().enumerate().map(move |(position, column)| {
         SelectItem::ExprWithAlias {
-            expr: qualified(ARM, declared_column_ident(column)),
+            expr: qualified(ARM, declared_column_ident(*column)),
             alias: numbered(name, position),
         }
     })
@@ -1634,9 +1628,10 @@ fn row(mut values: Vec<Expr>) -> Expr {
 /// labels it joins, one per position returning labels. `helper_set` answers
 /// a list of labels only in the arms of a helper it answers, whose type at
 /// that position `declared` holds.
-fn returned_values<S>(
+fn returned_values<S, T: sql_traits::traits::DataTypeLike>(
     returned: &[Returned<S>],
-    declared: &[&DataType],
+    declared: &[&T],
+    schema: &T::DB,
     read: impl Fn(&S) -> Expr,
 ) -> (Vec<Expr>, Vec<Join>) {
     let mut lists = Vec::new();
@@ -1648,7 +1643,7 @@ fn returned_values<S>(
                 Returned::Read(value) => read(value),
                 Returned::Labels(labels) => {
                     let name = labels_alias(position);
-                    lists.push(label_list(labels, declared[position], &name));
+                    lists.push(label_list(labels, declared[position], &name, schema));
                     qualified(&name, Ident::new(LABEL))
                 }
             }
@@ -1676,10 +1671,15 @@ fn projection(values: impl IntoIterator<Item = Expr>, names: &[Ident]) -> Vec<Se
 /// <label>::<type> AS label]...) AS <name>`, which pairs every row of the arm
 /// with each label, and with none for no label, each label of the type
 /// `declared` names, so a condition compares it as PostgreSQL does.
-fn label_list(labels: &[Value], declared: &DataType, name: &str) -> Join {
+fn label_list<T: sql_traits::traits::DataTypeLike>(
+    labels: &[Value],
+    declared: &T,
+    name: &str,
+    schema: &T::DB,
+) -> Join {
     let column = [Ident::new(LABEL)];
     let rows = labels.iter().map(|label| {
-        let label = cast(Expr::Value(label.clone().into()), declared.clone());
+        let label = cast(Expr::Value(label.clone().into()), declared.spelled(schema).into_owned());
         SetExpr::Select(Box::new(make_simple_select(
             projection([label], &column),
             Vec::new(),
@@ -1758,9 +1758,9 @@ fn restrictions<'r, C: Copy + 'r>(
 
 /// `(<column> <comparison> now() [OR <column> IS NULL])` for each bound,
 /// `relation` naming the row read.
-fn time_bounds<'r>(
+fn time_bounds<'r, DB: sql_traits::traits::DatabaseLike>(
     relation: &'r str,
-    bounds: &'r [TimeBound<'_, ParserDB>],
+    bounds: &'r [TimeBound<'_, DB>],
 ) -> impl Iterator<Item = Expr> + 'r {
     bounds.iter().map(move |bound| {
         let column = qualified(relation, declared_column_ident(bound.column()));
@@ -1788,7 +1788,10 @@ fn time_bounds<'r>(
 
 /// The columns of the row `relation` names compared with the value, the set
 /// or the set of rows the request carries, read as the body reads it.
-fn request(relation: &str, comparison: &SettingComparison<'_, ParserDB>) -> Expr {
+fn request<DB: sql_traits::traits::DatabaseLike>(
+    relation: &str,
+    comparison: &SettingComparison<'_, DB>,
+) -> Expr {
     let name = comparison.setting().name();
     let read = |empty_is_null| setting_read(name, comparison.raises_when_unset(), empty_is_null);
     let row_column = |column| qualified(relation, declared_column_ident(column));
@@ -1937,7 +1940,7 @@ fn array_of(element: &DataType) -> DataType {
 }
 
 /// `<setting> IS NULL`, read as [`tested_read`] reads it.
-fn unset(setting: &UnsetSetting<'_>, schema: &ParserDB) -> Expr {
+fn unset<DB: DatabaseLike>(setting: &UnsetSetting<'_>, schema: &DB) -> Expr {
     is_null(tested_read(
         setting.setting(),
         setting.raises_when_unset(),
@@ -1947,7 +1950,7 @@ fn unset(setting: &UnsetSetting<'_>, schema: &ParserDB) -> Expr {
 }
 
 /// `<setting> IS NOT NULL`, read as [`tested_read`] reads it.
-fn carried(setting: &SetSetting<'_>, schema: &ParserDB) -> Expr {
+fn carried<DB: DatabaseLike>(setting: &SetSetting<'_>, schema: &DB) -> Expr {
     is_not_null(tested_read(
         setting.setting(),
         setting.raises_when_unset(),
@@ -1960,11 +1963,11 @@ fn carried(setting: &SetSetting<'_>, schema: &ParserDB) -> Expr {
 /// read takes `''` as `NULL` and the replica stores `''` in that type apart
 /// from the values, so the paired function's stored form of `''` tests as
 /// unset.
-fn tested_read(
+fn tested_read<DB: DatabaseLike>(
     setting: &SessionSetting,
     raises_when_unset: bool,
     empty_is_null: bool,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Expr {
     let read = setting_read(setting.name(), raises_when_unset, empty_is_null);
     let SettingContent::Value(
@@ -2034,7 +2037,7 @@ fn alias(name: &str) -> TableAlias {
 }
 
 /// `<table> AS <name>`.
-fn aliased_table(table: &CreateTable, name: &str) -> TableFactor {
+fn aliased_table<T: sql_traits::traits::TableLike>(table: &T, name: &str) -> TableFactor {
     let mut relation = plain_table_factor(stored_table_name(table));
     if let TableFactor::Table { alias: slot, .. } = &mut relation {
         *slot = Some(alias(name));

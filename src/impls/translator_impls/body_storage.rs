@@ -26,9 +26,9 @@ use crate::{
 pub(crate) const VALUES: &str = "pg2sqlite_body_values";
 
 /// Whether a relation belongs to procedural value storage.
-pub(crate) fn is_internal(
+pub(crate) fn is_internal<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     crate::impls::object_name::last_ident(name).is_some_and(|identifier| {
         matches!(identifier.value.as_str(), super::definer::STACK | VALUES)
@@ -36,17 +36,17 @@ pub(crate) fn is_internal(
 }
 
 /// Whether a statement writes procedural value storage.
-pub(crate) fn is_internal_write(
+pub(crate) fn is_internal_write<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     super::off_replica::row_write(statement).is_some_and(|(name, _)| is_internal(name, options))
 }
 
 /// Attaches each reachable iteration dispatcher to its first source unit.
-pub(crate) fn append_dispatchers(
+pub(crate) fn append_dispatchers<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
     emitted: &mut BTreeSet<ObjectName>,
 ) {
     if !statements.iter().any(|statement| uses_storage(statement, options)) {
@@ -142,9 +142,9 @@ fn relation_name(relation: &ObjectName) -> Option<&str> {
 }
 
 /// Whether a statement tree accesses invocation storage or captured input rows.
-pub(crate) fn uses_storage(
+pub(crate) fn uses_storage<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     walk_relations(statement, |relation: &ObjectName| {
         if relation_name(relation) == Some(VALUES) || options.has_body_table(relation) {
@@ -265,10 +265,10 @@ fn close_rows(
 }
 
 /// Wraps one complete logical body and its dispatchers in an invocation frame.
-pub(crate) fn wrap_guarded(
+pub(crate) fn wrap_guarded<DB: sql_traits::traits::DatabaseLike>(
     statements: Vec<Statement>,
     guard: Option<&Expr>,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Vec<Statement> {
     if !statements.iter().any(|statement| uses_storage(statement, options)) {
         return statements;

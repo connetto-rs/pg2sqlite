@@ -3,9 +3,7 @@
 use alloc::borrow::Cow;
 
 use sql_traits::{
-    prelude::DatabaseLike,
-    structs::{IdentifierCase, ParserDB},
-    utils::normalize_sqlparser_type,
+    structs::IdentifierCase, traits::DataTypeLike as _, utils::normalize_sqlparser_type,
 };
 use sqlparser::{
     ast::{
@@ -44,10 +42,10 @@ pub(crate) const UNKNOWN: &str = "unknown";
 /// Propagates the unresolved reference the scope answers for a column no
 /// relation in it declares, and a call whose name sql-traits cannot read.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn type_name<'e>(
+pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
     expr: &'e Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Cow<'e, str>>, Error> {
     Ok(match expr {
         Expr::Nested(inner) => type_name(inner, schema, options)?,
@@ -90,7 +88,7 @@ pub(crate) fn type_name<'e>(
                 expr,
                 schema,
                 options,
-                |column| Some(declared_type_name(column)),
+                |column| Some(declared_type_name(column, schema)),
                 owned_type_name,
                 &arms_common_type(schema),
             )?
@@ -103,11 +101,11 @@ pub(crate) fn type_name<'e>(
 /// operand: `->` and `#>` answer the operand's own type, and `#-` over `jsonb`
 /// answers `jsonb`. `-` and `||` are typed with the other arithmetic operators,
 /// which read each operand once.
-fn json_operator_type(
+fn json_operator_type<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<&'static str>, Error> {
     let path = matches!(op, BinaryOperator::Arrow | BinaryOperator::HashArrow);
     if !path && !matches!(op, BinaryOperator::HashMinus) {
@@ -129,16 +127,16 @@ fn json_operator_type(
 /// # Errors
 ///
 /// As [`type_name`].
-pub(crate) fn query_output_type_name(
+pub(crate) fn query_output_type_name<DB: sql_traits::traits::DatabaseLike>(
     query: &sqlparser::ast::Query,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
     first_query_output(
         query,
         schema,
         options,
-        |column| Some(declared_type_name(column)),
+        |column| Some(declared_type_name(column, schema)),
         owned_type_name,
         &arms_common_type(schema),
     )
@@ -147,8 +145,8 @@ pub(crate) fn query_output_type_name(
 /// The type PostgreSQL's `select_common_type` settles the arms of a set
 /// operation or the rows of a `VALUES` list on, an untyped literal taking the
 /// type of the arms beside it.
-pub(crate) fn arms_common_type(
-    schema: &ParserDB,
+pub(crate) fn arms_common_type<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
 ) -> impl Fn(Combination, Vec<Option<String>>) -> Option<String> + '_ {
     move |_combination, types| {
         let types: Vec<Option<&str>> = types.iter().map(Option::as_deref).collect();
@@ -171,10 +169,10 @@ pub(crate) fn is_array_type_name(name: &str) -> bool {
 /// writes settles the type, a column it cannot resolve included, so a
 /// position that only decides on the answer keeps its ordinary translation.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn is_interval_typed(
+pub(crate) fn is_interval_typed<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     match expr {
         Expr::Nested(inner) => is_interval_typed(inner, schema, options),
@@ -207,25 +205,28 @@ fn is_interval_type_name(lower: &str) -> bool {
 }
 
 /// The type name of a column's declaration.
-pub(crate) fn declared_type_name(column: &ColumnDeclaration<'_>) -> String {
-    normalize_sqlparser_type(column.data_type()).into_owned()
+pub(crate) fn declared_type_name<DB: sql_traits::traits::DatabaseLike>(
+    column: &ColumnDeclaration<'_, DB>,
+    schema: &DB,
+) -> String {
+    normalize_sqlparser_type(column.data_type().spelled(schema).as_ref()).into_owned()
 }
 
 /// [`type_name`] for an expression a relation in scope defines a column by.
-pub(crate) fn owned_type_name(
+pub(crate) fn owned_type_name<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
     Ok(type_name(expr, schema, options)?.map(Cow::into_owned))
 }
 
 /// The type PostgreSQL's `select_common_type` settles on for `values`, as
 /// `ARRAY[...]` and `CASE` resolve their results.
-pub(crate) fn common_type<'v>(
+pub(crate) fn common_type<'v, DB: sql_traits::traits::DatabaseLike>(
     values: impl IntoIterator<Item = &'v Expr>,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
     let types = values
         .into_iter()
@@ -274,10 +275,10 @@ fn number_type_name(digits: &str) -> &'static str {
 /// PostgreSQL's builtins, then against the SQLiteGIS catalog when the call
 /// passes through to it.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn call_type_name(
+pub(crate) fn call_type_name<DB: sql_traits::traits::DatabaseLike>(
     call: &Function,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
     let argument_types = match &call.args {
         FunctionArguments::None => Vec::new(),

@@ -6,10 +6,7 @@ use alloc::{
     rc::Rc,
 };
 
-use sql_traits::{
-    errors::ReturnedValuesError,
-    structs::{ParserDB, ReturnedValue},
-};
+use sql_traits::{errors::ReturnedValuesError, structs::ReturnedValue};
 use sqlparser::ast::CreateTrigger;
 
 #[cfg(not(feature = "std"))]
@@ -67,7 +64,10 @@ pub(crate) struct BatchCache {
 impl BatchCache {
     /// Keeps the results read against `schemas`, which the caller holds
     /// alive until it calls [`Self::forget`].
-    pub(crate) fn keep_for<'s>(&mut self, schemas: impl IntoIterator<Item = &'s ParserDB>) {
+    pub(crate) fn keep_for<'s, DB: sql_traits::traits::DatabaseLike>(
+        &mut self,
+        schemas: impl IntoIterator<Item = &'s DB>,
+    ) {
         self.schemas.extend(schemas.into_iter().map(address));
     }
 
@@ -373,26 +373,62 @@ impl BodyCaptures {
 
 /// Why each trigger's confined definer read proof leaves it to the server,
 /// or `None` where the proof keeps it, by the address of the schema it was
-/// proved against and the trigger as written. Past the trigger and the
-/// schema, the proof reads only the acting role and the deployment the
-/// batch's options name.
+/// proved against and the trigger, as written or by the address of the one
+/// the schema stores. Past the trigger and the schema, the proof reads only
+/// the acting role and the deployment the batch's options name.
 #[derive(Default, Clone)]
-pub(crate) struct UnconfinedDefinerReads(BTreeMap<usize, BTreeMap<CreateTrigger, Option<String>>>);
+pub(crate) struct UnconfinedDefinerReads(BTreeMap<usize, HeldReads>);
+
+/// The reads [`UnconfinedDefinerReads`] keeps against one schema.
+#[derive(Default, Clone)]
+struct HeldReads {
+    written: BTreeMap<CreateTrigger, Option<String>>,
+    stored: BTreeMap<usize, Option<String>>,
+}
+
+/// A trigger as written, or one the schema stores.
+pub(crate) enum HeldTrigger<'t, DB: sql_traits::traits::DatabaseLike> {
+    /// A trigger as written.
+    Written(&'t CreateTrigger),
+    /// A trigger the schema stores.
+    Stored(&'t DB::Trigger),
+}
+
+#[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
+impl<DB: sql_traits::traits::DatabaseLike> Clone for HeldTrigger<'_, DB> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Copy for HeldTrigger<'_, DB> {}
 
 impl UnconfinedDefinerReads {
     /// What is kept for `trigger` against `schema`.
-    pub(crate) fn of(&self, schema: usize, trigger: &CreateTrigger) -> Option<&Option<String>> {
-        self.0.get(&schema)?.get(trigger)
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        schema: usize,
+        trigger: HeldTrigger<'_, DB>,
+    ) -> Option<&Option<String>> {
+        let held = self.0.get(&schema)?;
+        match trigger {
+            HeldTrigger::Written(trigger) => held.written.get(trigger),
+            HeldTrigger::Stored(trigger) => held.stored.get(&address(trigger)),
+        }
     }
 
     /// Keeps `unconfined` for `trigger` against `schema`.
-    pub(crate) fn keep(
+    pub(crate) fn keep<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         schema: usize,
-        trigger: &CreateTrigger,
+        trigger: HeldTrigger<'_, DB>,
         unconfined: Option<String>,
     ) {
-        self.0.entry(schema).or_default().insert(trigger.clone(), unconfined);
+        let held = self.0.entry(schema).or_default();
+        match trigger {
+            HeldTrigger::Written(trigger) => held.written.insert(trigger.clone(), unconfined),
+            HeldTrigger::Stored(trigger) => held.stored.insert(address(trigger), unconfined),
+        };
     }
 }
 

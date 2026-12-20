@@ -13,10 +13,7 @@ use pg2sqlite_runtime::{
     statement_refusals::TABLE,
     write_guard::{WriteCommand, permission_denied},
 };
-use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, TableLike, ViewLike},
-};
+use sql_traits::traits::{TableLike, ViewLike};
 use sqlparser::ast::{ColumnOption, Expr, Ident, ObjectName, SqliteTableOption, Statement, Value};
 use sqlstate::pg;
 
@@ -78,12 +75,12 @@ impl Record {
     /// # Errors
     ///
     /// Returns the lookup errors resolving the relations meets.
-    pub(crate) fn of(
-        schema: &ParserDB,
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+        schema: &DB,
         sources: &[Statement],
         dispositions: &[Disposition],
         on_existing_database: bool,
-        options: &TranslationContext<'_>,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
         let last_change = sources.iter().rposition(may_change_relations_or_grants);
         let at = last_change.map_or(0, |last| {
@@ -257,9 +254,9 @@ const TEXT_LENGTH: i64 = 4096;
 /// # Errors
 ///
 /// Returns the error resolving the acting role meets.
-pub(crate) fn table_for(
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+pub(crate) fn table_for<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<(&'static str, Statement)>, Error> {
     Ok(session_variable::acting_role(schema, options)?.map(|_| ("statement refusals", table())))
 }

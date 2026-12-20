@@ -1,7 +1,6 @@
 //! Implementation of the [`ReverseTranslator`] trait for the
 //! `Update` type.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{TableFactor, Update};
 
 use super::{helpers::Reverse, storage_shape::reverse_written_assignment};
@@ -17,13 +16,12 @@ use crate::{
 };
 
 impl ReverseTranslator for Update {
-    type Schema = ParserDB;
     type PostgresEntry = Update;
 
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, Error> {
         // PostgreSQL UPDATE has no conflict-resolution clause at all. Each
         // SQLite OR mode changes error handling in a distinct way
@@ -55,7 +53,7 @@ impl ReverseTranslator for Update {
             sql_traits::structs::IdentifierCase::AsWritten,
         )?;
         let scoped = options.with_scope(&scope);
-        let mut translated = translate_update::<Reverse>(self, schema, &scoped, &mut |_| {})?;
+        let mut translated = translate_update::<Reverse, DB>(self, schema, &scoped, &mut |_| {})?;
         // Minor units back to decimals, storage wrappers back to the declared
         // type, each column read through the target as the statement exposes
         // it.

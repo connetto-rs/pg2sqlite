@@ -5,8 +5,8 @@ use alloc::borrow::Cow;
 use core::fmt::Display;
 
 use sql_traits::{
-    structs::{DerivedCollation, ParserDB, ResolvedReference, text_rules_of},
-    traits::{ColumnCollation, DatabaseLike},
+    structs::{DerivedCollation, ResolvedReference, text_rules_of},
+    traits::ColumnCollation,
 };
 use sqlparser::ast::{DataType, Expr, SetOperator, SetQuantifier};
 
@@ -31,10 +31,10 @@ use crate::{
 /// Propagates the refusals and lookup errors resolving a reference, a call,
 /// an operator or a cast raises.
 #[cfg_attr(feature = "std", recursive::recursive)]
-pub(crate) fn comparison_collation(
+pub(crate) fn comparison_collation<DB: sql_traits::traits::DatabaseLike>(
     operands: &[&Expr],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<DerivedCollation, Error> {
     text_rules_of(operands, schema, |reference| {
         resolved_reference(reference, schema, options).map(Some)
@@ -61,14 +61,16 @@ struct Carried {
 /// column whose definition the scope cannot inspect, such as one of a table
 /// the translation never saw, and a name the scope declines by rule, such as
 /// `rowid`, have the database default collation.
-fn resolved_reference(
+fn resolved_reference<DB: sql_traits::traits::DatabaseLike>(
     reference: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<ResolvedReference<'static, ParserDB>, Error> {
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<ResolvedReference<'static, DB>, Error> {
     let default = || {
         ResolvedReference {
-            data_type: Cow::Owned(DataType::Unspecified),
+            data_type: Cow::Owned(
+                crate::impls::type_kind::written_type(&DataType::Unspecified, schema).into_owned(),
+            ),
             collation: ColumnCollation::DatabaseDefault,
         }
     };
@@ -81,7 +83,7 @@ fn resolved_reference(
         options,
         |column| {
             Some(Carried {
-                type_name: Some(declared_type_name(column)),
+                type_name: Some(declared_type_name(column, schema)),
                 collation: declared_collation(column, schema, options),
             })
         },
@@ -96,15 +98,20 @@ fn resolved_reference(
     )?;
     let Some(Carried { type_name, collation }) = carried else { return Ok(default()) };
     let data_type = type_name.as_deref().and_then(parse_type_name).unwrap_or(DataType::Unspecified);
-    Ok(ResolvedReference { data_type: Cow::Owned(data_type), collation: collation? })
+    Ok(ResolvedReference {
+        data_type: Cow::Owned(
+            crate::impls::type_kind::written_type(&data_type, schema).into_owned(),
+        ),
+        collation: collation?,
+    })
 }
 
 /// The collation `column` declares, a column of a function called in `FROM`
 /// taking the collation of the arguments the call writes.
-fn declared_collation(
-    column: &ColumnDeclaration<'_>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn declared_collation<DB: sql_traits::traits::DatabaseLike>(
+    column: &ColumnDeclaration<'_, DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<ColumnCollation<'static>, Error> {
     Ok(match column.collation() {
         DeclaredCollation::TypeDefault => ColumnCollation::DatabaseDefault,
@@ -119,10 +126,10 @@ fn declared_collation(
 }
 
 /// The type and collation the arms `combination` combines settle on.
-fn settled_arms(
+fn settled_arms<DB: sql_traits::traits::DatabaseLike>(
     combination: Combination,
     arms: Vec<Option<Carried>>,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Option<Carried> {
     let arms: Vec<Carried> = arms.into_iter().collect::<Option<_>>()?;
     let (type_names, collations): (Vec<_>, Vec<_>) =

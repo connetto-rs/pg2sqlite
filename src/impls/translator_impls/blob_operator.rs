@@ -6,7 +6,6 @@
 //! PostgreSQL defines over these types is lowered to a form that keeps the
 //! bytes, and each one it does not define is refused, as the server would.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr};
 
 #[cfg(not(feature = "std"))]
@@ -65,10 +64,10 @@ pub(crate) struct BlobOperator {
 
 /// The operand's type. A type the scope cannot read is unresolved, which
 /// matters only beside a BLOB-stored operand, where [`resolve`] refuses it.
-fn operand(
+fn operand<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Operand {
     if is_bound_parameter(expr) {
         return Operand::Untyped;
@@ -80,10 +79,18 @@ fn operand(
     }
 }
 
-fn family(data_type: &DataType, schema: &ParserDB) -> Option<Family> {
-    if TypeKind::of(data_type, schema) == TypeKind::Bytea {
+fn family<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DataType,
+    schema: &DB,
+) -> Option<Family> {
+    if TypeKind::of(crate::impls::type_kind::written_type(data_type, schema).as_ref(), schema)
+        == TypeKind::Bytea
+    {
         Some(Family::Bytea)
-    } else if is_vector_data_type(data_type, schema) {
+    } else if is_vector_data_type(
+        crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+        schema,
+    ) {
         Some(Family::Vector)
     } else {
         None
@@ -91,9 +98,9 @@ fn family(data_type: &DataType, schema: &ParserDB) -> Option<Family> {
 }
 
 /// True for the types PostgreSQL's `anynonarray || text` takes as text.
-fn is_text(data_type: &DataType, schema: &ParserDB) -> bool {
+fn is_text<DB: sql_traits::traits::DatabaseLike>(data_type: &DataType, schema: &DB) -> bool {
     matches!(
-        TypeKind::of(data_type, schema),
+        TypeKind::of(crate::impls::type_kind::written_type(data_type, schema).as_ref(), schema),
         TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Char { .. }
     )
 }
@@ -107,12 +114,12 @@ fn is_text(data_type: &DataType, schema: &ParserDB) -> bool {
 /// Refuses an operator PostgreSQL does not define over the operand types, one
 /// sqlite-vec has no function for, a `halfvec` or `sparsevec` operand, and an
 /// operand whose type the statement does not decide beside a BLOB-stored one.
-pub(crate) fn resolve(
+pub(crate) fn resolve<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<BlobOperator>, Error> {
     if !resolvable(op) {
         return Ok(None);
@@ -128,12 +135,12 @@ pub(crate) fn resolve(
 /// # Errors
 ///
 /// As [`resolve`].
-pub(crate) fn result_type(
+pub(crate) fn result_type<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<DataType>, Error> {
     if !resolvable(op) {
         return Ok(None);
@@ -172,12 +179,12 @@ const fn resolvable(op: &BinaryOperator) -> bool {
 }
 
 /// [`resolve`] over the operand types already read.
-fn resolve_operands(
+fn resolve_operands<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
     [left_type, right_type]: &[Operand; 2],
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<Option<BlobOperator>, Error> {
     let typed = |side: &Operand| {
         match side {
@@ -190,9 +197,12 @@ fn resolve_operands(
     if sides.iter().flatten().any(|data_type| matches!(data_type, DataType::Array(_))) {
         return Ok(None);
     }
-    if let Some(unstored) =
-        sides.iter().flatten().find_map(|data_type| UnstoredVector::declared(data_type, schema))
-    {
+    if let Some(unstored) = sides.iter().flatten().find_map(|data_type| {
+        UnstoredVector::declared(
+            crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+            schema,
+        )
+    }) {
         return Err(unstored.refusal());
     }
     let Some((blob_on_left, blob_type, blob_family)) =
@@ -264,12 +274,12 @@ fn resolve_operands(
 /// Propagates the translation of either operand, the refusal a malformed
 /// `bytea` literal earns, and the refusal for an operand a repeated form
 /// cannot bind once.
-pub(crate) fn translate(
+pub(crate) fn translate<DB: sql_traits::traits::DatabaseLike>(
     resolved: &BlobOperator,
     left: &Expr,
     right: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let mut side = |source: &Expr| -> Result<Expr, Error> {
@@ -328,11 +338,11 @@ pub(crate) fn translate(
 /// # Errors
 ///
 /// Refuses an operand the guard cannot bind once.
-pub(crate) fn lower_hex(
+pub(crate) fn lower_hex<DB: sql_traits::traits::DatabaseLike>(
     construct: &str,
     source: &Expr,
     translated: Expr,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     strict(construct, [source], [translated], options, |[value]| {
         simple_function_expr(
@@ -351,11 +361,11 @@ pub(crate) fn lower_hex(
 /// # Errors
 ///
 /// Refuses an operand the guard cannot bind once.
-pub(crate) fn strict_vector_call(
+pub(crate) fn strict_vector_call<DB: sql_traits::traits::DatabaseLike>(
     function: &str,
     sources: [&Expr; 2],
     translated: [Expr; 2],
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     strict(function, sources, translated, options, |[left, right]| {
         simple_function_expr(function, vec![left.clone(), right.clone()], None)
@@ -369,11 +379,11 @@ pub(crate) fn strict_vector_call(
 /// it is more than a column or a literal. An operand that may answer
 /// differently when read again, a subquery or a volatile call, is read once
 /// inside `body` and left unchecked, so a NULL there reaches SQLite as before.
-fn strict<const N: usize>(
+fn strict<const N: usize, DB: sql_traits::traits::DatabaseLike>(
     construct: &str,
     sources: [&Expr; N],
     translated: [Expr; N],
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
     body: impl Fn(&[Expr; N]) -> Expr,
 ) -> Result<Expr, Error> {
     let guarded = |operands: &[Expr; N], checked: [bool; N]| {

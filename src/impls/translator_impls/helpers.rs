@@ -1,7 +1,6 @@
 //! Shared helper functions for forward translation of table references,
 //! joins, and select items.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{Expr, PipeOperator, Query, Setting, TableWithJoins, WindowType, With};
 
 #[cfg(not(feature = "std"))]
@@ -20,9 +19,9 @@ use crate::{
 /// Forward (PostgreSQL → SQLite) translation direction.
 pub(crate) struct Forward;
 
-impl TranslationDirection for Forward {
+impl<DB: sql_traits::traits::DatabaseLike> TranslationDirection<DB> for Forward {
     const IS_FORWARD: bool = true;
-    type Options<'a> = crate::options::TranslationContext<'a>;
+    type Options<'a> = crate::options::TranslationContext<'a, DB>;
 
     fn cte_clause<'options>(
         options: &'options Self::Options<'_>,
@@ -32,11 +31,7 @@ impl TranslationDirection for Forward {
 
     fn with_scope<'scope>(
         options: &'scope Self::Options<'_>,
-        scope: &'scope sql_traits::structs::ColumnScope<
-            'scope,
-            'scope,
-            sql_traits::structs::ParserDB,
-        >,
+        scope: &'scope sql_traits::structs::ColumnScope<'scope, 'scope, DB>,
     ) -> Self::Options<'scope> {
         options.with_scope(scope)
     }
@@ -53,14 +48,14 @@ impl TranslationDirection for Forward {
 
     fn forward_context<'options, 'config>(
         options: &'options Self::Options<'config>,
-    ) -> Option<&'options crate::options::TranslationContext<'config>> {
+    ) -> Option<&'options crate::options::TranslationContext<'config, DB>> {
         Some(options)
     }
 
     fn translate_expr(
         expr: &Expr,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Expr, Error> {
         expr.translate_with_warnings(schema, options, emit)
@@ -68,8 +63,8 @@ impl TranslationDirection for Forward {
 
     fn translate_query(
         query: &Query,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Query, Error> {
         query.translate_with_warnings(schema, options, emit)
@@ -77,8 +72,8 @@ impl TranslationDirection for Forward {
 
     fn translate_insert(
         insert: &sqlparser::ast::Insert,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Insert, Error> {
         insert.translate_with_warnings(schema, options, emit)
@@ -86,8 +81,8 @@ impl TranslationDirection for Forward {
 
     fn translate_update(
         update: &sqlparser::ast::Update,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Update, Error> {
         update.translate_with_warnings(schema, options, emit)
@@ -95,8 +90,8 @@ impl TranslationDirection for Forward {
 
     fn translate_delete(
         delete: &sqlparser::ast::Delete,
-        schema: &ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<sqlparser::ast::Delete, Error> {
         match delete.translate_with_warnings(schema, options, emit)? {
@@ -107,8 +102,8 @@ impl TranslationDirection for Forward {
 
     fn translate_object_name(
         name: &sqlparser::ast::ObjectName,
-        schema: &ParserDB,
-        _options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        _options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<sqlparser::ast::ObjectName, Error> {
         normalize_schema_qualified_object_name_for_sqlite(schema, name)
     }

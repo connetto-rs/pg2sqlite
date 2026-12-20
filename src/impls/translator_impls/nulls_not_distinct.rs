@@ -6,8 +6,7 @@
 //! keys and `ON CONFLICT` targets.
 
 use sql_traits::{
-    structs::ParserDB,
-    traits::{ColumnCollation, ColumnLike, DatabaseLike, IndexLike, TableLike},
+    traits::{ColumnCollation, ColumnLike, IndexLike, TableLike},
     utils::identifier_resolution::identifiers_match,
 };
 use sqlparser::ast::{
@@ -35,11 +34,11 @@ use crate::{
 const COMPANION_SUFFIX: &str = "_nnd";
 
 /// Companions of `create_table`'s `UNIQUE NULLS NOT DISTINCT` constraints.
-pub(crate) fn table_companions(
+pub(crate) fn table_companions<DB: sql_traits::traits::DatabaseLike>(
     create_table: &CreateTable,
     emitted_table: &ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let mut constraints = create_table
@@ -107,12 +106,12 @@ pub(crate) fn table_companions(
 }
 
 /// The companion of translated `keys`, or `None` when no key can be NULL.
-pub(crate) fn companion_index(
+pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     emitted_table: &ObjectName,
     keys: &[IndexColumn],
-    table: Option<&CreateTable>,
-    schema: &ParserDB,
+    table: Option<&DB::Table>,
+    schema: &DB,
     predicate: Option<Expr>,
     if_not_exists: bool,
 ) -> Result<Option<Statement>, Error> {
@@ -181,7 +180,10 @@ pub(crate) fn companion_index(
 }
 
 /// Drops of the companions of the `NULLS NOT DISTINCT` indexes `names` reach.
-pub(crate) fn companion_drops(names: &[ObjectName], schema: &ParserDB) -> Vec<Statement> {
+pub(crate) fn companion_drops<DB: sql_traits::traits::DatabaseLike>(
+    names: &[ObjectName],
+    schema: &DB,
+) -> Vec<Statement> {
     names
         .iter()
         .filter_map(last_ident)

@@ -19,6 +19,7 @@ mod no_std {
     }
 }
 
+pub mod catalog;
 pub mod errors;
 pub(crate) mod history;
 pub(crate) mod impls;

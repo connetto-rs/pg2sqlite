@@ -8,7 +8,7 @@
 //! invoker hands the lock to the tables it reads.
 
 use sql_traits::{
-    structs::{IdentifierCase, ParserDB, TargetName},
+    structs::{IdentifierCase, TargetName},
     traits::{DatabaseLike, RoleLike, TableLike, ViewLike},
 };
 use sqlparser::ast::{
@@ -38,8 +38,8 @@ use crate::{
     warnings::WarningSink,
 };
 
-type Table = <ParserDB as DatabaseLike>::Table;
-type View = <ParserDB as DatabaseLike>::View;
+type Table<DB> = <DB as DatabaseLike>::Table;
+type View<DB> = <DB as DatabaseLike>::View;
 
 /// The `FROM` items the locking clauses of `query` lock, in `enclosing`'s
 /// scope of `WITH` items, as PostgreSQL's `transformLockingClause` marks them,
@@ -139,11 +139,11 @@ impl<'q> Cover<'q> {
 ///
 /// Refuses a lock reaching such a view as [`refuse_narrowed_owner_lock`]
 /// does, and returns the lookup errors resolution meets.
-fn reached<'s>(
+fn reached<'s, DB: sql_traits::traits::DatabaseLike>(
     locked: Vec<&'s TableFactor>,
-    schema: &'s ParserDB,
-    options: &TranslationContext<'_>,
-) -> Result<Vec<&'s Table>, Error> {
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Vec<&'s Table<DB>>, Error> {
     let mut tables = Vec::new();
     let mut pending = locked;
     while let Some(factor) = pending.pop() {
@@ -179,10 +179,10 @@ fn reached<'s>(
 ///
 /// Returns [`Error::Postgres`] for the first such table, and the lookup
 /// errors resolution meets.
-pub(crate) fn check_update_privilege(
+pub(crate) fn check_update_privilege<DB: sql_traits::traits::DatabaseLike>(
     locked: &[&TableFactor],
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     if options.running_as().is_some() {
         return Ok(());
@@ -198,7 +198,10 @@ pub(crate) fn check_update_privilege(
 }
 
 /// The view `name` resolves to on the search path.
-fn named_view<'s>(name: &ObjectName, schema: &'s ParserDB) -> Result<Option<&'s View>, Error> {
+fn named_view<'s, DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    schema: &'s DB,
+) -> Result<Option<&'s View<DB>>, Error> {
     let idents: Vec<&Ident> = name.0.iter().filter_map(ObjectNamePart::as_ident).collect();
     let target = match idents.as_slice() {
         [view] => TargetName::new(&view.value, view.quote_style.is_some()),
@@ -220,10 +223,10 @@ fn named_view<'s>(name: &ObjectName, schema: &'s ParserDB) -> Result<Option<&'s 
 /// # Errors
 ///
 /// Returns that refusal, and fails as translating the policies does.
-fn refuse_narrowed_owner_lock(
-    view: &View,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn refuse_narrowed_owner_lock<DB: sql_traits::traits::DatabaseLike>(
+    view: &View<DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(owner) = view.owner(schema)?.and_then(|name| schema.role(name)) else {
         return Ok(());
@@ -253,10 +256,10 @@ fn refuse_narrowed_owner_lock(
 /// Whether a lock on `view` reads fewer rows than a plain read of it, which
 /// is where the `UPDATE` policies of a table it reads hide a row the
 /// table's view shows.
-fn narrows(
-    view: &View,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn narrows<DB: sql_traits::traits::DatabaseLike>(
+    view: &View<DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     for table in reached(locked_relations(view.definition(), None, true), schema, options)? {
         if table.has_row_level_security(schema)?
@@ -281,10 +284,10 @@ fn narrows(
 /// # Errors
 ///
 /// Fails as translating the policies or the view's body does.
-pub(crate) fn locked_factor(
+pub(crate) fn locked_factor<DB: sql_traits::traits::DatabaseLike>(
     factor: &TableFactor,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<TableFactor>, Error> {
     let TableFactor::Table { name, alias, .. } = factor else { return Ok(None) };
@@ -339,7 +342,7 @@ pub(crate) fn locked_factor(
     }
     let renamed = TableAlias { explicit: true, name: reference, columns, at: None };
     let materialized = barrier.then_some(CteAsMaterialized::Materialized);
-    renamed_derived_factor::<Forward>(
+    renamed_derived_factor::<Forward, DB>(
         view.definition(),
         &renamed,
         materialized,

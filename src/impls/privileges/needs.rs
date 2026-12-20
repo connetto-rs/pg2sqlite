@@ -13,7 +13,7 @@
 use alloc::collections::BTreeSet;
 
 use sql_traits::{
-    structs::{ColumnDefinition, ColumnScope, IdentifierCase, ParserDB},
+    structs::{ColumnDefinition, ColumnScope, IdentifierCase},
     traits::{ColumnLike, DatabaseLike, TableLike},
 };
 use sqlparser::ast::{
@@ -37,8 +37,8 @@ use crate::{
     },
 };
 
-type Role = <ParserDB as DatabaseLike>::Role;
-type Table = <ParserDB as DatabaseLike>::Table;
+type Role<DB> = <DB as DatabaseLike>::Role;
+type Table<DB> = <DB as DatabaseLike>::Table;
 
 /// What PostgreSQL checks the privileges of before running it, a statement
 /// or the query a PL/pgSQL body evaluates for an expression.
@@ -54,11 +54,11 @@ pub(crate) enum Checked<'n> {
 /// # Errors
 ///
 /// Propagates a lookup failure.
-pub(crate) fn unheld_table<'s>(
+pub(crate) fn unheld_table<'s, DB: sql_traits::traits::DatabaseLike>(
     checked: Checked<'_>,
-    role: &Role,
-    schema: &'s ParserDB,
-) -> Result<Option<&'s Table>, Error> {
+    role: &Role<DB>,
+    schema: &'s DB,
+) -> Result<Option<&'s Table<DB>>, Error> {
     let mut needs = Needs { schema, tables: Vec::new(), named: Vec::new(), ctes: Vec::new() };
     match checked {
         Checked::Statement(statement) => needs.statement(statement)?,
@@ -103,19 +103,19 @@ impl TableNeed {
     }
 }
 
-struct Needs<'s> {
-    schema: &'s ParserDB,
+struct Needs<'s, DB: sql_traits::traits::DatabaseLike> {
+    schema: &'s DB,
     /// Each table needing something, in the order the statement names it.
-    tables: Vec<(&'s Table, TableNeed)>,
+    tables: Vec<(&'s Table<DB>, TableNeed)>,
     /// The tables the statement names, which alone its column reads reach.
-    named: Vec<&'s Table>,
+    named: Vec<&'s Table<DB>>,
     /// The common table expressions each enclosing query defines, innermost
     /// last, whose names hide the tables they spell.
     ctes: Vec<Vec<String>>,
 }
 
-impl<'s> Needs<'s> {
-    fn need(&mut self, table: &'s Table) -> &mut TableNeed {
+impl<'s, DB: sql_traits::traits::DatabaseLike> Needs<'s, DB> {
+    fn need(&mut self, table: &'s Table<DB>) -> &mut TableNeed {
         let position = self
             .tables
             .iter()
@@ -129,7 +129,7 @@ impl<'s> Needs<'s> {
 
     /// The table `name` names, `None` for a common table expression in reach
     /// or a name no table carries.
-    fn table(&self, name: &ObjectName) -> Result<Option<&'s Table>, Error> {
+    fn table(&self, name: &ObjectName) -> Result<Option<&'s Table<DB>>, Error> {
         if let [part] = name.0.as_slice()
             && let Some(ident) = part.as_ident()
             && self.ctes.iter().flatten().any(|cte| cte.eq_ignore_ascii_case(&ident.value))
@@ -173,7 +173,7 @@ impl<'s> Needs<'s> {
 
     fn query(
         &mut self,
-        scope: &ColumnScope<'_, '_, ParserDB>,
+        scope: &ColumnScope<'_, '_, DB>,
         query: &Query,
         targets: usize,
     ) -> Result<(), Error> {
@@ -191,7 +191,7 @@ impl<'s> Needs<'s> {
 
     fn query_body(
         &mut self,
-        scope: &ColumnScope<'_, '_, ParserDB>,
+        scope: &ColumnScope<'_, '_, DB>,
         query: &Query,
         targets: usize,
     ) -> Result<(), Error> {
@@ -216,7 +216,7 @@ impl<'s> Needs<'s> {
 
     fn set_expr(
         &mut self,
-        scope: &ColumnScope<'_, '_, ParserDB>,
+        scope: &ColumnScope<'_, '_, DB>,
         body: &SetExpr,
         targets: usize,
     ) -> Result<(), Error> {
@@ -244,7 +244,7 @@ impl<'s> Needs<'s> {
 
     fn select(
         &mut self,
-        scope: &ColumnScope<'_, '_, ParserDB>,
+        scope: &ColumnScope<'_, '_, DB>,
         select: &Select,
         targets: usize,
     ) -> Result<(), Error> {
@@ -305,8 +305,8 @@ impl<'s> Needs<'s> {
 
     fn factor<'a, 'q, 'd>(
         &mut self,
-        scope: &ColumnScope<'_, '_, ParserDB>,
-        resolve: &dyn Fn(&Expr) -> Resolved<'a, 'q, 'd>,
+        scope: &ColumnScope<'_, '_, DB>,
+        resolve: &dyn Fn(&Expr) -> Resolved<'a, 'q, 'd, DB>,
         factor: &TableFactor,
         written: bool,
     ) -> Result<(), Error> {
@@ -396,8 +396,8 @@ impl<'s> Needs<'s> {
 
     fn expr<'a, 'q, 'd>(
         &mut self,
-        scope: &ColumnScope<'_, '_, ParserDB>,
-        resolve: &dyn Fn(&Expr) -> Resolved<'a, 'q, 'd>,
+        scope: &ColumnScope<'_, '_, DB>,
+        resolve: &dyn Fn(&Expr) -> Resolved<'a, 'q, 'd, DB>,
         expr: &Expr,
     ) -> Result<(), Error> {
         match expr {
@@ -528,8 +528,8 @@ impl<'s> Needs<'s> {
 }
 
 /// A column reference resolved in one scope.
-type Resolved<'a, 'q, 'd> =
-    Result<Option<ColumnDefinition<'a, 'q, 'd, ParserDB>>, sql_traits::errors::LookupError>;
+type Resolved<'a, 'q, 'd, DB> =
+    Result<Option<ColumnDefinition<'a, 'q, 'd, DB>>, sql_traits::errors::LookupError>;
 
 /// The columns `targets` assign, folded.
 fn assigned_columns<'a>(targets: impl Iterator<Item = &'a AssignmentTarget>) -> Vec<String> {

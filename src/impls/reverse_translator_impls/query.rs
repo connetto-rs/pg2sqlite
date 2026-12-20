@@ -1,7 +1,6 @@
 //! Implementation of the [`ReverseTranslator`] trait for the
 //! `Query`, `SetExpr`, and `Select` types.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{
     Distinct, Expr, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr,
     TableFactor, TableWithJoins, WindowType,
@@ -157,14 +156,13 @@ fn restore_distinct_on(query: &Query) -> Option<Query> {
     })
 }
 impl ReverseTranslator for Query {
-    type Schema = ParserDB;
     type PostgresEntry = Query;
 
     #[cfg_attr(feature = "std", recursive::recursive)]
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, Error> {
         let restored = restore_distinct_on(self);
         let query = restored.as_ref().unwrap_or(self);
@@ -182,18 +180,17 @@ impl ReverseTranslator for Query {
         )?;
         let scoped = options.with_scope(&scope);
         let noted = scoped.with_cte_clause(query.with.as_ref().or_else(|| scoped.cte_clause()));
-        translate_query_shared::<Reverse>(query, schema, &noted, &mut |_| {})
+        translate_query_shared::<Reverse, DB>(query, schema, &noted, &mut |_| {})
     }
 }
 
 impl ReverseTranslator for SetExpr {
-    type Schema = ParserDB;
     type PostgresEntry = SetExpr;
 
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, Error> {
         // Each arm of a set operation carries its own FROM, so the scope is
         // attached per SELECT, with the enclosing WITH keeping a CTE opaque.
@@ -208,27 +205,27 @@ impl ReverseTranslator for SetExpr {
                 sql_traits::structs::IdentifierCase::AsWritten,
             )?;
             let scoped = options.with_scope(&scope);
-            return translate_set_expr_shared::<Reverse>(self, schema, &scoped, &mut |_| {});
+            return translate_set_expr_shared::<Reverse, DB>(self, schema, &scoped, &mut |_| {});
         }
-        translate_set_expr_shared::<Reverse>(self, schema, options, &mut |_| {})
+        translate_set_expr_shared::<Reverse, DB>(self, schema, options, &mut |_| {})
     }
 }
 
 impl ReverseTranslator for Select {
-    type Schema = ParserDB;
     type PostgresEntry = Select;
 
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, Error> {
-        translate_select_shared::<Reverse>(self, schema, options, &mut |_| {})
+        translate_select_shared::<Reverse, DB>(self, schema, options, &mut |_| {})
     }
 }
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
+    use sql_traits::structs::ParserDB;
     use sqlparser::ast::{Distinct, LimitClause};
 
     use super::super::helpers::Reverse;
@@ -275,18 +272,26 @@ mod tests {
         let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
 
         let limit_offset = limit_offset_clause();
-        let translated =
-            translate_limit_clause::<Reverse>(Some(&limit_offset), &schema, &options, &mut |_| {})
-                .unwrap();
+        let translated = translate_limit_clause::<Reverse, ParserDB>(
+            Some(&limit_offset),
+            &schema,
+            &options,
+            &mut |_| {},
+        )
+        .unwrap();
         assert!(matches!(translated, Some(LimitClause::LimitOffset { .. })));
 
         // The comma form has no PostgreSQL spelling, so it becomes LIMIT
         // OFFSET with the operands kept in place: offset 1, limit 10.
         let offset_comma =
             LimitClause::OffsetCommaLimit { offset: parse_expr("1"), limit: parse_expr("10") };
-        let translated =
-            translate_limit_clause::<Reverse>(Some(&offset_comma), &schema, &options, &mut |_| {})
-                .unwrap();
+        let translated = translate_limit_clause::<Reverse, ParserDB>(
+            Some(&offset_comma),
+            &schema,
+            &options,
+            &mut |_| {},
+        )
+        .unwrap();
         let Some(LimitClause::LimitOffset { limit, offset, .. }) = translated else {
             panic!("expected the explicit form, got: {translated:?}");
         };
@@ -304,7 +309,7 @@ mod tests {
             panic!("expected select");
         };
 
-        let distinct = translate_distinct_shared::<Reverse>(
+        let distinct = translate_distinct_shared::<Reverse, ParserDB>(
             select.distinct.as_ref(),
             &schema,
             &options,
@@ -313,7 +318,7 @@ mod tests {
         .unwrap();
         assert!(matches!(distinct, Some(Distinct::On(_))));
 
-        let group_by = crate::impls::shared_helpers::translate_group_by_expr::<Reverse>(
+        let group_by = crate::impls::shared_helpers::translate_group_by_expr::<Reverse, ParserDB>(
             &select.group_by,
             Some(&select.projection),
             &schema,
@@ -324,7 +329,7 @@ mod tests {
         assert!(matches!(group_by, sqlparser::ast::GroupByExpr::Expressions(_, _)));
 
         let fetch_query = parse_query("SELECT 1 FETCH FIRST 2 ROWS ONLY");
-        let fetch = translate_fetch_clause::<Reverse>(
+        let fetch = translate_fetch_clause::<Reverse, ParserDB>(
             fetch_query.fetch.as_ref(),
             &schema,
             &options,

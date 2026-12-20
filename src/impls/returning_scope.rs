@@ -19,7 +19,7 @@
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{ColumnScope, IdentifierCase, ParserDB},
+    structs::{ColumnScope, IdentifierCase},
     traits::{ColumnLike, TableLike},
     utils::walk::walk_mut,
 };
@@ -38,17 +38,17 @@ use crate::errors::Error;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 
-struct ReturningAliasReferences<'schema> {
+struct ReturningAliasReferences<'schema, DB: sql_traits::traits::DatabaseLike> {
     alias: &'schema Ident,
     qualifier: ObjectName,
     target: &'schema Ident,
     target_qualifier: ObjectName,
-    schema: &'schema ParserDB,
+    schema: &'schema DB,
     statement: &'static str,
     shadowed: Vec<(bool, bool)>,
 }
 
-impl VisitorMut for ReturningAliasReferences<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for ReturningAliasReferences<'_, DB> {
     type Break = Error;
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
@@ -105,15 +105,18 @@ pub(crate) fn aliased_target(target: &TableFactor) -> Option<(&Ident, &ObjectNam
 
 /// Translates a returned list through its statement's row versions and
 /// resolves its correlated target aliases.
-pub(crate) fn translate_target_returning<D: TranslationDirection>(
+pub(crate) fn translate_target_returning<
+    D: TranslationDirection<DB>,
+    DB: sql_traits::traits::DatabaseLike,
+>(
     rows: &ReturningRows<'_>,
     returning: Option<&[SelectItem]>,
     (target, statement): (Option<(&Ident, &ObjectName)>, &'static str),
-    schema: &ParserDB,
+    schema: &DB,
     options: &D::Options<'_>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Vec<SelectItem>>, Error> {
-    let mut returning = rows.translate::<D>(returning, schema, options, emit)?;
+    let mut returning = rows.translate::<D, DB>(returning, schema, options, emit)?;
     if !D::IS_FORWARD {
         return Ok(returning);
     }
@@ -147,11 +150,11 @@ pub(crate) fn delete_target(from: &FromTable) -> Option<&TableFactor> {
 ///
 /// `auxiliary` is the USING or FROM list, already translated, and `clause` is
 /// the keyword that introduced it, which the refusals name.
-pub(crate) fn scope_returning_to_target(
+pub(crate) fn scope_returning_to_target<DB: sql_traits::traits::DatabaseLike>(
     returning: Option<Vec<SelectItem>>,
     target: Option<&TableFactor>,
     auxiliary: &[TableWithJoins],
-    schema: &ParserDB,
+    schema: &DB,
     schema_is_complete: bool,
     clause: &'static str,
 ) -> Result<Option<Vec<SelectItem>>, Error> {
@@ -198,10 +201,10 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn new(
+    fn new<DB: sql_traits::traits::DatabaseLike>(
         target: Option<&'a TableFactor>,
         auxiliary: &'a [TableWithJoins],
-        schema: &ParserDB,
+        schema: &DB,
         schema_is_complete: bool,
         clause: &'static str,
     ) -> Self {
@@ -341,9 +344,9 @@ impl<'a> Scope<'a> {
 }
 
 /// The declared column names of `relation`, when the schema holds the table.
-fn declared_columns(
+fn declared_columns<DB: sql_traits::traits::DatabaseLike>(
     relation: &Relation<'_>,
-    schema: &ParserDB,
+    schema: &DB,
     schema_is_complete: bool,
 ) -> Option<Vec<String>> {
     let Some(table) = resolve_translation_table(schema, relation.declared).ok().flatten() else {

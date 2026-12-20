@@ -10,7 +10,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{
         ColumnBinding, ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase,
-        ParserDB, TargetName,
+        TargetName,
     },
     traits::{ColumnLike, DatabaseLike, TableLike},
     utils::{
@@ -46,7 +46,7 @@ use crate::{
     options::TranslationContext,
 };
 
-pub(crate) type Table = <ParserDB as DatabaseLike>::Table;
+pub(crate) type Table<DB> = <DB as DatabaseLike>::Table;
 
 /// SQL keywords PostgreSQL reads as functions, which the parser hands over as
 /// bare names.
@@ -80,10 +80,10 @@ impl Resolved {
     ///
     /// Returns the translation's error, then the ambiguity and the refusal
     /// of a write the acting role lacks a privilege for.
-    pub(crate) fn translated(
+    pub(crate) fn translated<DB: sql_traits::traits::DatabaseLike>(
         self,
         translated: Result<Vec<Statement>, Error>,
-        options: &TranslationContext<'_>,
+        options: &TranslationContext<'_, DB>,
     ) -> Result<Vec<Statement>, Error> {
         let translated = with_ambiguity(self.ambiguous, translated)?;
         match self.unheld {
@@ -103,10 +103,10 @@ impl Resolved {
 ///
 /// Returns [`Error::Postgres`] for a column PostgreSQL refuses, a translation
 /// refusal for a write-only column, and the lookup errors resolution meets.
-pub(crate) fn resolve_columns(
+pub(crate) fn resolve_columns<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Resolved, Error> {
     if !matches!(
         statement,
@@ -171,10 +171,10 @@ pub(crate) fn resolve_columns(
 /// # Errors
 ///
 /// Returns the lookup errors resolving the relations meets.
-fn unheld_write<'s>(
+fn unheld_write<'s, DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    written: &[Target<'s>],
-    grants: &mut Grants<'s, '_>,
+    written: &[Target<'s, DB>],
+    grants: &mut Grants<'s, '_, DB>,
 ) -> Result<Option<String>, Error> {
     for target in written {
         if !target.write.held(grants.of(target.table)?, target.column) {
@@ -194,11 +194,11 @@ fn unheld_write<'s>(
 /// # Errors
 ///
 /// Returns the lookup errors resolving the table meets.
-fn unheld_command<'s>(
+fn unheld_command<'s, DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    written: &[Target<'s>],
-    grants: &mut Grants<'s, '_>,
-) -> Result<Option<&'s Table>, Error> {
+    written: &[Target<'s, DB>],
+    grants: &mut Grants<'s, '_, DB>,
+) -> Result<Option<&'s Table<DB>>, Error> {
     let (name, holds): (_, fn(&RoleTable) -> bool) = match statement {
         Statement::Delete(delete) => {
             let (FromTable::WithFromKeyword(targets) | FromTable::WithoutKeyword(targets)) =
@@ -231,10 +231,10 @@ fn unheld_command<'s>(
 /// query, an `INSERT`, an `UPDATE` or a `DELETE`, and where `schema` cannot
 /// settle a name, such as one of a schema it does not model, which the
 /// translation of the SQL then answers for.
-pub(crate) fn unresolved_in_body(
+pub(crate) fn unresolved_in_body<DB: sql_traits::traits::DatabaseLike>(
     sql: Sql<'_>,
-    variables: &Variables<'_>,
-    schema: &ParserDB,
+    variables: &Variables<'_, DB>,
+    schema: &DB,
 ) -> Option<(SqlState, String)> {
     let resolved = match sql {
         Sql::Statement(
@@ -257,10 +257,10 @@ pub(crate) fn unresolved_in_body(
 /// Refuses the first relation `statement`, a statement of a PL/pgSQL body,
 /// names that `schema` lacks, then its first target, read or written name
 /// that does not resolve, in the order PostgreSQL meets them.
-fn statement_in_body(
+fn statement_in_body<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    variables: &Variables<'_>,
-    schema: &ParserDB,
+    variables: &Variables<'_, DB>,
+    schema: &DB,
 ) -> Result<(), Error> {
     missing_relation(statement, schema)?;
     let context = ExpressionContext::for_statement(
@@ -279,10 +279,10 @@ fn statement_in_body(
 /// Refuses the first relation `expression`, an expression of a PL/pgSQL
 /// body, names that `schema` lacks, then its first name that does not
 /// resolve.
-fn expression_in_body(
+fn expression_in_body<DB: sql_traits::traits::DatabaseLike>(
     expression: &Expr,
-    variables: &Variables<'_>,
-    schema: &ParserDB,
+    variables: &Variables<'_, DB>,
+    schema: &DB,
 ) -> Result<(), Error> {
     missing_relation(expression, schema)?;
     let context = ExpressionContext::for_expression(
@@ -292,8 +292,15 @@ fn expression_in_body(
         IdentifierCase::AsWritten,
     )?;
     let relations = Relations::default().read(expression);
-    read_names(expression, &context, &relations, &Arbiter::default(), schema, Some(variables))
-        .map(drop)
+    read_names(
+        expression,
+        &context,
+        &relations,
+        &Arbiter { table: None, predicate: Vec::new() },
+        schema,
+        Some(variables),
+    )
+    .map(drop)
 }
 
 /// Refuses the first stored relation `node` names that `schema` holds
@@ -302,7 +309,10 @@ fn expression_in_body(
 /// A name in a schema other than `public` and `pg_temp`, which `schema`
 /// does not model, and a set-returning function called in `FROM` are left
 /// alone.
-fn missing_relation<V: Walk>(node: &V, schema: &ParserDB) -> Result<(), Error> {
+fn missing_relation<V: Walk, DB: sql_traits::traits::DatabaseLike>(
+    node: &V,
+    schema: &DB,
+) -> Result<(), Error> {
     let mut functions = FunctionFactors(Vec::new());
     let _ = walk(node, &mut functions);
     let FunctionFactors(functions) = functions;
@@ -337,7 +347,10 @@ impl Visitor for FunctionFactors {
 /// Whether `schema` holds `name` as a table or a view, searching `pg_temp`
 /// first for an unqualified name as PostgreSQL does, or `None` for a name
 /// `schema` cannot settle.
-fn relation_exists(name: &ObjectName, schema: &ParserDB) -> Option<bool> {
+fn relation_exists<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    schema: &DB,
+) -> Option<bool> {
     let idents: Vec<&Ident> = name.0.iter().filter_map(ObjectNamePart::as_ident).collect();
     let (last, qualifier) = match idents.as_slice() {
         [last] => (*last, None),
@@ -365,8 +378,8 @@ fn relation_exists(name: &ObjectName, schema: &ParserDB) -> Option<bool> {
 }
 
 /// The stored columns a statement reads and its first ambiguous name.
-struct Reads<'c> {
-    columns: Vec<(&'c Table, &'c str)>,
+struct Reads<'c, DB: sql_traits::traits::DatabaseLike> {
+    columns: Vec<(&'c Table<DB>, &'c str)>,
     ambiguous: Option<Error>,
 }
 
@@ -377,14 +390,14 @@ struct Reads<'c> {
 ///
 /// Refuses the first name no relation in scope holds, as PostgreSQL does,
 /// and returns the lookup errors resolution meets.
-fn read_names<'c, N: Walk>(
+fn read_names<'c, N: Walk, DB: sql_traits::traits::DatabaseLike>(
     root: &N,
-    context: &'c ExpressionContext<'_, '_, ParserDB>,
+    context: &'c ExpressionContext<'_, '_, DB>,
     relations: &Relations,
-    arbiter: &Arbiter<'_>,
-    schema: &ParserDB,
-    variables: Option<&Variables<'_>>,
-) -> Result<Reads<'c>, Error> {
+    arbiter: &Arbiter<'_, DB>,
+    schema: &DB,
+    variables: Option<&Variables<'_, DB>>,
+) -> Result<Reads<'c, DB>, Error> {
     let mut reads = Reads { columns: Vec::new(), ambiguous: None };
     let mut failure = None;
     let _ = walk_expressions(root, |expression| {
@@ -434,10 +447,10 @@ fn with_ambiguity<T>(ambiguous: Option<Error>, translated: Result<T, Error>) -> 
 /// Returns [`Error::Postgres`] for a name reaching no column, a bare column,
 /// which reaches both rows, and a relation other than `NEW` and `OLD`, and the
 /// lookup errors resolution meets.
-pub(crate) fn resolve_trigger_condition(
+pub(crate) fn resolve_trigger_condition<DB: sql_traits::traits::DatabaseLike>(
     condition: &Expr,
-    table: &Table,
-    schema: &ParserDB,
+    table: &Table<DB>,
+    schema: &DB,
 ) -> Result<(), Error> {
     let mut failure = None;
     let _ = walk_expressions(condition, |expression| {
@@ -455,7 +468,11 @@ pub(crate) fn resolve_trigger_condition(
 
 /// What PostgreSQL answers for the name `parts` in the `WHEN` condition of a
 /// trigger on `table`.
-fn condition_name(parts: &[Ident], table: &Table, schema: &ParserDB) -> Result<(), Error> {
+fn condition_name<DB: sql_traits::traits::DatabaseLike>(
+    parts: &[Ident],
+    table: &Table<DB>,
+    schema: &DB,
+) -> Result<(), Error> {
     let row = |ident: &Ident| matches!(stored_ident_name(ident).as_ref(), "new" | "old");
     match parts {
         [ident] if row(ident) || names_function(ident) => Ok(()),
@@ -498,9 +515,9 @@ fn names_function(ident: &Ident) -> bool {
 }
 
 /// What a node of the statement reads.
-enum Reference<'c> {
+enum Reference<'c, DB: sql_traits::traits::DatabaseLike> {
     /// A stored column the acting role's privileges on its own table decide.
-    Column(&'c Table, &'c str),
+    Column(&'c Table<DB>, &'c str),
     Ambiguous(String),
     /// Any other node, and a reference reaching its column through a view or
     /// a query.
@@ -513,13 +530,13 @@ enum Reference<'c> {
 /// # Errors
 ///
 /// Refuses a name no relation in scope holds, as PostgreSQL does.
-fn resolve<'c>(
+fn resolve<'c, DB: sql_traits::traits::DatabaseLike>(
     expression: &Expr,
-    context: &'c ExpressionContext<'_, '_, ParserDB>,
+    context: &'c ExpressionContext<'_, '_, DB>,
     relations: &Relations,
-    schema: &ParserDB,
-    variables: Option<&Variables<'_>>,
-) -> Result<Reference<'c>, Error> {
+    schema: &DB,
+    variables: Option<&Variables<'_, DB>>,
+) -> Result<Reference<'c, DB>, Error> {
     let Some(parts) = name_parts(expression) else { return Ok(Reference::Other) };
     match context.reference(expression) {
         Ok(Some((ColumnDefinition::Base { table, column, .. }, binding)))
@@ -545,12 +562,12 @@ fn resolve<'c>(
 /// What PostgreSQL answers for the name `parts` of `expression`, which no
 /// column in scope holds and which reads a variable of `variables` when one
 /// reaches it.
-fn unbound(
+fn unbound<DB: sql_traits::traits::DatabaseLike>(
     expression: &Expr,
     parts: &[Ident],
     relations: &Relations,
-    variables: Option<&Variables<'_>>,
-    schema: &ParserDB,
+    variables: Option<&Variables<'_, DB>>,
+    schema: &DB,
 ) -> Result<(), Error> {
     if let Some(variables) = variables {
         if let Some(error) = variables.nested_row_read(parts) {
@@ -583,12 +600,12 @@ fn unbound(
 
 /// The names in reach at one point of a trigger body, and the table the
 /// trigger fires on, whose row `NEW` and `OLD` hold.
-pub(crate) struct Variables<'a> {
+pub(crate) struct Variables<'a, DB: sql_traits::traits::DatabaseLike> {
     pub(crate) namespace: &'a Namespace,
-    pub(crate) rows: Option<&'a Table>,
+    pub(crate) rows: Option<&'a Table<DB>>,
 }
 
-impl Variables<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> Variables<'_, DB> {
     /// Whether the name `parts` reaches a variable, a variable of any type
     /// taken to hold a row whose fields the parts after its name read.
     ///
@@ -597,7 +614,7 @@ impl Variables<'_> {
     /// Refuses a field of `NEW` or `OLD` the trigger's table does not
     /// declare, as PostgreSQL does, and returns the lookup errors that
     /// meets.
-    fn reach(&self, parts: &[Ident], schema: &ParserDB) -> Result<bool, Error> {
+    fn reach(&self, parts: &[Ident], schema: &DB) -> Result<bool, Error> {
         let stored: Vec<_> = parts.iter().map(stored_ident_name).collect();
         let Some((name, consumed)) = self.namespace.lookup(&stored, |_| true) else {
             return Ok(false);
@@ -642,10 +659,10 @@ impl Variables<'_> {
 /// The SQLSTATE and message PostgreSQL raises where a PL/pgSQL body assigns
 /// the target `parts`, for a field of `NEW` or `OLD` the trigger's table
 /// does not declare.
-pub(crate) fn unresolved_target(
+pub(crate) fn unresolved_target<DB: sql_traits::traits::DatabaseLike>(
     parts: &[Ident],
-    variables: &Variables<'_>,
-    schema: &ParserDB,
+    variables: &Variables<'_, DB>,
+    schema: &DB,
 ) -> Option<(SqlState, String)> {
     match variables.reach(parts, schema) {
         Err(Error::Postgres { sqlstate, message }) => Some((sqlstate, message)),
@@ -690,22 +707,21 @@ fn missing_from_entry(table: &str) -> Error {
 
 /// PostgreSQL's refusal of a statement needing a privilege the acting role
 /// lacks on `table`.
-pub(crate) fn denied(table: &Table) -> Error {
+pub(crate) fn denied<T: TableLike>(table: &T) -> Error {
     postgres(pg::INSUFFICIENT_PRIVILEGE, permission_denied(table.table_name()))
 }
 
 /// The `WHERE` of an `INSERT`'s `ON CONFLICT` target, which reads the
 /// target table's columns.
-#[derive(Default)]
-struct Arbiter<'s> {
-    table: Option<&'s Table>,
+struct Arbiter<'s, DB: sql_traits::traits::DatabaseLike> {
+    table: Option<&'s Table<DB>>,
     /// The address of every node of the predicate.
     predicate: Vec<usize>,
 }
 
-impl<'s> Arbiter<'s> {
-    fn of(statement: &Statement, schema: &'s ParserDB) -> Result<Self, Error> {
-        let mut arbiter = Self::default();
+impl<'s, DB: sql_traits::traits::DatabaseLike> Arbiter<'s, DB> {
+    fn of(statement: &Statement, schema: &'s DB) -> Result<Self, Error> {
+        let mut arbiter = Self { table: None, predicate: Vec::new() };
         if let Statement::Insert(insert) = statement
             && let Some(OnInsert::OnConflict(conflict)) = &insert.on
             && let Some(ConflictTarget::Columns { predicate: Some(predicate), .. }) =
@@ -722,7 +738,7 @@ impl<'s> Arbiter<'s> {
     }
 
     /// Refuses a name of the predicate the target table does not declare.
-    fn resolve(&self, expression: &Expr, schema: &ParserDB) -> Result<(), Error> {
+    fn resolve(&self, expression: &Expr, schema: &DB) -> Result<(), Error> {
         let (Some(table), Some(ident)) = (
             self.table,
             match expression {
@@ -742,10 +758,10 @@ impl<'s> Arbiter<'s> {
 }
 
 /// The column of `table` the name `written` reaches.
-fn declared<'s>(
-    table: &'s Table,
+fn declared<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &'s Table<DB>,
     written: &Ident,
-    schema: &'s ParserDB,
+    schema: &'s DB,
 ) -> Result<Option<&'s str>, Error> {
     Ok(table
         .columns(schema)?
@@ -785,8 +801,8 @@ impl Write {
 }
 
 /// One column a statement writes.
-struct Target<'s> {
-    table: &'s Table,
+struct Target<'s, DB: sql_traits::traits::DatabaseLike> {
+    table: &'s Table<DB>,
     column: &'s str,
     write: Write,
 }
@@ -799,10 +815,10 @@ struct Target<'s> {
 ///
 /// Refuses a target the table does not declare, as PostgreSQL does before
 /// reading any name of the statement.
-fn insert_targets<'s>(
+fn insert_targets<'s, DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
-    schema: &'s ParserDB,
-) -> Result<Vec<Target<'s>>, Error> {
+    schema: &'s DB,
+) -> Result<Vec<Target<'s, DB>>, Error> {
     let mut targets = Vec::new();
     let Statement::Insert(insert) = statement else { return Ok(targets) };
     let TableObject::TableName(name) = &insert.table else { return Ok(targets) };
@@ -827,7 +843,10 @@ fn insert_targets<'s>(
 ///
 /// Refuses a target the table does not declare, as PostgreSQL does after
 /// reading the names of the statement.
-fn set_targets<'s>(statement: &Statement, schema: &'s ParserDB) -> Result<Vec<Target<'s>>, Error> {
+fn set_targets<'s, DB: sql_traits::traits::DatabaseLike>(
+    statement: &Statement,
+    schema: &'s DB,
+) -> Result<Vec<Target<'s, DB>>, Error> {
     let mut targets = Vec::new();
     let (name, assignments) = match statement {
         Statement::Insert(insert) => {
@@ -853,11 +872,11 @@ fn set_targets<'s>(statement: &Statement, schema: &'s ParserDB) -> Result<Vec<Ta
 }
 
 /// Appends the columns `assignments` set on `table`.
-fn assigned<'s>(
+fn assigned<'s, DB: sql_traits::traits::DatabaseLike>(
     assignments: &[Assignment],
-    table: &'s Table,
-    schema: &'s ParserDB,
-    targets: &mut Vec<Target<'s>>,
+    table: &'s Table<DB>,
+    schema: &'s DB,
+    targets: &mut Vec<Target<'s, DB>>,
 ) -> Result<(), Error> {
     for assignment in assignments {
         let names = match &assignment.target {
@@ -876,12 +895,12 @@ fn assigned<'s>(
 /// # Errors
 ///
 /// Refuses a name `table` does not declare, as PostgreSQL does.
-fn target<'s>(
-    table: &'s Table,
+fn target<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &'s Table<DB>,
     written: &Ident,
     write: Write,
-    schema: &'s ParserDB,
-) -> Result<Target<'s>, Error> {
+    schema: &'s DB,
+) -> Result<Target<'s, DB>, Error> {
     let Some(column) = declared(table, written, schema)? else {
         return Err(postgres(
             pg::UNDEFINED_COLUMN,
@@ -896,14 +915,14 @@ fn target<'s>(
 }
 
 /// The acting role's privileges on each table a statement names, read once.
-struct Grants<'s, 'o> {
-    held: Vec<(&'s Table, Rc<RoleTable>)>,
-    schema: &'s ParserDB,
-    options: &'o TranslationContext<'o>,
+struct Grants<'s, 'o, DB: sql_traits::traits::DatabaseLike> {
+    held: Vec<(&'s Table<DB>, Rc<RoleTable>)>,
+    schema: &'s DB,
+    options: &'o TranslationContext<'o, DB>,
 }
 
-impl<'s> Grants<'s, '_> {
-    fn of(&mut self, table: &'s Table) -> Result<&RoleTable, Error> {
+impl<'s, DB: sql_traits::traits::DatabaseLike> Grants<'s, '_, DB> {
+    fn of(&mut self, table: &'s Table<DB>) -> Result<&RoleTable, Error> {
         let found = self.held.iter().position(|(held, _)| ptr::eq(*held, table));
         let index = if let Some(index) = found {
             index
@@ -982,11 +1001,11 @@ impl Relations {
     /// Whether `binding` reads `table` itself rather than through a view or a
     /// query, a binding with a relation and no `FROM` item reading the row a
     /// write targets.
-    fn binds_directly(
+    fn binds_directly<DB: sql_traits::traits::DatabaseLike>(
         &self,
         binding: &ColumnBinding<'_>,
-        table: &Table,
-        schema: &ParserDB,
+        table: &Table<DB>,
+        schema: &DB,
     ) -> Result<bool, Error> {
         let Some(entry) = binding.entry() else { return Ok(binding.relation().is_some()) };
         let factor = entry.factor();

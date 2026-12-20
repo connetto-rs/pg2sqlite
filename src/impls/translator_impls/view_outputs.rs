@@ -16,7 +16,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{
         ColumnBinding, ColumnDefinition, ColumnDefinitionScope, ColumnScope, IdentifierCase,
-        ParserDB, QueryOutput,
+        QueryOutput,
     },
     utils::walk::{walk, walk_mut},
 };
@@ -47,7 +47,10 @@ use crate::no_std::prelude::*;
 ///
 /// Returns the lookup errors resolving the definition against `written`
 /// meets.
-pub(super) fn pin_outputs(query: &Query, written: &ParserDB) -> Result<Query, Error> {
+pub(super) fn pin_outputs<DB: sql_traits::traits::DatabaseLike>(
+    query: &Query,
+    written: &DB,
+) -> Result<Query, Error> {
     let scope = ColumnScope::from_query(query, written, IdentifierCase::AsWritten)?;
     let mut planner = Planner {
         scope: &scope,
@@ -90,16 +93,16 @@ enum Key {
 
 /// The scope of a select whose column references are qualified, with the
 /// addresses of its whole bare keys.
-struct Frame<'s, 'q, 'd> {
-    scope: ColumnDefinitionScope<'s, 'q, 'd, ParserDB>,
+struct Frame<'s, 'q, 'd, DB: sql_traits::traits::DatabaseLike> {
+    scope: ColumnDefinitionScope<'s, 'q, 'd, DB>,
     keys: Vec<(usize, Key)>,
 }
 
-type Binding<'s, 'q, 'd> =
-    Result<Option<(ColumnDefinition<'s, 'q, 'd, ParserDB>, ColumnBinding<'s>)>, LookupError>;
+type Binding<'s, 'q, 'd, DB> =
+    Result<Option<(ColumnDefinition<'s, 'q, 'd, DB>, ColumnBinding<'s>)>, LookupError>;
 
-struct Planner<'s, 'q, 'd> {
-    scope: &'s ColumnScope<'q, 'd, ParserDB>,
+struct Planner<'s, 'q, 'd, DB: sql_traits::traits::DatabaseLike> {
+    scope: &'s ColumnScope<'q, 'd, DB>,
     /// The addresses of the queries met so far whose output names are read.
     named: Vec<usize>,
     /// The pinned select list of each leading select met, by address.
@@ -108,12 +111,12 @@ struct Planner<'s, 'q, 'd> {
     lists: Vec<Option<Vec<Pinned>>>,
     /// The innermost queries and selects open, `None` for a query, whose own
     /// clauses keep their text, and for a select without a scope.
-    frames: Vec<Option<Frame<'s, 'q, 'd>>>,
+    frames: Vec<Option<Frame<'s, 'q, 'd, DB>>>,
     /// The qualified form of every bare identifier, in visiting order.
     qualified: Vec<Option<Expr>>,
 }
 
-impl Visitor for Planner<'_, '_, '_> {
+impl<DB: sql_traits::traits::DatabaseLike> Visitor for Planner<'_, '_, '_, DB> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
@@ -170,7 +173,7 @@ impl Visitor for Planner<'_, '_, '_> {
     }
 }
 
-impl<'s, 'q, 'd> Planner<'s, 'q, 'd> {
+impl<'s, 'q, 'd, DB: sql_traits::traits::DatabaseLike> Planner<'s, 'q, 'd, DB> {
     /// `column`, the bare identifier `expr`, qualified with the relation it
     /// reaches in the innermost select, or `None` where it stays as written:
     /// outside a select's own clauses, naming a select-list output or a
@@ -180,7 +183,7 @@ impl<'s, 'q, 'd> Planner<'s, 'q, 'd> {
         let frame = self.frames.last()?.as_ref()?;
         let scope = frame.scope;
         let key = frame.keys.iter().find(|(at, _)| *at == address(expr)).map(|(_, key)| *key);
-        let resolved: Binding<'s, 'q, 'd> = match key {
+        let resolved: Binding<'s, 'q, 'd, DB> = match key {
             None => scope.resolve_column_binding(expr),
             Some(Key::GroupBy) => scope.resolve_group_by_binding(expr),
             Some(Key::DistinctOn) => scope.resolve_distinct_on_binding(expr),
@@ -262,7 +265,9 @@ fn keys(select: &Select) -> Vec<(usize, Key)> {
 
 /// The select-list position an output came from, `None` for the whole
 /// output of a leading operand that is not modeled.
-fn item_of(output: &QueryOutput<'_, '_, '_, ParserDB>) -> Option<usize> {
+fn item_of<DB: sql_traits::traits::DatabaseLike>(
+    output: &QueryOutput<'_, '_, '_, DB>,
+) -> Option<usize> {
     match output {
         QueryOutput::Column { item, .. } => Some(*item),
         QueryOutput::Unexpanded { item } => *item,

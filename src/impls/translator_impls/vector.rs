@@ -25,13 +25,12 @@
 
 use sql_traits::{
     errors::LookupError,
-    structs::ParserDB,
     traits::{ColumnLike, DataTypeLike, TableLike, VectorKind, VectorType},
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, CreateTable, DataType, Expr, Ident, ObjectName, ObjectNamePart, SelectItem,
-        SetExpr, Statement, TriggerEvent, TriggerPeriod, VirtualTableModuleArgument,
+        BinaryOperator, CreateTable, Expr, Ident, ObjectName, ObjectNamePart, SelectItem, SetExpr,
+        Statement, TriggerEvent, TriggerPeriod, VirtualTableModuleArgument,
     },
     tokenizer::Span,
 };
@@ -68,7 +67,10 @@ pub struct VectorColumnInfo {
 /// True when `data_type` is one of pgvector's types, which needs the schema to
 /// run `CREATE EXTENSION vector` and the name to resolve to the extension's
 /// schema.
-pub(crate) fn is_vector_data_type(data_type: &DataType, schema: &ParserDB) -> bool {
+pub(crate) fn is_vector_data_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
+) -> bool {
     data_type.vector(schema).is_some()
 }
 
@@ -93,7 +95,10 @@ impl UnstoredVector {
     }
 
     /// The unstored type `data_type` declares.
-    pub(crate) fn declared(data_type: &DataType, schema: &ParserDB) -> Option<Self> {
+    pub(crate) fn declared<DB: sql_traits::traits::DatabaseLike>(
+        data_type: &DB::DataType,
+        schema: &DB,
+    ) -> Option<Self> {
         Self::of(data_type.vector(schema)?.kind())
     }
 
@@ -113,9 +118,9 @@ impl UnstoredVector {
 /// # Errors
 ///
 /// Refuses `halfvec` and `sparsevec`, which sqlite-vec cannot store.
-pub(crate) fn stored_vector(
-    data_type: &DataType,
-    schema: &ParserDB,
+pub(crate) fn stored_vector<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    schema: &DB,
 ) -> Result<Option<VectorType>, Error> {
     let Some(vector) = data_type.vector(schema) else { return Ok(None) };
     match UnstoredVector::of(vector.kind()) {
@@ -126,22 +131,31 @@ pub(crate) fn stored_vector(
 
 /// Check if a CREATE TABLE has any vector columns.
 #[must_use]
-pub fn has_vector_columns(create_table: &CreateTable, schema: &ParserDB) -> bool {
-    create_table.columns.iter().any(|col| is_vector_data_type(&col.data_type, schema))
+pub fn has_vector_columns<DB: sql_traits::traits::DatabaseLike>(
+    create_table: &CreateTable,
+    schema: &DB,
+) -> bool {
+    create_table.columns.iter().any(|col| {
+        is_vector_data_type(
+            crate::impls::type_kind::written_type(&col.data_type, schema).as_ref(),
+            schema,
+        )
+    })
 }
 
 /// Extract every `vector` column of a CREATE TABLE, the float32 columns
 /// sqlite-vec indexes.
 #[must_use]
-pub fn extract_vector_columns(
+pub fn extract_vector_columns<DB: sql_traits::traits::DatabaseLike>(
     create_table: &CreateTable,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Vec<VectorColumnInfo> {
     create_table
         .columns
         .iter()
         .filter_map(|col| {
-            let vector = col.data_type.vector(schema)?;
+            let declared = crate::impls::type_kind::written_type(&col.data_type, schema);
+            let vector = declared.vector(schema)?;
             (vector.kind() == VectorKind::Vector).then(|| {
                 VectorColumnInfo {
                     column_name: col.name.value.clone(),
@@ -153,7 +167,10 @@ pub fn extract_vector_columns(
 }
 
 /// Find the primary key column(s) for a table.
-fn find_pk_column(create_table: &CreateTable, schema: &ParserDB) -> Option<String> {
+fn find_pk_column<DB: sql_traits::traits::DatabaseLike>(
+    create_table: &CreateTable,
+    schema: &DB,
+) -> Option<String> {
     for constraint in &create_table.constraints {
         if let sqlparser::ast::TableConstraint::PrimaryKey(pk) = constraint
             && let Some(first_col) = pk.columns.first()
@@ -289,10 +306,10 @@ fn create_vec0_triggers(
 ///
 /// Returns an error if the table has vector columns but no single-column
 /// primary key, as this is required for the synchronization triggers.
-pub fn generate_vec0_statements(
+pub fn generate_vec0_statements<DB: sql_traits::traits::DatabaseLike>(
     create_table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let vector_cols = extract_vector_columns(create_table, schema);
@@ -381,9 +398,9 @@ pub(crate) fn maybe_wrap_text_vector_literal(mut expr: Expr) -> Expr {
 /// Collect `(column_name, kind)` pairs for every pgvector column on the
 /// resolved schema table, preserving column ordinal order. Returns an empty
 /// `Vec` when the table has no vector columns.
-pub(crate) fn vector_columns_of_table(
-    table: &<ParserDB as sql_traits::traits::DatabaseLike>::Table,
-    schema: &ParserDB,
+pub(crate) fn vector_columns_of_table<DB: sql_traits::traits::DatabaseLike>(
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
 ) -> Result<Vec<(String, VectorKind)>, LookupError> {
     Ok(table
         .columns(schema)?

@@ -9,7 +9,7 @@
 
 use core::fmt::Display;
 
-use sql_traits::structs::{Collation, ParserDB};
+use sql_traits::structs::Collation;
 use sqlparser::ast::{Expr, ObjectNamePart, Value};
 
 #[cfg(not(feature = "std"))]
@@ -60,12 +60,12 @@ impl Case {
 /// Refuses operands whose collation PostgreSQL cannot settle, and a fold by
 /// the server's `LC_CTYPE` without registered functions. Propagates the
 /// errors deriving the collation raises.
-pub(crate) fn fold_function<'o>(
+pub(crate) fn fold_function<'o, DB: sql_traits::traits::DatabaseLike>(
     case: Case,
     call: &dyn Display,
     operands: &[&Expr],
-    schema: &ParserDB,
-    options: &'o TranslationContext<'_>,
+    schema: &DB,
+    options: &'o TranslationContext<'_, DB>,
 ) -> Result<&'o str, Error> {
     if operands.iter().all(|operand| is_ascii_text(operand)) {
         return Ok(case.builtin());

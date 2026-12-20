@@ -1,7 +1,6 @@
 //! Submodule providing a trait to translate between a `PostgreSQL` entry and a
 //! `SQLite` entry.
 
-use super::Schema;
 use crate::{
     options::{Pg2SqliteOptions, TranslationContext},
     warnings::WarningSink,
@@ -9,8 +8,6 @@ use crate::{
 
 /// Translates a PostgreSQL entry to its SQLite equivalent.
 pub trait Translator {
-    /// Schema type for the translation.
-    type Schema: Schema;
     /// Translation options type.
     type Options;
     /// Produced SQLite entry type.
@@ -21,9 +18,9 @@ pub trait Translator {
     /// # Errors
     ///
     /// Returns an error if the translation fails.
-    fn translate(
+    fn translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
+        schema: &DB,
         options: &Self::Options,
     ) -> Result<Self::SQLiteEntry, crate::errors::Error>;
 }
@@ -46,22 +43,21 @@ pub trait TranslatorWithContext {
     /// # Errors
     ///
     /// Returns an error if the translation fails.
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        context: &TranslationContext<'_>,
+        schema: &DB,
+        context: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Self::SQLiteEntry, crate::errors::Error>;
 }
 
 impl<T: TranslatorWithContext> Translator for T {
-    type Schema = sql_traits::structs::ParserDB;
     type Options = Pg2SqliteOptions;
     type SQLiteEntry = <T as TranslatorWithContext>::SQLiteEntry;
 
-    fn translate(
+    fn translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
+        schema: &DB,
         options: &Self::Options,
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {

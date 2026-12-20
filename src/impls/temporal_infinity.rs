@@ -11,7 +11,7 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{structs::ParserDB, utils::walk::walk_expressions_mut};
+use sql_traits::utils::walk::walk_expressions_mut;
 use sqlparser::ast::{Expr, Value};
 
 #[cfg(not(feature = "std"))]
@@ -60,13 +60,13 @@ pub(crate) enum InfiniteAnswer {
 /// # Errors
 ///
 /// Passes on the refusals of `finite` and of [`try_bind_once`].
-pub(crate) fn guard(
+pub(crate) fn guard<DB: sql_traits::traits::DatabaseLike>(
     construct: &str,
     source: &Expr,
     operand: Expr,
     answer: InfiniteAnswer,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     finite: impl FnOnce(Expr) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
     tested(
@@ -88,12 +88,12 @@ pub(crate) fn guard(
 /// # Errors
 ///
 /// Passes on the refusals of `finite` and of [`try_bind_once`].
-pub(crate) fn text_guard(
+pub(crate) fn text_guard<DB: sql_traits::traits::DatabaseLike>(
     construct: &str,
     (cast, source): (&Expr, &Expr),
     text: Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     finite: impl FnOnce(Expr) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
     tested(
@@ -130,11 +130,11 @@ fn infinity_spelling(text: Expr) -> Expr {
 /// # Errors
 ///
 /// Passes on the refusals of [`try_bind_once`].
-pub(crate) fn epoch_guard(
+pub(crate) fn epoch_guard<DB: sql_traits::traits::DatabaseLike>(
     source: &Expr,
     epoch: Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     finite: impl FnOnce(Expr) -> Expr,
 ) -> Result<Expr, Error> {
     let source_finite = !may_hold_infinity(source, schema, options);
@@ -145,12 +145,12 @@ pub(crate) fn epoch_guard(
 
 /// [`guard`] with the infinity test `wrap` builds around the finite lowering,
 /// which a `source_finite` operand skips.
-fn tested(
+fn tested<DB: sql_traits::traits::DatabaseLike>(
     construct: &str,
     source: &Expr,
     source_finite: bool,
     operand: Expr,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
     wrap: impl FnOnce(Expr, Expr) -> Expr,
     finite: impl FnOnce(Expr) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
@@ -181,13 +181,13 @@ fn tested(
 /// # Errors
 ///
 /// Passes on the refusals of `finite` and of [`try_bind_once`].
-pub(crate) fn strict_guard(
+pub(crate) fn strict_guard<DB: sql_traits::traits::DatabaseLike>(
     construct: &str,
     (source, operand): (&Expr, Expr),
     (other_source, other): (&Expr, Expr),
     answer: InfiniteAnswer,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     finite: impl FnOnce(Expr, Expr) -> Result<Expr, Error>,
 ) -> Result<Expr, Error> {
     let other_source = without_subqueries(other_source);

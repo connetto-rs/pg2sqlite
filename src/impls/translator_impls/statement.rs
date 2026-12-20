@@ -33,10 +33,7 @@
 
 use alloc::borrow::Cow;
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{DatabaseLike, ForeignKeyLike, TableLike, ViewLike},
-};
+use sql_traits::traits::{DatabaseLike, ForeignKeyLike, TableLike, ViewLike};
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, AlterTableType, AlterType, AlterTypeOperation, AlterView,
     AlterViewOperation, BeginTransactionKind, BinaryOperator, CascadeOption, ColumnDef,
@@ -71,7 +68,7 @@ use crate::{
             check_triggers,
             column::translate_column_def,
             condition_injection::inject_condition_into_dml_statement,
-            create_trigger::{TriggerRelation, trigger_relation},
+            create_trigger::{TriggerRelation, written_trigger_relation},
             hidden_referenced_rows::{self, declared},
             nulls_not_distinct::{companion_drops, table_companions},
             off_replica::{self, OffReplica, Write},
@@ -105,12 +102,12 @@ pub(crate) fn negate(expr: Expr) -> Expr {
     Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(Expr::Nested(Box::new(expr))) }
 }
 
-fn append_guarded_statements(
+fn append_guarded_statements<DB: sql_traits::traits::DatabaseLike>(
     output: &mut Vec<Statement>,
     branch_statements: &[Statement],
     guard: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(), Error> {
     for stmt in branch_statements {
@@ -128,17 +125,22 @@ fn append_guarded_statements(
 /// replica lacks, or since the acting role never fires it. A replacing
 /// trigger left out still drops the trigger it replaces, which may have been
 /// kept.
-fn append_translated_create_trigger_statements(
+fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
     create_trigger: &sqlparser::ast::CreateTrigger,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(), Error> {
     use crate::traits::translator::TranslatorWithContext;
 
     let written = || crate::impls::derived_writes::written_trigger_function(create_trigger, schema);
-    let left_to_server = definer_hidden_read(create_trigger, written, schema, options)?;
+    let left_to_server = definer_hidden_read(
+        crate::impls::batch_cache::HeldTrigger::Written(create_trigger),
+        written,
+        schema,
+        options,
+    )?;
     let left_out = left_to_server.is_some() || is_unfired(create_trigger, schema, options)?;
     if let Some(reason) = left_to_server {
         emit(trigger_left_to_server(create_trigger, reason));
@@ -333,10 +335,10 @@ fn reject_unsupported_statement(statement: &Statement, reason: &str) -> Error {
 /// triggers writing through it. A view the replica holds as a table emits
 /// that table, replacing the one a replaced view held, and a view it leaves
 /// off emits nothing.
-fn translate_view_definition(
+fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
     create_view: &CreateView,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let declared = super::create_view::declared_view(schema, create_view)?;
@@ -470,16 +472,20 @@ fn drop_label(object_type: ObjectType) -> &'static str {
     }
 }
 
-fn translate_create_table(
+fn translate_create_table<DB: sql_traits::traits::DatabaseLike>(
     create_table: &sqlparser::ast::CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    if let Some(unstored) = create_table.columns.iter().find_map(|column| {
-        crate::impls::translator_impls::vector::UnstoredVector::declared(&column.data_type, schema)
-    }) {
-        return Err(unstored.refusal());
+    for column in &create_table.columns {
+        let data_type = crate::impls::type_kind::written_type(&column.data_type, schema);
+        if let Some(unstored) = crate::impls::translator_impls::vector::UnstoredVector::declared(
+            data_type.as_ref(),
+            schema,
+        ) {
+            return Err(unstored.refusal());
+        }
     }
     if let Some(role_filtered) =
         translate_create_table_for_role(create_table, schema, options, emit)?
@@ -512,10 +518,10 @@ fn translate_create_table(
     build_create_table_statements(create_table, schema, options, None, emit)
 }
 
-fn translate_create_table_for_role(
+fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
     create_table: &sqlparser::ast::CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Vec<Statement>>, Error> {
     let Some(role) = crate::impls::session_variable::acting_role(schema, options)? else {
@@ -555,10 +561,10 @@ fn translate_create_table_for_role(
     Ok(Some(statements))
 }
 
-fn build_create_table_statements(
+fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     create_table: &sqlparser::ast::CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     rls_statements: Option<Vec<Statement>>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -616,11 +622,11 @@ fn build_create_table_statements(
 /// trigger, and SQLite fires `TEMP` triggers on a table outside `temp` in
 /// the order they were created, so the triggers filling the row would run
 /// after the one judging it.
-fn refuse_overlaid_stored_judgement(
+fn refuse_overlaid_stored_judgement<DB: sql_traits::traits::DatabaseLike>(
     create_table: &sqlparser::ast::CreateTable,
     enforced: &check_triggers::TriggerConstraints,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(constraint) = enforced.judged_stored() else { return Ok(()) };
     match resolve_declared_table(schema, create_table)? {
@@ -640,11 +646,11 @@ fn refuse_overlaid_stored_judgement(
 /// Moves `statements`, a table's translation, onto the storage table of the
 /// table's overlay and adds the overlay right after it, when the table keeps
 /// one.
-fn overlay_if_derived(
+fn overlay_if_derived<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
     create_table: &sqlparser::ast::CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(), Error> {
     let Some(table) = resolve_declared_table(schema, create_table)? else { return Ok(()) };
@@ -663,11 +669,11 @@ fn overlay_if_derived(
 /// `table`, a plain table, every write as read-only when it allows none. A
 /// definer body passes them, its writes held to its owner's privileges, and so
 /// do a foreign key action and a `TRUNCATE`.
-fn append_deny_triggers(
+fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
-    table: &sqlparser::ast::CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     grants: &RoleTable,
 ) -> Result<(), Error> {
     let Some(Statement::CreateTable(create_table)) = statements.first() else {
@@ -728,8 +734,8 @@ fn append_deny_triggers(
 /// or view whose SQLite-unqualified name collides with a reserved deny-trigger
 /// name. The declared-name catalog comes from `populate_prewalk_catalogs`,
 /// since the translation schema omits index and trigger definitions.
-fn reject_reserved_name_collision(
-    options: &crate::options::TranslationContext<'_>,
+fn reject_reserved_name_collision<DB: sql_traits::traits::DatabaseLike>(
+    options: &crate::options::TranslationContext<'_, DB>,
     table_name: &str,
     trigger_name: &str,
 ) -> Result<(), Error> {
@@ -742,11 +748,11 @@ fn reject_reserved_name_collision(
     Ok(())
 }
 
-fn append_vec0_statements_if_needed(
+fn append_vec0_statements_if_needed<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
     create_table: &sqlparser::ast::CreateTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(), Error> {
     if has_vector_columns(create_table, schema) {
@@ -760,10 +766,10 @@ enum RoleTableAccess {
     Deny,
 }
 
-fn role_access_for_object_name(
+fn role_access_for_object_name<DB: sql_traits::traits::DatabaseLike>(
     table_name: &sqlparser::ast::ObjectName,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<RoleTableAccess, Error> {
     let Some(role) = crate::impls::session_variable::acting_role(schema, options)? else {
         return Ok(RoleTableAccess::Allow);
@@ -784,10 +790,10 @@ fn role_access_for_object_name(
 ///
 /// PostgreSQL accepts several operations in one statement while SQLite accepts
 /// one, so each operation becomes a statement of its own.
-fn translate_alter_table(
+fn translate_alter_table<DB: sql_traits::traits::DatabaseLike>(
     alter_table: &AlterTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     reject_untranslatable_alter_table_clauses(alter_table, schema)?;
@@ -866,9 +872,9 @@ fn translate_alter_table(
 /// the input rather than from a live database, so an absent table almost
 /// always means the CREATE TABLE was left out of the batch, and that is
 /// indistinguishable from a deliberate guard.
-fn reject_untranslatable_alter_table_clauses(
+fn reject_untranslatable_alter_table_clauses<DB: sql_traits::traits::DatabaseLike>(
     alter_table: &AlterTable,
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Result<(), Error> {
     let snowflake = match alter_table.table_type {
         Some(AlterTableType::Iceberg) => Some("ICEBERG, which is Snowflake"),
@@ -913,11 +919,11 @@ fn reject_untranslatable_alter_table_clauses(
 /// correctly contributes no `ALTER TABLE` of its own. Anything with no SQLite
 /// form is an error rather than a silent drop, because dropping it would change
 /// which rows the database accepts or returns.
-fn translate_alter_table_operation(
+fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
     operation: &AlterTableOperation,
     alter_table: &AlterTable,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<AlterTableOperation>, Error> {
     match operation {
@@ -1036,10 +1042,10 @@ fn reject_unsupported_added_column(column_def: &ColumnDef, table_name: &str) -> 
 ///
 /// Returns [`Error::Postgres`] with PostgreSQL's SQLSTATE and message for
 /// such a `TRUNCATE`, and the errors [`truncation`] returns.
-fn translate_truncate(
+fn translate_truncate<DB: sql_traits::traits::DatabaseLike>(
     truncate: &Truncate,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     truncation(truncate, schema, options, emit, false)?.map_err(|refusal| refusal.error())
@@ -1069,13 +1075,13 @@ fn translate_truncate(
 ///
 /// Refuses the options SQLite cannot honour, and returns the errors resolving
 /// the targets and translating the `DELETE`s return.
-pub(crate) fn truncation<'s>(
+pub(crate) fn truncation<'s, DB: sql_traits::traits::DatabaseLike>(
     truncate: &Truncate,
-    schema: &'s ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
     in_trigger_body: bool,
-) -> Result<Result<Vec<Statement>, TruncateRefusal<'s>>, Error> {
+) -> Result<Result<Vec<Statement>, TruncateRefusal<'s, DB>>, Error> {
     reject_untranslatable_truncate_options(truncate)?;
     let mut targets = Vec::with_capacity(truncate.table_names.len());
     for target in &truncate.table_names {
@@ -1158,23 +1164,23 @@ pub(crate) fn truncation<'s>(
 }
 
 /// A `TRUNCATE` target and the table it names.
-struct TruncateTarget<'t, 's> {
+struct TruncateTarget<'t, 's, DB: sql_traits::traits::DatabaseLike> {
     target: &'t TruncateTableTarget,
     /// `None` when the schema has no such table.
-    table: Option<&'s <ParserDB as DatabaseLike>::Table>,
+    table: Option<&'s <DB as DatabaseLike>::Table>,
     /// Whether the table is left off the replica, the write leaving with it.
     leaves: bool,
 }
 
 /// What PostgreSQL refuses a `TRUNCATE` for before emptying anything.
-pub(crate) enum TruncateRefusal<'s> {
+pub(crate) enum TruncateRefusal<'s, DB: sql_traits::traits::DatabaseLike> {
     /// The acting role holds no `TRUNCATE` on the table.
-    Denied(&'s <ParserDB as DatabaseLike>::Table),
+    Denied(&'s <DB as DatabaseLike>::Table),
     /// Another table's foreign key references a target.
     Referenced,
 }
 
-impl TruncateRefusal<'_> {
+impl<DB: sql_traits::traits::DatabaseLike> TruncateRefusal<'_, DB> {
     /// PostgreSQL's message for a referenced target.
     const REFERENCED: &'static str =
         "cannot truncate a table referenced in a foreign key constraint";
@@ -1220,11 +1226,11 @@ impl TruncateRefusal<'_> {
 /// # Errors
 ///
 /// Propagates a lookup failure.
-fn truncate_refusal<'s>(
-    targets: &[TruncateTarget<'_, 's>],
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
-) -> Result<Option<TruncateRefusal<'s>>, Error> {
+fn truncate_refusal<'s, DB: sql_traits::traits::DatabaseLike>(
+    targets: &[TruncateTarget<'_, 's, DB>],
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<TruncateRefusal<'s, DB>>, Error> {
     if options.running_as().is_none() {
         for target in targets.iter().filter(|target| !target.leaves) {
             if let Some(table) = target.table
@@ -1240,7 +1246,7 @@ fn truncate_refusal<'s>(
             continue;
         }
         for table in &tables {
-            if references(referencing, table, schema)? {
+            if references(referencing, *table, schema)? {
                 return Ok(Some(TruncateRefusal::Referenced));
             }
         }
@@ -1256,10 +1262,10 @@ fn truncate_refusal<'s>(
 /// # Errors
 ///
 /// Propagates a lookup failure.
-fn emptying_order<'t, 's>(
-    targets: Vec<TruncateTarget<'t, 's>>,
-    schema: &ParserDB,
-) -> Result<Vec<TruncateTarget<'t, 's>>, Error> {
+fn emptying_order<'t, 's, DB: sql_traits::traits::DatabaseLike>(
+    targets: Vec<TruncateTarget<'t, 's, DB>>,
+    schema: &DB,
+) -> Result<Vec<TruncateTarget<'t, 's, DB>>, Error> {
     let mut targets: Vec<_> = targets.into_iter().filter(|target| !target.leaves).collect();
     let mut ordered = Vec::with_capacity(targets.len());
     while !targets.is_empty() {
@@ -1292,10 +1298,10 @@ fn emptying_order<'t, 's>(
 ///
 /// Propagates a lookup failure, and refuses an acting role the schema does not
 /// declare.
-fn sees_truncation(
-    table: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+fn sees_truncation<DB: sql_traits::traits::DatabaseLike>(
+    table: &<DB as DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     Ok(has_backing_table(table, schema, options)?
         || !RoleTable::acting(table, schema, options)?.writes_everything()
@@ -1307,10 +1313,10 @@ fn sees_truncation(
 /// # Errors
 ///
 /// Propagates a lookup failure.
-fn references(
-    referencing: &<ParserDB as DatabaseLike>::Table,
-    referenced: &<ParserDB as DatabaseLike>::Table,
-    schema: &ParserDB,
+fn references<DB: sql_traits::traits::DatabaseLike>(
+    referencing: &<DB as DatabaseLike>::Table,
+    referenced: &<DB as DatabaseLike>::Table,
+    schema: &DB,
 ) -> Result<bool, Error> {
     for key in referencing.foreign_keys(schema)? {
         if core::ptr::eq(key.referenced_table(schema)?, referenced) {
@@ -1425,11 +1431,11 @@ fn reject_prepared_statement(keyword: &str, name: Option<&str>) -> Error {
 /// `EXPLAIN ANALYZE` is refused: PostgreSQL executes the statement and reports
 /// real timings, whereas `EXPLAIN QUERY PLAN` never executes anything, so an
 /// `EXPLAIN ANALYZE INSERT ...` would quietly stop writing.
-fn translate_explain(
+fn translate_explain<DB: sql_traits::traits::DatabaseLike>(
     analyze: bool,
     statement: &Statement,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     if analyze {
@@ -1947,9 +1953,9 @@ fn translate_set(
 /// The trigger names come from `populate_prewalk_catalogs`, since
 /// `schema_statement_is_ignored` excludes `CREATE TRIGGER` from the translation
 /// schema.
-fn translate_create_function(
+fn translate_create_function<DB: sql_traits::traits::DatabaseLike>(
     create_function: &CreateFunction,
-    options: &crate::options::TranslationContext<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Vec<Statement> {
     if options.has_trigger_function_name(&last_ident_value_or_display(&create_function.name)) {
@@ -1986,10 +1992,10 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
     type SQLiteEntry = Vec<Statement>;
 
     #[allow(clippy::too_many_lines)]
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         crate::impls::stack_headroom::ensure();
@@ -2015,7 +2021,7 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
             }
 
             Self::CreateTrigger(create_trigger) => {
-                match trigger_relation(create_trigger, schema) {
+                match written_trigger_relation(create_trigger, schema) {
                     Ok(TriggerRelation::View(view)) => {
                         match ViewForm::of(view, schema, options)? {
                             ViewForm::Off => return Ok(Vec::new()),

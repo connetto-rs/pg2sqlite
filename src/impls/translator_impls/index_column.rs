@@ -9,10 +9,10 @@ use crate::no_std::prelude::*;
 impl crate::traits::translator::TranslatorWithContext for IndexColumn {
     type SQLiteEntry = IndexColumn;
 
-    fn translate_with_warnings(
+    fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &sql_traits::structs::ParserDB,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         if let Some(operator_class) = &self.operator_class {

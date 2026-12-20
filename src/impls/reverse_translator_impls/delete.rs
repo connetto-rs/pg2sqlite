@@ -1,7 +1,6 @@
 //! Implementation of the [`ReverseTranslator`] trait for the
 //! `Delete` type.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::Delete;
 
 use super::helpers::{Reverse, reverse_translate_table_with_joins};
@@ -14,13 +13,12 @@ use crate::{
 };
 
 impl ReverseTranslator for Delete {
-    type Schema = ParserDB;
     type PostgresEntry = Delete;
 
-    fn reverse_translate(
+    fn reverse_translate<DB: sql_traits::traits::DatabaseLike>(
         &self,
-        schema: &Self::Schema,
-        options: &crate::options::TranslationContext<'_>,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Self::PostgresEntry, Error> {
         // PostgreSQL DELETE has no ORDER BY or LIMIT clause. Refuse them so
         // the emitted SQL does not fail at the server with a syntax error.
@@ -39,7 +37,7 @@ impl ReverseTranslator for Delete {
         )?;
         let scoped = options.with_scope(&scope);
         let (selection, from, returning, order_by, limit) =
-            translate_delete_core::<Reverse>(self, schema, &scoped, &mut |_| {})?;
+            translate_delete_core::<Reverse, DB>(self, schema, &scoped, &mut |_| {})?;
 
         // Reverse translate USING clause if present
         let using = self

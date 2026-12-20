@@ -11,16 +11,11 @@
 
 use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
-use sql_traits::{
-    structs::ParserDB,
-    traits::{
-        CheckConstraintLike, ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, IndexLike,
-        TableLike, UniqueIndexLike, ViewLike,
-    },
+use sql_traits::traits::{
+    CheckConstraintLike, ColumnLike, ForeignKeyLike, FunctionLike, IndexLike, TableLike,
+    UniqueIndexLike, ViewLike,
 };
-use sqlparser::ast::{
-    CreateFunction, CreateTable, CreateTrigger, Expr, ReferentialAction, Statement,
-};
+use sqlparser::ast::{CreateTrigger, Expr, ReferentialAction, Statement};
 
 use super::{
     Event, action_writes_rows,
@@ -83,20 +78,20 @@ type Triggers<'a> = [&'a CreateTrigger];
 
 /// A trigger on a table the replica holds, with its function and what the
 /// function does.
-struct ReadTrigger<'a> {
+struct ReadTrigger<'a, DB: sql_traits::traits::DatabaseLike> {
     trigger: &'a CreateTrigger,
-    run: Option<(&'a CreateFunction, Rc<Chain>)>,
+    run: Option<(&'a DB::Function, Rc<Chain>)>,
     /// Whether the replica leaves the trigger to the server, since a
     /// definer body it runs reads rows the acting role may not.
     left_out: bool,
 }
 
 /// Reads each trigger of `triggers` on a table the replica holds.
-fn read_triggers<'a>(
-    schema: &'a ParserDB,
+fn read_triggers<'a, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'a DB,
     triggers: &'a Triggers<'a>,
-    options: &TranslationContext<'_>,
-) -> Result<Vec<ReadTrigger<'a>>, Error> {
+    options: &TranslationContext<'_, DB>,
+) -> Result<Vec<ReadTrigger<'a, DB>>, Error> {
     let mut read = Vec::new();
     for trigger in triggers {
         if OffReplica::of(&trigger.table_name, schema, options)?.is_some()
@@ -108,7 +103,13 @@ fn read_triggers<'a>(
         read.push(ReadTrigger {
             trigger,
             run: trigger_chain(function, schema, options)?,
-            left_out: definer_hidden_read(trigger, || Ok(function), schema, options)?.is_some(),
+            left_out: definer_hidden_read(
+                crate::impls::batch_cache::HeldTrigger::Written(trigger),
+                || Ok(function),
+                schema,
+                options,
+            )?
+            .is_some(),
         });
     }
     Ok(read)
@@ -124,10 +125,10 @@ fn read_triggers<'a>(
 ///
 /// Fails when a trigger's function, a helper's body or a constraint cannot
 /// be read, and as [`OffReplica::of`] does.
-pub(crate) fn reads_left_to_server(
-    schema: &ParserDB,
+pub(crate) fn reads_left_to_server<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     statements: &[Statement],
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<TranslationWarning>, Error> {
     if !leaves_key_actions(options) && options.get_acting_role().is_none() {
         return Ok(Vec::new());
@@ -136,17 +137,19 @@ pub(crate) fn reads_left_to_server(
 }
 
 /// Whether the replica leaves foreign key actions writing rows to the server.
-fn leaves_key_actions(options: &TranslationContext<'_>) -> bool {
+fn leaves_key_actions<DB: sql_traits::traits::DatabaseLike>(
+    options: &TranslationContext<'_, DB>,
+) -> bool {
     options.get_server_derived_write_function().is_some() || options.is_foreign_keys_omitted()
 }
 
 /// Every pair of a kept construct and a writer left to the server that
 /// changes what it reads, the foreign keys in the order `schema` holds them,
 /// then the triggers.
-fn stale_reads(
-    schema: &ParserDB,
+fn stale_reads<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
     triggers: &Triggers<'_>,
-    options: &TranslationContext<'_>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<TranslationWarning>, Error> {
     let triggers = read_triggers(schema, triggers, options)?;
     let omitted = omitted_writes(schema, &triggers, options)?;
@@ -201,10 +204,10 @@ fn add(omitted: &mut Vec<Omitted>, writer: &Writer, relation: String, changes: C
 /// server whole, every row of each table it writes. A table left off the
 /// replica takes its keys with it, and a key whose actions the replica runs
 /// as triggers leaves no write.
-fn omitted_writes(
-    schema: &ParserDB,
-    triggers: &[ReadTrigger<'_>],
-    options: &TranslationContext<'_>,
+fn omitted_writes<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    triggers: &[ReadTrigger<'_, DB>],
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Omitted>, Error> {
     let mut omitted = Vec::new();
     for table in schema.tables() {
@@ -268,10 +271,10 @@ fn omitted_writes(
 
 /// The constructs the replica keeps on the tables it holds, and what each
 /// reads.
-fn readers(
-    schema: &ParserDB,
-    triggers: Vec<ReadTrigger<'_>>,
-    options: &TranslationContext<'_>,
+fn readers<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    triggers: Vec<ReadTrigger<'_, DB>>,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Reader>, Error> {
     let mut readers = Vec::new();
     for table in schema.tables() {
@@ -308,12 +311,12 @@ fn readers(
 /// through `through`. `OLD`, and the columns of `NEW` an update leaves
 /// alone, hold the row as the relation stores it, and `NEW` of an insert
 /// holds none of it. A view's row holds whole rows of the tables beneath it.
-fn stored_reads(
+fn stored_reads<DB: sql_traits::traits::DatabaseLike>(
     record: &str,
     events: &[Event],
     (old, new): (Columns, Columns),
     through: &[String],
-    schema: &ParserDB,
+    schema: &DB,
 ) -> Vec<Read> {
     let mut stored = Columns::none();
     if events.iter().any(|event| matches!(event, Event::Update | Event::Delete)) {
@@ -352,10 +355,10 @@ fn stored_reads(
 
 /// Adds the policies, checks, unique keys and indexes and foreign keys the
 /// replica keeps on `table` to `readers`.
-fn table_readers(
-    table: &CreateTable,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+fn table_readers<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     readers: &mut Vec<Reader>,
 ) -> Result<(), Error> {
     let own = table.stored_table_name();
@@ -464,11 +467,11 @@ fn table_readers(
 /// What `expression` reads, itself and through the functions it calls,
 /// reading the columns of `own`, folded, from the row the table stores where
 /// it judges one.
-fn expression_reads(
+fn expression_reads<DB: sql_traits::traits::DatabaseLike>(
     expression: &Expr,
     own: Option<&str>,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Read>, Error> {
     let direct = match own {
         Some(own) => row_columns_read(expression, own, schema)?,

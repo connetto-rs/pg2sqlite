@@ -8,7 +8,6 @@
 //! `jsonb`'s btree operator class does. A `jsonb` column declares the
 //! collation, so SQLite applies it to everything that compares the column.
 
-use sql_traits::structs::ParserDB;
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Ident, ObjectName, Value, ValueWithSpan};
 
 #[cfg(not(feature = "std"))]
@@ -111,10 +110,10 @@ pub(crate) fn canonical_text(text: &str) -> Result<String, Error> {
 ///
 /// A literal and `NULL` are left for the column's own conversion, which reads
 /// them during translation, and so is `DEFAULT`.
-pub(crate) fn assignment_cast(
+pub(crate) fn assignment_cast<DB: sql_traits::traits::DatabaseLike>(
     value: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Option<Expr> {
     let as_written = match value {
         Expr::Value(ValueWithSpan { value, .. }) => !matches!(value, Value::Placeholder(_)),
@@ -131,10 +130,10 @@ pub(crate) fn assignment_cast(
 }
 
 /// Whether `expr` settles on the `jsonb` type.
-pub(crate) fn is_jsonb_typed(
+pub(crate) fn is_jsonb_typed<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> bool {
     type_name(expr, schema, options)
         .ok()
@@ -175,11 +174,11 @@ fn is_collated(expr: &Expr, collation: &str) -> bool {
 /// # Errors
 ///
 /// Refuses a `jsonb` value when no function and collation are named.
-pub(crate) fn finish(
+pub(crate) fn finish<DB: sql_traits::traits::DatabaseLike>(
     source: &Expr,
     translated: Expr,
-    schema: &ParserDB,
-    options: &TranslationContext<'_>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     // A `jsonb` merge is refused and `jsonb || text` answers text, so a
     // concatenation chain is never read for its type here.
@@ -233,9 +232,12 @@ pub(crate) fn finish(
 
 /// Whether a cast to `data_type` answers text, which compares bytewise in
 /// PostgreSQL.
-fn is_text_type(data_type: &DataType, schema: &ParserDB) -> bool {
+fn is_text_type<DB: sql_traits::traits::DatabaseLike>(data_type: &DataType, schema: &DB) -> bool {
     matches!(
-        crate::impls::type_kind::TypeKind::of(data_type, schema),
+        crate::impls::type_kind::TypeKind::of(
+            crate::impls::type_kind::written_type(data_type, schema).as_ref(),
+            schema
+        ),
         crate::impls::type_kind::TypeKind::Text
             | crate::impls::type_kind::TypeKind::VarChar { .. }
             | crate::impls::type_kind::TypeKind::Char { .. }
