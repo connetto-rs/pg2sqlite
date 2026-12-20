@@ -372,48 +372,6 @@ fn a_server_trigger_s_when_narrows_the_updates_left_to_it() {
         .expect("children_move fills previous_kind before PostgreSQL checks the moved child");
 }
 
-diesel::table! {
-    sqlite_schema (name) {
-        #[sql_name = "type"]
-        kind -> Text,
-        name -> Text,
-    }
-}
-
-/// The names of the triggers the replica of `schema` holds.
-fn triggers(schema: &str) -> Vec<String> {
-    let mut connection =
-        helpers::apply_with_options(schema, &options()).expect("apply the replica");
-    sqlite_schema::table
-        .filter(sqlite_schema::kind.eq("trigger"))
-        .select(sqlite_schema::name)
-        .load(&mut connection)
-        .expect("list the triggers")
-}
-
-#[test]
-fn dropping_a_checked_column_takes_the_triggers_enforcing_its_constraints() {
-    let enforcing = [
-        "children_children_parent_kind_check_update",
-        "children_children_parent_kind_not_null_update",
-        "children_children_moved_insert",
-        "children_children_moved_update",
-    ];
-    let kept = "children_children_open_update";
-    let created = triggers(SCHEMA);
-    assert!(
-        enforcing.iter().chain([&kept]).all(|name| created.iter().any(|held| held == name)),
-        "{created:?}"
-    );
-    let dropped = triggers(&format!(
-        "{SCHEMA}
-ALTER TABLE children DROP COLUMN previous_kind;
-ALTER TABLE children DROP COLUMN parent_kind;"
-    ));
-    assert!(dropped.iter().any(|name| name == kept), "{dropped:?}");
-    assert!(dropped.iter().all(|name| !enforcing.contains(&name.as_str())), "{dropped:?}");
-}
-
 /// The `children` schema with `children_copy` firing on `UPDATE OF parent_id`
 /// too, which the replica cannot tell apart from any other update.
 const COPIED_ON_MOVE: &str = concat!(

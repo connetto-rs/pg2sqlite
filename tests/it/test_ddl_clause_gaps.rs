@@ -1,5 +1,6 @@
-//! Focused tests for DDL clause gap fixes: ALTER TABLE RENAME, GENERATED AS
-//! IDENTITY, CREATE UNLOGGED TABLE, and LIKE/INHERITS/PARTITION OF rejects.
+//! Focused tests for DDL clause gap fixes to `GENERATED AS IDENTITY`,
+//! `CREATE UNLOGGED TABLE` and the refusals of `LIKE`, `INHERITS` and
+//! `PARTITION OF`.
 //!
 //! These tests assert observable contracts (exact emitted SQL or error message
 //! content) rather than implementation internals.
@@ -80,36 +81,6 @@ fn temporary_definition_columns_keep_generated_values_and_checks() {
     .map(|row| (row.get::<i64>(0), row.get::<i64>(1), row.get::<i64>(2)))
     .collect::<Vec<_>>();
     assert_eq!(rows, [(23, 2, 25)]);
-}
-
-// ---------------------------------------------------------------------------
-// ALTER TABLE RENAME TO
-// ---------------------------------------------------------------------------
-
-/// Before the fix this panicked inside sql-traits schema construction, which is
-/// a public-API defect. After the fix it must return Ok and the emitted SQL
-/// must be valid SQLite.
-#[test]
-fn rename_no_longer_panics() {
-    let setup = "CREATE TABLE t (id INT PRIMARY KEY);";
-    let rename = "ALTER TABLE t RENAME TO t2;";
-    let full = format!("{setup}\n{rename}");
-
-    // Must not panic.
-    let result = std::panic::catch_unwind(|| translate(&full));
-    let stmts = result.expect("translate must not panic").expect("translate must succeed");
-
-    // The last statement must be the rename, and it must run without error.
-    let rename_stmt = stmts.last().expect("at least one statement emitted");
-    assert!(
-        rename_stmt.to_uppercase().contains("RENAME"),
-        "expected RENAME in emitted statement, got: {rename_stmt}"
-    );
-
-    // Build a fresh db with the original table, then apply the rename.
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    conn.batch_execute("CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL) STRICT;").unwrap();
-    conn.batch_execute(rename_stmt).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -387,63 +358,16 @@ fn temporary_and_if_not_exists_still_pass() {
 // ALTER TABLE existence check (R104)
 // ---------------------------------------------------------------------------
 
-/// Before the fix the unguarded rename of an undeclared table emitted SQL
-/// that SQLite refuses with `no such table`. It must be refused at
-/// translation time like the other two operations.
+/// A column added to a table the batch never declares is refused, naming
+/// the table.
 #[test]
-fn unguarded_rename_of_undeclared_table_is_refused() {
+fn a_column_added_to_an_undeclared_table_is_refused() {
     let error = translate(
-        "CREATE TABLE t (id INT PRIMARY KEY);\nALTER TABLE absent_table RENAME TO other;",
+        "CREATE TABLE t (id INT PRIMARY KEY);\nALTER TABLE absent_table ADD COLUMN s TEXT;",
     )
-    .expect_err("a rename of an undeclared table must not translate")
+    .expect_err("an added column of an undeclared table must not translate")
     .to_string();
     assert!(error.contains("absent_table"), "the refusal must name the table: {error}");
-}
-
-/// With or without `IF EXISTS`, the refusal is one message, not two dialects
-/// of it.
-#[test]
-fn guarded_and_unguarded_rename_refusals_share_a_message() {
-    let unguarded = translate(
-        "CREATE TABLE t (id INT PRIMARY KEY);\nALTER TABLE absent_table RENAME TO other;",
-    )
-    .expect_err("unguarded rename of an undeclared table")
-    .to_string();
-    let guarded = translate(
-        "CREATE TABLE t (id INT PRIMARY KEY);\nALTER TABLE IF EXISTS absent_table RENAME TO other;",
-    )
-    .expect_err("guarded rename of an undeclared table")
-    .to_string();
-    assert_eq!(unguarded, guarded);
-}
-
-/// All three SQLite-supported operations agree on refusing an undeclared
-/// table. `ADD COLUMN` and `DROP COLUMN` already refuse from the schema
-/// build, so this pins the agreement and that every refusal names the table.
-#[test]
-fn all_alter_operations_refuse_an_undeclared_table() {
-    for operation in ["ADD COLUMN s TEXT", "DROP COLUMN s", "RENAME TO other"] {
-        let error = translate(&format!(
-            "CREATE TABLE t (id INT PRIMARY KEY);\nALTER TABLE absent_table {operation};"
-        ))
-        .expect_err(operation)
-        .to_string();
-        assert!(
-            error.contains("absent_table"),
-            "the refusal for {operation} must name the table: {error}"
-        );
-    }
-}
-
-/// Guards the fix. The snapshot keeps a renamed table under its declared
-/// name, so a guarded rename of a table the batch declares must keep
-/// translating, with the guard cleared for SQLite.
-#[test]
-fn guarded_rename_of_declared_table_still_translates() {
-    let stmts =
-        translate("CREATE TABLE t (id INT PRIMARY KEY);\nALTER TABLE IF EXISTS t RENAME TO t2;")
-            .expect("a guarded rename of a declared table is valid in both databases");
-    sqlite_accepts(&stmts).expect("the emitted DDL must run");
 }
 
 /// `CHECK ... NO INHERIT` parses since the sqlparser pin moved to `183e083e`.
@@ -489,19 +413,13 @@ mod schema {
         }
     }
     diesel::table! {
-        members (id) {
-            id -> Integer,
-            name -> Text,
-        }
-    }
-    diesel::table! {
         archive (id) {
             id -> Integer,
             name -> Text,
         }
     }
 }
-use schema::{archive, documents, members};
+use schema::{archive, documents};
 
 fn assert_unrepresentable(sql: &str) {
     let Error::TranslationRefusal(refusal) = translate(sql).expect_err("translation refusal")
@@ -560,23 +478,13 @@ fn declared_columns_preserve_values_and_nulls() {
 
 #[test]
 fn ctas_infers_columns_and_preserves_rows() {
-    let translator = Pg2Sqlite::default().sql("CREATE TABLE members (id INT, name TEXT);").unwrap();
-    let schema = translator.build_schema().unwrap();
+    let statements = translate(
+        "CREATE TABLE members (id INT, name TEXT);
+         INSERT INTO members (id, name) VALUES (10, 'alpha'), (20, 'beta');
+         CREATE TABLE archive AS SELECT id, name FROM members;",
+    )
+    .unwrap();
     let mut connection = helpers::establish_connection();
-    for statement in translator.translate_to_sql(&opts()).unwrap().into_vec() {
-        diesel::sql_query(statement).execute(&mut connection).unwrap();
-    }
-    let rows = [
-        (members::id.eq(10), members::name.eq("alpha")),
-        (members::id.eq(20), members::name.eq("beta")),
-    ];
-    diesel::insert_into(members::table).values(&rows).execute(&mut connection).unwrap();
-    let statements = Pg2Sqlite::default()
-        .sql("CREATE TABLE archive AS SELECT id, name FROM members;")
-        .unwrap()
-        .translate_to_sql_with_schema(&schema, &opts())
-        .unwrap()
-        .into_vec();
     for statement in statements {
         diesel::sql_query(statement).execute(&mut connection).unwrap();
     }

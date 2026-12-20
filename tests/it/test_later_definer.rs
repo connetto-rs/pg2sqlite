@@ -1,13 +1,12 @@
-//! A trigger function a migration makes `SECURITY DEFINER`.
+//! A trigger function a later statement makes `SECURITY DEFINER`.
 //!
-//! From then on PostgreSQL runs the body as the function's owner, and the
-//! invoker triggers its writes fire as that owner too, so the tables it
-//! writes take what the owner may write even though their grants never
-//! changed.
+//! PostgreSQL then runs the body as the function's owner, and the invoker
+//! triggers its writes fire as that owner too, so the tables it writes take
+//! what the owner may write while their grants stay as they were.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use sql_traits::structs::{Deployment, ParserDB};
+use sql_traits::structs::Deployment;
 
 diesel::table! {
     /// What `audit_entry()` records of each entry.
@@ -82,45 +81,28 @@ fn apply(connection: &mut SqliteConnection, statements: Vec<String>) {
     }
 }
 
-/// A replica of [`SCHEMA`], with the schema it holds.
-fn replica() -> (SqliteConnection, ParserDB) {
+/// A replica of `source`, translated as one batch.
+fn replica(source: &str) -> SqliteConnection {
     let script = Pg2Sqlite::default()
-        .sql(SCHEMA)
+        .sql(source)
         .expect("the schema parses")
         .translate_to_sql(&options())
         .expect("the schema translates");
     let mut connection = SqliteConnection::establish(":memory:").expect("open an in-memory SQLite");
     script.register_functions(&mut connection).expect("register the functions");
     apply(&mut connection, script.into_vec());
-    let schema = Pg2Sqlite::default()
-        .sql(SCHEMA)
-        .expect("the schema parses")
-        .build_schema()
-        .expect("the schema builds");
-    (connection, schema)
-}
-
-/// Applies `migration`, translated against `schema`.
-fn migrate(connection: &mut SqliteConnection, schema: &ParserDB, migration: &str) {
-    let statements = Pg2Sqlite::default()
-        .sql(migration)
-        .expect("the migration parses")
-        .translate_to_sql_with_schema(schema, &options())
-        .expect("the migration translates")
-        .into_vec();
-    apply(connection, statements);
+    connection
 }
 
 #[test]
 fn an_invoker_body_is_held_to_the_acting_roles_grants() {
-    let (mut connection, _) = replica();
+    let mut connection = replica(SCHEMA);
     connection.batch_execute("INSERT INTO entries VALUES (1)").expect_err("app cannot write audit");
 }
 
 #[test]
 fn a_body_made_definer_writes_as_its_owner() {
-    let (mut connection, schema) = replica();
-    migrate(&mut connection, &schema, MADE_DEFINER);
+    let mut connection = replica(&format!("{SCHEMA}\n{MADE_DEFINER}"));
     connection.batch_execute("INSERT INTO entries VALUES (1)").expect("auditor writes audit");
     let audited: Vec<(i32, Option<String>)> =
         audit::table.select((audit::entry, audit::actor)).load(&mut connection).expect("audit");

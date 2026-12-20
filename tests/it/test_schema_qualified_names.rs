@@ -490,30 +490,18 @@ fn three_part_index_target_is_rejected() {
 
 #[test]
 fn drop_schema_qualified_object_names_are_unqualified() {
-    let output = translated_sql(
-        "
-        DROP TABLE IF EXISTS public.users;
-        DROP VIEW IF EXISTS public.active_users;
-        DROP INDEX IF EXISTS public.idx_users_name;
-        ",
-    );
+    let output = translated_sql("DROP INDEX IF EXISTS public.idx_users_name;");
     assert!(
         !output.contains("public."),
         "DROP targets should be unqualified for SQLite, got: {output}"
     );
-    execute_as_sqlite(
-        "
-        DROP TABLE IF EXISTS public.users;
-        DROP VIEW IF EXISTS public.active_users;
-        DROP INDEX IF EXISTS public.idx_users_name;
-        ",
-    );
+    execute_as_sqlite("DROP INDEX IF EXISTS public.idx_users_name;");
 }
 
 #[test]
 fn drop_non_public_schema_qualified_object_names_error_when_schema_unresolved() {
     let err = Pg2Sqlite::default()
-        .sql("DROP TABLE IF EXISTS my_custom_app.users;")
+        .sql("DROP INDEX IF EXISTS my_custom_app.users_name;")
         .expect("sql should parse")
         .translate(&Pg2SqliteOptions::default())
         .expect_err("unresolved non-public DROP target should error");
@@ -531,11 +519,12 @@ fn drop_non_public_schema_qualified_object_names_are_unqualified_when_schema_res
         "
         CREATE SCHEMA IF NOT EXISTS my_custom_app;
         CREATE TABLE my_custom_app.users (id INT PRIMARY KEY, name TEXT);
-        DROP TABLE IF EXISTS my_custom_app.users;
+        CREATE INDEX users_name ON my_custom_app.users (name);
+        DROP INDEX IF EXISTS my_custom_app.users_name;
         ",
     );
     assert!(
-        output.contains("DROP TABLE IF EXISTS users"),
+        output.contains("DROP INDEX IF EXISTS users_name"),
         "expected DROP target to be unqualified when schema resolves, got: {output}"
     );
     assert!(
@@ -546,7 +535,8 @@ fn drop_non_public_schema_qualified_object_names_are_unqualified_when_schema_res
         "
         CREATE SCHEMA IF NOT EXISTS my_custom_app;
         CREATE TABLE my_custom_app.users (id INT PRIMARY KEY, name TEXT);
-        DROP TABLE IF EXISTS my_custom_app.users;
+        CREATE INDEX users_name ON my_custom_app.users (name);
+        DROP INDEX IF EXISTS my_custom_app.users_name;
         ",
     );
 }

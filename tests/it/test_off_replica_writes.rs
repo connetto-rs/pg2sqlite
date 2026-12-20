@@ -105,13 +105,7 @@ fn every_write_to_a_table_left_off_the_replica_leaves_with_it() {
              ALTER TABLE grantees ADD COLUMN note TEXT;
              CREATE INDEX grantees_kind ON grantees (kind);
              DROP INDEX grantees_kind;
-             ALTER TABLE grantees RENAME TO principals;
-             INSERT INTO principals VALUES (gen_random_uuid(), 'renamed', NULL);
-             INSERT INTO kinds VALUES (1, 'kept');
-             DROP TABLE principals, kinds;
-             CREATE TABLE kinds (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
-             GRANT ALL ON kinds TO app;
-             INSERT INTO kinds VALUES (2, 'recreated');",
+             INSERT INTO kinds VALUES (1, 'kept');",
         ),
         &options(),
     )
@@ -119,7 +113,7 @@ fn every_write_to_a_table_left_off_the_replica_leaves_with_it() {
 
     let labels: Vec<String> =
         kinds::table.select(kinds::label).load(&mut connection).expect("kinds is on the replica");
-    assert_eq!(labels, ["recreated"]);
+    assert_eq!(labels, ["kept"]);
 }
 
 #[test]
@@ -138,15 +132,8 @@ fn a_write_firing_a_trigger_on_a_table_left_off_the_replica_is_refused() {
     ));
     assert!(message.contains("grantees_noted"), "{message}");
 
-    // The trigger follows its table through a rename.
-    let message = refusal(&format!(
-        "{triggered} ALTER TABLE grantees RENAME TO principals;
-         INSERT INTO principals VALUES (gen_random_uuid(), 'everyone');"
-    ));
-    assert!(message.contains("grantees_noted"), "{message}");
-
-    // A trigger created after the write, dropped before it, or gone with its
-    // table never fires for it.
+    // A trigger created after the write or dropped before it never fires for
+    // it.
     helpers::apply_with_options(
         &script(&format!(
             "INSERT INTO grantees VALUES (gen_random_uuid(), 'before');
@@ -155,10 +142,7 @@ fn a_write_firing_a_trigger_on_a_table_left_off_the_replica_is_refused() {
              INSERT INTO grantees VALUES (gen_random_uuid(), 'after');
              UPDATE grantees SET kind = 'unwatched';
              CREATE TRIGGER grantees_noted AFTER INSERT ON grantees
-                 FOR EACH ROW EXECUTE FUNCTION note_grantee();
-             DROP TABLE grantees;
-             CREATE TABLE grantees (id UUID PRIMARY KEY, kind TEXT NOT NULL);
-             INSERT INTO grantees VALUES (gen_random_uuid(), 'recreated');"
+                 FOR EACH ROW EXECUTE FUNCTION note_grantee();"
         )),
         &options(),
     )

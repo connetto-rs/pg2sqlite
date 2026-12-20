@@ -22,6 +22,7 @@ pub(crate) mod object_name;
 pub(crate) mod placeholder;
 pub(crate) mod privileges;
 pub(crate) mod query_builder;
+pub(crate) mod refused_changes;
 pub(crate) mod relation_scope;
 pub(crate) mod replay;
 pub(crate) mod request_zone;

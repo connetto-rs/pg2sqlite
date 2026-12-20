@@ -4,7 +4,7 @@
 //! Covers:
 //! - Passthrough statements: VACUUM, COMMIT, ROLLBACK, START TRANSACTION,
 //!   SAVEPOINT, RELEASE
-//! - DROP TABLE/VIEW/INDEX -> strips CASCADE/RESTRICT
+//! - DROP INDEX passes through
 //! - DROP TRIGGER -> strips table name and option
 //! - Filtered/skipped statements: ALTER TABLE, CREATE FUNCTION, GRANT, etc.
 //! - DROP of unsupported object type -> empty
@@ -91,34 +91,6 @@ fn release_savepoint_passes_through() {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         conn.batch_execute(&output.replace('\n', ";\n")).unwrap();
     }
-}
-
-#[test]
-fn drop_table_strips_cascade() {
-    // Use IF EXISTS to avoid schema builder requiring the table to exist
-    let output = translate("DROP TABLE IF EXISTS t CASCADE;").unwrap();
-    assert!(output.contains("DROP TABLE"), "DROP TABLE should be present, got: {output}");
-    assert!(!output.contains("CASCADE"), "CASCADE should be stripped, got: {output}");
-    exec_stmts(&output);
-}
-
-#[test]
-fn drop_table_if_exists() {
-    let output = translate("DROP TABLE IF EXISTS t;").unwrap();
-    assert!(output.contains("DROP TABLE"), "DROP TABLE should be present, got: {output}");
-    assert!(output.contains("IF EXISTS"), "IF EXISTS should be preserved, got: {output}");
-    exec_stmts(&output);
-}
-
-#[test]
-fn drop_view_strips_restrict() {
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY);
-               CREATE VIEW v AS SELECT * FROM t;
-               DROP VIEW v RESTRICT;";
-    let output = translate(sql).unwrap();
-    assert!(output.contains("DROP VIEW"), "DROP VIEW should be present, got: {output}");
-    assert!(!output.contains("RESTRICT"), "RESTRICT should be stripped, got: {output}");
-    exec_stmts(&output);
 }
 
 #[test]

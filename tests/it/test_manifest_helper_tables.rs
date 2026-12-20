@@ -202,16 +202,6 @@ fn a_vector_index_is_a_helper() {
 }
 
 #[test]
-fn a_helper_follows_its_table_through_a_rename_and_a_drop() {
-    let options = Pg2SqliteOptions::default();
-    assert_eq!(
-        manifest(&format!("{STAMPED} ALTER TABLE effects RENAME TO moved;"), &options).helpers,
-        [helper("moved_pg2sqlite_reentries", Placement::Main, HelperKind::ReentryMarker)]
-    );
-    assert_eq!(manifest(&format!("{STAMPED} DROP TABLE effects;"), &options).helpers, []);
-}
-
-#[test]
 fn a_helper_lives_in_the_database_of_its_table() {
     let search_helpers = |placement| {
         [

@@ -85,37 +85,6 @@ fn external_schema_refuses_a_returning_from_column() {
 }
 
 #[test]
-fn loaded_ddl_updates_the_supplied_schema() {
-    let ddl = "CREATE TABLE t (id INT PRIMARY KEY);";
-    let schema = schema(ddl);
-    let statements = Pg2Sqlite::default()
-        .sql(
-            "ALTER TABLE t ADD COLUMN label TEXT;
-             UPDATE t SET label = 'ok' WHERE id = 1 RETURNING label AS value;",
-        )
-        .expect("batch should parse")
-        .translate_to_sql_with_schema(
-            &schema,
-            &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-        )
-        .expect("batch should translate")
-        .into_vec();
-
-    let mut connection = sqlite_with(ddl);
-    diesel::sql_query("INSERT INTO t (id) VALUES (1)")
-        .execute(&mut connection)
-        .expect("fixture row should insert");
-    // statements[0] is the dialect pragma; [1] is ALTER TABLE; [2] is the
-    // UPDATE.
-    diesel::sql_query(&statements[1]).execute(&mut connection).expect("alter table should execute");
-    let rows = diesel::sql_query(&statements[2])
-        .load::<TextValue>(&mut connection)
-        .expect("update should execute");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].value.as_deref(), Some("ok"));
-}
-
-#[test]
 fn complete_external_schema_refuses_an_absent_returning_target() {
     let schema = schema("CREATE TABLE s (id INT PRIMARY KEY);");
     let error = Pg2Sqlite::default()

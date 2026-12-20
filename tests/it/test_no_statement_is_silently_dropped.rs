@@ -21,7 +21,7 @@
 
 use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::{TranslationReport, TranslationWarning},
+    warnings::TranslationReport,
 };
 
 /// What the translator did with a statement.
@@ -133,9 +133,6 @@ const CASES: &[Case] = &[
     emitted("CREATE INDEX i ON t (a)"),
     emitted("CREATE VIRTUAL TABLE fts USING fts5(a)"),
     emitted("ALTER TABLE t ADD COLUMN b TEXT"),
-    emitted("ALTER TABLE t RENAME TO t2"),
-    emitted("DROP TABLE t"),
-    emitted("DROP VIEW IF EXISTS v"),
     emitted("DROP INDEX IF EXISTS i"),
     emitted("ANALYZE t"),
     emitted("EXPLAIN SELECT id FROM t"),
@@ -162,7 +159,6 @@ const CASES: &[Case] = &[
         "DROP POLICY p ON t",
     ),
     consumed(TABLE, SCHEMA),
-    consumed(SCHEMA, "ALTER SCHEMA s RENAME TO s2"),
     consumed(TABLE_AND_ROLE, "ALTER TABLE t OWNER TO r"),
     consumed(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); CREATE VIEW v AS SELECT id FROM t; \
@@ -199,7 +195,6 @@ const CASES: &[Case] = &[
         sql: "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'",
         outcome: Outcome::Rejected,
     },
-    consumed("CREATE TYPE mood AS ENUM ('sad', 'ok');", "ALTER TYPE mood RENAME TO feeling"),
     consumed("CREATE TYPE mood AS ENUM ('sad', 'ok');", "DROP TYPE mood"),
     // sql-traits records types, so altering one nothing declared refuses at
     // build, as PostgreSQL does.
@@ -222,7 +217,6 @@ const CASES: &[Case] = &[
     // trigger calls is genuinely lost, so it warns. The trigger case is in the
     // consumed block above.
     warned(FUNCTION),
-    Case { setup: FUNCTION, sql: "DROP FUNCTION f()", outcome: Outcome::Warned },
     // Since sql-traits 57555a10 resolves the function OWNER TO names, an
     // undeclared one refuses at build (pinned below), so the warn-drop needs
     // the function declared first.
@@ -350,6 +344,18 @@ const CASES: &[Case] = &[
     rejected("DROP OPERATOR FAMILY of USING btree"),
     rejected("CREATE TEXT SEARCH CONFIGURATION cfg (PARSER = default)"),
     rejected("ALTER TEXT SEARCH CONFIGURATION cfg OWNER TO r"),
+    // Rejected: drops and renames of a table, a view, a function, a type or a
+    // schema, which forward translation never makes.
+    rejected("ALTER TABLE t RENAME TO t2"),
+    rejected("DROP TABLE t"),
+    rejected("DROP VIEW IF EXISTS v"),
+    Case { setup: FUNCTION, sql: "DROP FUNCTION f()", outcome: Outcome::Rejected },
+    Case {
+        setup: "CREATE TYPE mood AS ENUM ('sad', 'ok');",
+        sql: "ALTER TYPE mood RENAME TO feeling",
+        outcome: Outcome::Rejected,
+    },
+    Case { setup: SCHEMA, sql: "ALTER SCHEMA s RENAME TO s2", outcome: Outcome::Rejected },
     // Rejected: rename spellings PostgreSQL does not have.
     rejected("RENAME TABLE t TO t2"),
     rejected("ALTER TABLE t RENAME AS t2"),
@@ -453,7 +459,6 @@ fn only_the_documented_statements_are_silent() {
             // Makes a qualified name resolvable. SQLite has no schema to
             // create, so the qualifier is stripped instead.
             "CREATE SCHEMA s;",
-            "ALTER SCHEMA s RENAME TO s2",
             // Read by row-level security, which exempts a table's owner and
             // reads a plain view's tables as the view's owner.
             "ALTER TABLE t OWNER TO r",
@@ -462,7 +467,6 @@ fn only_the_documented_statements_are_silent() {
             // type, built from its final labels.
             "CREATE TYPE mood AS ENUM ('sad', 'ok')",
             "ALTER TYPE mood ADD VALUE 'fine'",
-            "ALTER TYPE mood RENAME TO feeling",
             "DROP TYPE mood",
         ]
     );
@@ -546,60 +550,19 @@ fn a_trigger_function_is_silent_while_a_lone_one_warns() {
     );
 }
 
-/// A trigger function replaced under the name a rename gave it is still
-/// inlined into the trigger, so its replacement reports no loss.
+/// Replacing the function a trigger runs reaches the output inlined in that
+/// trigger, so neither body reports a loss.
 #[test]
-fn a_renamed_trigger_function_replaced_is_silent() {
+fn replacing_a_trigger_function_is_silent() {
     let report = report(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
          CREATE FUNCTION stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
          BEGIN UPDATE t SET a = 'stamped' WHERE id = NEW.id; RETURN NEW; END $$;
          CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION stamp();
-         ALTER FUNCTION stamp() RENAME TO restamp;
-         CREATE OR REPLACE FUNCTION restamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         CREATE OR REPLACE FUNCTION stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
          BEGIN UPDATE t SET a = 'restamped' WHERE id = NEW.id; RETURN NEW; END $$;",
     )
     .expect("translate");
-    let constructs: Vec<String> = report
-        .warnings
-        .iter()
-        .filter_map(|warning| {
-            match warning {
-                TranslationWarning::LossyDrop { construct, .. } => Some(construct.clone()),
-                _ => None,
-            }
-        })
-        .collect();
-    assert_eq!(constructs, ["ALTER FUNCTION"], "{:?}", report.warnings);
-    assert!(
-        report.script.iter().any(|statement| statement.to_string().contains("'restamped'")),
-        "the replacement body must appear inside the emitted trigger: {:?}",
-        report.script.iter().map(ToString::to_string).collect::<Vec<_>>()
-    );
-}
-
-/// A later migration replacing the function a trigger from an earlier one
-/// runs reaches the output inlined in that trigger, so it reports no loss.
-#[test]
-fn replacing_an_earlier_trigger_function_is_silent() {
-    let schema = Pg2Sqlite::default()
-        .sql(
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
-             CREATE FUNCTION stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-             BEGIN UPDATE t SET a = 'stamped' WHERE id = NEW.id; RETURN NEW; END $$;
-             CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION stamp();",
-        )
-        .expect("parse")
-        .build_schema()
-        .expect("schema");
-    let report = Pg2Sqlite::default()
-        .sql(
-            "CREATE OR REPLACE FUNCTION stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-             BEGIN UPDATE t SET a = 'restamped' WHERE id = NEW.id; RETURN NEW; END $$;",
-        )
-        .expect("parse")
-        .translate_with_report_and_schema(&schema, &Pg2SqliteOptions::default())
-        .expect("translate");
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     assert!(
         report.script.iter().any(|statement| statement.to_string().contains("'restamped'")),

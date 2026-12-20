@@ -1,21 +1,13 @@
-//! `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` must be translated, not
-//! dropped.
+//! `ALTER TABLE ... ADD COLUMN` is translated, and an operation with no SQLite
+//! form refuses the statement.
 //!
-//! SQLite has supported `ADD COLUMN` since 3.1.1 and `DROP COLUMN` since
-//! 3.35.0, both below the declared 3.47.0 floor. The translator used to discard
-//! every `ALTER TABLE` operation except the two RENAME forms, so a migration
-//! adding a column produced no output at all: no error, no warning, and a
-//! SQLite schema silently missing the column. For a crate whose entry point is
-//! `Pg2Sqlite::ups(migrations_dir)` that is the worst possible failure mode.
-//!
-//! An added column definition must route through the same column translator the
-//! `CREATE TABLE` path uses, so PostgreSQL type mapping and the
+//! SQLite has supported `ADD COLUMN` since 3.1.1, below the declared 3.47.0
+//! floor. An added column definition routes through the same column translator
+//! the `CREATE TABLE` path uses, so PostgreSQL type mapping and the
 //! parenthesisation SQLite requires of non-literal defaults both apply.
 //!
 //! A multi-operation `ALTER TABLE` becomes one SQLite statement per operation,
-//! since SQLite permits only one. It used to be discarded whole by an
-//! `operations.len() != 1` early return, so `ADD COLUMN a, ADD COLUMN b` lost
-//! both columns silently.
+//! since SQLite permits only one.
 
 use diesel::{QueryableByName, prelude::*, sql_types::Text};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
@@ -146,18 +138,6 @@ fn added_column_check_resolves_existing_table_columns() -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// `DROP COLUMN` is emitted and removes the column.
-#[test]
-fn dropped_column_leaves_the_schema() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn =
-        apply(&format!("{BASE} ALTER TABLE t ADD COLUMN s TEXT; ALTER TABLE t DROP COLUMN a;"))?;
-
-    let names: Vec<String> = table_info(&mut conn)?.into_iter().map(|c| c.name).collect();
-    assert_eq!(names, vec!["id".to_owned(), "s".to_owned()], "column a must be gone");
-
-    Ok(())
-}
-
 /// SQLite rejects `ADD COLUMN` with a PRIMARY KEY constraint unconditionally,
 /// so the translator must refuse rather than emit SQL that cannot execute.
 #[test]
@@ -200,22 +180,6 @@ fn multi_operation_alter_adds_every_column() -> Result<(), Box<dyn std::error::E
 
     let names: Vec<String> = table_info(&mut conn)?.into_iter().map(|c| c.name).collect();
     assert_eq!(names, ["id", "a", "s", "flag", "created"].map(String::from).to_vec());
-
-    Ok(())
-}
-
-/// Operations of different kinds in one statement all apply, in order.
-#[test]
-fn multi_operation_alter_mixes_add_and_drop() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = apply(
-        "
-        CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL);
-        ALTER TABLE t ADD COLUMN s TEXT, DROP COLUMN a;
-    ",
-    )?;
-
-    let names: Vec<String> = table_info(&mut conn)?.into_iter().map(|c| c.name).collect();
-    assert_eq!(names, ["id", "s"].map(String::from).to_vec(), "both operations must apply");
 
     Ok(())
 }
@@ -314,37 +278,6 @@ fn if_exists_and_only_are_dropped_and_the_column_still_arrives()
     Ok(())
 }
 
-/// The clauses attach to every operation, not only `ADD COLUMN`, and a rename
-/// is the spelling R86's own evidence used: `ALTER TABLE IF EXISTS t RENAME TO
-/// t2` answered `near "EXISTS": syntax error`. A rename takes a different path
-/// through the operation translator, so it needs its own case.
-///
-/// Proven by renaming and then reading through the new name, which fails if the
-/// rename did not happen as well as if the emitted DDL will not run.
-#[test]
-fn the_clauses_are_dropped_for_a_rename_too() -> Result<(), Box<dyn std::error::Error>> {
-    #[derive(QueryableByName, Debug)]
-    struct Renamed {
-        #[diesel(sql_type = Text)]
-        name: String,
-    }
-
-    for clause in ["IF EXISTS", "ONLY"] {
-        let mut conn = apply(&format!("{BASE} ALTER TABLE {clause} t RENAME TO t2;"))?;
-        // `sqlite_master` is the only way to observe that the table now answers
-        // to the new name, which no typed query over a renamed table can
-        // express.
-        let rows: Vec<Renamed> = diesel::sql_query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('t', 't2')",
-        )
-        .load(&mut conn)?;
-        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["t2"], "clause {clause} should have renamed t to t2");
-    }
-
-    Ok(())
-}
-
 /// The guard cannot simply be dropped when the table is absent, because
 /// PostgreSQL skips and SQLite would error, so the two disagree. Emitting
 /// nothing would reproduce PostgreSQL exactly but would silently discard the
@@ -426,11 +359,10 @@ fn alter_on_a_protected_table_lands_on_the_backing_table() -> Result<(), Box<dyn
     let translated = Pg2Sqlite::default()
         .sql(
             "CREATE ROLE authenticated;
-             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, gone TEXT);
+             CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
              ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
              CREATE POLICY p ON docs TO authenticated USING (true) WITH CHECK (true);
              ALTER TABLE docs ADD COLUMN extra TEXT;
-             ALTER TABLE docs DROP COLUMN gone;
              GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;",
         )?
         .translate(&options)?

@@ -28,9 +28,6 @@ CREATE TABLE labels (id INTEGER PRIMARY KEY, s TEXT);
 CREATE UNIQUE INDEX labels_lower_s ON labels (lower(s)) NULLS NOT DISTINCT;
 ";
 
-/// A later migration, applied once `labels` holds rows.
-const MIGRATION: &str = "DROP INDEX labels_lower_s;";
-
 mod schema {
     diesel::table! {
         pairs (id) {
@@ -74,11 +71,10 @@ enum Step {
     InsertChild { id: i32, a: Option<i32>, b: Option<i32> },
     InsertFlagged { id: i32, s: Option<&'static str>, live: bool },
     InsertLabel { id: i32, s: Option<&'static str> },
-    Migrate,
 }
 
 macro_rules! runner {
-    ($name:ident, $conn:ty, $migrate:path) => {
+    ($name:ident, $conn:ty) => {
         struct $name {
             connection: $conn,
         }
@@ -134,10 +130,6 @@ macro_rules! runner {
                                 .execute(connection),
                         )
                     }
-                    Step::Migrate => {
-                        $migrate(connection);
-                        Outcome::Accepted
-                    }
                 }
             }
 
@@ -156,28 +148,8 @@ macro_rules! runner {
     };
 }
 
-fn migrate_postgres(connection: &mut PgConnection) {
-    postgres_harness::apply(connection, MIGRATION)
-        .unwrap_or_else(|error| panic!("PostgreSQL refused the migration: {error}"));
-}
-
-/// Translates the migration against the schema it follows.
-fn migrate_sqlite(connection: &mut SqliteConnection) {
-    let schema = Pg2Sqlite::default().sql(SOURCE).unwrap().build_schema().unwrap();
-    let translated = Pg2Sqlite::default()
-        .sql(MIGRATION)
-        .unwrap()
-        .translate_with_schema(
-            &schema,
-            &helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default()),
-        )
-        .expect("translate the migration")
-        .into_vec();
-    execute_ddl(connection, &translated);
-}
-
-runner!(PgRunner, PgConnection, migrate_postgres);
-runner!(SqliteRunner, SqliteConnection, migrate_sqlite);
+runner!(PgRunner, PgConnection);
+runner!(SqliteRunner, SqliteConnection);
 
 fn scenario() -> Vec<(Step, Outcome)> {
     use Outcome::{Accepted, Refused};
@@ -208,10 +180,6 @@ fn scenario() -> Vec<(Step, Outcome)> {
         (Step::InsertLabel { id: 2, s: Some("a") }, Refused),
         (Step::InsertLabel { id: 3, s: None }, Accepted),
         (Step::InsertLabel { id: 4, s: None }, Refused),
-        // Dropping the index lifts the rule it enforced.
-        (Step::Migrate, Accepted),
-        (Step::InsertLabel { id: 5, s: None }, Accepted),
-        (Step::InsertLabel { id: 6, s: Some("a") }, Accepted),
     ]
 }
 

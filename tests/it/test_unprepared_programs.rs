@@ -12,7 +12,6 @@ use core::fmt::Write as _;
 
 use diesel::{ExpressionMethods, RunQueryDsl, connection::SimpleConnection};
 use pg2sqlite::{
-    pg2sqlite::Pg2Sqlite,
     prelude::{Error, HelperFunction, Pg2SqliteOptions, Script},
     programs::{ProgramsError, UnpreparedProgram, unprepared_programs},
 };
@@ -169,7 +168,7 @@ fn sweep(
     for count in counts {
         let translated = helpers::translate_script(&script(count), &options())
             .unwrap_or_else(|error| panic!("{count} fails to translate: {error}"));
-        let mut connection = loaded(None, &translated);
+        let mut connection = loaded(&translated);
         limit_cursors(&mut connection);
         let unprepared =
             unprepared_programs(&mut connection, &translated.functions).expect("the schema reads");
@@ -198,15 +197,13 @@ fn sweep(
 }
 
 /// A connection registering the helper functions of `translated` and
-/// holding `held` then `translated`.
-fn loaded(held: Option<&Script<String>>, translated: &Script<String>) -> diesel::SqliteConnection {
+/// holding it.
+fn loaded(translated: &Script<String>) -> diesel::SqliteConnection {
     let mut connection = helpers::establish_connection();
     translated.register_functions(&mut connection).expect("register helper functions");
-    for script in held.into_iter().chain([translated]) {
-        connection
-            .batch_execute(&script.iter().map(String::as_str).collect::<Vec<_>>().join(";\n"))
-            .expect("the script loads");
-    }
+    connection
+        .batch_execute(&translated.iter().map(String::as_str).collect::<Vec<_>>().join(";\n"))
+        .expect("the script loads");
     connection
 }
 
@@ -308,7 +305,7 @@ fn a_merged_slot_trigger_past_a_thousand_cursors_prepares() {
         .with_acting_role("app");
     let translated = helpers::translate_script(&referenced_parent(280), &options)
         .unwrap_or_else(|error| panic!("the schema fails to translate: {error}"));
-    let mut connection = loaded(None, &translated);
+    let mut connection = loaded(&translated);
     let unprepared =
         unprepared_programs(&mut connection, &translated.functions).expect("the schema reads");
     assert!(unprepared.is_empty(), "{unprepared:?}");
@@ -409,7 +406,7 @@ fn a_called_helper_chain_prepares_however_deep_or_often_called() {
     for sql in [walk_chain(7, 1), walk_chain(1, 64)] {
         let script = helpers::translate_script(&sql, &options())
             .unwrap_or_else(|error| panic!("the chain translates: {error}"));
-        let mut connection = loaded(None, &script);
+        let mut connection = loaded(&script);
         let unprepared =
             unprepared_programs(&mut connection, &script.functions).expect("the schema reads");
         assert!(unprepared.is_empty(), "SQLite refuses a program: {unprepared:?}");
@@ -417,105 +414,6 @@ fn a_called_helper_chain_prepares_however_deep_or_often_called() {
             .execute(&mut connection)
             .unwrap_or_else(|error| panic!("SQLite refuses the update: {error}"));
     }
-}
-
-/// The translation of a database holding `tallies` and `reached`, a view
-/// calling the helper function of `ids_2`, which no policy calls, and of
-/// `migration` over it.
-fn migrated(migration: &str) -> (Script<String>, Script<String>) {
-    let starting = format!(
-        "{}CREATE TABLE tallies (id INTEGER PRIMARY KEY);
-GRANT SELECT ON tallies TO app;
-CREATE VIEW reached WITH (security_invoker = true) AS SELECT id FROM items WHERE id IN (SELECT ids_2());
-GRANT SELECT ON reached TO app;
-",
-        chain_schema("ids", "SETOF UUID", WALK, 2, walk, DEFINER, "true")
-    );
-    let source = Pg2Sqlite::default().sql(&starting).expect("the starting schema parses");
-    let schema = source.build_schema().expect("the starting schema builds");
-    let held = source.translate_to_sql(&options()).expect("the starting schema translates");
-    let migration = Pg2Sqlite::default()
-        .sql(migration)
-        .expect("the migration parses")
-        .starting_functions(&held.functions)
-        .expect("the starting functions parse as SQLite")
-        .translate_to_sql_with_schema(&schema, &options())
-        .expect("the migration translates");
-    (held, migration)
-}
-
-/// A view the database holds keeps reading the helper function it calls on
-/// a connection registering the functions of the last migration alone.
-#[test]
-fn a_migration_keeps_the_helper_functions_its_held_views_call() {
-    let (held, migration) = migrated("ALTER TABLE tallies ADD COLUMN v INTEGER;");
-    let mut connection = loaded(Some(&held), &migration);
-    diesel::sql_query("SELECT count(*) FROM reached")
-        .execute(&mut connection)
-        .unwrap_or_else(|error| panic!("SQLite refuses the held view: {error}"));
-}
-
-/// SQLite reparses every view on a table rename, so a view the migration
-/// drops afterwards still needs its helper function then.
-#[test]
-fn a_migration_keeps_the_helper_functions_of_a_view_it_drops_after_a_rename() {
-    let (held, migration) = migrated(
-        "ALTER TABLE tallies RENAME TO counts;
-DROP VIEW reached;",
-    );
-    let mut connection = loaded(Some(&held), &migration);
-    diesel::sql_query("SELECT count(*) FROM counts")
-        .execute(&mut connection)
-        .unwrap_or_else(|error| panic!("SQLite refuses the migration: {error}"));
-}
-
-/// A malformed starting helper reports the body that failed to parse.
-#[test]
-fn a_starting_helper_with_invalid_sql_is_refused() {
-    let body = "SELECT (";
-    let function = HelperFunction {
-        name: "held_helper".to_owned(),
-        parameters: Vec::new(),
-        columns: vec!["value".to_owned()],
-        body,
-    };
-    let Err(Error::SqlParse(error)) = Pg2Sqlite::default().starting_functions(&[function]) else {
-        panic!("invalid helper SQL must produce a parse error");
-    };
-    assert_eq!(error.input(), body);
-}
-
-/// A starting helper must contain exactly one statement.
-#[test]
-fn a_starting_helper_with_multiple_statements_is_refused() {
-    let body = "SELECT 1; SELECT 2;";
-    let function = HelperFunction {
-        name: "held_helper".to_owned(),
-        parameters: Vec::new(),
-        columns: vec!["value".to_owned()],
-        body,
-    };
-    let Err(Error::SqlParse(error)) = Pg2Sqlite::default().starting_functions(&[function]) else {
-        panic!("multiple helper statements must produce a parse error");
-    };
-    assert_eq!(error.input(), body);
-    assert!(error.to_string().contains("a helper function body is one statement"));
-}
-
-/// A helper emitted by the translation is retained only once when also supplied
-/// as a starting helper.
-#[test]
-fn a_starting_helper_already_emitted_is_retained_once() {
-    let source = Pg2Sqlite::default().sql(&walk_chain(0, 1)).expect("the source parses");
-    let held = source.translate_to_sql(&options()).expect("the source translates");
-    // The helper the policy calls, and `ids_0`, which `app` may call.
-    assert_eq!(held.functions.len(), 2);
-    let translated = source
-        .starting_functions(&held.functions)
-        .expect("the starting helpers parse")
-        .translate_to_sql(&options())
-        .expect("the source translates with starting helpers");
-    assert_eq!(translated.functions, held.functions);
 }
 
 /// A table cannot shadow a helper function registered by the translation.

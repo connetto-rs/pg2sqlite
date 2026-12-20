@@ -67,6 +67,7 @@ use crate::{
         placeholder::rewrite_placeholders_for_sqlite,
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
         query_builder::plain_table_with_joins,
+        refused_changes::{drop_or_rename, drop_or_rename_refusal},
         translator_impls::{
             check_triggers,
             column::translate_column_def,
@@ -2216,6 +2217,9 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         crate::impls::stack_headroom::ensure();
+        if let Some(construct) = drop_or_rename(self) {
+            return Err(drop_or_rename_refusal(self, construct));
+        }
         if let Some((table, write)) = off_replica::row_write(self)
             && OffReplica::leaves_with(table, &write, schema, options)?
         {

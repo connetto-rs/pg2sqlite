@@ -196,9 +196,7 @@ fn a_key_into_rows_a_policy_hides_keeps_no_referenced_side() {
          CREATE POLICY users_delete ON users FOR DELETE TO app USING (true);
          CREATE TABLE memberships (id INT PRIMARY KEY,
            user_id INT REFERENCES users (id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);
-         GRANT SELECT, INSERT, UPDATE, DELETE ON memberships TO app;
-         ALTER TABLE memberships RENAME TO members;
-         ALTER TABLE members DROP COLUMN user_id;";
+         GRANT SELECT, INSERT, UPDATE, DELETE ON memberships TO app;";
     let options = omitted()
         .with_deployment(helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
@@ -270,20 +268,6 @@ fn a_write_leaving_with_its_table_is_not_refused_for_a_key_acting_on_visible_row
     let report = report(pg, &options);
 
     declares_no_key(&report);
-}
-
-#[test]
-fn a_referenced_table_drops_a_column_inside_a_transaction() {
-    let pg = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT UNIQUE);
-         CREATE TABLE u (x INT REFERENCES t (id) ON DELETE CASCADE);
-         INSERT INTO t VALUES (1, 1, 1);
-         BEGIN; ALTER TABLE t DROP COLUMN b; COMMIT;";
-
-    let report = report(pg, &omitted());
-
-    declares_no_key(&report);
-    let mut connection = helpers::apply_with_options(pg, &omitted()).expect("apply");
-    connection.batch_execute("INSERT INTO t (id, a) VALUES (2, 2)").expect("t keeps a and id");
 }
 
 #[test]

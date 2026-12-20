@@ -292,14 +292,13 @@ fn reconnecting_restores_both_cascades_from_an_attached_parent() {
         CREATE POLICY remove ON papers FOR DELETE TO app USING (true);
         CREATE TABLE paper_shares (id INT PRIMARY KEY,
             paper_id INT NOT NULL REFERENCES papers ON DELETE CASCADE, grantee TEXT NOT NULL);
-        GRANT SELECT, INSERT, UPDATE, DELETE ON papers, paper_shares TO app;";
-    let migration = "
+        GRANT SELECT, INSERT, UPDATE, DELETE ON papers, paper_shares TO app;
         CREATE TABLE notes (id INT PRIMARY KEY REFERENCES papers ON DELETE CASCADE, owner TEXT);
         GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app;";
     let options = placed_options()
         .with_deployment(deployment(["app"], [caller("app.user_id", "text")]))
         .with_acting_role("app");
-    let (files, script) = migrate("attached-cascades", source, migration, &options);
+    let (files, script) = initialized("attached-cascades", source, &options);
     let mut connection = files.connect("alice");
     run(&mut connection, script.connect().unwrap());
     seed_papers(&mut connection);
@@ -587,55 +586,24 @@ fn a_serial_key_counts_in_the_attached_database() {
     assert_eq!(ids, [1]);
 }
 
+/// A view over a view placed in `temp` is placed there too.
 #[test]
-fn renaming_a_listed_table_is_refused() {
-    let pg = "CREATE TABLE drafts (id INT PRIMARY KEY); ALTER TABLE drafts RENAME TO notes;";
-    let options = Pg2SqliteOptions::default().with_attached_tables("shared", ["notes"]);
-    assert!(refusal(pg, &options).contains("renamed"));
-}
-
-#[test]
-fn translating_against_a_starting_schema_keeps_the_placement() {
-    let base = Pg2Sqlite::default().sql(PAPERS).expect("parse");
-    let schema = base.build_schema().expect("schema");
-    let script = Pg2Sqlite::default()
-        .sql("CREATE TABLE extra (id INT PRIMARY KEY);")
-        .expect("parse")
-        .translate_to_sql_with_schema(&schema, &placed_options())
-        .expect("placement against the starting schema");
-    let files = Files::new("starting-schema");
-    let mut connection = files.connect("alice");
-    run(&mut connection, script.initialize(FreshFiles::Both).expect("initialize"));
-    let main_objects: Vec<String> = main_catalogue::sqlite_master::table
-        .select(main_catalogue::sqlite_master::name)
-        .load(&mut connection)
-        .expect("main catalogue");
-    assert!(main_objects.contains(&"extra".to_owned()), "{main_objects:?}");
-}
-
-/// A view a later batch creates over a view an earlier batch placed in `temp`
-/// is placed there too.
-#[test]
-fn a_later_view_over_an_earlier_temp_view_is_temp() {
+fn a_view_over_a_temp_view_is_temp() {
     diesel::table! {
         titles (title) {
             title -> Text,
         }
     }
-    let schema = Pg2Sqlite::default().sql(PAPERS).expect("parse").build_schema().expect("schema");
-    let migration = Pg2Sqlite::default()
-        .sql("CREATE VIEW titles WITH (security_invoker = true) AS SELECT title FROM papers;")
-        .expect("parse")
-        .translate_to_sql_with_schema(&schema, &placed_options())
-        .expect("translate the migration");
-    let script = translate(PAPERS, &placed_options()).expect("translate");
-    let files = Files::new("later-temp-view");
+    let pg = format!(
+        "{PAPERS} CREATE VIEW titles WITH (security_invoker = true) AS SELECT title FROM papers;"
+    );
+    let script = translate(&pg, &placed_options()).expect("translate");
+    let files = Files::new("temp-view-over-temp-view");
     let mut alice = files.connect("alice");
     run(&mut alice, script.initialize(FreshFiles::Both).expect("initialize"));
-    run(&mut alice, migration.initialize(FreshFiles::Both).expect("initialize the migration"));
     seed_papers(&mut alice);
     let titles: Vec<String> =
-        titles::table.select(titles::title).load(&mut alice).expect("read the later view");
+        titles::table.select(titles::title).load(&mut alice).expect("read the view");
     assert_eq!(titles, ["shared to alice"]);
 }
 
@@ -675,27 +643,13 @@ fn items_options() -> Pg2SqliteOptions {
         .with_attached_tables("shared", ["items"])
 }
 
-/// Creates the files `label` from `earlier`, applies `migration`, translated
-/// against the schema `earlier` leaves, to them, and returns them with the
-/// migration's script.
-fn migrate(
-    label: &str,
-    earlier: &str,
-    migration: &str,
-    options: &Pg2SqliteOptions,
-) -> (Files, Script<String>) {
-    let schema = Pg2Sqlite::default().sql(earlier).expect("parse").build_schema().expect("schema");
-    let migration = Pg2Sqlite::default()
-        .sql(migration)
-        .expect("parse")
-        .translate_to_sql_with_schema(&schema, options)
-        .expect("translate the migration");
-    let script = translate(earlier, options).expect("translate");
+/// Creates the files `label` from `source`, translated as one batch, and
+/// returns them with the script.
+fn initialized(label: &str, source: &str, options: &Pg2SqliteOptions) -> (Files, Script<String>) {
+    let script = translate(source, options).expect("translate");
     let files = Files::new(label);
-    let mut alice = files.connect("alice");
-    run(&mut alice, script.initialize(FreshFiles::Both).expect("initialize"));
-    run(&mut alice, migration.initialize(FreshFiles::Both).expect("initialize the migration"));
-    (files, migration)
+    run(&mut files.connect("alice"), script.initialize(FreshFiles::Both).expect("initialize"));
+    (files, script)
 }
 
 /// The names of the views a connection's `temp` schema holds.
@@ -715,24 +669,25 @@ fn temp_views(connection: &mut SqliteConnection) -> Vec<String> {
         .expect("read the temp catalogue")
 }
 
-/// A trigger a later batch puts on a view an earlier batch placed in `temp`
-/// replaces the view's write on a new connection running the later batch's
-/// connection program alone.
+/// A trigger on a view placed in `temp` replaces the view's write on a new
+/// connection running the connection program.
 #[test]
-fn a_later_instead_of_trigger_on_an_earlier_temp_view_reaches_a_new_connection() {
+fn an_instead_of_trigger_on_a_temp_view_reaches_a_new_connection() {
     diesel::table! {
         items (id) {
             id -> Integer,
             parent_id -> Nullable<Integer>,
         }
     }
-    let (files, migration) = migrate(
-        "later-instead-of-trigger",
-        ITEMS,
-        "CREATE FUNCTION pin_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN UPDATE items SET parent_id = 42 WHERE id = OLD.id; RETURN NEW; END $$;
-         CREATE TRIGGER pinned INSTEAD OF UPDATE ON item_view
-             FOR EACH ROW EXECUTE FUNCTION pin_parent();",
+    let (files, script) = initialized(
+        "instead-of-trigger",
+        &format!(
+            "{ITEMS}
+             CREATE FUNCTION pin_parent() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN UPDATE items SET parent_id = 42 WHERE id = OLD.id; RETURN NEW; END $$;
+             CREATE TRIGGER pinned INSTEAD OF UPDATE ON item_view
+                 FOR EACH ROW EXECUTE FUNCTION pin_parent();"
+        ),
         &items_options(),
     );
     {
@@ -745,7 +700,7 @@ fn a_later_instead_of_trigger_on_an_earlier_temp_view_reaches_a_new_connection()
         set_write_exempt(false);
     }
     let mut bob = files.connect("bob");
-    run(&mut bob, migration.connect().expect("the migration's connection program"));
+    run(&mut bob, script.connect().expect("connection program"));
     diesel::sql_query("UPDATE item_view SET parent_id = 5 WHERE id = 1")
         .execute(&mut bob)
         .expect("update through the view");
@@ -754,36 +709,8 @@ fn a_later_instead_of_trigger_on_an_earlier_temp_view_reaches_a_new_connection()
     assert_eq!(parents, [Some(42)]);
 }
 
-/// A migration that leaves an earlier table's policy alone recreates its
-/// `temp` objects on a new connection running its connection program alone.
-#[test]
-fn a_migration_alone_connects_an_earlier_policy() {
-    let (files, migration) =
-        migrate("untouched-policy", PAPERS, "CREATE TABLE extra (id INT);", &placed_options());
-    seed_papers(&mut files.connect("alice"));
-    let mut bob = files.connect("bob");
-    run(&mut bob, migration.connect().expect("the migration's connection program"));
-    assert_eq!(visible_papers(&mut bob), [(11, "shared to bob".to_owned())]);
-}
-
-/// A view a migration drops over an earlier `temp` view is absent from a new
-/// connection, while the view it read stays.
-#[test]
-fn a_dropped_view_is_absent_from_a_new_connection() {
-    let earlier = format!(
-        "{ITEMS}
-         CREATE VIEW outer_view AS SELECT id FROM item_view;
-         GRANT SELECT ON outer_view TO app;"
-    );
-    let (files, migration) =
-        migrate("dropped-view", &earlier, "DROP VIEW outer_view;", &items_options());
-    let mut bob = files.connect("bob");
-    run(&mut bob, migration.connect().expect("the migration's connection program"));
-    assert_eq!(temp_views(&mut bob), ["item_view"]);
-}
-
-/// A table whose row-level security a migration disables reads its rows on a
-/// new connection, with no `temp` view left standing for it.
+/// A table whose row-level security is disabled reads its rows on a new
+/// connection, with no `temp` view left standing for it.
 #[test]
 fn disabling_row_security_reaches_a_new_connection() {
     diesel::table! {
@@ -792,10 +719,9 @@ fn disabling_row_security_reaches_a_new_connection() {
             body -> Text,
         }
     }
-    let (files, migration) = migrate(
+    let (files, script) = initialized(
         "disabled-row-security",
-        &memos(),
-        "ALTER TABLE memos DISABLE ROW LEVEL SECURITY;",
+        &format!("{}\nALTER TABLE memos DISABLE ROW LEVEL SECURITY;", memos()),
         &items_options(),
     );
     set_write_exempt(true);
@@ -805,21 +731,26 @@ fn disabling_row_security_reaches_a_new_connection() {
         .expect("seed");
     set_write_exempt(false);
     let mut bob = files.connect("bob");
-    run(&mut bob, migration.connect().expect("the migration's connection program"));
+    run(&mut bob, script.connect().expect("connection program"));
     assert_eq!(temp_views(&mut bob), ["item_view"]);
     let bodies: Vec<String> = memos::table.select(memos::body).load(&mut bob).expect("read memos");
     assert_eq!(bodies, ["kept"]);
 }
 
-/// A migration initializes no fresh file, which would lack every earlier
-/// object, and its refusal names the translation that does.
+/// A script translated against a starting schema initializes no fresh file,
+/// which would lack every object of that schema, and its refusal names the
+/// translation that does.
 #[test]
-fn a_migration_initializes_no_fresh_file() {
-    let (_files, migration) =
-        migrate("fresh-file-refusal", ITEMS, "CREATE TABLE extra (id INT);", &items_options());
+fn a_batch_against_a_starting_schema_initializes_no_fresh_file() {
+    let schema = Pg2Sqlite::default().sql(ITEMS).expect("parse").build_schema().expect("schema");
+    let reads = Pg2Sqlite::default()
+        .sql("SELECT id FROM items;")
+        .expect("parse")
+        .translate_to_sql_with_schema(&schema, &items_options())
+        .expect("translate the reads");
     for files in [FreshFiles::Main, FreshFiles::Attached] {
-        let Err(error @ Error::Initialization(_)) = migration.initialize(files) else {
-            panic!("{files:?} initializes a fresh file from a migration");
+        let Err(error @ Error::Initialization(_)) = reads.initialize(files) else {
+            panic!("{files:?} initializes a fresh file against a starting schema");
         };
         assert!(error.to_string().contains("whole history"), "{error}");
     }
@@ -852,88 +783,6 @@ fn memos() -> String {
     )
 }
 
-/// The name and definition of each object a connection's `temp` schema holds.
-fn temp_objects(connection: &mut SqliteConnection) -> Vec<(String, Option<String>)> {
-    diesel::table! {
-        temp.sqlite_master (name) {
-            name -> Text,
-            sql -> Nullable<Text>,
-        }
-    }
-    sqlite_master::table
-        .select((sqlite_master::name, sqlite_master::sql))
-        .order(sqlite_master::name)
-        .load(connection)
-        .expect("read the temp catalogue")
-}
-
-/// A migration that leaves an earlier translation's connection objects alone
-/// recreates each of them on a new connection running its program alone.
-#[test]
-fn a_migration_recreates_the_earlier_connection_objects() {
-    let pinned = format!(
-        "{ITEMS}
-         CREATE FUNCTION pin_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN UPDATE items SET parent_id = 42 WHERE id = OLD.id; RETURN NEW; END $$;
-         CREATE TRIGGER pinned INSTEAD OF UPDATE ON item_view
-             FOR EACH ROW EXECUTE FUNCTION pin_parent();
-         CREATE TRIGGER pinned_too INSTEAD OF UPDATE ON item_view
-             FOR EACH ROW EXECUTE FUNCTION pin_parent();"
-    );
-    for (index, (earlier, options)) in [
-        (PAPERS.to_owned(), placed_options()),
-        (ITEMS.to_owned(), items_options()),
-        (memos(), items_options()),
-        (pinned, items_options()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (files, migration) = migrate(
-            &format!("recreated-{index}"),
-            &earlier,
-            "CREATE TABLE unrelated (id INT);",
-            &options,
-        );
-        let script = translate(&earlier, &options).expect("translate");
-        let mut carol = files.connect("carol");
-        run(&mut carol, script.connect().expect("connection program"));
-        let mut bob = files.connect("bob");
-        run(&mut bob, migration.connect().expect("the migration's connection program"));
-        assert_eq!(temp_objects(&mut bob), temp_objects(&mut carol), "{earlier}");
-    }
-}
-
-/// A column a migration adds to a table with policies reaches a new
-/// connection, which holds every `temp` object of that table as well.
-#[test]
-fn an_added_column_reaches_a_new_connection_with_the_earlier_temp_objects() {
-    diesel::table! {
-        memos (id) {
-            id -> Integer,
-            extra -> Nullable<Integer>,
-        }
-    }
-    let (files, migration) = migrate(
-        "added-column",
-        &memos(),
-        "ALTER TABLE memos ADD COLUMN extra INT;",
-        &items_options(),
-    );
-    let script = translate(&memos(), &items_options()).expect("translate");
-    let mut carol = files.connect("carol");
-    run(&mut carol, script.connect().expect("connection program"));
-    let mut bob = files.connect("bob");
-    run(&mut bob, migration.connect().expect("the migration's connection program"));
-    let names = |connection: &mut SqliteConnection| {
-        temp_objects(connection).into_iter().map(|(name, _)| name).collect::<Vec<_>>()
-    };
-    assert_eq!(names(&mut bob), names(&mut carol));
-    let extras: Vec<Option<i32>> =
-        memos::table.select(memos::extra).load(&mut bob).expect("read the added column");
-    assert!(extras.is_empty(), "{extras:?}");
-}
-
 /// `ITEMS` with the view's update granted on one column alone.
 const COLUMN_GRANTED_ITEMS: &str = "
     CREATE ROLE app;
@@ -943,33 +792,27 @@ const COLUMN_GRANTED_ITEMS: &str = "
     GRANT SELECT, UPDATE (parent_id) ON item_view TO app;
 ";
 
-/// The files `label` after `migration` over `earlier` and `seed`, run past
-/// the write guards, and a new connection running the migration's connection
-/// program alone.
-fn connected_after(
-    label: &str,
-    earlier: &str,
-    migration: &str,
-    seed: &str,
-) -> (Files, SqliteConnection) {
-    let (files, migration) = migrate(label, earlier, migration, &items_options());
+/// The files `label` from `source`, translated as one batch, with `seed` run
+/// past the write guards, and a new connection running the connection
+/// program.
+fn connected(label: &str, source: &str, seed: &str) -> (Files, SqliteConnection) {
+    let (files, script) = initialized(label, source, &items_options());
     set_write_exempt(true);
     files.connect("alice").batch_execute(seed).expect("seed");
     set_write_exempt(false);
     let mut bob = files.connect("bob");
-    run(&mut bob, migration.connect().expect("the migration's connection program"));
+    run(&mut bob, script.connect().expect("connection program"));
     (files, bob)
 }
 
-/// An update a migration revokes on an earlier `temp` view, granted on the
-/// view or on one of its columns, is refused on a new connection.
+/// An update revoked on a `temp` view, granted on the view or on one of its
+/// columns, is refused on a new connection.
 #[test]
 fn a_revoked_view_update_is_refused_on_a_new_connection() {
     for (index, earlier) in [ITEMS, COLUMN_GRANTED_ITEMS].into_iter().enumerate() {
-        let (_files, mut bob) = connected_after(
+        let (_files, mut bob) = connected(
             &format!("revoked-view-update-{index}"),
-            earlier,
-            "REVOKE UPDATE ON item_view FROM app;",
+            &format!("{earlier}\nREVOKE UPDATE ON item_view FROM app;"),
             "INSERT INTO items (id) VALUES (1)",
         );
         let error = diesel::sql_query("UPDATE item_view SET parent_id = 5 WHERE id = 1")
@@ -979,8 +822,7 @@ fn a_revoked_view_update_is_refused_on_a_new_connection() {
     }
 }
 
-/// A delete a migration grants on an earlier `temp` view runs on a new
-/// connection.
+/// A delete granted on a `temp` view runs on a new connection.
 #[test]
 fn a_granted_view_delete_runs_on_a_new_connection() {
     diesel::table! {
@@ -988,10 +830,9 @@ fn a_granted_view_delete_runs_on_a_new_connection() {
             id -> Integer,
         }
     }
-    let (_files, mut bob) = connected_after(
+    let (_files, mut bob) = connected(
         "granted-view-delete",
-        ITEMS,
-        "GRANT DELETE ON item_view TO app;",
+        &format!("{ITEMS}\nGRANT DELETE ON item_view TO app;"),
         "INSERT INTO items (id) VALUES (1)",
     );
     diesel::sql_query("DELETE FROM item_view WHERE id = 1")
@@ -1001,8 +842,8 @@ fn a_granted_view_delete_runs_on_a_new_connection() {
     assert!(left.is_empty(), "{left:?}");
 }
 
-/// A policy a migration adds to a table whose earlier policy reads an
-/// attached table shows its rows on a new connection.
+/// A second policy on a table whose first policy reads an attached table
+/// shows its rows on a new connection.
 #[test]
 fn an_added_policy_shows_its_rows_on_a_new_connection() {
     diesel::table! {
@@ -1010,54 +851,31 @@ fn an_added_policy_shows_its_rows_on_a_new_connection() {
             id -> Integer,
         }
     }
-    let (_files, mut bob) = connected_after(
+    let (_files, mut bob) = connected(
         "added-policy",
-        &memos(),
-        "CREATE POLICY everyone ON memos FOR SELECT USING (true);",
+        &format!("{}\nCREATE POLICY everyone ON memos FOR SELECT USING (true);", memos()),
         "INSERT INTO memos_rls (id, body) VALUES (7, 'unlisted')",
     );
     let visible: Vec<i32> = memos::table.select(memos::id).load(&mut bob).expect("read memos");
     assert_eq!(visible, [7]);
 }
 
-/// An earlier `temp` view over a column a migration renames keeps reading it
-/// under the view's own column name on a new connection.
+/// A table's write guards let through a write a view over it runs as its
+/// undeclared owner.
 #[test]
-fn a_renamed_column_under_an_earlier_view_reaches_a_new_connection() {
-    diesel::table! {
-        item_view (id) {
-            id -> Integer,
-        }
-    }
-    let (_files, mut bob) = connected_after(
-        "renamed-under-view",
-        ITEMS,
-        "ALTER TABLE items RENAME COLUMN id TO item_id;",
-        "INSERT INTO items (item_id) VALUES (1)",
-    );
-    let ids: Vec<i32> =
-        item_view::table.select(item_view::id).load(&mut bob).expect("read the view");
-    assert_eq!(ids, [1]);
-}
-
-/// An earlier table's write guards let through a write a view a migration
-/// adds runs as its undeclared owner.
-#[test]
-fn a_later_view_writes_past_the_earlier_guards_on_a_new_connection() {
+fn a_view_writes_past_the_table_guards_on_a_new_connection() {
     diesel::table! {
         items (id) {
             id -> Integer,
             shown -> Bool,
         }
     }
-    let earlier = "
-        CREATE ROLE app;
-        CREATE TABLE items (id INT PRIMARY KEY, parent_id INT, shown BOOLEAN NOT NULL DEFAULT true);
-        GRANT SELECT, UPDATE (parent_id) ON items TO app;";
-    let (_files, mut bob) = connected_after(
-        "later-view-owner",
-        earlier,
-        "CREATE VIEW shown_items AS SELECT id, shown FROM items;
+    let (_files, mut bob) = connected(
+        "view-owner",
+        "CREATE ROLE app;
+         CREATE TABLE items (id INT PRIMARY KEY, parent_id INT, shown BOOLEAN NOT NULL DEFAULT true);
+         GRANT SELECT, UPDATE (parent_id) ON items TO app;
+         CREATE VIEW shown_items AS SELECT id, shown FROM items;
          GRANT SELECT, UPDATE ON shown_items TO app;",
         "INSERT INTO items (id) VALUES (1)",
     );

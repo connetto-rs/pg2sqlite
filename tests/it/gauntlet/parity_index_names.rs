@@ -51,10 +51,6 @@ DROP INDEX u_s_idx;
 CREATE INDEX ON u (s);
 "#;
 
-/// A later migration that reaches an unnamed index by the name PostgreSQL gave
-/// it, and frees that name for the next one.
-const MIGRATION: &str = "DROP INDEX t_s_idx; CREATE INDEX ON t (s);";
-
 /// The SQLite-only companion of the unnamed `NULLS NOT DISTINCT` index.
 const COMPANION: &str = "t_n_idx2_nnd";
 
@@ -130,17 +126,4 @@ fn unnamed_indexes_take_postgresql_names() {
 
     assert_eq!(sqlite_names(&mut sqlite), postgres_names(&mut postgres));
     assert!(has_companion(&mut sqlite), "missing {COMPANION}");
-
-    postgres_harness::apply(&mut postgres, MIGRATION)
-        .unwrap_or_else(|error| panic!("PostgreSQL refused the migration: {error}"));
-    let schema = Pg2Sqlite::default().sql(SOURCE).unwrap().build_schema().unwrap();
-    let migration = Pg2Sqlite::default()
-        .sql(MIGRATION)
-        .unwrap()
-        .translate_with_schema(&schema, &options())
-        .expect("translate the migration")
-        .into_vec();
-    execute_ddl(&mut sqlite, &migration);
-
-    assert_eq!(sqlite_names(&mut sqlite), postgres_names(&mut postgres));
 }

@@ -1,12 +1,11 @@
-//! Tests for five DDL constraint-clause defects, each measured against
+//! Tests for four DDL constraint-clause defects, each measured against
 //! PostgreSQL 17 and SQLite 3.51.
 //!
 //! Test order mirrors the assignment:
-//!   1. ALTER TABLE … DROP COLUMN CASCADE / RESTRICT
-//!   2. UNIQUE / PRIMARY KEY … INCLUDE (…)
-//!   3. CHECK … NOT ENFORCED / ENFORCED
-//!   4. GENERATED ALWAYS AS IDENTITY (START WITH …)
-//!   5. PRIMARY KEY / UNIQUE DEFERRABLE at column level
+//!   1. UNIQUE / PRIMARY KEY … INCLUDE (…)
+//!   2. CHECK … NOT ENFORCED / ENFORCED
+//!   3. GENERATED ALWAYS AS IDENTITY (START WITH …)
+//!   4. PRIMARY KEY / UNIQUE DEFERRABLE at column level
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
@@ -35,44 +34,7 @@ fn sqlite_exec(stmts: &[String]) -> Result<(), diesel::result::Error> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. ALTER TABLE … DROP COLUMN CASCADE / RESTRICT
-// ---------------------------------------------------------------------------
-
-/// PostgreSQL accepts DROP COLUMN x CASCADE. SQLite has no CASCADE semantics,
-/// so emitting it would produce `near "CASCADE": syntax error`. The translator
-/// must refuse and name the construct.
-#[test]
-fn drop_column_cascade_is_refused() {
-    let sql = "CREATE TABLE t (a INT, b INT);\nALTER TABLE t DROP COLUMN a CASCADE;";
-    let err = translate(sql).expect_err("DROP COLUMN CASCADE must be refused");
-    let msg = err.to_string();
-    assert!(msg.contains("CASCADE") || msg.contains("cascade"), "refusal must name CASCADE: {msg}");
-}
-
-/// DROP COLUMN x RESTRICT is the default PostgreSQL behaviour spelled out.
-/// The translator must accept it and emit a bare DROP COLUMN.
-#[test]
-fn drop_column_restrict_translates_and_runs() {
-    let sql = "CREATE TABLE t (a INT PRIMARY KEY, b INT);\nALTER TABLE t DROP COLUMN b RESTRICT;";
-    let stmts = translate(sql).expect("DROP COLUMN RESTRICT must translate");
-    sqlite_exec(&stmts).expect("emitted SQL must run in SQLite");
-
-    // Verify the column is actually gone.
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    for s in &stmts {
-        conn.batch_execute(s).unwrap();
-    }
-    let col_count: i64 = crate::helpers::raw_query::query_value(
-        &mut conn,
-        "SELECT COUNT(*) FROM pragma_table_info('t') WHERE name = 'b'",
-        [],
-    )
-    .unwrap();
-    assert_eq!(col_count, 0, "column b must have been dropped");
-}
-
-// ---------------------------------------------------------------------------
-// 2. UNIQUE / PRIMARY KEY … INCLUDE (…)
+// 1. UNIQUE / PRIMARY KEY … INCLUDE (…)
 // ---------------------------------------------------------------------------
 
 /// INCLUDE adds payload columns to the backing index; it changes no constraint
@@ -130,7 +92,7 @@ fn primary_key_include_is_dropped_with_warning_and_runs() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. CHECK … NOT ENFORCED / ENFORCED
+// 2. CHECK … NOT ENFORCED / ENFORCED
 // ---------------------------------------------------------------------------
 
 /// `CHECK (x > 0) NOT ENFORCED` is a MySQL spelling; PostgreSQL 17 rejects it.
@@ -182,7 +144,7 @@ fn check_not_enforced_table_level_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. GENERATED ALWAYS AS IDENTITY (START WITH 100)
+// 3. GENERATED ALWAYS AS IDENTITY (START WITH 100)
 // ---------------------------------------------------------------------------
 
 /// A bare GENERATED ALWAYS AS IDENTITY with no sequence options must keep
@@ -230,7 +192,7 @@ fn identity_with_increment_by_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. DEFERRABLE at column level for PRIMARY KEY and UNIQUE
+// 4. DEFERRABLE at column level for PRIMARY KEY and UNIQUE
 // ---------------------------------------------------------------------------
 
 /// Column-level PRIMARY KEY DEFERRABLE must be refused: SQLite defers only

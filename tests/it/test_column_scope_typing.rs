@@ -84,22 +84,6 @@ fn a_qualified_reference_to_a_text_column_quotes_it() {
 }
 
 #[test]
-fn a_recreated_view_uses_each_definition_in_its_lifetime() {
-    let value = run(r#"
-        CREATE TABLE docs (payload JSON);
-        CREATE TABLE results (value TEXT);
-        INSERT INTO docs VALUES ('{"k":1}');
-        CREATE VIEW v AS SELECT payload FROM docs;
-        INSERT INTO results SELECT to_json(v.payload) FROM v;
-        DROP VIEW v;
-        CREATE VIEW v AS SELECT CAST(payload AS TEXT) AS payload FROM docs;
-        INSERT INTO results SELECT to_json(v.payload) FROM v;
-        SELECT group_concat(value, '|') FROM results;
-    "#);
-    assert_eq!(value, r#"{"k":1}|"{\"k\":1}""#);
-}
-
-#[test]
 fn an_unrelated_declaration_no_longer_decides_the_type() {
     let message = refusal("CREATE TABLE b (payload JSON); SELECT to_json(a.payload) FROM a;");
     assert!(

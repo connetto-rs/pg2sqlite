@@ -50,19 +50,6 @@ diesel::table! {
     }
 }
 
-/// `memberships` after its key column is renamed.
-mod renamed {
-    diesel::table! {
-        /// The referencing table.
-        memberships (id) {
-            /// Primary key.
-            id -> Integer,
-            /// The key into `users`, renamed from `user_id`.
-            member_id -> Nullable<Integer>,
-        }
-    }
-}
-
 diesel::define_sql_function! {
     /// Whether the connection writes past the generated guards.
     fn key_write_exempt() -> diesel::sql_types::Bool;
@@ -316,14 +303,6 @@ fn parent_writes_between_child_declarations_run_the_keys_in_force() {
 }
 
 #[test]
-fn dropping_one_child_keeps_the_other_childs_check() {
-    let (mut connection, _) =
-        replica_with(&format!("{} DROP TABLE badges;", two_keys()), &options());
-    connection.batch_execute("INSERT INTO memberships VALUES (1, 1)").unwrap();
-    assert_eq!(refusal(&mut connection, "DELETE FROM users WHERE id = 1"), REFUSAL);
-}
-
-#[test]
 fn a_key_sharing_an_update_of_trigger_refuses_an_unguardable_insert() {
     let source = script_with(
         "name = 'visible'",
@@ -567,22 +546,6 @@ fn a_key_added_later_keeps_its_referenced_side() {
 }
 
 #[test]
-fn dropping_the_referencing_table_or_column_drops_the_referenced_side() {
-    for key in ["REFERENCES users (id)", "REFERENCES users (id) DEFERRABLE INITIALLY DEFERRED"] {
-        for extra in [
-            "DROP TABLE memberships;",
-            "ALTER TABLE memberships DROP COLUMN user_id;",
-            "ALTER TABLE memberships RENAME TO members; DROP TABLE members;",
-        ] {
-            let pg = script_with("name = 'visible'", key, extra);
-            let (mut connection, before_commit) = replica_with(&pg, &options());
-            transaction(&mut connection, &before_commit, "DELETE FROM users WHERE id = 1")
-                .unwrap_or_else(|error| panic!("{key} {extra}: {error}"));
-        }
-    }
-}
-
-#[test]
 fn a_key_into_rows_the_role_reads_in_full_stays_a_sqlite_key() {
     let pg = script_with("true", "REFERENCES users (id)", "");
     let (mut connection, _) = replica_with(&pg, &options());
@@ -702,68 +665,6 @@ fn a_key_into_a_withheld_column_of_hidden_rows_is_left_to_the_server_whole() {
           references handle of users, which the acting role cannot read and the replica holds as \
           NULL"]
     );
-
-    // Renaming the referencing table or dropping its key column has no
-    // referenced side to move or drop.
-    let script = Pg2Sqlite::default()
-        .sql(&format!(
-            "{pg} ALTER TABLE memberships RENAME TO members; ALTER TABLE members DROP COLUMN handle;"
-        ))
-        .expect("parse")
-        .translate_to_sql(&options())
-        .expect("translate");
-    for statement in script.into_vec() {
-        assert!(!statement.contains("_pg2sqlite_key"), "{statement}");
-    }
-}
-
-#[test]
-fn renaming_the_referencing_table_moves_the_referenced_side() {
-    let pg = script_with(
-        "name = 'visible'",
-        "REFERENCES users (id)",
-        "CREATE TABLE teams (id INT PRIMARY KEY);
-         GRANT SELECT ON teams TO app;
-         ALTER TABLE memberships ADD COLUMN team_id INT REFERENCES teams (id);
-         ALTER TABLE memberships RENAME TO members;",
-    );
-    let (mut connection, _) = replica_with(&pg, &options());
-    connection
-        .batch_execute("INSERT INTO members (id, user_id) VALUES (1, 1)")
-        .expect("membership");
-    assert_eq!(
-        refusal(&mut connection, "DELETE FROM users WHERE id = 1"),
-        "23503: update or delete on table \"users\" violates foreign key constraint \
-         \"memberships_user_id_fkey\" on table \"members\""
-    );
-}
-
-#[test]
-fn renaming_a_key_column_keeps_the_referenced_side() {
-    let pg = script_with(
-        "name = 'visible'",
-        "REFERENCES users (id) ON DELETE SET DEFAULT",
-        "ALTER TABLE memberships RENAME COLUMN user_id TO member_id;",
-    );
-    let (mut connection, _) = replica_with(&pg, &options());
-    deliver(&mut connection, "INSERT INTO users_rls (id, name) VALUES (4, 'visible')");
-    connection.batch_execute("INSERT INTO memberships VALUES (1, 4)").expect("membership");
-    connection.batch_execute("DELETE FROM users WHERE id = 4").expect("delete");
-    let members: Vec<Option<i32>> = renamed::memberships::table
-        .select(renamed::memberships::member_id)
-        .load(&mut connection)
-        .expect("read memberships");
-    assert_eq!(members, [Some(1)]);
-
-    for drop in ["DROP TABLE memberships;", "ALTER TABLE memberships DROP COLUMN member_id;"] {
-        let pg = script_with(
-            "name = 'visible'",
-            "REFERENCES users (id)",
-            &format!("ALTER TABLE memberships RENAME COLUMN user_id TO member_id; {drop}"),
-        );
-        let (mut connection, _) = replica_with(&pg, &options());
-        connection.batch_execute("DELETE FROM users WHERE id = 1").expect(drop);
-    }
 }
 
 #[test]
@@ -878,68 +779,6 @@ fn a_cycle_of_actions_past_the_role_s_writes_is_refused() {
 }
 
 #[test]
-fn rebuilding_the_referenced_table_keeps_the_referenced_side() {
-    let pg = "CREATE ROLE app;
-         CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE);
-         ALTER TABLE users ENABLE ROW LEVEL SECURITY;
-         GRANT SELECT, DELETE ON users TO app;
-         CREATE POLICY users_select ON users FOR SELECT TO app USING (name = 'visible');
-         CREATE POLICY users_delete ON users FOR DELETE TO app USING (true);
-         CREATE TABLE memberships (id INT PRIMARY KEY, user_id INT REFERENCES users (id));
-         GRANT SELECT, INSERT ON memberships TO app;
-         ALTER TABLE users DROP COLUMN email;";
-    let (mut connection, _) = replica_with(pg, &options());
-    connection.batch_execute("INSERT INTO memberships VALUES (1, 1)").expect("membership");
-    assert_eq!(refusal(&mut connection, "DELETE FROM users WHERE id = 1"), REFUSAL);
-}
-
-#[test]
-fn a_deferred_key_of_the_starting_schema_survives_a_rebuild_of_the_referenced_table() {
-    let pg = "CREATE ROLE app;
-         CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE);
-         ALTER TABLE users ENABLE ROW LEVEL SECURITY;
-         GRANT SELECT, DELETE ON users TO app;
-         CREATE POLICY users_select ON users FOR SELECT TO app USING (name = 'visible');
-         CREATE POLICY users_delete ON users FOR DELETE TO app USING (true);
-         CREATE TABLE memberships (id INT PRIMARY KEY,
-             user_id INT REFERENCES users (id) DEFERRABLE INITIALLY DEFERRED);
-         GRANT SELECT, INSERT ON memberships TO app;";
-    let starting = Pg2Sqlite::default().sql(pg).expect("parse").build_schema().expect("schema");
-    let (mut connection, _) = replica_with(pg, &options());
-    let migration = Pg2Sqlite::default()
-        .sql("ALTER TABLE users DROP COLUMN email;")
-        .expect("parse")
-        .translate_to_sql_with_schema(&starting, &options())
-        .expect("translate");
-    let before_commit = migration.before_commit.clone();
-    for statement in migration.into_vec() {
-        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
-    }
-    connection.batch_execute("INSERT INTO memberships VALUES (1, 1)").expect("membership");
-    // The view built with the starting schema still reads the dropped column.
-    let error = transaction(&mut connection, &before_commit, "DELETE FROM users_rls WHERE id = 1")
-        .expect_err("the membership still references the user at commit");
-    assert!(error.to_string().contains(REFUSAL), "{error}");
-}
-
-#[test]
-fn dropping_a_key_column_before_the_policy_arrives_drops_the_referenced_side() {
-    let pg = "CREATE ROLE app;
-         CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL);
-         CREATE TABLE memberships (id INT PRIMARY KEY, user_id INT REFERENCES users (id));
-         ALTER TABLE memberships DROP COLUMN user_id;
-         ALTER TABLE users ENABLE ROW LEVEL SECURITY;
-         GRANT SELECT, DELETE ON users TO app;
-         GRANT SELECT, INSERT ON memberships TO app;
-         CREATE POLICY users_select ON users FOR SELECT TO app USING (name = 'visible');
-         CREATE POLICY users_delete ON users FOR DELETE TO app USING (true);";
-    let (mut connection, _) = replica_with(pg, &options());
-    connection
-        .batch_execute("DELETE FROM users WHERE id = 1")
-        .expect("nothing references the user");
-}
-
-#[test]
 fn a_deferred_check_reads_the_rows_another_key_action_wrote() {
     let users = "CREATE ROLE app;
          CREATE TABLE users (id INT PRIMARY KEY, revision INT NOT NULL DEFAULT 5,
@@ -1007,39 +846,5 @@ fn a_deferred_check_reads_the_rows_another_key_action_wrote() {
         transaction(&mut connection, &before_commit, write)
             .unwrap_or_else(|error| panic!("{action}: {error}"));
         assert_eq!(memberships(&mut connection), rows, "{action}");
-    }
-}
-
-/// `DROP TABLE ... CASCADE` of the referenced table takes the key, kept by
-/// triggers, off the referencing table, which keeps its rows.
-#[test]
-fn dropping_the_referenced_table_with_cascade_takes_the_key() {
-    for key in ["REFERENCES users (id)", "REFERENCES users (id) ON DELETE CASCADE"] {
-        let pg = script_with("name = 'visible'", key, "DROP TABLE users CASCADE;");
-        let statements = Pg2Sqlite::default()
-            .sql(&pg)
-            .expect("parse")
-            .translate_to_sql(&options())
-            .expect("translate");
-        let mut connection = SqliteConnection::establish(":memory:").expect("open");
-        key_write_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
-            .expect("register the exemption");
-        derived_utils::register_nondeterministic_impl(&mut connection, |step: i32| step)
-            .expect("register derived");
-        statements.register_functions(&mut connection).expect("register the helper functions");
-        for statement in statements.into_vec() {
-            connection
-                .batch_execute(&statement)
-                .unwrap_or_else(|error| panic!("{key}: {error}\n{statement}"));
-        }
-        diesel::insert_into(memberships::table)
-            .values((memberships::id.eq(1), memberships::user_id.eq(999)))
-            .execute(&mut connection)
-            .unwrap_or_else(|error| panic!("{key}: {error}"));
-        diesel::update(memberships::table)
-            .set(memberships::user_id.eq(998))
-            .execute(&mut connection)
-            .unwrap_or_else(|error| panic!("{key}: {error}"));
-        assert_eq!(memberships(&mut connection), [(1, Some(998))], "{key}");
     }
 }

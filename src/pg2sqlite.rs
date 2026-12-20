@@ -1852,7 +1852,7 @@ impl Pg2Sqlite {
     /// let schema = source.build_schema()?;
     /// let held = source.translate_to_sql(&options)?;
     /// let migration = Pg2Sqlite::default()
-    ///     .sql("CREATE INDEX t_a ON t (a);")?
+    ///     .sql("INSERT INTO t (a) VALUES (1);")?
     ///     .starting_functions(&held.functions)?
     ///     .translate_to_sql_with_schema(&schema, &options)?;
     /// assert!(migration.functions.is_empty());
@@ -2015,6 +2015,10 @@ impl Pg2Sqlite {
         let statements = &self.pg_statements;
         crate::impls::translator_impls::rls::ensure_usable_rls_table_suffix(options)?;
         crate::impls::session_variable::check_mappings(options)?;
+        crate::impls::refused_changes::reject_drops_and_renames(statements)?;
+        if initial_schema.is_some() {
+            crate::impls::refused_changes::reject_schema_changes(statements)?;
+        }
         Self::reject_rename_of_secured_table(statements)?;
         Self::reject_alter_view_as(statements)?;
         let dispositions = crate::impls::transaction_blocks::analyse(statements)?;

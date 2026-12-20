@@ -136,37 +136,6 @@ fn maintenance_trigger_settles_on_a_scaled_numeric() {
     assert_eq!(price, Some(125));
 }
 
-diesel::table! {
-    /// SQLite's catalogue of the database's tables, views, indexes and
-    /// triggers.
-    sqlite_schema (name) {
-        name -> Text,
-    }
-}
-
-/// Dropping a table with a maintenance trigger in a later migration leaves
-/// none of the replica's own objects for it behind.
-#[test]
-fn dropping_a_maintained_table_leaves_nothing_behind() {
-    let mut conn = apply_schema(BUMP_TAG_SCHEMA);
-    let schema = Pg2Sqlite::default().sql(BUMP_TAG_SCHEMA).unwrap().build_schema().unwrap();
-    let migration = Pg2Sqlite::default()
-        .sql("DROP TABLE mut;")
-        .expect("parse")
-        .translate_to_sql_with_schema(&schema, &Pg2SqliteOptions::default())
-        .expect("translate the drop")
-        .into_vec();
-    for statement in &migration {
-        // Translated DDL cannot be expressed via diesel's typed DSL.
-        diesel::sql_query(statement.as_str())
-            .execute(&mut conn)
-            .unwrap_or_else(|error| panic!("DDL: {error}\n{statement}"));
-    }
-    let left: Vec<String> =
-        sqlite_schema::table.select(sqlite_schema::name).load(&mut conn).unwrap();
-    assert_eq!(left, Vec::<String>::new(), "the drop leaves objects behind");
-}
-
 #[test]
 fn single_trigger_per_event_still_translates() {
     Pg2Sqlite::default()
@@ -328,10 +297,10 @@ fn an_assigning_trigger_naming_a_missing_column_is_refused() {
     );
 }
 
-/// An earlier session's trigger assigning NEW is checked against a trigger
-/// the batch adds to its slot.
+/// A batch translated against an earlier session's schema adds no trigger to
+/// it.
 #[test]
-fn a_later_trigger_beside_an_earlier_session_assignment_is_refused() {
+fn a_trigger_added_against_an_earlier_session_is_refused() {
     let initial = Pg2Sqlite::default()
         .sql(BUMP_TAG_SCHEMA)
         .expect("parse")
@@ -350,7 +319,8 @@ fn a_later_trigger_beside_an_earlier_session_assignment_is_refused() {
         .expect_err("must be refused")
         .to_string();
     assert!(
-        message.contains("`mut_veto` reads NEW.tag, which `mut_bump` assigns"),
+        message
+            .contains("A batch translated against an existing schema queries and writes rows only"),
         "got: {message}"
     );
 }
@@ -392,11 +362,12 @@ fn an_assigning_trigger_after_the_write_beside_another_is_refused() {
     );
 }
 
-/// A trigger assigning NEW whose function a later session replaces with a
+/// A trigger assigning NEW whose function a later statement replaces with a
 /// plain body joins the slot of its neighbour, and each keeps its own WHEN.
 #[test]
 fn an_assignment_turned_plain_keeps_both_conditions() {
-    let earlier = "CREATE TABLE edges (id INT PRIMARY KEY, parent_id INT NOT NULL, tag TEXT);
+    let mut connection = apply_schema(
+        "CREATE TABLE edges (id INT PRIMARY KEY, parent_id INT NOT NULL, tag TEXT);
          CREATE FUNCTION copy_tag() RETURNS trigger AS $$
          BEGIN NEW.tag := 'copied'; RETURN NEW; END;
          $$ LANGUAGE plpgsql;
@@ -406,28 +377,11 @@ fn an_assignment_turned_plain_keeps_both_conditions() {
          CREATE TRIGGER edges_copy BEFORE INSERT ON edges FOR EACH ROW
              WHEN (NEW.parent_id > 10) EXECUTE FUNCTION copy_tag();
          CREATE TRIGGER edges_shape BEFORE INSERT ON edges FOR EACH ROW
-             WHEN (NEW.parent_id = NEW.id) EXECUTE FUNCTION check_edge();";
-    let mut connection = apply_schema(earlier);
-    let initial = Pg2Sqlite::default()
-        .sql(earlier)
-        .expect("parse")
-        .build_schema()
-        .expect("the earlier session builds");
-    let statements = Pg2Sqlite::default()
-        .sql(
-            "CREATE OR REPLACE FUNCTION copy_tag() RETURNS trigger AS $$
-             BEGIN RAISE EXCEPTION 'far parent'; END;
-             $$ LANGUAGE plpgsql;",
-        )
-        .expect("parse")
-        .translate_to_sql_with_schema(&initial, &Pg2SqliteOptions::default())
-        .expect("translate")
-        .into_vec();
-    for statement in &statements {
-        diesel::sql_query(statement.as_str())
-            .execute(&mut connection)
-            .unwrap_or_else(|error| panic!("DDL: {error}\n{statement}"));
-    }
+             WHEN (NEW.parent_id = NEW.id) EXECUTE FUNCTION check_edge();
+         CREATE OR REPLACE FUNCTION copy_tag() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'far parent'; END;
+         $$ LANGUAGE plpgsql;",
+    );
     let insert = |connection: &mut SqliteConnection, id: i32, parent_id: i32| {
         diesel::sql_query(format!("INSERT INTO edges (id, parent_id) VALUES ({id}, {parent_id})"))
             .execute(connection)

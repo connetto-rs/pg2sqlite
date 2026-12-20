@@ -50,25 +50,12 @@ fn pg_temp_qualified_creation_makes_a_temporary_table() {
 }
 
 #[test]
-fn pg_temp_qualified_drop_removes_the_temporary_table() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TEMP TABLE scratch (id INTEGER);
-             DROP TABLE pg_temp.scratch;
-             SELECT 1;"
-        ),
-        [Some("1".to_owned())]
-    );
-}
-
-#[test]
 fn pg_temp_qualified_missing_relation_does_not_use_a_permanent_table() {
     for statement in [
         "SELECT id FROM pg_temp.scratch;",
         "INSERT INTO pg_temp.scratch VALUES (1);",
         "UPDATE pg_temp.scratch SET id = 2;",
         "DELETE FROM pg_temp.scratch;",
-        "DROP TABLE pg_temp.scratch;",
     ] {
         let translated = Pg2Sqlite::default()
             .sql(&format!("CREATE TABLE scratch (id INTEGER); {statement}"))
@@ -92,19 +79,6 @@ fn pg_temp_qualified_missing_relation_does_not_use_a_permanent_table() {
             }
         }
     }
-}
-
-#[test]
-fn pg_temp_qualified_conditional_drop_preserves_a_permanent_table() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE scratch (id INTEGER);
-             INSERT INTO scratch VALUES (1);
-             DROP TABLE IF EXISTS pg_temp.scratch;
-             SELECT id FROM scratch;"
-        ),
-        [Some("1".to_owned())]
-    );
 }
 
 #[test]

@@ -142,31 +142,20 @@ fn execute_ddl(connection: &mut SqliteConnection, statements: &[String]) {
     }
 }
 
-/// Both engines with `batches` applied in order, the replica translating each
-/// batch against the schema the batches before it build.
-fn engines(batches: &[&str]) -> (PgConnection, SqliteConnection) {
+/// Both engines with `batch` applied.
+fn engines(batch: &str) -> (PgConnection, SqliteConnection) {
     let mut postgres = postgres_harness::fresh_database();
     let mut sqlite = establish_connection();
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let mut applied = String::new();
-    for batch in batches {
-        postgres_harness::apply(&mut postgres, batch)
-            .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
-        let translator = Pg2Sqlite::default().sql(batch).expect("parse");
-        let translated = if applied.is_empty() {
-            translator.translate_to_sql(&options)
-        } else {
-            let schema = Pg2Sqlite::default().sql(&applied).unwrap().build_schema().unwrap();
-            translator.translate_to_sql_with_schema(&schema, &options)
-        };
-        execute_ddl(&mut sqlite, &translated.expect("translate").into_vec());
-        applied.push_str(batch);
-    }
+    postgres_harness::apply(&mut postgres, batch)
+        .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
+    let translated = Pg2Sqlite::default().sql(batch).expect("parse").translate_to_sql(&options);
+    execute_ddl(&mut sqlite, &translated.expect("translate").into_vec());
     (postgres, sqlite)
 }
 
-fn assert_agree(batches: &[&str], steps: &[Step]) {
-    let (mut postgres, mut sqlite) = engines(batches);
+fn assert_agree(batch: &str, steps: &[Step]) {
+    let (mut postgres, mut sqlite) = engines(batch);
     for step in steps {
         let expected = run_postgres(&mut postgres, step);
         let actual = run_sqlite(&mut sqlite, step);
@@ -191,7 +180,7 @@ fn update_trigger(key: &str, body: &str) -> String {
 #[test]
 fn a_value_read_from_old_is_kept() {
     assert_agree(
-        &[&update_trigger("INT", "NEW.tag := OLD.tag;")],
+        &update_trigger("INT", "NEW.tag := OLD.tag;"),
         &[Step::Insert { id: 1, tag: "A", note: None }, set_tag(1, "B"), Step::Read],
     );
 }
@@ -201,7 +190,7 @@ fn a_value_read_from_old_is_kept() {
 #[test]
 fn a_value_computed_from_new_runs_on_the_written_value() {
     assert_agree(
-        &[&update_trigger("INT", "NEW.tag := NEW.tag || '!';")],
+        &update_trigger("INT", "NEW.tag := NEW.tag || '!';"),
         &[
             Step::Insert { id: 1, tag: "x", note: None },
             set_tag(1, "x!"),
@@ -217,7 +206,7 @@ fn a_value_computed_from_new_runs_on_the_written_value() {
 #[test]
 fn an_assignment_the_write_already_equals_runs() {
     assert_agree(
-        &[&update_trigger("INT", "NEW.tag := 'fixed'; NEW.note := NEW.note || '!';")],
+        &update_trigger("INT", "NEW.tag := 'fixed'; NEW.note := NEW.note || '!';"),
         &[
             Step::Insert { id: 1, tag: "fixed", note: Some("a") },
             Step::Update { id: 1, change: Change { tag: Some("fixed"), note: Some("b") } },
@@ -230,7 +219,7 @@ fn an_assignment_the_write_already_equals_runs() {
 #[test]
 fn an_update_moving_the_row_key_is_maintained() {
     assert_agree(
-        &[&update_trigger("INTEGER", "NEW.tag := NEW.tag || '!';")],
+        &update_trigger("INTEGER", "NEW.tag := NEW.tag || '!';"),
         &[
             Step::Insert { id: 1, tag: "a", note: None },
             Step::Rekey { id: 1, to: 7, tag: "b" },
@@ -243,47 +232,13 @@ fn an_update_moving_the_row_key_is_maintained() {
 #[test]
 fn an_insert_or_update_trigger_fires_once_per_write() {
     assert_agree(
-        &["CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, note TEXT);
+        "CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, note TEXT);
            CREATE FUNCTION bang() RETURNS trigger LANGUAGE plpgsql AS $$
            BEGIN NEW.tag := NEW.tag || '!'; RETURN NEW; END $$;
            CREATE TRIGGER items_bang BEFORE INSERT OR UPDATE ON items
-               FOR EACH ROW EXECUTE FUNCTION bang();"],
+               FOR EACH ROW EXECUTE FUNCTION bang();",
         &[Step::Insert { id: 1, tag: "x", note: None }, Step::Read, set_tag(1, "y"), Step::Read],
     );
-}
-
-/// A `BEFORE INSERT` trigger created on `stock`, which is then renamed.
-const BEFORE_RENAME: &str = "
-CREATE TABLE stock (id INT PRIMARY KEY, tag TEXT, note TEXT);
-CREATE FUNCTION on_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN NEW.tag := NEW.tag || 'i'; RETURN NEW; END $$;
-CREATE TRIGGER stock_insert BEFORE INSERT ON stock FOR EACH ROW EXECUTE FUNCTION on_insert();
-";
-
-/// Renames `stock` and adds a `BEFORE UPDATE` trigger under the new name.
-const AFTER_RENAME: &str = "
-ALTER TABLE stock RENAME TO items;
-CREATE FUNCTION on_update() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN NEW.tag := NEW.tag || 'u'; RETURN NEW; END $$;
-CREATE TRIGGER items_update BEFORE UPDATE ON items FOR EACH ROW EXECUTE FUNCTION on_update();
-";
-
-fn rename_steps() -> [Step; 4] {
-    [Step::Insert { id: 1, tag: "x", note: None }, Step::Read, set_tag(1, "y"), Step::Read]
-}
-
-/// The trigger created before the rename and the one created after it agree
-/// on which write is a maintenance trigger's own.
-#[test]
-fn triggers_created_either_side_of_a_rename_agree() {
-    assert_agree(&[&format!("{BEFORE_RENAME}{AFTER_RENAME}")], &rename_steps());
-}
-
-/// The same, with the rename translated against a schema an earlier batch
-/// built.
-#[test]
-fn a_rename_in_a_later_migration_keeps_the_triggers_agreeing() {
-    assert_agree(&[BEFORE_RENAME, AFTER_RENAME], &rename_steps());
 }
 
 mod numeric_schema {
@@ -330,12 +285,12 @@ macro_rules! update_priced {
 /// it again.
 #[test]
 fn a_scaled_numeric_assignment_settles() {
-    let (mut postgres, mut sqlite) = engines(&[
+    let (mut postgres, mut sqlite) = engines(
         "CREATE TABLE priced (id INT PRIMARY KEY, price NUMERIC(10,2), note TEXT);
          CREATE FUNCTION fix_price() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN NEW.price := 1.25; RETURN NEW; END $$;
          CREATE TRIGGER priced_fix BEFORE UPDATE ON priced FOR EACH ROW EXECUTE FUNCTION fix_price();",
-    ]);
+    );
     assert_eq!(update_priced!(&mut sqlite), update_priced!(&mut postgres));
 
     // Reading NUMERIC needs `bigdecimal`, which is not a dev-dependency.
@@ -373,7 +328,7 @@ fn policed_trigger(clauses: &str, events: &str) -> String {
 #[test]
 fn an_insert_answers_to_no_update_policy() {
     assert_agree(
-        &[&policed_trigger("USING (false)", "INSERT")],
+        &policed_trigger("USING (false)", "INSERT"),
         &[
             Step::ActAsApp,
             Step::Insert { id: 1, tag: "a", note: None },
@@ -388,7 +343,7 @@ fn an_insert_answers_to_no_update_policy() {
 #[test]
 fn the_row_an_update_trigger_returns_answers_to_with_check() {
     assert_agree(
-        &[&policed_trigger("USING (true) WITH CHECK (tag NOT LIKE '%*')", "INSERT OR UPDATE")],
+        &policed_trigger("USING (true) WITH CHECK (tag NOT LIKE '%*')", "INSERT OR UPDATE"),
         &[
             Step::ActAsApp,
             Step::Insert { id: 1, tag: "a", note: None },
@@ -404,7 +359,7 @@ fn the_row_an_update_trigger_returns_answers_to_with_check() {
 #[test]
 fn using_reads_the_row_before_the_update() {
     assert_agree(
-        &[&policed_trigger("USING (tag NOT LIKE 'b%') WITH CHECK (true)", "INSERT OR UPDATE")],
+        &policed_trigger("USING (tag NOT LIKE 'b%') WITH CHECK (true)", "INSERT OR UPDATE"),
         &[
             Step::ActAsApp,
             Step::Insert { id: 1, tag: "a", note: None },
@@ -452,17 +407,17 @@ fn insert_then_update() -> [Step; 5] {
 #[test]
 fn an_insert_fires_no_update_trigger() {
     assert_agree(
-        &[&format!("{RECORDERS}{ITEMS}{STAMP_ON_INSERT}{RECORD_ON_UPDATE}")],
+        &format!("{RECORDERS}{ITEMS}{STAMP_ON_INSERT}{RECORD_ON_UPDATE}"),
         &insert_then_update(),
     );
 }
 
-/// The `UPDATE` triggers translated in an earlier migration than the
-/// `BEFORE INSERT` trigger skip its write too.
+/// The `UPDATE` triggers created before the `BEFORE INSERT` trigger skip its
+/// write too.
 #[test]
-fn update_triggers_of_an_earlier_migration_skip_a_later_insert_trigger() {
+fn update_triggers_created_before_an_insert_trigger_skip_its_write() {
     assert_agree(
-        &[&format!("{RECORDERS}{ITEMS}{RECORD_ON_UPDATE}"), STAMP_ON_INSERT],
+        &format!("{RECORDERS}{ITEMS}{RECORD_ON_UPDATE}{STAMP_ON_INSERT}"),
         &insert_then_update(),
     );
 }
@@ -471,11 +426,11 @@ fn update_triggers_of_an_earlier_migration_skip_a_later_insert_trigger() {
 #[test]
 fn update_triggers_sharing_a_slot_skip_the_insert_write() {
     assert_agree(
-        &[&format!(
+        &format!(
             "{RECORDERS}{ITEMS}{STAMP_ON_INSERT}
              CREATE TRIGGER items_a AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION record_one();
              CREATE TRIGGER items_b AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION record_two();"
-        )],
+        ),
         &insert_then_update(),
     );
 }
@@ -484,11 +439,11 @@ fn update_triggers_sharing_a_slot_skip_the_insert_write() {
 #[test]
 fn an_insert_or_update_trigger_fires_once_for_the_insert() {
     assert_agree(
-        &[&format!(
+        &format!(
             "{RECORDERS}{ITEMS}{STAMP_ON_INSERT}
              CREATE TRIGGER items_logged AFTER INSERT OR UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION record_two();"
-        )],
+        ),
         &insert_then_update(),
     );
 }
@@ -497,11 +452,11 @@ fn an_insert_or_update_trigger_fires_once_for_the_insert() {
 #[test]
 fn an_update_constraint_trigger_skips_the_insert_write() {
     assert_agree(
-        &[&format!(
+        &format!(
             "{RECORDERS}{ITEMS}{STAMP_ON_INSERT}
              CREATE CONSTRAINT TRIGGER items_checked AFTER UPDATE ON items
                  FOR EACH ROW EXECUTE FUNCTION record_two();"
-        )],
+        ),
         &insert_then_update(),
     );
 }
@@ -511,7 +466,7 @@ fn an_update_constraint_trigger_skips_the_insert_write() {
 #[test]
 fn update_triggers_of_a_policed_table_skip_the_insert_write() {
     assert_agree(
-        &[&format!("{RECORDERS}{}{RECORD_ON_UPDATE}", policed_trigger("USING (true)", "INSERT"))],
+        &format!("{RECORDERS}{}{RECORD_ON_UPDATE}", policed_trigger("USING (true)", "INSERT")),
         &insert_then_update(),
     );
 }

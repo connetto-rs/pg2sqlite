@@ -66,24 +66,6 @@ fn replica_with(pg: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
     connection
 }
 
-/// Applies `migration`, translated under `options` onto the schema `source`
-/// declares, to `connection`.
-fn migrate(
-    connection: &mut SqliteConnection,
-    source: &str,
-    migration: &str,
-    options: &Pg2SqliteOptions,
-) {
-    let schema = Pg2Sqlite::default().sql(source).expect("parse").build_schema().expect("schema");
-    let script = Pg2Sqlite::default()
-        .sql(migration)
-        .expect("parse")
-        .translate_to_sql_with_schema(&schema, options)
-        .expect("translate the migration");
-    script.register_functions(connection).expect("register the helper functions");
-    apply(connection, script.into_vec());
-}
-
 fn delivering() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_delivery_function("delivery_exempt")
 }
@@ -211,16 +193,6 @@ fn dropping_the_trigger_beside_a_cascade_keeps_the_cascade() {
 }
 
 #[test]
-fn dropping_the_referencing_table_keeps_the_trigger_beside_its_cascade() {
-    let mut pg = with_trigger("ON DELETE CASCADE", "\"Audit\"", "INSERT INTO log VALUES (1);");
-    pg.push_str("DROP TABLE sessions;");
-    let mut connection = replica(&pg);
-    connection.batch_execute("INSERT INTO users VALUES (1)").expect("seed");
-    connection.batch_execute("DELETE FROM users").expect("delete");
-    assert_eq!(seen(&mut connection), [1]);
-}
-
-#[test]
 fn two_actions_on_one_row_run_in_declaration_order() {
     for (keys, logged) in [
         (
@@ -249,23 +221,6 @@ fn two_actions_on_one_row_run_in_declaration_order() {
         connection.batch_execute("DELETE FROM users").expect("delete");
         assert_eq!(seen(&mut connection), logged, "{keys}");
     }
-}
-
-#[test]
-fn a_later_migration_moves_an_earlier_cascade_after_its_trigger() {
-    let source = "CREATE TABLE log (seen INT);
-         CREATE TABLE users (id INT PRIMARY KEY);
-         CREATE TABLE sessions (id INT PRIMARY KEY,
-           user_id INT REFERENCES users ON DELETE CASCADE);";
-    let migration = "CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN INSERT INTO log SELECT count(*) FROM sessions WHERE user_id = OLD.id;
-         RETURN NULL; END $$;
-         CREATE TRIGGER \"Audit\" AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION audit();";
-    let mut connection = replica(source);
-    connection.batch_execute(SESSIONS).expect("seed");
-    migrate(&mut connection, source, migration, &Pg2SqliteOptions::default());
-    connection.batch_execute("DELETE FROM users").expect("delete");
-    assert_eq!(seen(&mut connection), [1]);
 }
 
 #[test]
@@ -315,31 +270,6 @@ fn a_delivered_delete_runs_the_cascade_beside_its_trigger_alone() {
     assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![], vec![]));
     deliver(&mut connection, SESSIONS);
     connection.batch_execute("DELETE FROM users").expect("delete");
-    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
-}
-
-#[test]
-fn renaming_the_referenced_table_keeps_its_cascade_after_its_trigger() {
-    let count = "INSERT INTO log SELECT count(*) FROM sessions WHERE user_id = OLD.id;";
-    let source = with_trigger("ON DELETE CASCADE", "\"Audit\"", count);
-    let rename = "ALTER TABLE users RENAME TO people;";
-    let mut connection = replica_with(&format!("{source}{rename}"), &delivering());
-    deliver(
-        &mut connection,
-        "INSERT INTO people (id) VALUES (1); INSERT INTO sessions VALUES (1, 1);",
-    );
-    connection.batch_execute("DELETE FROM people").expect("delete");
-    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
-    let mut connection = replica_with(&source, &delivering());
-    deliver(&mut connection, SESSIONS);
-    migrate(&mut connection, &source, rename, &delivering());
-    connection.batch_execute("DELETE FROM people").expect("delete");
-    assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
-    deliver(
-        &mut connection,
-        "INSERT INTO people (id) VALUES (2); INSERT INTO sessions VALUES (2, 2);",
-    );
-    deliver(&mut connection, "DELETE FROM people");
     assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
 }
 

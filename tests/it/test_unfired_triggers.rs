@@ -5,7 +5,8 @@
 //! execute, a trigger it fires or a foreign key action. One it can never fire
 //! is left off the replica with what its function writes.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use diesel::RunQueryDsl;
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::helpers;
 
@@ -166,23 +167,6 @@ fn a_write_of_the_batch_firing_a_trigger_left_off_the_replica_is_denied() {
     assert!(message.contains("permission denied for table resources"), "{message}");
 }
 
-/// The statements `pg` translates to once [`script_with`] without
-/// `user_grants_founded`, and with `initial`, is in place.
-fn translated_after(initial: &str, pg: &str) -> Vec<String> {
-    translated_on(&script_with(false, initial), pg)
-}
-
-/// The statements `pg` translates to once `seed` is in place.
-fn translated_on(seed: &str, pg: &str) -> Vec<String> {
-    let seed = Pg2Sqlite::default().sql(seed).expect("parse").build_schema().expect("build");
-    Pg2Sqlite::default()
-        .sql(pg)
-        .expect("parse")
-        .translate_to_sql_with_schema(&seed, &options())
-        .expect("translate")
-        .into_vec()
-}
-
 const POSITIVE: &str = "CREATE ROLE anon;
      CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER);
      CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER);
@@ -218,13 +202,17 @@ fn a_trigger_of_the_same_name_on_a_table_the_role_writes_stays_on_the_replica() 
 }
 
 #[test]
-fn a_later_grant_firing_a_seeded_deferred_trigger_queues_its_checks() {
-    let seed = format!(
-        "{POSITIVE}
-         CREATE CONSTRAINT TRIGGER positive AFTER INSERT ON b
-             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_positive();"
-    );
-    let statements = translated_on(&seed, "GRANT INSERT ON b TO anon;");
+fn a_later_grant_firing_a_deferred_trigger_queues_its_checks() {
+    let statements = helpers::translate_pg(
+        &format!(
+            "{POSITIVE}
+             CREATE CONSTRAINT TRIGGER positive AFTER INSERT ON b
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_positive();
+             GRANT INSERT ON b TO anon;"
+        ),
+        &options(),
+    )
+    .expect("the schema translates");
     assert!(creates_deferred_queue(&statements), "{statements:#?}");
 }
 
@@ -247,10 +235,8 @@ fn a_function_whose_writes_cannot_be_read_fires_every_trigger() {
 #[test]
 fn a_later_grant_letting_the_role_fire_the_trigger_emits_it() {
     // Without `user_grants_founded`, what the trigger writes stays off the
-    // replica, so the trigger translates once the role fires it.
-    let statements = translated_after("", "GRANT INSERT ON resources TO anon;");
-    assert!(creates_trigger(&statements, "resources_creator_admin"), "{statements:#?}");
-
+    // replica, so the trigger translates once the role fires it through
+    // `fork_requests_forked`.
     let forking = "CREATE TABLE fork_requests (source INTEGER NOT NULL);
          GRANT SELECT ON fork_requests TO anon;
          CREATE FUNCTION fork_requested() RETURNS trigger
@@ -264,7 +250,11 @@ fn a_later_grant_letting_the_role_fire_the_trigger_emits_it() {
          ALTER FUNCTION fork_requested() OWNER TO writer;
          CREATE TRIGGER fork_requests_forked AFTER INSERT ON fork_requests
              FOR EACH ROW EXECUTE FUNCTION fork_requested();";
-    let statements = translated_after(forking, "GRANT INSERT ON fork_requests TO anon;");
+    let statements = helpers::translate_pg(
+        &script_with(false, &format!("{forking} GRANT INSERT ON fork_requests TO anon;")),
+        &options(),
+    )
+    .expect("the schema translates");
     assert!(creates_trigger(&statements, "resources_creator_admin"), "{statements:#?}");
 }
 
@@ -275,12 +265,17 @@ fn a_later_revoke_leaving_the_role_unable_to_fire_the_trigger_drops_it() {
         .expect("the schema translates");
     assert!(creates_trigger(&statements, "resources_creator_admin"), "{statements:#?}");
 
-    let statements = translated_after(granted, "REVOKE INSERT ON resources FROM anon;");
-    assert!(
-        statements.iter().any(|statement| {
-            statement.starts_with("DROP TRIGGER") && statement.contains("resources_creator_admin")
-        }),
-        "{statements:#?}"
-    );
-    assert!(!creates_trigger(&statements, "resources_creator_admin"), "{statements:#?}");
+    let mut connection = helpers::apply_with_options(
+        &script_with(false, &format!("{granted} REVOKE INSERT ON resources FROM anon;")),
+        &options(),
+    )
+    .expect("the script runs on SQLite");
+    let remaining = diesel::sql_query(
+        "SELECT count(*) AS count FROM sqlite_master
+         WHERE type = 'trigger' AND name = 'resources_creator_admin'",
+    )
+    .get_result::<helpers::Count>(&mut connection)
+    .expect("count the triggers")
+    .count;
+    assert_eq!(remaining, 0);
 }

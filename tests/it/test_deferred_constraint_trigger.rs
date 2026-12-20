@@ -163,24 +163,6 @@ fn dropping_the_trigger_drops_its_check() {
 }
 
 #[test]
-fn dropping_the_table_drops_the_queued_firings_table() {
-    let (mut connection, before_commit) = replica(
-        "DROP TABLE resource_parents;
-         CREATE TABLE resource_parents (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);",
-        &Pg2SqliteOptions::default(),
-    );
-    transaction(
-        &mut connection,
-        &before_commit,
-        "INSERT INTO resources VALUES ('f1', 'folder');
-         INSERT INTO resource_parents VALUES ('f1', 'root');
-         DELETE FROM resource_parents;
-         DELETE FROM resources;",
-    )
-    .expect("the recreated table carries no check");
-}
-
-#[test]
 fn an_immediate_constraint_trigger_fires_at_the_statement() {
     let (mut connection, _) = replica(
         "CREATE FUNCTION no_archive() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -232,7 +214,7 @@ fn constraint_trigger_clauses_postgresql_refuses_are_refused() {
 }
 
 #[test]
-fn a_later_batch_runs_and_drops_the_checks_an_earlier_batch_declared() {
+fn a_later_batch_runs_the_checks_an_earlier_batch_declared() {
     let options = Pg2SqliteOptions::default();
     let earlier = Pg2Sqlite::default().sql(SCHEMA).expect("parse");
     let schema = earlier.build_schema().expect("schema");
@@ -258,12 +240,4 @@ fn a_later_batch_runs_and_drops_the_checks_an_earlier_batch_declared() {
         .expect_err("the later COMMIT runs the earlier check");
     assert!(error.to_string().contains("a folder requires a parent edge"), "{error}");
     connection.batch_execute("ROLLBACK").expect("roll back");
-
-    for statement in later("DROP TRIGGER resources_parent_required ON resources;").into_vec() {
-        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
-    }
-    connection
-        .batch_execute("INSERT INTO resources VALUES ('f1', 'folder')")
-        .expect("no check remains on resources");
-    assert_eq!(resource_ids(&mut connection), ["f1"]);
 }

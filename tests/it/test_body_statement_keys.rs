@@ -616,22 +616,6 @@ fn successful_and_aborted_bodies_leave_no_captured_events() {
 }
 
 #[test]
-fn renaming_a_child_keeps_existing_body_checks_connected() {
-    let source = format!(
-        "{}
-         CREATE TABLE commands (id INT PRIMARY KEY);
-         CREATE FUNCTION remove_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN DELETE FROM p WHERE id = NEW.id; RETURN NEW; END $$;
-         CREATE TRIGGER remove_parent AFTER INSERT ON commands
-         FOR EACH ROW EXECUTE FUNCTION remove_parent();
-         ALTER TABLE t RENAME TO children;",
-        schema("", false),
-    );
-    let mut connection = replica(&source, "INSERT INTO commands VALUES (NEW.id);");
-    assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION);
-}
-
-#[test]
 fn a_nested_repair_does_not_check_an_untouched_outer_row() {
     for repair in [
         "UPDATE t SET id = 101, parent = 11 WHERE id = NEW.id;",
@@ -675,29 +659,6 @@ fn a_nested_identity_change_keeps_the_enclosing_insert_event() {
         "INSERT INTO t VALUES (100, 999); UPDATE t SET parent = 1 WHERE id = 101;",
     );
     assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION);
-}
-
-#[test]
-fn removing_a_key_removes_it_from_existing_body_checks() {
-    for removal in ["ALTER TABLE t DROP COLUMN parent", "DROP TABLE t"] {
-        let source = format!(
-            "CREATE TABLE p (id INT PRIMARY KEY);
-             CREATE TABLE t (id INT PRIMARY KEY, parent INT,
-               CONSTRAINT child_parent FOREIGN KEY (parent) REFERENCES p(id));
-             INSERT INTO p VALUES (1);
-             INSERT INTO t VALUES (2, 1);
-             CREATE TABLE commands (id INT PRIMARY KEY);
-             CREATE FUNCTION remove_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN DELETE FROM p WHERE id = NEW.id; RETURN NEW; END $$;
-             CREATE TRIGGER remove_parent AFTER INSERT ON commands
-             FOR EACH ROW EXECUTE FUNCTION remove_parent();
-             {removal};"
-        );
-        let mut connection = replica(&source, "INSERT INTO commands VALUES (NEW.id);");
-        connection
-            .batch_execute("INSERT INTO requests VALUES (1)")
-            .unwrap_or_else(|error| panic!("{removal} left a stale body check: {error}"));
-    }
 }
 
 diesel::table! {
@@ -757,38 +718,6 @@ fn a_key_added_later_checks_an_existing_body() {
 }
 
 #[test]
-fn changing_key_deferral_reemits_existing_bodies() {
-    for (before, after, deferred) in
-        [("", "DEFERRABLE INITIALLY DEFERRED", true), ("DEFERRABLE INITIALLY DEFERRED", "", false)]
-    {
-        let mut connection = migrated_replica(
-            &schema(before, false),
-            "DELETE FROM p WHERE id = NEW.id; DELETE FROM t;",
-            &format!(
-                "ALTER TABLE t DROP COLUMN parent;
-                 ALTER TABLE t ADD COLUMN parent INT REFERENCES p(id) {after};
-                 UPDATE t SET parent = 1"
-            ),
-        );
-        if deferred {
-            connection.batch_execute("INSERT INTO requests VALUES (1)").unwrap();
-        } else {
-            assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION);
-        }
-    }
-}
-
-#[test]
-fn a_renamed_key_column_keeps_existing_body_checks_connected() {
-    let mut connection = migrated_replica(
-        &schema("", false),
-        "DELETE FROM p WHERE id = NEW.id; DELETE FROM t;",
-        "ALTER TABLE t RENAME COLUMN parent TO ancestor",
-    );
-    assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION);
-}
-
-#[test]
 fn a_replaced_body_gets_the_current_keys_checks() {
     let mut connection = migrated_replica(
         &schema("", false),
@@ -813,34 +742,20 @@ fn a_dropped_policy_keeps_existing_body_checks() {
 
 #[test]
 fn dropping_the_last_body_removes_its_capture_storage() {
-    for migration in
-        ["DROP TRIGGER migrate_body ON commands", "DROP FUNCTION migrate_body() CASCADE"]
-    {
-        let mut connection =
-            migrated_replica(&schema("", false), "DELETE FROM p WHERE id = NEW.id;", migration);
-        connection.batch_execute("INSERT INTO requests VALUES (1)").unwrap();
-        assert_eq!(
-            sqlite_master::table
-                .filter(sqlite_master::name.like("%_body_records"))
-                .count()
-                .get_result::<i64>(&mut connection)
-                .unwrap(),
-            0,
-            "{migration}",
-        );
-    }
-}
-
-#[test]
-fn losing_a_row_identity_removes_existing_body_checks() {
     let mut connection = migrated_replica(
-        "CREATE TABLE p (id INT PRIMARY KEY);
-         CREATE TABLE t (id INT PRIMARY KEY DEFAULT 10, _rowid_ INT, oid INT, rowid INT, parent INT REFERENCES p(id));
-         INSERT INTO t (oid, rowid, parent) VALUES (1, 2, NULL);",
-        "UPDATE t SET parent = 999; INSERT INTO p VALUES (999);",
-        "ALTER TABLE t DROP COLUMN id",
+        &schema("", false),
+        "DELETE FROM p WHERE id = NEW.id;",
+        "DROP TRIGGER migrate_body ON commands",
     );
     connection.batch_execute("INSERT INTO requests VALUES (1)").unwrap();
+    assert_eq!(
+        sqlite_master::table
+            .filter(sqlite_master::name.like("%_body_records"))
+            .count()
+            .get_result::<i64>(&mut connection)
+            .unwrap(),
+        0,
+    );
 }
 
 #[test]

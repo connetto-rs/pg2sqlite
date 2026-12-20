@@ -155,35 +155,6 @@ fn a_failed_truncate_leaves_no_frame_and_no_way_past_the_guards() {
 }
 
 #[test]
-fn what_a_failed_truncate_leaves_does_not_block_a_later_rename() {
-    let schema_pg = "CREATE ROLE app;
-        CREATE TABLE t (id INT PRIMARY KEY, secret INT);
-        CREATE TABLE u (id INT PRIMARY KEY, gone INT);
-        GRANT SELECT, TRUNCATE ON t TO app;
-        GRANT ALL ON u TO app;";
-    let after_drop = format!("{schema_pg} DROP TABLE t;");
-    for migration in [
-        "ALTER TABLE u RENAME TO w;",
-        "ALTER TABLE u RENAME COLUMN gone TO kept;",
-        "ALTER TABLE u DROP COLUMN gone;",
-    ] {
-        let mut connection = replica(schema_pg, "INSERT INTO t VALUES (1, 1);");
-        connection
-            .batch_execute(
-                "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON t
-                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
-            )
-            .expect("inject a failure");
-        run(&mut connection, schema_pg, "TRUNCATE t;").expect_err("the delete fails");
-        // What the failure left names `t`, and SQLite refuses these over a
-        // trigger naming a table that is gone.
-        run(&mut connection, schema_pg, "DROP TABLE t;").expect("t is dropped");
-        run(&mut connection, &after_drop, migration)
-            .unwrap_or_else(|error| panic!("{migration}: {error}"));
-    }
-}
-
-#[test]
 fn a_truncate_fires_no_row_trigger() {
     let schema_pg = "CREATE ROLE app;
         CREATE TABLE t (id INT PRIMARY KEY, parent_id INT REFERENCES t (id) ON DELETE SET NULL);
@@ -262,22 +233,22 @@ fn a_body_truncate_whose_deletes_falsify_its_if_leaves_no_frame() {
 
 #[test]
 fn a_truncate_fires_no_row_trigger_created_earlier_in_its_batch() {
-    let schema_pg = "CREATE ROLE app;
+    let mut connection = SqliteConnection::establish(":memory:").expect("open");
+    delivered_utils::register_nondeterministic_impl(&mut connection, || false).expect("register");
+    let batch = translated(
+        "CREATE ROLE app;
         CREATE TABLE t (id INT PRIMARY KEY);
         CREATE TABLE log (id INT);
         GRANT ALL ON t, log TO app;
         CREATE FUNCTION log_row() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN INSERT INTO log VALUES (OLD.id); RETURN NULL; END $$;";
-    let mut connection = replica(schema_pg, "INSERT INTO t VALUES (1), (2);");
-
-    run(
-        &mut connection,
-        schema_pg,
-        "CREATE TRIGGER t_after_delete AFTER DELETE ON t
-           FOR EACH ROW EXECUTE FUNCTION log_row();
-         TRUNCATE t;",
-    )
-    .expect("the batch runs");
+        BEGIN INSERT INTO log VALUES (OLD.id); RETURN NULL; END $$;
+        INSERT INTO t VALUES (1), (2);
+        CREATE TRIGGER t_after_delete AFTER DELETE ON t
+          FOR EACH ROW EXECUTE FUNCTION log_row();
+        TRUNCATE t;",
+        None,
+    );
+    apply(&mut connection, &batch).expect("the batch runs");
     assert_eq!(count(&mut connection, "t"), 0);
     assert_eq!(count(&mut connection, "log"), 0);
 }

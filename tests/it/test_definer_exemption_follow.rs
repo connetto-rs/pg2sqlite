@@ -41,10 +41,6 @@ fn base(owner_attributes: &str) -> String {
 const TRIGGER: &str =
     "CREATE TRIGGER docs_log AFTER INSERT ON docs FOR EACH ROW EXECUTE FUNCTION log_doc();";
 
-/// A dropped draft table, which ends the stretch of statements translated
-/// against one schema.
-const DRAFT: &str = "CREATE TABLE drafts (id INTEGER); DROP TABLE drafts;";
-
 /// `source` translated and installed on SQLite.
 fn installed(source: &str) -> SqliteConnection {
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
@@ -75,7 +71,7 @@ fn docs_log(source: &str) -> Option<String> {
 fn a_definer_trigger_follows_each_change_to_its_owners_exemptions() {
     const ENABLE: &str = "ALTER TABLE secrets ENABLE ROW LEVEL SECURITY;";
     const SECRETS_OWNED: &str = "ALTER TABLE secrets OWNER TO secrets_owner;";
-    let cases: [(&str, String, &str); 8] = [
+    let cases: [(&str, String, &str); 7] = [
         ("BYPASSRLS", String::new(), ENABLE),
         ("BYPASSRLS", ENABLE.to_owned(), "ALTER TABLE secrets DISABLE ROW LEVEL SECURITY;"),
         (
@@ -84,7 +80,6 @@ fn a_definer_trigger_follows_each_change_to_its_owners_exemptions() {
             "ALTER TABLE secrets FORCE ROW LEVEL SECURITY;",
         ),
         ("", format!("{SECRETS_OWNED} {ENABLE}"), "ALTER TABLE secrets OWNER TO trigger_owner;"),
-        ("BYPASSRLS", ENABLE.to_owned(), "DROP TABLE secrets;"),
         ("", ENABLE.to_owned(), "ALTER ROLE trigger_owner BYPASSRLS;"),
         ("", format!("{SECRETS_OWNED} {ENABLE}"), "GRANT secrets_owner TO trigger_owner;"),
         (
@@ -95,9 +90,9 @@ fn a_definer_trigger_follows_each_change_to_its_owners_exemptions() {
     ];
     for (owner_attributes, setup, change) in cases {
         let base = base(owner_attributes);
-        let before = docs_log(&format!("{base}{setup}{DRAFT}{TRIGGER}"));
-        let changed_first = docs_log(&format!("{base}{setup}{DRAFT}{change}{TRIGGER}"));
-        let changed_later = docs_log(&format!("{base}{setup}{TRIGGER}{DRAFT}{change}"));
+        let before = docs_log(&format!("{base}{setup}{TRIGGER}"));
+        let changed_first = docs_log(&format!("{base}{setup}{change}{TRIGGER}"));
+        let changed_later = docs_log(&format!("{base}{setup}{TRIGGER}{change}"));
         assert_ne!(before, changed_first, "{change} changes nothing after {setup}");
         assert_eq!(changed_later, changed_first, "{change} after {setup}");
     }
