@@ -51,6 +51,7 @@ use crate::{
     impls::{
         object_name::{
             append_suffix, last_ident, quoted_ident, resolve_translation_table, stored_table_name,
+            target_object_name, written_ident,
         },
         translator_impls::{
             create_trigger::{delivery_guard, merge_conditions, without_delivery_guard},
@@ -129,7 +130,13 @@ pub(crate) fn folded(name: &ObjectName) -> String {
 }
 
 pub(crate) fn folded_ident(ident: &Ident) -> String {
-    if ident.quote_style.is_some() { ident.value.clone() } else { ident.value.to_ascii_lowercase() }
+    folded_value(&ident.value, ident.quote_style.is_some())
+}
+
+/// The name PostgreSQL stores for the identifier `value`, delimited when
+/// `quoted` holds.
+pub(crate) fn folded_value(value: &str, quoted: bool) -> String {
+    if quoted { value.to_owned() } else { value.to_ascii_lowercase() }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -181,34 +188,65 @@ pub(crate) fn owned_name(
     Ok(ObjectName(qualifier.into_iter().chain(name.0.last().cloned()).collect()))
 }
 
+/// The name PostgreSQL stores for `trigger`, by which it orders a table's
+/// triggers.
+pub(crate) fn folded_trigger_name(trigger: &impl TriggerLike) -> String {
+    folded_value(trigger.name(), trigger.name_is_quoted())
+}
+
+/// The name of `trigger`, quoted as written.
+pub(crate) fn trigger_name(trigger: &impl TriggerLike) -> ObjectName {
+    ObjectName(vec![ObjectNamePart::Identifier(written_ident(
+        trigger.name(),
+        trigger.name_is_quoted(),
+    ))])
+}
+
+/// The name of the table or view `trigger` fires on, as the trigger names it.
+pub(crate) fn trigger_relation_name(trigger: &impl TriggerLike) -> ObjectName {
+    target_object_name(&trigger.target_relation_name())
+}
+
+/// The identity of the table or view `trigger` fires on.
+pub(crate) fn trigger_table_key(trigger: &impl TriggerLike) -> TableKey {
+    let target = trigger.target_relation_name();
+    TableKey {
+        temporary: target
+            .schema()
+            .is_some_and(|schema| is_temporary_schema(schema, target.schema_is_quoted())),
+        name: folded_value(target.name(), target.name_is_quoted()),
+    }
+}
+
 /// The folded table and trigger name identifying `trigger`, since PostgreSQL
 /// scopes a trigger name to its table.
-pub(crate) fn trigger_key(trigger: &CreateTrigger) -> (TableKey, String) {
-    (table_key(&trigger.table_name), folded(&trigger.name))
+pub(crate) fn trigger_key(trigger: &impl TriggerLike) -> (TableKey, String) {
+    (trigger_table_key(trigger), folded_trigger_name(trigger))
 }
 
 /// Whether `trigger` is a row trigger firing before or after the write, which
 /// gives it a place in its slots.
-fn is_slotted(trigger: &CreateTrigger) -> bool {
-    !trigger.is_constraint
-        && Timing::of(trigger.period).is_some()
+pub(crate) fn is_slotted(trigger: &impl TriggerLike) -> bool {
+    trigger.deferral().is_none()
+        && Timing::of(trigger.timing()).is_some()
         && super::transition_rows::runs_per_row(trigger)
 }
 
-fn slots_of(trigger: &CreateTrigger) -> impl Iterator<Item = SlotKey> + '_ {
-    let timing = Timing::of(trigger.period);
-    let table = table_key(&trigger.table_name);
-    trigger.events.iter().filter_map(Event::of).filter_map(move |event| {
+fn slots_of<T: TriggerLike>(trigger: &T) -> impl Iterator<Item = SlotKey> + '_ {
+    let timing = Timing::of(trigger.timing());
+    let table = trigger_table_key(trigger);
+    trigger.events().iter().filter_map(Event::of).filter_map(move |event| {
         timing.map(|timing| SlotKey { table: table.clone(), timing, event })
     })
 }
 
 /// The SQLite name of the part of `trigger` firing on `event`, which is the
 /// trigger's own name when it fires on one event.
-pub(crate) fn part_name(trigger: &CreateTrigger, event: &TriggerEvent) -> ObjectName {
-    match (trigger.events.as_slice(), Event::of(event)) {
-        ([_], _) | (_, None) => trigger.name.clone(),
-        (_, Some(event)) => append_suffix(&trigger.name, &format!("_pg2sqlite_{}", event.word())),
+pub(crate) fn part_name(trigger: &impl TriggerLike, event: &TriggerEvent) -> ObjectName {
+    let name = trigger_name(trigger);
+    match (trigger.events(), Event::of(event)) {
+        ([_], _) | (_, None) => name,
+        (_, Some(event)) => append_suffix(&name, &format!("_pg2sqlite_{}", event.word())),
     }
 }
 
@@ -379,7 +417,7 @@ struct Member<'t> {
 impl<'t> Member<'t> {
     /// A member assigning no field of `NEW`.
     fn plain(trigger: &'t CreateTrigger) -> Self {
-        Self { trigger, name: folded(&trigger.name), assigned: None, undeclared: false }
+        Self { trigger, name: folded_trigger_name(trigger), assigned: None, undeclared: false }
     }
 
     /// A member assigning the fields of `NEW` its function assigns.
@@ -411,7 +449,7 @@ impl<'t> Member<'t> {
     }
 
     fn shown(&self) -> String {
-        last_ident(&self.trigger.name).map_or_else(String::new, |name| name.value.clone())
+        self.trigger.name().to_owned()
     }
 }
 
@@ -423,7 +461,7 @@ fn pair_dependence(
     schema: &ParserDB,
     context: &TranslationContext<'_>,
 ) -> Result<Option<OrderDependence>, Error> {
-    use crate::impls::derived_writes::Footprint;
+    use crate::impls::derived_writes::{Footprint, written_trigger_function};
 
     if let Some(maintenance) = [earlier, later].into_iter().find(|member| {
         member.assigned.is_some() && member.trigger.period != Some(TriggerPeriod::Before)
@@ -431,8 +469,18 @@ fn pair_dependence(
         return Ok(Some(OrderDependence::AfterWrite { maintenance: maintenance.shown() }));
     }
     let Some(assigned) = &earlier.assigned else { return Ok(None) };
-    let first = Footprint::of(earlier.trigger, schema, context)?;
-    let second = Footprint::of(later.trigger, schema, context)?;
+    let first = Footprint::of(
+        earlier.trigger,
+        written_trigger_function(earlier.trigger, schema)?,
+        schema,
+        context,
+    )?;
+    let second = Footprint::of(
+        later.trigger,
+        written_trigger_function(later.trigger, schema)?,
+        schema,
+        context,
+    )?;
     if let Some(column) = assigned.iter().find(|column| second.reads_new(column)) {
         return Ok(Some(OrderDependence::ReadsAssigned {
             earlier: earlier.shown(),
@@ -655,7 +703,7 @@ impl TriggerSlots {
         let mut slots = Self::default();
         let Some(schema) = initial else { return Ok(slots) };
         for trigger in schema.triggers() {
-            if super::create_trigger::is_plain_row_trigger(trigger, schema)? {
+            if super::create_trigger::is_stored_plain_row_trigger(trigger, schema)? {
                 slots.roster.triggers.insert(trigger_key(trigger), trigger.clone());
             } else if is_slotted(trigger) {
                 slots.assigning.triggers.insert(trigger_key(trigger), trigger.clone());
@@ -684,16 +732,18 @@ impl TriggerSlots {
             let members = self.frame_members(&slot);
             let Some(table) = members
                 .first()
-                .map(|member| &member.table_name)
-                .or_else(|| keys.first().map(|key| &key.part.table_name))
+                .map(|member| trigger_relation_name(*member))
+                .or_else(|| keys.first().map(|key| key.part.table_name.clone()))
             else {
                 return Ok(());
             };
-            let name = owned_name(&merged_name(&slot), table, schema)?;
+            let name = owned_name(&merged_name(&slot), &table, schema)?;
             let twins = members
                 .into_iter()
-                .filter(|member| !update_columns(member).is_empty())
-                .map(|member| owned_name(&twin_name(member), &member.table_name, schema))
+                .filter(|member| !update_columns(*member).is_empty())
+                .map(|member| {
+                    owned_name(&twin_name(member), &trigger_relation_name(member), schema)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             self.frames.insert(slot.clone(), twins);
             self.names.insert(slot, name);
@@ -704,16 +754,18 @@ impl TriggerSlots {
             ([], []) => return Ok(()),
             ([], [key]) => key.part.name.clone(),
             ([member], []) => {
-                let event = member.events.iter().find(|event| Event::of(event) == Some(slot.event));
+                let event =
+                    member.events().iter().find(|event| Event::of(event) == Some(slot.event));
                 let name =
-                    event.map_or_else(|| member.name.clone(), |event| part_name(member, event));
-                owned_name(&name, &member.table_name, schema)?
+                    event.map_or_else(|| trigger_name(*member), |event| part_name(*member, event));
+                owned_name(&name, &trigger_relation_name(*member), schema)?
             }
             _ => {
-                let table = members
-                    .first()
-                    .map_or_else(|| &keys[0].part.table_name, |member| &member.table_name);
-                owned_name(&merged_name(&slot), table, schema)?
+                let table = members.first().map_or_else(
+                    || keys[0].part.table_name.clone(),
+                    |member| trigger_relation_name(*member),
+                );
+                owned_name(&merged_name(&slot), &table, schema)?
             }
         };
         self.names.insert(slot, name);
@@ -771,15 +823,15 @@ impl TriggerSlots {
     }
 
     /// Whether `trigger` is one of the plain row triggers these slots hold.
-    pub(crate) fn holds(&self, trigger: &CreateTrigger) -> bool {
+    pub(crate) fn holds(&self, trigger: &impl TriggerLike) -> bool {
         self.roster.triggers.contains_key(&trigger_key(trigger))
     }
 
     /// The SQLite names the slots of `trigger` are emitted under, with the
     /// twins of a framed one.
-    pub(crate) fn names_of<'a>(
+    pub(crate) fn names_of<'a, T: TriggerLike>(
         &'a self,
-        trigger: &'a CreateTrigger,
+        trigger: &'a T,
     ) -> impl Iterator<Item = &'a ObjectName> + 'a {
         slots_of(trigger).flat_map(|slot| {
             self.names.get(&slot).into_iter().chain(self.frames.get(&slot).into_iter().flatten())
@@ -787,7 +839,10 @@ impl TriggerSlots {
     }
 
     /// The framed slots whose trigger runs `trigger`.
-    fn frames_of<'a>(&'a self, trigger: &'a CreateTrigger) -> impl Iterator<Item = SlotKey> + 'a {
+    fn frames_of<'a, T: TriggerLike>(
+        &'a self,
+        trigger: &'a T,
+    ) -> impl Iterator<Item = SlotKey> + 'a {
         let key = trigger_key(trigger);
         frame_slots(trigger).filter(move |slot| {
             self.is_framed(slot)
@@ -797,9 +852,9 @@ impl TriggerSlots {
 
     /// The SQLite names of the framed triggers `trigger` runs from and of
     /// their twins.
-    pub(crate) fn frame_names_of<'a>(
+    pub(crate) fn frame_names_of<'a, T: TriggerLike>(
         &'a self,
-        trigger: &'a CreateTrigger,
+        trigger: &'a T,
     ) -> impl Iterator<Item = &'a ObjectName> + 'a {
         self.frames_of(trigger).flat_map(|slot| {
             self.names.get(&slot).into_iter().chain(self.frames.get(&slot).into_iter().flatten())
@@ -819,7 +874,7 @@ impl TriggerSlots {
     fn after_members(&self, slot: &SlotKey) -> Vec<&CreateTrigger> {
         let mut members = self.roster.members(slot);
         members.extend(self.constraints.members(slot));
-        members.sort_by_key(|member| trigger_key(member));
+        members.sort_by_key(trigger_key);
         members
     }
 
@@ -1313,7 +1368,7 @@ impl TriggerSlots {
             (0, [key]) => return Ok(Some(key.part.clone())),
             (1, []) => {
                 let (_, member, mut part) = parts.remove(0);
-                part.name = owned_name(&part.name, &member.table_name, schema)?;
+                part.name = owned_name(&part.name, &trigger_relation_name(member), schema)?;
                 capture_keys(&mut part, schema, context)?;
                 return Ok(Some(part));
             }
@@ -1385,7 +1440,7 @@ impl TriggerSlots {
                 }
             }
             maintainers.push(FrameMember {
-                twin: owned_name(&twin_name(member), &member.table_name, schema)?,
+                twin: owned_name(&twin_name(member), &trigger_relation_name(member), schema)?,
                 part,
             });
         }
@@ -1401,7 +1456,7 @@ impl TriggerSlots {
             members.push((
                 trigger_key(member).1,
                 FrameMember {
-                    twin: owned_name(&twin_name(member), &member.table_name, schema)?,
+                    twin: owned_name(&twin_name(member), &trigger_relation_name(member), schema)?,
                     part,
                 },
             ));
@@ -1414,7 +1469,8 @@ impl TriggerSlots {
         }
         members.sort_by(|first, second| first.0.cmp(&second.0));
         let members = members.into_iter().map(|(_, member)| member).collect();
-        let Some(table) = self.frame_members(slot).first().map(|member| member.table_name.clone())
+        let Some(table) =
+            self.frame_members(slot).first().map(|member| trigger_relation_name(*member))
         else {
             return Ok((statements, Vec::new()));
         };
@@ -1536,17 +1592,17 @@ fn after_part(
 
 /// The SQLite name of the twin recording that an `UPDATE` named the columns
 /// of `member`'s `UPDATE OF` clause.
-fn twin_name(member: &CreateTrigger) -> ObjectName {
-    append_suffix(&member.name, "_pg2sqlite_of")
+fn twin_name(member: &impl TriggerLike) -> ObjectName {
+    append_suffix(&trigger_name(member), "_pg2sqlite_of")
 }
 
 /// The `AFTER` slots of the table of `trigger` for each event it fires on that
 /// a frame runs, `INSERT` and `UPDATE`, which frame it beside the table's
 /// maintainers on that event.
-fn frame_slots(trigger: &CreateTrigger) -> impl Iterator<Item = SlotKey> + '_ {
-    let table = table_key(&trigger.table_name);
+fn frame_slots<T: TriggerLike>(trigger: &T) -> impl Iterator<Item = SlotKey> + '_ {
+    let table = trigger_table_key(trigger);
     trigger
-        .events
+        .events()
         .iter()
         .filter_map(Event::of)
         .filter(|event| matches!(event, Event::Insert | Event::Update))
@@ -1560,10 +1616,10 @@ fn is_frame_slot(slot: &SlotKey) -> bool {
 }
 
 /// Whether `trigger` is a constraint row trigger, which fires after the write.
-fn is_constraint_row(trigger: &CreateTrigger) -> bool {
-    trigger.is_constraint
+fn is_constraint_row(trigger: &impl TriggerLike) -> bool {
+    trigger.deferral().is_some()
         && matches!(
-            trigger.trigger_object,
+            trigger.orientation(),
             Some(
                 TriggerObjectKind::For(TriggerObject::Row)
                     | TriggerObjectKind::ForEach(TriggerObject::Row)
@@ -1593,9 +1649,9 @@ fn fires_on(part: &CreateTrigger, event: Event) -> bool {
 
 /// The columns an `UPDATE OF` part names, folded and sorted, empty for every
 /// column.
-fn update_columns(part: &CreateTrigger) -> Vec<String> {
+fn update_columns(part: &impl TriggerLike) -> Vec<String> {
     let mut columns: Vec<String> = part
-        .events
+        .events()
         .iter()
         .flat_map(|event| {
             match event {
@@ -1619,15 +1675,15 @@ fn merge(
     parts: Vec<(&CreateTrigger, CreateTrigger)>,
     schema: &ParserDB,
 ) -> Result<CreateTrigger, Error> {
-    let name = owned_name(&merged_name(slot), &parts[0].0.table_name, schema)?;
+    let name = owned_name(&merged_name(slot), &trigger_relation_name(parts[0].0), schema)?;
     let columns = update_columns(&parts[0].1);
     if let Some((member, _)) = parts.iter().find(|(_, part)| update_columns(part) != columns) {
         return Err(Error::forward_refusal(format!(
             "row triggers `{}` and `{}` both fire {} UPDATE on table `{}` but name different \
              UPDATE OF columns. PostgreSQL fires them in name order, which needs one SQLite \
              trigger, and a SQLite trigger cannot tell which columns an UPDATE named.",
-            parts[0].0.name,
-            member.name,
+            trigger_name(parts[0].0),
+            trigger_name(*member),
             slot.timing.word().to_ascii_uppercase(),
             slot.table.name
         )));
@@ -1638,7 +1694,7 @@ fn merge(
         debug_assert!(
             first.as_ref().is_none_or(|first: &CreateTrigger| first.condition == part.condition),
             "shared member `{}` keeps its WHEN inside its body",
-            member.name
+            member.name()
         );
         let mut part = part;
         if let Some(ConditionalStatements::BeginEnd(body)) = part.statements.take() {

@@ -20,7 +20,7 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        CreateFunction, CreateTrigger, Expr, Ident, ObjectNamePart, Select, SelectItem,
+        CreateFunction, Expr, Ident, ObjectNamePart, Select, SelectItem,
         SelectItemQualifiedWildcardKind, Visitor,
     },
     tokenizer::Location,
@@ -30,11 +30,7 @@ use sqlparser_plpgsql::{
     namespace::{FunctionKind, Namespace, Signature, Sql, Write},
 };
 
-use crate::{
-    errors::Error,
-    impls::translator_impls::definer::returns_trigger,
-    traits::schema::{Schema, trigger_function},
-};
+use crate::{errors::Error, impls::translator_impls::definer::returns_trigger};
 
 /// The PL/pgSQL body `text` under `signature`, parsed with every label dropped
 /// that qualifies a reference the bare name reaches the same.
@@ -60,24 +56,15 @@ pub(crate) fn unlabelled_body(
     }
 }
 
-/// The names every statement of the body of the function `trigger` runs in
-/// `schema` reaches, when the body is one whose fields of `NEW` fold, which
-/// declares nothing and nests no block or loop.
-///
-/// # Errors
-///
-/// Returns the errors reading the body returns.
+/// The names every statement of `block`, the body of the trigger function
+/// `function`, reaches in `schema`, when the body is one whose fields of
+/// `NEW` fold, which declares nothing and nests no block or loop.
 pub(crate) fn folded_namespace(
-    trigger: &CreateTrigger,
+    function: &CreateFunction,
+    block: &Block,
     schema: &ParserDB,
-) -> Result<Option<Namespace>, Error> {
-    let Some(body) = &trigger.exec_body else { return Ok(None) };
-    let function = &body.func_desc.name;
-    Ok(trigger_function(schema, function)?.zip(schema.trigger_function_body(function)?).and_then(
-        |(written, block)| {
-            Some(block.sites(&signature(written, schema), |_| true).ok()?.pop()?.namespace)
-        },
-    ))
+) -> Option<Namespace> {
+    Some(block.sites(&signature(function, schema), |_| true).ok()?.pop()?.namespace)
 }
 
 /// `value`, an expression a folded body reaching `namespace` evaluates, with

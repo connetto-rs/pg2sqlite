@@ -1,10 +1,17 @@
 //! The triggers a schema holds once a translation unit has run, as the server
 //! fires them.
 
+use sql_traits::traits::TriggerLike;
 use sqlparser::ast::{CreateTrigger, Statement, TriggerPeriod};
 
 use super::Event;
-use crate::impls::{object_name::last_ident, translator_impls::plpgsql::fold};
+use crate::impls::{
+    object_name::last_ident,
+    translator_impls::{
+        plpgsql::fold,
+        trigger_slots::{folded_trigger_name, folded_value},
+    },
+};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 
@@ -21,13 +28,14 @@ pub(crate) struct FiringTrigger {
 }
 
 impl FiringTrigger {
-    pub(crate) fn of(trigger: &CreateTrigger) -> Option<Self> {
-        trigger.exec_body.as_ref()?;
+    pub(crate) fn of(trigger: &impl TriggerLike) -> Option<Self> {
+        trigger.function_name()?;
+        let table = trigger.target_relation_name();
         Some(Self {
-            name: fold(last_ident(&trigger.name)?),
-            table: fold(last_ident(&trigger.table_name)?),
-            events: trigger.events.iter().map(Event::of).collect(),
-            instead_of: matches!(trigger.period, Some(TriggerPeriod::InsteadOf)),
+            name: folded_trigger_name(trigger),
+            table: folded_value(table.name(), table.name_is_quoted()),
+            events: trigger.events().iter().map(Event::of).collect(),
+            instead_of: matches!(trigger.timing(), Some(TriggerPeriod::InsteadOf)),
         })
     }
 

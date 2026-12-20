@@ -49,14 +49,14 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     structs::ParserDB,
-    traits::{ColumnLike, DatabaseLike, TableLike},
+    traits::{ColumnLike, DatabaseLike, TableLike, TriggerLike},
     utils::walk::walk_relations_mut,
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
-    CreateTable, CreateTrigger, DataType, DropTrigger, Expr, ObjectName, ObjectNamePart,
-    SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableConstraint, TriggerEvent,
-    TriggerPeriod, UnaryOperator,
+    CreateFunction, CreateTable, CreateTrigger, DataType, DropTrigger, Expr, ObjectName,
+    ObjectNamePart, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableConstraint,
+    TriggerEvent, TriggerPeriod, UnaryOperator,
 };
 
 use super::reentry;
@@ -66,7 +66,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        derived_writes::derived_targets,
+        derived_writes::{derived_targets, written_trigger_function},
         function_helpers::{integer_literal, simple_function_expr},
         object_name::{
             append_suffix, last_ident, last_ident_value_or_display, quoted_ident,
@@ -132,11 +132,17 @@ pub(crate) fn record_overlaid_tables<'t>(
         return Ok(());
     }
     let context = TranslationContext::new(options);
-    let seeded: Vec<(&CreateTrigger, &ParserDB)> = initial
+    let seeded: Vec<(&CreateTrigger, Option<&CreateFunction>, &ParserDB)> = initial
         .into_iter()
-        .flat_map(|schema| schema.triggers().map(move |trigger| (trigger, schema)))
+        .flat_map(|schema| {
+            schema.triggers().map(move |trigger| (trigger, trigger.function(schema), schema))
+        })
         .collect();
     let before = derived_targets(seeded.iter().copied(), &context)?;
+    let declared = declared
+        .into_iter()
+        .map(|(trigger, schema)| Ok((trigger, written_trigger_function(trigger, schema)?, schema)))
+        .collect::<Result<Vec<_>, Error>>()?;
     let after = derived_targets(seeded.into_iter().chain(declared), &context)?;
     let writes = |targets: &Option<BTreeSet<String>>, table: &str| {
         targets

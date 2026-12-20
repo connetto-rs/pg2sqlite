@@ -15,7 +15,7 @@
 use alloc::collections::BTreeMap;
 use core::ops::ControlFlow;
 
-use sql_traits::utils::walk::walk_mut;
+use sql_traits::{structs::ConstraintDeferral, traits::TriggerLike, utils::walk::walk_mut};
 use sqlparser::ast::{
     BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef, ConditionalStatements,
     ConstraintCharacteristics, CreateTrigger, DataType, DeferrableInitial, DropTrigger, Expr,
@@ -123,14 +123,12 @@ pub(crate) struct DeferredTrigger {
 impl DeferredTrigger {
     /// The record of `trigger`, `None` unless it is a deferred constraint
     /// trigger.
-    pub(crate) fn of(trigger: &CreateTrigger) -> Option<Self> {
+    pub(crate) fn of(trigger: &impl TriggerLike) -> Option<Self> {
         is_deferred(trigger).then(|| {
             Self {
-                name: trigger.name.clone(),
-                table: last_ident(&trigger.table_name)
-                    .map(|ident| ident.value.to_ascii_lowercase())
-                    .unwrap_or_default(),
-                events: trigger.events.iter().filter_map(DeferredEvent::of).collect(),
+                name: super::trigger_slots::trigger_name(trigger),
+                table: trigger.target_relation_name().name().to_ascii_lowercase(),
+                events: trigger.events().iter().filter_map(DeferredEvent::of).collect(),
             }
         })
     }
@@ -194,11 +192,8 @@ impl DeferredTrigger {
 /// `INITIALLY DEFERRED` without `DEFERRABLE` is deferrable in PostgreSQL, and
 /// `NOT DEFERRABLE INITIALLY DEFERRED` is refused by [`check_clauses`].
 #[must_use]
-pub(crate) fn is_deferred(trigger: &CreateTrigger) -> bool {
-    trigger.is_constraint
-        && trigger.characteristics.as_ref().is_some_and(|characteristics| {
-            characteristics.initially == Some(DeferrableInitial::Deferred)
-        })
+pub(crate) fn is_deferred(trigger: &impl TriggerLike) -> bool {
+    trigger.deferral() == Some(ConstraintDeferral::InitiallyDeferred)
 }
 
 /// Refuses the clauses PostgreSQL refuses on a constraint trigger, and the

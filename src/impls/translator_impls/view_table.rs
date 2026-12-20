@@ -13,9 +13,9 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, TableLike, ViewLike},
 };
 use sqlparser::ast::{
-    ColumnDef, ColumnOption, DataType, Expr, GroupByExpr, Ident, IndexColumn, ObjectName,
-    OrderByExpr, OrderByOptions, PrimaryKeyConstraint, Query, Select, SelectItem, SetExpr,
-    SqliteTableOption, Statement, TableConstraint, TableFactor, TableWithJoins, Value,
+    ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, GroupByExpr, Ident, IndexColumn,
+    ObjectName, OrderByExpr, OrderByOptions, PrimaryKeyConstraint, Query, Select, SelectItem,
+    SetExpr, SqliteTableOption, Statement, TableConstraint, TableFactor, TableWithJoins, Value,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -607,20 +607,21 @@ fn column(
         && let Some(table) = resolve_translation_table(schema, relation)?
         && let Some(declared) = table.columns(schema)?.nth(entry.ordinal())
     {
-        let declared = declared.attribute();
-        let drawn = declared.options.iter().any(|option| {
-            matches!(&option.option, ColumnOption::Default(default) if is_nextval(default))
-        });
-        let data_type =
-            if drawn { serial_of(&declared.data_type, schema) } else { declared.data_type.clone() };
-        let options = declared
-            .options
-            .iter()
-            .filter(|option| {
-                matches!(&option.option, ColumnOption::Default(default) if !is_nextval(default))
-            })
-            .cloned()
-            .collect();
+        let default = declared.default_expression();
+        let declared_type = declared.data_type(schema);
+        let (data_type, options) = match default {
+            Some(default) if is_nextval(default) => (serial_of(declared_type, schema), Vec::new()),
+            Some(default) => {
+                (
+                    declared_type.clone(),
+                    vec![ColumnOptionDef {
+                        name: None,
+                        option: ColumnOption::Default(default.clone()),
+                    }],
+                )
+            }
+            None => (declared_type.clone(), Vec::new()),
+        };
         return Ok(ColumnDef { name: ident, data_type, options });
     }
     let data_type = match context.type_of(expression)? {

@@ -929,3 +929,39 @@ fn a_view_writes_past_the_table_guards_on_a_new_connection() {
     let shown: Vec<bool> = items::table.select(items::shown).load(&mut bob).expect("read items");
     assert_eq!(shown, [false]);
 }
+
+/// The refusal translating `batch` against the starting schema `schema`
+/// answers, with a plain table listed as attached.
+fn starting_schema_refusal(schema: &str, batch: &str) -> String {
+    let schema = Pg2Sqlite::default().sql(schema).expect("parse").build_schema().expect("schema");
+    Pg2Sqlite::default()
+        .sql(batch)
+        .expect("parse")
+        .translate_with_schema(&schema, &options().with_attached_tables("shared", ["notes"]))
+        .expect_err("the starting schema table is refused")
+        .to_string()
+}
+
+#[test]
+fn a_starting_schema_partitioned_table_a_batch_reads_is_refused() {
+    let refusal = starting_schema_refusal(
+        "CREATE TABLE notes (id INT PRIMARY KEY);
+         CREATE TABLE readings (id INT, taken DATE NOT NULL) PARTITION BY RANGE (taken);
+         ALTER TABLE readings ENABLE ROW LEVEL SECURITY;",
+        "SELECT id FROM readings",
+    );
+    assert!(refusal.contains("PARTITION BY cannot be translated"), "{refusal}");
+}
+
+#[test]
+fn a_starting_schema_partition_a_batch_reads_is_refused() {
+    let refusal = starting_schema_refusal(
+        "CREATE TABLE notes (id INT PRIMARY KEY);
+         CREATE TABLE readings (id INT, taken DATE NOT NULL) PARTITION BY RANGE (taken);
+         CREATE TABLE readings_2026 PARTITION OF readings
+             FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+         ALTER TABLE readings_2026 ENABLE ROW LEVEL SECURITY;",
+        "SELECT id FROM readings_2026",
+    );
+    assert!(refusal.contains("PARTITION OF ... cannot be translated"), "{refusal}");
+}

@@ -47,7 +47,7 @@ use sql_traits::{
     errors::DeploymentError,
     parity::{Answer, Case, EngineAnswer, Table, identifier, text_of},
     structs::{ParserDB, WrittenRelation},
-    traits::{ColumnLike, TableLike, ViewLike},
+    traits::{ColumnLike, TableLike, TriggerLike, ViewLike},
 };
 use sqlparser::ast::{Ident, ObjectName, Statement, TableObject, TriggerPeriod};
 
@@ -786,7 +786,7 @@ fn landing<'m, 'n>(
         let view_name = || view.stored_view_name().into_owned();
         if view
             .triggers(schema)
-            .any(|trigger| matches!(trigger.period, Some(TriggerPeriod::InsteadOf)))
+            .any(|trigger| matches!(trigger.timing(), Some(TriggerPeriod::InsteadOf)))
         {
             return Err(UntracedKey::TakenByTrigger(view_name()));
         }

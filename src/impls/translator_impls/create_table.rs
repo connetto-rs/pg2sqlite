@@ -53,6 +53,52 @@ fn reject_case_colliding_columns(
     Ok(())
 }
 
+/// A kind of PostgreSQL table SQLite has no form for, in the order the
+/// translation checks them.
+pub(crate) enum TableKind<'a> {
+    /// `INHERITS (...)`, since SQLite has no table inheritance.
+    Inheriting,
+    /// `PARTITION OF`, since SQLite has no partitioned tables.
+    Partition,
+    /// `OF type`, a table taking its columns from the composite type.
+    Typed(&'a dyn core::fmt::Display),
+    /// `PARTITION BY`, a partitioned parent, which SQLite cannot express any
+    /// more than the partitions it would carry.
+    Partitioned,
+}
+
+impl TableKind<'_> {
+    /// The refusal of the table `table_name` of this kind.
+    pub(crate) fn refusal(&self, table_name: &dyn core::fmt::Display) -> crate::errors::Error {
+        crate::errors::Error::forward_refusal(match self {
+            Self::Inheriting => {
+                format!(
+                    "CREATE TABLE {table_name} ... INHERITS (...) cannot be translated to SQLite. \
+                     SQLite has no table inheritance. Spell out the inherited columns explicitly."
+                )
+            }
+            Self::Partition => {
+                format!(
+                    "CREATE TABLE {table_name} PARTITION OF ... cannot be translated to SQLite. \
+                     SQLite has no partitioned tables."
+                )
+            }
+            Self::Typed(of_type) => {
+                format!(
+                    "CREATE TABLE {table_name} OF {of_type} cannot be translated to SQLite. \
+                     SQLite has no typed tables. Spell out the columns of {of_type} explicitly."
+                )
+            }
+            Self::Partitioned => {
+                format!(
+                    "CREATE TABLE {table_name} ... PARTITION BY cannot be translated to SQLite. \
+                     SQLite has no partitioned tables."
+                )
+            }
+        })
+    }
+}
+
 /// Refuses tables whose columns are all generated expressions.
 pub(crate) fn reject_all_generated_columns(
     table: &CreateTable,
@@ -104,41 +150,19 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
             )));
         }
 
-        // INHERITS has no SQLite equivalent.
-        if self.inherits.is_some() {
-            let table_name = self.name.to_string();
-            return Err(crate::errors::Error::forward_refusal(format!(
-                "CREATE TABLE {table_name} ... INHERITS (...) cannot be translated to SQLite. \
-                 SQLite has no table inheritance. Spell out the inherited columns explicitly."
-            )));
-        }
-
-        // PARTITION OF has no SQLite equivalent.
-        if self.partition_of.is_some() {
-            let table_name = self.name.to_string();
-            return Err(crate::errors::Error::forward_refusal(format!(
-                "CREATE TABLE {table_name} PARTITION OF ... cannot be translated to SQLite. \
-                 SQLite has no partitioned tables."
-            )));
-        }
-
-        // A typed table takes its columns from a composite type.
-        if let Some(of_type) = &self.of_type {
-            let table_name = self.name.to_string();
-            return Err(crate::errors::Error::forward_refusal(format!(
-                "CREATE TABLE {table_name} OF {of_type} cannot be translated to SQLite. \
-                 SQLite has no typed tables. Spell out the columns of {of_type} explicitly."
-            )));
-        }
-
-        // PARTITION BY declares a partitioned parent, which SQLite cannot
-        // express any more than the PARTITION OF children it would carry.
-        if self.partition_by.is_some() {
-            let table_name = self.name.to_string();
-            return Err(crate::errors::Error::forward_refusal(format!(
-                "CREATE TABLE {table_name} ... PARTITION BY cannot be translated to SQLite. \
-                 SQLite has no partitioned tables."
-            )));
+        let kind = if self.inherits.is_some() {
+            Some(TableKind::Inheriting)
+        } else if self.partition_of.is_some() {
+            Some(TableKind::Partition)
+        } else if let Some(of_type) = &self.of_type {
+            Some(TableKind::Typed(of_type))
+        } else if self.partition_by.is_some() {
+            Some(TableKind::Partitioned)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            return Err(kind.refusal(&self.name));
         }
 
         if self.columns.is_empty() && self.query.is_none() {

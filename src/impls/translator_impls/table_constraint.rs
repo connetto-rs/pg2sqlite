@@ -118,14 +118,7 @@ impl crate::traits::translator::TranslatorWithContext for TableConstraint {
             // verbatim, and none has a SQLite form, so each produced SQL that
             // could not run. There is no wildcard arm on purpose: a new
             // `sqlparser` variant fails to compile until it is classified.
-            Self::Exclude(exclude) => {
-                Err(crate::errors::Error::forward_refusal(format!(
-                    "{exclude} cannot be translated. An exclusion constraint enforces that no two \
-                         rows satisfy a comparison, which SQLite has no constraint for. Express it \
-                         with a trigger that raises, or with a unique index where the comparison is \
-                         equality."
-                )))
-            }
+            Self::Exclude(exclude) => Err(exclusion_refusal(exclude)),
             Self::Index(index) => {
                 Err(crate::errors::Error::forward_refusal(format!(
                     "{index} cannot be translated. SQLite declares an index with a CREATE INDEX \
@@ -148,6 +141,15 @@ impl crate::traits::translator::TranslatorWithContext for TableConstraint {
             }
         }
     }
+}
+
+/// The refusal of the exclusion constraint `exclude`.
+pub(crate) fn exclusion_refusal(exclude: &dyn core::fmt::Display) -> crate::errors::Error {
+    crate::errors::Error::forward_refusal(format!(
+        "{exclude} cannot be translated. An exclusion constraint enforces that no two rows \
+         satisfy a comparison, which SQLite has no constraint for. Express it with a trigger that \
+         raises, or with a unique index where the comparison is equality."
+    ))
 }
 
 /// Translates a table-level `CHECK`, refusing the `NOT ENFORCED` spelling.

@@ -128,42 +128,54 @@ pub(crate) fn parsed_body<'f>(
     }
 }
 
-/// The function `trigger` runs and what it does, or `None` when the schema
-/// does not hold the function.
+/// The function the written `trigger` runs, its name resolved as PostgreSQL
+/// resolves it on `CREATE TRIGGER`, or `None` when the schema does not hold
+/// it.
+///
+/// # Errors
+///
+/// Fails as [`trigger_function`] does.
+pub(crate) fn written_trigger_function<'s>(
+    trigger: &CreateTrigger,
+    schema: &'s ParserDB,
+) -> Result<Option<&'s CreateFunction>, Error> {
+    let Some(exec_body) = &trigger.exec_body else { return Ok(None) };
+    trigger_function(schema, &exec_body.func_desc.name)
+}
+
+/// The trigger function `function` with what it does, `None` when the
+/// schema holds no function the trigger runs.
 ///
 /// # Errors
 ///
 /// Fails as [`chain::read`] does.
 fn trigger_chain<'s>(
-    trigger: &CreateTrigger,
+    function: Option<&'s CreateFunction>,
     schema: &'s ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Option<(&'s CreateFunction, Rc<chain::Chain>)>, Error> {
-    let Some(exec_body) = &trigger.exec_body else { return Ok(None) };
-    let Some(function) = trigger_function(schema, &exec_body.func_desc.name)? else {
-        return Ok(None);
-    };
-    Ok(Some((function, chain::read(function, schema, options)?)))
+    function.map(|function| Ok((function, chain::read(function, schema, options)?))).transpose()
 }
 
 /// The tables the derived regions of `triggers` write, folded, read through
 /// every helper their functions call, or `None` when a chain cannot be read
-/// and so may write any table. Each trigger comes with the schema it was
-/// declared against, and an `INSTEAD OF` trigger derives nothing.
+/// and so may write any table. Each trigger comes with the function it runs
+/// and the schema it was declared against, and an `INSTEAD OF` trigger
+/// derives nothing.
 ///
 /// # Errors
 ///
 /// Fails as [`chain::read`] does.
-pub(crate) fn derived_targets<'t>(
-    triggers: impl IntoIterator<Item = (&'t CreateTrigger, &'t ParserDB)>,
+pub(crate) fn derived_targets<'t, T: TriggerLike + 't>(
+    triggers: impl IntoIterator<Item = (&'t T, Option<&'t CreateFunction>, &'t ParserDB)>,
     options: &TranslationContext<'_>,
 ) -> Result<Option<BTreeSet<String>>, Error> {
     let mut written = BTreeSet::new();
-    for (trigger, schema) in triggers {
-        if matches!(trigger.period, Some(TriggerPeriod::InsteadOf)) {
+    for (trigger, function, schema) in triggers {
+        if matches!(trigger.timing(), Some(TriggerPeriod::InsteadOf)) {
             continue;
         }
-        let Some((_, chain)) = trigger_chain(trigger, schema, options)? else { continue };
+        let Some((_, chain)) = trigger_chain(function, schema, options)? else { continue };
         if chain.unreadable.is_some() {
             return Ok(None);
         }
@@ -238,9 +250,10 @@ pub(crate) fn function_writes(
 ///
 /// Fails as [`chain::read`], [`OffReplica::of`], [`hiding_policies`]
 /// and [`TriggerLike::unconfined_definer_read`] do.
-pub(crate) fn definer_hidden_read(
+pub(crate) fn definer_hidden_read<'s>(
     trigger: &CreateTrigger,
-    schema: &ParserDB,
+    function: impl FnOnce() -> Result<Option<&'s CreateFunction>, Error>,
+    schema: &'s ParserDB,
     options: &TranslationContext<'_>,
 ) -> Result<Option<String>, Error> {
     if matches!(trigger.period, Some(TriggerPeriod::InsteadOf))
@@ -251,7 +264,7 @@ pub(crate) fn definer_hidden_read(
     let Some((role, deployment)) = acting_role_and_deployment(schema, options)? else {
         return Ok(None);
     };
-    let Some((_, chain)) = trigger_chain(trigger, schema, options)? else { return Ok(None) };
+    let Some((_, chain)) = trigger_chain(function()?, schema, options)? else { return Ok(None) };
     if let Some(reason) = decides_off_replica(&chain, schema, options)? {
         return Ok(Some(reason));
     }
@@ -530,28 +543,23 @@ impl Footprint {
         Self { new: Columns::Row, writes: true, reads: true }
     }
 
-    /// What `trigger` does, every field read, every table written and read
-    /// when the schema does not hold its function.
+    /// What `trigger`, running `function`, does, every field read, every
+    /// table written and read when the schema does not hold its function.
     ///
     /// # Errors
     ///
     /// Fails as [`chain::read`] does.
     pub(crate) fn of(
-        trigger: &CreateTrigger,
+        trigger: &impl TriggerLike,
+        function: Option<&CreateFunction>,
         schema: &ParserDB,
         options: &TranslationContext<'_>,
     ) -> Result<Self, Error> {
-        let function = trigger
-            .exec_body
-            .as_ref()
-            .map(|exec_body| trigger_function(schema, &exec_body.func_desc.name))
-            .transpose()?
-            .flatten();
         // Translation refuses a trigger whose function the schema lacks first.
         let Some(function) = function else { return Ok(Self::unread()) };
         let chain = chain::read(function, schema, options)?;
         let mut new = chain.new.clone();
-        if let Some(condition) = &trigger.condition {
+        if let Some(condition) = trigger.condition() {
             chain::record_reads(condition, &mut Columns::none(), &mut new);
         }
         Ok(Self {

@@ -1604,7 +1604,16 @@ impl PlPgSqlTranslator {
             .maintenance_undeclared_fields(source_schema)?
             .map(|field| (field.row().name(), stored_ident_name(field.field()).into_owned()))
             .collect();
-        let namespace = folded_namespace(trigger, source_schema)?;
+        let body = match &trigger.exec_body {
+            Some(execution) => {
+                trigger_function(source_schema, &execution.func_desc.name)?
+                    .zip(source_schema.trigger_function_body(&execution.func_desc.name)?)
+            }
+            None => None,
+        };
+        let namespace = body
+            .as_ref()
+            .and_then(|(function, block)| folded_namespace(function, block, source_schema));
         let normalize = |value| {
             Self::fold_trigger_specials_in(
                 without_undeclared(&unlabelled_value(value, namespace.as_ref()), &undeclared),
@@ -1617,10 +1626,7 @@ impl PlPgSqlTranslator {
             .iter()
             .map(|(column, _, value)| (column.clone(), value.clone()))
             .collect::<Vec<_>>();
-        if let Some(execution) = &trigger.exec_body
-            && let Some(function) = trigger_function(source_schema, &execution.func_desc.name)?
-            && let Some(block) = source_schema.trigger_function_body(&execution.func_desc.name)?
-        {
+        if let Some((function, block)) = body {
             Self::open_body(&block, &mut scope, options)?;
             let columns = crate::impls::object_name::resolve_translation_table(
                 source_schema,

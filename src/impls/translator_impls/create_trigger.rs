@@ -1085,10 +1085,7 @@ pub(crate) fn is_plain_row_trigger(
     trigger: &CreateTrigger,
     schema: &ParserDB,
 ) -> Result<bool, crate::errors::Error> {
-    if trigger.is_constraint
-        || !matches!(trigger.period, Some(TriggerPeriod::Before | TriggerPeriod::After))
-        || !super::transition_rows::runs_per_row(trigger)
-    {
+    if !trigger_slots::is_slotted(trigger) {
         return Ok(false);
     }
     let Some(table) = resolve_translation_table(schema, &trigger.table_name)? else {
@@ -1097,6 +1094,19 @@ pub(crate) fn is_plain_row_trigger(
     let mut registered = trigger.clone();
     registered.table_name = table.name.clone();
     Ok(!registered.is_maintenance_trigger(schema)?)
+}
+
+/// Whether the stored `trigger` is a plain row trigger, as
+/// [`is_plain_row_trigger`] reads a written one.
+///
+/// # Errors
+///
+/// Returns an error when the trigger's function body cannot be read.
+pub(crate) fn is_stored_plain_row_trigger(
+    trigger: &<ParserDB as DatabaseLike>::Trigger,
+    schema: &ParserDB,
+) -> Result<bool, crate::errors::Error> {
+    Ok(trigger_slots::is_slotted(trigger) && !trigger.is_maintenance_trigger(schema)?)
 }
 
 #[cfg(all(test, feature = "std"))]

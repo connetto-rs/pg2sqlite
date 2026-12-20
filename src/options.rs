@@ -7,7 +7,7 @@ use sql_traits::{
         ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope, Deployment,
         IdentifierCase, ParserDB,
     },
-    traits::DatabaseLike,
+    traits::{DatabaseLike, TriggerLike},
 };
 use sqlparser::ast::{CreateTable, CreateTrigger, Expr, ObjectName};
 
@@ -1331,10 +1331,9 @@ impl<'a> TranslationContext<'a> {
     /// Whether the replica leaves off the trigger `trigger` creates, as
     /// [`Self::is_left_out_trigger`] reads it.
     #[must_use]
-    pub(crate) fn leaves_out_trigger(&self, trigger: &sqlparser::ast::CreateTrigger) -> bool {
+    pub(crate) fn leaves_out_trigger(&self, trigger: &impl TriggerLike) -> bool {
         let (table, folded) = crate::impls::translator_impls::trigger_slots::trigger_key(trigger);
-        let name = crate::impls::object_name::last_ident_value_or_display(&trigger.name);
-        self.is_left_out_trigger(&name, &table, &folded)
+        self.is_left_out_trigger(trigger.name(), &table, &folded)
     }
 
     /// Why the replica leaves the trigger `name` on `table` off, as
@@ -1405,7 +1404,10 @@ impl<'a> TranslationContext<'a> {
         use sql_traits::traits::DatabaseLike;
         if let Some(schema) = schema {
             for trigger in schema.triggers() {
-                register_table_trigger(&mut self.catalogs.to_mut().table_triggers, trigger);
+                register_table_trigger(
+                    &mut self.catalogs.to_mut().table_triggers,
+                    stored_table_trigger(trigger, schema),
+                );
             }
         }
         self.catalogs.table_triggers.clone()
@@ -1441,9 +1443,10 @@ impl<'a> TranslationContext<'a> {
         });
         self.catalogs.to_mut().every_trigger = seeded
             .into_iter()
-            .flat_map(ParserDB::triggers)
-            .chain(created)
-            .map(table_trigger)
+            .flat_map(|schema| {
+                schema.triggers().map(|trigger| stored_table_trigger(trigger, schema))
+            })
+            .chain(created.map(written_table_trigger))
             .collect();
     }
 
@@ -1634,7 +1637,9 @@ pub(crate) fn follow_table_triggers(
     use crate::impls::object_name::last_ident_value_or_display;
 
     match statement {
-        Statement::CreateTrigger(trigger) => register_table_trigger(triggers, trigger),
+        Statement::CreateTrigger(trigger) => {
+            register_table_trigger(triggers, written_table_trigger(trigger));
+        }
         Statement::DropTrigger(drop) => {
             let name = last_ident_value_or_display(&drop.trigger_name);
             let table = drop.table_name.as_ref().map(table_key);
@@ -1648,11 +1653,7 @@ pub(crate) fn follow_table_triggers(
 }
 
 /// Records `trigger` in `triggers`, in place of one of its name on its table.
-fn register_table_trigger(
-    triggers: &mut Vec<TableTrigger>,
-    trigger: &sqlparser::ast::CreateTrigger,
-) {
-    let registered = table_trigger(trigger);
+fn register_table_trigger(triggers: &mut Vec<TableTrigger>, registered: TableTrigger) {
     triggers.retain(|kept| {
         kept.table != registered.table || !kept.name.eq_ignore_ascii_case(&registered.name)
     });
@@ -1660,16 +1661,38 @@ fn register_table_trigger(
 }
 
 /// What `trigger` keeps of the trigger it creates.
-pub(crate) fn table_trigger(trigger: &sqlparser::ast::CreateTrigger) -> TableTrigger {
+pub(crate) fn written_table_trigger(trigger: &sqlparser::ast::CreateTrigger) -> TableTrigger {
+    table_trigger(trigger, trigger.exec_body.as_ref().map(|body| body.func_desc.name.clone()))
+}
+
+/// What the stored `trigger` keeps of itself, its function named as the
+/// catalog declares it.
+pub(crate) fn stored_table_trigger(
+    trigger: &<ParserDB as DatabaseLike>::Trigger,
+    schema: &ParserDB,
+) -> TableTrigger {
+    use sql_traits::traits::FunctionLike;
+
+    let function = trigger
+        .function(schema)
+        .map(|function| crate::impls::object_name::target_object_name(&function.target_name()));
+    table_trigger(trigger, function)
+}
+
+/// What `trigger`, which runs the function `function` names, keeps of the
+/// trigger it creates.
+fn table_trigger(trigger: &impl TriggerLike, function: Option<ObjectName>) -> TableTrigger {
+    use crate::impls::translator_impls::trigger_slots::{folded_trigger_name, trigger_table_key};
+
     TableTrigger {
-        folded_name: crate::impls::translator_impls::trigger_slots::folded(&trigger.name),
-        name: crate::impls::object_name::last_ident_value_or_display(&trigger.name),
-        table: table_key(&trigger.table_name),
-        events: trigger.events.clone(),
-        period: trigger.period,
+        folded_name: folded_trigger_name(trigger),
+        name: trigger.name().to_owned(),
+        table: trigger_table_key(trigger),
+        events: trigger.events().to_vec(),
+        period: trigger.timing(),
         row_level: crate::impls::translator_impls::transition_rows::runs_per_row(trigger),
-        condition: trigger.condition.clone(),
-        function: trigger.exec_body.as_ref().map(|body| body.func_desc.name.clone()),
+        condition: trigger.condition().map(|condition| Expr::Nested(Box::new(condition.clone()))),
+        function,
     }
 }
 
