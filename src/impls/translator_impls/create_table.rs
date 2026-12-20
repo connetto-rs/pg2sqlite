@@ -222,7 +222,11 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
         let is_ctas = self.query.is_some();
 
         let query = match &self.query {
-            Some(q) => Some(Box::new(q.translate_with_warnings(schema, options, emit)?)),
+            Some(query) => {
+                let written = options.written_schema().unwrap_or(schema);
+                let pinned = super::view_outputs::pin_outputs(query, written)?;
+                Some(Box::new(pinned.translate_with_warnings(schema, options, emit)?))
+            }
             None => None,
         };
 

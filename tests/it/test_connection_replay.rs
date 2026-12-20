@@ -190,6 +190,26 @@ fn replayed_ctas_wildcard_preserves_merged_outer_join_values() {
         assert_eq!(rows, expected);
     }
 }
+/// A replayed `TEMP` table created from `SELECT *` keeps the columns its
+/// source had before a later column addition.
+#[test]
+fn replayed_ctas_wildcard_retains_its_source_column_shape() {
+    let script = script(
+        "CREATE TABLE a(id INT PRIMARY KEY);
+         INSERT INTO a VALUES(1);
+         CREATE TEMP TABLE scratch AS SELECT * FROM a;
+         ALTER TABLE a ADD COLUMN future INT NOT NULL DEFAULT 99;",
+    );
+    let files = tempfile::TempDir::new().expect("files");
+    let mut reopened = create_and_reopen(&files, &script);
+    reopened.batch_execute("INSERT INTO scratch VALUES(7)").expect("source column count");
+    let rows = schema::scratch::table
+        .select(schema::scratch::id)
+        .order(schema::scratch::id)
+        .load::<i32>(&mut reopened)
+        .expect("source columns");
+    assert_eq!(rows, [1, 7]);
+}
 
 #[path = "connection_replay/headers.rs"]
 mod header_coverage;
