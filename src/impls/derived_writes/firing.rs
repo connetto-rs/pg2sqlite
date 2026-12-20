@@ -46,14 +46,10 @@ impl FiringTrigger {
     }
 }
 
-/// The triggers the initial schema and `statements` leave in place, each
-/// created one replacing an earlier one of its name on its table.
-pub(super) fn live_triggers<'a>(
-    initial: impl Iterator<Item = &'a CreateTrigger>,
-    statements: &'a [Statement],
-) -> Vec<&'a CreateTrigger> {
-    let mut triggers: Vec<(&'a CreateTrigger, FiringTrigger)> =
-        initial.filter_map(|trigger| Some((trigger, FiringTrigger::of(trigger)?))).collect();
+/// The triggers `statements` leave in place, each created one replacing an
+/// earlier one of its name on its table.
+pub(super) fn live_triggers(statements: &[Statement]) -> Vec<&CreateTrigger> {
+    let mut triggers: Vec<(&CreateTrigger, FiringTrigger)> = Vec::new();
     for statement in statements {
         match statement {
             Statement::CreateTrigger(trigger) => {

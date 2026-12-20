@@ -114,12 +114,10 @@ fn read_triggers<'a>(
 }
 
 /// A [`TranslationWarning::ReadsLeftToServer`] for each construct the replica
-/// keeps on `schema`, the schema `statements` leave on `initial`, and each
-/// writer it leaves to the server that changes what the construct reads: a
-/// foreign key action where the replica leaves those actions or every
-/// foreign key out, and a trigger the replica leaves to the server whole. A
-/// pair `initial` already holds is reported by the translation that brought
-/// it.
+/// keeps on `schema`, the schema `statements` build, and each writer it leaves
+/// to the server that changes what the construct reads: a foreign key action
+/// where the replica leaves those actions or every foreign key out, and a
+/// trigger the replica leaves to the server whole.
 ///
 /// # Errors
 ///
@@ -127,24 +125,13 @@ fn read_triggers<'a>(
 /// be read, and as [`OffReplica::of`] does.
 pub(crate) fn reads_left_to_server(
     schema: &ParserDB,
-    initial: Option<&ParserDB>,
     statements: &[Statement],
     options: &TranslationContext<'_>,
 ) -> Result<Vec<TranslationWarning>, Error> {
     if !leaves_key_actions(options) && options.get_acting_role().is_none() {
         return Ok(Vec::new());
     }
-    let triggers = live_triggers(initial.into_iter().flat_map(DatabaseLike::triggers), statements);
-    let mut warnings = stale_reads(schema, &triggers, options)?;
-    if let Some(initial) = initial
-        && !warnings.is_empty()
-    {
-        let triggers = live_triggers(initial.triggers(), &[]);
-        let before = TranslationContext::with_complete_schema(options);
-        let reported = stale_reads(initial, &triggers, &before)?;
-        warnings.retain(|warning| !reported.contains(warning));
-    }
-    Ok(warnings)
+    stale_reads(schema, &live_triggers(statements), options)
 }
 
 /// Whether the replica leaves foreign key actions writing rows to the server.
