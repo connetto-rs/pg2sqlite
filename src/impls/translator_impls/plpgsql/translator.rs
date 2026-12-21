@@ -3389,9 +3389,7 @@ fn invokes_volatile<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
             return ControlFlow::Continue(());
         };
         let helper = match crate::impls::translator_impls::sql_helper::declared_helper(
-            &function.name,
-            schema,
-            options,
+            function, schema, options,
         ) {
             Ok(helper) => helper,
             Err(error) => return ControlFlow::Break(Err(error)),

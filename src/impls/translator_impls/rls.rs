@@ -849,10 +849,16 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
     }
     // A volatile policy predicate reaches both the trigger guard and the
     // forwarding WHERE or backing check, two independent draws.
+    let scope =
+        sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
     for gate in [using_gate, visible_gate, check_gate, read_back_gate].into_iter().flatten() {
         for term in gate.permissive().iter().chain(gate.restrictive()) {
             let expr = decided_term(term, table, schema, options)?;
-            let inlined = super::sql_helper::inlined_calls(&expr, schema, options)?;
+            let inlined = super::sql_helper::inlined_calls(
+                &expr,
+                schema,
+                &options.with_pseudo_row_scope(&scope),
+            )?;
             if is_replayable(&scrub_policy_stable_exprs(&inlined, options), options) {
                 continue;
             }

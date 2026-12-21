@@ -158,6 +158,309 @@ fn stored_catalog_names_print_alike_over_both_catalogs() {
     );
 }
 
+mod overloaded_calls {
+    use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, connection::SimpleConnection};
+
+    use super::{local, on_server, with_database};
+
+    const SQL: &str = "
+CREATE FUNCTION pinned() RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$ SELECT 'member' $$;
+CREATE FUNCTION pinned(number INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT number $$;
+CREATE TABLE chosen (name TEXT PRIMARY KEY DEFAULT pinned(), number INTEGER DEFAULT pinned(7));
+CREATE TABLE guarded (name TEXT PRIMARY KEY, number INTEGER);
+ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
+CREATE POLICY guarded_read ON guarded USING (name = pinned() AND number = pinned(7));
+SELECT pinned() AS name, pinned(7) AS number;
+";
+
+    diesel::table! {
+        chosen (name) {
+            name -> Text,
+            number -> Integer,
+        }
+    }
+
+    diesel::table! {
+        guarded (name) {
+            name -> Text,
+            number -> Integer,
+        }
+    }
+
+    #[test]
+    fn overloaded_calls_reach_their_results_over_parser_catalog() {
+        check_calls(false);
+    }
+
+    #[test]
+    fn overloaded_calls_reach_their_results_over_server_catalog() {
+        check_calls(true);
+    }
+
+    fn check_calls(server_catalog: bool) {
+        let expected = with_database(|connection| {
+            connection.batch_execute(SQL).expect("the declarations run");
+            diesel::select((
+                diesel::dsl::sql::<diesel::sql_types::Text>("pinned()"),
+                diesel::dsl::sql::<diesel::sql_types::Integer>("pinned(7)"),
+            ))
+            .get_result::<(String, i32)>(connection)
+            .expect("the calls run")
+        });
+        assert_eq!(expected, ("member".to_owned(), 7));
+        let options =
+            pg2sqlite::prelude::Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
+        let script = if server_catalog {
+            on_server(SQL, |server| server.translate_to_sql(&options))
+                .expect("the server batch translates")
+        } else {
+            local(SQL).translate_to_sql(&options).expect("the parsed batch translates")
+        };
+        {
+            let (position, query) = script
+                .iter()
+                .enumerate()
+                .find(|(_, statement)| statement.starts_with("SELECT "))
+                .expect("the translated query");
+            let mut connection = crate::helpers::applied_script(&script, Some(position));
+            let row = crate::helpers::raw_query::query_row(&mut connection, query, [])
+                .expect("the translated query runs");
+            assert_eq!((row.get::<String>(0), row.get::<i32>(1)), expected);
+            diesel::insert_into(chosen::table)
+                .default_values()
+                .execute(&mut connection)
+                .expect("the defaults run");
+            diesel::insert_into(guarded::table)
+                .values((guarded::name.eq(&expected.0), guarded::number.eq(expected.1)))
+                .execute(&mut connection)
+                .expect("the policy admits the row");
+            assert_eq!(
+                guarded::table
+                    .select((guarded::name, guarded::number))
+                    .get_result::<(String, i32)>(&mut connection)
+                    .expect("the policy reads the row"),
+                expected
+            );
+            assert_eq!(
+                chosen::table
+                    .select((chosen::name, chosen::number))
+                    .get_result::<(String, i32)>(&mut connection)
+                    .expect("the row reads"),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn overloaded_calls_report_postgres_refusals() {
+    let functions = "CREATE FUNCTION pick(number INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT number $$;
+        CREATE FUNCTION pick(number BIGINT) RETURNS BIGINT LANGUAGE sql IMMUTABLE AS $$ SELECT number $$;";
+    for (argument, sqlstate, message) in [
+        ("true", sqlstate::pg::UNDEFINED_FUNCTION, "function pick(boolean) does not exist"),
+        ("", sqlstate::pg::UNDEFINED_FUNCTION, "function pick() does not exist"),
+        (
+            "true, true",
+            sqlstate::pg::UNDEFINED_FUNCTION,
+            "function pick(boolean, boolean) does not exist",
+        ),
+        ("NULL", sqlstate::pg::AMBIGUOUS_FUNCTION, "function pick(unknown) is not unique"),
+    ] {
+        let sql = format!("{functions} SELECT pick({argument});");
+        let server = refusal(&sql);
+        assert_eq!((server.sqlstate(), server.message()), (sqlstate, message));
+        let error = local(&sql)
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect_err("the parsed call is refused");
+        let parsed = error.postgres_error().expect("the refusal carries a SQLSTATE");
+        assert_eq!((parsed.sqlstate(), parsed.message()), (sqlstate, message));
+    }
+}
+
+#[test]
+fn polymorphic_helper_requires_a_typed_argument() {
+    let sql = "CREATE FUNCTION identity_value(anyelement) RETURNS anyelement LANGUAGE sql IMMUTABLE AS $$ SELECT $1 $$; SELECT identity_value(NULL);";
+    let server = refusal(sql);
+    let error = local(sql)
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect_err("an unknown literal cannot bind anyelement");
+    let parsed = error.postgres_error().expect("the refusal carries a SQLSTATE");
+    assert_eq!(server.sqlstate(), sqlstate::pg::DATATYPE_MISMATCH);
+    assert_eq!(
+        server.message(),
+        "could not determine polymorphic type because input has type unknown"
+    );
+    assert_eq!((parsed.sqlstate(), parsed.message()), (server.sqlstate(), server.message()));
+}
+
+#[test]
+fn an_untyped_parameter_calls_the_only_declared_helper() {
+    let declarations = "CREATE FUNCTION increment(number INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT number + 1 $$;";
+    #[derive(diesel::QueryableByName)]
+    struct Answer {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        value: i32,
+    }
+    let expected = with_database(|connection| {
+        connection.batch_execute(declarations).unwrap();
+        connection.batch_execute("PREPARE incremented AS SELECT increment($1) AS value").unwrap();
+        diesel::sql_query("EXECUTE incremented(7)").get_result::<Answer>(connection).unwrap().value
+    });
+    let script = local(&format!("{declarations} SELECT increment($1)"))
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .unwrap();
+    let (position, query) =
+        script.iter().enumerate().find(|(_, statement)| statement.starts_with("SELECT ")).unwrap();
+    let mut connection = crate::helpers::applied_script(&script, Some(position));
+    let row = crate::helpers::raw_query::query_row(&mut connection, query, [7.into()]).unwrap();
+    assert_eq!(row.get::<i32>(0), expected);
+}
+
+#[test]
+fn an_untyped_parameter_keeps_builtin_overloads_after_excluding_a_declared_one() {
+    let declarations = "CREATE FUNCTION power(number BOOLEAN, exponent TEXT) RETURNS DOUBLE PRECISION LANGUAGE sql IMMUTABLE AS $$ SELECT 999.0 $$;";
+    #[derive(diesel::QueryableByName)]
+    struct Answer {
+        #[diesel(sql_type = diesel::sql_types::Double)]
+        value: f64,
+    }
+    let expected = with_database(|connection| {
+        connection.batch_execute(declarations).unwrap();
+        connection.batch_execute("PREPARE powered AS SELECT power(2, $1) AS value").unwrap();
+        diesel::sql_query("EXECUTE powered(3)").get_result::<Answer>(connection).unwrap().value
+    });
+    let script = local(&format!("{declarations} SELECT power(2, $1)"))
+        .translate_to_sql(&Pg2SqliteOptions::default().with_math_functions_available())
+        .unwrap();
+    let query = script.iter().find(|statement| statement.starts_with("SELECT ")).unwrap();
+    assert_eq!(expected, 8.0);
+    assert_eq!(query, "SELECT pow(2, ?1)");
+}
+
+#[test]
+fn an_untyped_parameter_cannot_choose_between_integer_overloads() {
+    let declarations = "CREATE FUNCTION pick(number INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT number $$;
+        CREATE FUNCTION pick(number BIGINT) RETURNS BIGINT LANGUAGE sql IMMUTABLE AS $$ SELECT number $$;";
+    with_database(|connection| {
+        connection.batch_execute(declarations).unwrap();
+        let error = connection.batch_execute("PREPARE picked AS SELECT pick($1)").unwrap_err();
+        let diesel::result::Error::DatabaseError(_, detail) = error else { panic!("{error}") };
+        assert_eq!(detail.message(), "function pick(unknown) is not unique");
+    });
+    let error = local(&format!("{declarations} SELECT pick($1)"))
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("argument types do not select a single overload"),
+        "{error}"
+    );
+}
+
+#[test]
+fn grammar_and_type_casts_do_not_call_declared_functions_of_the_same_name() {
+    let sql = r#"
+CREATE FUNCTION "coalesce"(number INTEGER, fallback INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT 999 $$;
+CREATE FUNCTION date(value BOOLEAN) RETURNS DATE LANGUAGE sql IMMUTABLE AS $$ SELECT DATE '1999-01-01' $$;
+CREATE FUNCTION default_number() RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT coalesce(7, 8) $$;
+CREATE TABLE chosen (number INTEGER, raw TEXT DEFAULT '2020-01-01', day DATE);
+CREATE FUNCTION fill_row() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.day := date(NEW.raw::text);
+    NEW.number := coalesce(7, 8);
+    RETURN NEW;
+END $$;
+CREATE TRIGGER fill_row BEFORE INSERT ON chosen FOR EACH ROW EXECUTE FUNCTION fill_row();
+INSERT INTO chosen (number) VALUES (NULL);
+SELECT number, default_number() AS helper, CAST(day AS TEXT) AS day FROM chosen;
+"#;
+    let expected = with_database(|connection| {
+        connection.batch_execute(sql).unwrap();
+        diesel::select((
+            diesel::dsl::sql::<diesel::sql_types::Integer>("(SELECT number FROM chosen)"),
+            diesel::dsl::sql::<diesel::sql_types::Integer>("default_number()"),
+            diesel::dsl::sql::<diesel::sql_types::Text>("(SELECT day::text FROM chosen)"),
+        ))
+        .get_result::<(i32, i32, String)>(connection)
+        .unwrap()
+    });
+    assert_eq!(expected, (7, 7, "2020-01-01".to_owned()));
+    for script in [
+        local(sql).translate_to_sql(&Pg2SqliteOptions::default()).unwrap(),
+        on_server_to_sql(sql).unwrap(),
+    ] {
+        let (position, query) = script
+            .iter()
+            .enumerate()
+            .find(|(_, statement)| statement.starts_with("SELECT number"))
+            .unwrap();
+        let mut connection = crate::helpers::applied_script(&script, Some(position));
+        let row = crate::helpers::raw_query::query_row(&mut connection, query, []).unwrap();
+        assert_eq!((row.get::<i32>(0), row.get::<i32>(1), row.get::<String>(2)), expected);
+    }
+}
+
+#[test]
+fn a_helper_call_cannot_hide_an_undeclared_body_parameter() {
+    for overloaded in [false, true] {
+        let overload = if overloaded {
+            "CREATE FUNCTION inner_value(number BIGINT) RETURNS BIGINT LANGUAGE sql IMMUTABLE AS $$ SELECT number $$;"
+        } else {
+            ""
+        };
+        let sql = format!("CREATE FUNCTION inner_value(number INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT number $$;
+            {overload}
+            CREATE FUNCTION outer_value(number INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT inner_value($2) $$;
+            SELECT outer_value(1);");
+        let server = refusal(&sql);
+        assert_eq!(server.sqlstate(), sqlstate::pg::UNDEFINED_PARAMETER);
+        assert_eq!(server.message(), "there is no parameter $2");
+        let error = local(&sql).translate_to_sql(&Pg2SqliteOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("$2"), "{error}");
+    }
+}
+
+#[test]
+fn an_unreadable_uncalled_definer_keeps_unrelated_trigger_results() {
+    let sql = "
+CREATE ROLE unreadable_owner;
+CREATE TABLE inputs (id INTEGER);
+CREATE FUNCTION keep_id(number INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $$ SELECT number $$;
+CREATE FUNCTION unreadable() RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN
+    RETURN keep_id(other_database.public.missing());
+END $$;
+ALTER FUNCTION unreadable() OWNER TO unreadable_owner;
+CREATE FUNCTION fill_row() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.id := 7;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER fill_row BEFORE INSERT ON inputs FOR EACH ROW EXECUTE FUNCTION fill_row();
+INSERT INTO inputs VALUES (1);
+SELECT id FROM inputs;
+";
+    let expected = with_database(|connection| {
+        connection.batch_execute(sql).unwrap();
+        diesel::select(diesel::dsl::sql::<diesel::sql_types::Integer>("(SELECT id FROM inputs)"))
+            .get_result::<i32>(connection)
+            .unwrap()
+    });
+    assert_eq!(expected, 7);
+    for script in [
+        local(sql).translate_to_sql(&Pg2SqliteOptions::default()).unwrap(),
+        on_server_to_sql(sql).unwrap(),
+    ] {
+        let (position, query) = script
+            .iter()
+            .enumerate()
+            .find(|(_, statement)| statement.starts_with("SELECT id"))
+            .unwrap();
+        let mut connection = crate::helpers::applied_script(&script, Some(position));
+        let row = crate::helpers::raw_query::query_row(&mut connection, query, []).unwrap();
+        assert_eq!(row.get::<i32>(0), expected);
+    }
+}
+
 #[test]
 fn catalog_literal_text_policy_translates_alike() {
     let sql = "CREATE ROLE member;

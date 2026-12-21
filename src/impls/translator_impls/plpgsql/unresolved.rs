@@ -16,7 +16,7 @@ use alloc::{
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::IdentifierCase,
+    structs::{CallResolution, IdentifierCase},
     traits::{DatabaseLike, FunctionLike, RoleLike, SchemaLike},
     utils::{
         identifier_resolution::stored_ident_name,
@@ -54,7 +54,7 @@ use crate::{
         translator_impls::{
             create_trigger::body_schema,
             definer::definer_owner,
-            sql_helper::{declared_helper, in_pg_catalog, schema_helper, written_in_sql},
+            sql_helper::{declared_helper, in_pg_catalog, resolved_call, written_in_sql},
             trigger_slots::folded,
         },
         unlabelled_body::signature,
@@ -261,7 +261,7 @@ fn denying<DB: sql_traits::traits::DatabaseLike>(
 /// left to the translation. `entered` holds the functions whose calls are
 /// being read.
 fn denied_call<'s, DB: sql_traits::traits::DatabaseLike>(
-    calls: &[ObjectName],
+    calls: &[sqlparser::ast::Function],
     role: &'s Role<DB>,
     schema: &'s DB,
     options: &TranslationContext<'_, DB>,
@@ -269,8 +269,9 @@ fn denied_call<'s, DB: sql_traits::traits::DatabaseLike>(
     entered: &mut Vec<&'s DB::Function>,
 ) -> Option<String> {
     let case = IdentifierCase::AsWritten;
-    for name in calls {
-        let Ok(Some(helper)) = declared_helper(name, schema, options) else { continue };
+    for call in calls {
+        let name = &call.name;
+        let Ok(Some(helper)) = declared_helper(call, schema, options) else { continue };
         let target = helper.target_name();
         if let Some(namespace) = target.schema()
             && schema.schema(namespace).is_some_and(|stored| !stored.has_usage(role, schema))
@@ -475,7 +476,7 @@ impl BodyNames {
 struct Names {
     relations: BTreeSet<String>,
     written: BTreeSet<String>,
-    calls: Vec<ObjectName>,
+    calls: Vec<sqlparser::ast::Function>,
 }
 
 impl Visitor for Names {
@@ -501,16 +502,20 @@ impl Visitor for Names {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         if let Expr::Function(call) = expr {
-            self.calls.push(call.name.clone());
+            self.calls.push(call.clone());
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if let TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } =
-            factor
+        if let TableFactor::Table {
+            name,
+            args: Some(sqlparser::ast::TableFunctionArgs { args, .. }),
+            ..
+        }
+        | TableFactor::Function { name, args, .. } = factor
         {
-            self.calls.push(name.clone());
+            self.calls.push(crate::impls::function_helpers::relation_function(name, args));
         }
         ControlFlow::Continue(())
     }
@@ -577,18 +582,20 @@ pub(crate) fn body_reach<DB: sql_traits::traits::DatabaseLike>(
         functions: BTreeSet::new(),
         definers: BTreeSet::new(),
     };
-    let mut root = Some(declared);
-    let mut pending = vec![function.clone()];
-    while let Some(function) = pending.pop() {
-        if !reach.functions.insert(folded(&function)) {
+    let options = crate::options::Pg2SqliteOptions::default();
+    let options = TranslationContext::new(&options);
+    let mut pending =
+        declared.into_iter().map(|declared| (function.clone(), declared)).collect::<Vec<_>>();
+    let mut visited = Vec::new();
+    while let Some((function, declared)) = pending.pop() {
+        if in_pg_catalog(declared) {
             continue;
         }
-        // A callee the schema cannot settle may reach anything.
-        let declared = match root.take() {
-            Some(declared) => declared.filter(|declared| !in_pg_catalog(*declared)),
-            None => schema_helper(&function, schema).ok()?,
-        };
-        let Some(declared) = declared else { continue };
+        reach.functions.insert(folded(&function));
+        if visited.iter().any(|seen| core::ptr::eq(*seen, declared)) {
+            continue;
+        }
+        visited.push(declared);
         // An owner the schema never declares refuses the translation, on
         // either side of an event.
         if let Ok(Some(owner)) = definer_owner(declared, schema) {
@@ -598,7 +605,35 @@ pub(crate) fn body_reach<DB: sql_traits::traits::DatabaseLike>(
         let BodyNames::Known(names) = names.as_ref() else { return None };
         reach.relations.extend(names.relations.iter().cloned());
         reach.written.extend(names.written.iter().cloned());
-        pending.extend(names.calls.iter().cloned());
+        for call in &names.calls {
+            if !schema
+                .functions_reached_by(call, IdentifierCase::AsWritten)
+                .ok()?
+                .any(|function| !in_pg_catalog(function))
+            {
+                continue;
+            }
+            let argument_types =
+                crate::impls::expression_type::argument_type_names(call, |argument| {
+                    match crate::impls::expression_type::type_name(argument, schema, &options) {
+                        Err(Error::UnresolvedColumnReference { .. }) => Ok(None),
+                        typed => typed,
+                    }
+                })
+                .ok()?;
+            let argument_types = argument_types.iter().map(Option::as_deref).collect::<Vec<_>>();
+            match resolved_call(call, schema, &argument_types).ok()? {
+                Some(CallResolution::Selected(selected)) => {
+                    pending.push((call.name.clone(), selected.function()));
+                }
+                Some(CallResolution::Undetermined(functions)) => {
+                    pending.extend(
+                        functions.into_iter().map(|function| (call.name.clone(), function)),
+                    );
+                }
+                _ => {}
+            }
+        }
     }
     Some(reach)
 }

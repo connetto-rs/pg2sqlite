@@ -283,27 +283,8 @@ pub(crate) fn call_type_name<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    let argument_types = match &call.args {
-        FunctionArguments::None => Vec::new(),
-        FunctionArguments::Subquery(_) => vec![None],
-        FunctionArguments::List(list)
-            if matches!(
-                list.args.as_slice(),
-                [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
-            ) =>
-        {
-            Vec::new()
-        }
-        FunctionArguments::List(list) => {
-            list.args
-                .iter()
-                .map(|argument| {
-                    function_arg_expr(argument)
-                        .map_or(Ok(None), |argument| type_name(argument, schema, options))
-                })
-                .collect::<Result<Vec<_>, Error>>()?
-        }
-    };
+    let argument_types =
+        argument_type_names(call, |argument| type_name(argument, schema, options))?;
     let argument_types: Vec<Option<&str>> = argument_types.iter().map(Option::as_deref).collect();
     if let Some(result) =
         schema.call_result_type_name(call, &argument_types, IdentifierCase::AsWritten)?
@@ -326,6 +307,31 @@ pub(crate) fn call_type_name<DB: sql_traits::traits::DatabaseLike>(
         .zip(last_ident(&call.name))
         .and_then(|(arity, name)| postgis::sqlitegis_result_type(&name.value, arity))
         .map(String::from))
+}
+
+/// The types of the arguments written by `call`.
+pub(crate) fn argument_type_names<'call>(
+    call: &'call Function,
+    mut type_of: impl FnMut(&'call Expr) -> Result<Option<Cow<'call, str>>, Error>,
+) -> Result<Vec<Option<Cow<'call, str>>>, Error> {
+    Ok(match &call.args {
+        FunctionArguments::None => Vec::new(),
+        FunctionArguments::Subquery(_) => vec![None],
+        FunctionArguments::List(list)
+            if matches!(
+                list.args.as_slice(),
+                [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+            ) =>
+        {
+            Vec::new()
+        }
+        FunctionArguments::List(list) => {
+            list.args
+                .iter()
+                .map(|argument| function_arg_expr(argument).map_or(Ok(None), &mut type_of))
+                .collect::<Result<Vec<_>, Error>>()?
+        }
+    })
 }
 
 #[cfg(test)]

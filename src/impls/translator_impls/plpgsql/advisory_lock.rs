@@ -91,7 +91,7 @@ fn held_by_the_writer<DB: sql_traits::traits::DatabaseLike>(
         || call.over.is_some()
         || !call.within_group.is_empty()
         || call.keep.is_some()
-        || schema_helper(&call.name, schema)?.is_some()
+        || schema_helper(call, schema, options)?.is_some()
     {
         return Ok(false);
     }
@@ -113,7 +113,7 @@ fn held_by_the_writer<DB: sql_traits::traits::DatabaseLike>(
     }
     for key in keys.flatten() {
         if walk_relations(key, |_| ControlFlow::Break(())).is_break()
-            || calls_declared_function(key, schema)?
+            || calls_declared_function(key, schema, options)?
         {
             return Err(Error::forward_refusal(format!(
                 "pg_advisory_xact_lock() computes its key `{key}` by reading a relation or \
@@ -131,10 +131,11 @@ fn held_by_the_writer<DB: sql_traits::traits::DatabaseLike>(
 fn calls_declared_function<DB: sql_traits::traits::DatabaseLike>(
     key: &Expr,
     schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     let flow = walk_expressions(key, |expr| {
         let Expr::Function(called) = expr else { return ControlFlow::Continue(()) };
-        match schema_helper(&called.name, schema) {
+        match schema_helper(called, schema, options) {
             Ok(None) => ControlFlow::Continue(()),
             Ok(Some(_)) => ControlFlow::Break(Ok(())),
             Err(error) => ControlFlow::Break(Err(error)),

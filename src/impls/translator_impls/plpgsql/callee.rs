@@ -56,7 +56,7 @@ fn plpgsql_helper<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<&'s DB::Function>, Error> {
-    Ok(declared_helper(&call.name, schema, options)?
+    Ok(declared_helper(call, schema, options)?
         .filter(|helper| helper.stored_language().as_deref() == Some("plpgsql")))
 }
 
@@ -87,7 +87,13 @@ impl PlPgSqlTranslator {
         emit: WarningSink<'_>,
     ) -> Result<Option<Vec<Statement>>, Error> {
         let Statement::Query(query) = statement else { return Ok(None) };
-        let Some(called) = first_helper_call(statement, schema, options)? else {
+        let query_scope = sql_traits::structs::ColumnScope::from_query(
+            query,
+            schema,
+            sql_traits::structs::IdentifierCase::AsWritten,
+        )?;
+        let scoped = options.with_scope(&query_scope);
+        let Some(called) = first_helper_call(statement, schema, &scoped)? else {
             return Ok(None);
         };
         let alone = || {
@@ -105,7 +111,7 @@ impl PlPgSqlTranslator {
         else {
             return Err(alone());
         };
-        let Some(helper) = plpgsql_helper(call, schema, options)? else { return Err(alone()) };
+        let Some(helper) = plpgsql_helper(call, schema, &scoped)? else { return Err(alone()) };
         if !matches!(embedded::expression(query).as_ref(), Expr::Function(_)) {
             return Self::perform_per_row(query, call, helper, scope, schema, options, emit)
                 .map(Some);
