@@ -274,6 +274,8 @@ fn field_aliases_read_as_postgresql_reads_them() {
 fn a_field_postgresql_does_not_recognize_is_refused() {
     let err = translate_err(&format!("{DT_DDL}\nSELECT date_part('weekday', ts) FROM t;"));
     assert!(err.contains("weekday"), "expected a refusal naming the field, got: {err}");
+    let err = translate_err(&format!("{DT_DDL}\nSELECT EXTRACT(DAYOFWEEK FROM ts) FROM t;"));
+    assert!(err.contains("DAYOFWEEK"), "expected a refusal naming the field, got: {err}");
 }
 
 // ── date_trunc
