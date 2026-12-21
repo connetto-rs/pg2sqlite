@@ -1509,6 +1509,22 @@ fn an_interval_column_keeps_only_the_fields_its_type_names() {
     }
 }
 
+/// PostgreSQL 18 refuses each declaration while creating the table, as
+/// `NUMERIC precision 1001 must be between 1 and 1000`, `length for type
+/// varchar must be at least 1` and `length for type bit must be at least 1`.
+#[test]
+fn a_type_modifier_postgresql_refuses_is_refused_as_no_type() {
+    for column in ["NUMERIC(1001)", "VARCHAR(0)", "BIT(0)"] {
+        let refusal = Pg2Sqlite::default()
+            .sql(&format!("CREATE TABLE t (c {column});"))
+            .expect("parse")
+            .translate(&default_opts())
+            .expect_err("expected a refusal")
+            .to_string();
+        assert!(refusal.contains(&format!("PostgreSQL has no type {column}")), "{refusal}");
+    }
+}
+
 #[test]
 fn an_interval_type_with_a_precision_postgresql_lacks_is_refused() {
     let refusal = interval_refusal("interval year(2)", "1 year");

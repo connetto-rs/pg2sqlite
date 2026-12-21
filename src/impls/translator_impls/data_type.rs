@@ -255,11 +255,51 @@ impl crate::traits::translator::TranslatorWithContext for DataType {
         options: &crate::options::TranslationContext<'_, DB>,
         _emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
+        refuse_declaration_postgresql_refuses(self, schema)?;
         translate_data_type(
             crate::impls::type_kind::written_type(self, schema).as_ref(),
             schema,
             options,
         )
+    }
+}
+
+/// Refuses a built-in type whose modifiers PostgreSQL refuses, such as
+/// `NUMERIC(1001)` or `VARCHAR(0)`, which names no type at all.
+///
+/// # Errors
+///
+/// Refuses such a declaration with the type as written.
+fn refuse_declaration_postgresql_refuses<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DataType,
+    schema: &DB,
+) -> Result<(), crate::errors::Error> {
+    if sqlparser_expr_eval::builtin_type(data_type).is_some() {
+        return Ok(());
+    }
+    match data_type {
+        DataType::Interval { .. } => {
+            crate::impls::interval::interval_data_type_typmod(data_type, schema).map(drop)
+        }
+        DataType::Numeric(_)
+        | DataType::Decimal(_)
+        | DataType::Dec(_)
+        | DataType::Varchar(_)
+        | DataType::CharacterVarying(_)
+        | DataType::CharVarying(_)
+        | DataType::Char(_)
+        | DataType::Character(_)
+        | DataType::Bit(_)
+        | DataType::BitVarying(_)
+        | DataType::VarBit(_)
+        | DataType::Time(..)
+        | DataType::Timestamp(..) => {
+            Err(crate::errors::Error::forward_refusal(format!(
+                "PostgreSQL has no type {data_type}. PostgreSQL refuses this declaration, so \
+                 the translation does too."
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
