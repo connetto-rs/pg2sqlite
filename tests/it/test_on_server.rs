@@ -66,6 +66,60 @@ fn refusal(sql: &str) -> pg2sqlite::postgres::ServerRefusal {
     }
 }
 
+mod helper_projection_alias {
+    use diesel::{RunQueryDsl, connection::SimpleConnection};
+
+    use super::{local, on_server, with_database};
+
+    const SQL: &str = "
+CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+CREATE TABLE docs (id TEXT PRIMARY KEY);
+CREATE TABLE doc_grants (doc_id TEXT NOT NULL REFERENCES docs (id), principal_id TEXT NOT NULL);
+CREATE FUNCTION docs_with() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT doc_id FROM doc_grants WHERE principal_id = current_setting('app.user_id', true)
+$$;
+ALTER FUNCTION docs_with() OWNER TO helper_owner;
+GRANT SELECT ON doc_grants TO helper_owner;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_read ON docs FOR SELECT USING (id IN (SELECT docs_with()));
+";
+
+    #[test]
+    fn postgres_stores_the_function_name_as_the_projection_alias() {
+        with_database(|connection| {
+            connection.batch_execute(SQL).expect("the batch runs");
+            let stored = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+                "(SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname = 'docs_read')",
+            ))
+            .get_result::<String>(connection)
+            .expect("the policy reads");
+            assert!(stored.contains("SELECT docs_with() AS docs_with"), "{stored}");
+        });
+    }
+
+    #[test]
+    fn a_set_returning_projection_reads_the_helper_over_both_catalogs() {
+        let options = crate::test_definer_helper_inlining::options();
+        let parsed = local(SQL).translate_to_sql(&options).expect("the batch translates");
+        let server = on_server(SQL, |server| server.translate_to_sql(&options))
+            .expect("the server batch translates");
+        for script in [parsed, server] {
+            let view = script
+                .iter()
+                .find(|statement| statement.starts_with("CREATE VIEW docs "))
+                .expect("the guarded view");
+            assert!(view.contains("id IN (SELECT docs_with FROM docs_with_"), "{view}");
+            let helper = crate::helpers::called_function(&script, view, "docs_with");
+            assert_eq!(helper.columns, ["docs_with"]);
+            assert!(helper.body.contains("doc_id"), "{}", helper.body);
+            assert!(helper.body.contains("doc_grants"), "{}", helper.body);
+            assert!(helper.body.contains("principal_id"), "{}", helper.body);
+            assert!(helper.body.ends_with(" = app_user()"), "{}", helper.body);
+        }
+    }
+}
+
 const NOTES: &str = "CREATE ROLE member;
 CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL);
 GRANT SELECT, INSERT ON notes TO member;
