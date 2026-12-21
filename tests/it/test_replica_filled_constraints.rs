@@ -92,6 +92,47 @@ fn a_filled_check_without_translation_is_dropped_only_when_asked() {
         .expect("the replica dropped the check");
 }
 
+pub(super) fn required_slug_schema() -> String {
+    SCHEMA.replace("slug TEXT,", "slug TEXT NOT NULL,")
+}
+
+#[test]
+fn dropping_an_unsupported_filled_check_keeps_the_filled_not_null() {
+    let schema = required_slug_schema();
+    let error =
+        helpers::translate_default_statements(&schema).expect_err("starts_with has no translation");
+    assert!(error.contains("starts_with"), "{error}");
+
+    let options = Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
+    let output = helpers::translate_sql(&schema, &options).expect("translate");
+    assert!(!output.contains("starts_with"), "{output}");
+    for event in ["insert", "update"] {
+        assert!(
+            output.contains(&format!("CREATE TRIGGER items_items_slug_not_null_{event} ")),
+            "{output}"
+        );
+    }
+
+    let mut connection = helpers::apply_with_options(&schema, &options).expect("apply");
+    diesel::insert_into(items::table)
+        .values((items::id.eq(1), items::name.eq("item")))
+        .execute(&mut connection)
+        .expect("the trigger fills the required slug");
+    assert_eq!(
+        items::table.select(items::slug).first::<Option<String>>(&mut connection).expect("row"),
+        Some("item!".to_owned())
+    );
+    diesel::update(items::table)
+        .set(items::slug.eq("other"))
+        .execute(&mut connection)
+        .expect("the unsupported check is dropped");
+    let error = diesel::update(items::table)
+        .set(items::slug.eq(None::<&str>))
+        .execute(&mut connection)
+        .expect_err("the required slug cannot be cleared");
+    assert!(error.to_string().contains("null value in column \"slug\""), "{error}");
+}
+
 #[test]
 fn a_supported_filled_column_check_is_kept_when_dropping_unsupported_checks() {
     let schema = SCHEMA.replacen(

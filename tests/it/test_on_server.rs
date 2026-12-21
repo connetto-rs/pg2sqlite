@@ -362,6 +362,40 @@ mod check_removal {
 }
 
 mod check_identity {
+    #[test]
+    fn dropping_an_unsupported_filled_check_keeps_not_null_over_both_catalogs() {
+        let sql = crate::test_replica_filled_constraints::required_slug_schema();
+        let options =
+            super::Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
+        let parsed = super::local(&sql).translate_to_sql(&options).expect("parsed catalog");
+        let server = super::on_server(&sql, |server| server.translate_to_sql(&options))
+            .expect("server catalog");
+        for script in [&parsed, &server] {
+            assert!(script.iter().all(|statement| !statement.contains("starts_with")));
+            for event in ["insert", "update"] {
+                let prefix = format!("CREATE TRIGGER items_items_slug_not_null_{event} ");
+                assert!(script.iter().any(|statement| statement.starts_with(&prefix)));
+            }
+        }
+        let error = super::on_server_to_sql(&sql).expect_err("starts_with has no translation");
+        assert!(error.to_string().contains("starts_with"), "{error}");
+        super::with_database(|connection| {
+            use diesel::connection::SimpleConnection;
+            connection.batch_execute(&sql).expect("PostgreSQL accepts the schema");
+            connection
+                .batch_execute("INSERT INTO items (id, name) VALUES (1, 'item')")
+                .expect("the trigger fills the required slug");
+            let error = connection
+                .batch_execute("UPDATE items SET slug = 'other'")
+                .expect_err("PostgreSQL enforces the supported check");
+            assert!(error.to_string().contains("items_check"), "{error}");
+            let error = connection
+                .batch_execute("UPDATE items SET slug = NULL")
+                .expect_err("PostgreSQL enforces NOT NULL");
+            assert!(error.to_string().contains("null value in column \"slug\""), "{error}");
+        });
+    }
+
     use super::{Pg2SqliteOptions, Script, local, on_server_to_sql};
 
     /// The names of the emitted clock-check triggers.
@@ -415,14 +449,33 @@ mod check_identity {
     }
 
     #[test]
-    fn a_not_enforced_clock_check_is_refused_over_both_catalogs() {
-        let sql = "CREATE TABLE stamped (started_at TIMESTAMPTZ, \
-                   CHECK (started_at <= now()) NOT ENFORCED);";
-        let parsed = local(sql)
-            .translate_to_sql(&Pg2SqliteOptions::default())
-            .expect_err("the parsed catalog refuses NOT ENFORCED");
-        let server = on_server_to_sql(sql).expect_err("the server catalog refuses NOT ENFORCED");
-        assert_eq!(server.to_string(), parsed.to_string());
+    fn an_unenforced_clock_check_has_no_triggers_over_both_catalogs() {
+        use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
+
+        let sql = crate::test_clock_checks::UNENFORCED_CLOCK;
+        let parsed =
+            local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("parsed catalog");
+        let server = on_server_to_sql(sql).expect("server catalog");
+        let past = "INSERT INTO stamped (id, started_at) VALUES \
+                    (1, '2000-01-01 00:00:00.000000+00:00')";
+        let future = "INSERT INTO stamped (id, started_at) VALUES \
+                      (2, '9999-01-01 00:00:00.000000+00:00')";
+        super::with_database(|connection| {
+            connection.batch_execute(sql).expect("PostgreSQL accepts the schema");
+            connection.batch_execute(past).expect("PostgreSQL ignores the unenforced check");
+            assert!(connection.batch_execute(future).is_err());
+        });
+        for script in [&parsed, &server] {
+            assert_eq!(trigger_names(script), ["stamped_bounded_insert", "stamped_bounded_update"]);
+            assert!(script.iter().all(|statement| !statement.contains("ignored")));
+            let mut connection = SqliteConnection::establish(":memory:").expect("SQLite");
+            script.register_functions(&mut connection).expect("register functions");
+            for statement in script.iter() {
+                connection.batch_execute(statement).expect("apply");
+            }
+            connection.batch_execute(past).expect("the unenforced check is ignored");
+            assert!(connection.batch_execute(future).is_err());
+        }
     }
 
     #[test]

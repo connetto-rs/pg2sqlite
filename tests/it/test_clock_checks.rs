@@ -61,6 +61,79 @@ const TOLERANT: &str = "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIM
 pub(super) const MIXED_CHECKS: &str = "CREATE TABLE stamped (id INT PRIMARY KEY CHECK (id > 0), \
      started_at TIMESTAMPTZ CHECK (started_at <= now()), note TEXT);";
 
+pub(super) const UNENFORCED_CLOCK: &str = "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ, note TEXT, \
+     CONSTRAINT bounded CHECK (started_at <= now()), \
+     CONSTRAINT ignored CHECK (started_at > now()) NOT ENFORCED);";
+
+#[test]
+fn an_unenforced_clock_check_emits_no_triggers_beside_an_enforced_one() {
+    let output = helpers::translate_default_joined(UNENFORCED_CLOCK).expect("translate");
+    assert!(!output.contains("ignored"), "{output}");
+    for event in ["insert", "update"] {
+        assert!(output.contains(&format!("CREATE TRIGGER stamped_bounded_{event} ")), "{output}");
+    }
+    let mut connection = helpers::apply_default(UNENFORCED_CLOCK).expect("apply");
+    let past = stamp(&mut connection, "-1 hour");
+    let future = stamp(&mut connection, "+1 hour");
+    insert(&mut connection, 1, Some(&past)).expect("the unenforced check is ignored");
+    assert!(refusal(insert(&mut connection, 2, Some(&future))).contains("bounded"));
+    diesel::update(stamped::table.find(1))
+        .set(stamped::started_at.eq(&past))
+        .execute(&mut connection)
+        .expect("an update also ignores the unenforced check");
+}
+
+#[test]
+fn a_caller_built_catalog_without_a_check_name_is_refused() {
+    use std::sync::Arc;
+
+    use pg2sqlite::{
+        errors::{Error, RefusalCategory, TranslationDirection},
+        prelude::Translator,
+    };
+    use sql_traits::{
+        prelude::ParserDBDialect,
+        structs::{
+            ParserDB, ParserDBBuilder, TableAttribute,
+            metadata::{CheckMetadata, ExpressionCalls, TableMetadata},
+        },
+    };
+    use sqlparser::{
+        ast::{Statement, TableConstraint},
+        dialect::PostgreSqlDialect,
+        parser::Parser,
+    };
+
+    let statement = Parser::parse_sql(
+        &PostgreSqlDialect {},
+        "CREATE TABLE stamped (id INT, CHECK (now() > TIMESTAMPTZ '2000-01-01 00:00:00+00'));",
+    )
+    .expect("parse")
+    .remove(0);
+    let Statement::CreateTable(table) = &statement else { panic!("CREATE TABLE") };
+    let table = Arc::new(table.clone());
+    let TableConstraint::Check(check) = &table.constraints[0] else { panic!("CHECK") };
+    let check = Arc::new(TableAttribute::new(Arc::clone(&table), check.clone()));
+    let mut metadata = TableMetadata::default();
+    metadata.add_check_constraint(Arc::clone(&check));
+    let catalog: ParserDB =
+        ParserDBBuilder::new("catalog".to_owned(), ParserDBDialect::new(&PostgreSqlDialect {}))
+            .add_table(Arc::clone(&table), metadata)
+            .expect("table metadata")
+            .add_check_constraint(
+                check,
+                CheckMetadata::new(table, Vec::new(), ExpressionCalls::default()),
+            )
+            .into();
+
+    let error = statement
+        .translate(&catalog, &Pg2SqliteOptions::default())
+        .expect_err("an enforcing trigger needs the catalog constraint name");
+    let Error::TranslationRefusal(refusal) = error else { panic!("unexpected error {error:?}") };
+    assert_eq!(refusal.category(), RefusalCategory::UnrepresentableSemantics);
+    assert_eq!(refusal.direction(), TranslationDirection::PostgreSqlToSqlite);
+}
+
 #[test]
 fn a_plain_check_and_a_clock_check_both_enforce_their_rows() {
     let output = helpers::translate_default_joined(MIXED_CHECKS).expect("translate");

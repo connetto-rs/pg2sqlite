@@ -98,8 +98,8 @@ impl Filled {
     /// `stored` is the table as `written` holds it, the schema the statement
     /// was written against, with the names PostgreSQL gives its checks, and
     /// `relation` its name as PostgreSQL reports it. A table `written` does
-    /// not hold keeps its constraints. Checks marked `NOT ENFORCED` or whose
-    /// translation fails stay for the table translation.
+    /// not hold keeps its constraints. Checks marked `NOT ENFORCED` stay for
+    /// the table translation.
     ///
     /// # Errors
     ///
@@ -128,29 +128,21 @@ impl Filled {
         let dropping = options.is_remove_unsupported_check_constraints_enabled();
         let check_options = options.without_subqueries();
         let mut taken = Vec::new();
-        let mut take = |slot: Slot, check: &'t CheckConstraint| -> Result<(), Error> {
-            if check.enforced == Some(false) || !self.reads_any(&reads(&check.expr)) {
-                return Ok(());
-            }
-            match check.expr.translate_with_warnings(written, &check_options, &mut |_| {}) {
-                Ok(_) => {
-                    taken.push(slot);
-                    Ok(())
-                }
-                Err(_) if dropping => Ok(()),
-                Err(error) => Err(error),
+        let mut take = |slot: Slot, check: &CheckConstraint| {
+            if check.enforced != Some(false) && self.reads_any(&reads(&check.expr)) {
+                taken.push(slot);
             }
         };
         for (column_index, column) in create_table.columns.iter().enumerate() {
             for (option_index, option) in column.options.iter().enumerate() {
                 if let ColumnOption::Check(check) = &option.option {
-                    take(Slot::Column(column_index, option_index), check)?;
+                    take(Slot::Column(column_index, option_index), check);
                 }
             }
         }
         for (index, constraint) in create_table.constraints.iter().enumerate() {
             if let TableConstraint::Check(check) = constraint {
-                take(Slot::Table(index), check)?;
+                take(Slot::Table(index), check);
             }
         }
         let not_null = self.not_null(create_table);
