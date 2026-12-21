@@ -1,30 +1,19 @@
-//! Generated objects accompanying tables and views across the batch.
+//! Generated objects accompanying tables across the batch.
 
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::IdentifierCase,
-    traits::{ForeignKeyLike, TableLike, ViewLike},
+    traits::{ForeignKeyLike, TableLike},
     utils::walk::walk_relations,
 };
-use sqlparser::ast::{
-    CreateTable, CreateTableOptions, CreateView, DropTrigger, Expr, Ident, ObjectName, ObjectType,
-    SqlOption, Statement, Value, ViewColumnDef,
-};
+use sqlparser::ast::{CreateTable, DropTrigger, ObjectName, ObjectType, Statement};
 
-use super::{
-    drop_column_rebuild::{self, fold},
-    view_table::{self, ViewForm, ViewTable},
-};
+use super::drop_column_rebuild::{self, fold};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::{
-        ast_builder,
-        object_name::{sqlite_unqualified_object_name, written_ident},
-    },
-    options::TranslationContext,
+    impls::{ast_builder, object_name::sqlite_unqualified_object_name},
     warnings::{TranslationWarning, WarningSink},
 };
 
@@ -258,23 +247,14 @@ pub(crate) fn reshaped<DB: sql_traits::traits::DatabaseLike>(
     (before, after): (&DB, &DB),
     touched: &Touched,
     boundary: &[Statement],
-    options: &TranslationContext<'_, DB>,
     translate: &mut Translate<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<(Vec<Statement>, Vec<ObjectName>), Error> {
-    let (view_drops, view_creations) =
-        reshaped_views((before, after), boundary, options, translate, &mut *emit)?;
     let mut changes = Vec::new();
     for reached in touched.reached(before)? {
         changes.extend(change(reached, (before, after), boundary, translate, &mut *emit)?);
     }
-    if changes.is_empty() {
-        let mut statements = view_drops;
-        statements.extend(view_creations);
-        return Ok((statements, Vec::new()));
-    }
-
-    let mut statements = view_drops;
+    let mut statements = Vec::new();
     for change in &changes {
         for created in &change.dropped {
             statements.push(drop_of(created)?);
@@ -283,7 +263,6 @@ pub(crate) fn reshaped<DB: sql_traits::traits::DatabaseLike>(
     for change in &changes {
         statements.extend(change.created.iter().cloned());
     }
-    statements.extend(view_creations);
     Ok((
         statements,
         changes
@@ -291,144 +270,4 @@ pub(crate) fn reshaped<DB: sql_traits::traits::DatabaseLike>(
             .map(|change| crate::impls::object_name::stored_table_name(change.table))
             .collect(),
     ))
-}
-
-/// The statements moving each view `before` holds to the form `after` holds
-/// it in, the drops of the forms the replica no longer holds and the
-/// creations of the new ones. A view's table whose shape stays keeps its
-/// rows, and only its guards move. `boundary` is what the statement being
-/// translated emitted, whose drops the replica already holds.
-///
-/// # Errors
-///
-/// Returns a refused translation.
-fn reshaped_views<DB: sql_traits::traits::DatabaseLike>(
-    (before, after): (&DB, &DB),
-    boundary: &[Statement],
-    options: &TranslationContext<'_, DB>,
-    translate: &mut Translate<'_, DB>,
-    emit: WarningSink<'_>,
-) -> Result<(Vec<Statement>, Vec<Statement>), Error> {
-    let gone: Vec<String> = boundary.iter().flat_map(dropped_names).collect();
-    let mut drops = Vec::new();
-    let mut creations = Vec::new();
-    for view in before.views() {
-        let held_name = view_table::sqlite_name(view, before)?;
-        let held = ViewForm::of(view, before, options)?;
-        let kept = after.view_by_target(view.target_name(), IdentifierCase::AsWritten)?;
-        let target = match kept {
-            Some(kept) => ViewForm::of(kept, after, options)?,
-            None => ViewForm::Off,
-        };
-        let dropped = gone.contains(&fold(&held_name));
-        match (held, target, kept) {
-            (ViewForm::Table, ViewForm::Table, Some(kept)) => {
-                let target_name = view_table::sqlite_name(kept, after)?;
-                let was = ViewTable::of(view, before)?.statements(
-                    view,
-                    &held_name,
-                    before,
-                    options,
-                    &mut |_| {},
-                )?;
-                let now = ViewTable::of(kept, after)?.statements(
-                    kept,
-                    &target_name,
-                    after,
-                    options,
-                    emit,
-                )?;
-                if was.first() == now.first() {
-                    for held in was.iter().filter(|held| !now.contains(held)) {
-                        drops.push(drop_of(held)?);
-                    }
-                    creations.extend(now.into_iter().filter(|created| !was.contains(created)));
-                } else {
-                    if !dropped {
-                        drops.push(ast_builder::drop_table(held_name, true));
-                    }
-                    creations.extend(now);
-                }
-            }
-            (ViewForm::View, ViewForm::View, _) | (ViewForm::Off, ViewForm::Off, _) => {}
-            (held, target, kept) => {
-                match held {
-                    ViewForm::Table if !dropped => {
-                        drops.push(ast_builder::drop_table(held_name, true));
-                    }
-                    ViewForm::View if !dropped && kept.is_some() => {
-                        drops.push(ast_builder::drop_view(held_name, true));
-                    }
-                    ViewForm::Table | ViewForm::View | ViewForm::Off => {}
-                }
-                let Some(kept) = kept else { continue };
-                match target {
-                    ViewForm::Table => {
-                        let target_name = view_table::sqlite_name(kept, after)?;
-                        creations.extend(ViewTable::of(kept, after)?.statements(
-                            kept,
-                            &target_name,
-                            after,
-                            options,
-                            emit,
-                        )?);
-                    }
-                    ViewForm::View => {
-                        let (created, warnings) =
-                            translate(&creation(kept), after, ReplicaSide::Target)?;
-                        for warning in warnings {
-                            emit(warning);
-                        }
-                        creations.extend(created);
-                    }
-                    ViewForm::Off => {}
-                }
-            }
-        }
-    }
-    Ok((drops, creations))
-}
-
-/// The `CREATE VIEW` declaring `view` as its schema holds it.
-pub(crate) fn creation<T: ViewLike>(view: &T) -> Statement {
-    let spelled = written_ident;
-    let mut name = Vec::with_capacity(2);
-    if let Some(qualifier) = view.view_schema() {
-        name.push(spelled(qualifier, view.view_schema_is_quoted()));
-    }
-    name.push(spelled(view.view_name(), view.view_name_is_quoted()));
-    let options = if view.is_security_invoker() {
-        CreateTableOptions::With(vec![SqlOption::KeyValue {
-            key: ObjectName::from(vec![Ident::new("security_invoker")]),
-            value: Expr::Value(Value::Boolean(true).with_empty_span()),
-        }])
-    } else {
-        CreateTableOptions::None
-    };
-    Statement::CreateView(CreateView {
-        or_alter: false,
-        or_replace: false,
-        materialized: false,
-        secure: false,
-        name: ObjectName::from(name),
-        name_before_not_exists: false,
-        columns: view
-            .declared_column_names()
-            .iter()
-            .map(|(column, quoted)| {
-                ViewColumnDef { name: spelled(column, *quoted), data_type: None, options: None }
-            })
-            .collect(),
-        query: Box::new(view.definition().clone()),
-        options,
-        cluster_by: Vec::new(),
-        comment: None,
-        with_no_schema_binding: false,
-        if_not_exists: false,
-        temporary: view.is_temporary(),
-        to: None,
-        params: None,
-        copy_grants: false,
-        check_option: None,
-    })
 }

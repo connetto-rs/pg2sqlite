@@ -1071,7 +1071,6 @@ impl Trackers {
                 (before, shape),
                 &touched,
                 boundary,
-                at.context,
                 &mut |statement, schema, side| {
                     let mut warnings = Vec::new();
                     let context = match side {

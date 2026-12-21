@@ -290,6 +290,29 @@ fn a_time_with_time_zone_column_reports_the_zone_it_loses() {
     }
 }
 
+#[test]
+fn a_view_table_column_reports_its_downgrade_once() {
+    let options = Pg2SqliteOptions::default()
+        .with_rls_audit_table_name("rls_audit")
+        .with_acting_role("app")
+        .with_deployment(crate::helpers::deployment::deployment(["app"], []));
+    assert_eq!(
+        locations_under(
+            "CREATE ROLE app;
+             CREATE ROLE mover;
+             CREATE TABLE events (id INT PRIMARY KEY, at TIMETZ);
+             ALTER TABLE events OWNER TO mover;
+             CREATE VIEW event_times AS SELECT id, at FROM events;
+             ALTER VIEW event_times OWNER TO mover;
+             GRANT SELECT ON event_times TO app;
+             CREATE TABLE notes (id INT PRIMARY KEY);
+             ALTER TABLE notes ADD COLUMN title TEXT;",
+            &options,
+        ),
+        [column("event_times", "at")]
+    );
+}
+
 /// The stored-text `CHECK` admits one spelling per instant, UTC text of fixed
 /// width, so a `timestamptz` column compares as PostgreSQL compares it.
 #[test]

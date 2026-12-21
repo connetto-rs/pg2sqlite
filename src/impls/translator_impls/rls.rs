@@ -4159,7 +4159,6 @@ mod tests {
             (&before, &after),
             &touched,
             &parse_statements("DROP TABLE removed;"),
-            &context,
             &mut |statement, schema, _| {
                 let mut warnings = Vec::new();
                 let statements =
