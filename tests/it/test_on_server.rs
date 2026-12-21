@@ -131,6 +131,20 @@ fn stored_catalog_names_print_alike_over_both_catalogs() {
 }
 
 #[test]
+fn catalog_literal_text_policy_translates_alike() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE notes (id INT PRIMARY KEY, team TEXT);
+               GRANT SELECT ON notes TO member;
+               ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY team_read ON notes TO member USING (team = 'eng');";
+    let options = notes_options();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+#[test]
 fn not_enforced_checks_accept_violating_rows_over_both_catalogs() {
     use diesel::{Connection, sqlite::SqliteConnection};
 
@@ -543,6 +557,61 @@ mod view_owner {
             local(sql).translate_to_sql(&options).expect("the parsed batch translates")
         );
     }
+}
+
+#[test]
+fn catalog_literal_text_default_translates_alike() {
+    let sql = "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT DEFAULT '');
+               INSERT INTO notes (id, body) VALUES (1, DEFAULT);";
+    assert_eq!(
+        on_server_to_sql(sql).expect("server translation"),
+        local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("local translation")
+    );
+}
+
+#[test]
+fn catalog_literal_numeric_policy_translates_alike() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE notes (id INT PRIMARY KEY, luck FLOAT);
+               GRANT SELECT ON notes TO member;
+               ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY lucky_read ON notes TO member USING (luck > 0.5);";
+    let options = notes_options();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+#[test]
+fn catalog_literal_numeric_subquery_uses_its_own_scope() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE notes (id INT PRIMARY KEY, luck TEXT);
+               CREATE TABLE charms (luck FLOAT);
+               GRANT SELECT ON notes, charms TO member;
+               ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY lucky_read ON notes TO member
+               USING (EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5));";
+    let options = notes_options();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+#[test]
+fn catalog_literal_value_changing_cast_stays() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE notes (id INT PRIMARY KEY, team TEXT);
+               GRANT SELECT ON notes TO member;
+               ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY team_read ON notes TO member USING (team = 'writer'::varchar(3));";
+    let options = notes_options();
+    let written = local(sql).translate_to_sql(&options).expect("local translation");
+    let stored =
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation");
+    assert_eq!(stored, written);
+    assert!(stored.into_vec().iter().any(|statement| statement.contains("CAST('writer'")));
 }
 
 const NOTES: &str = "CREATE ROLE member;

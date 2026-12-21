@@ -72,16 +72,15 @@ fn scaled_numeric_default(expr: &Expr, scale: u32) -> Result<Option<Expr>, Error
 pub(crate) fn declared_default<DB: sql_traits::traits::DatabaseLike>(
     column: &<DB as DatabaseLike>::Column,
     schema: &DB,
-    options: &Pg2SqliteOptions,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Expr>, Error> {
     let data_type = column.data_type(schema);
     let name = declared_column_ident(column);
     let kind = TypeKind::of(data_type, schema);
-    column
-        .default_expression()
+    bare_default(column, schema, options)?
         .map(|expr| {
             let scaled = sqlparser_expr_eval::minimal_parentheses(scaled_default(
-                data_type, &name, expr, schema,
+                data_type, &name, &expr, schema,
             )?);
             if kind == TypeKind::Uuid && is_blob_uuid_representation(options) {
                 wrap_uuid_column_default(&name, scaled, options)
@@ -97,6 +96,25 @@ pub(crate) fn declared_default<DB: sql_traits::traits::DatabaseLike>(
             } else {
                 Ok(scaled)
             }
+        })
+        .transpose()
+}
+
+/// Normalizes a column's default against its declared destination type.
+pub(crate) fn bare_default<DB: sql_traits::traits::DatabaseLike>(
+    column: &DB::Column,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Expr>, Error> {
+    column
+        .default_expression()
+        .map(|expression| {
+            crate::impls::scope_context::bare_literals(
+                expression.clone(),
+                Some(column.data_type(schema).spelled(schema).as_ref()),
+                schema,
+                options,
+            )
         })
         .transpose()
 }
@@ -320,7 +338,13 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
                     .unwrap_or(o)
                     .translate_with_warnings(schema, options, emit);
             };
-            let scaled = scaled_default(declared.as_ref(), &column.name, expr, schema)?;
+            let expression = crate::impls::scope_context::bare_literals(
+                expr.clone(),
+                Some(declared.as_ref().spelled(schema).as_ref()),
+                schema,
+                options,
+            )?;
+            let scaled = scaled_default(declared.as_ref(), &column.name, &expression, schema)?;
             let default_expr = if is_uuid_data_type(declared.as_ref(), schema)
                 && is_blob_uuid_representation(options)
             {

@@ -1736,7 +1736,7 @@ impl Parts {
         for name in &self.names {
             let default = match table
                 .column(name, schema, COLUMN_LOOKUP_CASE)?
-                .and_then(|column| column.default_expression())
+                .map_or(Ok(None), |column| super::column::bare_default(column, schema, &options))?
             {
                 Some(expr) => {
                     parenthesize_default(expr.translate_with_warnings(schema, &options, emit)?)

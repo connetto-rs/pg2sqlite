@@ -4571,6 +4571,14 @@ impl crate::traits::translator::TranslatorWithContext for Expr {
         options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
+        if !options.literal_casts_normalized()
+            && !matches!(self, Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+        {
+            let expression =
+                crate::impls::scope_context::bare_literals(self.clone(), None, schema, options)?;
+            let normalized = options.with_literal_casts_normalized(true);
+            return expression.translate_with_warnings(schema, &normalized, emit);
+        }
         let translated = self.translate_unfinished(schema, options, emit)?;
         crate::impls::jsonb::finish(self, translated, schema, options)
     }

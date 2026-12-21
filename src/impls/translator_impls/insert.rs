@@ -914,9 +914,9 @@ pub(crate) fn default_expr_for_column<DB: sql_traits::traits::DatabaseLike>(
 
     // The raw default goes untranslated, through the caller's expression path.
     if !column.is_serial(schema)
-        && let Some(expr) = column.default_expression()
+        && let Some(expression) = super::column::bare_default(column, schema, options)?
     {
-        return Ok(expr.clone());
+        return Ok(expression);
     }
 
     if column.is_nullable(schema)?

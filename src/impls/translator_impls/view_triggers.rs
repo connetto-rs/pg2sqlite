@@ -1003,7 +1003,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
             .running_privileges(runner, schema)?
             .unwrap_or_else(|| Held::all(self.outputs.len()));
         let write = match (self.event, &key) {
-            (Event::Insert, _) => self.insert(&held, schema),
+            (Event::Insert, _) => self.insert(&held, schema, options)?,
             (Event::Update, Some(key)) => self.update(&held, key),
             (Event::Delete | Event::Truncate, Some(key)) => {
                 Some(format!("DELETE FROM {} WHERE {}", self.relation, self.identity(key)))
@@ -1202,45 +1202,53 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
     /// The insert PostgreSQL makes on the relation, of every column the view
     /// passes through that the writing role may insert into, a column the
     /// insert leaves `NULL` taking the relation's default, `None` for none.
-    fn insert(&self, held: &Held, schema: &DB) -> Option<String> {
+    fn insert(
+        &self,
+        held: &Held,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Option<String>, Error> {
+        let (table_columns, view_outputs) = match &self.base {
+            WrittenRelation::Table { columns, .. }
+            | WrittenRelation::ForeignTable { columns, .. } => (columns.as_slice(), &[][..]),
+            WrittenRelation::View { .. } => (&[][..], self.outputs.as_slice()),
+        };
+        let outputs = self
+            .outputs
+            .iter()
+            .zip(table_columns)
+            .enumerate()
+            .filter_map(|(position, (output, column))| {
+                column.map(|column| (position, output, Some(column)))
+            })
+            .chain(
+                view_outputs.iter().enumerate().map(|(position, output)| (position, output, None)),
+            );
         let mut columns = Vec::new();
         let mut values = Vec::new();
-        for (position, output) in self.outputs.iter().enumerate() {
+        for (position, output, table_column) in outputs {
             let Some(column) = &output.written else { continue };
             if !held.holds(Event::Insert, position) {
                 continue;
             }
             let value = format!("NEW.{}", quoted(&output.name));
-            values.push(match self.default(position, schema) {
+            let default = table_column
+                .filter(|column| !column.is_serial(schema))
+                .map_or(Ok(None), |column| super::column::bare_default(column, schema, options))?;
+            values.push(match default {
                 Some(default) => format!("COALESCE({value}, {default})"),
                 None => value,
             });
             columns.push(column.to_string());
         }
-        (!columns.is_empty()).then(|| {
+        Ok((!columns.is_empty()).then(|| {
             format!(
                 "INSERT INTO {} ({}) VALUES ({})",
                 self.relation,
                 columns.join(", "),
                 values.join(", ")
             )
-        })
-    }
-
-    /// The default of the table column the output column at `position`
-    /// writes, `None` for a view, a serial, whose rowid alias draws its value,
-    /// and a column without one.
-    fn default(&self, position: usize, schema: &DB) -> Option<&Expr> {
-        let (WrittenRelation::Table { columns, .. }
-        | WrittenRelation::ForeignTable { columns, .. }) = &self.base
-        else {
-            return None;
-        };
-        let column = columns.get(position).copied().flatten()?;
-        if column.is_serial(schema) {
-            return None;
-        }
-        column.default_expression()
+        }))
     }
 
     /// The output column at each position passing a column of the written
