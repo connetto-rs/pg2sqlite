@@ -1058,7 +1058,6 @@ fn a_shadowed_permanent_table_is_named_qualified_in_view_refusals() {
 }
 
 #[test]
-#[ignore = "waits for pg_diesel own temporary relations"]
 fn a_shadowed_permanent_table_is_named_alike_over_both_catalogs() {
     let options = notes_options();
     assert_eq!(
