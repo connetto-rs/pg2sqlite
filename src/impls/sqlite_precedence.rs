@@ -51,8 +51,7 @@ fn precedence(expression: &Expr) -> u8 {
         | Expr::IsNotDistinctFrom(_, _)
         | Expr::In { .. }
         | Expr::Between { .. }
-        | Expr::Like { .. }
-        | Expr::RLike { .. } => 20,
+        | Expr::Like { .. } => 20,
         _ => 100,
     }
 }
@@ -101,10 +100,6 @@ impl VisitorMut for Grouper {
                 if let Some(escape) = escape_char {
                     group(escape, 36);
                 }
-            }
-            Expr::RLike { expr, pattern, .. } => {
-                group(expr, strength);
-                group(pattern, strength + 1);
             }
             _ => {}
         }
