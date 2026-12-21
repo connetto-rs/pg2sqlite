@@ -519,6 +519,32 @@ mod check_identity {
     }
 }
 
+mod view_owner {
+    use super::*;
+
+    #[test]
+    fn an_altered_view_owner_reads_alike_over_both_catalogs() {
+        let sql = r#"CREATE ROLE app;
+                    CREATE ROLE mover;
+                    CREATE TABLE "Resources" ("Id" INT PRIMARY KEY);
+                    ALTER TABLE "Resources" ENABLE ROW LEVEL SECURITY;
+                    CREATE POLICY mover_read ON "Resources" FOR SELECT TO mover USING (true);
+                    CREATE VIEW "ResourceMoves" AS SELECT "Id" FROM "Resources";
+                    ALTER VIEW "ResourceMoves" OWNER TO mover;
+                    GRANT SELECT ON "Resources" TO mover, app;
+                    GRANT SELECT ON "ResourceMoves" TO app;"#;
+        let options = Pg2SqliteOptions::default()
+            .with_rls_audit_table_name("rls_audit")
+            .with_deployment(deployment(["app"], []))
+            .with_acting_role("app");
+        assert_eq!(
+            on_server(sql, |server| server.translate_to_sql(&options))
+                .expect("the server batch translates"),
+            local(sql).translate_to_sql(&options).expect("the parsed batch translates")
+        );
+    }
+}
+
 const NOTES: &str = "CREATE ROLE member;
 CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL);
 GRANT SELECT, INSERT ON notes TO member;

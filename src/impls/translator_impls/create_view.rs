@@ -79,7 +79,7 @@ impl TranslatorWithContext for CreateView {
             ));
         }
 
-        let source = Source::declared(self, options.written_schema().unwrap_or(schema))?;
+        let source = Source::declared(self, options.written_schema().unwrap_or(schema), schema)?;
         let temporary = source.temporary;
         let query = body(&source, schema, options, false, emit)?.query;
         let name = if temporary {
@@ -128,7 +128,7 @@ struct Source<'a, DB: sql_traits::traits::DatabaseLike> {
 
 impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
     /// The definition `view` writes, as `written` records it.
-    fn declared(view: &'a CreateView, written: &'a DB) -> Result<Self, Error> {
+    fn declared(view: &'a CreateView, written: &'a DB, schema: &'a DB) -> Result<Self, Error> {
         let stored = declared_view(written, view)?;
         let security_barrier = match stored {
             Some(view) => view.is_security_barrier(),
@@ -139,7 +139,10 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
         Ok(Self {
             name: &view.name,
             query: &view.query,
-            stored,
+            stored: stored
+                .map(|view| schema.view_by_target(view.target_name(), IdentifierCase::AsWritten))
+                .transpose()?
+                .flatten(),
             temporary: view.temporary || stored.is_some_and(ViewLike::is_temporary),
             security_invoker: reads_as_the_invoker(&view.options),
             security_barrier,
@@ -198,7 +201,7 @@ pub(super) fn checked_body<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
-    let source = Source::declared(view, options.written_schema().unwrap_or(schema))?;
+    let source = Source::declared(view, options.written_schema().unwrap_or(schema), schema)?;
     let body = body(&source, schema, options, true, &mut |_| {})?;
     Ok(body.unfiltered.then_some(body.query))
 }
@@ -594,4 +597,66 @@ fn reads_temporary_relation<DB: sql_traits::traits::DatabaseLike>(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use sql_traits::{
+        prelude::ParserDBDialect,
+        structs::{ParserDB, ParserDBBuilder, ViewMetadata},
+    };
+    use sqlparser::dialect::PostgreSqlDialect;
+
+    use super::*;
+
+    #[test]
+    fn declared_view_refuses_ambiguous_destination() -> Result<(), sql_traits::errors::Error> {
+        let written = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE VIEW public.visible AS SELECT 1 AS value",
+        )?;
+        let view = Arc::new(
+            written
+                .views()
+                .next()
+                .ok_or(sqlparser::parser::ParserError::ParserError(
+                    "Expected a stored view".to_owned(),
+                ))?
+                .clone(),
+        );
+        let query = Box::new(view.declaration().query().clone());
+        let schema: ParserDB =
+            ParserDBBuilder::new("translation_db".to_owned(), ParserDBDialect::default())
+                .add_view(Arc::clone(&view), ViewMetadata::default())
+                .add_view(view, ViewMetadata::default())
+                .into();
+        let declaration = CreateView {
+            or_alter: false,
+            or_replace: false,
+            materialized: false,
+            secure: false,
+            copy_grants: false,
+            name: ObjectName::from(vec![Ident::new("public"), Ident::new("visible")]),
+            name_before_not_exists: false,
+            columns: Vec::new(),
+            query,
+            options: CreateTableOptions::default(),
+            cluster_by: Vec::new(),
+            comment: None,
+            if_not_exists: false,
+            temporary: false,
+            to: None,
+            params: None,
+            with_no_schema_binding: false,
+            check_option: None,
+        };
+
+        assert!(matches!(
+            Source::declared(&declaration, &written, &schema),
+            Err(Error::LookupError(LookupError::AmbiguousTableLookup { .. }))
+        ));
+        Ok(())
+    }
 }
