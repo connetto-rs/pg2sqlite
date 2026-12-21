@@ -551,7 +551,7 @@ pub(crate) fn translate_when<DB: sql_traits::traits::DatabaseLike>(
     );
     let scoped = options.with_pseudo_row_scope(&scope);
     let options = scoped.with_trigger_rows(super::trigger_row::TriggerRows::new(table, events));
-    let mut condition = condition.clone();
+    let mut condition = sqlparser_expr_eval::minimal_parentheses(condition.clone());
     if let Some(rows) = options.trigger_rows() {
         rows.unstar(&mut condition, &|_| None, schema)?;
     }

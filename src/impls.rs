@@ -36,6 +36,7 @@ pub(crate) mod session_variable;
 pub(crate) mod shared_helpers;
 pub(crate) mod sqlite_functions;
 pub(crate) mod sqlite_keywords;
+pub(crate) mod sqlite_precedence;
 pub(crate) mod stack_headroom;
 pub(crate) mod temporal_arithmetic;
 pub(crate) mod temporal_casts;

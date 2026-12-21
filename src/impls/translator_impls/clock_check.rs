@@ -177,8 +177,7 @@ fn clock_condition<DB: sql_traits::traits::DatabaseLike>(
         return None;
     }
     let mut warnings: Vec<TranslationWarning> = Vec::new();
-    let condition = check
-        .expr
+    let condition = sqlparser_expr_eval::minimal_parentheses(check.expr.as_ref().clone())
         .translate_with_warnings(schema, check_options, &mut |warning| warnings.push(warning))
         .ok()
         .filter(reads_clock)?;

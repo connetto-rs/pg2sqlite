@@ -448,7 +448,9 @@ fn finish_script(script: &mut Script, warnings: &mut Vec<crate::warnings::Transl
         .statements_mut()
         .chain(script.connection.iter_mut().flatten())
         .chain(script.functions.iter_mut().map(|function| &mut function.body))
+        .chain(script.before_commit.iter_mut())
     {
+        crate::impls::sqlite_precedence::group_operands(statement);
         crate::impls::sqlite_keywords::quote_reserved_identifiers(statement);
     }
     connection_pragmas(script, warnings);

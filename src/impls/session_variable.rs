@@ -63,7 +63,7 @@ fn setting_name(args: &FunctionArguments) -> Option<String> {
         match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
             | FunctionArg::Named { arg: FunctionArgExpr::Expr(expr), .. } => {
-                single_quoted_literal(expr).map(ToString::to_string)
+                single_quoted_literal(setting_operand(expr)).map(ToString::to_string)
             }
             _ => None,
         }

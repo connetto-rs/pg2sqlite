@@ -341,6 +341,200 @@ fn notes_options() -> Pg2SqliteOptions {
         .with_acting_role("member")
 }
 
+mod stored_expressions {
+    use pg2sqlite::prelude::SessionVariableMapping;
+
+    use super::*;
+    use crate::helpers::deployment::caller;
+
+    const POLICY: &str = "CREATE ROLE member;
+        CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL);
+        GRANT SELECT ON notes TO member;
+        ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY own_notes ON notes TO member USING (author = 1);";
+
+    const SETTING_POLICY: &str = "CREATE ROLE member;
+        CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL);
+        GRANT SELECT ON notes TO member;
+        ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY own_notes ON notes TO member
+            USING (author = current_setting('app.user_id', true)::integer);";
+
+    #[test]
+    fn a_policy_predicate_translates_alike_over_both_catalogs() {
+        let options = notes_options();
+        assert_eq!(
+            on_server(POLICY, |server| server.translate_to_sql(&options)).expect("server policy"),
+            local(POLICY).translate_to_sql(&options).expect("parsed policy")
+        );
+    }
+
+    #[test]
+    fn compound_policy_predicates_translate_alike_over_both_catalogs() {
+        let options = notes_options();
+        for predicate in
+            ["author = 1 AND id > 0", "(author = 1 OR author = 2) AND id > 0", "author + 1 = id"]
+        {
+            let sql = POLICY.replace("author = 1", predicate);
+            assert_eq!(
+                on_server(&sql, |server| server.translate_to_sql(&options)).expect("server policy"),
+                local(&sql).translate_to_sql(&options).expect("parsed policy"),
+                "{predicate}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_predicates_translate_alike_over_both_catalogs() {
+        let sql = "CREATE TABLE notes (
+            id INTEGER PRIMARY KEY,
+            author INTEGER CONSTRAINT author_positive CHECK (author > 0 AND id > 0),
+            CONSTRAINT author_matches CHECK ((author + 1) * 2 = id)
+        );";
+        assert_eq!(
+            on_server_to_sql(sql).expect("server checks"),
+            local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("parsed checks")
+        );
+    }
+
+    #[test]
+    fn trigger_conditions_translate_alike_over_both_catalogs() {
+        let sql = r#"CREATE TABLE "notes" (id INTEGER PRIMARY KEY, author INTEGER);
+            CREATE FUNCTION change_author() RETURNS trigger LANGUAGE plpgsql
+                AS $$ BEGIN NEW.author := NEW.author + 1; RETURN NEW; END $$;
+            CREATE TRIGGER change_author BEFORE UPDATE ON "notes" FOR EACH ROW
+                WHEN (NEW.author > 0 AND NEW.id > 0) EXECUTE FUNCTION change_author();"#;
+        assert_eq!(
+            on_server_to_sql(sql).expect("server trigger"),
+            local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("parsed trigger")
+        );
+    }
+
+    #[test]
+    fn defaults_translate_alike_over_both_catalogs() {
+        let sql = "CREATE TABLE notes (
+            id INTEGER PRIMARY KEY,
+            author INTEGER DEFAULT ((1 + 2) * 3)
+        );";
+        assert_eq!(
+            on_server_to_sql(sql).expect("server default"),
+            local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("parsed default")
+        );
+    }
+
+    #[test]
+    fn policy_operator_precedence_matches_postgres() {
+        use diesel::{ExpressionMethods, QueryDsl};
+
+        diesel::table! {
+            precedence_rows (id) {
+                id -> Integer,
+            }
+        }
+
+        let mut predicates = Vec::new();
+        for (operator, answer) in [("*", 10), ("/", 2), ("%", 1), ("+", 7), ("-", 3)] {
+            predicates.push(format!("prefix || first {operator} second = '1{answer}'"));
+            predicates.push(format!("first {operator} second || suffix = '{answer}5'"));
+            // datafusion-sqlparser-rs#3156 binds + and - inside prefix ~
+            if !matches!(operator, "+" | "-") {
+                predicates.push(format!("~first {operator} second = {}", !answer));
+            }
+        }
+        for operator in ["&", "|", "<<", ">>", "#"] {
+            predicates.push(format!("first {operator} second || suffix = '05'"));
+            predicates.push(format!("prefix || (first {operator} second) = '10'"));
+        }
+        for comparison in ["=", "<>", "<", ">", "<=", ">="] {
+            for condition in [
+                "prefix LIKE suffix",
+                "prefix NOT LIKE suffix",
+                "first BETWEEN second AND third",
+                "first NOT BETWEEN second AND third",
+                "first IN (second, third)",
+                "first NOT IN (second, third)",
+            ] {
+                predicates.push(format!("flag {comparison} {condition}"));
+                predicates.push(format!("{condition} {comparison} flag"));
+            }
+            for test in ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"] {
+                predicates.push(format!("flag {test} other {comparison} last"));
+                predicates.push(format!("flag {comparison} other {test} last"));
+            }
+            for test in ["IS NULL", "IS NOT NULL", "IS TRUE", "IS FALSE"] {
+                predicates.push(format!("flag {comparison} other {test}"));
+                predicates.push(format!("flag {test} {comparison} other"));
+            }
+        }
+        predicates.extend(
+            [
+                "NOT flag = other",
+                "NOT flag AND other",
+                "NOT (flag OR other)",
+                "flag = (NOT other)",
+                "NOT first BETWEEN second AND third",
+                "NOT first IN (second, third)",
+                "NOT prefix LIKE suffix",
+                "NOT flag IS NULL",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+
+        let mut differences = Vec::new();
+        with_database(|postgres| {
+            for predicate in predicates {
+                let sql = format!(
+                "CREATE ROLE member;
+                 CREATE TABLE precedence_rows (
+                     id INT PRIMARY KEY, first INT, second INT, third INT,
+                     prefix TEXT, suffix TEXT, flag BOOLEAN, other BOOLEAN, last BOOLEAN
+                 );
+                 GRANT SELECT, INSERT ON precedence_rows TO member;
+                 INSERT INTO precedence_rows VALUES
+                     (1, 5, 2, 3, '1', '5', true, false, true),
+                     (2, 7, 3, 2, '2', '0', false, true, false),
+                     (3, 0, 2, 1, '0', '%', NULL, false, true);
+                 ALTER TABLE precedence_rows ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY seed ON precedence_rows FOR INSERT TO member WITH CHECK (true);
+                 CREATE POLICY visible ON precedence_rows FOR SELECT TO member USING ({predicate});"
+            );
+                postgres.batch_execute("BEGIN").expect("transaction");
+                postgres.batch_execute(&sql).expect(&predicate);
+                postgres.batch_execute("SET ROLE member").expect("acting role");
+                let expected = precedence_rows::table
+                    .select(precedence_rows::id)
+                    .order(precedence_rows::id.asc())
+                    .load::<i32>(postgres)
+                    .expect("PostgreSQL visible rows");
+                postgres.batch_execute("ROLLBACK").expect("reset database");
+                let mut connection = crate::helpers::apply_translated_ddl(&sql, &notes_options());
+                let actual = precedence_rows::table
+                    .select(precedence_rows::id)
+                    .order(precedence_rows::id.asc())
+                    .load::<i32>(&mut connection)
+                    .expect("SQLite visible rows");
+                if actual != expected {
+                    differences.push((predicate, expected, actual));
+                }
+            }
+        });
+        assert!(differences.is_empty(), "{differences:#?}");
+    }
+
+    #[test]
+    fn a_setting_policy_translates_alike_over_both_catalogs() {
+        let options = notes_options()
+            .with_deployment(deployment(["member"], [caller("app.user_id", "integer")]))
+            .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
+        assert_eq!(
+            on_server(SETTING_POLICY, |server| server.translate_to_sql(&options))
+                .expect("server policy"),
+            local(SETTING_POLICY).translate_to_sql(&options).expect("parsed policy")
+        );
+    }
+}
+
 #[test]
 fn an_unnamed_cascade_names_its_writer_alike_over_both_catalogs() {
     let sql = "CREATE TABLE parents (id INT PRIMARY KEY);
