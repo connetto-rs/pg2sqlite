@@ -607,6 +607,48 @@ fn a_view_over_a_temp_view_is_temp() {
     assert_eq!(titles, ["shared to alice"]);
 }
 
+#[test]
+fn a_later_batch_reads_a_quoted_view_in_an_earlier_schema() {
+    #[derive(QueryableByName)]
+    struct Title {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        title: String,
+    }
+
+    let earlier = format!(
+        "{PAPERS}
+         CREATE SCHEMA \"Reports\";
+         CREATE VIEW \"Reports\".\"PaperTitles\" WITH (security_invoker = true)
+             AS SELECT title FROM papers;"
+    );
+    let schema = Pg2Sqlite::default().sql(&earlier).expect("parse").build_schema().expect("schema");
+    let initial = translate(&earlier, &placed_options()).expect("translate the earlier view");
+    assert!(
+        initial
+            .iter()
+            .any(|statement| statement.starts_with("CREATE TEMPORARY VIEW \"PaperTitles\" AS ")),
+        "{initial:?}"
+    );
+    let later = Pg2Sqlite::default()
+        .sql("SELECT title FROM \"Reports\".\"PaperTitles\";")
+        .expect("parse")
+        .translate_to_sql_with_schema(&schema, &placed_options())
+        .expect("translate the later read");
+    let query = later.iter().find(|statement| statement.starts_with("SELECT ")).expect("query");
+    let files = Files::new("earlier-quoted-view");
+    let mut connection = files.connect("alice");
+    run(&mut connection, initial.initialize(FreshFiles::Both).expect("initialize"));
+    seed_papers(&mut connection);
+    // The emitted query is the artifact under test.
+    let titles = diesel::sql_query(query)
+        .load::<Title>(&mut connection)
+        .expect("read the earlier view")
+        .into_iter()
+        .map(|row| row.title)
+        .collect::<Vec<_>>();
+    assert_eq!(titles, ["shared to alice"]);
+}
+
 /// An earlier table whose key is a serial, plain or with row-level security,
 /// is read by a later batch.
 #[test]
