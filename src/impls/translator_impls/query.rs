@@ -46,6 +46,8 @@ impl crate::traits::translator::TranslatorWithContext for Query {
         options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
+        let literals = options.with_literal_casts_normalized(false);
+        let options = &literals;
         let merged = merge_parenthesized_body(self)?;
         let distributed = super::lateral::distribute_laterals(&merged, schema, options)?;
         let query: &Query = &super::cte::preserve_bindings(&distributed);

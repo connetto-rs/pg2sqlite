@@ -170,7 +170,8 @@ fn translate_check_constraint<DB: sql_traits::traits::DatabaseLike>(
     if check_constraint.enforced == Some(false) {
         return Ok(Vec::new());
     }
-    let options = options.without_subqueries();
+    let catalog_options = options.with_catalog_expression();
+    let options = catalog_options.without_subqueries();
     let translated =
         sqlparser_expr_eval::minimal_parentheses(check_constraint.expr.as_ref().clone())
             .translate_with_warnings(schema, &options, emit)

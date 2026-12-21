@@ -51,7 +51,8 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
         options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
-        let definition_options = options.without_subqueries();
+        let catalog_options = options.with_catalog_expression();
+        let definition_options = catalog_options.without_subqueries();
         let options = &definition_options;
         match &self.option {
             ColumnOption::Unique(unique_constraint) => {

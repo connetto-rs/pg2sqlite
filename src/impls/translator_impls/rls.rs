@@ -154,7 +154,7 @@ pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
             // The guard path scales a NUMERIC default itself, so it takes the
             // raw one.
             let guard_default = if minor_unit_scale(column.data_type(schema), schema).is_some() {
-                column.default_expression().cloned()
+                super::column::bare_default(column, schema, options)?
             } else {
                 declared.clone()
             };

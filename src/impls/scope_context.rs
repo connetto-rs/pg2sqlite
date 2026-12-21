@@ -13,7 +13,7 @@ use sql_traits::{
     utils::walk::walk_expressions,
 };
 use sqlparser::{
-    ast::{BinaryOperator, Expr, Function, InTarget, Query},
+    ast::{BinaryOperator, DataType, Expr, Function, InTarget, Query},
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
@@ -72,6 +72,20 @@ pub(crate) fn expression_evaluation<DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
 ) -> Result<Evaluation, Error> {
     evaluate(expr, &PostgreSqlDialect {}, &mut ScopeContext { schema, options }, &Guarantees::new())
+}
+
+/// Normalizes literal casts in the expression's own scope.
+pub(crate) fn bare_literals<DB: sql_traits::traits::DatabaseLike>(
+    expression: Expr,
+    destination: Option<&DataType>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Expr, Error> {
+    sqlparser_expr_eval::bare_literals(
+        expression,
+        destination,
+        &mut ScopeContext { schema, options },
+    )
 }
 
 /// Whether `expr` may hold an infinity once SQLite's date functions read it.

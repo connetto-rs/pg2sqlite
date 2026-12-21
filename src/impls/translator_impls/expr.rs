@@ -4563,6 +4563,29 @@ fn reject_unstored_vector_reference<DB: sql_traits::traits::DatabaseLike>(
     Ok(())
 }
 
+/// Whether a query-free expression contains a cast.
+fn cast_in_query_free_expression(expression: &Expr) -> Option<bool> {
+    struct Casts {
+        found: bool,
+    }
+
+    impl sqlparser::ast::Visitor for Casts {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> core::ops::ControlFlow<()> {
+            core::ops::ControlFlow::Break(())
+        }
+
+        fn pre_visit_expr(&mut self, expression: &Expr) -> core::ops::ControlFlow<()> {
+            self.found |= matches!(expression, Expr::Cast { .. });
+            core::ops::ControlFlow::Continue(())
+        }
+    }
+
+    let mut casts = Casts { found: false };
+    sql_traits::utils::walk::walk(expression, &mut casts).is_continue().then_some(casts.found)
+}
+
 impl crate::traits::translator::TranslatorWithContext for Expr {
     type SQLiteEntry = Expr;
 
@@ -4572,6 +4595,24 @@ impl crate::traits::translator::TranslatorWithContext for Expr {
         options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
+        if !options.literal_casts_normalized()
+            && !matches!(self, Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            && let Some(has_cast) = cast_in_query_free_expression(self)
+        {
+            let normalized = options.with_literal_casts_normalized(true);
+            if has_cast {
+                let expression = crate::impls::scope_context::bare_literals(
+                    self.clone(),
+                    None,
+                    schema,
+                    options,
+                )?;
+                if expression != *self {
+                    return expression.translate_with_warnings(schema, &normalized, emit);
+                }
+            }
+            return self.translate_with_warnings(schema, &normalized, emit);
+        }
         let translated = self.translate_unfinished(schema, options, emit)?;
         crate::impls::jsonb::finish(self, translated, schema, options)
     }

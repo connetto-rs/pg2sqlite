@@ -66,6 +66,34 @@ fn refusal(sql: &str) -> pg2sqlite::postgres::ServerRefusal {
     }
 }
 
+#[test]
+fn literal_text_casts_preserve_default_and_comparison_values() {
+    with_database(|connection| {
+        connection
+            .batch_execute(
+                "CREATE TABLE defaults (casted TEXT DEFAULT 'hello'::text, bare TEXT DEFAULT 'hello');
+                 INSERT INTO defaults DEFAULT VALUES;",
+            )
+            .expect("the defaults run");
+        let defaults_agree = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "(SELECT casted = bare AND pg_typeof(casted) = pg_typeof(bare) FROM defaults)",
+        ))
+        .get_result::<bool>(connection)
+        .expect("the default values and types are readable");
+        assert!(defaults_agree);
+
+        let comparisons_agree = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "(SELECT bool_and(
+                (owner::text = 'alice'::text) IS NOT DISTINCT FROM (owner::text = 'alice')
+                AND pg_typeof(owner::text = 'alice'::text) = pg_typeof(owner::text = 'alice')
+              ) FROM (VALUES ('alice'::text), ('bob'::text), (NULL::text)) AS owners(owner))",
+        ))
+        .get_result::<bool>(connection)
+        .expect("the comparison values and types are readable");
+        assert!(comparisons_agree);
+    });
+}
+
 mod helper_projection_alias {
     use diesel::{RunQueryDsl, connection::SimpleConnection};
 
@@ -127,6 +155,20 @@ fn stored_catalog_names_print_alike_over_both_catalogs() {
     assert_eq!(
         local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("local translation"),
         on_server_to_sql(sql).expect("server translation"),
+    );
+}
+
+#[test]
+fn catalog_literal_text_policy_translates_alike() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE notes (id INT PRIMARY KEY, team TEXT);
+               GRANT SELECT ON notes TO member;
+               ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY team_read ON notes TO member USING (team = 'eng');";
+    let options = notes_options();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(sql).translate_to_sql(&options).expect("local translation")
     );
 }
 
@@ -543,6 +585,139 @@ mod view_owner {
             local(sql).translate_to_sql(&options).expect("the parsed batch translates")
         );
     }
+}
+
+#[test]
+fn catalog_literal_text_default_translates_alike() {
+    let sql = "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT DEFAULT '');
+               INSERT INTO notes (id, body) VALUES (1, DEFAULT);";
+    assert_eq!(
+        on_server_to_sql(sql).expect("server translation"),
+        local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("local translation")
+    );
+}
+
+#[test]
+fn catalog_literal_numeric_policy_translates_alike() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE notes (id INT PRIMARY KEY, luck FLOAT);
+               GRANT SELECT ON notes TO member;
+               ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY lucky_read ON notes TO member USING (luck > 0.5);";
+    let options = notes_options();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+#[test]
+fn catalog_literal_numeric_subquery_uses_its_own_scope() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE notes (id INT PRIMARY KEY, luck TEXT);
+               CREATE TABLE charms (luck FLOAT);
+               GRANT SELECT ON notes, charms TO member;
+               ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY lucky_read ON notes TO member
+               USING (EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5));";
+    let options = notes_options();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+/// Compares a subquery write policy over both catalogs.
+fn catalog_literal_subquery_check(predicate: &str) {
+    let sql = format!(
+        "CREATE ROLE member;
+         CREATE TABLE notes (id INT PRIMARY KEY, luck FLOAT DEFAULT random(), threshold FLOAT, team TEXT);
+         CREATE TABLE charms (luck FLOAT, team TEXT);
+         CREATE TABLE middle (luck TEXT);
+         GRANT SELECT, INSERT ON notes TO member;
+         GRANT SELECT ON charms, middle TO member;
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY notes_write ON notes FOR INSERT TO member WITH CHECK ({predicate});"
+    );
+    let options = notes_options();
+    assert_eq!(
+        on_server(&sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(&sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+#[test]
+fn literal_cast_beside_array_subquery_keeps_projection_type() {
+    let policy = |predicate: &str| {
+        format!(
+            "CREATE ROLE member;
+             CREATE TABLE projects (id TEXT PRIMARY KEY);
+             CREATE TABLE orders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id));
+             GRANT SELECT ON projects, orders TO member;
+             ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY orders_read ON orders FOR SELECT TO member USING ({predicate});"
+        )
+    };
+    let options = notes_options();
+    let canonical =
+        policy("project_id = 'example' AND project_id IN (SELECT projects.id FROM projects)");
+    let expected = local(&canonical).translate_to_sql(&options).expect("IN projection type");
+    let sql = policy(
+        "project_id = 'example'::text AND project_id = ANY (ARRAY(SELECT projects.id FROM projects))",
+    );
+    assert_eq!(
+        local(&sql).translate_to_sql(&options).expect("local array projection type"),
+        expected
+    );
+    assert_eq!(
+        on_server(&sql, |server| server.translate_to_sql(&options))
+            .expect("server array projection type"),
+        expected
+    );
+}
+
+#[test]
+fn catalog_literal_subquery_numeric_check() {
+    catalog_literal_subquery_check("EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5)");
+}
+
+#[test]
+fn catalog_literal_subquery_text_check() {
+    catalog_literal_subquery_check("EXISTS (SELECT 1 FROM charms WHERE charms.team = 'eng')");
+}
+
+#[test]
+fn catalog_literal_subquery_correlated_check() {
+    catalog_literal_subquery_check(
+        "EXISTS (SELECT 1 FROM charms WHERE charms.team = notes.team AND notes.threshold > 0.5)",
+    );
+}
+
+#[test]
+fn catalog_literal_subquery_shadowing_check() {
+    catalog_literal_subquery_check("EXISTS (SELECT 1 FROM middle WHERE middle.luck = 'eng')");
+}
+
+#[test]
+fn catalog_literal_subquery_middle_scope_check() {
+    catalog_literal_subquery_check(
+        "EXISTS (SELECT 1 FROM middle WHERE EXISTS (SELECT 1 FROM charms WHERE middle.luck = 'eng'))",
+    );
+}
+
+#[test]
+fn catalog_literal_value_changing_cast_stays() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE notes (id INT PRIMARY KEY, team TEXT);
+               GRANT SELECT ON notes TO member;
+               ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY team_read ON notes TO member USING (team = 'writer'::varchar(3));";
+    let options = notes_options();
+    let written = local(sql).translate_to_sql(&options).expect("local translation");
+    let stored =
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation");
+    assert_eq!(stored, written);
+    assert!(stored.into_vec().iter().any(|statement| statement.contains("CAST('writer'")));
 }
 
 const NOTES: &str = "CREATE ROLE member;
