@@ -49,6 +49,26 @@ fn a_filled_check_without_translation_is_dropped_only_when_asked() {
 }
 
 #[test]
+fn a_supported_filled_column_check_is_kept_when_dropping_unsupported_checks() {
+    let schema = SCHEMA.replacen(
+        "slug TEXT,\n  CHECK (starts_with(slug, name)));",
+        "slug TEXT CONSTRAINT checked_slug CHECK (slug = name || '!'));",
+        1,
+    );
+    let options = Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
+    let mut connection = helpers::apply_with_options(&schema, &options).expect("apply the replica");
+    diesel::insert_into(items::table)
+        .values((items::id.eq(1), items::name.eq("item")))
+        .execute(&mut connection)
+        .expect("the trigger fills the checked column");
+    let error = diesel::update(items::table)
+        .set(items::slug.eq("other"))
+        .execute(&mut connection)
+        .expect_err("the supported check refuses the update");
+    assert!(error.to_string().contains("checked_slug"));
+}
+
+#[test]
 fn a_filled_check_marked_not_enforced_accepts_violating_updates() {
     let schema = SCHEMA.replacen(
         "slug TEXT,\n  CHECK (starts_with(slug, name)));",

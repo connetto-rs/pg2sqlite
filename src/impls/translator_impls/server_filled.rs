@@ -27,6 +27,7 @@
 
 use alloc::borrow::Cow;
 
+use sql_traits::traits::CheckConstraintLike;
 use sqlparser::ast::{
     BinaryOperator, CheckConstraint, ColumnDef, ColumnOption, CreateTable, Expr, Ident,
     TableConstraint, TriggerEvent,
@@ -42,7 +43,7 @@ use crate::{
         object_name::{last_ident_value_or_display, reads_column},
         translator_impls::{
             check_triggers::{Enforced, Judged, TriggerConstraint, and},
-            clock_check::{check_names, read_through_new, reads_clock},
+            clock_check::{constraint_name, read_through_new, reads_clock},
             column_option::warn_no_inherit_dropped,
             create_trigger::{merge_conditions, translate_when},
             plpgsql::fold,
@@ -85,6 +86,7 @@ type Firing<'f> = Option<Vec<(&'f str, Expr)>>;
 pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
     (stored, relation): (Option<&DB::Table>, &str),
+    held_checks: &mut [Option<&DB::CheckConstraint>],
     (schema, written): (&DB, &DB),
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
@@ -107,33 +109,37 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
             _ => None,
         }
     });
-    let checks: Vec<_> = column_checks
+    let has_checks = column_checks
         .chain(table_checks)
-        .filter_map(|check| {
-            let fillings = check_fillers(check, &columns, &filled);
-            (!fillings.is_empty()).then_some((check, fillings))
-        })
-        .collect();
+        .any(|check| !check_fillers(check, &columns, &filled).is_empty());
     let not_null: Vec<_> = create_table
         .columns
         .iter()
         .filter(|column| is_nullable_filled(column, &filled))
         .map(|column| (column, fillers(&[&column.name], &filled)))
         .collect();
-    if checks.is_empty() && not_null.is_empty() {
+    if !has_checks && not_null.is_empty() {
         return Ok((Cow::Borrowed(create_table), Vec::new()));
     }
 
     let table = last_ident_value_or_display(&create_table.name);
-    let mut names = stored
-        .map_or(Ok(Vec::new()), |stored| {
-            check_names(stored, checks.iter().map(|(check, _)| *check), written)
-        })?
-        .into_iter();
     let site = Site { table, relation, stored, written, options, columns: &columns };
     let mut enforced = Vec::new();
-    for (check, fillings) in &checks {
-        enforced.extend(site.check(check, fillings, names.next().flatten(), emit)?);
+    for held in held_checks {
+        let Some(check) = *held else { continue };
+        if !check.is_enforced() {
+            continue;
+        }
+        let expression = check.expression(written);
+        let read: Vec<&Ident> =
+            columns.iter().copied().filter(|column| reads_column(expression, column)).collect();
+        let fillings = fillers(&read, &filled);
+        if fillings.is_empty() {
+            continue;
+        }
+        let name = constraint_name(check, written)?;
+        enforced.extend(site.check(expression, check.no_inherit(), &fillings, name, emit)?);
+        *held = None;
     }
     for (column, fillings) in &not_null {
         enforced.extend(site.not_null(column, fillings, emit));
@@ -172,9 +178,8 @@ struct Site<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
-    /// Reports `check`, named `name` when the schema names it, which
-    /// `fillings` fill, and answers the triggers enforcing it on the writes
-    /// they do not fire on.
+    /// Reports the stored check and enforces it on writes its filling triggers
+    /// skip.
     ///
     /// # Errors
     ///
@@ -182,20 +187,21 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
     /// enforce that the schema holds no name for.
     fn check(
         &self,
-        check: &CheckConstraint,
+        expression: &Expr,
+        no_inherit: bool,
         fillings: &[Filling<'_, '_>],
-        name: Option<String>,
+        name: String,
         emit: WarningSink<'_>,
     ) -> Result<Option<TriggerConstraint>, Error> {
         let Self { table, relation, stored, written, options, columns } = self;
         let reads: Vec<Ident> = columns
             .iter()
-            .filter(|column| reads_column(&check.expr, column))
+            .filter(|column| reads_column(expression, column))
             .map(|column| (*column).clone())
             .collect();
         let (insert, update) = fired(fillings, *stored, *written, options);
         let condition = if insert.is_some() || update.is_some() {
-            match check.expr.translate_with_warnings(*written, &options.without_subqueries(), emit)
+            match expression.translate_with_warnings(*written, &options.without_subqueries(), emit)
             {
                 Ok(condition) => Some(condition),
                 Err(_) if options.is_remove_unsupported_check_constraints_enabled() => None,
@@ -211,18 +217,9 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             .as_ref()
             .filter(|condition| !reads_clock(condition))
             .map(|_| reads.as_slice());
-        let reported = name.clone().unwrap_or_else(|| format!("({})", check.expr));
-        emit(left_to_server("CHECK", reported, table, fillings, (&insert, &update), changing));
+        emit(left_to_server("CHECK", name.clone(), table, fillings, (&insert, &update), changing));
         let Some(mut condition) = condition else { return Ok(None) };
-        let Some(name) = name else {
-            return Err(Error::forward_refusal(format!(
-                "CHECK ({}) on {table} reads a column a trigger the replica leaves to the server \
-                 fills on some writes only, and the translation schema holds no check of the \
-                 table with that expression to name the triggers enforcing it on the others.",
-                check.expr
-            )));
-        };
-        warn_no_inherit_dropped("CHECK ... NO INHERIT", "CHECK", check.no_inherit, emit);
+        warn_no_inherit_dropped("CHECK ... NO INHERIT", "CHECK", no_inherit, emit);
         read_through_new(&mut condition, columns);
         let (insert, update) = enforcement(insert, update, changing);
         Ok(Some(TriggerConstraint {

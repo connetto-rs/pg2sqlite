@@ -144,10 +144,21 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
         || last_ident_value_or_display(&create_table.name),
         |stored| stored.stored_table_name().into_owned(),
     );
-    let (table, mut constraints) =
-        server_filled::split(create_table, (stored, &relation), (schema, written), options, emit)?;
-    let (table, clock) =
-        then(table, |table| split_clock_checks(table, stored, written, options, emit))?;
+    let mut checks: Vec<_> = stored
+        .map(|table| table.check_constraints(written).map(|checks| checks.map(Some).collect()))
+        .transpose()?
+        .unwrap_or_default();
+    let (table, mut constraints) = server_filled::split(
+        create_table,
+        (stored, &relation),
+        &mut checks,
+        (schema, written),
+        options,
+        emit,
+    )?;
+    let (table, clock) = then(table, |table| {
+        split_clock_checks(table, (stored, &mut checks), written, options, emit)
+    })?;
     constraints.extend(clock);
     let filled = Filled::of(create_table, schema, options)?;
     for constraint in &mut constraints {
@@ -155,8 +166,9 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
             constraint.judged = Judged::Stored;
         }
     }
-    let (table, stored_checks) =
-        then(table, |table| filled.split(table, (stored, &relation), written, options, emit))?;
+    let (table, stored_checks) = then(table, |table| {
+        filled.split(table, (stored, &relation), &mut checks, written, options, emit)
+    })?;
     constraints.extend(stored_checks);
     let marker = marker_table(&create_table.name);
     Ok((table, TriggerConstraints { relation, marker, constraints }))
