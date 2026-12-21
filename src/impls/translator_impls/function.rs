@@ -2973,6 +2973,12 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 session_variable::translate_session_read(&read, schema, options)
             }
             FunctionTranslation::PassThrough => {
+                if last_ident(&func.name)
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("coalesce"))
+                    && let [argument] = function_argument_exprs(&func.args).as_slice()
+                {
+                    return numeric_argument(argument, emit);
+                }
                 let translated_args = translate_function_arguments_with::<Forward, DB>(
                     &func.args,
                     schema,

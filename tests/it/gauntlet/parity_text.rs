@@ -134,6 +134,20 @@ fn translate_select(pg_select: &str) -> String {
     stmts.last().expect("non-empty translation output").to_string()
 }
 
+#[test]
+fn single_argument_coalesce_agrees() {
+    let mut postgres = pg_conn();
+    let mut sqlite = sqlite_conn();
+    for expression in ["COALESCE(7)", "COALESCE(NULL::int)", "COALESCE('hello'::text)"] {
+        let sql = format!("SELECT ({expression})::text AS val");
+        assert_eq!(
+            sqlite_rows(&mut sqlite, &translate_select(&sql)),
+            pg_rows(&mut postgres, &sql),
+            "{expression}"
+        );
+    }
+}
+
 /// Prints a finding when the two engines diverge on a construct.
 fn finding(label: &str, pg: &Outcome, sqlite: &Outcome) {
     println!("FINDING {label}: pg={pg:?} sqlite={sqlite:?}");
