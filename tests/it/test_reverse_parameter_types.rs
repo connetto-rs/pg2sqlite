@@ -46,7 +46,7 @@ fn balance(number: u32) -> (u32, String, ColumnStorage) {
 }
 
 fn seats(number: u32) -> (u32, String, ColumnStorage) {
-    (number, "INT".to_owned(), ColumnStorage::Direct)
+    (number, "INTEGER".to_owned(), ColumnStorage::Direct)
 }
 
 #[test]

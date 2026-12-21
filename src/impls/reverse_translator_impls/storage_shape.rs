@@ -18,7 +18,9 @@
 //! Those positions call [`retype_for_declared`] with the type they already
 //! know.
 
-use sql_traits::traits::DataTypeLike as _;
+use alloc::borrow::Cow;
+
+use sql_traits::{traits::DataTypeLike as _, utils::canonical_data_type};
 use sqlparser::{
     ast::{
         Assignment, AssignmentTarget, CastKind, DataType, Expr, FunctionArguments, Ident,
@@ -166,12 +168,15 @@ fn note_parameter_type<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(sink) = options.parameter_sink() else { return Ok(()) };
-    let Ok(Some(data_type)) = declared_data_type(peer, schema, options) else { return Ok(()) };
+    let Ok(Some(mut data_type)) = declared_data_type(peer, schema, options) else { return Ok(()) };
     let storage = column_storage(
         crate::impls::type_kind::written_type(&data_type, schema).as_ref(),
         schema,
         options,
     )?;
+    if let Cow::Owned(canonical) = canonical_data_type(&data_type) {
+        data_type = canonical;
+    }
     sink.borrow_mut().push((location, ParameterType { data_type, storage }));
     Ok(())
 }

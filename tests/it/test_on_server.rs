@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use diesel::{PgConnection, RunQueryDsl, connection::SimpleConnection, define_sql_function};
-use pg_diesel::test_support::Pool;
+use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder, test_support::Pool};
 use pg2sqlite::{
     postgres::{OnServer, Server},
     prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, Script},
@@ -755,6 +755,99 @@ fn an_unnamed_foreign_key_reader_is_named_alike_over_both_catalogs() {
     assert_eq!(
         on_server(sql, |server| server.translate_with_report(&options)).expect("server report"),
         local(sql).translate_with_report(&options).expect("local report")
+    );
+}
+
+#[test]
+fn array_type_refusals_agree_over_both_catalogs() {
+    for (element, canonical) in [
+        ("VARCHAR(3)", "CHARACTER VARYING(3)"),
+        ("CHARACTER VARYING(3)", "CHARACTER VARYING(3)"),
+        ("FLOAT8", "DOUBLE PRECISION"),
+        ("DOUBLE PRECISION", "DOUBLE PRECISION"),
+        ("BOOL", "BOOLEAN"),
+        ("BOOLEAN", "BOOLEAN"),
+        ("TIMESTAMPTZ(3)", "TIMESTAMP(3) WITH TIME ZONE"),
+        ("TIMESTAMP(3) WITH TIME ZONE", "TIMESTAMP(3) WITH TIME ZONE"),
+        ("INT", "INTEGER"),
+        ("INTEGER", "INTEGER"),
+        ("INT4", "INTEGER"),
+        ("SMALLINT", "SMALLINT"),
+        ("INT2", "SMALLINT"),
+        ("BIGINT", "BIGINT"),
+        ("INT8", "BIGINT"),
+        ("INT[3]", "INTEGER"),
+        ("NUMERIC(10,0)", "NUMERIC(10,0)"),
+        ("DECIMAL(10,0)", "NUMERIC(10,0)"),
+    ] {
+        let sql = format!("CREATE TABLE arrays (elements {element}[]);");
+        let served =
+            on_server_to_sql(&sql).expect_err("an array representation is required").to_string();
+        let parsed = local(&sql)
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect_err("an array representation is required")
+            .to_string();
+        assert_eq!(served, parsed, "{element}");
+        assert!(parsed.contains(&format!("The array type {canonical}[] needs")), "{parsed}");
+    }
+}
+
+#[test]
+fn parameter_types_agree_over_both_catalogs() {
+    let sql = "CREATE TABLE numbers (
+        value INT, integer_alias INTEGER, regular_alias INT4,
+        small_value SMALLINT, small_alias INT2, big_value BIGINT, big_alias INT8,
+        amount NUMERIC(10,2), amount_alias DECIMAL(10,2),
+        label VARCHAR(3), label_alias CHARACTER VARYING(3),
+        measurement FLOAT8, measurement_alias DOUBLE PRECISION,
+        enabled BOOL, enabled_alias BOOLEAN,
+        moment TIMESTAMPTZ(3), moment_alias TIMESTAMP(3) WITH TIME ZONE
+    );";
+    let query = "INSERT INTO numbers VALUES (
+        ?1, ?1, ?1, ?2, ?2, ?3, ?3, ?4, ?4, ?5, ?5, ?6, ?6, ?7, ?7, ?8, ?8
+    );";
+    let options = Pg2SqliteOptions::default();
+    let batch = local(sql);
+    let parsed = batch.build_schema().expect("the schema builds");
+    let served = with_database(|connection| {
+        connection.batch_execute(sql).expect("the server runs the batch");
+        let database =
+            diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>("current_database()"))
+                .get_result::<String>(connection)
+                .expect("the database name reads");
+        connection
+            .build_transaction()
+            .repeatable_read()
+            .read_only()
+            .run(|connection| {
+                PgDieselDatabase::try_from(
+                    PgDieselDatabaseBuilder::default()
+                        .connection(connection)
+                        .catalog(&database)
+                        .schemas(["public"]),
+                )
+            })
+            .expect("the catalog reads")
+    });
+    let parsed = batch.reverse_sql(query, &parsed, &options).expect("the parsed catalog reverses");
+    assert_eq!(
+        batch.reverse_sql(query, &served, &options).expect("the server catalog reverses"),
+        parsed
+    );
+    let types: Vec<_> =
+        parsed[0].parameters.values().map(|parameter| parameter.data_type.to_string()).collect();
+    assert_eq!(
+        types,
+        [
+            "INTEGER",
+            "SMALLINT",
+            "BIGINT",
+            "NUMERIC(10,2)",
+            "CHARACTER VARYING(3)",
+            "DOUBLE PRECISION",
+            "BOOLEAN",
+            "TIMESTAMP(3) WITH TIME ZONE",
+        ]
     );
 }
 

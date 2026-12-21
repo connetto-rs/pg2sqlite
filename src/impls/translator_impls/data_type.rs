@@ -1,7 +1,10 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `DataType` type.
 
-use sql_traits::traits::{CharacterLengthUnit, DataTypeLike as _};
+use sql_traits::{
+    traits::{CharacterLengthUnit, DataTypeLike as _},
+    utils::canonical_data_type,
+};
 use sqlparser::{
     ast::{BinaryOperator, DataType, Expr, Ident, Value, ValueWithSpan},
     tokenizer::Span,
@@ -356,7 +359,7 @@ pub(crate) fn translate_data_type<DB: sql_traits::traits::DatabaseLike>(
             if !super::array::is_json_array_representation(options) {
                 return Err(super::array::representation_required(&format!(
                     "The array type {}",
-                    data_type.spelled(schema)
+                    canonical_data_type(data_type.spelled(schema).as_ref())
                 )));
             }
             if let Some(inner) = inner
