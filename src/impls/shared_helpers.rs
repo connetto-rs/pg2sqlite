@@ -671,8 +671,8 @@ fn evaluate_definition<T, DB: sql_traits::traits::DatabaseLike>(
         evaluate_definition(definition, schema, options, read_column, read_expression, combine)
     };
     match definition {
-        ColumnDefinition::Base { column, .. } => {
-            Ok(DefinitionValue::Known(read_column(&ColumnDeclaration::stored(*column, schema)?)))
+        ColumnDefinition::Base { column, database, .. } => {
+            Ok(DefinitionValue::Known(read_column(&ColumnDeclaration::stored(*column, *database)?)))
         }
         ColumnDefinition::Expression { expression, scope } => {
             let scoped = options.with_definition_scope(*scope);
@@ -1019,8 +1019,8 @@ fn definition_find<T, DB: sql_traits::traits::DatabaseLike>(
     ) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
     match definition {
-        ColumnDefinition::Base { column, .. } => {
-            Ok(read_column(&ColumnDeclaration::stored(*column, schema)?))
+        ColumnDefinition::Base { column, database, .. } => {
+            Ok(read_column(&ColumnDeclaration::stored(*column, *database)?))
         }
         ColumnDefinition::Expression { expression, scope } => {
             read_expression(expression, schema, &options.with_definition_scope(*scope))
@@ -1691,6 +1691,8 @@ pub(crate) struct ColumnRewrites<DB: sql_traits::traits::DatabaseLike> {
     /// Columns an assigned number reaches through a cast that changes how
     /// the replica holds it, with their types.
     number_cols: Vec<(String, DB::DataType)>,
+    character_cols: Vec<(String, u64)>,
+    text_cols: Vec<String>,
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
@@ -1699,7 +1701,45 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
         table: &<DB as DatabaseLike>::Table,
         schema: &DB,
         options: &Pg2SqliteOptions,
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        let context = crate::options::TranslationContext::new(options);
+        let scope =
+            if table.columns(schema)?.any(|column| column.created_from_query(schema).is_some()) {
+                crate::options::table_column_scope(Some(table), schema)
+            } else {
+                None
+            };
+        let scoped = scope.as_ref().map(|scope| context.with_scope(scope));
+        let mut character_cols = Vec::new();
+        for column in table.columns(schema)? {
+            let length = crate::impls::character::declared_length(column.data_type(schema), schema);
+            let length = match length {
+                Some(length) => Some(length),
+                None if column.created_from_query(schema).is_some() => {
+                    let expression =
+                        Expr::Identifier(Ident::with_quote('"', column.column_name().to_string()));
+                    match crate::impls::scope_context::expression_type(
+                        &expression,
+                        schema,
+                        scoped.as_ref().unwrap_or(&context),
+                    )? {
+                        Some(sqlparser_expr_eval::Type::Builtin(
+                            sql_values::postgres::BuiltinType::Bpchar(Some(length)),
+                        )) => {
+                            Some(
+                                u64::try_from(length.get())
+                                    .expect("PostgreSQL character lengths fit in u64"),
+                            )
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            if let Some(length) = length {
+                character_cols.push((column.column_name().to_string(), length));
+            }
+        }
         let array_cols =
             if crate::impls::translator_impls::array::is_json_array_representation(options) {
                 table
@@ -1721,7 +1761,7 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
             .filter(|col| literal_checks_apply(col.data_type(schema), schema))
             .map(|col| (col.column_name().to_string(), col.data_type(schema).clone()))
             .collect();
-        Self {
+        Ok(Self {
             vector_cols: vector_columns_of_table(table, schema).unwrap_or_default(),
             uuid_cols: if is_blob_uuid_representation(options) {
                 uuid_columns_of_table(table, schema).unwrap_or_default()
@@ -1729,6 +1769,19 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
                 Vec::new()
             },
             numeric_scales: numeric_minor_unit_scales_of_table(table, schema),
+            text_cols: table
+                .columns(schema)
+                .into_iter()
+                .flatten()
+                .filter(|column| {
+                    matches!(
+                        TypeKind::of(column.data_type(schema), schema),
+                        TypeKind::Text | TypeKind::VarChar { .. }
+                    )
+                })
+                .map(|column| column.column_name().to_string())
+                .collect(),
+            character_cols,
             array_cols,
             literal_checked_cols,
             typed_text_cols: table
@@ -1745,28 +1798,7 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
                 .filter(|col| number_target(col.data_type(schema), schema).is_some())
                 .map(|col| (col.column_name().to_string(), col.data_type(schema).clone()))
                 .collect(),
-        }
-    }
-
-    /// The rewrites for the named table, or none when it does not resolve.
-    pub(crate) fn for_named_table(
-        schema: &DB,
-        table_name: &ObjectName,
-        options: &Pg2SqliteOptions,
-    ) -> Self {
-        match resolve_translation_table(schema, table_name) {
-            Ok(Some(table)) => Self::of_table(table, schema, options),
-            _ => Self::default(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.vector_cols.is_empty()
-            && self.uuid_cols.is_empty()
-            && self.numeric_scales.is_empty()
-            && self.array_cols.is_empty()
-            && self.literal_checked_cols.is_empty()
-            && self.typed_text_cols.is_empty()
+        })
     }
 
     /// Finishes a translated value written into `column`, handling both
@@ -1780,6 +1812,11 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
         options: &Pg2SqliteOptions,
         site: Option<ZoneSite<'_, '_, DB>>,
     ) -> Result<Expr, Error> {
+        if let Some((_, length)) =
+            self.character_cols.iter().find(|(name, _)| name.eq_ignore_ascii_case(column))
+        {
+            return crate::impls::character::assigned(value, *length, options);
+        }
         let is_param = is_bound_parameter(&value);
         if is_param && self.array_cols.iter().any(|col| col.eq_ignore_ascii_case(column)) {
             return Err(Error::forward_refusal(
@@ -1835,51 +1872,6 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
         Ok(value)
     }
 
-    /// Finishes every value an assignment writes.
-    ///
-    /// The tuple spelling, `SET (a, b) = (1, 2)`, is zipped name by name.
-    /// SQLite accepts that shape, so skipping it would store the wrong value
-    /// rather than fail.
-    pub(crate) fn finish_assignment(
-        &self,
-        target: &AssignmentTarget,
-        value: Expr,
-        schema: &DB,
-        options: &Pg2SqliteOptions,
-        site: Option<ZoneSite<'_, '_, DB>>,
-    ) -> Result<Expr, Error> {
-        if self.is_empty() {
-            return Ok(value);
-        }
-        match target {
-            AssignmentTarget::ColumnName(name) => {
-                match last_ident(name) {
-                    Some(column) => self.finish_value(&column.value, value, schema, options, site),
-                    None => Ok(value),
-                }
-            }
-            AssignmentTarget::Tuple(names) => {
-                let Expr::Tuple(items) = value else { return Ok(value) };
-                if items.len() != names.len() {
-                    return Ok(Expr::Tuple(items));
-                }
-                names
-                    .iter()
-                    .zip(items)
-                    .map(|(name, item)| {
-                        match last_ident(name) {
-                            Some(column) => {
-                                self.finish_value(&column.value, item, schema, options, site)
-                            }
-                            None => Ok(item),
-                        }
-                    })
-                    .collect::<Result<Vec<_>, Error>>()
-                    .map(Expr::Tuple)
-            }
-        }
-    }
-
     /// Refuses `value` written into `column` where PostgreSQL refuses it,
     /// which is decided on the value as written, before translation.
     pub(crate) fn reject_untyped_array(
@@ -1931,22 +1923,6 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
         }
     }
 
-    /// The value an assignment translates, with PostgreSQL's assignment cast
-    /// written out where [`Self::column_cast`] finds one, and `None` when the
-    /// value translates as written.
-    pub(crate) fn assignment_cast(
-        &self,
-        target: &AssignmentTarget,
-        value: &Expr,
-        schema: &DB,
-        context: Option<&crate::options::TranslationContext<'_, DB>>,
-    ) -> Result<Option<Expr>, Error> {
-        let AssignmentTarget::ColumnName(name) = target else { return Ok(None) };
-        let Some(column) = last_ident(name) else { return Ok(None) };
-        let Some(context) = context else { return Ok(None) };
-        self.column_cast(&column.value, value, schema, context)
-    }
-
     /// PostgreSQL's assignment cast of `value` into `column` of this table,
     /// where the replica's text changes with it: [`Self::number_cast`] for a
     /// number held at another scale, [`temporal_assignment_cast`] into a
@@ -1960,6 +1936,16 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
         schema: &DB,
         context: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<Expr>, Error> {
+        if self.text_cols.iter().any(|name| name.eq_ignore_ascii_case(column))
+            && crate::impls::character::is_character(value, schema, context)?
+        {
+            return Ok(Some(Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(value.clone()),
+                data_type: sqlparser::ast::DataType::Text,
+                format: None,
+            }));
+        }
         if let Some(cast) = self.number_cast(column, value, schema, context) {
             return Ok(Some(cast));
         }
@@ -2028,6 +2014,8 @@ impl<DB: sql_traits::traits::DatabaseLike> Default for ColumnRewrites<DB> {
             literal_checked_cols: Vec::new(),
             typed_text_cols: Vec::new(),
             number_cols: Vec::new(),
+            character_cols: Vec::new(),
+            text_cols: Vec::new(),
         }
     }
 }
@@ -2169,6 +2157,9 @@ pub(crate) fn convert_value_for_column_type<DB: sql_traits::traits::DatabaseLike
     options: &Pg2SqliteOptions,
     site: Option<ZoneSite<'_, '_, DB>>,
 ) -> Result<Expr, Error> {
+    if let Some(length) = crate::impls::character::declared_length(data_type, schema) {
+        return crate::impls::character::assigned(expr, length, options);
+    }
     let kind = TypeKind::of(data_type, schema);
     let expr = typed_text_literal(data_type, schema, &expr)?.unwrap_or(expr);
     if let Some(scale) = minor_unit_scale(data_type, schema) {
@@ -3236,8 +3227,66 @@ fn is_decimal_number_literal(expr: &Expr) -> bool {
     }
 }
 
-/// Translates one `SET` assignment of an `UPDATE` or a `DO UPDATE` into the
-/// columns `rewrites` describes, `source` being the value as written.
+enum AssignmentValue<'source> {
+    Column(&'source Ident, &'source Expr),
+    Tuple(Vec<&'source Ident>, &'source [Expr]),
+    Subquery(Vec<&'source Ident>, &'source Query),
+}
+
+#[expect(clippy::large_enum_variant, reason = "keep the scope-local expression on the stack")]
+enum TranslatedAssignmentValue<'source> {
+    Column(&'source Ident, Expr),
+    Tuple(Vec<&'source Ident>, Vec<Expr>),
+    Subquery(Vec<&'source Ident>, Box<Query>),
+}
+
+impl<'source> AssignmentValue<'source> {
+    fn new(target: &'source AssignmentTarget, value: &'source Expr) -> Result<Self, Error> {
+        fn column(name: &ObjectName) -> Result<&Ident, Error> {
+            last_ident(name).ok_or_else(|| {
+                Error::forward_refusal("An assignment target requires a column name.".to_string())
+            })
+        }
+        match target {
+            AssignmentTarget::ColumnName(name) => Ok(Self::Column(column(name)?, value)),
+            AssignmentTarget::Tuple(names) => {
+                let columns = names.iter().map(column).collect::<Result<Vec<_>, _>>()?;
+                match value {
+                    Expr::Tuple(values) if values.len() == columns.len() => {
+                        Ok(Self::Tuple(columns, values))
+                    }
+                    Expr::Subquery(query) => Ok(Self::Subquery(columns, query)),
+                    _ => {
+                        Err(Error::forward_refusal(
+                            "A tuple assignment requires a matching row or a subquery.".to_string(),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fn translated(self, value: Expr) -> Result<TranslatedAssignmentValue<'source>, Error> {
+        match (self, value) {
+            (Self::Column(column, _), value) => {
+                Ok(TranslatedAssignmentValue::Column(column, value))
+            }
+            (Self::Tuple(columns, _), Expr::Tuple(values)) if columns.len() == values.len() => {
+                Ok(TranslatedAssignmentValue::Tuple(columns, values))
+            }
+            (Self::Subquery(columns, _), Expr::Subquery(query)) => {
+                Ok(TranslatedAssignmentValue::Subquery(columns, query))
+            }
+            _ => {
+                Err(Error::forward_refusal(
+                    "Translation changed the row shape of a tuple assignment.".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Translates a validated assignment into the columns `rewrites` describes.
 fn translate_column_assignment<
     D: TranslationDirection<DB>,
     DB: sql_traits::traits::DatabaseLike,
@@ -3249,19 +3298,86 @@ fn translate_column_assignment<
     rewrites: &ColumnRewrites<DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Assignment, Error> {
+    let assignment = AssignmentValue::new(target, source)?;
     rewrites.reject_untyped_array_assignment(target, source, schema)?;
-    let cast = rewrites.assignment_cast(target, source, schema, D::forward_context(options))?;
-    let value = D::translate_expr(cast.as_ref().unwrap_or(source), schema, options, emit)?;
-    Ok(Assignment {
-        target: target.clone(),
-        value: rewrites.finish_assignment(
-            target,
+    let context = D::forward_context(options);
+    let finish = |column: &Ident, value| {
+        rewrites.finish_value(
+            &column.value,
             value,
             schema,
             D::config(options),
-            D::forward_context(options).map(|options| ZoneSite { schema, options }),
-        )?,
-    })
+            context.map(|options| ZoneSite { schema, options }),
+        )
+    };
+    let cast = match context {
+        Some(context) => {
+            let scope = match &assignment {
+                AssignmentValue::Subquery(_, query) => {
+                    ColumnScope::from_query(
+                        query,
+                        context.written_schema().unwrap_or(schema),
+                        sql_traits::structs::IdentifierCase::AsWritten,
+                    )
+                    .ok()
+                }
+                _ => None,
+            };
+            let scoped = scope.as_ref().map(|scope| context.with_scope(scope));
+            let context = scoped.as_ref().unwrap_or(context);
+            let mut changed = false;
+            let mut convert = |column: &&Ident, value: Expr| {
+                let cast = rewrites.column_cast(&column.value, &value, schema, context)?;
+                changed |= cast.is_some();
+                Ok(cast.unwrap_or(value))
+            };
+            match &assignment {
+                AssignmentValue::Column(column, value) => {
+                    rewrites.column_cast(&column.value, value, schema, context)?
+                }
+                AssignmentValue::Tuple(columns, values) => {
+                    let values = columns
+                        .iter()
+                        .zip(*values)
+                        .map(|(column, value)| convert(column, value.clone()))
+                        .collect::<Result<Vec<_>, Error>>()?;
+                    changed.then_some(Expr::Tuple(values))
+                }
+                AssignmentValue::Subquery(columns, source) => {
+                    let mut query = (*source).clone();
+                    crate::impls::translator_impls::insert::for_each_insert_position(
+                        query.body.as_mut(),
+                        columns,
+                        &mut convert,
+                    )?;
+                    changed.then_some(Expr::Subquery(Box::new(query)))
+                }
+            }
+        }
+        None => None,
+    };
+    let value = D::translate_expr(cast.as_ref().unwrap_or(source), schema, options, emit)?;
+    let value = match assignment.translated(value)? {
+        TranslatedAssignmentValue::Column(column, value) => finish(column, value)?,
+        TranslatedAssignmentValue::Tuple(columns, values) => {
+            Expr::Tuple(
+                columns
+                    .into_iter()
+                    .zip(values)
+                    .map(|(column, value)| finish(column, value))
+                    .collect::<Result<Vec<_>, Error>>()?,
+            )
+        }
+        TranslatedAssignmentValue::Subquery(columns, mut query) => {
+            crate::impls::translator_impls::insert::for_each_insert_position(
+                query.body.as_mut(),
+                &columns,
+                &mut |column, value| finish(column, value),
+            )?;
+            Expr::Subquery(query)
+        }
+    };
+    Ok(Assignment { target: target.clone(), value })
 }
 
 /// Translates the assignments and `WHERE` of a conflict update.
@@ -4860,21 +4976,21 @@ fn update_target<'schema, D: TranslationDirection<DB>, DB: sql_traits::traits::D
     update: &sqlparser::ast::Update,
     schema: &'schema DB,
     options: &D::Options<'_>,
-) -> (ColumnRewrites<DB>, Option<&'schema <DB as DatabaseLike>::Table>) {
+) -> Result<(ColumnRewrites<DB>, Option<&'schema <DB as DatabaseLike>::Table>), Error> {
     if !D::IS_FORWARD {
-        return (ColumnRewrites::default(), None);
+        return Ok((ColumnRewrites::default(), None));
     }
-    match &update.table.relation {
+    Ok(match &update.table.relation {
         TableFactor::Table { name, .. } => {
             match resolve_translation_table(schema, name) {
                 Ok(Some(table)) => {
-                    (ColumnRewrites::of_table(table, schema, D::config(options)), Some(table))
+                    (ColumnRewrites::of_table(table, schema, D::config(options))?, Some(table))
                 }
                 _ => (ColumnRewrites::default(), None),
             }
         }
         _ => (ColumnRewrites::default(), None),
-    }
+    })
 }
 
 /// Shared UPDATE translation. Forward rejects joins on the target table.
@@ -4894,7 +5010,7 @@ pub(crate) fn translate_update<
         ));
     }
 
-    let (rewrites, target_table) = update_target::<D, DB>(update, schema, options);
+    let (rewrites, target_table) = update_target::<D, DB>(update, schema, options)?;
 
     let written = match target_table {
         Some(table) => {
@@ -6808,6 +6924,53 @@ mod tests {
         },
         prelude::Pg2SqliteOptions,
     };
+
+    #[test]
+    fn assignment_refuses_empty_column_names() {
+        let value = parse_expr("1");
+        for target in [
+            sqlparser::ast::AssignmentTarget::ColumnName(ObjectName(Vec::new())),
+            sqlparser::ast::AssignmentTarget::Tuple(vec![ObjectName(Vec::new())]),
+        ] {
+            let result = super::AssignmentValue::new(&target, &value);
+            assert!(matches!(
+                result,
+                Err(error) if error.to_string().contains("requires a column name")
+            ));
+        }
+    }
+
+    #[test]
+    fn assignment_refuses_mismatched_tuple_values() {
+        let target = sqlparser::ast::AssignmentTarget::Tuple(vec![
+            ObjectName(vec![ObjectNamePart::Identifier(Ident::new("first"))]),
+            ObjectName(vec![ObjectNamePart::Identifier(Ident::new("second"))]),
+        ]);
+        for value in [parse_expr("1"), Expr::Tuple(vec![parse_expr("1")])] {
+            let result = super::AssignmentValue::new(&target, &value);
+            assert!(matches!(
+                result,
+                Err(error) if error.to_string().contains("requires a matching row or a subquery")
+            ));
+        }
+    }
+
+    #[test]
+    fn assignment_refuses_changed_translated_row_shape() {
+        let target = sqlparser::ast::AssignmentTarget::Tuple(vec![ObjectName(vec![
+            ObjectNamePart::Identifier(Ident::new("value")),
+        ])]);
+        for value in
+            [Expr::Tuple(vec![parse_expr("1")]), Expr::Subquery(Box::new(parse_query("SELECT 1")))]
+        {
+            let result = super::AssignmentValue::new(&target, &value)
+                .and_then(|assignment| assignment.translated(parse_expr("1")));
+            assert!(matches!(
+                result,
+                Err(error) if error.to_string().contains("changed the row shape")
+            ));
+        }
+    }
 
     #[test]
     fn boolean_literals_follow_postgres_blanks() {

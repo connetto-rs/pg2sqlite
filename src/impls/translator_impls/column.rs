@@ -3,8 +3,8 @@
 
 use sql_traits::traits::{ColumnLike, DataTypeLike as _, DatabaseLike};
 use sqlparser::ast::{
-    CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident, IndexColumn,
-    ObjectName, PrimaryKeyConstraint, Value, ValueWithSpan,
+    CastKind, CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident,
+    IndexColumn, ObjectName, PrimaryKeyConstraint, Value, ValueWithSpan,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -82,7 +82,19 @@ pub(crate) fn declared_default<DB: sql_traits::traits::DatabaseLike>(
             let scaled = sqlparser_expr_eval::minimal_parentheses(scaled_default(
                 data_type, &name, &expr, schema,
             )?);
-            if kind == TypeKind::Uuid && is_blob_uuid_representation(options) {
+            if matches!(kind, TypeKind::Text | TypeKind::VarChar { .. })
+                && crate::impls::character::is_character(&expr, schema, options)?
+            {
+                return Ok(Expr::Cast {
+                    kind: sqlparser::ast::CastKind::Cast,
+                    expr: Box::new(scaled),
+                    data_type: DataType::Text,
+                    format: None,
+                });
+            }
+            if let Some(length) = crate::impls::character::declared_length(data_type, schema) {
+                crate::impls::character::assigned(scaled, length, options)
+            } else if kind == TypeKind::Uuid && is_blob_uuid_representation(options) {
                 wrap_uuid_column_default(&name, scaled, options)
             } else if crate::impls::temporal_literals::temporal_literal_kind(&kind).is_some() {
                 // PostgreSQL casts a default to the column type, which a
@@ -142,13 +154,13 @@ fn is_jsonb<DB: sql_traits::traits::DatabaseLike>(data_type: &DB::DataType, sche
     TypeKind::of(data_type, schema) == TypeKind::Jsonb
 }
 
-/// `option` with its generation expression cast as [`jsonb_assignment`] casts
-/// it, or `None` when it is no generated column or needs no cast.
-fn jsonb_generated<DB: sql_traits::traits::DatabaseLike>(
-    column: &ColumnDef,
+/// Applies the declared column's assignment cast to a generation expression.
+fn assignment_generated<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
     option: &ColumnOptionDef,
     schema: &DB,
-) -> Option<ColumnOptionDef> {
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<ColumnOptionDef>, Error> {
     let ColumnOption::Generated {
         generated_as,
         sequence_options,
@@ -157,23 +169,30 @@ fn jsonb_generated<DB: sql_traits::traits::DatabaseLike>(
         generated_keyword,
     } = &option.option
     else {
-        return None;
+        return Ok(None);
     };
-    let assigned = jsonb_assignment(
-        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
-        expr,
-        schema,
-    )?;
-    Some(ColumnOptionDef {
-        name: option.name.clone(),
-        option: ColumnOption::Generated {
-            generated_as: *generated_as,
-            sequence_options: sequence_options.clone(),
-            generation_expr: Some(assigned),
-            generation_expr_mode: *generation_expr_mode,
-            generated_keyword: *generated_keyword,
-        },
-    })
+    let assigned = if requires_text_assignment(expr, data_type, schema, options)? {
+        Some(Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(expr.clone()),
+            data_type: DataType::Text,
+            format: None,
+        })
+    } else {
+        jsonb_assignment(data_type, expr, schema)
+    };
+    Ok(assigned.map(|assigned| {
+        ColumnOptionDef {
+            name: option.name.clone(),
+            option: ColumnOption::Generated {
+                generated_as: *generated_as,
+                sequence_options: sequence_options.clone(),
+                generation_expr: Some(assigned),
+                generation_expr_mode: *generation_expr_mode,
+                generated_keyword: *generated_keyword,
+            },
+        }
+    }))
 }
 
 /// A declared default in the units the translated column stores.
@@ -281,6 +300,7 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
     // reads the options.
     let kept_column = column_without_keys_left_to_server(column, table, schema, options, emit)?;
     let column = &*native_actions(kept_column.as_ref().unwrap_or(column), table, schema, options)?;
+    let translated_type = column.data_type.translate_with_warnings(schema, options, emit)?;
     let declared = crate::impls::type_kind::written_type(&column.data_type, schema);
     // Both an identity column and a serial ask SQLite to supply values, which
     // it does only through the rowid alias, so both need the translated type
@@ -289,7 +309,6 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
     let is_serial = is_serial_type(declared.as_ref(), schema);
 
     if has_identity || is_serial {
-        let translated_type = column.data_type.translate_with_warnings(schema, options, emit)?;
         if !is_rowid_alias(&translated_type, column, table_primary_key) {
             return Err(no_value_source(&column.name, is_serial));
         }
@@ -332,7 +351,7 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
         .iter()
         .map(|o| {
             let ColumnOption::Default(expr) = &o.option else {
-                let generated = jsonb_generated(column, o, schema);
+                let generated = assignment_generated(declared.as_ref(), o, schema, options)?;
                 return generated
                     .as_ref()
                     .unwrap_or(o)
@@ -344,7 +363,8 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
                 schema,
                 options,
             )?;
-            let scaled = scaled_default(declared.as_ref(), &column.name, &expression, schema)?;
+            let scaled =
+                assignment_default(declared.as_ref(), &column.name, &expression, schema, options)?;
             let default_expr = if is_uuid_data_type(declared.as_ref(), schema)
                 && is_blob_uuid_representation(options)
             {
@@ -372,6 +392,7 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
         .flatten()
         .collect();
 
+    character_options(&mut translated_options, declared.as_ref(), schema, options)?;
     translated_options.extend(jsonb_collation(column, table, schema, options)?);
 
     for bound in declared_bound_checks(column, schema, options)? {
@@ -391,9 +412,80 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
 
     Ok(ColumnDef {
         name: column.name.clone(),
-        data_type: column.data_type.translate_with_warnings(schema, options, emit)?,
+        data_type: translated_type,
         options: translated_options,
     })
+}
+
+fn assignment_default<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DB::DataType,
+    column: &Ident,
+    expression: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Expr, Error> {
+    if let Some(length) = crate::impls::character::declared_length(data_type, schema)
+        && let Some(constant) =
+            crate::impls::character::constant_default(expression, length, schema, options)?
+    {
+        return Ok(constant);
+    }
+    let assigned = scaled_default(data_type, column, expression, schema)?;
+    Ok(if requires_text_assignment(expression, data_type, schema, options)? {
+        Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(assigned),
+            data_type: DataType::Text,
+            format: None,
+        }
+    } else {
+        assigned
+    })
+}
+
+fn character_options<DB: sql_traits::traits::DatabaseLike>(
+    translated: &mut Vec<ColumnOptionDef>,
+    data_type: &DB::DataType,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), Error> {
+    if !matches!(TypeKind::of(data_type, schema), TypeKind::Char { .. }) {
+        return Ok(());
+    }
+    translated.push(ColumnOptionDef {
+        name: None,
+        option: ColumnOption::Collation(ObjectName::from(vec![Ident::new("RTRIM")])),
+    });
+    let Some(length) = crate::impls::character::declared_length(data_type, schema) else {
+        return Ok(());
+    };
+    for option in translated {
+        let (ColumnOption::Default(value)
+        | ColumnOption::Generated { generation_expr: Some(value), .. }) = &mut option.option
+        else {
+            continue;
+        };
+        let original = core::mem::replace(value, Expr::Value(Value::Null.with_empty_span()));
+        let assigned =
+            match crate::impls::character::constant_default(&original, length, schema, options)? {
+                Some(constant) => constant,
+                None => crate::impls::character::assigned(original, length, options)?,
+            };
+        *value = crate::impls::translator_impls::column_option::parenthesize_default(assigned);
+    }
+    Ok(())
+}
+
+/// Whether assignment to the declared column converts a character value to
+/// text.
+fn requires_text_assignment<DB: sql_traits::traits::DatabaseLike>(
+    source: &Expr,
+    data_type: &DB::DataType,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    Ok(matches!(TypeKind::of(data_type, schema), TypeKind::Text | TypeKind::VarChar { .. })
+        && crate::impls::character::is_character(source, schema, options)?)
 }
 
 /// A temporal column's translated `DEFAULT` in the text the column holds,
@@ -490,7 +582,31 @@ fn declared_bound_checks<DB: sql_traits::traits::DatabaseLike>(
         crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
         schema,
     )? {
-        bounds.push(character_length_bound_expr(&column.name, length));
+        let mut bound = character_length_bound_expr(&column.name, length);
+        if matches!(
+            TypeKind::of(
+                crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+                schema,
+            ),
+            TypeKind::Char { .. }
+        ) {
+            bound = Expr::BinaryOp {
+                left: Box::new(crate::impls::function_helpers::simple_function_expr(
+                    "length",
+                    vec![crate::impls::character::text(crate::impls::character::assigned(
+                        Expr::Identifier(column.name.clone()),
+                        length,
+                        options,
+                    )?)],
+                    None,
+                )),
+                op: sqlparser::ast::BinaryOperator::LtEq,
+                right: Box::new(crate::impls::function_helpers::number_literal(
+                    &length.to_string(),
+                )),
+            };
+        }
+        bounds.push(bound);
     }
     if let Some((fixed, declared)) = bit_length(
         crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
@@ -717,19 +833,6 @@ fn report_column_downgrades<DB: sql_traits::traits::DatabaseLike>(
     let location = || column_location(column, table);
     let declared = crate::impls::type_kind::written_type(&column.data_type, schema);
     let kind = TypeKind::of(declared.as_ref(), schema);
-
-    // CHAR pads to its declared width and TEXT stores what it is given.
-    if matches!(kind, TypeKind::Char { .. }) {
-        emit(crate::warnings::TranslationWarning::LossyDowngrade {
-            construct: "CHAR".to_string(),
-            from: column.data_type.to_string(),
-            to: "TEXT".to_string(),
-            location: location(),
-            reason: "SQLite stores the value as given, so it is no longer blank padded to \
-                     the declared width."
-                .to_string(),
-        });
-    }
 
     // SQLite has no zone-aware temporal type, so the value is stored as text
     // and compares as text. The stored-text CHECK holds a timestamptz to one

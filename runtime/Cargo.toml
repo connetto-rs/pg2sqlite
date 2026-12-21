@@ -13,6 +13,7 @@ keywords = ["postgresql", "sqlite", "jsonb", "collation", "diesel"]
 categories = ["database", "no-std"]
 
 [dependencies]
+thiserror = { version = "2.0", default-features = false }
 # Reads, prints and compares jsonb the way PostgreSQL 18 does.
 sql-values = { version = "0.9", default-features = false }
 # Derives `Arbitrary` on both function sets for pg2sqlite's fuzz harnesses.

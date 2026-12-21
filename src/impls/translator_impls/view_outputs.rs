@@ -47,7 +47,7 @@ use crate::no_std::prelude::*;
 ///
 /// Returns the lookup errors resolving the definition against `written`
 /// meets.
-pub(super) fn pin_outputs<DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn pin_outputs<DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
     written: &DB,
 ) -> Result<Query, Error> {

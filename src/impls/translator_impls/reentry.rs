@@ -316,8 +316,7 @@ pub(crate) struct MarkerTables {
 }
 
 impl MarkerTables {
-    /// Appends to `emitted` the marker tables its statements name and do not
-    /// find.
+    /// Creates missing marker tables before statements can use them.
     pub(crate) fn create_named(&mut self, emitted: &mut Vec<Statement>) {
         let mut named = Vec::new();
         for statement in emitted.iter() {
@@ -332,10 +331,25 @@ impl MarkerTables {
                 ControlFlow::<()>::Continue(())
             });
         }
-        for (key, marker) in named {
-            self.created.insert(key);
-            emitted.push(create(marker));
-        }
+        let insertion = emitted
+            .iter()
+            .position(|statement| {
+                matches!(
+                    statement,
+                    Statement::Insert(_)
+                        | Statement::Update(_)
+                        | Statement::Delete(_)
+                        | Statement::Query(_)
+                )
+            })
+            .unwrap_or(emitted.len());
+        emitted.splice(
+            insertion..insertion,
+            named.into_iter().map(|(key, marker)| {
+                self.created.insert(key);
+                create(marker)
+            }),
+        );
     }
 }
 

@@ -24,7 +24,7 @@ use crate::{
         },
     },
     traits::{
-        ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, RegexFunctions,
+        ArrayRepresentation, CaseFoldFunctions, CharacterFunctions, JsonbFunctions, RegexFunctions,
         SessionVariableMapping, TimeZoneFunctions, UuidRepresentation,
     },
     warnings::DeclaredObject,
@@ -106,6 +106,8 @@ pub struct Pg2SqliteOptions {
     /// does. `None` refuses a fold SQLite's own `lower` and `upper` cannot
     /// answer. Set via `with_case_fold_functions`.
     case_fold_functions: Option<CaseFoldFunctions>,
+    /// The SQLite function coercing assignments to `character(n)`.
+    character_functions: Option<CharacterFunctions>,
     /// The SQLite function answering `~` and `!~` with a constant pattern.
     /// `None` refuses both. Set via `with_regex_functions`.
     regex_functions: Option<RegexFunctions>,
@@ -185,6 +187,7 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             time_zone_functions: Option::<TimeZoneFunctions>::arbitrary(u)?,
             jsonb_functions: Option::<JsonbFunctions>::arbitrary(u)?,
             case_fold_functions: Option::<CaseFoldFunctions>::arbitrary(u)?,
+            character_functions: Option::<CharacterFunctions>::arbitrary(u)?,
             regex_functions: Option::<RegexFunctions>::arbitrary(u)?,
             array_representation: Option::<ArrayRepresentation>::arbitrary(u)?,
             rls_table_suffix: String::arbitrary(u)?,
@@ -222,6 +225,7 @@ impl Default for Pg2SqliteOptions {
             time_zone_functions: None,
             jsonb_functions: None,
             case_fold_functions: None,
+            character_functions: None,
             regex_functions: None,
             array_representation: None,
             rls_table_suffix: "_rls".to_string(),
@@ -346,6 +350,7 @@ enum TranslationScope<'a, DB: sql_traits::traits::DatabaseLike> {
         whole_rows: &'a [WholeRow<'a>],
     },
     Definition(ColumnDefinitionScope<'a, 'a, 'a, DB>),
+    QueryBoundary(&'a sqlparser::ast::Query),
 }
 
 #[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
@@ -719,6 +724,15 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         whole_rows: &'s [WholeRow<'s>],
     ) -> TranslationContext<'s, DB> {
         self.query_scoped(scope, false, Some(query), whole_rows)
+    }
+
+    /// Retains query identity without introducing relations.
+    pub(crate) fn with_query_boundary<'s>(
+        &'s self,
+        query: &'s sqlparser::ast::Query,
+    ) -> TranslationContext<'s, DB> {
+        ContextFields::borrowed(self)
+            .into_context(Some(TranslationScope::QueryBoundary(query)), Some(self))
     }
 
     /// The same context with the scope of one `SELECT` whose relations
@@ -1153,6 +1167,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
                 )
             }
             TranslationScope::Definition(scope) => scope.resolve_column_definition(reference),
+            TranslationScope::QueryBoundary(_) => Ok(None),
         }
     }
 
@@ -1208,7 +1223,10 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn original_query(&self) -> Option<&sqlparser::ast::Query> {
         let mut context = Some(self);
         while let Some(current) = context {
-            if let Some(TranslationScope::Query { original_query: Some(query), .. }) = current.scope
+            if let Some(
+                TranslationScope::Query { original_query: Some(query), .. }
+                | TranslationScope::QueryBoundary(query),
+            ) = current.scope
             {
                 return Some(query);
             }
@@ -1868,6 +1886,19 @@ impl Pg2SqliteOptions {
     /// Returns the configured case fold functions.
     pub fn get_case_fold_functions(&self) -> Option<&CaseFoldFunctions> {
         self.case_fold_functions.as_ref()
+    }
+
+    /// Names the SQLite function coercing assignments to `character(n)`.
+    #[must_use]
+    pub fn with_character_functions(mut self, functions: CharacterFunctions) -> Self {
+        self.character_functions = Some(functions);
+        self
+    }
+
+    /// Returns the configured character assignment function.
+    #[must_use]
+    pub fn get_character_functions(&self) -> Option<&CharacterFunctions> {
+        self.character_functions.as_ref()
     }
 
     /// Names the SQLite function the replica registers to match a regular

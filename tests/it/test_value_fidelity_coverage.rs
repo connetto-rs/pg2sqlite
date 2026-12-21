@@ -63,17 +63,18 @@ fn cast_uuid_literal_to_uuid_text_canonicalizes() {
 // ── column.rs:336 — character_length branch in declared_bound_checks
 // ──────────
 
-/// `CHAR(n)` emits a `CHECK(length(col) <= n)` constraint; inserting a longer
-/// value must be refused at execute time, exercising the character_length
-/// branch at column.rs:336.
+/// A `CHAR(3)` column refuses nonspace overflow.
 #[test]
 fn char_column_length_check_is_enforced() {
     use diesel::Connection;
     let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+    crate::helpers::character_functions::register(&mut conn);
     let stmts = Pg2Sqlite::default()
         .sql("CREATE TABLE t (col CHAR(3) NOT NULL);")
         .expect("parse")
-        .translate_to_sql(&Pg2SqliteOptions::default())
+        .translate_to_sql(&crate::helpers::character_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        ))
         .expect("translate")
         .into_vec();
     for s in &stmts {
@@ -82,8 +83,11 @@ fn char_column_length_check_is_enforced() {
     conn.batch_execute("INSERT INTO t VALUES ('ab');").expect("2-char value fits in CHAR(3)");
     let err = conn
         .batch_execute("INSERT INTO t VALUES ('abcd');")
-        .expect_err("4-char value must be rejected by the CHAR(3) CHECK");
-    assert!(err.to_string().contains("CHECK"), "rejection must come from CHECK, got: {err}");
+        .expect_err("nonspace overflow must be rejected");
+    assert!(
+        err.to_string().contains("value too long for type character(3)"),
+        "unexpected rejection {err}"
+    );
 }
 
 /// PostgreSQL allows TRUNCATE triggers only FOR EACH STATEMENT, and SQLite

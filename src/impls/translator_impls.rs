@@ -69,7 +69,7 @@ pub(crate) mod unfired;
 pub(crate) mod update;
 pub(crate) mod uuid;
 pub mod vector;
-mod view_outputs;
+pub(super) mod view_outputs;
 pub(crate) mod view_table;
 mod view_triggers;
 pub(crate) mod view_writes;

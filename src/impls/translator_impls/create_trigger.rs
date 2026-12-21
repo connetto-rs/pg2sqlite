@@ -96,16 +96,14 @@ pub(super) fn maintenance_facts(trigger: &CreateTrigger) -> super::plpgsql::Trig
 /// lazily.
 fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
+    table: &DB::Table,
     target_table_name: &ObjectName,
     marker: &ObjectName,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<sqlparser::ast::BeginEndStatements, crate::errors::Error> {
-    // The rewrites come from the trigger's own table, whose name is still the
-    // PostgreSQL one at this point. `target_table_name` may already be the
-    // redirected RLS backing table, which the schema does not hold.
-    let rewrites = ColumnRewrites::for_named_table(schema, &trigger.table_name, options);
+    let rewrites = ColumnRewrites::of_table(table, schema, options)?;
     let (assignments, captures) = super::plpgsql::PlPgSqlTranslator::translate_maintenance_values(
         trigger, &rewrites, schema, options, emit,
     )?;
@@ -795,7 +793,9 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
                     .map_err(crate::errors::Error::from)
             })
             .transpose()?;
-        let is_maintenance_trigger = matches!(maintenance_refusal, Some(None));
+        let maintenance_table =
+            resolved_table.filter(|_| matches!(maintenance_refusal, Some(None)));
+        let is_maintenance_trigger = maintenance_table.is_some();
 
         if is_maintenance_trigger
             && let Some((insert_trigger, non_insert_trigger)) =
@@ -966,9 +966,10 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             let condition =
                 merge_conditions(condition, truncated.then(super::definer::outside_truncation));
             let condition = merge_conditions(delivery.clone(), condition);
-            let function_body = if is_maintenance_trigger {
+            let function_body = if let Some(table) = maintenance_table {
                 generate_maintenance_trigger_body(
                     &trigger_for_helpers,
+                    table,
                     &redirected_table_name,
                     &marker,
                     schema,

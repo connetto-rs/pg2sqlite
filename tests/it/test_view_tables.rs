@@ -106,13 +106,15 @@ const CHILDREN: &str = "CREATE VIEW children AS
 
 /// The options of `app`'s replica.
 fn acting() -> Pg2SqliteOptions {
-    Pg2SqliteOptions::default()
-        .with_rls_audit_table_name("rls_audit")
-        .with_rls_exemption_function("server_delivery")
-        .with_delivery_function("server_delivery")
-        .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
-        .with_array_representation(ArrayRepresentation::Json)
+    crate::helpers::character_functions::with_functions(
+        Pg2SqliteOptions::default()
+            .with_rls_audit_table_name("rls_audit")
+            .with_rls_exemption_function("server_delivery")
+            .with_delivery_function("server_delivery")
+            .with_deployment(deployment(["app"], []))
+            .with_acting_role("app")
+            .with_array_representation(ArrayRepresentation::Json),
+    )
 }
 
 /// Applies `views` over the schema on `app`'s replica, then lands `seed`

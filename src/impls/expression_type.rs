@@ -74,6 +74,17 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
         }
         Expr::Interval(_) => Some(Cow::Borrowed("interval")),
         Expr::Extract { .. } => Some(Cow::Borrowed("numeric")),
+        Expr::Substring { .. }
+        | Expr::Trim { .. }
+        | Expr::Overlay { .. }
+        | Expr::Position { .. } => {
+            crate::impls::scope_context::expression_type(expr, schema, options)?.map(|resolved| {
+                match resolved {
+                    sqlparser_expr_eval::Type::Builtin(builtin) => Cow::Owned(builtin.to_string()),
+                    sqlparser_expr_eval::Type::Catalog(impossible) => match impossible {},
+                }
+            })
+        }
         Expr::Function(call) => call_type_name(call, schema, options)?.map(Cow::Owned),
         _ if boolean_by_construction(expr) => Some(Cow::Borrowed("BOOLEAN")),
         Expr::BinaryOp { left, op, right } => {
@@ -91,9 +102,15 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
         }
         // A missing ELSE is NULL, which takes the type of the other branches.
         Expr::Case { conditions, else_result, .. } => {
-            let results: Vec<&Expr> =
-                conditions.iter().map(|when| &when.result).chain(else_result.as_deref()).collect();
-            common_type(results, schema, options)?.map(Cow::Owned)
+            common_type(
+                else_result
+                    .as_deref()
+                    .into_iter()
+                    .chain(conditions.iter().map(|when| &when.result)),
+                schema,
+                options,
+            )?
+            .map(Cow::Owned)
         }
         Expr::Subquery(query) => query_output_type_name(query, schema, options)?.map(Cow::Owned),
         _ => {
@@ -455,7 +472,7 @@ mod common_typing {
     #[test]
     fn domain_meeting_another_type_takes_part_as_its_base_type() {
         for (expr, expected) in [
-            ("CASE WHEN id = 1 THEN sp ELSE iv END", Some("interval")),
+            ("CASE WHEN id = 1 THEN sp ELSE iv END", Some("INTERVAL")),
             ("greatest(sp, iv)", Some("interval")),
             ("CASE WHEN id = 1 THEN sp ELSE sp END", Some("span")),
             ("CASE WHEN id = 1 THEN sp ELSE id END", None),

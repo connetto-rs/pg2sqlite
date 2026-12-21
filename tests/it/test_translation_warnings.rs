@@ -355,9 +355,9 @@ fn a_zoneless_temporal_column_reports_nothing() {
 /// table too.
 #[test]
 fn a_column_downgrade_names_its_table() {
-    let downgrades = downgrades_for("CREATE TABLE people (id INT PRIMARY KEY, initials CHAR(3));");
+    let downgrades = downgrades_for("CREATE TABLE people (id INT PRIMARY KEY, seen_at TIMETZ);");
     assert_eq!(downgrades.len(), 1, "{downgrades:?}");
-    assert_eq!(downgrades[0].0, column("people", "initials"));
+    assert_eq!(downgrades[0].0, column("people", "seen_at"));
 }
 
 /// A column added later knows its table just as well.
@@ -622,16 +622,12 @@ fn the_foreign_key_pragma_downgrade_names_the_script() {
 }
 
 #[test]
-fn nested_warning_contract_is_feature_independent() {
+fn character_padding_emits_no_downgrade_warning() {
     assert_eq!(
-        warnings_for("CREATE TABLE labels (value CHAR(3));"),
-        vec![TranslationWarning::LossyDowngrade {
-            construct: "CHAR".to_string(),
-            from: "CHAR(3)".to_string(),
-            to: "TEXT".to_string(),
-            location: column("labels", "value"),
-            reason: "SQLite stores the value as given, so it is no longer blank padded to the declared width."
-                .to_string(),
-        }]
+        warnings_under(
+            "CREATE TABLE labels (value CHAR(3));",
+            &crate::helpers::character_functions::with_functions(Pg2SqliteOptions::default()),
+        ),
+        [],
     );
 }

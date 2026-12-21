@@ -3,6 +3,8 @@
 pub(crate) mod ast_builder;
 pub(crate) mod batch_cache;
 pub(crate) mod bind_once;
+pub(crate) mod character;
+pub(crate) mod character_storage;
 pub(crate) mod client_functions;
 pub(crate) mod column_access;
 pub(crate) mod datetime_helpers;

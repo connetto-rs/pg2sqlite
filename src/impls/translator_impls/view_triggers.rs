@@ -1049,6 +1049,22 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
             ))
         })?;
         let view_name = self.view.stored_view_name().into_owned();
+        let target = sql_traits::structs::TargetName::new(
+            self.view.view_name(),
+            self.view.view_name_is_quoted(),
+        );
+        let target = match self.view.view_schema() {
+            Some(qualifier) => target.with_schema(qualifier, self.view.view_schema_is_quoted()),
+            None => target,
+        };
+        let scope_query = crate::impls::shared_helpers::relations_scope_query(vec![
+            crate::impls::query_builder::plain_table_with_joins(
+                crate::impls::object_name::target_object_name(&target),
+            ),
+        ]);
+        let scope = crate::options::query_column_scope(&scope_query, schema)?;
+        let scoped = options.with_pseudo_row_scope(&scope);
+        let options = &scoped;
         let events = [self.trigger_event(Vec::new())];
         let facts = TriggerFacts {
             events: events.to_vec(),

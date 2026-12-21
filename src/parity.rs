@@ -694,6 +694,9 @@ fn register_functions(
     if let Some(functions) = options.get_case_fold_functions() {
         functions.register(connection)?;
     }
+    if let Some(functions) = options.get_character_functions() {
+        functions.register(connection)?;
+    }
     if let Some(functions) = options.get_regex_functions() {
         functions.register(connection)?;
     }

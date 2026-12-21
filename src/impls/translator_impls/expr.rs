@@ -651,11 +651,22 @@ fn numeric_floor_or_ceil(x: Expr, factor: u64, direction: RoundingDirection) -> 
     }
 }
 
-/// Translate PostgreSQL POSITION(substr IN str) to SQLite INSTR(str, substr).
-///
-/// Note that the argument order is reversed: POSITION searches for the first
-/// argument within the second, while INSTR searches for the second argument
-/// within the first.
+/// Translates an operand of a text-typed expression.
+fn translate_text_operand<DB: sql_traits::traits::DatabaseLike>(
+    expression: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    let translated = expression.translate_with_warnings(schema, options, emit)?;
+    Ok(if crate::impls::character::is_character(expression, schema, options)? {
+        crate::impls::character::text(translated)
+    } else {
+        translated
+    })
+}
+
+/// Translates `POSITION` to `INSTR`.
 fn translate_position<DB: sql_traits::traits::DatabaseLike>(
     substr_expr: &Expr,
     in_expr: &Expr,
@@ -663,8 +674,8 @@ fn translate_position<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
-    let translated_substr = substr_expr.translate_with_warnings(schema, options, emit)?;
-    let translated_in = in_expr.translate_with_warnings(schema, options, emit)?;
+    let translated_substr = translate_text_operand(substr_expr, schema, options, emit)?;
+    let translated_in = translate_text_operand(in_expr, schema, options, emit)?;
 
     // Build: INSTR(str, substr) - note the reversed argument order
     Ok(simple_function_expr("INSTR", vec![translated_in, translated_substr], None))
@@ -702,16 +713,16 @@ fn translate_trim<DB: sql_traits::traits::DatabaseLike>(
     };
 
     if let Some(name) = func_name {
-        let translated_expr = expr.translate_with_warnings(schema, options, emit)?;
+        let translated_expr = translate_text_operand(expr, schema, options, emit)?;
         let char_arg = match trim_what {
-            Some(e) => Some(e.translate_with_warnings(schema, options, emit)?),
+            Some(expression) => Some(translate_text_operand(expression, schema, options, emit)?),
             // trim_characters is the pg-dialect "TRIM(LEADING FROM str USING
             // chars)" form; treat the first character expression as the trim
             // set when present.
             None => {
                 trim_characters
-                    .and_then(|c| c.first())
-                    .map(|e| e.translate_with_warnings(schema, options, emit))
+                    .and_then(|characters| characters.first())
+                    .map(|expression| translate_text_operand(expression, schema, options, emit))
                     .transpose()?
             }
         };
@@ -727,16 +738,14 @@ fn translate_trim<DB: sql_traits::traits::DatabaseLike>(
 
     // Plain TRIM(str) or TRIM(str, chars) - pass through with translated parts.
     Ok(Expr::Trim {
-        expr: Box::new(expr.translate_with_warnings(schema, options, emit)?),
+        expr: Box::new(translate_text_operand(expr, schema, options, emit)?),
         trim_where,
-        trim_what: trim_what
-            .map(|e| e.translate_with_warnings(schema, options, emit).map(Box::new))
-            .transpose()?,
+        trim_what: None,
         trim_characters: trim_characters
-            .map(|chars| {
-                chars
+            .map(|characters| {
+                characters
                     .iter()
-                    .map(|e| e.translate_with_warnings(schema, options, emit))
+                    .map(|expression| translate_text_operand(expression, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?,
@@ -790,7 +799,7 @@ fn translate_substring<DB: sql_traits::traits::DatabaseLike>(
              an empty string instead."
         )));
     }
-    let translated = expr.translate_with_warnings(schema, options, emit)?;
+    let translated = translate_text_operand(expr, schema, options, emit)?;
     let start = substring_from
         .map(|e| e.translate_with_warnings(schema, options, emit))
         .transpose()?
@@ -1055,6 +1064,14 @@ fn translate_distinct_comparison<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
     use crate::impls::{expression_type::is_interval_typed, interval::keys};
+    if let Some((left, right)) = character_comparison_operands(left, right, schema, options, emit)?
+    {
+        return Ok(if is_not_distinct {
+            null_safe_eq(left, right)
+        } else {
+            null_safe_neq(left, right)
+        });
+    }
     if is_interval_typed(left, schema, options) || is_interval_typed(right, schema, options) {
         let left_key = keys::operand_key(
             left,
@@ -1476,8 +1493,8 @@ fn translate_overlay<DB: sql_traits::traits::DatabaseLike>(
              since the prefix it takes is one character shorter than the start. Count from one."
         )));
     }
-    let translated_expr = expr.translate_with_warnings(schema, options, emit)?;
-    let translated_overlay_what = overlay_what.translate_with_warnings(schema, options, emit)?;
+    let translated_expr = translate_text_operand(expr, schema, options, emit)?;
+    let translated_overlay_what = translate_text_operand(overlay_what, schema, options, emit)?;
     let translated_overlay_from = overlay_from.translate_with_warnings(schema, options, emit)?;
 
     let replacement_len = if let Some(overlay_for) = overlay_for {
@@ -3486,6 +3503,233 @@ fn is_document_merge<DB: sql_traits::traits::DatabaseLike>(
         || (is_untyped(left) && is_jsonb(right)))
 }
 
+/// Separates operands that reference the current query's row.
+fn character_in_groups<'values, DB: sql_traits::traits::DatabaseLike>(
+    values: &'values [Expr],
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(Vec<&'values Expr>, Vec<&'values Expr>), crate::errors::Error> {
+    use core::ops::ControlFlow;
+
+    use sql_traits::structs::{ColumnBinding, ExpressionContext, IdentifierCase};
+    use sqlparser::ast::{SetExpr, TableFactor, TableWithJoins};
+
+    fn factor_matches(factor: &TableFactor, binding: &ColumnBinding<'_>) -> bool {
+        binding.entry().is_some_and(|entry| core::ptr::eq(entry.factor(), factor))
+            || match factor {
+                TableFactor::NestedJoin { table_with_joins, .. } => {
+                    from_matches(table_with_joins, binding)
+                }
+                _ => false,
+            }
+    }
+
+    fn from_matches(from: &TableWithJoins, binding: &ColumnBinding<'_>) -> bool {
+        binding.merge().is_some_and(|merged| core::ptr::eq(merged.from(), from))
+            || factor_matches(&from.relation, binding)
+            || from.joins.iter().any(|join| factor_matches(&join.relation, binding))
+    }
+
+    fn body_matches(body: &SetExpr, binding: &ColumnBinding<'_>) -> bool {
+        match body {
+            SetExpr::Select(select) => select.from.iter().any(|from| from_matches(from, binding)),
+            SetExpr::Query(query) => body_matches(&query.body, binding),
+            SetExpr::SetOperation { left, right, .. } => {
+                body_matches(left, binding) || body_matches(right, binding)
+            }
+            _ => false,
+        }
+    }
+
+    let query = options.original_query();
+    if query.is_some_and(
+        |query| matches!(query.body.as_ref(), SetExpr::Select(select) if select.from.is_empty()),
+    ) {
+        return Ok((values.iter().collect(), Vec::new()));
+    }
+    let mut context = None;
+    let mut independent = Vec::new();
+    let mut dependent = Vec::new();
+    for expression in values {
+        let has_reference = sql_traits::utils::walk::walk_expressions(expression, |node| {
+            if matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break();
+        if !has_reference {
+            independent.push(expression);
+            continue;
+        }
+        if context.is_none() {
+            context = query
+                .map(|query| ExpressionContext::new(query, schema, IdentifierCase::AsWritten))
+                .transpose()?;
+        }
+        let result = sql_traits::utils::walk::walk_expressions(expression, |node| {
+            if !matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                return ControlFlow::Continue(());
+            }
+            let current = match (&context, query) {
+                (Some(context), Some(query)) => {
+                    context.reference(node).map(|bound| {
+                        bound.is_some_and(|(_, binding)| body_matches(&query.body, &binding))
+                    })
+                }
+                _ => {
+                    options
+                        .column_definitions(node, None)
+                        .next()
+                        .transpose()
+                        .map(|value| value.flatten().is_some())
+                }
+            };
+            match current {
+                Ok(true) => ControlFlow::Break(Ok(())),
+                Err(error) => ControlFlow::Break(Err(crate::errors::Error::from(error))),
+                Ok(false) => ControlFlow::Continue(()),
+            }
+        });
+        match result {
+            ControlFlow::Break(Ok(())) => dependent.push(expression),
+            ControlFlow::Break(Err(error)) => return Err(error),
+            ControlFlow::Continue(()) => independent.push(expression),
+        }
+    }
+    Ok((independent, dependent))
+}
+
+fn character_in_group<DB: sql_traits::traits::DatabaseLike>(
+    operand: &Expr,
+    values: &[&Expr],
+    negated: bool,
+    global: bool,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    if let [value] = values
+        && let Some((operand, value)) =
+            character_comparison_operands(operand, value, schema, options, emit)?
+    {
+        return Ok(Expr::BinaryOp {
+            left: Box::new(operand),
+            op: if negated { BinaryOperator::NotEq } else { BinaryOperator::Eq },
+            right: Box::new(value),
+        });
+    }
+    let common = crate::impls::expression_type::common_type(
+        core::iter::once(operand).chain(values.iter().copied()),
+        schema,
+        options,
+    )?;
+    let character = common.as_deref().is_some_and(crate::impls::character::is_character_type_name);
+    let mut translate = |value: &Expr| {
+        let translated = value.translate_with_warnings(schema, options, emit)?;
+        Ok::<_, crate::errors::Error>(
+            if !character && crate::impls::character::is_character(value, schema, options)? {
+                crate::impls::character::text(translated)
+            } else {
+                translated
+            },
+        )
+    };
+    let translated = translate(operand)?;
+    Ok(Expr::In {
+        expr: Box::new(if character {
+            crate::impls::character::collated(translated)
+        } else {
+            translated
+        }),
+        target: InTarget::List(
+            values.iter().map(|value| translate(value)).collect::<Result<_, _>>()?,
+        ),
+        negated,
+        global,
+    })
+}
+
+fn translate_character_in<DB: sql_traits::traits::DatabaseLike>(
+    operand: &Expr,
+    values: &[Expr],
+    negated: bool,
+    global: bool,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    let (independent, dependent) = character_in_groups(values, schema, options)?;
+    if dependent.is_empty() {
+        return character_in_group(operand, &independent, negated, global, schema, options, emit);
+    }
+    let (mut combined, comparisons) = if independent.len() > 1 {
+        (
+            Some(character_in_group(
+                operand,
+                &independent,
+                negated,
+                global,
+                schema,
+                options,
+                emit,
+            )?),
+            dependent,
+        )
+    } else {
+        (None, values.iter().collect())
+    };
+    for value in comparisons {
+        let comparison =
+            character_in_group(operand, &[value], negated, global, schema, options, emit)?;
+        combined = Some(match combined {
+            None => comparison,
+            Some(previous) => {
+                Expr::BinaryOp {
+                    left: Box::new(Expr::Nested(Box::new(previous))),
+                    op: if negated { BinaryOperator::And } else { BinaryOperator::Or },
+                    right: Box::new(Expr::Nested(Box::new(comparison))),
+                }
+            }
+        });
+    }
+    combined.ok_or_else(|| crate::errors::Error::forward_refusal("Empty IN list."))
+}
+
+/// Applies the character or text comparison collation to each operand.
+fn character_comparison_operands<DB: sql_traits::traits::DatabaseLike>(
+    left: &Expr,
+    right: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Option<(Expr, Expr)>, crate::errors::Error> {
+    let left_character = crate::impls::character::is_character(left, schema, options)?;
+    let right_character = crate::impls::character::is_character(right, schema, options)?;
+    if !left_character && !right_character {
+        return Ok(None);
+    }
+    let text_comparison = crate::impls::expression_type::type_name(left, schema, options)?
+        .is_some_and(|name| name.eq_ignore_ascii_case("text"))
+        || crate::impls::expression_type::type_name(right, schema, options)?
+            .is_some_and(|name| name.eq_ignore_ascii_case("text"));
+    let mut translate = |operand: &Expr, character: bool| {
+        let translated = operand.translate_with_warnings(schema, options, emit)?;
+        Ok::<_, crate::errors::Error>(if !character {
+            translated
+        } else if text_comparison {
+            crate::impls::character::text(translated)
+        } else {
+            Expr::Collate {
+                expr: Box::new(translated),
+                collation: ObjectName::from(vec![Ident::new("RTRIM")]),
+            }
+        })
+    };
+    Ok(Some((translate(left, left_character)?, translate(right, right_character)?)))
+}
+
 /// Translate a binary operation expression.
 #[allow(clippy::too_many_lines)]
 fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
@@ -3502,6 +3746,19 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         return crate::impls::translator_impls::blob_operator::translate(
             &resolved, left, right, schema, options, emit,
         );
+    }
+    if matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    ) && let Some((left, right)) =
+        character_comparison_operands(left, right, schema, options, emit)?
+    {
+        return Ok(Expr::BinaryOp { left: Box::new(left), op: op.clone(), right: Box::new(right) });
     }
     // Interval arithmetic answers before the NUMERIC rules, which would read
     // a scaled factor beside an interval as minor units of a NUMERIC result.
@@ -3938,6 +4195,26 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             ));
         }
         return Ok(concatenated);
+    }
+
+    if *op == BinaryOperator::StringConcat
+        && (crate::impls::character::is_character(left, schema, options)?
+            || crate::impls::character::is_character(right, schema, options)?)
+    {
+        let mut render = |operand: &Expr| {
+            Expr::Cast {
+                expr: Box::new(operand.clone()),
+                data_type: DataType::Text,
+                format: None,
+                kind: CastKind::Cast,
+            }
+            .translate_with_warnings(schema, options, emit)
+        };
+        return Ok(Expr::BinaryOp {
+            left: Box::new(render(left)?),
+            op: BinaryOperator::StringConcat,
+            right: Box::new(render(right)?),
+        });
     }
 
     // `||` over a boolean renders it, since PostgreSQL writes the word there
@@ -4614,7 +4891,17 @@ impl crate::traits::translator::TranslatorWithContext for Expr {
             return self.translate_with_warnings(schema, &normalized, emit);
         }
         let translated = self.translate_unfinished(schema, options, emit)?;
-        crate::impls::jsonb::finish(self, translated, schema, options)
+        let translated = crate::impls::jsonb::finish(self, translated, schema, options)?;
+        if let Expr::CompoundIdentifier(parts) = self
+            && let [relation, column] = parts.as_slice()
+            && (relation.value.eq_ignore_ascii_case("NEW")
+                || relation.value.eq_ignore_ascii_case("OLD"))
+            && let Some(length) =
+                crate::impls::character::trigger_column_length(self, column, options)?
+        {
+            return crate::impls::character::assigned(translated, length, options);
+        }
+        Ok(translated)
     }
 }
 
@@ -4681,6 +4968,31 @@ impl TranslateUnfinished for Expr {
                 }
             }
             Expr::In { expr: operand, target: InTarget::List(list), negated, global } => {
+                if let [item] = list.as_slice()
+                    && let Some((operand, item)) =
+                        character_comparison_operands(operand, item, schema, options, emit)?
+                {
+                    return Ok(Expr::BinaryOp {
+                        left: Box::new(operand),
+                        op: if *negated { BinaryOperator::NotEq } else { BinaryOperator::Eq },
+                        right: Box::new(item),
+                    });
+                }
+                let mut has_character =
+                    crate::impls::character::is_character(operand, schema, options)?;
+                if !has_character {
+                    for item in list {
+                        if crate::impls::character::is_character(item, schema, options)? {
+                            has_character = true;
+                            break;
+                        }
+                    }
+                }
+                if has_character {
+                    return translate_character_in(
+                        operand, list, *negated, *global, schema, options, emit,
+                    );
+                }
                 if crate::impls::expression_type::is_interval_typed(operand, schema, options) {
                     use crate::impls::interval::keys;
                     let mut key = |side: &Expr| {
@@ -4728,6 +5040,54 @@ impl TranslateUnfinished for Expr {
                 })?
             }
             Expr::Between { expr: operand, negated, low, high } => {
+                let operand_character =
+                    crate::impls::character::is_character(operand, schema, options)?;
+                let low_character = crate::impls::character::is_character(low, schema, options)?;
+                let high_character = crate::impls::character::is_character(high, schema, options)?;
+                if operand_character || low_character || high_character {
+                    let is_text = |value: &Expr| {
+                        Ok::<_, crate::errors::Error>(
+                            crate::impls::expression_type::type_name(value, schema, options)?
+                                .is_some_and(|name| name.eq_ignore_ascii_case("text")),
+                        )
+                    };
+                    let operand_text = is_text(operand)?;
+                    let low_text = operand_text || is_text(low)?;
+                    let high_text = operand_text || is_text(high)?;
+                    let translated = operand.translate_with_warnings(schema, options, emit)?;
+                    let translated_low = low.translate_with_warnings(schema, options, emit)?;
+                    let translated_high = high.translate_with_warnings(schema, options, emit)?;
+                    if operand_character {
+                        let bound = |value: Expr, character: bool, text: bool| {
+                            if character || !text {
+                                crate::impls::character::text(value)
+                            } else {
+                                value
+                            }
+                        };
+                        return Ok(Expr::Between {
+                            expr: Box::new(crate::impls::character::text(translated)),
+                            negated: *negated,
+                            low: Box::new(bound(translated_low, low_character, low_text)),
+                            high: Box::new(bound(translated_high, high_character, high_text)),
+                        });
+                    }
+                    let bound = |value: Expr, character: bool, text: bool| {
+                        if character && text {
+                            crate::impls::character::text(value)
+                        } else if character {
+                            crate::impls::character::collated(value)
+                        } else {
+                            value
+                        }
+                    };
+                    return Ok(Expr::Between {
+                        expr: Box::new(translated),
+                        negated: *negated,
+                        low: Box::new(bound(translated_low, low_character, low_text)),
+                        high: Box::new(bound(translated_high, high_character, high_text)),
+                    });
+                }
                 if crate::impls::expression_type::is_interval_typed(operand, schema, options) {
                     use crate::impls::interval::keys;
                     let mut key = |side: &Expr, operator: &str| {
@@ -4782,6 +5142,12 @@ impl TranslateUnfinished for Expr {
                 } else {
                     None
                 };
+                let translated_character_type =
+                    if matches!(type_kind, TypeKind::Char { .. } | TypeKind::VarChar { .. }) {
+                        Some(data_type.translate_with_warnings(schema, options, emit)?)
+                    } else {
+                        None
+                    };
                 let translated = rebuild(|| {
                     // A cast over the caller's identity, which the replica's
                     // function answers without one. Checked before the vector
@@ -4943,7 +5309,10 @@ impl TranslateUnfinished for Expr {
                     // PostgreSQL answers for the pair.
                     let temporal_target =
                         crate::impls::temporal_literals::temporal_literal_kind(&type_kind);
-                    let text_target = type_kind == TypeKind::Text;
+                    let text_target = matches!(
+                        type_kind,
+                        TypeKind::Text | TypeKind::Char { .. } | TypeKind::VarChar { .. }
+                    );
                     if temporal_target.is_some() || text_target {
                         use crate::impls::temporal_casts as casts;
                         let source_kind =
@@ -5061,8 +5430,19 @@ impl TranslateUnfinished for Expr {
                             );
                         }
                     }
-                    let translated_type =
-                        data_type.translate_with_warnings(schema, options, emit)?;
+                    let translated_type = if let Some(translated_type) = translated_character_type {
+                        translated_type
+                    } else {
+                        data_type.translate_with_warnings(schema, options, emit)?
+                    };
+                    if matches!(translated_type, sqlparser::ast::DataType::Text)
+                        && !matches!(type_kind, TypeKind::Char { .. })
+                        && crate::impls::character::is_character(expr, schema, options)?
+                    {
+                        return Ok(crate::impls::character::text(
+                            expr.translate_with_warnings(schema, options, emit)?,
+                        ));
+                    }
                     // A NUMERIC value cast to text must render the decimal
                     // PostgreSQL renders, not the stored minor-unit integer
                     // nor SQLite's shortest text of a float.
@@ -5134,14 +5514,32 @@ impl TranslateUnfinished for Expr {
                         kind: CastKind::Cast,
                     })
                 })?;
-                if let Some(length) = character_limit {
-                    simple_function_expr(
-                        "substr",
-                        vec![translated, number_literal("1"), number_literal(&length.to_string())],
-                        None,
-                    )
-                } else {
-                    translated
+                match type_kind {
+                    TypeKind::Char { .. } => {
+                        if let Some(length) =
+                            crate::impls::character::declared_length(declared.as_ref(), schema)
+                        {
+                            crate::impls::character::padded(translated, length)
+                        } else {
+                            crate::impls::character::collated(translated)
+                        }
+                    }
+                    _ => {
+                        match character_limit {
+                            Some(length) => {
+                                simple_function_expr(
+                                    "substr",
+                                    vec![
+                                        translated,
+                                        number_literal("1"),
+                                        number_literal(&length.to_string()),
+                                    ],
+                                    None,
+                                )
+                            }
+                            None => translated,
+                        }
+                    }
                 }
             }
             Expr::AtTimeZone { timestamp, time_zone } => {
@@ -5564,7 +5962,7 @@ impl TranslateUnfinished for Expr {
                     .filter_map(|arm| scale_of(arm, schema, options))
                     .filter(|scale| *scale > 0)
                     .max();
-                if let Some(scale) = widest_scale {
+                let translated = if let Some(scale) = widest_scale {
                     rebuild(|| {
                         Ok::<Expr, crate::errors::Error>(Expr::Case {
                             case_token: case_token.clone(),
@@ -5600,6 +5998,129 @@ impl TranslateUnfinished for Expr {
                     })?
                 } else {
                     translate_expr_recursive::<Forward, DB>(self, schema, options, emit)?
+                };
+                let has_character_result = conditions
+                    .iter()
+                    .map(|condition| &condition.result)
+                    .chain(else_result.as_deref())
+                    .try_fold(false, |found, result| {
+                        Ok::<_, crate::errors::Error>(
+                            found
+                                || crate::impls::character::is_character(result, schema, options)?,
+                        )
+                    })?;
+                let result_type = if has_character_result {
+                    crate::impls::expression_type::type_name(self, schema, options)?
+                } else {
+                    None
+                };
+                let text_result = result_type.as_deref().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("text") || name.eq_ignore_ascii_case("varchar")
+                });
+                let operand_character = operand
+                    .as_deref()
+                    .map(|operand| crate::impls::character::is_character(operand, schema, options))
+                    .transpose()?
+                    .unwrap_or(false);
+                let has_character_condition = operand.is_some()
+                    && conditions.iter().try_fold(false, |found, condition| {
+                        Ok::<_, crate::errors::Error>(
+                            found
+                                || crate::impls::character::is_character(
+                                    &condition.condition,
+                                    schema,
+                                    options,
+                                )?,
+                        )
+                    })?;
+                if !has_character_result && !operand_character && !has_character_condition {
+                    return Ok(translated);
+                }
+                let operand_text = if has_character_condition && !operand_character {
+                    operand
+                        .as_deref()
+                        .map(|operand| {
+                            crate::impls::expression_type::type_name(operand, schema, options)
+                        })
+                        .transpose()?
+                        .flatten()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("text"))
+                } else {
+                    false
+                };
+                let Expr::Case {
+                    case_token,
+                    end_token,
+                    operand: translated_operand,
+                    conditions: translated_conditions,
+                    else_result: translated_else,
+                } = translated
+                else {
+                    return Ok(translated);
+                };
+                let conditions = conditions
+                    .iter()
+                    .zip(translated_conditions)
+                    .map(|(source, mut translated)| {
+                        let condition_character = crate::impls::character::is_character(
+                            &source.condition,
+                            schema,
+                            options,
+                        )?;
+                        let condition_text = operand_character
+                            && crate::impls::expression_type::type_name(
+                                &source.condition,
+                                schema,
+                                options,
+                            )?
+                            .is_some_and(|name| name.eq_ignore_ascii_case("text"));
+                        if (operand_character && !condition_text)
+                            || (operand_text && condition_character)
+                        {
+                            translated.condition =
+                                crate::impls::character::text(translated.condition);
+                        }
+                        if text_result
+                            && crate::impls::character::is_character(
+                                &source.result,
+                                schema,
+                                options,
+                            )?
+                        {
+                            translated.result = crate::impls::character::text(translated.result);
+                        }
+                        Ok::<_, crate::errors::Error>(translated)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let else_result = match (else_result.as_deref(), translated_else) {
+                    (Some(source), Some(translated))
+                        if text_result
+                            && crate::impls::character::is_character(source, schema, options)? =>
+                    {
+                        Some(Box::new(crate::impls::character::text(*translated)))
+                    }
+                    (_, translated) => translated,
+                };
+                let translated = Expr::Case {
+                    case_token,
+                    end_token,
+                    operand: translated_operand.map(|operand| {
+                        if operand_character {
+                            Box::new(crate::impls::character::text(*operand))
+                        } else {
+                            operand
+                        }
+                    }),
+                    conditions,
+                    else_result,
+                };
+                if result_type
+                    .as_deref()
+                    .is_some_and(crate::impls::character::is_character_type_name)
+                {
+                    crate::impls::character::collated(translated)
+                } else {
+                    translated
                 }
             }
             // All remaining variants: delegate structural recursion to shared
@@ -5891,6 +6412,59 @@ mod tests {
         impls::test_fixtures::{empty_schema, parse_expr},
         prelude::{Pg2SqliteOptions, Translator},
     };
+
+    #[test]
+    fn character_in_groups_resolves_columns_without_a_query() {
+        crate::impls::test_fixtures::with_scoped_options(
+            "CREATE TABLE characters (value CHAR(3), other CHAR(3))",
+            "SELECT value, other FROM characters",
+            |schema, options| {
+                let values = [parse_expr("'a'"), parse_expr("value"), parse_expr("other")];
+                let (independent, dependent) = super::character_in_groups(&values, schema, options)
+                    .expect("columns resolve in the supplied scope");
+                assert_eq!(independent, [&values[0]]);
+                assert_eq!(dependent, [&values[1], &values[2]]);
+            },
+        );
+    }
+
+    #[test]
+    fn character_in_groups_refuses_ambiguous_relations() {
+        use alloc::sync::Arc;
+
+        use sql_traits::{
+            prelude::ParserDBDialect,
+            structs::{ParserDB, ParserDBBuilder, ViewMetadata},
+            traits::DatabaseLike as _,
+        };
+
+        let written = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            "CREATE VIEW public.visible AS SELECT 'a'::CHAR(3) AS value",
+        )
+        .expect("declared character view");
+        let view = Arc::new(written.views().next().expect("stored view").clone());
+        let schema: ParserDB = ParserDBBuilder::new("test".to_owned(), ParserDBDialect::default())
+            .add_view(Arc::clone(&view), ViewMetadata::default())
+            .add_view(view, ViewMetadata::default())
+            .into();
+        let query = crate::impls::test_fixtures::parse_query("SELECT value FROM public.visible");
+        let options = Pg2SqliteOptions::default();
+        let context = crate::options::TranslationContext::new(&options);
+        let context = context.with_query_boundary(&query);
+        let values = [parse_expr("value")];
+        let error = super::character_in_groups(&values, &schema, &context)
+            .expect_err("an ambiguous catalog relation must be refused");
+        assert!(
+            matches!(
+                error,
+                crate::errors::Error::LookupError(
+                    sql_traits::errors::LookupError::AmbiguousTableLookup { .. }
+                )
+            ),
+            "{error}",
+        );
+    }
 
     #[test]
     fn a_cast_or_call_is_not_a_string_literal_spelling() {

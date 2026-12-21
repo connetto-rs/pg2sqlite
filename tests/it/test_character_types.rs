@@ -1,12 +1,4 @@
-//! PostgreSQL character types, which SQLite stores as TEXT.
-//!
-//! Measured on PostgreSQL 16 before implementing. A value longer than the
-//! declared length is refused with `value too long for type character
-//! varying(5)`, so the length is enforced and not a hint. `CHAR(3)` holding
-//! `'a'` occupies three octets while `length()` reports 1, which is the blank
-//! padding SQLite cannot reproduce. Bare `CHAR` is `character` with a maximum
-//! length of 1. `VARCHAR(5 OCTETS)` is a syntax error, so the octet unit
-//! cannot arrive from PostgreSQL.
+//! PostgreSQL character storage.
 
 use diesel::{RunQueryDsl, SqliteConnection};
 use pg2sqlite::{
@@ -114,20 +106,60 @@ fn warnings(pg: &str) -> Vec<TranslationWarning> {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("script should parse")
-        .translate_with_report(&Pg2SqliteOptions::default())
+        .translate_with_report(&helpers::character_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        ))
         .expect("script should translate")
         .warnings
 }
 
-/// SQLite pads nothing, so `CHAR(n)` loses the blank padding PostgreSQL
-/// applies. That is reported rather than dropped in silence.
 #[test]
-fn blank_padding_loss_is_reported_for_every_padded_spelling() {
+fn character_normalization_refuses_declared_object_collisions() {
+    for verb in ["insert", "update"] {
+        let script = format!(
+            "CREATE TABLE names_pg2sqlite_character_{verb} (id INTEGER PRIMARY KEY);
+             CREATE TABLE names (id INTEGER PRIMARY KEY, value CHARACTER(3));"
+        );
+        let mut connection = helpers::postgres::fresh_database();
+        helpers::postgres::apply(&mut connection, &script).expect("PostgreSQL distinct tables");
+        let error = Pg2Sqlite::default()
+            .sql(&script)
+            .expect("parse colliding names")
+            .translate_with_report(&helpers::character_functions::with_functions(
+                Pg2SqliteOptions::default(),
+            ))
+            .expect_err("normalization must preserve declared objects");
+        assert!(matches!(error, pg2sqlite::errors::Error::TranslationRefusal(_)));
+        assert!(error.to_string().contains("conflicts with a declared object"));
+    }
+}
+
+#[test]
+fn overlong_character_defaults_are_refused() {
+    let script = "CREATE TABLE names (
+                      id INTEGER PRIMARY KEY,
+                      value CHARACTER(2) DEFAULT 'abc'
+                  );
+                  INSERT INTO names (id) VALUES (1);";
+    let mut connection = helpers::postgres::fresh_database();
+    assert!(helpers::postgres::apply(&mut connection, script).is_err());
+    let error = Pg2Sqlite::default()
+        .sql(script)
+        .expect("parse overlong default")
+        .translate_with_report(&helpers::character_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        ))
+        .expect_err("character default exceeds its declared width");
+    assert!(matches!(error, pg2sqlite::errors::Error::TranslationRefusal(_)));
+}
+
+#[test]
+fn padded_spellings_preserve_character_storage() {
     for spelling in ["CHAR", "CHAR(3)", "CHARACTER", "CHARACTER(3)"] {
         let reported =
             warnings(&format!("CREATE TABLE names (id INT PRIMARY KEY, padded {spelling});"));
         assert!(
-            reported.iter().any(|warning| {
+            !reported.iter().any(|warning| {
                 matches!(
                     warning,
                     TranslationWarning::LossyDowngrade {
@@ -136,7 +168,7 @@ fn blank_padding_loss_is_reported_for_every_padded_spelling() {
                     } if table == "names" && column == "padded"
                 )
             }),
-            "{spelling} should report the padding loss on the qualified column, got {reported:?}"
+            "{spelling} unexpectedly reports a character downgrade, got {reported:?}"
         );
     }
 }

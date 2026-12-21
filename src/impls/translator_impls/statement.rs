@@ -568,6 +568,8 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     rls_statements: Option<Vec<Statement>>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
+    let materialized = crate::impls::character_storage::materialize(create_table, schema, options)?;
+    let create_table = materialized.as_ref().map_or(create_table, |(declared, _)| declared);
     // Uniqueness over an interval column gains a companion index on the
     // comparison key, and the references the stored text cannot settle are
     // refused, before the ordinary translation runs.
@@ -600,6 +602,13 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     let overlaid = resolve_declared_table(schema, create_table)?
         .is_some_and(|table| overlay::is_overlaid(table, options));
 
+    let character_triggers = crate::impls::character_storage::triggers(
+        create_table,
+        &emitted_table.name,
+        schema,
+        options,
+    )?;
+    let population = materialized.as_ref().map(|(_, query)| (*query, emitted_table.name.clone()));
     let mut statements = vec![Statement::CreateTable(emitted_table)];
     // SQLite fires TEMP triggers oldest first, other triggers newest first.
     if overlaid {
@@ -611,9 +620,15 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     }
     statements.extend(companions);
     statements.extend(interval_companions);
+    statements.extend(character_triggers);
     statements.extend(referenced_sides);
     append_vec0_statements_if_needed(&mut statements, create_table, schema, options, emit)?;
     overlay_if_derived(&mut statements, create_table, schema, options, emit)?;
+    if let Some((query, storage)) = population {
+        statements.push(crate::impls::character_storage::populate(
+            query, storage, schema, options, emit,
+        )?);
+    }
     Ok(statements)
 }
 
@@ -839,6 +854,12 @@ fn translate_alter_table<DB: sql_traits::traits::DatabaseLike>(
             end_token: alter_table.end_token.clone(),
         }));
     }
+    statements.extend(crate::impls::character_storage::refresh(
+        alter_table,
+        &normalized_name,
+        schema,
+        options,
+    )?);
     let added = hidden_referenced_rows::keys_added_by(alter_table);
     if added > 0 {
         statements.extend(declared(&alter_table.name, Some(added), schema, options, emit)?);

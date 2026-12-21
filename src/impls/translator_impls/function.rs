@@ -3,8 +3,8 @@
 use sql_values::postgres::ExtractField;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, DuplicateTreatment, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, UnaryOperator, Value,
-    ValueWithSpan, helpers::attached_token::AttachedToken,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
+    UnaryOperator, Value, ValueWithSpan, helpers::attached_token::AttachedToken,
 };
 
 use super::{
@@ -1340,6 +1340,7 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
         || options
             .get_case_fold_functions()
             .is_some_and(|functions| matches(&functions.lower) || matches(&functions.upper))
+        || options.get_character_functions().is_some_and(|functions| matches(&functions.assign))
 }
 
 /// True when `expr` already carries JSON, so `to_json` has nothing to convert.
@@ -1799,6 +1800,250 @@ fn build_concat_ws_expression(separator: &Expr, values: Vec<Expr>) -> Option<Exp
     ))
 }
 
+fn map_expression_argument<Error>(
+    argument: &FunctionArg,
+    transform: impl FnOnce(&Expr) -> Result<Expr, Error>,
+) -> Result<FunctionArg, Error> {
+    let payload = match argument {
+        FunctionArg::Named { arg, .. }
+        | FunctionArg::ExprNamed { arg, .. }
+        | FunctionArg::Unnamed(arg) => arg,
+    };
+    let payload = match payload {
+        FunctionArgExpr::Expr(expression) => FunctionArgExpr::Expr(transform(expression)?),
+        wildcard => wildcard.clone(),
+    };
+    Ok(match argument {
+        FunctionArg::Named { name, operator, .. } => {
+            FunctionArg::Named { name: name.clone(), arg: payload, operator: operator.clone() }
+        }
+        FunctionArg::ExprNamed { name, operator, .. } => {
+            FunctionArg::ExprNamed { name: name.clone(), arg: payload, operator: operator.clone() }
+        }
+        FunctionArg::Unnamed(_) => FunctionArg::Unnamed(payload),
+    })
+}
+
+/// Resolves character conversions while preserving scoped operands.
+fn character_argument_conversions<DB: sql_traits::traits::DatabaseLike>(
+    function: &Function,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Function>, crate::errors::Error> {
+    use crate::impls::{character, expression_type};
+
+    if function.name.0.len() == 1
+        && options.get_character_functions().is_some_and(|functions| {
+            last_ident(&function.name)
+                .is_some_and(|name| name.value.eq_ignore_ascii_case(&functions.assign))
+        })
+    {
+        return Ok(None);
+    }
+    let FunctionArguments::List(arguments) = &function.args else {
+        return Ok(None);
+    };
+    let characters = arguments
+        .args
+        .iter()
+        .map(|argument| {
+            crate::impls::shared_helpers::function_arg_expr(argument)
+                .map_or(Ok(false), |expression| {
+                    character::is_character(expression, schema, options)
+                })
+        })
+        .collect::<Vec<_>>();
+    if !characters.iter().any(|character| matches!(character, Ok(true))) {
+        return Ok(None);
+    }
+    let characters = characters.into_iter().collect::<Result<Vec<_>, _>>()?;
+
+    let unavailable = || {
+        crate::errors::Error::forward_refusal(format!(
+            "Cannot resolve character argument conversions for {}",
+            function.name
+        ))
+    };
+    let conversions = match classify_written_name(&function.name) {
+        WrittenName::Catalog(name)
+            if matches!(name.as_str(), "coalesce" | "greatest" | "least") =>
+        {
+            let target = expression_type::common_type(
+                function_argument_exprs(&function.args),
+                schema,
+                options,
+            )?
+            .ok_or_else(&unavailable)?;
+            let textual = is_text_argument_type(&target);
+            characters.into_iter().map(|character| character && textual).collect()
+        }
+        WrittenName::Catalog(name) if name == "nullif" => {
+            let operands = function_argument_exprs(&function.args);
+            let types = operands
+                .iter()
+                .map(|operand| expression_type::type_name(operand, schema, options))
+                .collect::<Result<Vec<_>, _>>()?;
+            if types.iter().any(Option::is_none) {
+                return Err(unavailable());
+            }
+            characters
+                .iter()
+                .enumerate()
+                .map(|(position, character)| {
+                    *character
+                        && types.iter().enumerate().any(|(other, target)| {
+                            position != other
+                                && target
+                                    .as_deref()
+                                    .is_some_and(|target| target.eq_ignore_ascii_case("text"))
+                        })
+                })
+                .collect()
+        }
+        _ => resolved_character_conversions(function, arguments, characters, schema, options)?,
+    };
+    if !conversions.iter().any(|conversion| *conversion) {
+        return Ok(None);
+    }
+    Ok(Some(coerce_character_arguments(function, arguments, conversions)))
+}
+
+fn coerce_character_arguments(
+    function: &Function,
+    arguments: &FunctionArgumentList,
+    conversions: Vec<bool>,
+) -> Function {
+    let coerced_arguments = arguments
+        .args
+        .iter()
+        .zip(conversions)
+        .map(|(argument, convert)| {
+            let mapped = map_expression_argument(argument, |expression| {
+                Ok::<_, core::convert::Infallible>(if convert {
+                    Expr::Cast {
+                        kind: CastKind::Cast,
+                        expr: Box::new(expression.clone()),
+                        data_type: DataType::Text,
+                        format: None,
+                    }
+                } else {
+                    expression.clone()
+                })
+            });
+            match mapped {
+                Ok(argument) => argument,
+                Err(impossible) => match impossible {},
+            }
+        })
+        .collect();
+    Function {
+        name: function.name.clone(),
+        uses_odbc_syntax: function.uses_odbc_syntax,
+        parameters: function.parameters.clone(),
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: arguments.duplicate_treatment,
+            args: coerced_arguments,
+            clauses: arguments.clauses.clone(),
+        }),
+        within_group: function.within_group.clone(),
+        keep: function.keep.clone(),
+        filter: function.filter.clone(),
+        null_treatment: function.null_treatment,
+        over: function.over.clone(),
+    }
+}
+
+fn is_text_argument_type(type_name: &str) -> bool {
+    type_name.eq_ignore_ascii_case("text")
+        || type_name.eq_ignore_ascii_case("varchar")
+        || type_name.eq_ignore_ascii_case("character varying")
+}
+
+fn resolved_character_conversions<DB: sql_traits::traits::DatabaseLike>(
+    function: &Function,
+    arguments: &FunctionArgumentList,
+    characters: Vec<bool>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<bool>, crate::errors::Error> {
+    use sql_traits::{
+        structs::{CallResolution, ExpressionContext, ExpressionScope, IdentifierCase},
+        traits::FunctionLike as _,
+    };
+
+    use crate::impls::expression_type;
+
+    let unavailable = || {
+        crate::errors::Error::forward_refusal(format!(
+            "Cannot resolve character argument conversions for {}",
+            function.name
+        ))
+    };
+    let signature_arguments = arguments
+        .args
+        .iter()
+        .map(|argument| {
+            map_expression_argument(argument, |expression| {
+                let type_name = expression_type::type_name(expression, schema, options)?
+                    .ok_or_else(&unavailable)?;
+                Ok::<_, crate::errors::Error>(
+                    if type_name.eq_ignore_ascii_case(expression_type::UNKNOWN) {
+                        Expr::Value(Value::Null.into())
+                    } else {
+                        Expr::Cast {
+                            kind: CastKind::Cast,
+                            expr: Box::new(Expr::Value(Value::Null.into())),
+                            data_type: expression_type::parse_type_name(&type_name)
+                                .ok_or_else(&unavailable)?,
+                            format: None,
+                        }
+                    },
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let signature = Expr::Function(Function {
+        name: function.name.clone(),
+        uses_odbc_syntax: function.uses_odbc_syntax,
+        parameters: function.parameters.clone(),
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: arguments.duplicate_treatment,
+            args: signature_arguments,
+            clauses: arguments.clauses.clone(),
+        }),
+        within_group: function.within_group.clone(),
+        keep: function.keep.clone(),
+        filter: None,
+        null_treatment: function.null_treatment,
+        over: None,
+    });
+    let context = ExpressionContext::for_expression(
+        &signature,
+        &ExpressionScope::Empty,
+        schema,
+        IdentifierCase::AsWritten,
+    )?;
+    let application = context.call(&signature)?.ok_or_else(&unavailable)?;
+    let CallResolution::Selected(selected) = application.resolution() else {
+        return Err(unavailable());
+    };
+    let selected_function = selected.function();
+    let character_length = selected_function
+        .target_name()
+        .schema()
+        .is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
+        && matches!(selected_function.name(), "length" | "char_length" | "character_length");
+    Ok(selected
+        .arguments()
+        .iter()
+        .zip(characters)
+        .map(|(argument, character)| {
+            character
+                && (character_length || is_text_argument_type(argument.evidence().target().name()))
+        })
+        .collect())
+}
+
 impl crate::traits::translator::TranslatorWithContext for Function {
     type SQLiteEntry = Expr;
 
@@ -1815,6 +2060,10 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 "ODBC function escape syntax around {} is not supported in SQLite",
                 self.name
             )));
+        }
+
+        if let Some(coerced) = character_argument_conversions(self, schema, options)? {
+            return coerced.translate_with_warnings(schema, options, emit);
         }
 
         // A call to a SQL function the schema declares stands for its body.
@@ -3009,7 +3258,7 @@ mod tests {
         FunctionArguments, Ident, ObjectName, ObjectNamePart,
     };
 
-    use super::{build_concat_ws_expression, wrap_with_coalesce};
+    use super::{build_concat_ws_expression, map_expression_argument, wrap_with_coalesce};
     use crate::{
         impls::{
             shared_helpers::function_argument_exprs,
@@ -3017,6 +3266,86 @@ mod tests {
         },
         prelude::{Pg2SqliteOptions, Translator},
     };
+
+    #[test]
+    fn expression_argument_mapping_preserves_names_and_operators()
+    -> Result<(), crate::errors::Error> {
+        let original = FunctionArgExpr::Expr(parse_expr("character_column"));
+        let converted = FunctionArgExpr::Expr(parse_expr("CAST(character_column AS TEXT)"));
+        let arguments = [
+            (
+                FunctionArg::Named {
+                    name: Ident::with_quote('"', "Argument"),
+                    arg: original.clone(),
+                    operator: FunctionArgOperator::RightArrow,
+                },
+                FunctionArg::Named {
+                    name: Ident::with_quote('"', "Argument"),
+                    arg: converted.clone(),
+                    operator: FunctionArgOperator::RightArrow,
+                },
+            ),
+            (
+                FunctionArg::ExprNamed {
+                    name: parse_expr("argument_name + 1"),
+                    arg: original.clone(),
+                    operator: FunctionArgOperator::Assignment,
+                },
+                FunctionArg::ExprNamed {
+                    name: parse_expr("argument_name + 1"),
+                    arg: converted.clone(),
+                    operator: FunctionArgOperator::Assignment,
+                },
+            ),
+            (FunctionArg::Unnamed(original), FunctionArg::Unnamed(converted)),
+        ];
+        for (argument, expected) in arguments {
+            let actual = map_expression_argument(&argument, |expression| {
+                assert_eq!(*expression, parse_expr("character_column"));
+                Ok::<_, crate::errors::Error>(sqlparser::ast::Expr::Cast {
+                    kind: sqlparser::ast::CastKind::Cast,
+                    expr: Box::new(expression.clone()),
+                    data_type: sqlparser::ast::DataType::Text,
+                    format: None,
+                })
+            })?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    fn refuse_expression_conversion(
+        _: &sqlparser::ast::Expr,
+    ) -> Result<sqlparser::ast::Expr, crate::errors::Error> {
+        Err(crate::errors::Error::forward_refusal("Conversion refused".to_owned()))
+    }
+
+    #[test]
+    fn expression_argument_mapping_preserves_wildcards() -> Result<(), crate::errors::Error> {
+        let arguments = [
+            FunctionArg::Unnamed(FunctionArgExpr::Wildcard),
+            FunctionArg::Named {
+                name: Ident::new("columns"),
+                arg: FunctionArgExpr::QualifiedWildcard(ObjectName(vec![
+                    ObjectNamePart::Identifier(Ident::new("source")),
+                ])),
+                operator: FunctionArgOperator::Equals,
+            },
+        ];
+        for argument in arguments {
+            let actual = map_expression_argument(&argument, refuse_expression_conversion)?;
+            assert_eq!(actual, argument);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expression_argument_mapping_propagates_conversion_errors() {
+        let argument = FunctionArg::Unnamed(FunctionArgExpr::Expr(parse_expr("character_column")));
+        let refusal = || crate::errors::Error::forward_refusal("Conversion refused".to_owned());
+        let actual = map_expression_argument(&argument, refuse_expression_conversion);
+        assert_eq!(actual.map_err(|error| error.to_string()), Err(refusal().to_string()));
+    }
 
     #[test]
     fn helper_functions_cover_none_args_passthrough_and_separator_builder() {

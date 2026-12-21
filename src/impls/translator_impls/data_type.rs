@@ -49,7 +49,7 @@ pub(crate) fn character_length<DB: sql_traits::traits::DatabaseLike>(
             data_type.spelled(schema)
         )));
     }
-    Ok(length)
+    Ok(crate::impls::character::declared_length(data_type, schema).or(length))
 }
 
 /// `length(<col>) <= n`, the bound PostgreSQL enforces on a declared character

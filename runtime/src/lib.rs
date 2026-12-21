@@ -8,6 +8,7 @@ extern crate alloc;
 extern crate std;
 
 mod case_fold;
+mod character;
 mod helper_function;
 mod jsonb;
 mod regex;
@@ -15,6 +16,7 @@ pub mod statement_refusals;
 pub mod write_guard;
 
 pub use case_fold::CaseFoldFunctions;
+pub use character::{CharacterError, CharacterFunctions};
 pub use helper_function::HelperFunction;
 pub use jsonb::JsonbFunctions;
 pub use regex::RegexFunctions;

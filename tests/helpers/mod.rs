@@ -1,6 +1,7 @@
 //! Shared test helpers for pg2sqlite integration tests.
 
 pub mod case_fold_functions;
+pub mod character_functions;
 pub mod deployment;
 pub mod emitted_corpus;
 pub mod jsonb_functions;
@@ -365,6 +366,7 @@ pub fn establish_connection() -> SqliteConnection {
         .expect("Failed to register current_app_department");
     jsonb_functions::register(&mut connection);
     case_fold_functions::register(&mut connection);
+    character_functions::register(&mut connection);
 
     connection
 }
@@ -407,7 +409,9 @@ pub fn reverse_translate_sql(sql: &str) -> Result<String, String> {
     let ddl = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, val TEXT, key TEXT, value TEXT);";
     let translator = Pg2Sqlite::default().sql(ddl).map_err(|e| e.to_string())?;
     let schema = translator.build_schema().map_err(|e| e.to_string())?;
-    let options = jsonb_functions::with_functions(Pg2SqliteOptions::default());
+    let options = character_functions::with_functions(jsonb_functions::with_functions(
+        Pg2SqliteOptions::default(),
+    ));
     let stmts = translator.reverse_sql(sql, &schema, &options).map_err(|e| e.to_string())?;
     Ok(stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))
 }
@@ -535,7 +539,9 @@ pub fn translate_default_statements(pg: &str) -> Result<Vec<String>, String> {
     Pg2Sqlite::default()
         .sql(pg)
         .map_err(|e| e.to_string())?
-        .translate(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&character_functions::with_functions(jsonb_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        )))
         .map(|script| script.into_vec().iter().map(ToString::to_string).collect())
         .map_err(|e| e.to_string())
 }
@@ -551,11 +557,9 @@ pub fn translate_default_joined(pg: &str) -> Result<String, String> {
 /// is refused.
 #[allow(dead_code, reason = "used by the sqlite_vec test binary alone")]
 pub fn translate_default_or_err(pg: &str) -> String {
-    match Pg2Sqlite::default()
-        .sql(pg)
-        .unwrap()
-        .translate(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))
-    {
+    match Pg2Sqlite::default().sql(pg).unwrap().translate(&character_functions::with_functions(
+        jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+    )) {
         Err(e) => e.to_string(),
         Ok(script) => {
             script.into_vec().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
@@ -569,7 +573,9 @@ pub fn translate_prefixed(prefix: &str, pg: &str) -> Result<Vec<String>, String>
     Pg2Sqlite::default()
         .sql(&format!("{prefix}\n{pg}"))
         .map_err(|e| e.to_string())?
-        .translate_to_sql(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate_to_sql(&character_functions::with_functions(jsonb_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        )))
         .map(pg2sqlite::script::Script::into_vec)
         .map_err(|e| e.to_string())
 }
@@ -579,9 +585,11 @@ pub fn translate_prefixed(prefix: &str, pg: &str) -> Result<Vec<String>, String>
 pub fn translate_with_default_warnings(
     pg: &str,
 ) -> Result<(Vec<String>, Vec<pg2sqlite::warnings::TranslationWarning>), pg2sqlite::errors::Error> {
-    let report = Pg2Sqlite::default()
-        .sql(pg)?
-        .translate_with_report(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))?;
+    let report = Pg2Sqlite::default().sql(pg)?.translate_with_report(
+        &character_functions::with_functions(jsonb_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        )),
+    )?;
     let stmts = report.script.iter().map(ToString::to_string).collect();
     Ok((stmts, report.warnings))
 }
@@ -597,6 +605,7 @@ pub fn apply_with_options(
     let mut conn = SqliteConnection::establish(":memory:")?;
     jsonb_functions::register(&mut conn);
     case_fold_functions::register(&mut conn);
+    character_functions::register(&mut conn);
     script.register_functions(&mut conn)?;
     for statement in script.iter() {
         // Emitted DDL is not expressible via the typed DSL.
@@ -608,7 +617,12 @@ pub fn apply_with_options(
 /// Translates `pg` with default options and applies every emitted statement
 /// to a fresh in-memory connection.
 pub fn apply_default(pg: &str) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
-    apply_with_options(pg, &jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+    apply_with_options(
+        pg,
+        &character_functions::with_functions(jsonb_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        )),
+    )
 }
 
 /// Translates `pg` with the `rls_audit` audit table name and returns the
@@ -632,6 +646,7 @@ pub fn apply_rls_sql(pg: &str) -> Result<SqliteConnection, Box<dyn std::error::E
     let mut conn = SqliteConnection::establish(":memory:")?;
     jsonb_functions::register(&mut conn);
     case_fold_functions::register(&mut conn);
+    character_functions::register(&mut conn);
     script.register_functions(&mut conn)?;
     for stmt in script.iter() {
         // Emitted DDL is not expressible via the typed DSL.
@@ -727,7 +742,9 @@ pub fn reverse_sql_err(pg_ddl: &str, sqlite_sql: &str) -> String {
         .reverse_sql(
             sqlite_sql,
             &schema,
-            &jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+            &character_functions::with_functions(jsonb_functions::with_functions(
+                Pg2SqliteOptions::default(),
+            )),
         )
         .unwrap_err()
         .to_string()
@@ -743,7 +760,9 @@ pub fn reverse_sql_joined(
         .reverse_sql(
             sqlite_sql,
             schema,
-            &jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+            &character_functions::with_functions(jsonb_functions::with_functions(
+                Pg2SqliteOptions::default(),
+            )),
         )
         .map(|stmts| stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
 }
@@ -771,7 +790,9 @@ pub fn reverse_checked(sqlite_sql: &str, schema: &sql_traits::structs::ParserDB)
         .reverse_sql(
             sqlite_sql,
             schema,
-            &jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+            &character_functions::with_functions(jsonb_functions::with_functions(
+                Pg2SqliteOptions::default(),
+            )),
         )
         .expect("reverse translation");
     let sql = statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
@@ -794,7 +815,9 @@ pub fn forward_translate_against(pg_sql: &str, schema: &str) -> String {
             pg2sqlite::prelude::Translator::translate(
                 s,
                 &built,
-                &jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+                &character_functions::with_functions(jsonb_functions::with_functions(
+                    Pg2SqliteOptions::default(),
+                )),
             )
             .unwrap()
         })
@@ -812,7 +835,9 @@ pub fn reverse_translate_against(sqlite_sql: &str, schema: &str) -> String {
         .reverse_sql(
             sqlite_sql,
             &built,
-            &jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+            &character_functions::with_functions(jsonb_functions::with_functions(
+                Pg2SqliteOptions::default(),
+            )),
         )
         .unwrap()
         .into_iter()
@@ -836,7 +861,9 @@ pub fn assert_translated_statements_run(pg_sql: &str) {
     for stmt in Pg2Sqlite::default()
         .sql(pg_sql)
         .expect("parse")
-        .translate(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&character_functions::with_functions(jsonb_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        )))
         .expect("translate")
         .into_vec()
     {

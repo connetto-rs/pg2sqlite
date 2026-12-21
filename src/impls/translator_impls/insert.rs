@@ -91,6 +91,10 @@ fn insert_target_scope_query<DB: sql_traits::traits::DatabaseLike>(
 impl crate::traits::translator::TranslatorWithContext for Insert {
     type SQLiteEntry = Insert;
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Insert validation and storage rewrites share statement order."
+    )]
     fn translate_with_warnings<DB: sql_traits::traits::DatabaseLike>(
         &self,
         schema: &DB,
@@ -203,9 +207,10 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             "INSERT",
         )?;
 
-        let rewrites = target.optional().map_or_else(ColumnRewrites::default, |table| {
-            ColumnRewrites::of_table(table, schema, options)
-        });
+        let rewrites = match target.optional() {
+            Some(table) => ColumnRewrites::of_table(table, schema, options)?,
+            None => ColumnRewrites::default(),
+        };
         // One pass for all column-type conversions: literals and parameters.
         apply_column_type_conversions(&mut insert, target.optional(), schema, options)?;
 
@@ -1027,7 +1032,7 @@ fn assign_insert_values<DB: sql_traits::traits::DatabaseLike>(
     let TableObject::TableName(table_name) = &insert.table else { return Ok(()) };
     // The later passes own the refusals for a target that does not resolve.
     let Ok(Some(table)) = resolve_translation_table(schema, table_name) else { return Ok(()) };
-    let rewrites = ColumnRewrites::of_table(table, schema, options);
+    let rewrites = ColumnRewrites::of_table(table, schema, options)?;
     let Ok(column_names) = insert_column_names(insert, table, schema) else { return Ok(()) };
     let Some(source) = insert.source.as_deref_mut() else { return Ok(()) };
     let scope_query = (!matches!(source.body.as_ref(), SetExpr::Values(_))).then(|| source.clone());

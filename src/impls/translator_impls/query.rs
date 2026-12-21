@@ -87,9 +87,11 @@ impl crate::traits::translator::TranslatorWithContext for Query {
             SetExpr::Select(select) => super::array::WholeRow::of_relations(&select.from),
             _ => Vec::new(),
         };
-        let scoped =
-            scope.as_ref().map(|scope| options.with_query_scope(scope, query, &whole_rows));
-        let options = scoped.as_ref().unwrap_or(options);
+        let scoped = match scope.as_ref() {
+            Some(scope) => options.with_query_scope(scope, query, &whole_rows),
+            None => options.with_query_boundary(query),
+        };
+        let options = &scoped;
         let noted = options.with_cte_clause(query.with.as_ref().or_else(|| options.cte_clause()));
         let options = &noted;
 
