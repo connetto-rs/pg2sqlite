@@ -1300,8 +1300,31 @@ pub(crate) fn owner<'s, DB: sql_traits::traits::DatabaseLike>(
 /// own `$n`. The body runs as the owner of a `SECURITY DEFINER` helper and
 /// as any acting role of the deployment otherwise, each table it reads
 /// needing that role's `SELECT` and policies that never raise. A failed
-/// lookup answers `false`.
+/// lookup answers `false`. The answer is kept in the batch cache against
+/// `schema`, since every call to `helper` written as `name` reads the same.
 pub(crate) fn never_raises<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    helper: &DB::Function,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
+    let (schema_address, helper_address) = (address(schema), address(helper));
+    if let Some(kept) =
+        options.batch_cache().borrow().never_raises.of(schema_address, helper_address, name)
+    {
+        return kept;
+    }
+    let answer = reads_never_raising(name, helper, schema, options);
+    let mut cache = options.batch_cache().borrow_mut();
+    if cache.holds(schema_address) {
+        cache.never_raises.keep(schema_address, helper_address, name, answer);
+    }
+    answer
+}
+
+/// Whether a call to `helper` written as `name` never raises, as
+/// [`never_raises`] answers it without the batch cache.
+fn reads_never_raising<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     helper: &DB::Function,
     schema: &DB,
