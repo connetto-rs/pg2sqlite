@@ -12,7 +12,10 @@ use diesel::{
     pg::PgConnection, prelude::*, result::Error as DieselError, sql_types::Bool,
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, TranslationWarning};
+use pg2sqlite::prelude::{
+    Pg2Sqlite, Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error,
+};
+use sqlstate::pg;
 
 use crate::helpers::{deployment::deployment, establish_connection, postgres as postgres_harness};
 
@@ -111,21 +114,29 @@ extern "SQL" {
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
     Wrote,
-    Refused(String),
+    Refused(SqlState, String),
 }
 
+/// What `result` answered, reading a refusal's SQLSTATE from PostgreSQL or
+/// from the replica's message.
 fn answer(result: QueryResult<usize>) -> Answer {
     match result {
         Ok(_) => Answer::Wrote,
         Err(DieselError::DatabaseError(_, information)) => {
-            Answer::Refused(information.message().to_owned())
+            let message = information.message();
+            if let Some(sqlstate) = information.sqlstate() {
+                return Answer::Refused(sqlstate, message.to_owned());
+            }
+            let refusal = postgres_error(message)
+                .unwrap_or_else(|| panic!("{message:?} is no replica refusal"));
+            Answer::Refused(refusal.sqlstate(), refusal.message().to_owned())
         }
         Err(error) => panic!("not a database answer: {error}"),
     }
 }
 
-fn refused(message: &str) -> Answer {
-    Answer::Refused(message.to_owned())
+fn refused(sqlstate: SqlState, message: &str) -> Answer {
+    Answer::Refused(sqlstate, message.to_owned())
 }
 
 /// The writes the acting role makes, run alike on either engine.
@@ -255,12 +266,19 @@ fn a_replica_stores_withheld_columns_as_null_and_checks_the_roles_own_writes() {
 
     let expected = [
         refused(
+            pg::NOT_NULL_VIOLATION,
             "null value in column \"secret\" of relation \"docs\" violates not-null constraint",
         ),
         Answer::Wrote,
-        refused("new row for relation \"notes\" violates check constraint \"notes_open_body\""),
+        refused(
+            pg::CHECK_VIOLATION,
+            "new row for relation \"notes\" violates check constraint \"notes_open_body\"",
+        ),
         Answer::Wrote,
-        refused("new row for relation \"notes\" violates check constraint \"notes_open_body\""),
+        refused(
+            pg::CHECK_VIOLATION,
+            "new row for relation \"notes\" violates check constraint \"notes_open_body\"",
+        ),
     ];
     assert_eq!(writes!(&mut postgres), expected, "PostgreSQL");
     assert_eq!(writes!(&mut replica), expected, "the replica");

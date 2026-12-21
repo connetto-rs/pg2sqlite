@@ -163,7 +163,7 @@ fn a_clock_check_admits_a_row_stamped_now_and_null_and_refuses_one_an_hour_ahead
 
     insert(&mut connection, 1, Some(&now)).expect("a row stamped now is admitted");
     insert(&mut connection, 2, None).expect("a NULL stamp passes, as it does in a CHECK");
-    let violation = "new row for relation \"stamped\" violates check constraint \
+    let violation = "23514: new row for relation \"stamped\" violates check constraint \
                      \"stamped_started_at_check\"";
     assert_eq!(refusal(insert(&mut connection, 3, Some(&ahead))), violation);
     assert_eq!(
@@ -238,7 +238,7 @@ fn a_table_check_qualifying_its_column_raises_its_declared_name() {
     insert(&mut connection, 1, Some(&ago)).expect("a row stamped in the past is admitted");
     assert_eq!(
         refusal(insert(&mut connection, 2, Some(&ahead))),
-        "new row for relation \"stamped\" violates check constraint \"bounded\""
+        "23514: new row for relation \"stamped\" violates check constraint \"bounded\""
     );
 }
 
