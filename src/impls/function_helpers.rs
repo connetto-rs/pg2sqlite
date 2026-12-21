@@ -127,6 +127,16 @@ pub(crate) fn query_projection(query: &sqlparser::ast::Query) -> Option<&Expr> {
     }
     match select.projection.as_slice() {
         [sqlparser::ast::SelectItem::UnnamedExpr(projected)] => Some(projected),
+        [
+            sqlparser::ast::SelectItem::ExprWithAlias {
+                expr: projected @ Expr::Function(function),
+                alias,
+            },
+        ] if crate::impls::object_name::last_ident(&function.name)
+            .is_some_and(|name| crate::impls::object_name::same_identifier(name, alias)) =>
+        {
+            Some(projected)
+        }
         _ => None,
     }
 }
@@ -323,6 +333,27 @@ mod tests {
     fn function_arg_expr_or_err_rejects_wildcard() {
         let wildcard = FunctionArg::Unnamed(FunctionArgExpr::Wildcard);
         assert!(function_arg_expr_or_err(&wildcard).is_err());
+    }
+
+    #[test]
+    fn a_function_projection_accepts_only_its_postgres_output_name() {
+        for (sql, accepted) in [
+            ("(SELECT public.f() AS f)", true),
+            ("(SELECT public.F() AS f)", true),
+            ("(SELECT public.f() AS \"f\")", true),
+            ("(SELECT public.\"F\"() AS \"F\")", true),
+            ("(SELECT public.f() AS other)", false),
+            ("(SELECT public.f() AS \"F\")", false),
+            ("(SELECT public.\"F\"() AS f)", false),
+            ("(SELECT 1 AS f)", false),
+        ] {
+            let expression =
+                sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+                    .try_with_sql(sql)
+                    .and_then(|mut parser| parser.parse_expr())
+                    .expect("an expression");
+            assert_eq!(scalar_subquery_projection(&expression).is_some(), accepted, "{sql}");
+        }
     }
 
     /// `HAVING` and `FETCH` may leave the one row out, answering `NULL`.
