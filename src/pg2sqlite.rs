@@ -38,7 +38,7 @@ use crate::{
             helper_answers::Answerers,
             hidden_referenced_rows::{
                 self,
-                body_statement_keys::{BoundKeys, Captures},
+                body_statement_keys::{BoundKeys, Captures, KeyChecks},
             },
             overlay::{self, OverlayMirrors},
             postgis,
@@ -979,6 +979,7 @@ struct Trackers {
     marker_tables: MarkerTables,
     overlay_mirrors: OverlayMirrors,
     shape_triggers: Vec<crate::options::TableTrigger>,
+    key_checks: KeyChecks,
 }
 
 /// A reshape's statements, the schema the replica held before it with the
@@ -1091,6 +1092,10 @@ impl Trackers {
             &at.context.with_written_schema(binding),
         )?;
         self.follow_generated(&mut reshaped, at)?;
+        if let Some((drop, mut created)) = self.key_checks.follow(&captures)? {
+            reshaped.insert(0, drop);
+            reshaped.append(&mut created);
+        }
         Ok(Some((reshaped, (before, held_binding), tables, (held_captures, captures))))
     }
 
@@ -1186,24 +1191,38 @@ fn translate_followed<DB: crate::catalog::Catalog>(
     follower: &mut TriggerFollower,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, crate::errors::Error> {
-    let reemissions = match sides {
+    let captures = |side: Position<'_, '_, DB>| {
+        Captures::of(side.schema, &side.context.with_written_schema(side.binding))
+    };
+    // The check trigger follows the captures the triggers translated here read.
+    let (reemissions, checked) = match sides {
         Some((before, after)) if !follower.is_empty() && TriggerFollower::is_event(statement) => {
-            let captures = |side: Position<'_, '_, DB>| {
-                Captures::of(side.schema, &side.context.with_written_schema(side.binding))
-            };
-            follower.reemissions(
+            let checked = captures(after)?;
+            let reemissions = follower.reemissions(
                 statement,
                 (before.binding, after.binding),
-                (&captures(before)?, &captures(after)?),
+                (&captures(before)?, &checked),
                 &mut |source, sink| Trackers::translate(source, after, sink),
-            )?
+            )?;
+            (reemissions, Some(checked))
         }
-        _ => Vec::new(),
+        _ => {
+            let checked = match statement {
+                Statement::CreateTrigger(_) => Some(captures(at)?),
+                _ => None,
+            };
+            (Vec::new(), checked)
+        }
     };
-    let mut emitted = match sides {
-        Some((before, _)) => trackers.drop_reemitted(&reemissions, before, &mut *emit)?,
-        None => Vec::new(),
-    };
+    let (key_checks_drop, mut key_checks_created) =
+        match checked.map(|checked| trackers.key_checks.follow(&checked)).transpose()?.flatten() {
+            Some((drop, created)) => (Some(drop), created),
+            None => (None, Vec::new()),
+        };
+    let mut emitted: Vec<Statement> = key_checks_drop.into_iter().collect();
+    if let Some((before, _)) = sides {
+        emitted.append(&mut trackers.drop_reemitted(&reemissions, before, &mut *emit)?);
+    }
     // A dropped or replaced trigger takes every SQLite trigger it created.
     let replaced = match statement {
         Statement::DropTrigger(drop) => Some((&drop.trigger_name, drop.table_name.as_ref())),
@@ -1225,6 +1244,7 @@ fn translate_followed<DB: crate::catalog::Catalog>(
     if let Some((_, after)) = sides {
         emitted.append(&mut trackers.create_reemitted(reemissions, after, emit)?);
     }
+    emitted.append(&mut key_checks_created);
     Ok(emitted)
 }
 
