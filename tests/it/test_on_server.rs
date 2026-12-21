@@ -897,7 +897,6 @@ fn a_table_on_the_search_path_is_named_bare_in_view_refusals() {
 }
 
 #[test]
-#[ignore = "waits for pg_diesel view definitions bound across the search path"]
 fn a_table_on_the_search_path_is_named_alike_over_both_catalogs() {
     view_refusal_name_on_path("archive, public", "items", true, "");
 }
