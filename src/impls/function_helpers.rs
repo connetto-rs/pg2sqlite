@@ -2,11 +2,13 @@
 //! and argument extraction. Used by both forward and reverse function
 //! translators to reduce boilerplate.
 
+use sql_values::postgres::{CastValue, number_constant};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
     GroupByExpr, Ident, ObjectName, ObjectNamePart, UnaryOperator, Value, ValueWithSpan,
     WindowType,
 };
+use sqlparser_expr_eval::syntax::{signed_number, unnest};
 
 use crate::errors::Error;
 #[cfg(not(feature = "std"))]
@@ -184,15 +186,26 @@ pub(crate) fn integer_literal(value: i64) -> Expr {
 #[must_use]
 #[cfg_attr(feature = "std", recursive::recursive)]
 pub(crate) fn integer_literal_value(expr: &Expr) -> Option<i64> {
-    match expr {
-        Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. }) => digits.parse().ok(),
-        Expr::Nested(inner) | Expr::UnaryOp { op: UnaryOperator::Plus, expr: inner } => {
-            integer_literal_value(inner)
+    match unnest(expr) {
+        Expr::UnaryOp { op: UnaryOperator::Plus, expr: inner } => integer_literal_value(inner),
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner }
+            if signed_number(inner, true).is_none() =>
+        {
+            integer_literal_value(inner)?.checked_neg()
         }
-        Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } => {
-            integer_literal_value(inner).map(i64::wrapping_neg)
+        literal => {
+            let (digits, negated) = signed_number(literal, false)?;
+            let constant = if negated {
+                number_constant(&format!("-{digits}"))
+            } else {
+                number_constant(digits)
+            };
+            match constant.ok()? {
+                CastValue::Integer(value) => Some(value.into()),
+                CastValue::Bigint(value) => Some(value),
+                _ => None,
+            }
         }
-        _ => None,
     }
 }
 

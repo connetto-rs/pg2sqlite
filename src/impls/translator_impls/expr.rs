@@ -16,7 +16,7 @@ use sqlparser::{
     },
     tokenizer::Span,
 };
-use sqlparser_expr_eval::syntax::{boolean_by_construction, unnest};
+use sqlparser_expr_eval::syntax::{boolean_by_construction, signed_number, unnest};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -2673,7 +2673,9 @@ fn keeps_the_fraction<DB: sql_traits::traits::DatabaseLike>(
 ) -> bool {
     match expr {
         Expr::Nested(inner)
-        | Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr: inner } => {
+        | Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr: inner }
+            if signed_number(expr, false).is_none() =>
+        {
             keeps_the_fraction(inner, schema, options)
         }
         Expr::BinaryOp {

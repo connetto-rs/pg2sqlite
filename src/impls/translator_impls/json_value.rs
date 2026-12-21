@@ -6,10 +6,9 @@
 //! converted first.
 
 use sql_traits::traits::DataTypeLike as _;
-use sql_values::postgres::PgNumeric;
-use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, Expr, LikeKind, UnaryOperator, Value, ValueWithSpan,
-};
+use sql_values::postgres::{BuiltinType, PgNumeric, number_literal_type};
+use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, LikeKind};
+use sqlparser_expr_eval::syntax::signed_number;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -157,22 +156,10 @@ pub(crate) fn json_argument<DB: sql_traits::traits::DatabaseLike>(
 /// literal PostgreSQL types `numeric`, one with a fraction or an exponent or
 /// beyond `bigint`, optionally negated, which SQLite would read as a double.
 fn numeric_literal_text(expr: &Expr) -> Option<String> {
-    let (negated, digits) = match expr {
-        Expr::Nested(inner) => return numeric_literal_text(inner),
-        Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. }) => (false, digits),
-        Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } => {
-            match inner.as_ref() {
-                Expr::Value(ValueWithSpan { value: Value::Number(digits, _), .. }) => {
-                    (true, digits)
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    if !digits.contains(['.', 'e', 'E']) && digits.parse::<i64>().is_ok() {
+    let (digits, negated) = signed_number(expr, false)?;
+    let Some(BuiltinType::Numeric(_)) = number_literal_type(digits, negated) else {
         return None;
-    }
+    };
     let number =
         if negated { PgNumeric::parse(&format!("-{digits}")) } else { PgNumeric::parse(digits) };
     number.ok().map(|number| number.to_string())
