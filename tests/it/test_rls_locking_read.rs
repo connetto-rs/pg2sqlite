@@ -173,6 +173,30 @@ fn a_lock_keeps_a_column_alias_list() {
 }
 
 #[test]
+fn a_lock_completes_a_partial_view_alias_with_quoted_columns() {
+    let schema = format!(
+        "{SCHEMA}
+         CREATE VIEW named_docs (identifier, \"Department\") WITH (security_invoker = true)
+         AS SELECT id, dept FROM docs;"
+    );
+    let (mut connection, probe) = replica(
+        &schema,
+        "SELECT renamed AS id FROM named_docs AS named (renamed)
+         WHERE named.\"Department\" = 'eng' ORDER BY renamed FOR UPDATE",
+        &options(),
+    );
+    assert!(probe.contains("(renamed, \"Department\")"), "{probe}");
+    // The emitted query is the artifact under test.
+    let rows = diesel::sql_query(&probe)
+        .load::<Id>(&mut connection)
+        .expect("the locked view reads")
+        .into_iter()
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    assert_eq!(rows, [1, 2]);
+}
+
+#[test]
 fn a_lock_reaches_the_tables_a_security_invoker_view_reads() {
     assert_eq!(ids("SELECT id FROM invoker_docs ORDER BY id"), [1, 2, 3]);
     assert_eq!(ids("SELECT id FROM invoker_docs ORDER BY id FOR UPDATE"), [1, 2]);
