@@ -46,6 +46,13 @@ struct Step<S> {
 }
 
 impl<S> Step<S> {
+    /// Whether some selection runs a statement of this unit.
+    fn runs_anything(&self) -> bool {
+        !self.base.is_empty()
+            || self.main_form.as_ref().is_some_and(|form| !form.is_empty())
+            || self.attached_form.as_ref().is_some_and(|form| !form.is_empty())
+    }
+
     /// The statements `selection` runs for this unit.
     fn form(&self, selection: FreshFiles) -> &[S] {
         let (form, file) = match selection {
@@ -111,6 +118,7 @@ impl<S> InitializationPlan<S> {
             .chain(units)
             .chain(main_step(interlude))
             .chain(later)
+            .filter(Step::runs_anything)
             .collect();
         Self { steps, main_unavailable, attached_unavailable }
     }
