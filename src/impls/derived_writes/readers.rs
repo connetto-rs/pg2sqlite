@@ -247,7 +247,7 @@ fn omitted_writes<DB: sql_traits::traits::DatabaseLike>(
                 construct: "FOREIGN KEY",
                 name: key_name(
                     &target,
-                    key.foreign_key_name(),
+                    key.constraint_name(schema)?.as_deref(),
                     key.host_columns(schema)?.map(ColumnLike::column_name),
                 ),
                 table: table.table_name().to_owned(),
@@ -409,13 +409,14 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
     }
     for key in table.foreign_keys(schema)? {
         let target = crate::impls::object_name::target_object_name(&key.referenced_table_name());
+        let name = key.constraint_name(schema)?;
         let mut ignored = |_| {};
         // A key into a table left off the replica leaves with it.
         if OffReplica::referenced_by(&target, schema, options)?.is_some()
             || foreign_key_left_to_server(
                 &target,
                 key.referenced_column_names(),
-                (key.foreign_key_name(), key.host_columns(schema)?.map(ColumnLike::column_name)),
+                (name.as_deref(), key.host_columns(schema)?.map(ColumnLike::column_name)),
                 &crate::impls::object_name::stored_table_name(table),
                 schema,
                 options,
@@ -454,7 +455,7 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
             construct: "FOREIGN KEY",
             name: key_name(
                 &target,
-                key.foreign_key_name(),
+                name.as_deref(),
                 key.host_columns(schema)?.map(ColumnLike::column_name),
             ),
             table: declared.clone(),
