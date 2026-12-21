@@ -923,6 +923,22 @@ fn an_uncast_field_read_answers_the_field_text() {
 }
 
 #[test]
+fn an_uncast_read_of_a_type_without_a_text_rule_is_refused() {
+    let deployment =
+        Deployment::new("web", ["alice", "bob"], [caller("app.amount", "numeric(10,2)")])
+            .expect("a valid deployment");
+    let options = base()
+        .with_deployment(deployment)
+        .with_acting_role("alice")
+        .with_session_variable(SessionVariableMapping::new("app.amount", "app_amount"));
+    let error = refusal("SELECT id FROM t WHERE owner = current_setting('app.amount');", &options);
+    assert!(
+        matches!(&error, Error::SessionVariableTypeUnreadable { declared, .. } if declared == "NUMERIC(10,2)"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_field_read_as_another_type_than_declared_is_refused() {
     let other = refusal(
         "SELECT id FROM t WHERE team = (current_setting('request.jwt.claims')::jsonb ->> 'sub')::int;",
