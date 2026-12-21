@@ -79,7 +79,7 @@ impl TranslatorWithContext for CreateView {
             ));
         }
 
-        let source = Source::declared(self, options.written_schema().unwrap_or(schema))?;
+        let source = Source::declared(self, options.written_schema().unwrap_or(schema), schema)?;
         let temporary = source.temporary;
         let query = body(&source, schema, options, false, emit)?.query;
         let name = if temporary {
@@ -128,7 +128,7 @@ struct Source<'a, DB: sql_traits::traits::DatabaseLike> {
 
 impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
     /// The definition `view` writes, as `written` records it.
-    fn declared(view: &'a CreateView, written: &'a DB) -> Result<Self, Error> {
+    fn declared(view: &'a CreateView, written: &'a DB, schema: &'a DB) -> Result<Self, Error> {
         let stored = declared_view(written, view)?;
         let security_barrier = match stored {
             Some(view) => view.is_security_barrier(),
@@ -139,7 +139,10 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
         Ok(Self {
             name: &view.name,
             query: &view.query,
-            stored,
+            stored: stored
+                .map(|view| schema.view_by_target(view.target_name(), IdentifierCase::AsWritten))
+                .transpose()?
+                .flatten(),
             temporary: view.temporary || stored.is_some_and(ViewLike::is_temporary),
             security_invoker: reads_as_the_invoker(&view.options),
             security_barrier,
@@ -198,7 +201,7 @@ pub(super) fn checked_body<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
-    let source = Source::declared(view, options.written_schema().unwrap_or(schema))?;
+    let source = Source::declared(view, options.written_schema().unwrap_or(schema), schema)?;
     let body = body(&source, schema, options, true, &mut |_| {})?;
     Ok(body.unfiltered.then_some(body.query))
 }
