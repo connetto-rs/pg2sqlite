@@ -649,6 +649,44 @@ fn a_later_batch_reads_a_quoted_view_in_an_earlier_schema() {
     assert_eq!(titles, ["shared to alice"]);
 }
 
+#[test]
+fn a_later_batch_reads_declared_columns_of_an_earlier_qualified_invoker_view() {
+    #[derive(Debug, PartialEq, QueryableByName)]
+    struct Paper {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        paper_id: i32,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        title: String,
+    }
+
+    let earlier = format!(
+        "{PAPERS}
+         CREATE SCHEMA \"Reports\";
+         CREATE VIEW \"Reports\".\"PaperColumns\" (paper_id, \"Title\")
+             WITH (security_invoker = true) AS SELECT id, title FROM papers;"
+    );
+    let schema = Pg2Sqlite::default().sql(&earlier).expect("parse").build_schema().expect("schema");
+    let initial = translate(&earlier, &placed_options()).expect("translate the earlier view");
+    let later = Pg2Sqlite::default()
+        .sql("SELECT paper_id, \"Title\" AS title FROM \"Reports\".\"PaperColumns\" ORDER BY paper_id;")
+        .expect("parse")
+        .translate_to_sql_with_schema(&schema, &placed_options())
+        .expect("translate the later read");
+    let query = later.iter().find(|statement| statement.starts_with("SELECT ")).expect("query");
+    let files = Files::new("earlier-invoker-view-columns");
+    let mut alice = files.connect("alice");
+    run(&mut alice, initial.initialize(FreshFiles::Both).expect("initialize"));
+    seed_papers(&mut alice);
+    // The emitted query is the artifact under test.
+    let rows = diesel::sql_query(query).load::<Paper>(&mut alice).expect("read as alice");
+    assert_eq!(rows, [Paper { paper_id: 10, title: "shared to alice".to_owned() }]);
+
+    let mut bob = files.connect("bob");
+    run(&mut bob, initial.connect().expect("connection program"));
+    let rows = diesel::sql_query(query).load::<Paper>(&mut bob).expect("read as bob");
+    assert_eq!(rows, [Paper { paper_id: 11, title: "shared to bob".to_owned() }]);
+}
+
 /// An earlier table whose key is a serial, plain or with row-level security,
 /// is read by a later batch.
 #[test]
