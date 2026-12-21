@@ -40,12 +40,13 @@ use crate::{
     impls::{
         derived_writes::{Filler, server_filled},
         expr_helpers::is_null,
-        object_name::{last_ident_value_or_display, reads_column},
+        object_name::{last_ident_value_or_display, reads_column, resolve_declared_table},
         translator_impls::{
             check_triggers::{Enforced, Judged, TriggerConstraint, and},
             clock_check::{constraint_name, read_through_new, reads_clock},
             column_option::warn_no_inherit_dropped,
             create_trigger::{merge_conditions, translate_when},
+            key_derived::ServerFilled,
             plpgsql::fold,
             rls::prefixed_column_expr,
             statement::negate,
@@ -123,7 +124,19 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     }
 
     let table = last_ident_value_or_display(&create_table.name);
-    let site = Site { table, relation, stored, written, options, columns: &columns };
+    let derived = match resolve_declared_table(schema, create_table)? {
+        Some(declared) => Some(ServerFilled::of(declared, &TriggerEvent::Insert, schema, options)?),
+        None => None,
+    };
+    let site = Site {
+        table,
+        relation,
+        stored,
+        written,
+        options,
+        columns: &columns,
+        derived: derived.as_ref(),
+    };
     let mut enforced = Vec::new();
     for held in held_checks {
         let Some(check) = *held else { continue };
@@ -175,6 +188,9 @@ struct Site<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
     written: &'a DB,
     options: &'a TranslationContext<'o, DB>,
     columns: &'a [&'a Ident],
+    /// The table's columns the triggers left to the server fill, as an
+    /// `INSERT` reads them.
+    derived: Option<&'a ServerFilled>,
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
@@ -193,14 +209,20 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
         name: String,
         emit: WarningSink<'_>,
     ) -> Result<Option<TriggerConstraint>, Error> {
-        let Self { table, relation, stored, written, options, columns } = self;
+        let Self { table, relation, stored, written, options, columns, derived } = self;
         let reads: Vec<Ident> = columns
             .iter()
             .filter(|column| reads_column(expression, column))
             .map(|column| (*column).clone())
             .collect();
         let (insert, update) = fired(fillings, *stored, *written, options);
-        let condition = if insert.is_some() || update.is_some() {
+        let filled: Vec<String> = reads
+            .iter()
+            .map(fold)
+            .filter(|column| fillings.iter().any(|filling| filling.filler.fills(column)))
+            .collect();
+        let referencing = derived.and_then(|derived| derived.fixing(&filled));
+        let condition = if insert.is_some() || update.is_some() || referencing.is_some() {
             match expression.translate_with_warnings(*written, &options.without_subqueries(), emit)
             {
                 Ok(condition) => Some(condition),
@@ -209,6 +231,19 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             }
         } else {
             None
+        };
+        let condition = match (referencing, *derived, condition) {
+            (Some(referencing), Some(derived), Some(condition)) => {
+                return Ok(Some(self.keyed(
+                    no_inherit,
+                    condition,
+                    (reads, referencing),
+                    name,
+                    derived,
+                    emit,
+                )));
+            }
+            (_, _, condition) => condition,
         };
         let (insert, update) = if condition.is_some() { (insert, update) } else { (None, None) };
         // A row PostgreSQL delivered met the check, and still does while its
@@ -231,6 +266,47 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             update,
             judged: Judged::Written,
         }))
+    }
+
+    /// Reports the check named `name`, translated to `condition`, which reads
+    /// the columns `reads`, and answers the triggers judging it on every
+    /// `INSERT` and on each `UPDATE` changing one of `reads` or the
+    /// referencing columns `referencing` of the keys `derived` reads its
+    /// filled columns through.
+    fn keyed(
+        &self,
+        no_inherit: bool,
+        mut condition: Expr,
+        (reads, referencing): (Vec<Ident>, Vec<String>),
+        name: String,
+        derived: &ServerFilled,
+        emit: WarningSink<'_>,
+    ) -> TriggerConstraint {
+        warn_no_inherit_dropped("CHECK ... NO INHERIT", "CHECK", no_inherit, emit);
+        // A row PostgreSQL delivered met the check, and still does while its
+        // columns and the referenced row stay, unless the check reads the
+        // clock.
+        let changing: Option<Vec<Ident>> = (!reads_clock(&condition)).then(|| {
+            let moved = referencing
+                .into_iter()
+                .filter(|column| !reads.iter().any(|read| fold(read) == *column))
+                .map(Ident::new);
+            reads.iter().cloned().chain(moved).collect()
+        });
+        read_through_new(&mut condition, self.columns);
+        if let Some(warning) = derived.rewrite(&mut condition, "NEW", ("CHECK", &name)) {
+            emit(warning);
+        }
+        let (insert, update) = enforcement(Some(Vec::new()), Some(Vec::new()), changing.as_deref());
+        TriggerConstraint {
+            message: crate::write_guard::check_violation(self.relation, &name),
+            name,
+            broken: negate(condition),
+            reads,
+            insert,
+            update,
+            judged: Judged::Written,
+        }
     }
 
     /// Reports `NOT NULL` on `column`, which `fillings` fill, and answers the
@@ -394,6 +470,32 @@ fn enforcement(
     (insert, update)
 }
 
+/// How `filler`, on `table`, fills `column`, as a report names it.
+pub(super) fn fills(filler: &Filler<'_>, table: &str, column: &str) -> String {
+    let events: Vec<String> = filler
+        .events()
+        .iter()
+        .filter_map(|event| {
+            match event {
+                TriggerEvent::Insert => Some("INSERT".to_owned()),
+                TriggerEvent::Update(columns) if columns.is_empty() => Some("UPDATE".to_owned()),
+                TriggerEvent::Update(columns) => {
+                    let columns: Vec<&str> =
+                        columns.iter().map(|column| column.value.as_str()).collect();
+                    Some(format!("UPDATE OF {}", columns.join(", ")))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let when = if filler.condition().is_some() { " where its WHEN holds" } else { "" };
+    format!(
+        "TRIGGER {} on {table} fills {column} on {}{when}",
+        filler.trigger(),
+        events.join(" or ")
+    )
+}
+
 /// The report of the constraint `construct` named `name` on `table`, left to
 /// the server with `fillings` on the writes `(insert, update)` they fire on,
 /// and judged on an update changing one of `changing`, on every update when
@@ -408,33 +510,7 @@ fn left_to_server(
 ) -> TranslationWarning {
     let filling = fillings
         .iter()
-        .map(|Filling { filler, column }| {
-            let events: Vec<String> = filler
-                .events()
-                .iter()
-                .filter_map(|event| {
-                    match event {
-                        TriggerEvent::Insert => Some("INSERT".to_owned()),
-                        TriggerEvent::Update(columns) if columns.is_empty() => {
-                            Some("UPDATE".to_owned())
-                        }
-                        TriggerEvent::Update(columns) => {
-                            let columns: Vec<&str> =
-                                columns.iter().map(|column| column.value.as_str()).collect();
-                            Some(format!("UPDATE OF {}", columns.join(", ")))
-                        }
-                        _ => None,
-                    }
-                })
-                .collect();
-            let when = if filler.condition().is_some() { " where its WHEN holds" } else { "" };
-            format!(
-                "TRIGGER {} on {table} fills {} on {}{when}",
-                filler.trigger(),
-                column.value,
-                events.join(" or ")
-            )
-        })
+        .map(|Filling { filler, column }| fills(filler, table, &column.value))
         .collect::<Vec<_>>()
         .join(" and ");
     let unless = |firing: &[(&str, Expr)]| {
