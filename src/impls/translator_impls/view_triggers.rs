@@ -1015,7 +1015,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
                     message_prefix(pg::FEATURE_NOT_SUPPORTED),
                     if self.event == Event::Update { "update" } else { "delete from" },
                     self.view.stored_view_name(),
-                    self.relation
+                    crate::impls::object_name::diagnostic_relation_name(schema, &self.base)?
                 );
                 return Ok(Some(vec![ast_builder::raise_statement("ABORT", Some(&message), None)]));
             }
@@ -1023,7 +1023,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
         let Some(write) = write else { return Ok(None) };
         let mut statements = self.run(&write, key.as_deref(), runner, schema, options, emit)?;
         if self.view.check_option().is_some() && self.event != Event::Delete {
-            statements.push(self.check(key.as_deref()));
+            statements.push(self.check(key.as_deref(), schema)?);
         }
         Ok(Some(statements))
     }
@@ -1272,7 +1272,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
     /// the key it was written with, an omitted single key column by the rowid
     /// the insert drew. Where the policies of a table the view reads bind its
     /// owner, the row is read back through the view's conditions alone.
-    fn check(&self, key: Option<&[(usize, Ident)]>) -> Statement {
+    fn check(&self, key: Option<&[(usize, Ident)]>, schema: &DB) -> Result<Statement, Error> {
         let message = format!(
             "{}new row violates check option for view \"{}\"",
             message_prefix(pg::WITH_CHECK_OPTION_VIOLATION),
@@ -1284,9 +1284,9 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
                  view does not pass every column of the primary key of {} through",
                 message_prefix(pg::FEATURE_NOT_SUPPORTED),
                 self.view.stored_view_name(),
-                self.relation
+                crate::impls::object_name::diagnostic_relation_name(schema, &self.base)?
             );
-            return ast_builder::raise_statement("ABORT", Some(&refusal), None);
+            return Ok(ast_builder::raise_statement("ABORT", Some(&refusal), None));
         };
         let matched = self.keyed(key, "NEW", |(position, _)| quoted(&self.outputs[*position].name));
         let (relation, with) = match self.checked {
@@ -1326,7 +1326,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
         );
         read_back.with = with;
         let shown = Expr::Exists { subquery: Box::new(read_back), negated: true };
-        ast_builder::raise_statement("ABORT", Some(&message), Some(shown))
+        Ok(ast_builder::raise_statement("ABORT", Some(&message), Some(shown)))
     }
 }
 

@@ -6,13 +6,18 @@ use diesel::{PgConnection, RunQueryDsl, connection::SimpleConnection, define_sql
 use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder, test_support::Pool};
 use pg2sqlite::{
     postgres::{OnServer, Server},
-    prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, Script},
+    prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, Script, Translator},
 };
 
 use crate::helpers::deployment::deployment;
 
 static POOL: LazyLock<Pool> =
     LazyLock::new(|| Pool::from_env(std::env::temp_dir()).expect("the pool's variables parse"));
+
+define_sql_function! {
+    /// The database the connection is using.
+    fn current_database() -> diesel::sql_types::Text;
+}
 
 define_sql_function! {
     /// The value of the run-time setting `name`.
@@ -41,9 +46,18 @@ fn with_database<T>(run: impl FnOnce(&mut PgConnection) -> T) -> T {
 /// What `translate` answers for `sql` run on an empty database of a leased
 /// cluster.
 fn on_server<T>(sql: &str, translate: impl FnOnce(OnServer<'_, '_, '_>) -> T) -> T {
+    on_server_in_schemas(sql, &["public"], translate)
+}
+
+/// Translates `sql` over the server catalog read from `schemas`.
+fn on_server_in_schemas<T>(
+    sql: &str,
+    schemas: &[&str],
+    translate: impl FnOnce(OnServer<'_, '_, '_>) -> T,
+) -> T {
     with_database(|connection| {
         let batch = Pg2Sqlite::default().sql(sql).expect("the batch parses");
-        translate(batch.on_server(&mut Server::new(connection, ["public"])))
+        translate(batch.on_server(&mut Server::new(connection, schemas.iter().copied())))
     })
 }
 
@@ -1352,6 +1366,289 @@ fn parameter_types_agree_over_both_catalogs() {
             "BOOLEAN",
             "TIMESTAMP(3) WITH TIME ZONE",
         ]
+    );
+}
+
+#[test]
+fn a_table_on_the_search_path_is_named_bare_in_view_refusals() {
+    view_refusal_name_on_path("archive, public", "items", false, "");
+}
+
+#[test]
+fn a_table_on_the_search_path_is_named_alike_over_both_catalogs() {
+    view_refusal_name_on_path("archive, public", "items", true, "");
+}
+
+#[test]
+fn a_table_off_the_search_path_is_named_qualified_in_view_refusals() {
+    view_refusal_name_on_path("public", "archive.items", true, "");
+}
+
+#[test]
+fn a_written_view_without_a_key_is_named_as_postgres_names_it() {
+    let sql = "CREATE ROLE member;
+        CREATE ROLE mover;
+        CREATE VIEW source AS SELECT 1 AS id UNION ALL SELECT 2;
+        CREATE FUNCTION accept_update() RETURNS trigger LANGUAGE plpgsql
+            AS $$ BEGIN RETURN NEW; END $$;
+        CREATE TRIGGER accept_update INSTEAD OF UPDATE ON source
+            FOR EACH ROW EXECUTE FUNCTION accept_update();
+        GRANT SELECT ON source TO member;
+        GRANT SELECT, UPDATE ON source TO mover;
+        CREATE VIEW forwarded AS SELECT id FROM source;
+        ALTER VIEW forwarded OWNER TO mover;
+        GRANT SELECT, UPDATE ON forwarded TO member;";
+    let schema =
+        sql_traits::prelude::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, sql)
+            .expect("the catalog parses");
+    let batch = local("CREATE VIEW forwarded AS SELECT id FROM source;");
+    let statement = batch.source_statements().next().expect("the view exists");
+    let translated =
+        statement.statement().translate(&schema, &notes_options()).expect("the view translates");
+    let printed = with_database(|connection| {
+        connection.batch_execute(sql).expect("the server creates the views");
+        diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>("'source'::regclass::text"))
+            .get_result::<String>(connection)
+            .expect("PostgreSQL prints the view name")
+    });
+    let diagnostic = format!("primary key of {printed} through");
+    assert!(
+        translated.iter().any(|statement| statement.to_string().contains(&diagnostic)),
+        "{translated:?}"
+    );
+}
+
+#[test]
+fn a_table_shadowed_by_a_view_is_named_as_postgres_names_it() {
+    view_refusal_name_on_path(
+        "public, archive",
+        "archive.items",
+        true,
+        "CREATE VIEW public.items AS SELECT 1 AS id;",
+    );
+}
+
+#[test]
+fn a_table_shadowed_by_a_materialized_view_is_named_as_postgres_names_it() {
+    view_refusal_name_on_path(
+        "public, archive",
+        "archive.items",
+        true,
+        "CREATE MATERIALIZED VIEW public.items AS SELECT 1 AS id;",
+    );
+}
+
+#[test]
+fn a_table_shadowed_by_a_sequence_is_named_as_postgres_names_it() {
+    view_refusal_name_on_path(
+        "public, archive",
+        "archive.items",
+        true,
+        "CREATE SEQUENCE public.items;",
+    );
+}
+
+/// Checks the visible table name and optionally compares the server catalog.
+fn view_refusal_name_on_path(path: &str, expected: &str, compare_server: bool, shadow: &str) {
+    let sql = "CREATE ROLE member;
+         CREATE ROLE mover;
+         CREATE SCHEMA archive;
+         GRANT USAGE ON SCHEMA archive TO member, mover;
+         CREATE TABLE archive.items (id INT PRIMARY KEY);
+         GRANT SELECT ON archive.items TO member;
+         GRANT SELECT, UPDATE ON archive.items TO mover;
+         CREATE VIEW public.doubled_ids AS SELECT id * 2 AS doubled FROM archive.items;
+         ALTER VIEW public.doubled_ids OWNER TO mover;
+         GRANT SELECT, UPDATE ON public.doubled_ids TO member;";
+    let options = notes_options();
+    let schema = sql_traits::prelude::ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
+        &format!("{sql} {shadow} SET search_path TO {path};"),
+    )
+    .expect("the catalog parses");
+    let batch = local(sql);
+    let view = batch
+        .source_statements()
+        .find(|source| matches!(source.statement(), sqlparser::ast::Statement::CreateView(_)))
+        .expect("the batch creates a view");
+    let local_statements: Vec<String> = view
+        .statement()
+        .translate(&schema, &options)
+        .expect("the local view translates")
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let diagnostic = format!("primary key of {expected} through");
+    assert!(
+        local_statements.iter().any(|statement| statement.contains(&diagnostic)),
+        "{local_statements:?}"
+    );
+    if !compare_server {
+        return;
+    }
+    let server_statements = with_database(|connection| {
+        connection.batch_execute(&format!("{sql} {shadow}")).expect("the server runs the batch");
+        connection
+            .batch_execute(&format!("SET search_path TO {path};"))
+            .expect("the session path is set");
+        let printed = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+            "'archive.items'::regclass::text",
+        ))
+        .get_result::<String>(connection)
+        .expect("PostgreSQL prints the relation name");
+        assert_eq!(printed, expected);
+        let database: String =
+            diesel::select(current_database()).get_result(connection).expect("the database name");
+        let catalog = pg_diesel::PgDieselDatabase::try_from(
+            pg_diesel::database::PgDieselDatabaseBuilder::default()
+                .connection(connection)
+                .catalog(&database)
+                .schemas(["public", "archive"]),
+        )
+        .expect("the catalog is read");
+        view.statement()
+            .translate(&catalog, &options)
+            .expect("the server view translates")
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(server_statements, local_statements);
+}
+
+const SHADOWED_VIEW_TABLE: &str = "CREATE ROLE member;
+    CREATE ROLE mover;
+    CREATE TABLE public.items (id INT PRIMARY KEY);
+    GRANT SELECT ON public.items TO member;
+    GRANT SELECT, UPDATE ON public.items TO mover;
+    CREATE VIEW public.doubled_ids AS SELECT id * 2 AS doubled FROM public.items;
+    ALTER VIEW public.doubled_ids OWNER TO mover;
+    GRANT SELECT, UPDATE ON public.doubled_ids TO member;
+    CREATE TEMP TABLE items (id INT PRIMARY KEY);";
+
+#[test]
+fn a_shadowed_permanent_table_is_named_qualified_in_view_refusals() {
+    let script = local(SHADOWED_VIEW_TABLE)
+        .translate_to_sql(&notes_options())
+        .expect("the local batch translates");
+    assert!(format!("{script:?}").contains("primary key of public.items through"), "{script:?}");
+}
+
+#[test]
+fn a_shadowed_permanent_table_is_named_alike_over_both_catalogs() {
+    let options = notes_options();
+    assert_eq!(
+        on_server_in_schemas(SHADOWED_VIEW_TABLE, &["public", "pg_temp"], |server| {
+            server.translate_to_sql(&options)
+        })
+        .expect("the server batch translates"),
+        local(SHADOWED_VIEW_TABLE).translate_to_sql(&options).expect("the local batch translates")
+    );
+}
+
+#[test]
+fn a_helper_hidden_by_overloads_is_named_as_postgres_names_it() {
+    let sql = "CREATE ROLE member;
+        CREATE SCHEMA archive;
+        GRANT USAGE ON SCHEMA archive TO member;
+        CREATE FUNCTION archive.abs() RETURNS TEXT LANGUAGE sql IMMUTABLE
+            AS $$ SELECT current_setting('application_name') $$;";
+    let options = notes_options();
+    let schema =
+        sql_traits::prelude::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, sql)
+            .expect("the catalog parses");
+    let batch = local("SELECT archive.abs();");
+    let statement = batch.source_statements().next().expect("the call exists");
+    let local_error =
+        statement.statement().translate(&schema, &options).expect_err("the helper is refused");
+    let (printed, server_error) = with_database(|connection| {
+        connection.batch_execute(sql).expect("the server creates the helpers");
+        let printed = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+            "'archive.abs()'::regprocedure::oid::regproc::text",
+        ))
+        .get_result::<String>(connection)
+        .expect("PostgreSQL prints the function name");
+        let database: String =
+            diesel::select(current_database()).get_result(connection).expect("the database name");
+        let catalog = pg_diesel::PgDieselDatabase::try_from(
+            pg_diesel::database::PgDieselDatabaseBuilder::default()
+                .connection(connection)
+                .catalog(&database)
+                .schemas(["public", "archive"]),
+        )
+        .expect("the catalog is read");
+        let error =
+            statement.statement().translate(&catalog, &options).expect_err("the helper is refused");
+        (printed, error)
+    });
+    assert_eq!(printed, "archive.abs");
+    assert!(local_error.to_string().contains(&format!("{printed}() cannot")), "{local_error}");
+    assert!(local_error.to_string().contains("is IMMUTABLE"), "{local_error}");
+    assert_eq!(server_error.to_string(), local_error.to_string());
+}
+
+#[test]
+fn a_helper_argument_with_ties_is_refused_alike_over_both_catalogs() {
+    let sql = "CREATE TABLE items (id INT PRIMARY KEY);
+        CREATE FUNCTION lookup_id(wanted INT) RETURNS INT LANGUAGE sql STABLE
+            AS $$ SELECT id FROM items WHERE id = wanted $$;
+        SELECT lookup_id(id + (SELECT 1 ORDER BY 1 FETCH FIRST 1 ROW WITH TIES)) FROM items;";
+    let options = Pg2SqliteOptions::default();
+    let local_error = local(sql).translate_to_sql(&options).expect_err("the argument is refused");
+    let server_error = on_server(sql, |server| server.translate_to_sql(&options))
+        .expect_err("the argument is refused");
+    assert!(local_error.to_string().contains("WITH TIES"), "{local_error}");
+    assert_eq!(server_error.to_string(), local_error.to_string());
+}
+
+#[test]
+fn a_role_setting_helper_is_refused_alike_over_both_catalogs() {
+    let sql = "CREATE ROLE member;
+               CREATE FUNCTION pinned() RETURNS TEXT LANGUAGE sql STABLE SET role = 'member'
+                 AS $$ SELECT current_setting('role') $$;
+               SELECT pinned();";
+    let options = notes_options();
+    let local_error = local(sql).translate_to_sql(&options).expect_err("the helper is refused");
+    let server_error = on_server(sql, |server| server.translate_to_sql(&options))
+        .expect_err("the helper is refused");
+    assert!(local_error.to_string().contains("sets role"), "{local_error}");
+    assert_eq!(server_error.to_string(), local_error.to_string());
+}
+
+#[test]
+fn a_view_missing_its_table_key_translates_alike_over_both_catalogs() {
+    let sql = "CREATE ROLE member;
+               CREATE ROLE mover;
+               CREATE TABLE items (id INT PRIMARY KEY);
+               GRANT SELECT ON items TO member;
+               GRANT SELECT, UPDATE ON items TO mover;
+               CREATE VIEW doubled_ids AS SELECT id * 2 AS doubled FROM items;
+               ALTER VIEW doubled_ids OWNER TO mover;
+               GRANT SELECT, UPDATE ON doubled_ids TO member;";
+    let options = notes_options();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options))
+            .expect("the server batch translates"),
+        local(sql).translate_to_sql(&options).expect("the local batch translates")
+    );
+}
+
+#[test]
+fn a_checked_view_missing_its_table_key_translates_alike_over_both_catalogs() {
+    let sql = "CREATE ROLE member;
+               CREATE ROLE mover;
+               CREATE TABLE counters (id INT PRIMARY KEY, parent_id INT);
+               GRANT SELECT ON counters TO member;
+               GRANT SELECT, INSERT ON counters TO mover;
+               CREATE VIEW counter_parents WITH (check_option = cascaded) AS
+                 SELECT parent_id FROM counters WHERE parent_id > 0;
+               ALTER VIEW counter_parents OWNER TO mover;
+               GRANT SELECT, INSERT ON counter_parents TO member;";
+    let options = notes_options();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options))
+            .expect("the server batch translates"),
+        local(sql).translate_to_sql(&options).expect("the local batch translates")
     );
 }
 
