@@ -253,6 +253,37 @@ fn found_after_writes_notes_the_same_rows() {
     run_found(FOUND_WRITES);
 }
 
+const FOUND_AROUND_KEY_CHECKS: &str = "
+CREATE TABLE notes (child INTEGER PRIMARY KEY REFERENCES children (id));
+CREATE FUNCTION note_keyed_writes() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    written BOOLEAN;
+    removed BOOLEAN;
+BEGIN
+    IF NEW.parent = 2 THEN
+        INSERT INTO notes (child) VALUES (NEW.id) ON CONFLICT DO NOTHING;
+    END IF;
+    written := FOUND;
+    DELETE FROM children WHERE id = NEW.id - 1;
+    removed := FOUND;
+    INSERT INTO audit (child, outcome) VALUES (
+        NEW.id,
+        CASE WHEN written THEN 'written' ELSE 'kept' END
+            || CASE WHEN removed THEN ' removed' ELSE ' none' END
+    );
+    RETURN NULL;
+END $$;
+CREATE TRIGGER children_note_keyed AFTER INSERT ON children
+    FOR EACH ROW EXECUTE FUNCTION note_keyed_writes();
+";
+
+/// `FOUND` after writes whose foreign key the body checks reads the rows the
+/// write touched, and a write orphaning a note is refused on both engines.
+#[test]
+fn found_after_key_checked_writes_notes_the_same_rows() {
+    run_found(FOUND_AROUND_KEY_CHECKS);
+}
+
 /// A value the body checks where it is assigned reads a declared variable no
 /// statement assigned yet as `NULL`.
 const UNASSIGNED_READ: &str = "

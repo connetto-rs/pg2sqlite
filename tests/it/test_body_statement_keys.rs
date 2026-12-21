@@ -755,6 +755,46 @@ fn a_key_added_later_checks_an_existing_body() {
 }
 
 #[test]
+fn a_key_added_later_re_emits_no_trigger_on_an_unrelated_table() {
+    let source = |migration: &str| {
+        format!(
+            "{}
+             CREATE TABLE commands (id INT PRIMARY KEY);
+             CREATE FUNCTION migrate_body() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN DELETE FROM p WHERE id = NEW.id; DELETE FROM t; RETURN NEW; END $$;
+             CREATE TRIGGER migrate_body AFTER INSERT ON commands
+             FOR EACH ROW EXECUTE FUNCTION migrate_body();
+             {migration}",
+            schema("", false)
+        )
+    };
+    let creations = |migration: &str| {
+        Pg2Sqlite::default()
+            .sql(&source(migration))
+            .expect("parse schema")
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect("translate schema")
+            .into_vec()
+            .iter()
+            .filter(|statement| {
+                statement.starts_with("CREATE TRIGGER") && statement.contains("migrate_body")
+            })
+            .count()
+    };
+    assert_eq!(
+        creations("CREATE TABLE q (id INT PRIMARY KEY, parent INT REFERENCES t(id));"),
+        creations(""),
+    );
+    let mut connection = migrated_replica(
+        &schema("", false),
+        "DELETE FROM t;",
+        "CREATE TABLE q (id INT PRIMARY KEY, parent INT REFERENCES t(id));
+         INSERT INTO q VALUES (5, 2)",
+    );
+    assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION);
+}
+
+#[test]
 fn a_replaced_body_gets_the_current_keys_checks() {
     let mut connection = migrated_replica(
         &schema("", false),

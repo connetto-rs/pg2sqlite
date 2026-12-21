@@ -32,6 +32,8 @@ use crate::{
 
 const SUFFIX: &str = "_body_records";
 
+const CHECKS: &str = "pg2sqlite_key_body_checks";
+
 /// The functions the live triggers run, folded, which decide the tables
 /// [`observed`] answers alongside the replica.
 fn live_functions<DB: sql_traits::traits::DatabaseLike>(
@@ -548,7 +550,10 @@ impl Capture {
         )
     }
 
-    fn checks(&self) -> Result<Vec<Statement>, Error> {
+    /// Appends to `checks` the statements checking and clearing this key's
+    /// events of the frame `NEW.frame`, in the body of the trigger on
+    /// [`CHECKS`].
+    fn checks(&self, checks: &mut String) {
         let keys = self.key_fields();
         let referenced = self
             .parts
@@ -571,7 +576,6 @@ impl Capture {
             self.parts.referenced
         );
         let names = &self.names;
-        let mut checks = String::new();
         for (side, sqlstate, setting) in [
             (2, sqlstate::pg::RESTRICT_VIOLATION, "RESTRICT setting of "),
             (1, sqlstate::pg::FOREIGN_KEY_VIOLATION, ""),
@@ -588,10 +592,9 @@ impl Capture {
             );
             let _ = write!(
                 checks,
-                "SELECT RAISE(ABORT, {}) WHERE EXISTS (SELECT 1 FROM {} AS captured WHERE captured.frame = {} AND captured.side = {side} AND {missing} AND EXISTS (SELECT 1 FROM {} AS child WHERE {referencing}));",
+                "SELECT RAISE(ABORT, {}) WHERE EXISTS (SELECT 1 FROM {} AS captured WHERE captured.frame = NEW.frame AND captured.side = {side} AND {missing} AND EXISTS (SELECT 1 FROM {} AS child WHERE {referencing}));",
                 string_literal(&message),
                 self.records,
-                active_frame(),
                 self.parts.referencing
             );
         }
@@ -612,15 +615,13 @@ impl Capture {
             );
             let _ = write!(
                 checks,
-                "SELECT RAISE(ABORT, {}) WHERE EXISTS (SELECT 1 FROM {} AS captured WHERE captured.frame = {} AND captured.side = 0 AND {missing} AND EXISTS (SELECT 1 FROM {} AS child WHERE {identities} AND {referencing}));",
+                "SELECT RAISE(ABORT, {}) WHERE EXISTS (SELECT 1 FROM {} AS captured WHERE captured.frame = NEW.frame AND captured.side = 0 AND {missing} AND EXISTS (SELECT 1 FROM {} AS child WHERE {identities} AND {referencing}));",
                 string_literal(&message),
                 self.records,
-                active_frame(),
                 self.parts.referencing
             );
         }
-        let _ = write!(checks, "DELETE FROM {} WHERE frame = {};", self.records, active_frame());
-        sqlite(&checks, |parser| parser.parse_statements())
+        let _ = write!(checks, "DELETE FROM {} WHERE frame = NEW.frame;", self.records);
     }
 }
 
@@ -811,7 +812,8 @@ pub(crate) fn record<DB: sql_traits::traits::DatabaseLike>(
     sqlite(&body, |parser| parser.parse_statements())
 }
 
-/// Checks and clears the key events of the active body statement.
+/// Checks and clears the key events of the active body statement, through
+/// the trigger [`KeyChecks`] keeps on [`CHECKS`].
 ///
 /// # Errors
 ///
@@ -820,11 +822,67 @@ pub(crate) fn checks<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
-    let mut statements = Vec::new();
-    for capture in &Captures::of(schema, options)?.0 {
-        statements.extend(capture.checks()?);
+    if Captures::of(schema, options)?.0.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(statements)
+    sqlite(&format!("INSERT INTO {CHECKS} (frame) VALUES ({});", active_frame()), |parser| {
+        parser.parse_statements()
+    })
+}
+
+/// The trigger every body statement's key checks run in, as the statements
+/// translated so far leave it.
+#[derive(Default)]
+pub(crate) struct KeyChecks {
+    /// The captures it checks, absent before the batch emits it.
+    installed: Option<Rc<Captures>>,
+    view_created: bool,
+}
+
+impl KeyChecks {
+    /// The statements moving the trigger to check `captures`, absent when it
+    /// already does. The drop runs before the capture storage changes and
+    /// the creation after it, which is empty when no capture is left.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a generated statement does not parse.
+    pub(crate) fn follow(
+        &mut self,
+        captures: &Rc<Captures>,
+    ) -> Result<Option<(Statement, Vec<Statement>)>, Error> {
+        let held = self.installed.replace(Rc::clone(captures));
+        let unchanged = match &held {
+            Some(held) => Rc::ptr_eq(held, captures) || **held == **captures,
+            None => captures.0.is_empty(),
+        };
+        if unchanged {
+            return Ok(None);
+        }
+        let drop = Statement::DropTrigger(sqlparser::ast::DropTrigger {
+            if_exists: true,
+            trigger_name: ObjectName::from(vec![Ident::new(CHECKS)]),
+            table_name: None,
+            option: None,
+        });
+        if captures.0.is_empty() {
+            return Ok(Some((drop, Vec::new())));
+        }
+        let mut text = String::new();
+        if !core::mem::replace(&mut self.view_created, true) {
+            let _ =
+                write!(text, "CREATE VIEW IF NOT EXISTS {CHECKS} AS SELECT NULL AS frame WHERE 0;");
+        }
+        let _ = write!(
+            text,
+            "CREATE TRIGGER {CHECKS} INSTEAD OF INSERT ON {CHECKS} FOR EACH ROW WHEN NEW.frame IS NOT NULL BEGIN "
+        );
+        for capture in &captures.0 {
+            capture.checks(&mut text);
+        }
+        text.push_str(" END;");
+        Ok(Some((drop, sqlite(&text, |parser| parser.parse_statements())?)))
+    }
 }
 
 /// Declares the capture tables and row observers for the keys of `table`.
