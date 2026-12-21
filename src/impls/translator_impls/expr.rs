@@ -4738,7 +4738,14 @@ impl TranslateUnfinished for Expr {
                 translate_binary_op(left, op, right, schema, options, emit)?
             }
             Expr::Cast { expr, data_type, format, .. } => {
-                rebuild(|| {
+                let declared = crate::impls::type_kind::written_type(data_type, schema);
+                let type_kind = TypeKind::of(declared.as_ref(), schema);
+                let character_limit = if matches!(type_kind, TypeKind::VarChar { .. }) {
+                    super::data_type::character_length(declared.as_ref(), schema)?
+                } else {
+                    None
+                };
+                let translated = rebuild(|| {
                     // A cast over the caller's identity, which the replica's
                     // function answers without one. Checked before the vector
                     // and numeric paths, since the pattern decides the shape
@@ -4748,8 +4755,6 @@ impl TranslateUnfinished for Expr {
                     {
                         return Ok(paired);
                     }
-                    let declared = crate::impls::type_kind::written_type(data_type, schema);
-                    let type_kind = TypeKind::of(declared.as_ref(), schema);
                     if type_kind == TypeKind::Jsonb && format.is_none() {
                         return crate::impls::jsonb::cast_operand(expr, || {
                             expr.translate_with_warnings(schema, options, emit)
@@ -5091,7 +5096,16 @@ impl TranslateUnfinished for Expr {
                         format: None,
                         kind: CastKind::Cast,
                     })
-                })?
+                })?;
+                if let Some(length) = character_limit {
+                    simple_function_expr(
+                        "substr",
+                        vec![translated, number_literal("1"), number_literal(&length.to_string())],
+                        None,
+                    )
+                } else {
+                    translated
+                }
             }
             Expr::AtTimeZone { timestamp, time_zone } => {
                 translate_at_time_zone(timestamp, time_zone, schema, options, emit)?
