@@ -12,7 +12,10 @@ use diesel::{
     QueryResult, RunQueryDsl, SqliteConnection, prelude::*, result::Error as DieselError,
     sql_types::Bool,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, TranslationWarning};
+use pg2sqlite::prelude::{
+    Pg2Sqlite, Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error,
+};
+use sqlstate::pg;
 
 use crate::helpers;
 
@@ -288,6 +291,17 @@ fn a_constraint_reading_no_filled_column_stays() {
     assert_eq!(children::table.count().get_result::<i64>(&mut connection), Ok(0));
 }
 
+/// The SQLSTATE and message PostgreSQL reports for the replica's refusal of
+/// `result`.
+fn refusal(result: QueryResult<usize>) -> (SqlState, String) {
+    let Err(DieselError::DatabaseError(_, information)) = result else {
+        panic!("expected a refusal, got {result:?}");
+    };
+    let refusal = postgres_error(information.message())
+        .unwrap_or_else(|| panic!("{:?} is no replica refusal", information.message()));
+    (refusal.sqlstate(), refusal.message().to_owned())
+}
+
 fn update_kind(connection: &mut SqliteConnection, kind: Option<&str>) -> QueryResult<usize> {
     diesel::update(children::table).set(children::parent_kind.eq(kind)).execute(connection)
 }
@@ -297,23 +311,26 @@ fn an_update_changing_a_column_filled_on_insert_alone_is_checked() {
     let mut connection =
         helpers::apply_with_options(SCHEMA, &options()).expect("apply the replica");
     insert(&mut connection, Some("first")).expect("PostgreSQL fills parent_kind before its checks");
-    let error = update_kind(&mut connection, Some("ownable"))
-        .expect_err("children_copy does not fire on UPDATE, so PostgreSQL checks the kind");
-    assert!(
-        error.to_string().contains(
+    assert_eq!(
+        refusal(update_kind(&mut connection, Some("ownable"))),
+        (
+            pg::CHECK_VIOLATION,
             "new row for relation \"children\" violates check constraint \
              \"children_parent_kind_check\""
+                .to_owned()
         ),
-        "{error}"
+        "children_copy does not fire on UPDATE, so PostgreSQL checks the kind"
     );
     update_kind(&mut connection, Some("folder")).expect("a folder child passes the check");
-    let error = update_kind(&mut connection, None).expect_err("parent_kind is NOT NULL on UPDATE");
-    assert!(
-        error.to_string().contains(
+    assert_eq!(
+        refusal(update_kind(&mut connection, None)),
+        (
+            pg::NOT_NULL_VIOLATION,
             "null value in column \"parent_kind\" of relation \"children\" violates not-null \
              constraint"
+                .to_owned()
         ),
-        "{error}"
+        "parent_kind is NOT NULL on UPDATE"
     );
     let stored: Option<String> =
         children::table.select(children::parent_kind).first(&mut connection).expect("stored");

@@ -136,8 +136,8 @@ fn the_policies_judge_a_row_before_a_check_constraint_enforced_by_trigger() {
         replica.refusal(&format!("INSERT INTO stamped VALUES (-1, {ahead})")),
         POLICY_REFUSAL
     );
-    let violation =
-        "new row for relation \"stamped\" violates check constraint \"stamped_started_at_check\"";
+    let violation = "23514: new row for relation \"stamped\" violates check constraint \
+                     \"stamped_started_at_check\"";
     assert_eq!(replica.message(&format!("INSERT INTO stamped VALUES (1, {ahead})")), violation);
     let seed = replica.translated("INSERT INTO stamped VALUES (1, now())");
     replica.connection.batch_execute(&seed).expect("seed");
