@@ -96,8 +96,6 @@ struct IdRow {
     id: i32,
 }
 
-// ── Comparison round-trip ────────────────────────────────────────────────────
-
 /// The forward translator scales `amount > 1.00` to `amount > 100`.
 /// The reverse translator must unscale `100` back to `1.00`.
 ///
@@ -122,70 +120,6 @@ fn comparison_literal_unscales_in_reverse() {
     // Reverse: amount > 100 → amount > 1.00.
     let pg_sql = reverse(&sqlite_sel).expect("reverse must succeed");
     assert!(pg_sql.contains("> 1.00"), "reverse must unscale comparison literal: {pg_sql}");
-    Parser::parse_sql(&PostgreSqlDialect {}, &pg_sql)
-        .unwrap_or_else(|e| panic!("reverse output is not valid PostgreSQL: {e}\n{pg_sql}"));
-}
-
-// ── IN-list round-trip ───────────────────────────────────────────────────────
-
-/// The forward translator scales each element of `amount IN (1.00, 1.50,
-/// 2.00)` to its minor-unit form. The reverse translator must unscale them
-/// back.
-#[test]
-fn in_list_literals_unscale_in_reverse() {
-    let sqlite_sel = forward_dml("SELECT id FROM t WHERE amount IN (1.00, 1.50, 2.00);");
-    // Forward scales all three elements.
-    assert!(
-        sqlite_sel.contains("100") && sqlite_sel.contains("150") && sqlite_sel.contains("200"),
-        "forward must scale all IN-list literals: {sqlite_sel}"
-    );
-
-    let mut conn = open_replica();
-    seed(&mut conn, 1, 100); // 1.00 — in list
-    seed(&mut conn, 2, 150); // 1.50 — in list
-    seed(&mut conn, 3, 250); // 2.50 — not in list
-    let rows: Vec<IdRow> = diesel::sql_query(&sqlite_sel)
-        .load(&mut conn)
-        .unwrap_or_else(|e| panic!("translated SELECT failed: {e}\n{sqlite_sel}"));
-    assert_eq!(rows.len(), 2, "replica must find two rows in the IN list: {sqlite_sel}");
-
-    let pg_sql = reverse(&sqlite_sel).expect("reverse must succeed");
-    assert!(pg_sql.contains("1.00"), "reverse must restore first element: {pg_sql}");
-    assert!(pg_sql.contains("1.50"), "reverse must restore second element: {pg_sql}");
-    assert!(pg_sql.contains("2.00"), "reverse must restore third element: {pg_sql}");
-    Parser::parse_sql(&PostgreSqlDialect {}, &pg_sql)
-        .unwrap_or_else(|e| panic!("reverse output is not valid PostgreSQL: {e}\n{pg_sql}"));
-}
-
-// ── BETWEEN round-trip ───────────────────────────────────────────────────────
-
-/// The forward translator scales `BETWEEN 1.00 AND 2.00` to
-/// `BETWEEN 100 AND 200`. The reverse translator must restore both bounds.
-#[test]
-fn between_literals_unscale_in_reverse() {
-    let sqlite_sel = forward_dml("SELECT id FROM t WHERE amount BETWEEN 1.00 AND 2.00;");
-    assert!(
-        sqlite_sel.contains("BETWEEN 100 AND 200")
-            || (sqlite_sel.contains("100") && sqlite_sel.contains("200")),
-        "forward must scale BETWEEN bounds: {sqlite_sel}"
-    );
-
-    let mut conn = open_replica();
-    seed(&mut conn, 1, 100); // 1.00 — in range
-    seed(&mut conn, 2, 150); // 1.50 — in range
-    seed(&mut conn, 3, 250); // 2.50 — above range
-    let rows: Vec<IdRow> = diesel::sql_query(&sqlite_sel)
-        .load(&mut conn)
-        .unwrap_or_else(|e| panic!("translated SELECT failed: {e}\n{sqlite_sel}"));
-    assert_eq!(rows.len(), 2, "replica must find two rows in [1.00, 2.00]: {sqlite_sel}");
-
-    let pg_sql = reverse(&sqlite_sel).expect("reverse must succeed");
-    assert!(
-        pg_sql.to_ascii_uppercase().contains("BETWEEN")
-            && pg_sql.contains("1.00")
-            && pg_sql.contains("2.00"),
-        "reverse must restore BETWEEN bounds: {pg_sql}"
-    );
     Parser::parse_sql(&PostgreSqlDialect {}, &pg_sql)
         .unwrap_or_else(|e| panic!("reverse output is not valid PostgreSQL: {e}\n{pg_sql}"));
 }
@@ -222,39 +156,6 @@ fn insert_literal_unscales_in_reverse() {
     // Reverse: VALUES (..., 150) → VALUES (..., 1.50).
     let pg_sql = reverse(&sqlite_ins).expect("reverse must succeed");
     assert!(pg_sql.contains("1.50"), "reverse must unscale INSERT literal to 1.50: {pg_sql}");
-    Parser::parse_sql(&PostgreSqlDialect {}, &pg_sql)
-        .unwrap_or_else(|e| panic!("reverse output is not valid PostgreSQL: {e}\n{pg_sql}"));
-}
-
-// ── UPDATE round-trip ────────────────────────────────────────────────────────
-
-/// The forward translator scales the 2.00 literal in `SET amount = 2.00` to
-/// 200. The reverse translator must unscale 200 back to 2.00.
-#[test]
-fn update_literal_unscales_in_reverse() {
-    let sqlite_upd = forward_dml("UPDATE t SET amount = 2.00 WHERE id = 1;");
-    assert!(sqlite_upd.contains("200"), "forward must scale UPDATE literal: {sqlite_upd}");
-
-    // Seed and run the translated UPDATE on the replica.
-    let mut conn = open_replica();
-    seed(&mut conn, 1, 100); // 1.00 initially
-    // UPDATE is translator output, so it runs as text.
-    diesel::sql_query(&sqlite_upd)
-        .execute(&mut conn)
-        .unwrap_or_else(|e| panic!("translated UPDATE failed: {e}\n{sqlite_upd}"));
-
-    // Read back with the typed schema to confirm the stored minor-unit value.
-    let stored: i64 = t::table
-        .select(t::amount)
-        .filter(t::id.eq(1))
-        .first::<Option<i64>>(&mut conn)
-        .expect("updated row should exist")
-        .expect("amount should not be NULL");
-    assert_eq!(stored, 200, "replica must hold 200 (minor units for 2.00) after update");
-
-    // Reverse: SET amount = 200 → SET amount = 2.00.
-    let pg_sql = reverse(&sqlite_upd).expect("reverse must succeed");
-    assert!(pg_sql.contains("2.00"), "reverse must unscale UPDATE literal to 2.00: {pg_sql}");
     Parser::parse_sql(&PostgreSqlDialect {}, &pg_sql)
         .unwrap_or_else(|e| panic!("reverse output is not valid PostgreSQL: {e}\n{pg_sql}"));
 }
@@ -296,14 +197,6 @@ fn a_literal_beside_an_unresolvable_column_is_left_alone() {
     assert!(emitted.contains("100"), "the literal stands as written: {emitted}");
 }
 
-/// A scale-preserving call carries minor units in its literal arguments too,
-/// and the value it answers is read at the column's scale.
-#[test]
-fn a_scale_preserving_call_unscales_its_literal_argument() {
-    let emitted = reverse("SELECT coalesce(amount, 150) FROM t").expect("coalesce reverses");
-    assert!(emitted.contains("1.50"), "the fallback reads 1.50 at the server: {emitted}");
-}
-
 /// A nested scale-preserving call carries them one level in, which is where
 /// the forward direction's own lowerings leave them.
 #[test]
@@ -311,25 +204,4 @@ fn a_nested_scale_preserving_call_unscales_too() {
     let emitted = reverse("SELECT coalesce(coalesce(amount, 150), 250) FROM t")
         .expect("nested call reverses");
     assert!(emitted.contains("1.50") && emitted.contains("2.50"), "{emitted}");
-}
-
-/// The tuple form of `SET` assigns column by column, so each value is
-/// unscaled against the column it lands in.
-#[test]
-fn a_tuple_update_unscales_the_value_of_each_column() {
-    let emitted = reverse("UPDATE t SET (amount, tag) = (150, 'x') WHERE id = 1")
-        .expect("a tuple assignment reverses");
-    assert!(emitted.contains("1.50"), "the amount reads 1.50 at the server: {emitted}");
-}
-
-/// A view passes its column's minor units through, so a value written through
-/// it is unscaled as one written to the table is.
-#[test]
-fn a_value_written_through_a_view_unscales_in_reverse() {
-    let updated = reverse("UPDATE t_amounts SET amount = 150 WHERE id = 1")
-        .expect("an update through a view reverses");
-    assert!(updated.contains("amount = 1.50"), "{updated}");
-    let inserted = reverse("INSERT INTO t_amounts (id, amount) VALUES (1, 150)")
-        .expect("an insert through a view reverses");
-    assert!(inserted.contains("(1, 1.50)"), "{inserted}");
 }

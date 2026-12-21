@@ -47,16 +47,6 @@ fn apply_on_a_default_connection(pg: &str) -> Option<String> {
     None
 }
 
-/// The statements `pg` emits.
-fn emitted(pg: &str) -> Vec<String> {
-    Pg2Sqlite::default()
-        .sql(pg)
-        .expect("fixture parses")
-        .translate_to_sql(&Pg2SqliteOptions::default())
-        .expect("fixture translates")
-        .into_vec()
-}
-
 /// The warnings `pg` emits.
 fn warnings(pg: &str) -> Vec<TranslationWarning> {
     Pg2Sqlite::default()
@@ -81,67 +71,35 @@ fn a_declared_foreign_key_is_enforced_on_a_default_connection() {
 }
 
 #[test]
-fn an_orphan_insert_is_refused_on_a_default_connection() {
-    let failure = apply_on_a_default_connection(
-        "CREATE TABLE p (id int primary key);
-         CREATE TABLE c (id int primary key, pid int REFERENCES p(id));
-         INSERT INTO c VALUES (10, 99);",
-    )
-    .expect("the insert must fail as it does on the server");
-    assert!(failure.to_uppercase().contains("FOREIGN KEY"), "{failure}");
-}
-
-#[test]
-fn the_pragma_is_emitted_only_where_a_foreign_key_is_declared() {
-    let with_key = emitted(PARENT_AND_CHILD);
-    assert!(
-        with_key[0].to_lowercase().contains("pragma foreign_keys"),
-        "the pragma leads the script: {with_key:?}"
-    );
-    let without_key = emitted("CREATE TABLE p (id int primary key);");
-    assert!(
-        !without_key.iter().any(|s| s.to_lowercase().contains("foreign_keys")),
-        "a schema with no foreign key needs no pragma: {without_key:?}"
-    );
-}
-
-#[test]
-fn a_foreign_key_added_by_alter_table_is_covered_too() {
-    // The pragma follows the emitted statements, not the input's shape, so a
-    // key that arrives through any path is covered.
-    let statements = emitted(
-        "CREATE TABLE p (id int primary key);
-         CREATE TABLE c (id int primary key, pid int);
-         CREATE TABLE d (id int primary key, pid int REFERENCES p(id));",
-    );
-    assert!(statements[0].to_lowercase().contains("pragma foreign_keys"), "{statements:?}");
-}
-
-#[test]
-fn the_connection_requirement_is_reported() {
-    // A script can set the pragma on the connection it runs on and on no
-    // other, so the caller has to be told.
-    let reported = warnings(PARENT_AND_CHILD);
-    let named: Vec<String> = reported
-        .iter()
-        .filter_map(|warning| {
-            match warning {
-                TranslationWarning::LossyDowngrade { construct, reason, .. }
-                    if construct == "FOREIGN KEY" =>
-                {
-                    Some(reason.clone())
-                }
-                _ => None,
-            }
-        })
-        .collect();
-    assert_eq!(named.len(), 1, "{reported:?}");
-    assert!(named[0].contains("foreign_keys"), "{}", named[0]);
-    assert!(named[0].contains("connection"), "{}", named[0]);
-}
-
-#[test]
-fn a_schema_with_no_foreign_key_reports_nothing_about_the_pragma() {
-    let reported = warnings("CREATE TABLE p (id int primary key, v text);");
-    assert!(!reported.iter().any(|w| format!("{w:?}").contains("foreign_keys")), "{reported:?}");
+fn foreign_key_warnings_identify_the_connection_requirement() {
+    for (name, input, expected_requirement) in &[
+        ("foreign key", PARENT_AND_CHILD, true),
+        ("no foreign key", "CREATE TABLE p (id int primary key, v text);", false),
+    ] {
+        let reported = std::panic::catch_unwind(|| warnings(input))
+            .unwrap_or_else(|failure| panic!("{name} {failure:?}"));
+        if *expected_requirement {
+            let named: Vec<String> = reported
+                .iter()
+                .filter_map(|warning| {
+                    match warning {
+                        TranslationWarning::LossyDowngrade { construct, reason, .. }
+                            if construct == "FOREIGN KEY" =>
+                        {
+                            Some(reason.clone())
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert_eq!(named.len(), 1, "{name} {reported:?}");
+            assert!(named[0].contains("foreign_keys"), "{name} {}", named[0]);
+            assert!(named[0].contains("connection"), "{name} {}", named[0]);
+        } else {
+            assert!(
+                !reported.iter().any(|warning| format!("{warning:?}").contains("foreign_keys")),
+                "{name} {reported:?}"
+            );
+        }
+    }
 }

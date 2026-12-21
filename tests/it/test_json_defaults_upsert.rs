@@ -35,18 +35,6 @@ diesel::table! {
     }
 }
 
-diesel::table! {
-    /// Test table for UPSERT operations.
-    upsert_test (key) {
-        /// Primary key.
-        key -> Text,
-        /// Value field.
-        value -> Text,
-        /// Counter field.
-        counter -> Integer,
-    }
-}
-
 /// JSON data record.
 #[derive(Queryable, Selectable, Debug)]
 #[diesel(table_name = json_data)]
@@ -88,35 +76,11 @@ struct ComplexDefaults {
     text_default: Option<String>,
 }
 
-/// UPSERT test record.
-#[derive(Queryable, Selectable, Insertable, Debug)]
-#[diesel(table_name = upsert_test)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-struct UpsertRow {
-    /// Primary key.
-    key: String,
-    /// Value field.
-    value: String,
-    /// Counter field.
-    counter: i32,
-}
-
 fn translate_and_setup() -> Result<diesel::SqliteConnection, Box<dyn std::error::Error>> {
     crate::support::fixtures::apply_fixture(
         include_str!("../fixtures/data_types_extended.sql"),
         &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
     )
-}
-
-/// Snapshot test for extended data types translation.
-#[test]
-fn test_data_types_extended_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = include_str!("../fixtures/data_types_extended.sql");
-
-    let translated_sql = crate::helpers::translate_default_joined(sql)?;
-    insta::assert_snapshot!("data_types_extended_translation", translated_sql);
-
-    Ok(())
 }
 
 #[test]

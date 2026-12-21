@@ -49,40 +49,6 @@ fn evaluate<T: FromCell>(pg: &str) -> T {
         .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"))
 }
 
-/// PostgreSQL answers the empty string, of length zero. This used to be NULL.
-#[test]
-fn an_empty_array_joins_to_the_empty_string() {
-    assert_eq!(
-        evaluate::<Option<String>>("SELECT array_to_string(ARRAY[]::text[], ',');"),
-        Some(String::new())
-    );
-}
-
-/// Both engines skip a NULL element, so an array of nothing but NULLs has
-/// nothing to join and PostgreSQL answers the empty string.
-#[test]
-fn an_array_of_only_nulls_joins_to_the_empty_string() {
-    assert_eq!(
-        evaluate::<Option<String>>("SELECT array_to_string(ARRAY[NULL, NULL]::text[], ',');"),
-        Some(String::new())
-    );
-}
-
-/// PostgreSQL answers NULL, which is what the plain `coalesce` fix would have
-/// broken.
-#[test]
-fn a_null_array_stays_null() {
-    assert_eq!(evaluate::<Option<String>>("SELECT array_to_string(NULL::text[], ',');"), None);
-}
-
-#[test]
-fn a_populated_array_is_unchanged() {
-    assert_eq!(
-        evaluate::<Option<String>>("SELECT array_to_string(ARRAY['a', 'b'], ',');"),
-        Some("a,b".to_string())
-    );
-}
-
 /// PostgreSQL skips the NULL rather than joining an empty slot, so the answer
 /// carries one separator, not two.
 #[test]

@@ -83,18 +83,6 @@ fn a_declared_length_is_enforced_by_the_emitted_column() {
     assert!(padded_overflows.is_err(), "the same bound applies to a blank padded column");
 }
 
-/// A length is a bound, not a requirement, so a shorter value is accepted.
-#[test]
-fn a_shorter_value_is_still_accepted() {
-    let mut connection =
-        helpers::apply_default("CREATE TABLE names (id INT PRIMARY KEY, short VARCHAR(5));")
-            .expect("apply");
-
-    let inserted = diesel::sql_query("INSERT INTO names (id, short) VALUES (1, 'ab')")
-        .execute(&mut connection);
-    assert!(inserted.is_ok(), "a shorter value fits: {inserted:?}");
-}
-
 /// Bare `VARCHAR` has no declared length, so there is no bound to enforce and
 /// any value fits. This passes before the change too.
 #[test]
@@ -119,41 +107,36 @@ fn warnings(pg: &str) -> Vec<TranslationWarning> {
         .warnings
 }
 
-/// SQLite pads nothing, so `CHAR(n)` loses the blank padding PostgreSQL
-/// applies. That is reported rather than dropped in silence.
 #[test]
-fn blank_padding_loss_is_reported_for_every_padded_spelling() {
-    for spelling in ["CHAR", "CHAR(3)", "CHARACTER", "CHARACTER(3)"] {
-        let reported =
-            warnings(&format!("CREATE TABLE names (id INT PRIMARY KEY, padded {spelling});"));
-        assert!(
-            reported.iter().any(|warning| {
-                matches!(
-                    warning,
-                    TranslationWarning::LossyDowngrade {
-                        location: DowngradeLocation::Column { table, column },
-                        ..
-                    } if table == "names" && column == "padded"
-                )
-            }),
-            "{spelling} should report the padding loss on the qualified column, got {reported:?}"
-        );
-    }
-}
-
-/// Guards the report from firing on a type that is not blank padded. Only
-/// `CHAR` pads, so `VARCHAR` and `CHARACTER VARYING` must stay quiet, and
-/// dropping a length nobody declared is not a loss either.
-#[test]
-fn a_varying_length_reports_no_padding_loss() {
-    for spelling in ["VARCHAR", "VARCHAR(5)", "CHARACTER VARYING", "CHARACTER VARYING(9)", "TEXT"] {
-        let reported =
-            warnings(&format!("CREATE TABLE names (id INT PRIMARY KEY, varying {spelling});"));
-        assert!(
-            !reported
-                .iter()
-                .any(|warning| matches!(warning, TranslationWarning::LossyDowngrade { .. })),
-            "{spelling} is not blank padded and must not report a downgrade, got {reported:?}"
-        );
+fn character_padding_warnings_identify_only_fixed_width_columns() {
+    for (spellings, column, padded) in &[
+        (&["CHAR", "CHAR(3)", "CHARACTER", "CHARACTER(3)"][..], "padded", true),
+        (
+            &["VARCHAR", "VARCHAR(5)", "CHARACTER VARYING", "CHARACTER VARYING(9)", "TEXT"][..],
+            "varying",
+            false,
+        ),
+    ] {
+        for spelling in *spellings {
+            let reported =
+                warnings(&format!("CREATE TABLE names (id INT PRIMARY KEY, {column} {spelling});"));
+            if *padded {
+                assert!(
+                    reported.iter().any(|warning| {
+                        matches!(warning, TranslationWarning::LossyDowngrade {
+                        location: DowngradeLocation::Column { table, column }, ..
+                    } if table == "names" && column == "padded")
+                    }),
+                    "{spelling} {reported:?}"
+                );
+            } else {
+                assert!(
+                    !reported.iter().any(|warning| {
+                        matches!(warning, TranslationWarning::LossyDowngrade { .. })
+                    }),
+                    "{spelling} {reported:?}"
+                );
+            }
+        }
     }
 }

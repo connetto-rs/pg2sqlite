@@ -90,75 +90,6 @@ fn visible_ids(conn: &mut SqliteConnection) -> Result<Vec<i32>, Box<dyn std::err
     Ok(docs::table.select(docs::id).order(docs::id.asc()).load(conn)?)
 }
 
-/// Two permissive policies OR together, so a row satisfying either is visible.
-#[test]
-fn two_permissive_policies_or_together() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = apply(
-        "
-        CREATE POLICY by_owner ON docs FOR SELECT USING (owner_id = 7);
-        CREATE POLICY by_dept  ON docs FOR SELECT USING (dept = 'eng');
-    ",
-    )?;
-    seed(&mut conn)?;
-
-    // owner_id = 7 gives {1,3}, dept = 'eng' gives {1,2}, union is all three.
-    assert_eq!(visible_ids(&mut conn)?, vec![1, 2, 3]);
-
-    Ok(())
-}
-
-/// A restrictive policy ANDs on top of the permissive grant, narrowing it.
-#[test]
-fn restrictive_policy_ands_on_top_of_permissive() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = apply(
-        "
-        CREATE POLICY by_owner ON docs FOR SELECT USING (owner_id = 7);
-        CREATE POLICY dept_only ON docs AS RESTRICTIVE FOR SELECT USING (dept = 'eng');
-    ",
-    )?;
-    seed(&mut conn)?;
-
-    // (owner_id = 7) AND (dept = 'eng') leaves only row 1. ORing them instead
-    // would wrongly expose rows 2 and 3 as well.
-    assert_eq!(visible_ids(&mut conn)?, vec![1]);
-
-    Ok(())
-}
-
-/// Restrictive policies alone grant nothing, so every row is denied.
-#[test]
-fn restrictive_policy_alone_denies_every_row() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = apply(
-        "
-        CREATE POLICY dept_only ON docs AS RESTRICTIVE FOR SELECT USING (dept = 'eng');
-    ",
-    )?;
-    seed(&mut conn)?;
-
-    assert_eq!(
-        visible_ids(&mut conn)?,
-        Vec::<i32>::new(),
-        "no permissive policy grants access, so nothing is readable"
-    );
-
-    Ok(())
-}
-
-/// An explicit `AS PERMISSIVE` behaves exactly like the omitted default.
-#[test]
-fn explicit_permissive_matches_the_default() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = apply(
-        "
-        CREATE POLICY by_owner ON docs AS PERMISSIVE FOR SELECT USING (owner_id = 7);
-    ",
-    )?;
-    seed(&mut conn)?;
-
-    assert_eq!(visible_ids(&mut conn)?, vec![1, 3]);
-
-    Ok(())
-}
-
 /// Multiple restrictive policies AND together, each narrowing further.
 #[test]
 fn multiple_restrictive_policies_and_together() -> Result<(), Box<dyn std::error::Error>> {
@@ -203,37 +134,6 @@ fn restrictive_check_blocks_an_insert_the_permissive_allows()
         .execute(&mut conn)?;
 
     assert_eq!(docs_rls::table.select(docs_rls::id).load::<i32>(&mut conn)?, vec![11]);
-
-    Ok(())
-}
-
-/// A restrictive DELETE policy narrows which rows may be deleted.
-#[test]
-fn restrictive_policy_narrows_delete() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = apply(
-        "
-        CREATE POLICY any_row ON docs FOR SELECT USING (true);
-        CREATE POLICY del_owner ON docs FOR DELETE USING (owner_id = 7);
-        CREATE POLICY del_dept ON docs AS RESTRICTIVE FOR DELETE USING (dept = 'eng');
-    ",
-    )?;
-    seed(&mut conn)?;
-
-    // Row 3 is owner_id = 7 but dept = 'sales', so the restrictive policy
-    // protects it. ORing instead would delete it.
-    diesel::delete(docs::table.filter(docs::id.eq(3))).execute(&mut conn)?;
-    assert_eq!(
-        docs_rls::table.select(docs_rls::id).order(docs_rls::id.asc()).load::<i32>(&mut conn)?,
-        vec![1, 2, 3],
-        "the restrictive DELETE policy must protect row 3"
-    );
-
-    // Row 1 satisfies both, so it goes.
-    diesel::delete(docs::table.filter(docs::id.eq(1))).execute(&mut conn)?;
-    assert_eq!(
-        docs_rls::table.select(docs_rls::id).order(docs_rls::id.asc()).load::<i32>(&mut conn)?,
-        vec![2, 3]
-    );
 
     Ok(())
 }

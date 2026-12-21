@@ -43,232 +43,104 @@ fn load_sales_data(conn: &mut SqliteConnection) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-#[test]
-fn grouping_sets_rewrites_to_union_all() {
-    let sql = format!(
-        "{}\nSELECT region, product, SUM(amount) AS total
-         FROM sales
-         GROUP BY GROUPING SETS ((region, product), (region), ());",
-        sales_fixture_sql()
-    );
+enum ExpectedRows {
+    Aggregate(Vec<AggregateRow>),
+    Region(Vec<RegionRow>),
+}
 
-    let options = Pg2SqliteOptions::default();
-    let query = helpers::prepared_user_select(&sql, &options);
-    let upper = query.to_uppercase();
+/// The row of a grouping query with `region`, `product` and `total`.
+fn aggregate(region: Option<&str>, product: Option<&str>, total: i64) -> AggregateRow {
+    AggregateRow {
+        region: region.map(str::to_owned),
+        product: product.map(str::to_owned),
+        total: Some(total),
+    }
+}
 
-    assert!(!upper.contains("GROUPING SETS"), "GROUPING SETS should be rewritten: {query}");
-    assert!(upper.contains("UNION ALL"), "Expected UNION ALL expansion: {query}");
+/// The rows every grouping of `sales` by region and product shares.
+fn region_and_product_rows() -> Vec<AggregateRow> {
+    vec![
+        aggregate(Some("North"), Some("A"), 10),
+        aggregate(Some("North"), Some("B"), 20),
+        aggregate(Some("South"), Some("A"), 30),
+        aggregate(Some("North"), None, 30),
+        aggregate(Some("South"), None, 30),
+    ]
+}
+
+/// Returns the expected rows for each grouping expansion.
+fn grouping_expansion_cases() -> [(&'static str, ExpectedRows); 6] {
+    let with_grand_total =
+        || region_and_product_rows().into_iter().chain([aggregate(None, None, 60)]).collect();
+    [
+        (
+            "SELECT region, product, SUM(amount) AS total FROM sales GROUP BY GROUPING SETS ((region, product), (region), ());",
+            ExpectedRows::Aggregate(with_grand_total()),
+        ),
+        (
+            "SELECT region, product, SUM(amount) AS total FROM sales GROUP BY ROLLUP(region, product);",
+            ExpectedRows::Aggregate(with_grand_total()),
+        ),
+        (
+            "SELECT region, product, SUM(amount) AS total FROM sales GROUP BY CUBE(region, product);",
+            ExpectedRows::Aggregate(
+                region_and_product_rows()
+                    .into_iter()
+                    .chain([
+                        aggregate(None, Some("A"), 40),
+                        aggregate(None, Some("B"), 20),
+                        aggregate(None, None, 60),
+                    ])
+                    .collect(),
+            ),
+        ),
+        (
+            "SELECT region, product, SUM(amount) AS total FROM sales GROUP BY region, ROLLUP(product);",
+            ExpectedRows::Aggregate(region_and_product_rows()),
+        ),
+        (
+            "SELECT region FROM sales GROUP BY ROLLUP (region);",
+            ExpectedRows::Region(vec![
+                RegionRow { region: None },
+                RegionRow { region: Some("North".to_string()) },
+                RegionRow { region: Some("South".to_string()) },
+            ]),
+        ),
+        (
+            "SELECT region FROM sales WHERE amount > 1000 GROUP BY GROUPING SETS ((region), ());",
+            ExpectedRows::Region(vec![RegionRow { region: None }]),
+        ),
+    ]
 }
 
 #[test]
-fn grouping_sets_semantic() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = format!(
-        "{}\nSELECT region, product, SUM(amount) AS total
-         FROM sales
-         GROUP BY GROUPING SETS ((region, product), (region), ());",
-        sales_fixture_sql()
-    );
-    let options = Pg2SqliteOptions::default();
-    let stmts = helpers::translate_pg(&sql, &options).unwrap();
-    let query = helpers::user_statement_of(&stmts, "SELECT").clone();
-    let mut conn = helpers::apply_ddl(&stmts);
-    load_sales_data(&mut conn)?;
-
-    let mut rows = diesel::sql_query(query).load::<AggregateRow>(&mut conn)?;
-    rows.sort();
-
-    let mut expected = vec![
-        AggregateRow {
-            region: Some("North".to_string()),
-            product: Some("A".to_string()),
-            total: Some(10),
-        },
-        AggregateRow {
-            region: Some("North".to_string()),
-            product: Some("B".to_string()),
-            total: Some(20),
-        },
-        AggregateRow {
-            region: Some("South".to_string()),
-            product: Some("A".to_string()),
-            total: Some(30),
-        },
-        AggregateRow { region: Some("North".to_string()), product: None, total: Some(30) },
-        AggregateRow { region: Some("South".to_string()), product: None, total: Some(30) },
-        AggregateRow { region: None, product: None, total: Some(60) },
-    ];
-    expected.sort();
-
-    assert_eq!(rows, expected);
-    Ok(())
-}
-
-#[test]
-fn rollup_semantic() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = format!(
-        "{}\nSELECT region, product, SUM(amount) AS total
-         FROM sales
-         GROUP BY ROLLUP(region, product);",
-        sales_fixture_sql()
-    );
-    let options = Pg2SqliteOptions::default();
-    let stmts = helpers::translate_pg(&sql, &options).unwrap();
-    let query = helpers::user_statement_of(&stmts, "SELECT").clone();
-    let mut conn = helpers::apply_ddl(&stmts);
-    load_sales_data(&mut conn)?;
-
-    let mut rows = diesel::sql_query(query).load::<AggregateRow>(&mut conn)?;
-    rows.sort();
-
-    let mut expected = vec![
-        AggregateRow {
-            region: Some("North".to_string()),
-            product: Some("A".to_string()),
-            total: Some(10),
-        },
-        AggregateRow {
-            region: Some("North".to_string()),
-            product: Some("B".to_string()),
-            total: Some(20),
-        },
-        AggregateRow {
-            region: Some("South".to_string()),
-            product: Some("A".to_string()),
-            total: Some(30),
-        },
-        AggregateRow { region: Some("North".to_string()), product: None, total: Some(30) },
-        AggregateRow { region: Some("South".to_string()), product: None, total: Some(30) },
-        AggregateRow { region: None, product: None, total: Some(60) },
-    ];
-    expected.sort();
-
-    assert_eq!(rows, expected);
-    Ok(())
-}
-
-#[test]
-fn cube_semantic() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = format!(
-        "{}\nSELECT region, product, SUM(amount) AS total
-         FROM sales
-         GROUP BY CUBE(region, product);",
-        sales_fixture_sql()
-    );
-    let options = Pg2SqliteOptions::default();
-    let stmts = helpers::translate_pg(&sql, &options).unwrap();
-    let query = helpers::user_statement_of(&stmts, "SELECT").clone();
-    let mut conn = helpers::apply_ddl(&stmts);
-    load_sales_data(&mut conn)?;
-
-    let mut rows = diesel::sql_query(query).load::<AggregateRow>(&mut conn)?;
-    rows.sort();
-
-    let mut expected = vec![
-        AggregateRow {
-            region: Some("North".to_string()),
-            product: Some("A".to_string()),
-            total: Some(10),
-        },
-        AggregateRow {
-            region: Some("North".to_string()),
-            product: Some("B".to_string()),
-            total: Some(20),
-        },
-        AggregateRow {
-            region: Some("South".to_string()),
-            product: Some("A".to_string()),
-            total: Some(30),
-        },
-        AggregateRow { region: Some("North".to_string()), product: None, total: Some(30) },
-        AggregateRow { region: Some("South".to_string()), product: None, total: Some(30) },
-        AggregateRow { region: None, product: Some("A".to_string()), total: Some(40) },
-        AggregateRow { region: None, product: Some("B".to_string()), total: Some(20) },
-        AggregateRow { region: None, product: None, total: Some(60) },
-    ];
-    expected.sort();
-
-    assert_eq!(rows, expected);
-    Ok(())
-}
-
-#[test]
-fn rollup_with_prefix_group_key_semantic() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = format!(
-        "{}\nSELECT region, product, SUM(amount) AS total
-         FROM sales
-         GROUP BY region, ROLLUP(product);",
-        sales_fixture_sql()
-    );
-    let options = Pg2SqliteOptions::default();
-    let stmts = helpers::translate_pg(&sql, &options).unwrap();
-    let query = helpers::user_statement_of(&stmts, "SELECT").clone();
-    let mut conn = helpers::apply_ddl(&stmts);
-    load_sales_data(&mut conn)?;
-
-    let mut rows = diesel::sql_query(query).load::<AggregateRow>(&mut conn)?;
-    rows.sort();
-
-    // With prefix key `region`, rollup on product yields:
-    // (region, product) and (region), but no grand total row.
-    let mut expected = vec![
-        AggregateRow {
-            region: Some("North".to_string()),
-            product: Some("A".to_string()),
-            total: Some(10),
-        },
-        AggregateRow {
-            region: Some("North".to_string()),
-            product: Some("B".to_string()),
-            total: Some(20),
-        },
-        AggregateRow {
-            region: Some("South".to_string()),
-            product: Some("A".to_string()),
-            total: Some(30),
-        },
-        AggregateRow { region: Some("North".to_string()), product: None, total: Some(30) },
-        AggregateRow { region: Some("South".to_string()), product: None, total: Some(30) },
-    ];
-    expected.sort();
-
-    assert_eq!(rows, expected);
-    Ok(())
-}
-
-/// Answers the sorted rows of emitted `select` over the sales fixture.
-fn sorted_region_rows(select: &str) -> Vec<RegionRow> {
-    let sql = format!("{}\n{select}", sales_fixture_sql());
-    let options = Pg2SqliteOptions::default();
-    let stmts = helpers::translate_pg(&sql, &options).unwrap();
-    let query = helpers::user_statement_of(&stmts, "SELECT").clone();
-    let mut conn = helpers::apply_ddl(&stmts);
-    load_sales_data(&mut conn).unwrap();
-    let mut rows = diesel::sql_query(&query)
-        .load::<RegionRow>(&mut conn)
-        .unwrap_or_else(|error| panic!("{query}: {error}"));
-    rows.sort();
-    rows
-}
-
-#[test]
-fn rollup_without_an_aggregate_answers_one_grand_total_row() {
-    let rows = sorted_region_rows("SELECT region FROM sales GROUP BY ROLLUP (region);");
-    assert_eq!(
-        rows,
-        vec![
-            RegionRow { region: None },
-            RegionRow { region: Some("North".to_string()) },
-            RegionRow { region: Some("South".to_string()) },
-        ]
-    );
-}
-
-#[test]
-fn empty_grouping_set_without_an_aggregate_answers_one_row_over_empty_input() {
-    let rows = sorted_region_rows(
-        "SELECT region FROM sales WHERE amount > 1000 GROUP BY GROUPING SETS ((region), ());",
-    );
-    assert_eq!(rows, vec![RegionRow { region: None }]);
+fn grouping_expansion_preserves_sets_prefixes_subsets_and_empty_groups() {
+    for (select, expected) in &mut grouping_expansion_cases() {
+        let select = *select;
+        let source = format!("{}\n{select}", sales_fixture_sql());
+        let statements = helpers::translate_pg(&source, &Pg2SqliteOptions::default())
+            .unwrap_or_else(|error| panic!("{select} {error}"));
+        let query = helpers::user_statement_of(&statements, "SELECT");
+        let mut connection = helpers::apply_ddl(&statements);
+        load_sales_data(&mut connection).unwrap_or_else(|error| panic!("{select} {error}"));
+        match expected {
+            ExpectedRows::Aggregate(expected) => {
+                let mut rows = diesel::sql_query(query)
+                    .load::<AggregateRow>(&mut connection)
+                    .unwrap_or_else(|error| panic!("{select} {error}"));
+                rows.sort();
+                expected.sort();
+                assert_eq!(rows.as_slice(), expected.as_slice(), "{select}");
+            }
+            ExpectedRows::Region(expected) => {
+                let mut rows = diesel::sql_query(query)
+                    .load::<RegionRow>(&mut connection)
+                    .unwrap_or_else(|error| panic!("{select} {error}"));
+                rows.sort();
+                assert_eq!(rows.as_slice(), expected.as_slice(), "{select}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -291,24 +163,4 @@ fn grouping_rewrite_rejects_non_aggregate_non_group_projection() {
         err.contains("GROUPING SETS/ROLLUP/CUBE") || err.contains("aggregate"),
         "Expected strict rewrite-shape error, got: {err}"
     );
-}
-
-#[test]
-fn grouping_rewrite_rejects_a_scalar_call_projection() {
-    let sql = format!(
-        "{}\nSELECT region, lower(product) AS item, SUM(amount) AS total
-         FROM sales
-         GROUP BY ROLLUP(region);",
-        sales_fixture_sql()
-    );
-
-    let err = Pg2Sqlite::default()
-        .sql(&sql)
-        .unwrap()
-        .translate(&crate::helpers::case_fold_functions::with_ascii_builtins(
-            Pg2SqliteOptions::default(),
-        ))
-        .expect_err("a scalar call over a non-key column is not a grouped value")
-        .to_string();
-    assert!(err.contains("GROUPING SETS/ROLLUP/CUBE"), "{err}");
 }

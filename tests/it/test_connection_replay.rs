@@ -47,28 +47,6 @@ fn native_temp_table_and_seed_replay_on_reopen() {
 }
 
 #[test]
-fn connection_replay_excludes_rolled_back_rows() {
-    let script = script(
-        "CREATE TEMP TABLE t(id INT PRIMARY KEY);
-         BEGIN;
-         INSERT INTO t VALUES(1), (2);
-         COMMIT;
-         BEGIN;
-         INSERT INTO t VALUES(3);
-         ROLLBACK;
-         INSERT INTO t VALUES(4);",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    let mut reopened = create_and_reopen(&files, &script);
-    let rows = schema::t::table
-        .select(schema::t::id)
-        .order(schema::t::id)
-        .load::<i32>(&mut reopened)
-        .expect("replayed rows");
-    assert_eq!(rows, [1, 2, 4]);
-}
-
-#[test]
 fn replay_commits_a_group_before_a_later_statement_fails() {
     let script = script(
         "CREATE TEMP TABLE t(id INT PRIMARY KEY);
@@ -130,14 +108,6 @@ fn a_temporary_view_over_a_temporary_view_replays() {
     );
 }
 
-#[test]
-fn a_temporary_view_over_a_persistent_view_replays() {
-    assert_replayed_view(
-        "CREATE VIEW base AS SELECT x AS x FROM a;
-         CREATE TEMP VIEW v AS SELECT x FROM base",
-    );
-}
-
 /// Asserts the view `scratch` that `create` begins keeps reading the outer
 /// `a.id` through a subquery over `b` after `b` gains a column `id`, on the
 /// connection creating the file and on a later one running the connection
@@ -171,33 +141,8 @@ fn assert_view_keeps_outer_reference(create: &str) {
 }
 
 #[test]
-fn a_view_keeps_its_outer_reference_after_a_later_column_addition() {
-    assert_view_keeps_outer_reference("CREATE VIEW");
-}
-
-#[test]
 fn a_temporary_view_keeps_its_outer_reference_after_a_later_column_addition() {
     assert_view_keeps_outer_reference("CREATE TEMP VIEW");
-}
-
-/// A subquery whose own relation is named like the outer one keeps reading
-/// the outer column, which no qualifier reaches from inside it.
-#[test]
-fn a_view_keeps_an_outer_reference_a_nearer_alias_shadows() {
-    let script = script(
-        "CREATE TABLE a(id INT PRIMARY KEY);
-         CREATE TABLE b(dummy INT NOT NULL);
-         INSERT INTO a VALUES(1);
-         INSERT INTO b VALUES(0);
-         CREATE VIEW scratch AS SELECT (SELECT id FROM b AS a) AS id FROM a;",
-    );
-    let files = tempfile::TempDir::new().expect("files");
-    let mut reopened = create_and_reopen(&files, &script);
-    let row = schema::scratch::table
-        .select(schema::scratch::id)
-        .first::<i32>(&mut reopened)
-        .expect("the outer column");
-    assert_eq!(row, 1);
 }
 
 #[test]

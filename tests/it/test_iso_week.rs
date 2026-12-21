@@ -40,31 +40,14 @@ fn expected(values: [&str; 5]) -> Vec<Option<String>> {
 }
 
 #[test]
-fn date_part_week_is_the_iso_week() {
-    assert_eq!(evaluate("date_part('week', d)"), expected(["52", "53", "1", "53", "11"]));
-}
-
-/// The same field through the other syntax. These were separate code paths, one
-/// emitting the Sunday based number and the other refusing outright.
-#[test]
-fn extract_week_agrees_with_date_part() {
-    assert_eq!(evaluate("EXTRACT(WEEK FROM d)"), evaluate("date_part('week', d)"));
-}
-
-/// An ISO week number means nothing without its ISO year: 2023-01-01 is week 52
-/// of 2022, not of 2023.
-#[test]
-fn extract_isoyear_is_the_iso_year() {
-    assert_eq!(
-        evaluate("EXTRACT(ISOYEAR FROM d)"),
-        expected(["2022", "2020", "2025", "2020", "2024"])
-    );
-}
-
-/// ISODOW counts Monday as 1 through Sunday as 7, where DOW counts Sunday as 0.
-/// 2023-01-01 is a Sunday, so the two disagree on it.
-#[test]
-fn extract_isodow_counts_from_monday() {
-    assert_eq!(evaluate("EXTRACT(ISODOW FROM d)"), expected(["7", "5", "1", "4", "5"]));
-    assert_eq!(evaluate("EXTRACT(DOW FROM d)"), expected(["0", "5", "1", "4", "5"]));
+fn iso_date_fields_preserve_week_year_boundaries_and_weekday_numbering() {
+    let cases = [
+        ("date_part('week', d)", ["52", "53", "1", "53", "11"]),
+        ("EXTRACT(ISOYEAR FROM d)", ["2022", "2020", "2025", "2020", "2024"]),
+        ("EXTRACT(ISODOW FROM d)", ["7", "5", "1", "4", "5"]),
+        ("EXTRACT(DOW FROM d)", ["0", "5", "1", "4", "5"]),
+    ];
+    for (expression, values) in &cases {
+        assert_eq!(evaluate(expression), expected(*values), "{expression}");
+    }
 }

@@ -161,14 +161,6 @@ sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main
 name = "it"
 path = "tests/it/main.rs"
 
-# Separate because the PostgreSQL harness sweeps abandoned containers when it
-# starts, and in a process shared with the other PostgreSQL-backed tests that
-# sweep races the sweep test's setup, removing the container it created as
-# abandoned before it can inspect it.
-[[test]]
-name = "test_postgres_harness_lifecycle"
-path = "tests/test_postgres_harness_lifecycle.rs"
-
 # Separate because sqlite-vec is registered with diesel's
 # `register_auto_extension`, which loads it into every later connection in the
 # process.

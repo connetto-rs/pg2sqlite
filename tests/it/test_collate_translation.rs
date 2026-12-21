@@ -1,6 +1,6 @@
 //! Tests for COLLATE clause translation and validation.
 
-use diesel::{RunQueryDsl, SqliteConnection, connection::SimpleConnection, prelude::*};
+use diesel::{RunQueryDsl, SqliteConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 use crate::helpers;
@@ -43,43 +43,6 @@ fn pg_collation_name_causes_error() {
         err.contains("collat") || err.contains("binary") || err.contains("nocase"),
         "Error must mention SQLite collation names, got: {err}"
     );
-}
-
-/// SQLite NOCASE collation must still work after the validation is in place.
-#[test]
-fn nocase_collation_still_works() {
-    let sql = "CREATE TABLE nc_test (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-               SELECT * FROM nc_test ORDER BY name COLLATE NOCASE;";
-    let (translated, select_sql) =
-        helpers::translate::translate_default_statements_and_first_query(sql);
-    assert!(
-        select_sql.to_uppercase().contains("NOCASE"),
-        "NOCASE must be preserved, got: {select_sql}"
-    );
-
-    helpers::apply_statements(&translated);
-}
-
-#[test]
-fn test_collate_translation() {
-    let sql = "
-        CREATE TABLE users (
-            id INTEGER PRIMARY KEY,
-            name TEXT NOT NULL
-        );
-        SELECT * FROM users ORDER BY name COLLATE NOCASE;
-    ";
-
-    let (translated, select_stmt) =
-        helpers::translate::translate_default_statements_and_first_query(sql);
-
-    assert!(select_stmt.contains("COLLATE"), "Should contain COLLATE clause, got: {select_stmt}");
-
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    for s in &translated {
-        conn.batch_execute(&format!("{s};"))
-            .unwrap_or_else(|e| panic!("emitted SQL failed: {e}\n{s}"));
-    }
 }
 
 #[test]

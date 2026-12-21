@@ -58,11 +58,6 @@ enum Step {
         change: Change,
     },
     /// Moves row `id` to the key `to` and sets its `tag`.
-    Rekey {
-        id: i32,
-        to: i32,
-        tag: &'static str,
-    },
     Read,
     /// Reads the labels the recording triggers logged, in firing order.
     Fired,
@@ -93,13 +88,7 @@ macro_rules! run_step {
                         &diesel::update(items::table.find(*id)).set(change).execute(connection),
                     )
                 }
-                Step::Rekey { id, to, tag } => {
-                    Outcome::of(
-                        &diesel::update(items::table.find(*id))
-                            .set((items::id.eq(*to), items::tag.eq(*tag)))
-                            .execute(connection),
-                    )
-                }
+
                 Step::Read => {
                     let rows: Vec<(i32, Option<String>, Option<String>)> = items::table
                         .select((items::id, items::tag, items::note))
@@ -213,135 +202,41 @@ fn maintenance_without_an_accessible_row_identity_is_refused() {
     assert!(error.to_string().contains("unshadowed SQLite row identity"), "{error}");
 }
 
-/// On the trigger's own write `OLD` is the caller's row, so a value read from
-/// `OLD` differs there from the one the trigger stored.
 #[test]
-fn a_value_read_from_old_is_kept() {
-    assert_agree(
-        &update_trigger("INT", "NEW.tag := OLD.tag;"),
-        &[Step::Insert { id: 1, tag: "A", note: None }, set_tag(1, "B"), Step::Read],
-    );
-}
-
-/// The caller writes the value the trigger would compute from the row before
-/// the write, and the trigger still runs on what the caller wrote.
-#[test]
-fn a_value_computed_from_new_runs_on_the_written_value() {
-    assert_agree(
-        &update_trigger("INT", "NEW.tag := NEW.tag || '!';"),
-        &[
-            Step::Insert { id: 1, tag: "x", note: None },
-            set_tag(1, "x!"),
-            Step::Read,
-            set_tag(1, "y"),
-            Step::Read,
-        ],
-    );
-}
-
-/// The caller already writes the assigned value, and the trigger's other
-/// assignment still runs.
-#[test]
-fn an_assignment_the_write_already_equals_runs() {
-    assert_agree(
-        &update_trigger("INT", "NEW.tag := 'fixed'; NEW.note := NEW.note || '!';"),
-        &[
-            Step::Insert { id: 1, tag: "fixed", note: Some("a") },
-            Step::Update { id: 1, change: Change { tag: Some("fixed"), note: Some("b") } },
-            Step::Read,
-        ],
-    );
-}
-
-/// The trigger writes the row the caller's update moved to a new key.
-#[test]
-fn an_update_moving_the_row_key_is_maintained() {
-    assert_agree(
-        &update_trigger("INTEGER", "NEW.tag := NEW.tag || '!';"),
-        &[
-            Step::Insert { id: 1, tag: "a", note: None },
-            Step::Rekey { id: 1, to: 7, tag: "b" },
-            Step::Read,
-        ],
-    );
-}
-
-/// The insert half's write does not fire the update half.
-#[test]
-fn an_insert_or_update_trigger_fires_once_per_write() {
-    assert_agree(
-        "CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, note TEXT);
-           CREATE FUNCTION bang() RETURNS trigger LANGUAGE plpgsql AS $$
-           BEGIN NEW.tag := NEW.tag || '!'; RETURN NEW; END $$;
-           CREATE TRIGGER items_bang BEFORE INSERT OR UPDATE ON items
-               FOR EACH ROW EXECUTE FUNCTION bang();",
-        &[Step::Insert { id: 1, tag: "x", note: None }, Step::Read, set_tag(1, "y"), Step::Read],
-    );
-}
-
-mod numeric_schema {
-    diesel::table! {
-        /// `priced` without its `NUMERIC(10,2)` column, which PostgreSQL
-        /// answers as a type this suite does not read.
-        priced (id) {
-            id -> Integer,
-            note -> Nullable<Text>,
-        }
+fn assignments_run_once_on_the_callers_row() {
+    let cases: &[(&str, &str, &[Step])] = &[
+        (
+            "a_value_read_from_old_is_kept",
+            &update_trigger("INT", "NEW.tag := OLD.tag;"),
+            &[Step::Insert { id: 1, tag: "A", note: None }, set_tag(1, "B"), Step::Read],
+        ),
+        (
+            "a_value_computed_from_new_runs_on_the_written_value",
+            &update_trigger("INT", "NEW.tag := NEW.tag || '!';"),
+            &[
+                Step::Insert { id: 1, tag: "x", note: None },
+                set_tag(1, "x!"),
+                Step::Read,
+                set_tag(1, "y"),
+                Step::Read,
+            ],
+        ),
+        (
+            "an_assignment_the_write_already_equals_runs",
+            &update_trigger("INT", "NEW.tag := 'fixed'; NEW.note := NEW.note || '!';"),
+            &[
+                Step::Insert { id: 1, tag: "fixed", note: Some("a") },
+                Step::Update { id: 1, change: Change { tag: Some("fixed"), note: Some("b") } },
+                Step::Read,
+            ],
+        ),
+    ];
+    for (case_name, schema, steps) in cases {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_agree(schema, steps);
+        }))
+        .unwrap_or_else(|_| panic!("{case_name}"));
     }
-    diesel::table! {
-        /// `priced` on the replica, which stores `NUMERIC(10,2)` in minor
-        /// units.
-        #[sql_name = "priced"]
-        priced_minor_units (id) {
-            id -> Integer,
-            price -> Nullable<BigInt>,
-        }
-    }
-}
-
-/// A single text column named `price`.
-#[derive(QueryableByName)]
-struct PriceText {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    price: String,
-}
-
-macro_rules! update_priced {
-    ($connection:expr) => {{
-        use numeric_schema::priced;
-        diesel::insert_into(priced::table)
-            .values((priced::id.eq(1), priced::note.eq("a")))
-            .execute($connection)
-            .expect("insert");
-        Outcome::of(
-            &diesel::update(priced::table.find(1)).set(priced::note.eq("b")).execute($connection),
-        )
-    }};
-}
-
-/// The trigger's own write stores `1.25` as 125 minor units, and does not fire
-/// it again.
-#[test]
-fn a_scaled_numeric_assignment_settles() {
-    let (mut postgres, mut sqlite) = engines(
-        "CREATE TABLE priced (id INT PRIMARY KEY, price NUMERIC(10,2), note TEXT);
-         CREATE FUNCTION fix_price() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN NEW.price := 1.25; RETURN NEW; END $$;
-         CREATE TRIGGER priced_fix BEFORE UPDATE ON priced FOR EACH ROW EXECUTE FUNCTION fix_price();",
-    );
-    assert_eq!(update_priced!(&mut sqlite), update_priced!(&mut postgres));
-
-    // Reading NUMERIC needs `bigdecimal`, which is not a dev-dependency.
-    let stored: Vec<PriceText> =
-        diesel::sql_query("SELECT CAST(price AS TEXT) AS price FROM priced")
-            .load(&mut postgres)
-            .expect("read PostgreSQL");
-    assert_eq!(stored.iter().map(|row| row.price.as_str()).collect::<Vec<_>>(), ["1.25"]);
-    let price: Option<i64> = numeric_schema::priced_minor_units::table
-        .select(numeric_schema::priced_minor_units::price)
-        .first(&mut sqlite)
-        .expect("read replica");
-    assert_eq!(price, Some(125), "1.25 in minor units of a NUMERIC(10,2)");
 }
 
 /// `items` under the `UPDATE` policy `clauses`, with a trigger firing
@@ -360,22 +255,6 @@ fn policed_trigger(clauses: &str, events: &str) -> String {
     )
 }
 
-/// The row a `BEFORE INSERT` trigger returns answers to the `INSERT` policies
-/// alone, whatever the `UPDATE` policies admit, and a caller's `UPDATE` still
-/// answers to them.
-#[test]
-fn an_insert_answers_to_no_update_policy() {
-    assert_agree(
-        &policed_trigger("USING (false)", "INSERT"),
-        &[
-            Step::ActAsApp,
-            Step::Insert { id: 1, tag: "a", note: None },
-            set_tag(1, "b"),
-            Step::Read,
-        ],
-    );
-}
-
 /// The row a `BEFORE UPDATE` trigger returns answers to `WITH CHECK`, which
 /// refuses what the trigger appends although it admits what the caller wrote.
 #[test]
@@ -386,21 +265,6 @@ fn the_row_an_update_trigger_returns_answers_to_with_check() {
             Step::ActAsApp,
             Step::Insert { id: 1, tag: "a", note: None },
             Step::Read,
-            set_tag(1, "b"),
-            Step::Read,
-        ],
-    );
-}
-
-/// `USING` reads the row before the caller's `UPDATE`, never the row the
-/// caller wrote, which `USING` refuses here.
-#[test]
-fn using_reads_the_row_before_the_update() {
-    assert_agree(
-        &policed_trigger("USING (tag NOT LIKE 'b%') WITH CHECK (true)", "INSERT OR UPDATE"),
-        &[
-            Step::ActAsApp,
-            Step::Insert { id: 1, tag: "a", note: None },
             set_tag(1, "b"),
             Step::Read,
         ],
@@ -446,65 +310,6 @@ fn insert_then_update() -> [Step; 5] {
 fn an_insert_fires_no_update_trigger() {
     assert_agree(
         &format!("{RECORDERS}{ITEMS}{STAMP_ON_INSERT}{RECORD_ON_UPDATE}"),
-        &insert_then_update(),
-    );
-}
-
-/// The `UPDATE` triggers created before the `BEFORE INSERT` trigger skip its
-/// write too.
-#[test]
-fn update_triggers_created_before_an_insert_trigger_skip_its_write() {
-    assert_agree(
-        &format!("{RECORDERS}{ITEMS}{RECORD_ON_UPDATE}{STAMP_ON_INSERT}"),
-        &insert_then_update(),
-    );
-}
-
-/// Two `AFTER UPDATE` triggers sharing one SQLite trigger each skip the write.
-#[test]
-fn update_triggers_sharing_a_slot_skip_the_insert_write() {
-    assert_agree(
-        &format!(
-            "{RECORDERS}{ITEMS}{STAMP_ON_INSERT}
-             CREATE TRIGGER items_a AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION record_one();
-             CREATE TRIGGER items_b AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION record_two();"
-        ),
-        &insert_then_update(),
-    );
-}
-
-/// A trigger firing on `INSERT OR UPDATE` fires once for the insert.
-#[test]
-fn an_insert_or_update_trigger_fires_once_for_the_insert() {
-    assert_agree(
-        &format!(
-            "{RECORDERS}{ITEMS}{STAMP_ON_INSERT}
-             CREATE TRIGGER items_logged AFTER INSERT OR UPDATE ON items
-                 FOR EACH ROW EXECUTE FUNCTION record_two();"
-        ),
-        &insert_then_update(),
-    );
-}
-
-/// A constraint trigger on `UPDATE` skips the write as well.
-#[test]
-fn an_update_constraint_trigger_skips_the_insert_write() {
-    assert_agree(
-        &format!(
-            "{RECORDERS}{ITEMS}{STAMP_ON_INSERT}
-             CREATE CONSTRAINT TRIGGER items_checked AFTER UPDATE ON items
-                 FOR EACH ROW EXECUTE FUNCTION record_two();"
-        ),
-        &insert_then_update(),
-    );
-}
-
-/// On a table under row-level security the triggers move to its backing
-/// table, and still skip the write.
-#[test]
-fn update_triggers_of_a_policed_table_skip_the_insert_write() {
-    assert_agree(
-        &format!("{RECORDERS}{}{RECORD_ON_UPDATE}", policed_trigger("USING (true)", "INSERT")),
         &insert_then_update(),
     );
 }

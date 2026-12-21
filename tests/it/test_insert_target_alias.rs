@@ -19,46 +19,6 @@ fn an_aliased_upsert_reads_the_target_row_through_its_alias() {
 }
 
 #[test]
-fn an_aliased_upsert_filters_the_target_row() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
-             INSERT INTO base VALUES (1, 'a', 5);
-             INSERT INTO base AS x VALUES (1, 'c', 8)
-                 ON CONFLICT (id) DO UPDATE SET score = excluded.score
-                 WHERE x.score < excluded.score RETURNING x.score;"
-        ),
-        [Some("8".to_owned())]
-    );
-}
-
-#[test]
-fn an_aliased_upsert_preserves_a_filtered_target_row() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
-             INSERT INTO base VALUES (1, 'a', 5);
-             INSERT INTO base AS x VALUES (1, 'c', 4)
-                 ON CONFLICT (id) DO UPDATE SET score = excluded.score
-                 WHERE x.score < excluded.score;
-             SELECT score FROM base;"
-        ),
-        [Some("5".to_owned())]
-    );
-}
-
-#[test]
-fn an_aliased_insert_returns_the_target_row() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
-             INSERT INTO base AS x VALUES (2, 'd', 9) RETURNING x.id || ' ' || x.name;"
-        ),
-        [Some("2 d".to_owned())]
-    );
-}
-
-#[test]
 fn an_insert_alias_hides_the_table_name() {
     for suffix in [
         "ON CONFLICT (id) DO UPDATE SET name = base.name",

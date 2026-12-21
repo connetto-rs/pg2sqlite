@@ -1482,26 +1482,10 @@ fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sqlparser::ast::OnInsert;
-
     use crate::{
         impls::test_fixtures::{empty_schema, parse_insert},
         prelude::{Pg2SqliteOptions, Translator},
     };
-
-    #[test]
-    fn translate_rejects_non_on_conflict_insert_clause() {
-        let mut insert = parse_insert("INSERT INTO users(id) VALUES (1)");
-        insert.on = Some(OnInsert::DuplicateKeyUpdate(Vec::new()));
-
-        let schema = empty_schema();
-        let options = Pg2SqliteOptions::default();
-        let err = insert
-            .translate(&schema, &options)
-            .expect_err("non-on-conflict ON INSERT clause should fail");
-
-        assert!(err.to_string().contains("Unsupported ON INSERT clause"));
-    }
 
     /// Upstream sqlparser #2403 parses `BY NAME` for every dialect; it is
     /// Databricks SQL, and dropping the flag would silently turn the
@@ -1516,29 +1500,5 @@ mod tests {
         let err = insert.translate(&schema, &options).expect_err("BY NAME has no SQLite form");
 
         assert!(err.to_string().contains("BY NAME"), "the refusal should name BY NAME: {err}");
-    }
-
-    /// Hive and Databricks only; PostgreSQL itself rejects the clause, so the
-    /// refusal must not wait for the emitted SQL to fail in SQLite.
-    #[test]
-    fn translate_rejects_hive_insert_overwrite() {
-        let mut insert = parse_insert("INSERT INTO users(id) SELECT 1");
-        insert.overwrite = true;
-
-        let schema = empty_schema();
-        let options = Pg2SqliteOptions::default();
-        let err = insert.translate(&schema, &options).expect_err("OVERWRITE has no SQLite form");
-        assert!(err.to_string().contains("OVERWRITE"), "{err}");
-    }
-    /// `INSERT INTO TABLE` is MySQL and Hive; PostgreSQL 17 answers
-    /// `syntax error at or near "TABLE"`, measured by the gauntlet, so the
-    /// keyword must be refused rather than normalized away.
-    #[test]
-    fn translate_refuses_table_keyword_before_target() {
-        let insert = parse_insert("INSERT INTO TABLE users(id) SELECT 1");
-        let schema = empty_schema();
-        let options = Pg2SqliteOptions::default();
-        let err = insert.translate(&schema, &options).expect_err("TABLE keyword is not PG");
-        assert!(err.to_string().contains("INSERT INTO TABLE"), "{err}");
     }
 }

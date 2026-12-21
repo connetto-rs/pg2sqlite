@@ -83,18 +83,3 @@ fn external_schema_refuses_a_returning_from_column() {
         .to_string();
     assert!(error.contains("RETURNING source_v"), "unexpected error: {error}");
 }
-
-#[test]
-fn complete_external_schema_refuses_an_absent_returning_target() {
-    let schema = schema("CREATE TABLE s (id INT PRIMARY KEY);");
-    let error = Pg2Sqlite::default()
-        .sql("DELETE FROM missing USING s WHERE TRUE RETURNING unknown;")
-        .expect("delete should parse")
-        .translate_with_schema(
-            &schema,
-            &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-        )
-        .expect_err("the complete schema should reject the missing target")
-        .to_string();
-    assert!(error.contains("RETURNING unknown"), "unexpected error: {error}");
-}

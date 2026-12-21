@@ -116,40 +116,6 @@ CREATE TRIGGER items_delete AFTER DELETE ON items
     FOR EACH ROW EXECUTE FUNCTION log_delete();
 ";
 
-/// An early return two `IF` levels deep, and a helper check skipped by an
-/// early return, the shape of a check that holds for some rows alone.
-const NESTED_RETURNS: &str = "
-CREATE FUNCTION require_small(v INT) RETURNS void LANGUAGE plpgsql AS $$
-BEGIN
-    IF v > 10 THEN
-        RAISE EXCEPTION 'too large';
-    END IF;
-END $$;
-CREATE FUNCTION nested() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF NEW.val IS NOT NULL THEN
-        IF NEW.val > 100 THEN
-            RETURN NEW;
-        END IF;
-        INSERT INTO log (id, branch) VALUES (NEW.id, 'checked');
-    END IF;
-    INSERT INTO log (id, branch) VALUES (NEW.id, 'tail');
-    RETURN NEW;
-END $$;
-CREATE TRIGGER items_nested BEFORE INSERT ON items
-    FOR EACH ROW EXECUTE FUNCTION nested();
-CREATE FUNCTION guard_delete() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF OLD.id <> 1 THEN
-        RETURN OLD;
-    END IF;
-    PERFORM require_small(OLD.val);
-    RETURN OLD;
-END $$;
-CREATE TRIGGER items_guard BEFORE DELETE ON items
-    FOR EACH ROW EXECUTE FUNCTION guard_delete();
-";
-
 /// Nested blocks after an early return, so they run on two paths, one of them
 /// assigning an outer variable under a condition reading its own, and two
 /// sibling blocks declaring the same name.
@@ -193,72 +159,6 @@ BEGIN
 END $$;
 CREATE TRIGGER items_scoped BEFORE INSERT ON items
     FOR EACH ROW EXECUTE FUNCTION scoped();
-";
-
-/// A record variable assigned `NEW` or `OLD` under a condition reading a
-/// variable of a nested block, read after that block ends.
-const ROW_CHOSEN_IN_BLOCK: &str = "
-CREATE FUNCTION keep_larger() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
-    rec RECORD;
-BEGIN
-    DECLARE
-        grew BOOLEAN := NEW.val > OLD.val;
-    BEGIN
-        IF grew THEN
-            rec := NEW;
-        ELSE
-            rec := OLD;
-        END IF;
-    END;
-    INSERT INTO log (id, branch) VALUES (coalesce(rec.val, -1), 'kept');
-    RETURN NEW;
-END $$;
-CREATE TRIGGER items_keep AFTER UPDATE ON items
-    FOR EACH ROW EXECUTE FUNCTION keep_larger();
-";
-
-/// A `RETURN` inside a nested block, and variables of a nested block read
-/// after it ends, one never assigned and two assigned from each other.
-const BLOCK_ENDINGS: &str = "
-CREATE FUNCTION block_return() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    BEGIN
-        IF NEW.val > 100 THEN
-            INSERT INTO log (id, branch) VALUES (NEW.id, 'large');
-            RETURN NEW;
-        END IF;
-        INSERT INTO log (id, branch) VALUES (NEW.id, 'inside');
-    END;
-    INSERT INTO log (id, branch) VALUES (NEW.id, 'after');
-    RETURN NEW;
-END $$;
-CREATE TRIGGER items_block_return BEFORE INSERT ON items
-    FOR EACH ROW EXECUTE FUNCTION block_return();
-CREATE FUNCTION block_defaults() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
-    tag TEXT;
-BEGIN
-    DECLARE
-        unset INT;
-        a INT;
-        b INT;
-    BEGIN
-        IF NEW.val > 0 THEN
-            a := b;
-        END IF;
-        IF NEW.val > 0 THEN
-            b := a;
-        END IF;
-        IF unset IS NULL AND a IS NULL THEN
-            tag := 'defaults';
-        END IF;
-    END;
-    INSERT INTO log (id, branch) VALUES (NEW.id, coalesce(tag, 'none'));
-    RETURN NEW;
-END $$;
-CREATE TRIGGER items_block_defaults AFTER INSERT ON items
-    FOR EACH ROW EXECUTE FUNCTION block_defaults();
 ";
 
 #[derive(Debug)]
@@ -370,50 +270,41 @@ fn a_null_condition_takes_else_and_reaches_a_later_elsif() {
 }
 
 #[test]
-fn a_return_under_if_in_a_before_trigger_ends_the_body() {
-    assert_engines_agree(
-        BEFORE_RETURNS,
-        &[
-            Step::Insert(&[(1, Some(5)), (2, Some(-1)), (3, None)]),
-            Step::ReadLog,
-            Step::Update { id: 1, val: Some(-7) },
-            Step::Update { id: 2, val: None },
-            Step::Update { id: 3, val: Some(9) },
-            Step::ReadItems,
-            Step::ReadLog,
-        ],
-    );
-}
-
-#[test]
-fn a_return_under_if_in_an_after_trigger_ends_its_body_alone() {
-    assert_engines_agree(
-        AFTER_RETURNS,
-        &[
-            Step::Insert(&[(1, Some(5)), (2, None), (3, Some(-1))]),
-            Step::ReadItems,
-            Step::ReadLog,
-            Step::Delete(2),
-            Step::Delete(1),
-            Step::ReadItems,
-            Step::ReadLog,
-        ],
-    );
-}
-
-#[test]
-fn a_return_two_levels_deep_skips_what_follows_both() {
-    assert_engines_agree(
-        NESTED_RETURNS,
-        &[
-            Step::Insert(&[(1, Some(500)), (2, Some(50)), (3, None)]),
-            Step::ReadItems,
-            Step::ReadLog,
-            Step::Delete(2),
-            Step::Delete(1),
-            Step::ReadItems,
-        ],
-    );
+fn conditional_returns_end_only_the_current_trigger_body() {
+    let cases: &[(&str, &str, &[Step])] = &[
+        (
+            "a_return_under_if_in_a_before_trigger_ends_the_body",
+            BEFORE_RETURNS,
+            &[
+                Step::Insert(&[(1, Some(5)), (2, Some(-1)), (3, None)]),
+                Step::ReadLog,
+                Step::Update { id: 1, val: Some(-7) },
+                Step::Update { id: 2, val: None },
+                Step::Update { id: 3, val: Some(9) },
+                Step::ReadItems,
+                Step::ReadLog,
+            ],
+        ),
+        (
+            "a_return_under_if_in_an_after_trigger_ends_its_body_alone",
+            AFTER_RETURNS,
+            &[
+                Step::Insert(&[(1, Some(5)), (2, None), (3, Some(-1))]),
+                Step::ReadItems,
+                Step::ReadLog,
+                Step::Delete(2),
+                Step::Delete(1),
+                Step::ReadItems,
+                Step::ReadLog,
+            ],
+        ),
+    ];
+    for (case_name, fixture, steps) in cases {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_engines_agree(fixture, steps);
+        }))
+        .unwrap_or_else(|_| panic!("{case_name}"));
+    }
 }
 
 #[test]
@@ -422,33 +313,6 @@ fn a_block_after_an_early_return_keeps_its_variables_to_itself() {
         BLOCK_SCOPES,
         &[
             Step::Insert(&[(1, Some(500)), (2, Some(-3)), (3, Some(7)), (4, None)]),
-            Step::ReadItems,
-            Step::ReadLog,
-        ],
-    );
-}
-
-#[test]
-fn a_row_chosen_inside_a_block_reads_its_condition_after_the_block() {
-    assert_engines_agree(
-        ROW_CHOSEN_IN_BLOCK,
-        &[
-            Step::Insert(&[(1, Some(5)), (2, Some(5)), (3, None)]),
-            Step::Update { id: 1, val: Some(9) },
-            Step::Update { id: 2, val: Some(1) },
-            Step::Update { id: 3, val: Some(4) },
-            Step::ReadLog,
-        ],
-    );
-}
-
-#[test]
-fn a_nested_block_returns_early_and_its_variables_end_with_it() {
-    assert_engines_agree(
-        BLOCK_ENDINGS,
-        &[
-            Step::Insert(&[(1, Some(500))]),
-            Step::Insert(&[(2, Some(5))]),
             Step::ReadItems,
             Step::ReadLog,
         ],

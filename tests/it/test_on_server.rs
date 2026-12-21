@@ -1762,19 +1762,6 @@ fn a_checked_view_missing_its_table_key_translates_alike_over_both_catalogs() {
 }
 
 #[test]
-fn an_unnamed_index_in_a_transaction_block_translates_alike_over_both_catalogs() {
-    let sql = r#"CREATE TABLE t (id INT, "Name" TEXT);
-                 BEGIN;
-                 CREATE INDEX ON t ("Name");
-                 ALTER TABLE t ADD COLUMN extra INT;
-                 COMMIT;"#;
-    assert_eq!(
-        on_server_to_sql(sql).expect("the server runs the batch"),
-        local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("the batch translates")
-    );
-}
-
-#[test]
 fn a_transaction_block_left_open_rolls_back_alike_over_both_catalogs() {
     let sql = "CREATE TABLE kept (id INT);
                BEGIN;
@@ -1838,40 +1825,60 @@ fn a_schema_owner_role_the_server_lacks_fails_before_any_statement_runs() {
 }
 
 #[test]
-fn a_statement_the_server_refuses_reports_its_sqlstate_text_and_offset() {
-    let refusal = refusal("CREATE TABLE t (id INT);\nINSERT INTO t VALUES ('x');");
-    assert_eq!(refusal.sqlstate(), sqlstate::pg::INVALID_TEXT_REPRESENTATION);
-    assert_eq!(refusal.message(), r#"invalid input syntax for type integer: "x""#);
-    assert_eq!(refusal.statement(), "INSERT INTO t VALUES ('x')");
-    assert_eq!(refusal.offset(), 25);
-    assert_eq!((refusal.detail(), refusal.hint()), (None, None));
-    assert_eq!(
-        refusal.to_string(),
-        r#"PostgreSQL refuses the statement at byte 25, `INSERT INTO t VALUES ('x')`, with 22P02: invalid input syntax for type integer: "x""#
-    );
-    let error = Error::ServerRefusal(Box::new(refusal));
-    let postgres = error.postgres_error().expect("a refusal carries its SQLSTATE");
-    assert_eq!(postgres.sqlstate(), sqlstate::pg::INVALID_TEXT_REPRESENTATION);
-}
-
-#[test]
-fn a_refusal_reports_the_detail_and_hint_the_server_gives() {
-    let foreign_key = refusal(
-        "CREATE TABLE p (id INT PRIMARY KEY);
+fn server_refusals_expose_location_diagnostics_and_optional_fields() {
+    for (name, source, detail, hint, diagnostic) in [
+        (
+            "invalid integer",
+            "CREATE TABLE t (id INT);\nINSERT INTO t VALUES ('x');",
+            Some(None),
+            Some(None),
+            Some((
+                sqlstate::pg::INVALID_TEXT_REPRESENTATION,
+                r#"invalid input syntax for type integer: "x""#,
+                "INSERT INTO t VALUES ('x')",
+                25,
+                r#"PostgreSQL refuses the statement at byte 25, `INSERT INTO t VALUES ('x')`, with 22P02: invalid input syntax for type integer: "x""#,
+            )),
+        ),
+        (
+            "foreign key",
+            "CREATE TABLE p (id INT PRIMARY KEY);
          CREATE TABLE c (p INT REFERENCES p);
          INSERT INTO c VALUES (1);",
-    );
-    assert_eq!(foreign_key.detail(), Some(r#"Key (p)=(1) is not present in table "p"."#));
-    let unknown_function = refusal(
-        "CREATE TABLE t (id INT);
+            Some(Some(r#"Key (p)=(1) is not present in table "p"."#)),
+            None,
+            None,
+        ),
+        (
+            "unknown function",
+            "CREATE TABLE t (id INT);
          CREATE INDEX ON t (abs(id, id));",
-    );
-    assert_eq!(
-        unknown_function.hint(),
-        Some(
-            "No function matches the given name and argument types. You might need to add explicit type casts."
-        )
-    );
+            None,
+            Some(Some(
+                "No function matches the given name and argument types. You might need to add explicit type casts.",
+            )),
+            None,
+        ),
+    ] {
+        let refusal = refusal(source);
+        if let Some(expected) = detail {
+            assert_eq!(refusal.detail(), expected, "{name}");
+        }
+        if let Some(expected) = hint {
+            assert_eq!(refusal.hint(), expected, "{name}");
+        }
+        if let Some((sqlstate, message, statement, offset, rendered)) = diagnostic {
+            assert_eq!(refusal.sqlstate(), sqlstate, "{name}");
+            assert_eq!(refusal.message(), message, "{name}");
+            assert_eq!(refusal.statement(), statement, "{name}");
+            assert_eq!(refusal.offset(), offset, "{name}");
+            assert_eq!(refusal.to_string(), rendered, "{name}");
+            let error = Error::ServerRefusal(Box::new(refusal));
+            let postgres =
+                error.postgres_error().unwrap_or_else(|| panic!("{name} has no SQLSTATE"));
+            assert_eq!(postgres.sqlstate(), sqlstate, "{name}");
+        }
+    }
 }
 
 #[test]

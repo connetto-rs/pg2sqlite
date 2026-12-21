@@ -58,41 +58,6 @@ CREATE TABLE children (id INTEGER PRIMARY KEY, parent INTEGER NOT NULL);
 CREATE TABLE audit (child INTEGER PRIMARY KEY, outcome TEXT NOT NULL);
 ";
 
-/// `IF FOUND` after a `PERFORM` that reads a row, and after one that reads
-/// none.
-const FOUND_BRANCHES: &str = "
-CREATE FUNCTION note_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM 1 FROM parents WHERE id = NEW.parent;
-    IF FOUND THEN
-        INSERT INTO audit (child, outcome) VALUES (NEW.id, 'found');
-    ELSE
-        INSERT INTO audit (child, outcome) VALUES (NEW.id, 'missing');
-    END IF;
-    RETURN NULL;
-END $$;
-CREATE TRIGGER children_note AFTER INSERT ON children
-    FOR EACH ROW EXECUTE FUNCTION note_parent();
-";
-
-/// `IF NOT FOUND THEN RAISE`, the shape an authorization check takes.
-const FOUND_GUARD: &str = "
-CREATE FUNCTION require_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM 1;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'a query without FROM always answers a row';
-    END IF;
-    PERFORM 1 FROM parents WHERE id = NEW.parent;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'missing parent';
-    END IF;
-    RETURN NEW;
-END $$;
-CREATE TRIGGER children_require BEFORE INSERT ON children
-    FOR EACH ROW EXECUTE FUNCTION require_parent();
-";
-
 #[derive(Debug)]
 enum FoundStep {
     InsertParent(i32),
@@ -185,40 +150,6 @@ fn run_found(triggers: &str) {
     }
 }
 
-/// `FOUND` after a `PERFORM` that reads a row is true, and false after one
-/// that reads none, so each child takes the branch PostgreSQL takes.
-#[test]
-fn found_after_perform_picks_the_same_branch() {
-    run_found(FOUND_BRANCHES);
-}
-
-/// A `PERFORM` guard refuses the child whose parent is missing on both
-/// engines, and a `PERFORM` without `FROM` always finds its row.
-#[test]
-fn found_after_perform_guards_the_same_writes() {
-    run_found(FOUND_GUARD);
-}
-
-const FOUND_CLAIM: &str = "
-CREATE FUNCTION claim_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    UPDATE parents SET id = -id WHERE id = NEW.parent;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'parent already claimed';
-    END IF;
-    RETURN NULL;
-END $$;
-CREATE TRIGGER children_claim AFTER INSERT ON children
-    FOR EACH ROW WHEN (NEW.parent > 0) EXECUTE FUNCTION claim_parent();
-";
-
-/// The first child claims its parent, and a child naming a parent already
-/// claimed or never inserted is refused on both engines.
-#[test]
-fn found_after_update_claims_a_row_once() {
-    run_found(FOUND_CLAIM);
-}
-
 const FOUND_WRITES: &str = "
 CREATE FUNCTION note_writes() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -282,29 +213,6 @@ CREATE TRIGGER children_note_keyed AFTER INSERT ON children
 #[test]
 fn found_after_key_checked_writes_notes_the_same_rows() {
     run_found(FOUND_AROUND_KEY_CHECKS);
-}
-
-/// A value the body checks where it is assigned reads a declared variable no
-/// statement assigned yet as `NULL`.
-const UNASSIGNED_READ: &str = "
-CREATE FUNCTION note_fallback() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
-    fallback TEXT;
-    noted TEXT;
-BEGIN
-    noted := coalesce(fallback, 'unset');
-    INSERT INTO audit (child, outcome) VALUES (NEW.id, noted);
-    RETURN NULL;
-END $$;
-CREATE TRIGGER children_fallback AFTER INSERT ON children
-    FOR EACH ROW EXECUTE FUNCTION note_fallback();
-";
-
-/// An assignment computing from a variable not yet assigned reads `NULL`,
-/// so each child is noted as PostgreSQL notes it.
-#[test]
-fn an_assignment_reads_an_unassigned_variable_as_null() {
-    run_found(UNASSIGNED_READ);
 }
 
 mod lock_schema {

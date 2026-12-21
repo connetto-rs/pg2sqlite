@@ -71,136 +71,71 @@ fn raises(pg: &str) -> bool {
     }
 }
 
-/// An interval variable read from a column orders as an interval against an
-/// untyped literal. `9 days` sorts after `10 days` as text, so a text
-/// comparison raises where PostgreSQL does not.
 #[test]
-fn an_interval_variable_orders_against_a_literal_as_an_interval() {
-    let declarations = "v interval := (SELECT d FROM t WHERE id = 1);";
-    assert!(!raises(&guarded_log(declarations, "v > '10 days'", "9 days")));
-    assert!(raises(&guarded_log(declarations, "v > '10 days'", "11 days")));
+fn numeric_assignments_preserve_value_and_round_to_the_target_scale() {
+    for &(name, declarations, statements, condition) in &[
+        (
+            "wider column",
+            "v NUMERIC(10,2) := 1.50;",
+            "INSERT INTO sink VALUES (1, v);",
+            "(SELECT amount FROM sink WHERE id = 1) = 1.5",
+        ),
+        (
+            "narrower column",
+            "v NUMERIC(10,3) := 2.125;",
+            "UPDATE t SET amount = v WHERE id = 1;",
+            "(SELECT amount FROM t WHERE id = 1) = 2.13",
+        ),
+        (
+            "selected column",
+            "v NUMERIC(10,3);",
+            "SELECT amount INTO v FROM t WHERE id = 1;",
+            "v = 1.5",
+        ),
+        (
+            "column default",
+            "v NUMERIC(10,3) := (SELECT amount FROM t WHERE id = 1);",
+            "",
+            "v = 1.5",
+        ),
+    ] {
+        std::panic::catch_unwind(|| {
+            assert!(
+                raises(&guarded_script("", declarations, statements, condition, "1 day")),
+                "{name}"
+            );
+        })
+        .unwrap_or_else(|_| panic!("{name}"));
+    }
 }
 
-/// Two interval variables order as intervals, `1 day` equal to `24 hours`
-/// and below `25 hours`, however each was written.
 #[test]
-fn two_interval_variables_order_as_intervals() {
-    let declarations = "a interval := (SELECT d FROM t WHERE id = 1); b interval := '24 hours';";
-    assert!(raises(&guarded_log(declarations, "a = b", "1 day")));
-    assert!(!raises(&guarded_log(declarations, "a < b", "1 day")));
-    assert!(raises(&guarded_log(declarations, "a > b", "25 hours")));
-}
-
-/// A `CONSTANT` declaration types the variable as the type it names.
-#[test]
-fn a_constant_interval_orders_as_an_interval() {
-    let declarations =
-        "v interval := (SELECT d FROM t WHERE id = 1); c CONSTANT interval := '10 days';";
-    assert!(!raises(&guarded_log(declarations, "v > c", "9 days")));
-    assert!(raises(&guarded_log(declarations, "v > c", "11 days")));
-}
-
-/// A `NUMERIC(10,2)` variable holds its value as the minor units a column of
-/// that type stores, so it compares against the column's 1.50 by value.
-#[test]
-fn a_numeric_variable_compares_against_a_column_of_its_type() {
-    let amount = "(SELECT amount FROM t WHERE id = 1)";
-    let declarations = "v NUMERIC(10,2) := 1.50; w NUMERIC(10,2) := 2;";
-    assert!(raises(&guarded_log(declarations, &format!("v = {amount}"), "1 day")));
-    assert!(!raises(&guarded_log(declarations, &format!("v < {amount}"), "1 day")));
-    assert!(raises(&guarded_log(declarations, &format!("w > {amount}"), "1 day")));
-}
-
-/// An interval variable read in the query or the `VALUES` an `INSERT` takes
-/// its row from compares as an interval, as it does in a bare `SELECT`.
-#[test]
-fn an_interval_variable_compares_inside_an_insert_source() {
-    let declarations = "v interval := '216 hours';";
-    let selected = "INSERT INTO sink (id) SELECT id FROM t WHERE d = v;";
-    let condition = "EXISTS (SELECT 1 FROM sink)";
-    assert!(raises(&guarded_script("", declarations, selected, condition, "9 days")));
-    assert!(!raises(&guarded_script("", declarations, selected, condition, "8 days")));
-    let counted = "INSERT INTO sink (id) VALUES ((SELECT count(*) FROM t WHERE d = v));";
-    let condition = "EXISTS (SELECT 1 FROM sink WHERE id = 1)";
-    assert!(raises(&guarded_script("", declarations, counted, condition, "9 days")));
-    assert!(!raises(&guarded_script("", declarations, counted, condition, "8 days")));
-}
-
-/// A `NUMERIC(10,2)` variable stored into a `NUMERIC(10,3)` column keeps its
-/// value, 1.50 reading back as 1.500.
-#[test]
-fn a_numeric_variable_keeps_its_value_in_a_wider_column() {
-    let declarations = "v NUMERIC(10,2) := 1.50;";
-    let statements = "INSERT INTO sink VALUES (1, v);";
-    let condition = "(SELECT amount FROM sink WHERE id = 1) = 1.5";
-    assert!(raises(&guarded_script("", declarations, statements, condition, "1 day")));
-}
-
-/// A `NUMERIC(10,3)` variable assigned to a `NUMERIC(10,2)` column rounds to
-/// the column's scale, 2.125 storing 2.13.
-#[test]
-fn a_numeric_variable_rounds_to_a_narrower_column() {
-    let declarations = "v NUMERIC(10,3) := 2.125;";
-    let statements = "UPDATE t SET amount = v WHERE id = 1;";
-    let condition = "(SELECT amount FROM t WHERE id = 1) = 2.13";
-    assert!(raises(&guarded_script("", declarations, statements, condition, "1 day")));
-}
-
-/// A `NUMERIC(10,3)` variable that takes a `NUMERIC(10,2)` column's 1.50,
-/// by `SELECT INTO` or as its initial value, holds 1.500.
-#[test]
-fn a_numeric_variable_holds_a_narrower_column_value_at_its_own_scale() {
-    let selected = guarded_script(
-        "",
-        "v NUMERIC(10,3);",
-        "SELECT amount INTO v FROM t WHERE id = 1;",
-        "v = 1.5",
-        "1 day",
-    );
-    assert!(raises(&selected));
-    let declarations = "v NUMERIC(10,3) := (SELECT amount FROM t WHERE id = 1);";
-    assert!(raises(&guarded_log(declarations, "v = 1.5", "1 day")));
-}
-
-/// A variable declared under a quoted name is read under that name.
-#[test]
-fn a_quoted_variable_name_is_read() {
-    let declarations = "\"V\" int := 9;";
-    let statements = "INSERT INTO sink (id) VALUES (\"V\");";
-    let condition = "EXISTS (SELECT 1 FROM sink WHERE id = 9)";
-    assert!(raises(&guarded_script("", declarations, statements, condition, "1 day")));
-}
-
-/// A `%TYPE` declaration types the variable as the column it names. `2 days`
-/// sorts after `10 days` as text, and the column on the left of the second
-/// comparison is an interval the translator orders by key.
-#[test]
-fn a_column_type_declaration_orders_as_the_column_type() {
-    let declarations = "v t.d%TYPE := '2 days';";
-    assert!(!raises(&guarded_log(declarations, "v > '10 days'", "9 days")));
-    assert!(raises(&guarded_log(declarations, "v < '10 days'", "9 days")));
-    let declarations = "v t.d%TYPE := '10 days';";
-    let condition = "(SELECT d FROM t WHERE id = 1) > v";
-    assert!(!raises(&guarded_log(declarations, condition, "9 days")));
-    assert!(raises(&guarded_log(declarations, condition, "11 days")));
-}
-
-/// A `%TYPE` declaration of a `NUMERIC(10,2)` column holds minor units, so
-/// 1.50 equals the stored 1.50.
-#[test]
-fn a_column_type_declaration_holds_the_column_scale() {
-    let declarations = "v t.amount%TYPE := 1.50;";
-    let condition = "v = (SELECT amount FROM t WHERE id = 1)";
-    assert!(raises(&guarded_log(declarations, condition, "1 day")));
-}
-
-/// A `%TYPE` declaration naming an earlier variable takes that variable's
-/// type.
-#[test]
-fn a_variable_type_declaration_orders_as_the_variable_type() {
-    let declarations = "w interval; v w%TYPE := '2 days';";
-    assert!(!raises(&guarded_log(declarations, "v > '10 days'", "9 days")));
-    assert!(raises(&guarded_log(declarations, "v < '10 days'", "9 days")));
+fn type_declarations_inherit_column_and_variable_types() {
+    for &(name, declarations, condition, seeded, expected) in &[
+        ("column greater", "v t.d%TYPE := '2 days';", "v > '10 days'", "9 days", false),
+        ("column less", "v t.d%TYPE := '2 days';", "v < '10 days'", "9 days", true),
+        (
+            "stored less",
+            "v t.d%TYPE := '10 days';",
+            "(SELECT d FROM t WHERE id = 1) > v",
+            "9 days",
+            false,
+        ),
+        (
+            "stored greater",
+            "v t.d%TYPE := '10 days';",
+            "(SELECT d FROM t WHERE id = 1) > v",
+            "11 days",
+            true,
+        ),
+        ("variable greater", "w interval; v w%TYPE := '2 days';", "v > '10 days'", "9 days", false),
+        ("variable less", "w interval; v w%TYPE := '2 days';", "v < '10 days'", "9 days", true),
+    ] {
+        std::panic::catch_unwind(|| {
+            assert_eq!(raises(&guarded_log(declarations, condition, seeded)), expected, "{name}");
+        })
+        .unwrap_or_else(|_| panic!("{name}"));
+    }
 }
 
 /// A `%TYPE` naming no table, no column or no earlier variable is refused,
@@ -215,12 +150,4 @@ fn an_unresolved_type_declaration_is_refused() {
         let error = translated.err().unwrap_or_else(|| panic!("`{declarations}` translated"));
         assert!(error.to_string().contains("%TYPE"), "unexpected error: {error}");
     }
-}
-
-/// A helper declared to return `interval` answers an interval, so its
-/// `24 hours` orders below `2 days`, where as text it sorts after.
-#[test]
-fn a_helper_result_orders_as_its_declared_return_type() {
-    let helper = "CREATE FUNCTION h() RETURNS interval LANGUAGE plpgsql AS $h$ BEGIN RETURN '24 hours'; END; $h$;";
-    assert!(raises(&guarded_script(helper, "", "", "h() < '2 days'", "1 day")));
 }

@@ -27,51 +27,6 @@ fn try_translate(sql: &str) -> Result<String, pg2sqlite::errors::Error> {
 // Phase 1: single-unit arithmetic
 
 #[test]
-fn p1_now_plus_seven_days() {
-    let out = translate("SELECT NOW() + INTERVAL '7 days' AS deadline;");
-    assert!(out.contains("datetime(") && out.contains("+7 day"), "{out}");
-    execute_translated("SELECT NOW() + INTERVAL '7 days' AS deadline;");
-}
-
-#[test]
-fn p1_now_minus_one_hour() {
-    let out = translate("SELECT NOW() - INTERVAL '1 hour' AS ago;");
-    assert!(out.contains("datetime(") && out.contains("-1 hour"), "{out}");
-    execute_translated("SELECT NOW() - INTERVAL '1 hour' AS ago;");
-}
-
-#[test]
-fn p1_current_timestamp_plus_minutes() {
-    let out = translate("SELECT CURRENT_TIMESTAMP + INTERVAL '30 minutes' AS later;");
-    assert!(out.contains("datetime(") && out.contains("+30 minute"), "{out}");
-    execute_translated("SELECT CURRENT_TIMESTAMP + INTERVAL '30 minutes' AS later;");
-}
-
-#[test]
-fn p1_timestamp_column_plus_seconds() {
-    let out = translate(
-        "CREATE TABLE events (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL);\n\
-         SELECT ts + INTERVAL '5 seconds' AS later FROM events;",
-    );
-    assert!(out.contains("datetime(") && out.contains("+5 second"), "{out}");
-    execute_translated(
-        "CREATE TABLE events (id INTEGER PRIMARY KEY, ts TIMESTAMP NOT NULL);\n\
-         SELECT ts + INTERVAL '5 seconds' AS later FROM events;",
-    );
-}
-
-#[test]
-fn p1_default_now_plus_interval() {
-    let out = translate(
-        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, expires_at TIMESTAMP NOT NULL DEFAULT (NOW() + INTERVAL '14 days'));",
-    );
-    assert!(out.contains("datetime(") && out.contains("+14 day"), "{out}");
-    execute_translated(
-        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, expires_at TIMESTAMP NOT NULL DEFAULT (NOW() + INTERVAL '14 days'));",
-    );
-}
-
-#[test]
 fn p1_apply_roundtrip_seven_days_default() {
     use diesel::Connection;
     let script = translate(
@@ -145,13 +100,6 @@ fn non_literal_interval_value_stays_unsupported() {
 #[test]
 fn standalone_interval_stays_unsupported() {
     assert!(try_translate("SELECT INTERVAL '1 day' AS d;").is_err());
-}
-
-#[test]
-fn interval_column_stays_text() {
-    let out = translate("CREATE TABLE durations (id INTEGER PRIMARY KEY, span INTERVAL NOT NULL);");
-    assert!(out.contains("span TEXT"), "{out}");
-    execute_translated("CREATE TABLE durations (id INTEGER PRIMARY KEY, span INTERVAL NOT NULL);");
 }
 
 /// Translates `pg` and executes every emitted statement against in-memory

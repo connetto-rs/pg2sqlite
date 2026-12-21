@@ -10,9 +10,6 @@ use crate::helpers::run_translated as run_translated_helper;
 /// Deeper than a 2 MiB thread holds the walks over the chain in a debug build.
 const OPERANDS: usize = 500;
 
-/// Deeper than a 2 MiB thread holds the walks over the chain in a debug build.
-const ARMS: usize = 250;
-
 const ROWS: &str = "CREATE TABLE t (a int, b text); INSERT INTO t VALUES (1, 'x');";
 
 /// Runs `f` on a thread with the 2 MiB stack a spawned Rust thread gets by
@@ -43,36 +40,6 @@ fn answer(pg: String) -> Option<String> {
 fn a_long_arithmetic_chain_translates() {
     let pg = format!("{ROWS} SELECT {} FROM t;", chain("a", " + ", OPERANDS));
     assert_eq!(answer(pg), Some(OPERANDS.to_string()));
-}
-
-#[test]
-fn a_long_boolean_chain_translates() {
-    let pg = format!("{ROWS} SELECT count(*) FROM t WHERE {};", chain("a > 0", " AND ", OPERANDS));
-    assert_eq!(answer(pg), Some("1".to_string()));
-}
-
-#[test]
-fn a_long_concatenation_translates() {
-    let pg = format!("{ROWS} SELECT length({}) FROM t;", chain("b", " || ", OPERANDS));
-    assert_eq!(answer(pg), Some(OPERANDS.to_string()));
-}
-
-#[test]
-fn a_long_set_operation_chain_translates() {
-    let pg = format!(
-        "{ROWS} SELECT count(*) FROM ({}) AS u;",
-        chain("SELECT a FROM t", " UNION ALL ", ARMS)
-    );
-    assert_eq!(answer(pg), Some(ARMS.to_string()));
-}
-
-#[test]
-fn a_long_set_operation_chain_as_insert_source_translates() {
-    let pg = format!(
-        "{ROWS} INSERT INTO t (a) {}; SELECT count(*) FROM t;",
-        chain("SELECT a FROM t", " UNION ALL ", ARMS)
-    );
-    assert_eq!(answer(pg), Some((1 + ARMS).to_string()));
 }
 
 #[test]

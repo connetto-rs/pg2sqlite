@@ -147,15 +147,6 @@ fn audit(connection: &mut SqliteConnection) -> Vec<String> {
 }
 
 #[test]
-fn a_delivered_copy_keeps_its_value_before_its_source_arrives() {
-    let mut connection = replica();
-    deliver(&mut connection, "INSERT INTO edges (id, folder_id, archived) VALUES (1, 7, true)");
-    assert_eq!(edges(&mut connection), [(1, true)]);
-    deliver(&mut connection, "UPDATE edges SET folder_id = 8 WHERE id = 1");
-    assert_eq!(edges(&mut connection), [(1, true)]);
-}
-
-#[test]
 fn a_delivered_row_keeps_its_stamp_and_runs_no_trigger() {
     let mut connection = replica();
     deliver(

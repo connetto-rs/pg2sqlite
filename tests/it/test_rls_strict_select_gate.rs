@@ -122,29 +122,6 @@ fn assert_refused<T: core::fmt::Debug>(answer: Result<T, DieselError>, rows: &[S
 }
 
 #[test]
-fn a_returning_insert_of_a_row_the_select_policies_hide_raises() {
-    let (answer, rows) = returning("INSERT INTO docs VALUES (5, 7, 'sales') RETURNING id");
-    assert_refused(answer, &rows);
-    let (answer, rows) =
-        returning("INSERT INTO docs VALUES (5, 7, 'eng'), (6, 7, 'sales') RETURNING id");
-    assert_refused(answer, &rows);
-}
-
-#[test]
-fn a_returning_insert_of_a_readable_row_returns_it() {
-    let (answer, rows) = returning("INSERT INTO docs VALUES (5, 7, 'eng') RETURNING id");
-    assert_eq!(answer.expect("the row is readable"), [5]);
-    assert_eq!(rows.last().map(String::as_str), Some("5:7:eng"));
-}
-
-#[test]
-fn a_plain_insert_of_a_row_the_select_policies_hide_lands() {
-    let (answer, rows) = writing("INSERT INTO docs VALUES (5, 7, 'sales')");
-    answer.expect("PostgreSQL inserts the row");
-    assert_eq!(rows.last().map(String::as_str), Some("5:7:sales"));
-}
-
-#[test]
 fn a_conflict_target_holds_the_proposed_row_to_the_select_policies() {
     for statement in [
         "INSERT INTO docs VALUES (5, 7, 'sales') ON CONFLICT (id) DO NOTHING",

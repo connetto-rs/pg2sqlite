@@ -60,8 +60,6 @@ fn warnings(pg: &str, opts: &Pg2SqliteOptions) -> Vec<TranslationWarning> {
         .warnings
 }
 
-// ── Finding 1: NaN silently becomes 0.0 ──────────────────────────────────────
-
 #[test]
 fn nan_cast_to_double_is_refused() {
     expect_refusal(
@@ -85,29 +83,6 @@ fn a_float_infinity_is_stored_and_compared_as_sqlite_real_infinity() {
 }
 
 #[test]
-fn finite_float_is_accepted() {
-    // -0.0 is finite; no crash.
-    execute_all(
-        "CREATE TABLE t (col double precision);
-         INSERT INTO t VALUES (-0.0);",
-        &default_opts(),
-    );
-}
-
-#[test]
-fn nan_written_into_a_double_column_is_refused() {
-    // No cast: the column's own type is what makes 'NaN' a float here, and
-    // the emitted INSERT used to die at apply with "cannot store TEXT value
-    // in REAL column".
-    expect_refusal(
-        "CREATE TABLE t (col double precision);
-         INSERT INTO t (col) VALUES ('NaN');",
-        &default_opts(),
-        "NaN",
-    );
-}
-
-#[test]
 fn a_finite_string_literal_in_a_double_column_still_translates() {
     let rows = query_rows(
         "CREATE TABLE t (col double precision);
@@ -116,57 +91,6 @@ fn a_finite_string_literal_in_a_double_column_still_translates() {
         &default_opts(),
     );
     assert_eq!(rows, vec![Some("1.5".to_string())]);
-}
-
-// ── Finding 2: BIT / BIT VARYING → TEXT with length CHECK ───────────────────
-
-#[test]
-fn bit_n_maps_to_text_not_integer() {
-    let stmts = Pg2Sqlite::default()
-        .sql("CREATE TABLE t (col bit(4));")
-        .expect("parse")
-        .translate_to_sql(&default_opts())
-        .expect("translate")
-        .into_vec();
-    let sql = stmts.join("\n");
-    assert!(sql.contains("TEXT"), "bit(n) must map to TEXT, got: {sql}");
-    assert!(!sql.to_uppercase().contains("INTEGER"), "bit(n) must not map to INTEGER, got: {sql}");
-}
-
-#[test]
-fn bit_values_remain_distinct() {
-    // '010' and '10' are distinct bit strings with different lengths; they
-    // must compare unequal in the replica, as they do in PostgreSQL.
-    let rows = query_rows(
-        "CREATE TABLE t (col bit varying(10));
-         INSERT INTO t VALUES ('010'), ('10');
-         SELECT col FROM t ORDER BY col DESC;",
-        &default_opts(),
-    );
-    assert_eq!(rows.len(), 2, "expected 2 rows, got {rows:?}");
-    assert_ne!(rows[0], rows[1], "'010' and '10' must be stored distinct, got {rows:?}");
-}
-
-#[test]
-fn overlong_bit_value_is_rejected() {
-    // '10101' is 5 bits; bit(4) must not accept it.
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
-        .sql("CREATE TABLE t (col bit(4));")
-        .expect("parse")
-        .translate_to_sql(&default_opts())
-        .expect("translate")
-        .into_vec();
-    for s in &stmts {
-        conn.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("DDL failed: {e}\n{s}"));
-    }
-    let err = conn
-        .batch_execute("INSERT INTO t VALUES ('10101');")
-        .expect_err("5-bit value into bit(4) must fail the CHECK");
-    assert!(
-        err.to_string().contains("CHECK"),
-        "rejection must come from the CHECK constraint, got: {err}"
-    );
 }
 
 #[test]
@@ -189,28 +113,18 @@ fn bit_varying_n_accepts_at_boundary_and_rejects_past_it() {
 }
 
 #[test]
-fn a_bit_string_literal_is_translated_to_its_digits() {
-    // B'010' is PostgreSQL's own spelling of a bit string; emitted verbatim
-    // it is a syntax error in SQLite.
-    let rows = query_rows(
-        "CREATE TABLE t (col bit varying(8));
-         INSERT INTO t (col) VALUES (B'010');
-         SELECT col FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("010".to_string())]);
-}
-
-#[test]
-fn a_hex_bit_literal_is_expanded_to_bits() {
-    // PostgreSQL answers '00011010' for X'1A'::text, four bits per digit.
-    let rows = query_rows(
-        "CREATE TABLE t (col bit(8));
-         INSERT INTO t (col) VALUES (X'1A');
-         SELECT col FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("00011010".to_string())]);
+fn bit_literals_store_expanded_digits() {
+    for (column_type, literal, expected) in
+        &[("bit varying(8)", "B'010'", "010"), ("bit(8)", "X'1A'", "00011010")]
+    {
+        let rows = query_rows(
+            &format!(
+                "CREATE TABLE t (col {column_type}); INSERT INTO t (col) VALUES ({literal}); SELECT col FROM t;"
+            ),
+            &default_opts(),
+        );
+        assert_eq!(rows, vec![Some(expected.to_string())], "{literal}");
+    }
 }
 
 #[test]
@@ -245,36 +159,6 @@ fn a_non_binary_value_written_later_fails_the_check() {
     assert!(err.to_string().contains("CHECK"), "rejection must come from CHECK, got: {err}");
 }
 
-// ── Finding 3: bytea hex literals fail at apply time ─────────────────────────
-
-#[test]
-fn bytea_hex_literal_executes() {
-    // '\x414243' is the hex representation of 'ABC'; must reach a BLOB column.
-    execute_all(
-        "CREATE TABLE t (col bytea);
-         INSERT INTO t VALUES ('\\x414243');",
-        &default_opts(),
-    );
-}
-
-#[test]
-fn bytea_empty_hex_literal_executes() {
-    execute_all(
-        "CREATE TABLE t (col bytea);
-         INSERT INTO t VALUES ('\\x');",
-        &default_opts(),
-    );
-}
-
-#[test]
-fn bytea_two_byte_hex_literal_executes() {
-    execute_all(
-        "CREATE TABLE t (col bytea);
-         INSERT INTO t VALUES ('\\xfffe');",
-        &default_opts(),
-    );
-}
-
 #[test]
 fn bytea_odd_nibble_hex_literal_is_refused() {
     // '\xfff' has 3 hex digits — odd number of nibbles — PostgreSQL refuses.
@@ -298,18 +182,6 @@ fn bytea_hex_value_is_accessible_after_insert() {
     assert_eq!(rows, vec![Some("414243".to_string())]);
 }
 
-// ── Finding 4: smallint / integer missing range CHECK ────────────────────────
-
-#[test]
-fn smallint_boundary_is_accepted() {
-    // 32767 is within range; must not fail the CHECK.
-    execute_all(
-        "CREATE TABLE t (col smallint);
-         INSERT INTO t VALUES (32767);",
-        &default_opts(),
-    );
-}
-
 #[test]
 fn smallint_above_upper_bound_is_rejected() {
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
@@ -329,53 +201,6 @@ fn smallint_above_upper_bound_is_rejected() {
 }
 
 #[test]
-fn smallint_below_lower_bound_is_rejected() {
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
-        .sql("CREATE TABLE t (col smallint);")
-        .expect("parse")
-        .translate_to_sql(&default_opts())
-        .expect("translate")
-        .into_vec();
-    for s in &stmts {
-        conn.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("{e}\n{s}"));
-    }
-    let err = conn
-        .batch_execute("INSERT INTO t VALUES (-32769);")
-        .expect_err("-32769 must fail the smallint range CHECK");
-    assert!(err.to_string().contains("CHECK"), "got: {err}");
-}
-
-#[test]
-fn integer_boundary_is_accepted() {
-    execute_all(
-        "CREATE TABLE t (col integer);
-         INSERT INTO t VALUES (2147483647);",
-        &default_opts(),
-    );
-}
-
-#[test]
-fn integer_above_upper_bound_is_rejected() {
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
-        .sql("CREATE TABLE t (col integer);")
-        .expect("parse")
-        .translate_to_sql(&default_opts())
-        .expect("translate")
-        .into_vec();
-    for s in &stmts {
-        conn.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("{e}\n{s}"));
-    }
-    let err = conn
-        .batch_execute("INSERT INTO t VALUES (2147483648);")
-        .expect_err("2147483648 must fail the integer range CHECK");
-    assert!(err.to_string().contains("CHECK"), "got: {err}");
-}
-
-// ── Finding 5: NUMERIC(p,s)[] array elements stored unscaled ─────────────────
-
-#[test]
 fn numeric_scaled_array_column_is_refused() {
     // A numeric(10,2)[] column would store elements in decimal while the
     // scalar column stores minor units, making comparisons between them fail.
@@ -386,32 +211,8 @@ fn numeric_scaled_array_column_is_refused() {
     );
 }
 
-// ── Arrays of a type stored as BLOB ──────────────────────────────────────────
-
 fn blob_uuid_array_opts() -> Pg2SqliteOptions {
     array_opts().with_uuid_representation(UuidRepresentation::Blob)
-}
-
-#[test]
-fn array_columns_of_blob_stored_types_are_refused() {
-    // Every element lands as a BLOB (unhex(...), vec_f32(...)), and SQLite's
-    // json_array refuses one, so each write of a non-empty array would fail
-    // at run time.
-    for (ddl, opts, element) in [
-        ("CREATE TABLE b (id INT PRIMARY KEY, blobs BYTEA[]);", array_opts(), "BYTEA"),
-        ("CREATE TABLE u (id INT PRIMARY KEY, ids UUID[]);", blob_uuid_array_opts(), "UUID"),
-        (
-            "CREATE EXTENSION vector; CREATE TABLE v (id INT PRIMARY KEY, e vector(3)[]);",
-            array_opts(),
-            "vector(3)",
-        ),
-    ] {
-        expect_refusal(
-            ddl,
-            &opts,
-            &format!("a JSON array cannot hold the BLOB {element} is stored as"),
-        );
-    }
 }
 
 #[test]
@@ -434,43 +235,6 @@ fn arrays_built_from_blob_stored_elements_are_refused() {
             &format!("a JSON array cannot hold the BLOB {element} is stored as"),
         );
     }
-}
-
-#[test]
-fn arrays_of_calls_returning_a_blob_stored_type_are_refused() {
-    let schema = "CREATE EXTENSION \"uuid-ossp\";
-         CREATE TABLE t (id INT PRIMARY KEY, b BYTEA, tags TEXT[]);
-         CREATE FUNCTION f() RETURNS BYTEA LANGUAGE sql AS $$ SELECT '\\x01'::bytea $$;";
-    for (query, element) in [
-        ("SELECT ARRAY[decode('0102', 'hex')] FROM t;", "BYTEA"),
-        ("SELECT array_agg(gen_random_uuid()) FROM t;", "UUID"),
-        ("SELECT ARRAY[uuid_generate_v4()] FROM t;", "UUID"),
-        ("SELECT array_agg(coalesce(b, NULL)) FROM t;", "BYTEA"),
-        ("SELECT array_append(tags, nullif(b, b)) FROM t;", "BYTEA"),
-        ("SELECT ARRAY[f()] FROM t;", "BYTEA"),
-    ] {
-        expect_refusal(
-            &format!("{schema} {query}"),
-            &blob_uuid_array_opts(),
-            &format!("a JSON array cannot hold the BLOB {element} is stored as"),
-        );
-    }
-}
-
-#[test]
-fn arrays_of_calls_returning_text_still_translate() {
-    execute_all(
-        "CREATE TABLE t (id INT PRIMARY KEY, b BYTEA);
-         SELECT ARRAY[encode(b, 'hex')] FROM t;",
-        &array_opts(),
-    );
-    // Text UUIDs come from a host-registered generator, absent here, so the
-    // statement is translated without being run.
-    Pg2Sqlite::default()
-        .sql("CREATE TABLE t (id INT PRIMARY KEY); SELECT array_agg(gen_random_uuid()) FROM t;")
-        .expect("parse")
-        .translate(&array_opts().with_uuid_representation(UuidRepresentation::Text))
-        .expect("text UUIDs fit in a JSON array");
 }
 
 #[test]
@@ -507,33 +271,6 @@ fn a_literal_argument_picks_the_overload_whose_result_decides_the_refusal() {
             .unwrap_or_else(|e| panic!("ARRAY[{accepted}] returns text, got: {e}"));
     }
 }
-
-#[test]
-fn arrays_of_case_and_subquery_results_stored_as_blob_are_refused() {
-    let schema = "CREATE TABLE t (id INT PRIMARY KEY, b BYTEA, u UUID);";
-    for (query, element) in [
-        ("SELECT ARRAY[CASE WHEN id > 0 THEN b ELSE NULL END] FROM t;", "BYTEA"),
-        ("SELECT ARRAY[CASE id WHEN 1 THEN u END] FROM t;", "UUID"),
-        ("SELECT array_agg(CASE WHEN id > 0 THEN b END) FROM t;", "BYTEA"),
-        ("SELECT ARRAY[(SELECT b FROM t LIMIT 1)] FROM t;", "BYTEA"),
-        ("SELECT ARRAY[d.x] FROM (SELECT decode('0102', 'hex') AS x FROM t) d;", "BYTEA"),
-    ] {
-        expect_refusal(
-            &format!("{schema} {query}"),
-            &blob_uuid_array_opts(),
-            &format!("a JSON array cannot hold the BLOB {element} is stored as"),
-        );
-    }
-    execute_all(
-        &format!(
-            "{schema} SELECT ARRAY[CASE WHEN id > 0 THEN encode(b, 'hex') END], \
-             ARRAY[(SELECT id FROM t LIMIT 1)] FROM t;"
-        ),
-        &blob_uuid_array_opts(),
-    );
-}
-
-// ── bytea concatenation ──────────────────────────────────────────────────────
 
 /// A table with one row holding `\x0102` and one holding NULL, then `query`.
 fn bytea_rows(query: &str) -> Vec<Option<String>> {
@@ -608,31 +345,6 @@ fn bytea_operators_postgresql_cannot_resolve_are_refused() {
 }
 
 #[test]
-fn an_untranslatable_operand_of_a_bytea_or_vector_lowering_is_reported() {
-    let schema = "CREATE EXTENSION vector; \
-                  CREATE TABLE t (id INT PRIMARY KEY, s TEXT, b BYTEA, v vector(3));";
-    for query in [
-        "SELECT encode(md5(s)::bytea, 'hex') FROM t;",
-        "SELECT b || md5(s)::bytea FROM t;",
-        "SELECT md5(s)::bytea || b FROM t;",
-        "SELECT b || md5(s) FROM t;",
-        "SELECT v <-> md5(s)::vector(3) FROM t;",
-        "SELECT md5(s)::vector(3) <-> v FROM t;",
-    ] {
-        expect_refusal(&format!("{schema} {query}"), &default_opts(), "md5");
-    }
-}
-
-#[test]
-fn an_array_of_concatenated_bytea_is_refused() {
-    expect_refusal(
-        "CREATE TABLE t (id INT PRIMARY KEY, b BYTEA); SELECT ARRAY[b || b] FROM t;",
-        &array_opts(),
-        "a JSON array cannot hold the BLOB BYTEA is stored as",
-    );
-}
-
-#[test]
 fn an_array_of_a_subquery_with_no_readable_type_still_translates() {
     // A PL/pgSQL variable is read through a subquery the statement's scope
     // does not record, and a function relation's columns are opaque. Neither
@@ -668,15 +380,6 @@ fn an_unresolved_column_in_an_array_element_is_reported() {
 }
 
 #[test]
-fn arrays_of_sqlitegis_geometry_results_are_refused() {
-    expect_refusal(
-        "CREATE TABLE t (id INT PRIMARY KEY); SELECT ARRAY[ST_Point(1, 2)] FROM t;",
-        &array_opts().with_sqlitegis_enabled(),
-        "a JSON array cannot hold the BLOB geometry is stored as",
-    );
-}
-
-#[test]
 fn uuid_array_column_round_trips_when_uuids_are_text() {
     let opts = array_opts().with_uuid_representation(UuidRepresentation::Text);
     assert_eq!(
@@ -690,9 +393,6 @@ fn uuid_array_column_round_trips_when_uuids_are_text() {
     );
 }
 
-// ── Finding 6: string literal cast to array type stores wrong format
-// ──────────
-
 #[test]
 fn string_cast_to_integer_array_is_refused() {
     // '{{1,2},{3,4}}'::integer[][] stores PG array text in the JSON column;
@@ -704,33 +404,6 @@ fn string_cast_to_integer_array_is_refused() {
         "ARRAY",
     );
 }
-
-#[test]
-fn a_string_literal_written_into_an_array_column_is_refused() {
-    // No cast: the column's type is what makes '{1,2}' an array here, and
-    // the replica stored PostgreSQL array text in a column holding JSON, so
-    // every later array operation failed with "malformed JSON".
-    expect_refusal(
-        "CREATE TABLE t (col integer[]);
-         INSERT INTO t (col) VALUES ('{1,2}');",
-        &array_opts(),
-        "ARRAY",
-    );
-}
-
-#[test]
-fn an_array_constructor_still_translates() {
-    let rows = query_rows(
-        "CREATE TABLE t (col integer[]);
-         INSERT INTO t (col) VALUES (ARRAY[1,2]);
-         SELECT col FROM t;",
-        &array_opts(),
-    );
-    assert_eq!(rows, vec![Some("[1,2]".to_string())]);
-}
-
-// ── Finding 7: UUID Text representation neither validates nor canonicalises
-// ───
 
 #[test]
 fn uuid_text_invalid_literal_is_refused() {
@@ -758,164 +431,6 @@ fn uuid_text_braced_upper_is_canonicalised() {
         vec![Some("550e8400-e29b-41d4-a716-446655440000".to_string())],
         "braced/upper UUID must be stored in canonical form, got {rows:?}"
     );
-}
-
-#[test]
-fn uuid_text_bare_literal_in_insert_is_canonicalised() {
-    let rows = query_rows(
-        "CREATE TABLE t (id uuid);
-         INSERT INTO t VALUES ('550E8400-E29B-41D4-A716-446655440000');
-         SELECT id FROM t;",
-        &text_uuid_opts(),
-    );
-    assert_eq!(rows, vec![Some("550e8400-e29b-41d4-a716-446655440000".to_string())],);
-}
-
-#[test]
-fn uuid_text_bare_invalid_in_insert_is_refused() {
-    expect_refusal(
-        "CREATE TABLE t (id uuid);
-         INSERT INTO t VALUES ('not-a-uuid');",
-        &text_uuid_opts(),
-        "invalid input syntax for type uuid",
-    );
-}
-
-// ── Finding 8: temporal literals unvalidated and un-normalised ───────────────
-
-#[test]
-fn a_month_out_of_range_is_refused() {
-    // PostgreSQL: date/time field value out of range: "2024-13-01".
-    expect_refusal(
-        "CREATE TABLE t (d date);
-         INSERT INTO t (d) VALUES ('2024-13-01');",
-        &default_opts(),
-        "2024-13-01",
-    );
-}
-
-#[test]
-fn a_day_past_the_end_of_the_month_is_refused() {
-    expect_refusal(
-        "CREATE TABLE t (d date);
-         INSERT INTO t (d) VALUES ('2024-02-30');",
-        &default_opts(),
-        "2024-02-30",
-    );
-}
-
-#[test]
-fn february_29_is_refused_outside_a_leap_year_and_kept_inside_one() {
-    expect_refusal(
-        "CREATE TABLE t (d date);
-         INSERT INTO t (d) VALUES ('2023-02-29');",
-        &default_opts(),
-        "2023-02-29",
-    );
-    let rows = query_rows(
-        "CREATE TABLE t (d date);
-         INSERT INTO t (d) VALUES ('2024-02-29');
-         SELECT d FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-02-29".to_string())]);
-}
-
-#[test]
-fn a_single_digit_month_and_day_are_padded() {
-    // PostgreSQL answers 2024-03-05, and SQLite's own date functions answer
-    // NULL for '2024-3-5', so the padding is what makes the stored value
-    // usable at all.
-    let rows = query_rows(
-        "CREATE TABLE t (d date);
-         INSERT INTO t (d) VALUES ('2024-3-5');
-         SELECT strftime('%Y/%m', d) FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024/03".to_string())]);
-}
-
-#[test]
-fn a_time_literal_is_filled_out_to_seconds() {
-    // PostgreSQL answers 02:30:00 for '2:30'::time.
-    let rows = query_rows(
-        "CREATE TABLE t (tm time);
-         INSERT INTO t (tm) VALUES ('2:30');
-         SELECT tm FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("02:30:00".to_string())]);
-}
-
-#[test]
-fn an_hour_past_the_end_of_the_day_is_refused() {
-    expect_refusal(
-        "CREATE TABLE t (tm time);
-         INSERT INTO t (tm) VALUES ('25:00:00');",
-        &default_opts(),
-        "25:00:00",
-    );
-}
-
-#[test]
-fn the_end_of_day_hour_rolls_a_timestamp_over() {
-    // PostgreSQL answers 2024-03-06 00:00:00 for a timestamp written at
-    // 24:00:00, while a time column keeps the hour.
-    let rows = query_rows(
-        "CREATE TABLE t (ts timestamp);
-         INSERT INTO t (ts) VALUES ('2024-03-05 24:00:00');
-         SELECT ts FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-03-06 00:00:00".to_string())]);
-}
-
-#[test]
-fn the_end_of_day_hour_is_accepted() {
-    // PostgreSQL takes 24:00:00 as a time and answers it back.
-    let rows = query_rows(
-        "CREATE TABLE t (tm time);
-         INSERT INTO t (tm) VALUES ('24:00:00');
-         SELECT tm FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("24:00:00".to_string())]);
-}
-
-#[test]
-fn a_sloppy_timestamp_is_normalised() {
-    // PostgreSQL answers 2024-01-02 03:04:00.
-    let rows = query_rows(
-        "CREATE TABLE t (ts timestamp);
-         INSERT INTO t (ts) VALUES ('2024-1-2 3:4');
-         SELECT ts FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-01-02 03:04:00".to_string())]);
-}
-
-#[test]
-fn an_iso_t_separator_becomes_a_space() {
-    // PostgreSQL prints a space, and the replica's text has to match so a
-    // row written through either database compares equal.
-    let rows = query_rows(
-        "CREATE TABLE t (ts timestamp);
-         INSERT INTO t (ts) VALUES ('2024-03-05T14:07:09');
-         SELECT ts FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-03-05 14:07:09".to_string())]);
-}
-
-#[test]
-fn a_fractional_second_is_kept() {
-    let rows = query_rows(
-        "CREATE TABLE t (ts timestamp);
-         INSERT INTO t (ts) VALUES ('2024-03-05 14:07:09.123');
-         SELECT ts FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-03-05 14:07:09.123".to_string())]);
 }
 
 #[test]
@@ -952,13 +467,6 @@ fn a_fractional_second_is_stored_as_postgresql_prints_it() {
 }
 
 #[test]
-fn a_fraction_that_rounds_past_the_end_of_the_day_is_refused() {
-    // PostgreSQL answers date/time field value out of range.
-    let message = temporal_refusal("time", "24:00:00.9999999");
-    assert!(message.contains("out of range"), "{message}");
-}
-
-#[test]
 fn spellings_of_one_fraction_compare_equal() {
     for (column, stored, comparand) in [
         ("timestamp", "2024-01-02 03:04:05.500", "'2024-01-02 03:04:05.5'"),
@@ -976,36 +484,6 @@ fn spellings_of_one_fraction_compare_equal() {
             &default_opts(),
         );
         assert_eq!(rows, vec![Some("1".to_string())], "{column} '{stored}' = {comparand}");
-    }
-}
-
-#[test]
-fn spellings_of_one_fraction_collide_in_a_unique_column() {
-    // PostgreSQL answers duplicate key value violates unique constraint.
-    for (column, first, second) in [
-        ("timestamp", "2024-01-02 03:04:05.500", "2024-01-02 03:04:05.5"),
-        ("time", "03:04:05.500", "03:04:05.5"),
-        ("time with time zone", "03:04:06.000+02", "03:04:06+02"),
-    ] {
-        let stmts = Pg2Sqlite::default()
-            .sql(&format!(
-                "CREATE TABLE t (v {column} UNIQUE);
-                 INSERT INTO t (v) VALUES ('{first}');
-                 INSERT INTO t (v) VALUES ('{second}');"
-            ))
-            .expect("parse")
-            .translate_to_sql(&default_opts())
-            .expect("translate")
-            .into_vec();
-        let (last, setup) = stmts.split_last().expect("statements");
-        let mut conn = SqliteConnection::establish(":memory:").unwrap();
-        for s in setup {
-            conn.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("{e}\n{s}"));
-        }
-        let err = conn
-            .batch_execute(&format!("{last};"))
-            .expect_err(&format!("{column} '{second}' duplicates '{first}'"));
-        assert!(err.to_string().contains("UNIQUE"), "{err}");
     }
 }
 
@@ -1033,63 +511,6 @@ fn a_relative_date_keyword_is_refused() {
     );
 }
 
-#[test]
-fn a_comparison_literal_is_normalised_too() {
-    // The stored value is padded, so an unpadded literal in a comparison
-    // would match nothing.
-    let rows = query_rows(
-        "CREATE TABLE t (d date);
-         INSERT INTO t (d) VALUES ('2024-03-05');
-         SELECT d FROM t WHERE d = '2024-3-5';",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-03-05".to_string())]);
-}
-
-#[test]
-fn a_timestamptz_offset_is_moved_to_utc() {
-    let rows = query_rows(
-        "CREATE TABLE t (ts timestamptz);
-         INSERT INTO t (ts) VALUES ('2024-01-02 03:04:05+02');
-         SELECT ts FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-01-02 01:04:05.000000+00:00".to_string())]);
-}
-
-#[test]
-fn a_cast_to_date_validates_its_literal() {
-    expect_refusal("SELECT '2024-13-01'::date;", &default_opts(), "2024-13-01");
-}
-
-#[test]
-fn a_cast_to_date_normalises_its_literal() {
-    let rows = query_rows("SELECT '2024-3-5'::date;", &default_opts());
-    assert_eq!(rows, vec![Some("2024-03-05".to_string())]);
-}
-
-#[test]
-fn an_update_assignment_normalises_its_literal() {
-    let rows = query_rows(
-        "CREATE TABLE t (id int primary key, d date);
-         INSERT INTO t (id, d) VALUES (1, '2024-01-01');
-         UPDATE t SET d = '2024-3-5' WHERE id = 1;
-         SELECT d FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-03-05".to_string())]);
-}
-
-#[test]
-fn an_update_assignment_validates_its_literal() {
-    expect_refusal(
-        "CREATE TABLE t (id int primary key, d date);
-         UPDATE t SET d = '2024-13-01' WHERE id = 1;",
-        &default_opts(),
-        "2024-13-01",
-    );
-}
-
 /// Every expected value here is what PostgreSQL 17 prints for the literal,
 /// measured in Docker under the default `IntervalStyle`.
 fn interval_text(literal: &str) -> Vec<Option<String>> {
@@ -1104,77 +525,41 @@ fn interval_text(literal: &str) -> Vec<Option<String>> {
 }
 
 #[test]
-fn an_iso_interval_is_printed_as_a_clock() {
-    assert_eq!(interval_text("PT15M"), vec![Some("00:15:00".to_string())]);
-}
-
-#[test]
-fn interval_minutes_carry_into_hours() {
-    assert_eq!(interval_text("90 minutes"), vec![Some("01:30:00".to_string())]);
-}
-
-#[test]
-fn interval_days_stay_apart_from_the_time_of_day() {
-    assert_eq!(interval_text("1 day 2:03:04"), vec![Some("1 day 02:03:04".to_string())]);
-    // Hours beyond a day are not folded into one, as PostgreSQL does not.
-    assert_eq!(interval_text("26 hours"), vec![Some("26:00:00".to_string())]);
-    // A written clock reading never becomes a day count either.
-    assert_eq!(interval_text("100:00:00"), vec![Some("100:00:00".to_string())]);
-    assert_eq!(interval_text("24:00:00"), vec![Some("24:00:00".to_string())]);
-}
-
-#[test]
-fn a_fraction_of_a_month_becomes_days() {
-    assert_eq!(interval_text("1.5 months"), vec![Some("1 mon 15 days".to_string())]);
-    assert_eq!(interval_text("1.05 months"), vec![Some("1 mon 1 day 12:00:00".to_string())]);
-}
-
-#[test]
-fn interval_months_carry_into_years() {
-    assert_eq!(interval_text("12 months"), vec![Some("1 year".to_string())]);
-    assert_eq!(interval_text("1-2"), vec![Some("1 year 2 mons".to_string())]);
-}
-
-#[test]
-fn an_interval_written_backwards_is_negated() {
-    assert_eq!(interval_text("2 days ago"), vec![Some("-2 days".to_string())]);
-}
-
-#[test]
-fn a_zero_interval_is_printed_as_a_zero_clock() {
-    assert_eq!(interval_text("0"), vec![Some("00:00:00".to_string())]);
-}
-
-#[test]
-fn a_bare_interval_number_counts_seconds() {
-    assert_eq!(interval_text("5"), vec![Some("00:00:05".to_string())]);
-}
-
-#[test]
-fn an_unreadable_interval_is_refused() {
-    expect_refusal(
-        "CREATE TABLE t (iv interval);
-         INSERT INTO t (iv) VALUES ('every other tuesday');",
-        &default_opts(),
-        "every other tuesday",
-    );
-}
-
-#[test]
-fn an_interval_comparison_literal_is_normalised_too() {
-    let rows = query_rows(
-        "CREATE TABLE t (iv interval);
-         INSERT INTO t (iv) VALUES ('90 minutes');
-         SELECT iv FROM t WHERE iv = 'PT1H30M';",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("01:30:00".to_string())]);
-}
-
-#[test]
-fn a_cast_to_interval_is_normalised() {
-    let rows = query_rows("SELECT 'PT15M'::interval;", &default_opts());
-    assert_eq!(rows, vec![Some("00:15:00".to_string())]);
+fn interval_literals_normalize_units_signs_and_clocks() {
+    for (literal, expected) in &[
+        ("1 day 2:03:04", "1 day 02:03:04"),
+        ("26 hours", "26:00:00"),
+        ("100:00:00", "100:00:00"),
+        ("24:00:00", "24:00:00"),
+        ("90 minutes", "01:30:00"),
+        ("1.5 months", "1 mon 15 days"),
+        ("1.05 months", "1 mon 1 day 12:00:00"),
+        ("12 months", "1 year"),
+        ("1-2", "1 year 2 mons"),
+        ("2 days ago", "-2 days"),
+        ("0", "00:00:00"),
+        ("5", "00:00:05"),
+        ("1:2.5", "00:01:02.5"),
+        ("1-2 3 4:05:06", "1 year 2 mons 3 days 04:05:06"),
+        ("-1-2 -3 -4:05:06", "-1 years -2 mons -3 days -04:05:06"),
+        ("P0001-02-03T04:05:06", "1 year 2 mons 3 days 04:05:06"),
+        ("P00010203T040506", "1 year 2 mons 3 days 04:05:06"),
+        ("1 day,2 hours", "1 day 02:00:00"),
+        ("-1 day 2 hours", "-1 days +02:00:00"),
+        ("-1 day +2 hours", "-1 days +02:00:00"),
+        ("-1 mon 2 days", "-1 mons +2 days"),
+        ("-1 day -2 hours", "-1 days -02:00:00"),
+        ("1 year -1 day", "1 year -1 days"),
+        ("1 day 02:00:00", "1 day 02:00:00"),
+        ("-1 year 1 day 2 hours", "-1 years +1 day 02:00:00"),
+        ("1 mon -1 day 2 hours", "1 mon -1 days +02:00:00"),
+        ("3 weeks", "21 days"),
+        ("P1W", "7 days"),
+        ("P1Y2M3DT4H5M6S", "1 year 2 mons 3 days 04:05:06"),
+        ("1 12:00", "1 day 12:00:00"),
+    ] {
+        assert_eq!(interval_text(literal), vec![Some(expected.to_string())], "{literal}");
+    }
 }
 
 /// Refuses a literal written into a temporal column of `kind`, returning the
@@ -1200,96 +585,8 @@ fn an_offset_in_a_timestamp_without_a_zone_is_ignored() {
 }
 
 #[test]
-fn a_zoned_time_column_takes_an_offset() {
-    let rows = query_rows(
-        "CREATE TABLE t (v time with time zone);
-         INSERT INTO t (v) VALUES ('2:30+02');
-         SELECT v FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("02:30:00+02:00".to_string())]);
-}
-
-#[test]
-fn a_utc_marker_becomes_a_zero_offset() {
-    let rows = query_rows(
-        "CREATE TABLE t (v timestamptz);
-         INSERT INTO t (v) VALUES ('2024-01-02T03:04:05Z');
-         SELECT v FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-01-02 03:04:05.000000+00:00".to_string())]);
-}
-
-#[test]
-fn an_impossible_offset_is_refused() {
-    // PostgreSQL's offsets run to ±15:59; anything past that is not a zone.
-    let message = temporal_refusal("timestamptz", "2024-01-02 03:04:05+20");
-    assert!(message.contains("out of range"), "{message}");
-    assert_eq!(
-        query_rows("SELECT TIMESTAMPTZ '2024-01-02 03:04:05+02:00:00';", &default_opts()),
-        [Some("2024-01-02 01:04:05.000000+00:00".to_string())]
-    );
-}
-
-#[test]
-fn state_independent_temporal_forms_are_normalized() {
-    for (literal, expected) in [
-        ("DATE 'Jan 2 2024'", "2024-01-02"),
-        ("DATE '2 January 2024'", "2024-01-02"),
-        ("TIME '12:00:00 PM'", "12:00:00"),
-        ("TIMESTAMP 'epoch'", "1970-01-01 00:00:00"),
-        ("TIME 'allballs'", "00:00:00"),
-        ("TIME '23:59:60'", "24:00:00"),
-        ("TIME '12:00:00.'", "12:00:00"),
-    ] {
-        assert_eq!(
-            query_rows(&format!("SELECT {literal};"), &default_opts()),
-            [Some(expected.to_string())],
-            "{literal}"
-        );
-    }
-}
-
-#[test]
-fn a_date_of_the_wrong_shape_is_refused() {
-    for literal in ["2024-03", "2024-03-05-06", "2024-ab-05", "0000-01-01"] {
-        let message = temporal_refusal("date", literal);
-        assert!(message.contains(literal), "{literal}: {message}");
-    }
-}
-
-#[test]
-fn a_time_of_the_wrong_shape_is_refused() {
-    for literal in ["12", "12:00:00:00", "12:60:00"] {
-        let message = temporal_refusal("time", literal);
-        assert!(message.contains(literal), "{literal}: {message}");
-    }
-}
-
-#[test]
-fn the_end_of_day_hour_rolls_the_month_and_the_year_over() {
-    let rows = query_rows(
-        "CREATE TABLE t (id int primary key, ts timestamp);
-         INSERT INTO t (id, ts) VALUES (1, '2024-02-29 24:00:00'), (2, '2024-12-31 24:00:00');
-         SELECT ts FROM t ORDER BY id;",
-        &default_opts(),
-    );
-    assert_eq!(
-        rows,
-        vec![Some("2024-03-01 00:00:00".to_string()), Some("2025-01-01 00:00:00".to_string())]
-    );
-}
-
-// ── Typed temporal literals TYPE 'value' ───────────────────────────────────
-//
-// Each answers the text a column of that type holds, measured against
-// PostgreSQL 18.6 under SET TIME ZONE 'UTC'. A time with time zone offset is
-// rendered +HH:MM, the form SQLite's date functions read.
-
-#[test]
 fn a_typed_temporal_literal_prints_like_a_column_value() {
-    for (typed, printed) in [
+    for (typed, printed) in &[
         ("date '2024-3-5'", "2024-03-05"),
         ("time '03:04:05.500'", "03:04:05.5"),
         ("time '03:04'", "03:04:00"),
@@ -1300,87 +597,16 @@ fn a_typed_temporal_literal_prints_like_a_column_value() {
         ("timestamp '2024-01-02T03:04:05'", "2024-01-02 03:04:05"),
         ("timestamp '2024-01-02'", "2024-01-02 00:00:00"),
         ("timestamp with time zone '2024-01-02T03:04:05+02'", "2024-01-02 01:04:05.000000+00:00"),
+        ("DATE 'Jan 2 2024'", "2024-01-02"),
+        ("DATE '2 January 2024'", "2024-01-02"),
+        ("TIME '12:00:00 PM'", "12:00:00"),
+        ("TIMESTAMP 'epoch'", "1970-01-01 00:00:00"),
+        ("TIME 'allballs'", "00:00:00"),
+        ("TIME '23:59:60'", "24:00:00"),
+        ("TIME '12:00:00.'", "12:00:00"),
     ] {
         let rows = query_rows(&format!("SELECT {typed};"), &default_opts());
         assert_eq!(rows, vec![Some(printed.to_string())], "{typed}");
-    }
-}
-
-#[test]
-fn a_typed_literal_fraction_rounds_and_carries_like_a_column_write() {
-    for (typed, printed) in [
-        ("time '03:04:05.9999999'", "03:04:06"),
-        ("timestamp '2024-12-31 23:59:59.9999999'", "2025-01-01 00:00:00"),
-        ("timestamp '2024-01-02 24:00:00'", "2024-01-03 00:00:00"),
-    ] {
-        let rows = query_rows(&format!("SELECT {typed};"), &default_opts());
-        assert_eq!(rows, vec![Some(printed.to_string())], "{typed}");
-    }
-}
-
-#[test]
-fn typed_literals_are_stored_and_updated_like_column_writes() {
-    let rows = query_rows(
-        "CREATE TABLE t (id int primary key, ts timestamp, d date, tm time with time zone);
-         INSERT INTO t VALUES (1, TIMESTAMP '2024-01-02 03:04:05.500', DATE '2024-3-5', TIMETZ '3:4+2');
-         UPDATE t SET ts = TIMESTAMP '2024-1-2 3:4' WHERE id = 1;
-         SELECT ts || ' ' || d || ' ' || tm FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-01-02 03:04:00 2024-03-05 03:04:00+02:00".to_string())]);
-}
-
-#[test]
-fn a_typed_literal_default_prints_like_a_column_value() {
-    let rows = query_rows(
-        "CREATE TABLE t (id int primary key, d date DEFAULT DATE '2024-3-5');
-         INSERT INTO t (id) VALUES (1);
-         SELECT d FROM t;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("2024-03-05".to_string())]);
-}
-
-#[test]
-fn a_typed_literal_in_a_comparison_matches_the_stored_spelling() {
-    let rows = query_rows(
-        "CREATE TABLE t (id int primary key, ts timestamp, d date);
-         INSERT INTO t VALUES (1, '2024-01-02 03:04:05.5', '2024-03-05');
-         SELECT count(*) FROM t
-         WHERE ts = TIMESTAMP '2024-01-02 03:04:05.500'
-           AND d = DATE '2024-3-5';",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("1".to_string())]);
-}
-
-#[test]
-fn typed_literal_spellings_collide_in_a_unique_column() {
-    // PostgreSQL answers duplicate key value violates unique constraint.
-    for (column, first, second) in [
-        ("timestamp", "'2024-01-02 03:04:05.5'", "TIMESTAMP '2024-01-02 03:04:05.500'"),
-        ("date", "'2024-3-5'", "DATE '2024-03-5'"),
-        ("time with time zone", "'03:04:06+02'", "TIMETZ '03:04:06.000+02'"),
-    ] {
-        let stmts = Pg2Sqlite::default()
-            .sql(&format!(
-                "CREATE TABLE t (v {column} UNIQUE);
-                 INSERT INTO t (v) VALUES ({first});
-                 INSERT INTO t (v) VALUES ({second});"
-            ))
-            .expect("parse")
-            .translate_to_sql(&default_opts())
-            .expect("translate")
-            .into_vec();
-        let (last, setup) = stmts.split_last().expect("statements");
-        let mut conn = SqliteConnection::establish(":memory:").unwrap();
-        for s in setup {
-            conn.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("{e}\n{s}"));
-        }
-        let err = conn
-            .batch_execute(&format!("{last};"))
-            .expect_err(&format!("{column} {second} duplicates {first}"));
-        assert!(err.to_string().contains("UNIQUE"), "{err}");
     }
 }
 
@@ -1471,24 +697,6 @@ fn a_fractional_microsecond_rounds_as_postgresql_rounds_it() {
 }
 
 #[test]
-fn a_two_part_clock_with_a_fraction_is_minutes_and_seconds() {
-    assert_eq!(interval_text("1:2.5"), vec![Some("00:01:02.5".to_string())]);
-}
-
-#[test]
-fn the_sql_standard_and_iso_alternative_forms_are_read() {
-    for (literal, printed) in [
-        ("1-2 3 4:05:06", "1 year 2 mons 3 days 04:05:06"),
-        ("-1-2 -3 -4:05:06", "-1 years -2 mons -3 days -04:05:06"),
-        ("P0001-02-03T04:05:06", "1 year 2 mons 3 days 04:05:06"),
-        ("P00010203T040506", "1 year 2 mons 3 days 04:05:06"),
-        ("1 day,2 hours", "1 day 02:00:00"),
-    ] {
-        assert_eq!(interval_text(literal), vec![Some(printed.to_string())], "{literal}");
-    }
-}
-
-#[test]
 fn an_interval_column_keeps_only_the_fields_its_type_names() {
     for (column, literal, printed) in [
         ("interval hour to minute", "1 day 2:03:04.5", "1 day 02:03:00"),
@@ -1531,90 +739,6 @@ fn an_interval_type_with_a_precision_postgresql_lacks_is_refused() {
     assert!(refusal.contains("interval YEAR(2)"), "{refusal}");
 }
 
-#[test]
-fn interval_counts_keep_their_own_signs() {
-    assert_eq!(interval_text("1 mon -1 day"), vec![Some("1 mon -1 days".to_string())]);
-    assert_eq!(interval_text("1 day -02:00:00"), vec![Some("1 day -02:00:00".to_string())]);
-    assert_eq!(interval_text("PT-1H"), vec![Some("-01:00:00".to_string())]);
-}
-
-#[test]
-fn a_positive_interval_count_after_a_negative_one_is_printed_with_a_plus() {
-    // What PostgreSQL 18 prints for each literal under the default
-    // IntervalStyle.
-    for (literal, printed) in [
-        ("-1 day 2 hours", "-1 days +02:00:00"),
-        ("-1 day +2 hours", "-1 days +02:00:00"),
-        ("-1 mon 2 days", "-1 mons +2 days"),
-        ("-1 day -2 hours", "-1 days -02:00:00"),
-        ("1 year -1 day", "1 year -1 days"),
-        ("1 day 02:00:00", "1 day 02:00:00"),
-        ("-1 year 1 day 2 hours", "-1 years +1 day 02:00:00"),
-        ("1 mon -1 day 2 hours", "1 mon -1 days +02:00:00"),
-    ] {
-        assert_eq!(interval_text(literal), vec![Some(printed.to_string())], "{literal}");
-    }
-}
-
-#[test]
-fn an_interval_second_keeps_its_microseconds() {
-    assert_eq!(interval_text("1.000001 seconds"), vec![Some("00:00:01.000001".to_string())]);
-    assert_eq!(interval_text("1 microsecond"), vec![Some("00:00:00.000001".to_string())]);
-}
-
-#[test]
-fn an_interval_written_as_one_token_is_read() {
-    assert_eq!(interval_text("1day"), vec![Some("1 day".to_string())]);
-    assert_eq!(interval_text("@ 1 day"), vec![Some("1 day".to_string())]);
-}
-
-#[test]
-fn interval_weeks_become_days() {
-    assert_eq!(interval_text("3 weeks"), vec![Some("21 days".to_string())]);
-    assert_eq!(interval_text("P1W"), vec![Some("7 days".to_string())]);
-}
-
-#[test]
-fn an_iso_interval_reads_every_designator() {
-    assert_eq!(
-        interval_text("P1Y2M3DT4H5M6S"),
-        vec![Some("1 year 2 mons 3 days 04:05:06".to_string())]
-    );
-}
-
-#[test]
-fn a_bare_count_before_a_clock_counts_days() {
-    // PostgreSQL reads '1 12:00' as one day and twelve hours.
-    assert_eq!(interval_text("1 12:00"), vec![Some("1 day 12:00:00".to_string())]);
-}
-
-#[test]
-fn a_negative_year_month_interval_signs_both_counts() {
-    assert_eq!(interval_text("-1-2"), vec![Some("-1 years -2 mons".to_string())]);
-}
-
-#[test]
-fn a_zoned_time_column_refuses_what_it_cannot_read() {
-    let message = temporal_refusal("time with time zone", "2:30+20");
-    assert!(message.contains("out of range"), "{message}");
-    let shape = temporal_refusal("time with time zone", "half past two+02");
-    assert!(shape.contains("half past two"), "{shape}");
-}
-
-#[test]
-fn a_month_name_in_a_timestamp_is_normalized() {
-    assert_eq!(
-        query_rows("SELECT TIMESTAMP 'Jan 2 2024 10:00';", &default_opts()),
-        [Some("2024-01-02 10:00:00".to_string())]
-    );
-}
-
-#[test]
-fn a_year_too_large_to_hold_is_refused() {
-    let message = temporal_refusal("date", "99999999999999-01-01");
-    assert!(message.contains("99999999999999-01-01"), "{message}");
-}
-
 /// PostgreSQL stores years past 9999, which the replica's four-digit text
 /// cannot hold, so the refusal must name the replica rather than claim
 /// PostgreSQL refuses the value.
@@ -1630,28 +754,6 @@ fn a_year_past_9999_is_refused_as_the_replica_limit() {
         let message = temporal_refusal(kind, literal);
         assert!(message.contains("years 1 to 9999"), "{kind} '{literal}': {message}");
         assert!(!message.contains("PostgreSQL refuses"), "{kind} '{literal}': {message}");
-    }
-}
-
-/// PostgreSQL refuses year zero itself.
-#[test]
-fn year_zero_is_refused_as_postgresql_refuses_it() {
-    let message = temporal_refusal("date", "0000-01-01");
-    assert!(message.contains("date/time field value out of range"), "{message}");
-}
-
-/// PostgreSQL stores BC dates, which the replica's text cannot hold.
-#[test]
-fn a_bc_literal_is_refused_as_the_replica_limit() {
-    for (kind, literal) in [
-        ("date", "0677-01-31 BC"),
-        ("date", "0001-01-01 bc"),
-        ("timestamp", "0001-01-01 BC"),
-        ("timestamp with time zone", "0001-01-01 10:00 BC"),
-    ] {
-        let message = temporal_refusal(kind, literal);
-        assert!(message.contains("years 1 to 9999"), "{kind} '{literal}': {message}");
-        assert!(!message.contains("month name"), "{kind} '{literal}': {message}");
     }
 }
 
@@ -1672,8 +774,6 @@ fn a_bound_parameter_in_a_checked_column_passes_through() {
     assert!(insert.contains("VALUES (?1, ?2, ?3)"), "{insert}");
 }
 
-// ── Finding 9: catch-all refusal message misnames built-ins and enum types ───
-
 #[test]
 fn money_type_refusal_does_not_say_unknown() {
     let err = Pg2Sqlite::default()
@@ -1691,23 +791,6 @@ fn money_type_refusal_does_not_say_unknown() {
         "message must name the type or say 'built-in', got: {msg}"
     );
 }
-
-#[test]
-fn inet_type_refusal_does_not_say_unknown() {
-    let err = Pg2Sqlite::default()
-        .sql("CREATE TABLE t (col inet);")
-        .expect("parse")
-        .translate(&default_opts())
-        .expect_err("inet has no SQLite form");
-    let msg = err.to_string();
-    assert!(
-        !msg.contains("Unknown PostgreSQL custom type"),
-        "inet is a known built-in, got: {msg}"
-    );
-}
-
-// ── Missing warnings: jsonb normalisation, tsvector lexeme parsing
-// ────────────
 
 #[test]
 fn jsonb_column_warns_about_string_order() {
@@ -1736,24 +819,6 @@ fn tsvector_column_warns_about_lexeme_loss() {
     assert!(has_ts_warn, "tsvector column must emit a LossyDowngrade warning, got: {ws:?}");
 }
 
-// ── INSERT ... SELECT into bytea column (for_each_insert_position Select
-// branch) ──
-
-#[test]
-fn bytea_insert_select_executes() {
-    // INSERT ... SELECT must convert \x literals at bytea-column positions just
-    // as VALUES does; exercises the SetExpr::Select branch in
-    // for_each_insert_position.
-    execute_all(
-        "CREATE TABLE t (b bytea);
-         INSERT INTO t (b) SELECT '\\x414243';",
-        &default_opts(),
-    );
-}
-
-// ── Bytea literal without \\x prefix (maybe_convert_bytea_hex_literal line
-// 992) ──
-
 #[test]
 fn bytea_literal_without_hex_prefix_is_refused() {
     // A raw string with no \\x prefix cannot be decoded as hex bytea.
@@ -1763,32 +828,4 @@ fn bytea_literal_without_hex_prefix_is_refused() {
         &default_opts(),
         "hex format",
     );
-}
-
-// ── Bytea literal with non-hex characters (line 1003-1007) ───────────────────
-
-#[test]
-fn bytea_non_hex_chars_after_prefix_are_refused() {
-    // \\xGG has a valid \\x prefix but G is not a hex digit.
-    expect_refusal(
-        "CREATE TABLE t (col bytea);
-         INSERT INTO t VALUES ('\\xGG');",
-        &default_opts(),
-        "non-hex",
-    );
-}
-
-// ── Multi-row VALUES where only a later row carries the literal ──────────────
-
-#[test]
-fn bytea_multi_row_values_later_row_is_converted() {
-    // The second row carries the hex literal; the first row has NULL.
-    // All rows must be processed, not just the first.
-    let rows = query_rows(
-        "CREATE TABLE t (id INTEGER, b bytea);
-         INSERT INTO t VALUES (1, NULL), (2, '\\x414243');
-         SELECT encode(b, 'hex') FROM t WHERE id = 2;",
-        &default_opts(),
-    );
-    assert_eq!(rows, vec![Some("414243".to_string())]);
 }

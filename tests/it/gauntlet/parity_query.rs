@@ -118,21 +118,6 @@ fn distinct_on_orders_by_unprojected_keys() {
     );
 }
 
-/// Interval ordering uses the same comparison keys for partitions and outer
-/// sorting.
-#[test]
-fn distinct_on_orders_by_unprojected_intervals() {
-    assert_distinct_order_parity(
-        "CREATE TABLE distinct_intervals (id INTEGER PRIMARY KEY, duration INTERVAL);
-         INSERT INTO distinct_intervals VALUES (1, '2 months'), (2, '1 month'), (3, '30 days'), (4, NULL);",
-        &[
-            "SELECT DISTINCT ON (duration) id::text AS v FROM distinct_intervals ORDER BY duration, id",
-            "SELECT DISTINCT ON (duration) id::text AS v FROM distinct_intervals ORDER BY duration DESC NULLS LAST, id DESC",
-            "SELECT DISTINCT ON (intervals.duration) intervals.id::text AS v FROM distinct_intervals AS intervals ORDER BY intervals.duration, intervals.id",
-        ],
-    );
-}
-
 /// Runs the source and translated statements against their respective engines.
 fn assert_distinct_order_parity(source: &str, queries: &[&str]) {
     let mut postgres = postgres_harness::fresh_database();

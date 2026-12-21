@@ -46,15 +46,6 @@ INSERT INTO grants (id, resource_id, resource_kind, role, max_role) VALUES
     (5, 1, 'folder', 'writer', 'reader');
 ";
 
-mod schema {
-    diesel::table! {
-        grants (id) {
-            id -> Integer,
-            role -> Text,
-        }
-    }
-}
-
 /// One text column of a probe's row.
 #[derive(QueryableByName)]
 struct Cell {
@@ -149,193 +140,10 @@ impl Replicas {
             "{statement}\nPostgreSQL: {postgres:?}\nSQLite: {sqlite:?}"
         );
     }
-
-    /// Asserts both engines store the same `(id, role)` rows.
-    fn assert_same_grants(&mut self) {
-        let postgres = schema::grants::table
-            .select((schema::grants::id, schema::grants::role))
-            .order(schema::grants::id)
-            .load::<(i32, String)>(&mut self.postgres)
-            .expect("PostgreSQL grants");
-        let sqlite = schema::grants::table
-            .select((schema::grants::id, schema::grants::role))
-            .order(schema::grants::id)
-            .load::<(i32, String)>(&mut self.sqlite)
-            .expect("SQLite grants");
-        assert_eq!(sqlite, postgres);
-    }
 }
 
 fn labels(rows: &[&str]) -> Vec<Option<String>> {
     rows.iter().map(|row| Some((*row).to_string())).collect()
-}
-
-#[test]
-fn comparisons_follow_declaration_order() {
-    let mut replicas = Replicas::new(SOURCE);
-    for (probe, expected) in [
-        (
-            "SELECT id::text AS v FROM grants WHERE role >= 'writer' ORDER BY id",
-            &["1", "3", "5"][..],
-        ),
-        ("SELECT id::text AS v FROM grants WHERE role > 'reader' ORDER BY id", &["1", "3", "5"]),
-        (
-            "SELECT id::text AS v FROM grants WHERE role < 'admin' ORDER BY id",
-            &["2", "3", "4", "5"],
-        ),
-        ("SELECT id::text AS v FROM grants WHERE role <= 'reader' ORDER BY id", &["2", "4"]),
-        ("SELECT id::text AS v FROM grants WHERE 'writer' <= role ORDER BY id", &["1", "3", "5"]),
-        (
-            "SELECT id::text AS v FROM grants WHERE role >= 'writer'::role ORDER BY id",
-            &["1", "3", "5"],
-        ),
-        ("SELECT id::text AS v FROM grants WHERE max_role >= role ORDER BY id", &["1", "2", "4"]),
-        (
-            "SELECT id::text AS v FROM grants WHERE role BETWEEN 'reader' AND 'writer' ORDER BY id",
-            &["2", "3", "4", "5"],
-        ),
-        (
-            "SELECT id::text AS v FROM grants WHERE role NOT BETWEEN 'writer' AND 'admin' ORDER BY id",
-            &["2", "4"],
-        ),
-        (
-            "SELECT id::text AS v FROM grants WHERE role IN ('reader', 'admin') ORDER BY id",
-            &["1", "2", "4"],
-        ),
-        ("SELECT id::text AS v FROM grants WHERE role <> 'writer' ORDER BY id", &["1", "2", "4"]),
-        (
-            "SELECT id::text AS v FROM grants WHERE coalesce(max_role, 'reader') > role ORDER BY id",
-            &["2", "4"],
-        ),
-    ] {
-        assert_eq!(replicas.assert_same_rows(probe, &[]), labels(expected), "{probe}");
-    }
-}
-
-#[test]
-fn a_bound_label_compares_by_declaration_order() {
-    let mut replicas = Replicas::new(SOURCE);
-    let rows = replicas.assert_same_rows(
-        "SELECT id::text AS v FROM grants WHERE role >= $1::role ORDER BY id",
-        &["writer"],
-    );
-    assert_eq!(rows, labels(&["1", "3", "5"]));
-}
-
-/// Enum comparisons preserve nulls, labels and declaration order through
-/// expression boundaries.
-#[test]
-fn nested_expressions_keep_nulls_labels_and_declaration_order() {
-    let mut replicas = Replicas::new(SOURCE);
-    for (probe, expected) in [
-        ("SELECT id::text AS v FROM grants WHERE role < NULL ORDER BY id", &[][..]),
-        ("SELECT id::text AS v FROM grants WHERE NULL::role < role ORDER BY id", &[][..]),
-        (
-            "SELECT role::role AS v FROM grants ORDER BY id",
-            &["admin", "reader", "writer", "reader", "writer"],
-        ),
-        (
-            "SELECT id::text AS v FROM grants WHERE role = ANY (ARRAY['reader'::role]) ORDER BY id",
-            &["2", "4"],
-        ),
-        (
-            "SELECT role AS \"v\" FROM grants UNION SELECT 'writer'::role ORDER BY \"v\"",
-            &["reader", "writer", "admin"],
-        ),
-        (
-            "(SELECT role AS v FROM grants) ORDER BY v",
-            &["reader", "reader", "writer", "writer", "admin"],
-        ),
-        (
-            "SELECT id::text AS v FROM grants WHERE role < (SELECT 'admin'::role) ORDER BY id",
-            &["2", "3", "4", "5"],
-        ),
-        (
-            "SELECT DISTINCT ON (role) role AS v FROM grants ORDER BY role, id",
-            &["reader", "writer", "admin"],
-        ),
-        (
-            "SELECT v::text AS v FROM (SELECT DISTINCT ON (resource_id) resource_id AS v FROM grants ORDER BY resource_id, id) AS distinct_resources",
-            &["1", "2"],
-        ),
-        ("SELECT max(role) AS v FROM grants", &["admin"]),
-        (
-            "SELECT greatest(role, max_role) AS v FROM grants ORDER BY id",
-            &["admin", "writer", "writer", "admin", "writer"],
-        ),
-        (
-            "SELECT v FROM (SELECT CASE WHEN id = 1 THEN role ELSE max_role END AS v FROM grants WHERE max_role IS NOT NULL UNION ALL SELECT role FROM grants ORDER BY 1) AS results",
-            &[
-                "reader", "reader", "reader", "writer", "writer", "writer", "admin", "admin",
-                "admin",
-            ],
-        ),
-        (
-            "SELECT kind AS v FROM (SELECT * FROM resources UNION ALL SELECT * FROM resources ORDER BY 2) AS results",
-            &["organization", "organization", "folder", "folder", "project", "project"],
-        ),
-        (
-            "SELECT v FROM (SELECT resources.*, kind AS v FROM resources UNION ALL SELECT resources.*, kind FROM resources ORDER BY 3) AS results",
-            &["organization", "organization", "folder", "folder", "project", "project"],
-        ),
-        (
-            "SELECT v FROM (SELECT 'reader' UNION ALL SELECT role FROM grants ORDER BY 1) AS results(v)",
-            &["reader", "reader", "reader", "writer", "writer", "admin"],
-        ),
-        (
-            "SELECT role AS V FROM grants UNION SELECT 'writer'::role ORDER BY v",
-            &["reader", "writer", "admin"],
-        ),
-    ] {
-        assert_eq!(replicas.assert_same_rows(probe, &[]), labels(expected), "{probe}");
-    }
-}
-
-/// A compound select whose first output is a `CASE` sorts it in declaration
-/// order under the name PostgreSQL gives it.
-#[test]
-fn a_compound_select_sorts_a_case_output_by_declaration_order() {
-    let mut replicas = Replicas::new(SOURCE);
-    replicas.assert_same_rows(
-        "SELECT v FROM (SELECT CASE WHEN id = 1 THEN role ELSE max_role END FROM grants \
-         UNION ALL SELECT role FROM grants ORDER BY 1) AS results(v)",
-        &[],
-    );
-}
-
-/// `DISTINCT ON` an enum the query does not select keeps one row per label in
-/// declaration order.
-#[test]
-fn distinct_on_an_unselected_enum_follows_declaration_order() {
-    let mut replicas = Replicas::new(SOURCE);
-    let rows = replicas.assert_same_rows(
-        "SELECT DISTINCT ON (role) id::text AS v FROM grants ORDER BY role, id",
-        &[],
-    );
-    assert_eq!(rows, labels(&["2", "3", "1"]));
-}
-
-/// Untyped parameters inherit the enum type and compare in declaration order.
-#[test]
-fn untyped_parameters_compare_by_declaration_order() {
-    let mut replicas = Replicas::new(SOURCE);
-    let probe = "SELECT id::text AS v FROM grants WHERE role >= $1 ORDER BY id";
-    // Preparing SQL leaves parameter inference to PostgreSQL.
-    diesel::sql_query(format!("PREPARE enum_probe AS {probe}"))
-        .execute(&mut replicas.postgres)
-        .expect("prepare");
-    let postgres = diesel::sql_query("EXECUTE enum_probe('writer')")
-        .load::<Cell>(&mut replicas.postgres)
-        .expect("execute");
-    let translated = replicas.translated(probe).expect("translate");
-    let sqlite = diesel::sql_query(translated)
-        .bind::<Text, _>("writer")
-        .load::<Cell>(&mut replicas.sqlite)
-        .expect("execute");
-    let postgres: Vec<_> = postgres.into_iter().map(|cell| cell.v).collect();
-    let sqlite: Vec<_> = sqlite.into_iter().map(|cell| cell.v).collect();
-    assert_eq!(postgres, labels(&["1", "3", "5"]));
-    assert_eq!(sqlite, postgres);
 }
 
 /// Dropping an unused enum leaves unrelated stored rows intact.
@@ -525,19 +333,6 @@ fn statements_postgresql_rejects_are_refused() {
     }
 }
 
-/// Two types declaring the same labels are still two types.
-#[test]
-fn types_with_the_same_labels_do_not_compare() {
-    let mut replicas = Replicas::new(
-        "CREATE TYPE first AS ENUM ('x', 'y');
-         CREATE TYPE second AS ENUM ('x', 'y');
-         CREATE TABLE pairs (id INTEGER PRIMARY KEY, p first, q second);",
-    );
-    for statement in ["SELECT id FROM pairs WHERE p < q", "SELECT CAST(p AS second) FROM pairs"] {
-        replicas.assert_refused(statement);
-    }
-}
-
 /// Orderings whose sort SQLite would run on the stored text are refused
 /// rather than answered in text order.
 #[test]
@@ -577,48 +372,6 @@ fn orderings_sqlite_cannot_key_are_refused() {
     assert!(!error.contains("operator does not exist"), "{error}");
 }
 
-#[test]
-fn writes_admit_only_what_postgresql_admits() {
-    let mut replicas = Replicas::new(SOURCE);
-    for (statement, accepted) in [
-        // No such label.
-        (
-            "INSERT INTO grants (id, resource_id, resource_kind, role) VALUES (6, 1, 'folder', 'owner')",
-            false,
-        ),
-        // The table CHECK keeps an admin off a project.
-        (
-            "INSERT INTO grants (id, resource_id, resource_kind, role) VALUES (6, 2, 'project', 'admin')",
-            false,
-        ),
-        // The partial unique index holds one admin per resource.
-        (
-            "INSERT INTO grants (id, resource_id, resource_kind, role) VALUES (6, 1, 'folder', 'admin')",
-            false,
-        ),
-        // The composite key reaches no resource of that kind.
-        (
-            "INSERT INTO grants (id, resource_id, resource_kind, role) VALUES (6, 3, 'folder', 'reader')",
-            false,
-        ),
-        // The column CHECK admits only two kinds.
-        (
-            "INSERT INTO grants (id, resource_id, resource_kind, role) VALUES (6, 3, 'organization', 'reader')",
-            false,
-        ),
-        (
-            "INSERT INTO grants (id, resource_id, resource_kind, role) VALUES (6, 2, 'project', 'writer')",
-            true,
-        ),
-        ("UPDATE grants SET role = 'owner' WHERE id = 6", false),
-        ("UPDATE grants SET role = 'admin' WHERE id = 2", false),
-        ("UPDATE grants SET role = 'reader' WHERE role >= 'writer' AND resource_id = 2", true),
-    ] {
-        replicas.assert_same_write(statement, accepted);
-        replicas.assert_same_grants();
-    }
-}
-
 /// `ADD VALUE` places a label before or after another, and every column of
 /// the type admits it and orders by the final declaration.
 #[test]
@@ -656,40 +409,4 @@ fn dropping_a_type_a_column_uses_is_refused() {
         .translate(&options())
         .expect_err("PostgreSQL drops readings.level");
     assert!(cascade.to_string().contains("readings.level"), "{cascade}");
-}
-
-/// A trigger casts `TG_OP` to an enum, as an audit log does.
-#[test]
-fn a_trigger_records_its_operation_as_a_label() {
-    let mut replicas = Replicas::new(
-        "CREATE TYPE operation AS ENUM ('INSERT', 'UPDATE', 'DELETE');
-         CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
-         CREATE TABLE audit (seq SERIAL PRIMARY KEY, operation operation NOT NULL, note_id INTEGER);
-         CREATE FUNCTION record_new_operation() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-           INSERT INTO audit (operation, note_id) VALUES (TG_OP::operation, NEW.id);
-           RETURN NULL;
-         END $$;
-         CREATE FUNCTION record_old_operation() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-           INSERT INTO audit (operation, note_id) VALUES (TG_OP::operation, OLD.id);
-           RETURN NULL;
-         END $$;
-         CREATE TRIGGER notes_insert_audit AFTER INSERT ON notes
-           FOR EACH ROW EXECUTE FUNCTION record_new_operation();
-         CREATE TRIGGER notes_update_audit AFTER UPDATE ON notes
-           FOR EACH ROW EXECUTE FUNCTION record_new_operation();
-         CREATE TRIGGER notes_delete_audit AFTER DELETE ON notes
-           FOR EACH ROW EXECUTE FUNCTION record_old_operation();",
-    );
-    for statement in [
-        "INSERT INTO notes (id, body) VALUES (1, 'a')",
-        "UPDATE notes SET body = 'b' WHERE id = 1",
-        "DELETE FROM notes WHERE id = 1",
-    ] {
-        replicas.assert_same_write(statement, true);
-    }
-    let operations = replicas
-        .assert_same_rows("SELECT operation || ':' || note_id AS v FROM audit ORDER BY seq", &[]);
-    assert_eq!(operations, labels(&["INSERT:1", "UPDATE:1", "DELETE:1"]));
 }

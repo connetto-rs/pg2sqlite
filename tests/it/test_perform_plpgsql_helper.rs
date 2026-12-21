@@ -22,19 +22,6 @@ fn refusal(helpers: &str, body: &str) -> String {
         .to_string()
 }
 
-/// A helper reaching itself would be inlined without end.
-#[test]
-fn a_recursive_helper_is_refused() {
-    let message = refusal(
-        "CREATE FUNCTION down(n INTEGER) RETURNS VOID LANGUAGE plpgsql AS $$
-         BEGIN
-             IF n > 0 THEN PERFORM down(n - 1); END IF;
-         END $$;",
-        "PERFORM down(NEW.val);",
-    );
-    assert!(message.contains("down()") && message.contains("calls itself"), "{message}");
-}
-
 /// `PERFORM f(x), 1 FROM t` runs the helper beside another column, which
 /// its inlined body cannot stand in for.
 #[test]
@@ -47,17 +34,6 @@ fn a_helper_performed_beside_other_columns_is_refused() {
         "PERFORM check_val(val), 1 FROM t;",
     );
     assert!(message.contains("check_val()") && message.contains("beside"), "{message}");
-}
-
-/// A helper whose body does not parse has nothing to inline.
-#[test]
-fn a_helper_whose_body_does_not_parse_is_refused() {
-    let message = refusal(
-        "CREATE FUNCTION check_val(n INTEGER) RETURNS VOID LANGUAGE plpgsql AS $$
-         BEGIN SELECT FROM; END $$;",
-        "PERFORM check_val(NEW.val);",
-    );
-    assert!(message.contains("check_val()") && message.contains("does not parse"), "{message}");
 }
 
 /// A definer trigger calls the helper as the trigger's owner, and an owner

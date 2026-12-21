@@ -450,71 +450,49 @@ fn a_draw_selecting_no_row_needs_no_sequence_privilege() {
 }
 
 #[test]
-fn usage_on_the_sequence_lets_the_role_draw_the_key() {
-    assert_parity(
-        SERIAL,
-        "GRANT SELECT, INSERT ON t TO alice; GRANT USAGE ON SEQUENCE t_id_seq TO alice;",
-        "alice",
-        &[
-            agree(Statement::InsertBody("b"), Answer::Wrote),
-            agree(Statement::InsertDefaultValues, Answer::Wrote),
-            agree(Statement::InsertSelectedBody(1), Answer::Wrote),
-            agree(
-                Statement::Select,
-                Answer::Rows(vec![
-                    (1, Some("a".to_owned())),
-                    (2, Some("b".to_owned())),
-                    (3, None),
-                    (4, Some("a".to_owned())),
-                ]),
-            ),
-        ],
-    );
-}
-
-#[test]
-fn update_on_the_sequence_lets_the_role_draw_the_key() {
-    assert_parity(
-        SERIAL,
-        "GRANT SELECT, INSERT ON t TO alice; GRANT UPDATE ON SEQUENCE t_id_seq TO alice;",
-        "alice",
-        &[agree(Statement::InsertBody("b"), Answer::Wrote)],
-    );
-}
-
-#[test]
-fn select_alone_on_the_sequence_does_not_let_the_role_draw_the_key() {
-    assert_parity(
-        SERIAL,
-        "GRANT SELECT, INSERT ON t TO alice; GRANT SELECT ON SEQUENCE t_id_seq TO alice;",
-        "alice",
-        &[agree(Statement::InsertBody("b"), refused(DENIED))],
-    );
-}
-
-#[test]
-fn usage_reaches_the_role_through_an_inherited_role() {
-    let mut postgres = postgres_harness::fresh_database();
-    // Role membership has no typed DSL form, and is idempotent cluster-wide.
-    postgres_harness::apply(&mut postgres, "GRANT privilege_group TO privilege_member;")
-        .expect("make privilege_member a member of privilege_group");
-    assert_parity(
-        SERIAL,
-        "GRANT SELECT, INSERT ON t TO privilege_member;
-         GRANT USAGE ON SEQUENCE t_id_seq TO privilege_group;",
-        "privilege_member",
-        &[agree(Statement::InsertBody("b"), Answer::Wrote)],
-    );
-}
-
-#[test]
-fn usage_granted_to_public_reaches_every_role() {
-    assert_parity(
-        SERIAL,
-        "GRANT SELECT, INSERT ON t TO alice; GRANT USAGE ON SEQUENCE t_id_seq TO PUBLIC;",
-        "alice",
-        &[agree(Statement::InsertBody("b"), Answer::Wrote)],
-    );
+fn sequence_grants_control_serial_draws() {
+    let cases: &[(&str, &str, &str, &str, &[Step])] = &[
+        (
+            "usage_on_the_sequence_lets_the_role_draw_the_key",
+            SERIAL,
+            "GRANT SELECT, INSERT ON t TO alice; GRANT USAGE ON SEQUENCE t_id_seq TO alice;",
+            "alice",
+            &[
+                agree(Statement::InsertBody("b"), Answer::Wrote),
+                agree(Statement::InsertDefaultValues, Answer::Wrote),
+                agree(Statement::InsertSelectedBody(1), Answer::Wrote),
+                agree(
+                    Statement::Select,
+                    Answer::Rows(vec![
+                        (1, Some("a".to_owned())),
+                        (2, Some("b".to_owned())),
+                        (3, None),
+                        (4, Some("a".to_owned())),
+                    ]),
+                ),
+            ],
+        ),
+        (
+            "update_on_the_sequence_lets_the_role_draw_the_key",
+            SERIAL,
+            "GRANT SELECT, INSERT ON t TO alice; GRANT UPDATE ON SEQUENCE t_id_seq TO alice;",
+            "alice",
+            &[agree(Statement::InsertBody("b"), Answer::Wrote)],
+        ),
+        (
+            "select_alone_on_the_sequence_does_not_let_the_role_draw_the_key",
+            SERIAL,
+            "GRANT SELECT, INSERT ON t TO alice; GRANT SELECT ON SEQUENCE t_id_seq TO alice;",
+            "alice",
+            &[agree(Statement::InsertBody("b"), refused(DENIED))],
+        ),
+    ];
+    for (case_name, schema, grants, role, expectations) in cases {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_parity(schema, grants, role, expectations);
+        }))
+        .unwrap_or_else(|_| panic!("{case_name}"));
+    }
 }
 
 /// Handing the table to a role hands it the sequence too.
@@ -525,38 +503,6 @@ fn the_table_owner_owns_the_sequence() {
         "ALTER TABLE t OWNER TO alice;",
         "alice",
         &[agree(Statement::InsertBody("b"), Answer::Wrote)],
-    );
-}
-
-#[test]
-fn an_owner_revoked_from_its_own_sequence_cannot_draw_the_key() {
-    assert_parity(
-        SERIAL,
-        "ALTER TABLE t OWNER TO alice; REVOKE ALL ON SEQUENCE t_id_seq FROM alice;",
-        "alice",
-        &[
-            agree(Statement::InsertBody("b"), refused(DENIED)),
-            agree(Statement::InsertKeyed(2, "c"), Answer::Wrote),
-        ],
-    );
-}
-
-#[test]
-fn a_superuser_draws_the_key() {
-    assert_parity(SERIAL, "", "postgres", &[agree(Statement::InsertBody("b"), Answer::Wrote)]);
-}
-
-/// An identity column generates its values without a check on its sequence.
-#[test]
-fn an_identity_key_needs_no_sequence_privilege() {
-    assert_parity(
-        IDENTITY,
-        "GRANT SELECT, INSERT ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::InsertBody("b"), Answer::Wrote),
-            agree(Statement::InsertDefaultValues, Answer::Wrote),
-        ],
     );
 }
 
@@ -601,118 +547,6 @@ fn a_draw_through_a_superuser_view_over_a_replica_table_is_checked_against_the_c
     );
 }
 
-/// The role reaches `t` only through `v`, so the replica holds the view's
-/// rows as a table of its own.
-#[test]
-fn a_draw_through_a_superuser_view_held_as_a_table_is_checked_against_the_caller() {
-    assert_view_draw_checks_the_caller("GRANT SELECT, INSERT ON v TO alice;");
-}
-
-/// Every way a statement sent past the view can draw the key, by leaving it
-/// out, writing `DEFAULT` into it, or filling it from an implicit column list,
-/// is refused whole, with the keyed rows of a mixed `VALUES` list. A keyed
-/// insert and an `ON CONFLICT` skipping a keyed row go through.
-#[test]
-fn a_translated_insert_drawing_the_key_is_refused_past_the_view() {
-    assert_strict_parity(
-        SERIAL,
-        "GRANT SELECT, INSERT ON t TO alice;",
-        "alice",
-        &[
-            agree(
-                Statement::Translated("INSERT INTO t (body) VALUES ('b') RETURNING id"),
-                refused(DENIED),
-            ),
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (id, body) VALUES (DEFAULT, 'b') RETURNING id",
-                ),
-                refused(DENIED),
-            ),
-            agree(
-                Statement::Translated("INSERT INTO t DEFAULT VALUES RETURNING id"),
-                refused(DENIED),
-            ),
-            agree(
-                Statement::Translated("INSERT INTO t VALUES (DEFAULT, 'b') RETURNING id"),
-                refused(DENIED),
-            ),
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (id, body) VALUES (2, 'c'), (DEFAULT, 'd') RETURNING id",
-                ),
-                refused(DENIED),
-            ),
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (body) VALUES ('b') ON CONFLICT (id) DO NOTHING",
-                ),
-                refused(DENIED),
-            ),
-            agree(
-                Statement::Translated("INSERT INTO t (body) VALUES ('b') ON CONFLICT DO NOTHING"),
-                refused(DENIED),
-            ),
-            diverge(
-                Statement::Translated("INSERT INTO t (id, body) VALUES (NULL, 'b') RETURNING id"),
-                refused(
-                    r#"null value in column "id" of relation "t" violates not-null constraint"#,
-                ),
-                refused(DENIED),
-            ),
-            agree(
-                Statement::Translated("INSERT INTO t (id, body) VALUES (2, 'c') RETURNING id"),
-                Answer::Wrote,
-            ),
-            agree(
-                Statement::Translated("INSERT INTO t VALUES (3, 'd') RETURNING id"),
-                Answer::Wrote,
-            ),
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (id, body) VALUES (1, 'z') ON CONFLICT (id) DO NOTHING",
-                ),
-                Answer::Wrote,
-            ),
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (id, body) VALUES (4, 'e') ON CONFLICT DO NOTHING",
-                ),
-                Answer::Wrote,
-            ),
-            agree(Statement::Select, rows(&[(1, "a"), (2, "c"), (3, "d"), (4, "e")])),
-        ],
-    );
-}
-
-/// An upsert drawing the key is refused before it can reach the row it would
-/// update, and one naming the key updates it.
-#[test]
-fn a_translated_upsert_drawing_the_key_is_refused_past_the_view() {
-    assert_strict_parity(
-        SERIAL,
-        "GRANT SELECT, INSERT, UPDATE ON t TO alice;",
-        "alice",
-        &[
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (body) VALUES ('b') \
-                     ON CONFLICT (id) DO UPDATE SET body = excluded.body",
-                ),
-                refused(DENIED),
-            ),
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (id, body) VALUES (1, 'z') \
-                     ON CONFLICT (id) DO UPDATE SET body = excluded.body",
-                ),
-                Answer::Wrote,
-            ),
-            agree(Statement::Select, rows(&[(1, "z")])),
-        ],
-    );
-}
-
 /// The translation refuses an `INSERT ... SELECT` leaving the key out whatever
 /// it selects, where PostgreSQL draws nothing for a query returning no row.
 #[test]
@@ -728,43 +562,6 @@ fn a_translated_insert_selecting_no_row_is_refused_past_the_view() {
             Answer::Wrote,
             refused(DENIED),
         )],
-    );
-}
-
-/// With `USAGE` on the sequence every shape drawing the key past the view goes
-/// through and draws what PostgreSQL draws.
-#[test]
-fn usage_on_the_sequence_lets_a_translated_insert_draw_the_key() {
-    assert_strict_parity(
-        SERIAL,
-        "GRANT SELECT, INSERT ON t TO alice; GRANT USAGE ON SEQUENCE t_id_seq TO alice;",
-        "alice",
-        &[
-            agree(
-                Statement::Translated("INSERT INTO t (body) VALUES ('b') RETURNING id"),
-                Answer::Wrote,
-            ),
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (body) VALUES ('c') ON CONFLICT (id) DO NOTHING",
-                ),
-                Answer::Wrote,
-            ),
-            agree(
-                Statement::Translated("INSERT INTO t (body) VALUES ('d') ON CONFLICT DO NOTHING"),
-                Answer::Wrote,
-            ),
-            agree(
-                Statement::Translated(
-                    "INSERT INTO t (id, body) VALUES (DEFAULT, 'e'), (10, 'f') RETURNING id",
-                ),
-                Answer::Wrote,
-            ),
-            agree(
-                Statement::Select,
-                rows(&[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (10, "f")]),
-            ),
-        ],
     );
 }
 

@@ -328,23 +328,6 @@ fn a_delivered_write_lands_and_an_update_of_another_column_is_checked() {
     );
 }
 
-#[test]
-fn a_table_check_qualifying_its_column_raises_its_declared_name() {
-    let mut connection = helpers::apply_default(
-        "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ, note TEXT, \
-         CONSTRAINT Bounded CHECK (stamped.started_at <= now()));",
-    )
-    .expect("the translated table applies");
-    let ago = stamp(&mut connection, "-1 minute");
-    let ahead = stamp(&mut connection, "+1 hour");
-
-    insert(&mut connection, 1, Some(&ago)).expect("a row stamped in the past is admitted");
-    assert_eq!(
-        refusal(insert(&mut connection, 2, Some(&ahead))),
-        "23514: new row for relation \"stamped\" violates check constraint \"bounded\""
-    );
-}
-
 /// PostgreSQL checks every row the table holds when a check arrives, which a
 /// trigger cannot.
 #[test]

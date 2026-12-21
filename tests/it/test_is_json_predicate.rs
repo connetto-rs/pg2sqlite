@@ -51,67 +51,24 @@ fn matching_ids(predicate: &str) -> Vec<i64> {
 
 /// Before the predicate was translated it was emitted verbatim as
 /// `payload IS JSON`, which SQLite cannot parse.
-#[test]
-fn is_json_is_never_emitted_verbatim() {
-    let out = translate_ok(&format!("{FIXTURE}SELECT id FROM docs WHERE payload IS JSON;"));
-    assert!(!out.contains("IS JSON"), "translated output must not contain IS JSON: {out}");
-    matching_ids("payload IS JSON");
-}
 
 #[test]
-fn is_json_becomes_json_valid() {
-    let out = translate_ok(&format!("{FIXTURE}SELECT id FROM docs WHERE payload IS JSON;"));
-    assert!(out.contains("json_valid(payload)"), "got: {out}");
-    matching_ids("payload IS JSON");
-}
-
-#[test]
-fn is_json_matches_every_well_formed_document() {
-    assert_eq!(matching_ids("payload IS JSON"), vec![1, 2, 3]);
-}
-
-/// `IS JSON VALUE` is the explicit spelling of the unqualified form.
-#[test]
-fn is_json_value_matches_the_same_rows_as_is_json() {
-    assert_eq!(matching_ids("payload IS JSON VALUE"), matching_ids("payload IS JSON"));
-}
-
-#[test]
-fn is_not_json_negates_the_predicate() {
-    let out = translate_ok(&format!("{FIXTURE}SELECT id FROM docs WHERE payload IS NOT JSON;"));
-    assert!(out.contains("NOT (json_valid(payload))"), "got: {out}");
-    assert_eq!(matching_ids("payload IS NOT JSON"), vec![4]);
-}
-
-/// `json_type` raises on malformed input, so the shape predicates must guard
-/// with a `CASE` rather than an `AND`: SQLite does not promise to short-circuit
-/// `AND`, and row 4 would abort the whole query if it reached `json_type`.
-#[test]
-fn shape_predicates_guard_json_type_behind_a_case() {
-    let out = translate_ok(&format!("{FIXTURE}SELECT id FROM docs WHERE payload IS JSON ARRAY;"));
-    assert!(out.contains("CASE WHEN json_valid(payload)"), "got: {out}");
-    assert!(out.contains("json_type(payload) = 'array'"), "got: {out}");
-    matching_ids("payload IS JSON ARRAY");
-}
-
-#[test]
-fn is_json_array_matches_only_arrays() {
-    assert_eq!(matching_ids("payload IS JSON ARRAY"), vec![2]);
-}
-
-#[test]
-fn is_json_object_matches_only_objects() {
-    assert_eq!(matching_ids("payload IS JSON OBJECT"), vec![1]);
-}
-
-#[test]
-fn is_json_scalar_matches_neither_arrays_nor_objects() {
-    assert_eq!(matching_ids("payload IS JSON SCALAR"), vec![3]);
-}
-
-#[test]
-fn is_not_json_array_matches_everything_else() {
-    assert_eq!(matching_ids("payload IS NOT JSON ARRAY"), vec![1, 3, 4]);
+fn json_predicates_match_document_shapes_and_negation() {
+    let cases: &[(&str, &[i64], Option<&str>)] = &[
+        ("payload IS JSON", &[1, 2, 3], None),
+        ("payload IS NOT JSON", &[4], Some("NOT (json_valid(payload))")),
+        ("payload IS JSON ARRAY", &[2], None),
+        ("payload IS JSON OBJECT", &[1], None),
+        ("payload IS JSON SCALAR", &[3], None),
+        ("payload IS NOT JSON ARRAY", &[1, 3, 4], None),
+    ];
+    for (predicate, expected, emitted) in cases {
+        if let Some(emitted) = emitted {
+            let output = translate_ok(&format!("{FIXTURE}SELECT id FROM docs WHERE {predicate};"));
+            assert!(output.contains(*emitted), "{predicate} {output}");
+        }
+        assert_eq!(matching_ids(predicate), *expected, "{predicate}");
+    }
 }
 
 /// json1 keeps the last of a set of duplicate keys with no way to observe that

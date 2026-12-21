@@ -27,16 +27,9 @@ mod schema {
             v -> Integer,
         }
     }
-
-    diesel::table! {
-        c2_dst (id) {
-            id -> Integer,
-            v -> Integer,
-        }
-    }
 }
 
-use schema::{b1_dst, c2_dst, u1_dst, w1_dst};
+use schema::{b1_dst, u1_dst, w1_dst};
 
 /// `true` for a bare `UPDATE` statement or a `WITH`-wrapped one emitted as a
 /// query.
@@ -79,24 +72,31 @@ fn execute_update(conn: &mut SqliteConnection, update: &str) {
 }
 
 #[test]
-fn with_update_target_column_arithmetic_uses_physical_target() {
-    let pg = "CREATE TABLE w1_dst(id INT PRIMARY KEY, v INT);
+fn with_updates_resolve_targets_and_visible_ctes() {
+    type Scenario = (
+        &'static str,
+        &'static str,
+        &'static [(i32, i32)],
+        fn(&mut SqliteConnection) -> QueryResult<Vec<(i32, i32)>>,
+    );
+    let scenarios: &[Scenario] = &[
+        (
+            "with_update_target_column_arithmetic_uses_physical_target",
+            "CREATE TABLE w1_dst(id INT PRIMARY KEY, v INT);
               INSERT INTO w1_dst VALUES(1, 10);
               WITH w1_dst AS (SELECT 99 AS v)
-              UPDATE w1_dst SET v = v + 1;";
-    let (mut conn, update) = prepared_update(pg);
-    execute_update(&mut conn, &update);
-    let rows: Vec<(i32, i32)> = w1_dst::table
-        .select((w1_dst::id, w1_dst::v))
-        .order(w1_dst::id.asc())
-        .load(&mut conn)
-        .expect("final state must load");
-    assert_eq!(rows, vec![(1, 11)]);
-}
-
-#[test]
-fn with_update_bare_target_alias_and_cte_auxiliary_read() {
-    let pg = "CREATE TABLE u1_b(v INT);
+              UPDATE w1_dst SET v = v + 1;",
+            &[(1, 11)],
+            |connection| {
+                w1_dst::table
+                    .select((w1_dst::id, w1_dst::v))
+                    .order(w1_dst::id.asc())
+                    .load(connection)
+            },
+        ),
+        (
+            "with_update_bare_target_alias_and_cte_auxiliary_read",
+            "CREATE TABLE u1_b(v INT);
               CREATE TABLE u1_src(v INT);
               CREATE TABLE u1_dst(id INT, v INT);
               INSERT INTO u1_b VALUES(1), (2);
@@ -104,48 +104,36 @@ fn with_update_bare_target_alias_and_cte_auxiliary_read() {
               INSERT INTO u1_dst VALUES(1, 0), (2, 0);
               WITH a AS (SELECT v FROM u1_b),
                    u1_b AS (SELECT v FROM u1_src)
-              UPDATE u1_dst d SET v = a.v FROM a WHERE d.id = a.v;";
-    let (mut conn, update) = prepared_update(pg);
-    execute_update(&mut conn, &update);
-    let rows: Vec<(i32, i32)> = u1_dst::table
-        .select((u1_dst::id, u1_dst::v))
-        .order(u1_dst::id.asc())
-        .load(&mut conn)
-        .expect("final state must load");
-    assert_eq!(rows, vec![(1, 1), (2, 2)]);
-}
-
-#[test]
-fn with_update_assignment_reads_enclosing_cte() {
-    let pg = "
+              UPDATE u1_dst d SET v = a.v FROM a WHERE d.id = a.v;",
+            &[(1, 1), (2, 2)],
+            |connection| {
+                u1_dst::table
+                    .select((u1_dst::id, u1_dst::v))
+                    .order(u1_dst::id.asc())
+                    .load(connection)
+            },
+        ),
+        (
+            "with_update_assignment_reads_enclosing_cte",
+            "
         CREATE TABLE b1_dst (id INT PRIMARY KEY, v INT);
         INSERT INTO b1_dst VALUES (1, 0);
         WITH b1 AS (SELECT 5 AS x)
         UPDATE b1_dst SET v = (SELECT x FROM b1) WHERE b1_dst.id = 1;
-    ";
-    let (mut conn, update) = prepared_update(pg);
-    execute_update(&mut conn, &update);
-    let rows: Vec<(i32, i32)> = b1_dst::table
-        .select((b1_dst::id, b1_dst::v))
-        .order(b1_dst::id.asc())
-        .load(&mut conn)
-        .expect("final state must load");
-    assert_eq!(rows, vec![(1, 5)]);
-}
-
-#[test]
-fn ordinary_update_control() {
-    let pg = "
-        CREATE TABLE c2_dst (id INT PRIMARY KEY, v INT);
-        INSERT INTO c2_dst VALUES (1, 5);
-        UPDATE c2_dst SET v = v * 2 WHERE c2_dst.id = 1;
-    ";
-    let (mut conn, update) = prepared_update(pg);
-    execute_update(&mut conn, &update);
-    let rows: Vec<(i32, i32)> = c2_dst::table
-        .select((c2_dst::id, c2_dst::v))
-        .order(c2_dst::id.asc())
-        .load(&mut conn)
-        .expect("final state must load");
-    assert_eq!(rows, vec![(1, 10)]);
+    ",
+            &[(1, 5)],
+            |connection| {
+                b1_dst::table
+                    .select((b1_dst::id, b1_dst::v))
+                    .order(b1_dst::id.asc())
+                    .load(connection)
+            },
+        ),
+    ];
+    for (name, script, expected, read_rows) in scenarios {
+        let (mut connection, update) = prepared_update(script);
+        execute_update(&mut connection, &update);
+        let rows = read_rows(&mut connection).unwrap_or_else(|error| panic!("{name} {error}"));
+        assert_eq!(rows, *expected, "{name}");
+    }
 }

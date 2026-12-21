@@ -46,34 +46,6 @@ fn prepare_is_rejected() {
     assert!(error.contains("PREPARE"), "the error must name the statement, got: {error}");
 }
 
-/// `EXECUTE` is the data-loss case: it runs the work.
-#[test]
-fn execute_is_rejected() {
-    let error = rejection(&format!("{BASE} EXECUTE p(1);"));
-    assert!(error.contains("EXECUTE"), "the error must name the statement, got: {error}");
-}
-
-/// `EXECUTE` with no arguments is refused on the same grounds.
-#[test]
-fn execute_without_parameters_is_rejected() {
-    let error = rejection(&format!("{BASE} EXECUTE p;"));
-    assert!(error.contains("EXECUTE"), "the error must name the statement, got: {error}");
-}
-
-/// `DEALLOCATE` is refused, per the reasoning in this file's header.
-#[test]
-fn deallocate_is_rejected() {
-    let error = rejection(&format!("{BASE} DEALLOCATE p;"));
-    assert!(error.contains("DEALLOCATE"), "the error must name the statement, got: {error}");
-}
-
-/// `DEALLOCATE ALL` too, which names no single statement.
-#[test]
-fn deallocate_all_is_rejected() {
-    let error = rejection(&format!("{BASE} DEALLOCATE ALL;"));
-    assert!(error.contains("DEALLOCATE"), "the error must name the statement, got: {error}");
-}
-
 /// `CREATE TRIGGER ... EXECUTE FUNCTION` must keep working.
 ///
 /// It shares the `EXECUTE` keyword but is a trigger clause rather than

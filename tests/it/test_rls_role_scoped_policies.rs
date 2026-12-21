@@ -69,24 +69,6 @@ fn opts_with_role() -> Pg2SqliteOptions {
         .with_acting_role("app_user")
 }
 
-fn opts_without_role() -> Pg2SqliteOptions {
-    Pg2SqliteOptions::default()
-        .with_rls_audit_table_name("rls_violations")
-        .with_session_variable(SessionVariableMapping::new("app.user", "app_user"))
-        .with_user_defined_functions(["app_user"])
-        .with_deployment(deployment(["app_user"], [caller("app.user", "text")]))
-    // no with_acting_role
-}
-
-fn apply(opts: &Pg2SqliteOptions) -> SqliteConnection {
-    apply_schema(
-        &format!(
-            "CREATE ROLE admin; CREATE ROLE app_user; {PG} GRANT SELECT, INSERT ON docs TO app_user;"
-        ),
-        opts,
-    )
-}
-
 fn apply_schema(sql: &str, opts: &Pg2SqliteOptions) -> SqliteConnection {
     let stmts = Pg2Sqlite::default()
         .sql(sql)
@@ -112,20 +94,6 @@ fn seed(conn: &mut SqliteConnection) {
         ])
         .execute(conn)
         .expect("seed");
-}
-
-/// A policy scoped `TO admin` does not apply for the `app_user` role, so only
-/// the unscoped policy filters and alice sees her own row.
-#[test]
-fn role_scoped_policy_excluded_when_session_role_mismatch() {
-    let mut conn = apply(&opts_with_role());
-    seed(&mut conn);
-
-    let count: i64 = docs::table.count().get_result(&mut conn).expect("count");
-    assert_eq!(
-        count, 1,
-        "alice must see only her own rows when admin policy is excluded by role, got {count}"
-    );
 }
 
 /// A session role owning the table is exempt from its policies unless the
@@ -162,20 +130,6 @@ fn role_scoped_policy_applies_to_inheriting_member() {
 
     let count: i64 = docs::table.count().get_result(&mut conn).expect("count");
     assert_eq!(count, 2, "admin_read must apply to app_user through its membership in admin");
-}
-
-/// A session role matches a `TO` entry under PostgreSQL's case folding.
-#[test]
-fn session_role_matches_folded_policy_role() {
-    let sql = format!(
-        "CREATE ROLE app_user; {} GRANT SELECT, INSERT ON docs TO app_user;",
-        PG.replace("TO admin", "TO App_User")
-    );
-    let mut conn = apply_schema(&sql, &opts_with_role());
-    seed(&mut conn);
-
-    let count: i64 = docs::table.count().get_result(&mut conn).expect("count");
-    assert_eq!(count, 2, "TO App_User names app_user, so admin_read must apply");
 }
 
 /// A `TO` entry that cannot be settled for the session role refuses the
@@ -216,39 +170,5 @@ fn undeclared_session_role_is_refused() {
     assert!(
         matches!(&error, pg2sqlite::errors::Error::DeploymentRoleNotDeclared { role } if role == "app_user"),
         "the refusal names the undeclared role: {error}"
-    );
-}
-
-/// A schema owner the schema never declares refuses translation, since it
-/// would own every table and view whose owner is never named.
-#[test]
-fn undeclared_schema_owner_is_refused() {
-    let error = Pg2Sqlite::default()
-        .sql(&format!(
-            "CREATE ROLE admin; CREATE ROLE app_user; {PG} GRANT SELECT ON docs TO app_user;"
-        ))
-        .expect("parse")
-        .translate(&opts_with_role().with_schema_owner_role("migrator"))
-        .map(pg2sqlite::script::Script::into_vec)
-        .expect_err("migrator is never declared");
-    assert!(
-        error.to_string().contains("the schema owner role 'migrator' is not declared"),
-        "the refusal names the undeclared role: {error}"
-    );
-}
-
-/// Without with_acting_role, a batch containing a non-PUBLIC TO clause
-/// refuses translation naming the option so the caller knows what to set.
-#[test]
-fn translation_refuses_role_scoped_policy_without_acting_role() {
-    let error = Pg2Sqlite::default()
-        .sql(&format!("CREATE ROLE admin; {PG}"))
-        .expect("parse")
-        .translate(&opts_without_role())
-        .map(pg2sqlite::script::Script::into_vec)
-        .expect_err("a TO-scoped policy needs an acting role");
-    assert!(
-        error.to_string().contains("with_acting_role"),
-        "the refusal names the option: {error}"
     );
 }

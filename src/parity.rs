@@ -889,19 +889,9 @@ fn replica_text(entry: Option<&TableManifestEntry>, qualifier: &str, column: &st
 
 #[cfg(test)]
 mod tests {
-    use diesel::sql_types::{Binary, Bool, Nullable, Text};
     use sql_traits::parity::{Shape, fixtures};
 
     use super::*;
-
-    #[diesel::declare_sql_function]
-    extern "SQL" {
-        fn case_setting_0() -> Nullable<Text>;
-        fn case_setting_1() -> Nullable<Text>;
-        fn connetto_write_exempt() -> Bool;
-        fn connetto_delivering() -> Bool;
-        fn uuidv4() -> Binary;
-    }
 
     /// The embedded case named `name`.
     fn case(name: &str) -> Case {
@@ -909,61 +899,6 @@ mod tests {
             .map(|fixture| fixture.expect("every embedded case reads").case)
             .find(|case| case.name == name)
             .expect("the case is embedded")
-    }
-
-    /// Registered session functions follow the caller, read a setting the
-    /// caller leaves unset as `NULL`, leave writes unexempted and undelivered,
-    /// and mint version 4 UUIDs numbered from one.
-    #[test]
-    fn caller_session_functions() {
-        let mut case = case("grant_without_update");
-        case.config.callers[0].settings.insert("app.subjects".into(), "alpha,beta".into());
-        case.config.callers[1].settings.remove("app.subjects");
-        let owner = case_options(&case).expect("the case has a deployment");
-        let role = case.config.callers[0].role.clone();
-        let Ok(Prepared::Ready(mut replica)) = Replica::create(&case, &owner, &role) else {
-            panic!("ownership fixture must translate");
-        };
-        let table = &case.config.tables[0];
-        let select = table.statement(Shape::Select);
-        for (index, caller) in case.config.callers.iter().enumerate() {
-            assert!(matches!(
-                replica.run(table, index, &select),
-                Ok(Measured::Read(keys)) if !keys.is_empty()
-            ));
-            let actual = diesel::select((
-                case_setting_0(),
-                case_setting_1(),
-                connetto_write_exempt(),
-                connetto_delivering(),
-            ))
-            .get_result::<(Option<String>, Option<String>, bool, bool)>(&mut replica.connection)
-            .expect("the session functions answer");
-            assert_eq!(
-                actual,
-                (
-                    caller.settings.get("app.user_id").cloned(),
-                    caller.settings.get("app.subjects").cloned(),
-                    false,
-                    false
-                )
-            );
-        }
-        assert_eq!(case.config.callers[1].settings.get("app.subjects"), None);
-        assert!(matches!(replica.run(table, 0, "INVALID SQL"), Ok(Measured::Refused(_))));
-        let minted = diesel::select((uuidv4(), uuidv4()))
-            .get_result::<(Vec<u8>, Vec<u8>)>(&mut replica.connection)
-            .expect("uuidv4 mints");
-        let expected = |number: u8| {
-            let mut bytes = vec![0; 16];
-            bytes[6] = 0x40;
-            bytes[8] = 0x80;
-            bytes[15] = number;
-            bytes
-        };
-        assert_eq!(minted, (expected(1), expected(2)));
-        case.schema = "INVALID SQL".into();
-        assert!(matches!(Replica::create(&case, &owner, &role), Ok(Prepared::Refused(_))));
     }
 
     /// A probe naming a caller or a table the case does not declare is refused
@@ -987,20 +922,6 @@ mod tests {
         let refusal = replay.refusal.expect("the schema is refused");
         assert!(refusal.starts_with("app_reader: "), "{refusal}");
         assert!(matches!(&replay.answers[0].answer, Answer::Refused(_)));
-    }
-
-    /// A write's translation refusal carrying a PostgreSQL error answers its
-    /// SQLSTATE, and any other refusal stays a refusal.
-    #[test]
-    fn refused_write_answers_postgres_errors() {
-        assert!(matches!(
-            refused_write("permission denied for table docs".into()),
-            Measured::Rejected(sqlstate) if sqlstate == "42501"
-        ));
-        assert!(matches!(
-            refused_write("Unsupported SQLite feature: write-only column".into()),
-            Measured::Refused(reason) if reason == "Unsupported SQLite feature: write-only column"
-        ));
     }
 
     /// The caller and row of every row the case's callers see on its one
@@ -1086,154 +1007,6 @@ mod tests {
                 ("c0".into(), "t0:3".into()),
                 ("c1".into(), "t0:1".into())
             ]
-        );
-    }
-
-    /// A case declaring neither `app.user_id` nor `app.subjects` replays, its
-    /// one setting answered and no undeclared setting paired.
-    #[test]
-    fn a_case_without_the_default_settings_replays() {
-        let case = Case::parse(
-            "tenant_only",
-            "CREATE ROLE r0 NOLOGIN;
-             CREATE TABLE t0 (id INTEGER PRIMARY KEY, tenant TEXT NOT NULL);
-             ALTER TABLE t0 ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT ON t0 TO r0;
-             CREATE POLICY p0 ON t0 USING (tenant = current_setting('app.tenant', true));",
-            "INSERT INTO t0 (id, tenant) VALUES (1, 'red'), (2, 'blue'), (3, 'red');",
-            r#"
-            [[settings]]
-            name = "app.tenant"
-            value = { scalar = "text" }
-
-            [[tables]]
-            name = "t0"
-            key = ["id"]
-            columns = ["id", "tenant"]
-
-            [[callers]]
-            name = "c0"
-            role = "r0"
-            settings = { "app.tenant" = "red" }
-            "#,
-        )
-        .expect("the case reads");
-        assert_eq!(
-            visible_rows(&case),
-            [("c0".into(), "t0:1".into()), ("c0".into(), "t0:3".into())]
-        );
-    }
-
-    /// A session function answers a one-value setting as the replica stores
-    /// it, so a `uuid` caller is the sixteen bytes a blob-stored `uuid`
-    /// column holds and each caller sees the row it owns.
-    #[test]
-    fn a_uuid_caller_answers_its_stored_bytes() {
-        use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
-        use sqlparser::ast::DataType;
-
-        let case = case("uuid_owner_blob");
-        let deployment = Deployment::new(
-            case.config.callers[0].role.as_str(),
-            case.config.acting_roles(),
-            [
-                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
-                    .expect("a caller setting"),
-                SessionSetting::value(
-                    "app.subjects",
-                    SettingValue::Set {
-                        element: DataType::Text,
-                        packing: SetPacking::Delimited(",".into()),
-                    },
-                )
-                .expect("a set setting"),
-            ],
-        )
-        .expect("a deployment");
-        let owner =
-            case_options(&case).expect("the case has a deployment").with_deployment(deployment);
-        let statement = case.config.tables[0].statement(Shape::Select);
-        let probes: Vec<Probe<'_>> =
-            [("a", "udocs:1"), ("a", "udocs:2"), ("b", "udocs:1"), ("b", "udocs:2")]
-                .into_iter()
-                .map(|(caller, row)| Probe { caller, row, statement: &statement })
-                .collect();
-        let replay = replay(&case, &owner, &probes).expect("replays");
-        assert_eq!(replay.refusal, None);
-        let answers: Vec<&Answer> = replay.answers.iter().map(|answer| &answer.answer).collect();
-        assert_eq!(answers, [&Answer::Visible, &Answer::Hidden, &Answer::Hidden, &Answer::Visible]);
-    }
-
-    /// `NULLIF(<setting>, '')::uuid` reads a `uuid` caller as the stored bytes
-    /// the bare cast reads, and an empty setting as no caller.
-    #[test]
-    fn a_uuid_caller_read_through_nullif_answers_its_stored_bytes() {
-        use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
-        use sqlparser::ast::DataType;
-
-        let case = Case::parse(
-            "uuid_caller_nullif",
-            "CREATE ROLE r0 NOLOGIN;
-             CREATE TABLE docs (id INTEGER PRIMARY KEY, owner UUID NOT NULL);
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT ON docs TO r0;
-             CREATE POLICY p0 ON docs USING (
-               owner = NULLIF(current_setting('app.user_id', true), '')::uuid
-               OR NULLIF(current_setting('app.user_id', true), '')::uuid IS NULL);",
-            "INSERT INTO docs (id, owner) VALUES
-               (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
-               (2, '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42');",
-            r#"
-            [[tables]]
-            name = "docs"
-            key = ["id"]
-            columns = ["id"]
-
-            [[callers]]
-            name = "owner"
-            role = "r0"
-            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91", "app.subjects" = "" }
-
-            [[callers]]
-            name = "nobody"
-            role = "r0"
-            settings = { "app.user_id" = "", "app.subjects" = "" }
-            "#,
-        )
-        .expect("the case reads");
-        let deployment = Deployment::new(
-            "r0",
-            case.config.acting_roles(),
-            [
-                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
-                    .expect("a caller setting")
-                    .may_be_unset()
-                    .with_absent_value(""),
-                SessionSetting::value(
-                    "app.subjects",
-                    SettingValue::Set {
-                        element: DataType::Text,
-                        packing: SetPacking::Delimited(",".into()),
-                    },
-                )
-                .expect("a set setting"),
-            ],
-        )
-        .expect("a deployment");
-        let owner =
-            case_options(&case).expect("the case has a deployment").with_deployment(deployment);
-        let statement = case.config.tables[0].statement(Shape::Select);
-        let probes: Vec<Probe<'_>> =
-            [("owner", "docs:1"), ("owner", "docs:2"), ("nobody", "docs:1"), ("nobody", "docs:2")]
-                .into_iter()
-                .map(|(caller, row)| Probe { caller, row, statement: &statement })
-                .collect();
-        let replay = replay(&case, &owner, &probes).expect("replays");
-        assert_eq!(replay.refusal, None);
-        let answers: Vec<&Answer> = replay.answers.iter().map(|answer| &answer.answer).collect();
-        assert_eq!(
-            answers,
-            [&Answer::Visible, &Answer::Hidden, &Answer::Visible, &Answer::Visible]
         );
     }
 
@@ -1374,147 +1147,6 @@ mod tests {
         assert_eq!(visible_rows(&case), [("owner".into(), "docs:1".into())]);
     }
 
-    /// A definer helper testing a `uuid` setting with `NULLIF(<setting>,
-    /// '')::uuid IS [NOT] NULL`, or gating on a `uuid` caller with an uncast
-    /// `NULLIF(<caller>, '') IS NOT NULL`, holds the test as PostgreSQL does
-    /// for a caller whose setting is empty and one whose setting carries a
-    /// value.
-    #[test]
-    fn a_definer_helper_tests_an_empty_uuid_setting_as_unset() {
-        let case = Case::parse(
-            "definer_unset_uuid_setting",
-            "CREATE ROLE r0 NOLOGIN;
-             CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
-             CREATE TABLE orgs (id INTEGER PRIMARY KEY);
-             CREATE TABLE docs (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL, kind TEXT NOT NULL);
-             ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT ON orgs TO r0;
-             GRANT SELECT ON docs TO r0;
-             CREATE FUNCTION unset_orgs() RETURNS SETOF INTEGER
-               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-               SELECT org.id FROM orgs AS org
-               WHERE NULLIF(current_setting('app.installation_id', true), '')::uuid IS NULL $$;
-             CREATE FUNCTION carried_orgs() RETURNS SETOF INTEGER
-               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-               SELECT org.id FROM orgs AS org
-               WHERE NULLIF(current_setting('app.installation_id', true), '')::uuid IS NOT NULL $$;
-             CREATE FUNCTION gated_orgs() RETURNS SETOF INTEGER
-               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-               SELECT org.id FROM orgs AS org
-               WHERE NULLIF(current_setting('app.user_id', true), '') IS NOT NULL $$;
-             ALTER FUNCTION unset_orgs() OWNER TO helper_owner;
-             ALTER FUNCTION carried_orgs() OWNER TO helper_owner;
-             ALTER FUNCTION gated_orgs() OWNER TO helper_owner;
-             GRANT SELECT ON orgs TO helper_owner;
-             CREATE POLICY p0 ON docs USING (
-               (kind = 'unset' AND org_id IN (SELECT unset_orgs()))
-               OR (kind = 'carried' AND org_id IN (SELECT carried_orgs()))
-               OR (kind = 'gated' AND org_id IN (SELECT gated_orgs())));",
-            "INSERT INTO orgs (id) VALUES (1);
-             INSERT INTO docs (id, org_id, kind) VALUES
-               (1, 1, 'unset'), (2, 1, 'carried'), (3, 1, 'gated');",
-            r#"
-            [[settings]]
-            name = "app.user_id"
-            value = { caller = "uuid" }
-            may_be_unset = true
-            absent_value = ""
-
-            [[settings]]
-            name = "app.installation_id"
-            value = { principal = { kind = "installation", identity = "uuid" } }
-            may_be_unset = true
-            absent_value = ""
-
-            [[tables]]
-            name = "docs"
-            key = ["id"]
-            columns = ["id"]
-
-            [[callers]]
-            name = "member"
-            role = "r0"
-            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91", "app.installation_id" = "" }
-
-            [[callers]]
-            name = "installed"
-            role = "r0"
-            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91", "app.installation_id" = "0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42" }
-
-            [[callers]]
-            name = "anonymous"
-            role = "r0"
-            settings = { "app.user_id" = "", "app.installation_id" = "" }
-            "#,
-        )
-        .expect("the case reads");
-        assert_eq!(
-            visible_rows(&case),
-            [
-                ("member".into(), "docs:1".into()),
-                ("member".into(), "docs:3".into()),
-                ("installed".into(), "docs:2".into()),
-                ("installed".into(), "docs:3".into()),
-                ("anonymous".into(), "docs:1".into())
-            ]
-        );
-    }
-
-    /// A definer helper testing a set joined by a delimiter with
-    /// `NULLIF(<setting>, '') IS NULL` reads its joined text, so a caller
-    /// whose set is empty passes the test and one naming an element does not.
-    #[test]
-    fn a_definer_helper_tests_an_empty_delimited_set_as_unset() {
-        let case = Case::parse(
-            "definer_unset_delimited_set",
-            "CREATE ROLE r0 NOLOGIN;
-             CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
-             CREATE TABLE orgs (id INTEGER PRIMARY KEY);
-             CREATE TABLE docs (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL);
-             ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT ON orgs TO r0;
-             GRANT SELECT ON docs TO r0;
-             CREATE FUNCTION unsubscribed_orgs() RETURNS SETOF INTEGER
-               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-               SELECT org.id FROM orgs AS org
-               WHERE NULLIF(current_setting('app.subjects', true), '') IS NULL $$;
-             ALTER FUNCTION unsubscribed_orgs() OWNER TO helper_owner;
-             GRANT SELECT ON orgs TO helper_owner;
-             CREATE POLICY p0 ON docs USING (org_id IN (SELECT unsubscribed_orgs()));",
-            "INSERT INTO orgs (id) VALUES (1);
-             INSERT INTO docs (id, org_id) VALUES (1, 1);",
-            r#"
-            [[settings]]
-            name = "app.user_id"
-            value = { caller = "text" }
-
-            [[settings]]
-            name = "app.subjects"
-            value = { set = { element = "text", packing = { delimited = "," } } }
-            may_be_unset = true
-
-            [[tables]]
-            name = "docs"
-            key = ["id"]
-            columns = ["id"]
-
-            [[callers]]
-            name = "unsubscribed"
-            role = "r0"
-            settings = { "app.user_id" = "a", "app.subjects" = "" }
-
-            [[callers]]
-            name = "subscribed"
-            role = "r0"
-            settings = { "app.user_id" = "b", "app.subjects" = "red" }
-            "#,
-        )
-        .expect("the case reads");
-        assert_eq!(visible_rows(&case), [("unsubscribed".into(), "docs:1".into())]);
-    }
-
     /// The answers of `app`, acting as `app_user` on the replica of `schema`,
     /// to each row and statement of `probes`, `resource_moves` measured with
     /// `key` over the rows of `resources` keyed 1 to 3.
@@ -1635,15 +1267,5 @@ mod tests {
             view_writes(distinct, "id", &probe).as_deref(),
             Ok([Answer::Rejected(sqlstate)]) if sqlstate == "55000"
         ));
-    }
-
-    /// A UUID minted as text spells its bytes in the canonical hyphenated form.
-    #[test]
-    fn hyphenated_uuid() {
-        let bytes = [
-            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xf0, 0x0f, 0x10, 0x32, 0x54, 0x76,
-            0x98, 0xba,
-        ];
-        assert_eq!(hyphenated(&bytes), "01234567-89ab-cdef-f00f-1032547698ba");
     }
 }

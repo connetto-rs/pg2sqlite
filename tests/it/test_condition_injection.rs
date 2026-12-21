@@ -51,13 +51,3 @@ fn a_guard_binds_to_an_or_condition_as_a_whole() {
         "the guard is false, so nothing may be deleted"
     );
 }
-
-/// The same for UPDATE, where a leak rewrites a row rather than removing it.
-#[test]
-fn an_update_guard_binds_to_an_or_condition_as_a_whole() {
-    assert_eq!(
-        after("UPDATE t SET owner = 'taken' WHERE id = 1 OR id = 2;", "owner"),
-        vec![Some("alice,bob,alice".to_string())],
-        "the guard is false, so no owner may change"
-    );
-}

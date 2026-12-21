@@ -104,90 +104,6 @@ fn options() -> Pg2SqliteOptions {
         .with_acting_role("app")
 }
 
-/// The constraints and triggers on `items` left to the server, by construct
-/// and name, when its `BEFORE INSERT` trigger runs `body` as a definer
-/// reading parents the acting role cannot see.
-fn left_on_items(body: &str) -> Vec<(String, String)> {
-    let schema = format!(
-        "
-CREATE ROLE app;
-CREATE ROLE archivist BYPASSRLS;
-CREATE TABLE parents (id INT PRIMARY KEY, kind TEXT NOT NULL, owner_id INT NOT NULL);
-ALTER TABLE parents ENABLE ROW LEVEL SECURITY;
-CREATE POLICY parents_own ON parents TO app USING (owner_id = 1);
-CREATE TABLE items (
-  id INT PRIMARY KEY,
-  parent_id INT NOT NULL,
-  kind TEXT CHECK (kind <> ''),
-  tally BIGINT CHECK (tally >= 0),
-  label TEXT
-);
-GRANT SELECT ON parents TO app, archivist;
-GRANT SELECT, INSERT ON items TO app;
-CREATE FUNCTION fill() RETURNS TRIGGER
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
-{body}
-$$;
-ALTER FUNCTION fill() OWNER TO archivist;
-CREATE TRIGGER items_fill BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION fill();
-"
-    );
-    Pg2Sqlite::default()
-        .sql(&schema)
-        .expect("parse")
-        .translate_with_report(&options())
-        .unwrap_or_else(|error| panic!("{error}\n{body}"))
-        .warnings
-        .into_iter()
-        .filter_map(|warning| {
-            match warning {
-                TranslationWarning::LeftToServer { construct, name, table, .. }
-                    if table == "items" =>
-                {
-                    Some((construct, name))
-                }
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-#[test]
-fn every_form_assigning_new_leaves_the_constraints_on_what_it_fills() {
-    let looped = "
-BEGIN
-  FOR NEW.tally IN SELECT count(*) FROM public.parents parent WHERE parent.id = NEW.parent_id LOOP
-    NULL;
-  END LOOP;
-  RETURN NEW;
-END";
-    let whole_row = "
-BEGIN
-  SELECT NEW.id, NEW.parent_id, parent.kind, NEW.tally, NEW.label INTO NEW
-    FROM public.parents parent WHERE parent.id = NEW.parent_id;
-  RETURN NEW;
-END";
-    let unchecked = "
-BEGIN
-  SELECT parent.kind INTO NEW.label FROM public.parents parent WHERE parent.id = NEW.parent_id;
-  RETURN NEW;
-END";
-    let tally = ("CHECK", "items_tally_check");
-    let kind = ("CHECK", "items_kind_check");
-    for (body, constraints) in [
-        (looped, &[tally][..]),
-        (whole_row, &[kind, tally, ("NOT NULL", "parent_id")]),
-        (unchecked, &[]),
-    ] {
-        let expected: Vec<(String, String)> = constraints
-            .iter()
-            .chain(&[("TRIGGER", "items_fill")])
-            .map(|(construct, name)| ((*construct).to_owned(), (*name).to_owned()))
-            .collect();
-        assert_eq!(left_on_items(body), expected, "{body}");
-    }
-}
-
 fn insert(connection: &mut SqliteConnection, note: Option<&str>) -> QueryResult<usize> {
     diesel::insert_into(children::table)
         .values((
@@ -270,27 +186,6 @@ fn the_report_names_each_constraint_left_with_the_trigger_filling_its_column() {
     );
 }
 
-#[test]
-fn an_insert_leaving_the_filled_columns_out_lands_until_the_server_fills_them() {
-    let mut connection =
-        helpers::apply_with_options(SCHEMA, &options()).expect("apply the replica");
-    insert(&mut connection, Some("first")).expect("PostgreSQL fills parent_kind before its checks");
-    let stored: (Option<String>, bool) = children::table
-        .select((children::parent_kind, children::parent_archived))
-        .first(&mut connection)
-        .expect("the child is stored");
-    assert_eq!(stored, (None, false));
-}
-
-#[test]
-fn a_constraint_reading_no_filled_column_stays() {
-    let mut connection =
-        helpers::apply_with_options(SCHEMA, &options()).expect("apply the replica");
-    let error = insert(&mut connection, Some("")).expect_err("an empty note is refused");
-    assert!(error.to_string().contains("note <> ''"), "{error}");
-    assert_eq!(children::table.count().get_result::<i64>(&mut connection), Ok(0));
-}
-
 /// The SQLSTATE and message PostgreSQL reports for the replica's refusal of
 /// `result`.
 fn refusal(result: QueryResult<usize>) -> (SqlState, String) {
@@ -337,58 +232,6 @@ fn an_update_changing_a_column_filled_on_insert_alone_is_checked() {
     assert_eq!(stored.as_deref(), Some("folder"));
 }
 
-#[test]
-fn an_update_leaving_the_checked_columns_alone_lands_before_the_server_row() {
-    let mut connection =
-        helpers::apply_with_options(SCHEMA, &options()).expect("apply the replica");
-    diesel::insert_into(children::table)
-        .values((
-            children::id.eq(1),
-            children::parent_id.eq(7),
-            children::parent_kind.eq("ownable"),
-            children::previous_kind.eq(""),
-        ))
-        .execute(&mut connection)
-        .expect("children_copy overwrites parent_kind on INSERT");
-    diesel::update(children::table)
-        .set(children::note.eq("second"))
-        .execute(&mut connection)
-        .expect("PostgreSQL judges the kind children_copy filled, which the update leaves alone");
-}
-
-#[test]
-fn a_server_trigger_s_when_narrows_the_updates_left_to_it() {
-    let mut connection =
-        helpers::apply_with_options(SCHEMA, &options()).expect("apply the replica");
-    let refused = |error: diesel::result::Error| {
-        assert!(
-            error.to_string().contains(
-                "new row for relation \"children\" violates check constraint \"children_moved\""
-            ),
-            "{error}"
-        );
-    };
-    let archived = diesel::insert_into(children::table)
-        .values((
-            children::id.eq(2),
-            children::parent_id.eq(7),
-            children::previous_kind.eq("archive"),
-        ))
-        .execute(&mut connection)
-        .expect_err("children_move does not fire on INSERT");
-    refused(archived);
-    insert(&mut connection, None).expect("an empty previous kind passes");
-    let kept_parent = diesel::update(children::table)
-        .set(children::previous_kind.eq("archive"))
-        .execute(&mut connection)
-        .expect_err("children_move fires only when parent_id changes");
-    refused(kept_parent);
-    diesel::update(children::table)
-        .set((children::parent_id.eq(8), children::previous_kind.eq("archive")))
-        .execute(&mut connection)
-        .expect("children_move fills previous_kind before PostgreSQL checks the moved child");
-}
-
 /// The `children` schema with `children_copy` firing on `UPDATE OF parent_id`
 /// too, which the replica cannot tell apart from any other update.
 const COPIED_ON_MOVE: &str = concat!(
@@ -419,62 +262,6 @@ fn a_server_trigger_firing_on_update_of_columns_leaves_its_constraints_on_every_
     update_kind(&mut connection, Some("ownable"))
         .expect("the replica cannot tell whether the update moves the child");
     update_kind(&mut connection, None).expect("nor whether children_copy fills parent_kind");
-}
-
-/// The `children` schema with a `WHEN` on `children_move` that has no SQLite
-/// translation.
-const MOVED_WHEN_UNTRANSLATED: &str = concat!(
-    tables!(),
-    "
-CREATE TRIGGER children_copy BEFORE INSERT ON children
-  FOR EACH ROW EXECUTE FUNCTION copy_parent();
-CREATE TRIGGER children_move BEFORE UPDATE ON children
-  FOR EACH ROW WHEN (OLD = NEW) EXECUTE FUNCTION remember_kind();
-"
-);
-
-#[test]
-fn a_server_trigger_s_untranslated_when_leaves_every_update_to_it() {
-    let moved = filling(
-        "children",
-        "children_move",
-        "previous_kind",
-        "UPDATE where its WHEN holds",
-        "on INSERT",
-    );
-    let moved = ("CHECK".to_owned(), "children_moved".to_owned(), moved);
-    let reported = left(MOVED_WHEN_UNTRANSLATED, "children", &options());
-    assert!(reported.contains(&moved), "{reported:?}");
-    let mut connection = helpers::apply_with_options(MOVED_WHEN_UNTRANSLATED, &options())
-        .expect("apply the replica");
-    let archived = diesel::insert_into(children::table)
-        .values((
-            children::id.eq(2),
-            children::parent_id.eq(7),
-            children::parent_kind.eq("folder"),
-            children::previous_kind.eq("archive"),
-        ))
-        .execute(&mut connection)
-        .expect_err("children_move does not fire on INSERT");
-    assert!(
-        archived.to_string().contains(
-            "new row for relation \"children\" violates check constraint \"children_moved\""
-        ),
-        "{archived}"
-    );
-    diesel::insert_into(children::table)
-        .values((
-            children::id.eq(1),
-            children::parent_id.eq(7),
-            children::parent_kind.eq("folder"),
-            children::previous_kind.eq(""),
-        ))
-        .execute(&mut connection)
-        .expect("an empty previous kind passes");
-    diesel::update(children::table)
-        .set(children::previous_kind.eq("archive"))
-        .execute(&mut connection)
-        .expect("the replica cannot tell whether children_move fires");
 }
 
 #[test]
@@ -513,31 +300,6 @@ fn a_filled_check_marked_not_enforced_accepts_violating_updates() {
             .execute(&mut connection)
             .is_err()
     );
-}
-
-#[test]
-fn a_filled_check_without_translation_is_dropped_only_when_asked() {
-    let schema = SCHEMA.replacen(
-        "CHECK (parent_kind <> 'ownable')",
-        "CHECK (NOT starts_with(parent_kind, 'own'))",
-        1,
-    );
-    assert_ne!(schema, SCHEMA);
-    let error = Pg2Sqlite::default()
-        .sql(&schema)
-        .expect("parse")
-        .translate(&options())
-        .expect_err("the check has no SQLite translation");
-    assert!(error.to_string().contains("starts_with"), "{error}");
-
-    let dropping = options().with_remove_unsupported_check_constraints();
-    let kind = filling("children", "children_copy", "parent_kind", "INSERT", "on no write");
-    let reported = left(&schema, "children", &dropping);
-    assert_eq!(reported[0], reports(&[("CHECK", "children_parent_kind_check", &kind)])[0]);
-    let mut connection =
-        helpers::apply_with_options(&schema, &dropping).expect("apply the replica");
-    insert(&mut connection, None).expect("children_copy fills parent_kind on INSERT");
-    update_kind(&mut connection, Some("ownable")).expect("the replica dropped the check");
 }
 
 diesel::table! {

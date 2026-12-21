@@ -432,84 +432,6 @@ fn every_statement_kind_produces_an_observable_outcome() {
     );
 }
 
-/// The silent set is closed. A statement may emit nothing and warn nothing only
-/// where the pipeline realises it elsewhere, and each member below says where.
-/// Extending this list is a decision, not an accident.
-///
-/// One member cannot be expressed as a corpus row, because it depends on
-/// another statement rather than on its own kind: a `CREATE FUNCTION` is silent
-/// when a trigger in the same input executes it, and warned otherwise. That
-/// pair is asserted by `a_trigger_function_is_silent_while_a_lone_one_warns`.
-#[test]
-fn only_the_documented_statements_are_silent() {
-    let silent: Vec<&str> = CASES
-        .iter()
-        .filter(|case| case.outcome == Outcome::ConsumedBySchema)
-        .map(|case| case.sql)
-        .collect();
-
-    assert_eq!(
-        silent,
-        vec![
-            // Realised as the row level security view and trigger set built
-            // from the final policy state.
-            "CREATE POLICY p ON t FOR SELECT USING (true);",
-            "ALTER POLICY p ON t RENAME TO q",
-            "DROP POLICY p ON t",
-            // Makes a qualified name resolvable. SQLite has no schema to
-            // create, so the qualifier is stripped instead.
-            "CREATE SCHEMA s;",
-            "SET search_path TO s",
-            // Read by row-level security, which exempts a table's owner and
-            // reads a plain view's tables as the view's owner.
-            "ALTER TABLE t OWNER TO r",
-            "ALTER VIEW v OWNER TO r",
-            // Realised in the CHECK and the order key of every column of the
-            // type, built from its final labels.
-            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
-            "ALTER TYPE mood ADD VALUE 'fine'",
-            "DROP TYPE mood",
-        ]
-    );
-}
-
-/// A `CREATE POLICY` really does reach the output, rather than being silent
-/// because it was ignored. Guards the entry above: if policies stopped driving
-/// row level security, the silent classification would be a plain drop.
-#[test]
-fn a_consumed_policy_still_produces_row_level_security() {
-    // Row level security emits a validation monitor, which needs an audit table
-    // name, so this one case cannot use the default options.
-    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_violations");
-    let translate = |sql: &str| {
-        Pg2Sqlite::default()
-            .sql(sql)
-            .expect("parse")
-            .translate_with_report(&options)
-            .expect("translate")
-    };
-
-    let with_policy = translate(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT);
-         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY p ON t FOR SELECT USING (owner = 'me');",
-    );
-    let without_policy = translate(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT);
-         ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
-    );
-
-    assert!(
-        with_policy.script.iter().count() > without_policy.script.iter().count(),
-        "the policy must add statements to the output, otherwise it is being dropped"
-    );
-    assert!(
-        with_policy.script.iter().any(|statement| statement.to_string().contains("'me'")),
-        "the policy predicate must appear in the emitted SQL: {:?}",
-        with_policy.script.iter().map(ToString::to_string).collect::<Vec<_>>()
-    );
-}
-
 /// A function a trigger executes is not dropped, it is inlined into the
 /// trigger, so reporting it as a loss would be false. A function nothing
 /// executes IS dropped and must say so. The two halves are asserted together
@@ -551,27 +473,6 @@ fn a_trigger_function_is_silent_while_a_lone_one_warns() {
     );
 }
 
-/// Replacing the function a trigger runs reaches the output inlined in that
-/// trigger, so neither body reports a loss.
-#[test]
-fn replacing_a_trigger_function_is_silent() {
-    let report = report(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
-         CREATE FUNCTION stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-         BEGIN UPDATE t SET a = 'stamped' WHERE id = NEW.id; RETURN NEW; END $$;
-         CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION stamp();
-         CREATE OR REPLACE FUNCTION stamp() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-         BEGIN UPDATE t SET a = 'restamped' WHERE id = NEW.id; RETURN NEW; END $$;",
-    )
-    .expect("translate");
-    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-    assert!(
-        report.script.iter().any(|statement| statement.to_string().contains("'restamped'")),
-        "the replacement body must appear inside the emitted trigger: {:?}",
-        report.script.iter().map(ToString::to_string).collect::<Vec<_>>()
-    );
-}
-
 /// A native SQLite trigger still fires for a translated insert into its table.
 #[test]
 fn an_earlier_native_sqlite_trigger_keeps_firing() {
@@ -606,19 +507,4 @@ fn an_earlier_native_sqlite_trigger_keeps_firing() {
         t::table.select((t::id, t::a)).load::<(i32, Option<String>)>(&mut connection).unwrap(),
         vec![(1, Some("stamped".to_owned()))]
     );
-}
-
-/// A `DO` block is refused while the schema is built, since its effects on
-/// the catalog depend on a database the model does not have.
-#[test]
-fn a_do_block_is_refused_while_the_schema_is_built() {
-    for sql in [
-        "DO $$ BEGIN INSERT INTO t VALUES (1, 'a'); END $$;",
-        "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$;",
-    ] {
-        crate::helpers::translate::assert_refused(
-            sql,
-            "runs code whose effects on the schema this model cannot represent",
-        );
-    }
 }

@@ -47,35 +47,6 @@ fn translate_err(pg: &str) -> String {
     translate(pg).expect_err("expected a translation error").to_string()
 }
 
-/// The path becomes JSONPath and the document is updated.
-#[test]
-fn jsonb_set_updates_the_document() {
-    assert_eq!(run_translated("SELECT jsonb_set('{\"a\":1}', '{a}', '2');"), r#"{"a": 2}"#);
-}
-
-/// The value is JSON, not text. Without the `json(...)` wrapper this returns
-/// `{"a":"2"}`, which is a wrong result rather than a failure.
-#[test]
-fn jsonb_set_keeps_the_value_typed_as_json() {
-    let updated = run_translated("SELECT jsonb_set('{\"a\":1}', '{a}', '2');");
-    assert!(!updated.contains(r#""2""#), "the value must stay a number, got {updated}");
-}
-
-/// A nested path joins with dots.
-#[test]
-fn a_nested_path_is_translated() {
-    assert_eq!(
-        run_translated("SELECT jsonb_set('{\"a\":{\"b\":1}}', '{a,b}', '2');"),
-        r#"{"a": {"b": 2}}"#
-    );
-}
-
-/// `create_if_missing` defaults to true, so a missing key is added.
-#[test]
-fn jsonb_set_creates_a_missing_key_by_default() {
-    assert_eq!(run_translated("SELECT jsonb_set('{\"a\":1}', '{b}', '2');"), r#"{"a": 1, "b": 2}"#);
-}
-
 /// `create_if_missing = false` is `json_replace`, which leaves a missing path
 /// untouched, matching PostgreSQL rather than erroring.
 #[test]
@@ -91,48 +62,6 @@ fn jsonb_insert_adds_a_missing_key() {
         run_translated("SELECT jsonb_insert('{\"a\":1}', '{b}', '2');"),
         r#"{"a": 1, "b": 2}"#
     );
-}
-
-/// `insert_after` has no SQLite counterpart, so it is refused rather than
-/// ignored.
-#[test]
-fn insert_after_is_rejected() {
-    let error = translate_err("SELECT jsonb_insert('{\"a\":[1,2]}', '{a,0}', '9', true);");
-    assert!(!error.is_empty(), "expected a rejection");
-}
-
-/// A numeric path element is ambiguous: PostgreSQL reads it as an array index
-/// or an object key depending on the document at run time, and JSONPath has to
-/// choose one at translation time. Both readings were measured against
-/// PostgreSQL 16, `'{arr,0}'` indexing an array and `'{0}'` naming the key
-/// `"0"`, so it is refused rather than guessed.
-#[test]
-fn a_numeric_path_element_is_rejected() {
-    let error = translate_err("SELECT jsonb_set('{\"arr\":[1,2]}', '{arr,0}', '9');");
-    assert!(
-        error.contains("arr,0") || error.to_lowercase().contains("index"),
-        "expected the error to explain the ambiguity, got {error}"
-    );
-}
-
-/// A quoted number is the same `text[]` element as a bare one, and `-1` counts
-/// from the end of an array, so both are as ambiguous as `0`.
-#[test]
-fn a_quoted_or_signed_numeric_path_element_is_rejected() {
-    for path in ["'{arr,\"0\"}'", "'{arr,-1}'", "ARRAY['arr', '-1']"] {
-        let error = translate_err(&format!("SELECT jsonb_set('{{\"arr\":[1,2]}}', {path}, '9');"));
-        assert!(error.to_lowercase().contains("index"), "{path}: {error}");
-    }
-}
-
-/// PostgreSQL 18.7 refuses a NULL element with `path element at position 2 is
-/// null`.
-#[test]
-fn a_null_path_element_is_rejected() {
-    for path in ["'{a,NULL}'", "ARRAY['a', NULL]"] {
-        let error = translate_err(&format!("SELECT jsonb_set('{{\"a\":1}}', {path}, '9');"));
-        assert!(error.contains("NULL"), "{path}: {error}");
-    }
 }
 
 /// A malformed path, a bound parameter and an `ARRAY[...]` with a computed

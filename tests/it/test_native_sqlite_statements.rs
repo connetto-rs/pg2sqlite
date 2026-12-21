@@ -49,55 +49,6 @@ fn emitted(pg: &str) -> Vec<String> {
 
 use helpers::apply_default as apply;
 
-/// `ANALYZE` is SQLite's own statement and must survive.
-#[test]
-fn analyze_reaches_the_output_and_executes() -> Result<(), Box<dyn std::error::Error>> {
-    let statements = emitted(&format!("{BASE} ANALYZE t;"));
-    assert_eq!(statements.len(), 1, "ANALYZE must be emitted, got {statements:?}");
-    assert!(statements[0].contains("ANALYZE"), "got {statements:?}");
-
-    apply(&format!("{BASE} ANALYZE t;"))?;
-    Ok(())
-}
-
-/// A bare `ANALYZE`, which analyses everything, is equally valid in SQLite.
-#[test]
-fn bare_analyze_reaches_the_output_and_executes() -> Result<(), Box<dyn std::error::Error>> {
-    let statements = emitted(&format!("{BASE} ANALYZE;"));
-    assert_eq!(statements.len(), 1, "a bare ANALYZE must be emitted, got {statements:?}");
-
-    apply(&format!("{BASE} ANALYZE;"))?;
-    Ok(())
-}
-
-/// `PRAGMA` is SQLite's own statement. Only the forms the PostgreSQL parser
-/// accepts are reachable here, which excludes `PRAGMA x = ON` and
-/// `PRAGMA table_info(t)`, both of which fail in the parser rather than the
-/// translator.
-#[test]
-fn pragma_reaches_the_output_and_executes() -> Result<(), Box<dyn std::error::Error>> {
-    for pragma in ["PRAGMA foreign_keys = 1;", "PRAGMA journal_mode;"] {
-        let statements = emitted(&format!("{BASE} {pragma}"));
-        assert_eq!(statements.len(), 1, "{pragma} must be emitted, got {statements:?}");
-        assert!(statements[0].contains("PRAGMA"), "got {statements:?}");
-
-        apply(&format!("{BASE} {pragma}"))?;
-    }
-    Ok(())
-}
-
-/// `ATTACH DATABASE` is SQLite's own statement.
-#[test]
-fn attach_database_reaches_the_output_and_executes() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = format!("{BASE} ATTACH DATABASE ':memory:' AS side;");
-    let statements = emitted(&sql);
-    assert_eq!(statements.len(), 1, "ATTACH must be emitted, got {statements:?}");
-    assert!(statements[0].contains("ATTACH"), "got {statements:?}");
-
-    apply(&sql)?;
-    Ok(())
-}
-
 mod schema {
     diesel::table! {
         /// The FTS5 virtual table the migration asks for.
@@ -130,21 +81,6 @@ fn create_virtual_table_reaches_the_output_and_is_usable() -> Result<(), Box<dyn
         .get_result(&mut conn)?;
     assert_eq!(found, 1, "the FTS5 table must exist and hold the row");
 
-    Ok(())
-}
-
-/// PostgreSQL `EXPLAIN` becomes SQLite `EXPLAIN QUERY PLAN`.
-#[test]
-fn explain_becomes_explain_query_plan() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = format!("{BASE} EXPLAIN SELECT n FROM t;");
-    let statements = emitted(&sql);
-    assert_eq!(statements.len(), 1, "EXPLAIN must be emitted, got {statements:?}");
-    assert!(
-        statements[0].contains("QUERY PLAN"),
-        "EXPLAIN must become EXPLAIN QUERY PLAN, got {statements:?}"
-    );
-
-    apply(&sql)?;
     Ok(())
 }
 

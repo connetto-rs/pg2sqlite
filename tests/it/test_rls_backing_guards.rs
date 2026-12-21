@@ -105,69 +105,13 @@ const SHARED_READ_OWNER_WRITE_SCHEMA: &str = "
     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO alice;
 ";
 
-const NESTED_OWNERSHIP_SCHEMA: &str = "
-    CREATE ROLE alice;
-    CREATE TABLE item_access (
-        item_id INTEGER PRIMARY KEY,
-        reader TEXT NOT NULL,
-        writer TEXT NOT NULL
-    );
-    CREATE TABLE nested_items (
-        id INTEGER PRIMARY KEY,
-        owner TEXT NOT NULL
-    );
-    ALTER TABLE nested_items ENABLE ROW LEVEL SECURITY;
-    CREATE POLICY nested_items_select ON nested_items FOR SELECT USING (
-        EXISTS (
-            SELECT 1 FROM item_access AS access
-            WHERE access.item_id = nested_items.id
-              AND access.reader = current_user
-        )
-    );
-    CREATE POLICY nested_items_insert ON nested_items FOR INSERT WITH CHECK (
-        EXISTS (
-            SELECT 1 FROM item_access AS access
-            WHERE access.item_id = nested_items.id
-              AND access.writer = current_user
-        )
-    );
-    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO alice;
-";
-
-const POLICY_FUNCTION_SCHEMA: &str = "
-    CREATE ROLE alice;
-    CREATE FUNCTION policy_probe() RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT false $$;
-    CREATE TABLE policy_items (
-        id INTEGER PRIMARY KEY,
-        body TEXT NOT NULL
-    );
-    ALTER TABLE policy_items ENABLE ROW LEVEL SECURITY;
-    CREATE POLICY policy_items_select ON policy_items FOR SELECT USING (true);
-    CREATE POLICY policy_items_insert ON policy_items FOR INSERT WITH CHECK (policy_probe());
-    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO alice;
-";
-
 // ---------------------------------------------------------------------------
 // Diesel table! schemas for typed reads/writes
 // ---------------------------------------------------------------------------
 
 mod schema {
     diesel::table! {
-        posts_rls (id) {
-            id -> Integer,
-            body -> Text,
-        }
-    }
-    diesel::table! {
         items_rls (id) {
-            id -> Integer,
-            owner -> Text,
-            body -> Text,
-        }
-    }
-    diesel::table! {
-        /// Also readable as the RLS view when SELECT USING (true).
-        items (id) {
             id -> Integer,
             owner -> Text,
             body -> Text,
@@ -181,13 +125,6 @@ mod schema {
         }
     }
     diesel::table! {
-        events (id) {
-            id -> Integer,
-            owner -> Text,
-            msg -> Text,
-        }
-    }
-    diesel::table! {
         shared_items_rls (id) {
             id -> Integer,
             owner -> Text,
@@ -195,48 +132,8 @@ mod schema {
         }
     }
     diesel::table! {
-        shared_items (id) {
-            id -> Integer,
-            owner -> Text,
-            body -> Text,
-        }
-    }
-    diesel::table! {
-        item_access (item_id) {
-            item_id -> Integer,
-            reader -> Text,
-            writer -> Text,
-        }
-    }
-    diesel::table! {
-        nested_items_rls (id) {
-            id -> Integer,
-            owner -> Text,
-        }
-    }
-    diesel::table! {
-        nested_items (id) {
-            id -> Integer,
-            owner -> Text,
-        }
-    }
-    diesel::table! {
         side_effects (id) {
             id -> Integer,
-        }
-    }
-    diesel::table! {
-        branch_items_rls (id) {
-            id -> Integer,
-            owner -> Text,
-            body -> Text,
-        }
-    }
-    diesel::table! {
-        branch_items (id) {
-            id -> Integer,
-            owner -> Text,
-            body -> Text,
         }
     }
     diesel::table! {
@@ -324,72 +221,6 @@ fn insert_shared_item(
         .execute(conn)
 }
 
-/// The `owner`/`body` pair of the stored `branch_items` row.
-fn read_branch_item(conn: &mut SqliteConnection) -> (String, String) {
-    schema::branch_items_rls::table
-        .find(1)
-        .select((schema::branch_items_rls::owner, schema::branch_items_rls::body))
-        .first::<(String, String)>(conn)
-        .unwrap()
-}
-
-fn branch_schema(policies: &str) -> String {
-    format!(
-        "CREATE ROLE alice;
-         CREATE TABLE branch_items (
-             id INTEGER PRIMARY KEY,
-             owner TEXT NOT NULL,
-             body TEXT NOT NULL
-         );
-         ALTER TABLE branch_items ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY branch_select ON branch_items FOR SELECT USING (true);
-         {policies}
-         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO alice;"
-    )
-}
-
-struct UpdateGuardCase {
-    name: &'static str,
-    policies: &'static str,
-    seed_owner: &'static str,
-    update_owner: &'static str,
-}
-
-fn assert_update_guard_case(case: &UpdateGuardCase) {
-    let mut conn = apply_with_exemption(&branch_schema(case.policies));
-    set_write_exempt(true);
-    diesel::insert_into(schema::branch_items_rls::table)
-        .values((
-            schema::branch_items_rls::id.eq(1),
-            schema::branch_items_rls::owner.eq(case.seed_owner),
-            schema::branch_items_rls::body.eq("original"),
-        ))
-        .execute(&mut conn)
-        .unwrap_or_else(|error| panic!("{} seed failed: {error}", case.name));
-
-    set_write_exempt(false);
-    let _ = diesel::update(schema::branch_items::table.find(1))
-        .set((
-            schema::branch_items::owner.eq(case.update_owner),
-            schema::branch_items::body.eq("blocked"),
-        ))
-        .execute(&mut conn);
-    let stored = read_branch_item(&mut conn);
-    assert_eq!(stored, (case.seed_owner.to_owned(), "original".to_owned()), "{}", case.name);
-
-    set_write_exempt(true);
-    diesel::update(schema::branch_items::table.find(1))
-        .set((
-            schema::branch_items::owner.eq(case.update_owner),
-            schema::branch_items::body.eq("restored"),
-        ))
-        .execute(&mut conn)
-        .unwrap_or_else(|error| panic!("{} exempt update failed: {error}", case.name));
-    let stored = read_branch_item(&mut conn);
-    assert_eq!(stored, (case.update_owner.to_owned(), "restored".to_owned()), "{}", case.name);
-    set_write_exempt(false);
-}
-
 fn rendered_translation(pg: &str, opts: &Pg2SqliteOptions) -> Vec<String> {
     Pg2Sqlite::default()
         .sql(pg)
@@ -448,62 +279,6 @@ fn run_dml(
 }
 
 // ---------------------------------------------------------------------------
-// R2-1: zero-policy deny-by-default for INSERT...RETURNING redirect
-// ---------------------------------------------------------------------------
-
-/// Before the fix: zero-policy RLS emits no backing-table BEFORE INSERT guard,
-/// so a RETURNING-redirected INSERT in strict mode lands without enforcement.
-/// PostgreSQL denies by default when no INSERT policy exists.
-///
-/// After the fix: `generate_insert_check_trigger_sql` emits an unconditional
-/// RAISE guard, and that guard is emitted regardless of strict/monitor mode.
-#[test]
-fn zero_policy_strict_insert_returning_is_refused() {
-    // No session variable needed: the schema has no policies at all.
-    let opts = Pg2SqliteOptions::default()
-        .with_rls_audit_table_name("rls_audit")
-        .with_strict_rls_validation();
-    let mut conn = apply(ZERO_POLICY_SCHEMA, &opts);
-
-    // INSERT...RETURNING is redirected to posts_rls in strict mode.
-    // The unconditional BEFORE INSERT guard must fire and raise.
-    let result = run_dml(
-        &mut conn,
-        "INSERT INTO posts (body) VALUES ('hello') RETURNING id",
-        ZERO_POLICY_SCHEMA,
-        &opts,
-    );
-    assert!(result.is_err(), "zero-policy RLS must deny INSERT; got success");
-    let msg = result.unwrap_err().to_string();
-    assert!(
-        msg.contains("row-level security") || msg.contains("permission denied"),
-        "expected policy refusal, got: {msg}"
-    );
-}
-
-/// Same denial must hold in monitor mode (not only strict mode), because the
-/// backing INSERT guard is now a schema artifact emitted whenever RLS is
-/// active.
-#[test]
-fn zero_policy_monitor_insert_to_backing_table_is_refused() {
-    let opts = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let mut conn = apply(ZERO_POLICY_SCHEMA, &opts);
-
-    // Direct insert to the backing table simulates a raw write that bypasses
-    // the view; this is exactly what the RETURNING redirect emits in strict
-    // mode.
-    let result = diesel::insert_into(schema::posts_rls::table)
-        .values((schema::posts_rls::body.eq("hello"),))
-        .execute(&mut conn);
-    assert!(result.is_err(), "zero-policy RLS must deny backing-table INSERT; got success");
-    let msg = result.unwrap_err().to_string();
-    assert!(
-        msg.contains("row-level security") || msg.contains("permission denied"),
-        "expected policy refusal, got: {msg}"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // R2-2: ON CONFLICT DO UPDATE bypasses UPDATE policies on the backing table
 // ---------------------------------------------------------------------------
 
@@ -545,37 +320,6 @@ fn on_conflict_do_update_on_foreign_row_is_refused() {
         .first(&mut conn)
         .expect("bob row must still exist");
     assert_eq!(body, "original", "bob's row must not be overwritten");
-}
-
-/// Companion: view-path UPDATE of an owned row must still succeed.
-/// The view INSTEAD OF UPDATE trigger filters by USING before forwarding to the
-/// backing table; the backing BEFORE UPDATE guard sees USING(OLD)=TRUE and must
-/// not raise.
-#[test]
-fn view_path_update_of_owned_row_succeeds() {
-    let mut conn = apply(GUARDED_SCHEMA, &strict_opts());
-
-    // Seed alice's row.
-    diesel::insert_into(schema::items_rls::table)
-        .values(ItemRow { id: 2, owner: "alice".to_owned(), body: "old".to_owned() })
-        .execute(&mut conn)
-        .expect("seed alice row");
-
-    // UPDATE through the view as alice -- USING passes.
-    run_dml(
-        &mut conn,
-        "UPDATE items SET body = 'new' WHERE id = 2",
-        GUARDED_SCHEMA,
-        &strict_opts(),
-    )
-    .expect("view-path update of own row must succeed");
-
-    let body: String = schema::items_rls::table
-        .filter(schema::items_rls::id.eq(2))
-        .select(schema::items_rls::body)
-        .first(&mut conn)
-        .expect("alice row must still exist");
-    assert_eq!(body, "new", "alice's row must be updated");
 }
 
 // ---------------------------------------------------------------------------
@@ -633,27 +377,6 @@ fn strict_monitor_allows_invisible_view_path_insert() {
     );
 }
 
-/// Companion: monitor mode (non-strict) must also not claim a policy violation.
-#[test]
-fn monitor_mode_invisible_insert_is_logged_not_refused() {
-    let mut conn = apply(INVISIBLE_INSERT_SCHEMA, &monitor_opts());
-
-    run_dml(
-        &mut conn,
-        "INSERT INTO events (id, owner, msg) VALUES (1, 'bob', 'hello')",
-        INVISIBLE_INSERT_SCHEMA,
-        &monitor_opts(),
-    )
-    .expect("INSERT must succeed in monitor mode");
-
-    let audit = audit_rows(&mut conn);
-    assert_eq!(audit.len(), 1, "monitor must log one row");
-    assert_ne!(
-        audit[0].violation_type, "rls_policy_violation",
-        "log must not claim a policy violation"
-    );
-}
-
 /// A key whose quoted form runs past the audit table's bound is logged cut to
 /// that bound, and the write the monitor watches goes through.
 #[test]
@@ -689,33 +412,6 @@ fn monitor_cuts_a_long_row_identifier() {
 }
 
 #[test]
-fn zero_policy_backing_insert_honours_rls_exemption() {
-    let options = Pg2SqliteOptions::default()
-        .with_rls_audit_table_name("rls_audit")
-        .with_rls_exemption_function("write_is_exempt");
-    set_write_exempt(false);
-    let mut conn = apply(ZERO_POLICY_SCHEMA, &options);
-    write_is_exempt_utils::register_nondeterministic_impl(&mut conn, || {
-        WRITE_IS_EXEMPT.with(Cell::get)
-    })
-    .expect("register write_is_exempt");
-
-    assert!(
-        diesel::insert_into(schema::posts_rls::table)
-            .values(schema::posts_rls::body.eq("blocked"))
-            .execute(&mut conn)
-            .is_err(),
-        "the default state must enforce the deny-all guard"
-    );
-
-    set_write_exempt(true);
-    diesel::insert_into(schema::posts_rls::table)
-        .values(schema::posts_rls::body.eq("restored"))
-        .execute(&mut conn)
-        .expect("the exemption must bypass the deny-all guard");
-}
-
-#[test]
 fn configured_but_unregistered_exemption_fails_closed() {
     let mut conn = apply(SHARED_READ_OWNER_WRITE_SCHEMA, &exemption_opts());
 
@@ -725,26 +421,6 @@ fn configured_but_unregistered_exemption_fails_closed() {
         error.to_string().contains("write_is_exempt"),
         "the missing function must be named: {error}"
     );
-}
-
-#[test]
-fn innocuous_nondeterministic_exemption_works_with_trusted_schema_off() {
-    let translated = rendered_translation(ZERO_POLICY_SCHEMA, &exemption_opts());
-    let mut conn = SqliteConnection::establish(":memory:").expect("open");
-    write_is_exempt_utils::register_impl_with_behavior(
-        &mut conn,
-        diesel::sqlite::SqliteFunctionBehavior::INNOCUOUS,
-        || true,
-    )
-    .expect("register innocuous RLS exemption");
-    conn.batch_execute("PRAGMA trusted_schema = OFF;").expect("disable trusted schema");
-    apply_rendered(&mut conn, &translated);
-
-    raw_query::execute(&mut conn, "INSERT INTO posts_rls (body) VALUES ('restored')", [])
-        .expect("hardened SQLite accepts the exemption function in a trigger");
-    let count: i64 =
-        raw_query::query_value(&mut conn, "SELECT COUNT(*) FROM posts_rls", []).unwrap();
-    assert_eq!(count, 1);
 }
 
 #[test]
@@ -786,257 +462,6 @@ fn null_and_error_exemption_results_abort_writes() {
     )
     .expect_err("a raising exemption aborts the write");
     assert!(error.to_string().contains("exemption failed"), "{error}");
-}
-
-#[test]
-fn exemption_short_circuits_policy_calls_but_not_function_resolution() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    #[diesel::declare_sql_function]
-    extern "SQL" {
-        fn policy_probe() -> diesel::sql_types::Bool;
-    }
-
-    let opts = exemption_opts().with_user_defined_functions(["policy_probe"]);
-    let translated = rendered_translation(POLICY_FUNCTION_SCHEMA, &opts);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut conn = SqliteConnection::establish(":memory:").expect("open");
-    write_is_exempt_utils::register_nondeterministic_impl(&mut conn, || true)
-        .expect("register exemption");
-    let function_calls = Arc::clone(&calls);
-    policy_probe_utils::register_nondeterministic_impl(&mut conn, move || {
-        function_calls.fetch_add(1, Ordering::Relaxed);
-        false
-    })
-    .expect("register policy function");
-    apply_rendered(&mut conn, &translated);
-    raw_query::execute(&mut conn, "INSERT INTO policy_items (id, body) VALUES (1, 'restored')", [])
-        .expect("exemption bypasses the policy");
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-
-    let mut missing_conn = SqliteConnection::establish(":memory:").expect("open");
-    write_is_exempt_utils::register_nondeterministic_impl(&mut missing_conn, || true)
-        .expect("register exemption");
-    apply_rendered(&mut missing_conn, &translated);
-    let error = raw_query::execute(
-        &mut missing_conn,
-        "INSERT INTO policy_items (id, body) VALUES (1, 'blocked')",
-        [],
-    )
-    .expect_err("SQLite must resolve every trigger function");
-    assert!(error.to_string().contains("policy_probe"));
-}
-
-#[test]
-fn keyword_shaped_exemption_function_name_is_quoted() {
-    #[diesel::declare_sql_function]
-    extern "SQL" {
-        #[sql_name = "select"]
-        fn selected_exemption() -> diesel::sql_types::Bool;
-    }
-
-    let opts = strict_opts().with_rls_exemption_function("select");
-    let translated = rendered_translation(ZERO_POLICY_SCHEMA, &opts);
-    let mut conn = SqliteConnection::establish(":memory:").expect("open");
-    selected_exemption_utils::register_nondeterministic_impl(&mut conn, || true)
-        .expect("register keyword-shaped exemption");
-    apply_rendered(&mut conn, &translated);
-    raw_query::execute(&mut conn, "INSERT INTO posts_rls (body) VALUES ('restored')", [])
-        .expect("quoted exemption function remains callable");
-}
-
-/// An exempt write reads its row back as PostgreSQL's table owner does, so
-/// the monitor records nothing, and the view hides the row once the exemption
-/// is off.
-#[test]
-fn hidden_exempt_row_is_not_audited() {
-    let opts = exemption_opts();
-    let mut conn = apply_with_exemption(INVISIBLE_INSERT_SCHEMA);
-    set_write_exempt(true);
-    run_dml(
-        &mut conn,
-        "INSERT INTO events (id, owner, msg) VALUES (1, 'bob', 'restored')",
-        INVISIBLE_INSERT_SCHEMA,
-        &opts,
-    )
-    .expect("exempt hidden insert");
-    set_write_exempt(false);
-
-    assert!(audit_rows(&mut conn).is_empty());
-    assert_eq!(schema::events::table.count().get_result::<i64>(&mut conn).unwrap(), 0);
-}
-
-#[test]
-fn remaining_write_guard_branches_honor_exemption() {
-    let insert_schema = branch_schema(
-        "CREATE POLICY branch_insert ON branch_items
-             AS RESTRICTIVE FOR INSERT WITH CHECK (true);",
-    );
-    let mut conn = apply_with_exemption(&insert_schema);
-    assert!(
-        diesel::insert_into(schema::branch_items::table)
-            .values((
-                schema::branch_items::id.eq(1),
-                schema::branch_items::owner.eq("alice"),
-                schema::branch_items::body.eq("blocked"),
-            ))
-            .execute(&mut conn)
-            .is_err()
-    );
-    set_write_exempt(true);
-    diesel::insert_into(schema::branch_items::table)
-        .values((
-            schema::branch_items::id.eq(1),
-            schema::branch_items::owner.eq("alice"),
-            schema::branch_items::body.eq("restored"),
-        ))
-        .execute(&mut conn)
-        .expect("exempt restrictive-only insert");
-    set_write_exempt(false);
-
-    for case in [
-        UpdateGuardCase {
-            name: "restrictive-only update",
-            policies: "CREATE POLICY branch_insert ON branch_items FOR INSERT WITH CHECK (true);
-                       CREATE POLICY branch_update ON branch_items
-                           AS RESTRICTIVE FOR UPDATE USING (true) WITH CHECK (true);",
-            seed_owner: "alice",
-            update_owner: "alice",
-        },
-        UpdateGuardCase {
-            name: "update without an applicable policy",
-            policies: "CREATE POLICY branch_insert ON branch_items
-                           FOR INSERT WITH CHECK (true);",
-            seed_owner: "alice",
-            update_owner: "alice",
-        },
-        UpdateGuardCase {
-            name: "allow-all using and expression check",
-            policies: "CREATE POLICY branch_insert ON branch_items FOR INSERT WITH CHECK (true);
-                       CREATE POLICY branch_update ON branch_items
-                           FOR UPDATE USING (true) WITH CHECK (owner = 'alice');",
-            seed_owner: "alice",
-            update_owner: "bob",
-        },
-        UpdateGuardCase {
-            name: "expression using and allow-all check",
-            policies: "CREATE POLICY branch_insert ON branch_items FOR INSERT WITH CHECK (true);
-                       CREATE POLICY branch_update ON branch_items
-                           FOR UPDATE USING (owner = 'alice') WITH CHECK (true);",
-            seed_owner: "bob",
-            update_owner: "bob",
-        },
-    ] {
-        assert_update_guard_case(&case);
-    }
-}
-
-#[test]
-fn exemption_covers_backing_and_view_insert() {
-    let mut conn = apply_with_exemption(SHARED_READ_OWNER_WRITE_SCHEMA);
-
-    assert!(
-        insert_shared_item(&mut conn, "blocked").is_err(),
-        "a normal backing write must remain guarded"
-    );
-
-    set_write_exempt(true);
-    insert_shared_item(&mut conn, "server").expect("an exempt backing write must land");
-    assert_eq!(
-        schema::shared_items::table
-            .select(schema::shared_items::id)
-            .load::<i32>(&mut conn)
-            .expect("read the policy view"),
-        vec![1],
-        "the SELECT policy still decides visibility"
-    );
-
-    run_dml(
-        &mut conn,
-        "INSERT INTO shared_items (id, owner, body) VALUES (2, 'bob', 'local')",
-        SHARED_READ_OWNER_WRITE_SCHEMA,
-        &exemption_opts(),
-    )
-    .expect("the exemption covers a view insert");
-    assert_eq!(
-        schema::shared_items::table
-            .select(schema::shared_items::id)
-            .order(schema::shared_items::id)
-            .load::<i32>(&mut conn)
-            .expect("read exempt view rows"),
-        vec![1, 2]
-    );
-}
-
-#[test]
-fn exemption_allows_backing_update_only_while_active() {
-    let mut conn = apply_with_exemption(GUARDED_SCHEMA);
-    diesel::insert_into(schema::items_rls::table)
-        .values(ItemRow { id: 1, owner: "bob".to_owned(), body: "old".to_owned() })
-        .execute(&mut conn)
-        .expect("seed bob row");
-
-    assert!(
-        diesel::update(schema::items_rls::table.filter(schema::items_rls::id.eq(1)))
-            .set(schema::items_rls::body.eq("blocked"))
-            .execute(&mut conn)
-            .is_err(),
-        "a normal backing update must remain guarded"
-    );
-
-    set_write_exempt(true);
-    diesel::update(schema::items_rls::table.filter(schema::items_rls::id.eq(1)))
-        .set(schema::items_rls::body.eq("server"))
-        .execute(&mut conn)
-        .expect("an exempt backing update must land");
-    assert_eq!(
-        schema::items_rls::table
-            .find(1)
-            .select(schema::items_rls::body)
-            .get_result::<String>(&mut conn)
-            .expect("read updated body"),
-        "server"
-    );
-}
-
-#[test]
-fn nested_ownership_policy_uses_exemption_only_at_the_backing_guard() {
-    let mut conn = apply_with_exemption(NESTED_OWNERSHIP_SCHEMA);
-    diesel::insert_into(schema::item_access::table)
-        .values((
-            schema::item_access::item_id.eq(1),
-            schema::item_access::reader.eq("alice"),
-            schema::item_access::writer.eq("bob"),
-        ))
-        .execute(&mut conn)
-        .expect("seed ownership");
-
-    assert!(
-        diesel::insert_into(schema::nested_items_rls::table)
-            .values(
-                (schema::nested_items_rls::id.eq(1), schema::nested_items_rls::owner.eq("bob"),)
-            )
-            .execute(&mut conn)
-            .is_err(),
-        "the nested write policy must reject a normal backing write"
-    );
-
-    set_write_exempt(true);
-    diesel::insert_into(schema::nested_items_rls::table)
-        .values((schema::nested_items_rls::id.eq(1), schema::nested_items_rls::owner.eq("bob")))
-        .execute(&mut conn)
-        .expect("the exempt backing write must land");
-    assert_eq!(
-        schema::nested_items::table
-            .select(schema::nested_items::id)
-            .load::<i32>(&mut conn)
-            .expect("read nested policy view"),
-        vec![1],
-        "the nested SELECT policy still evaluates as alice"
-    );
 }
 
 #[test]

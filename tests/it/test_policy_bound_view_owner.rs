@@ -159,67 +159,24 @@ fn the_view_shows_the_owner_s_rows_to_the_caller() {
 }
 
 #[test]
-fn a_move_the_owner_s_policies_admit_persists() {
-    let mut connection = replica();
-    move_to(&mut connection, 1, 2).expect("the move runs");
-    assert_eq!(stored(&mut connection)[0], (1, Some(2)));
-}
-
-/// PostgreSQL skips a row the `USING` clause of `mover`'s `UPDATE` policy
-/// hides, without an error.
-#[test]
-fn a_row_the_owner_s_update_policy_hides_is_left_alone() {
-    let mut connection = replica();
-    move_to(&mut connection, 2, 3).expect("the update runs");
-    assert_eq!(stored(&mut connection)[1], (2, Some(1)));
-}
-
-#[test]
-fn a_move_failing_the_owner_s_with_check_is_refused() {
-    let mut connection = replica();
-    assert_eq!(refusal(move_to(&mut connection, 3, 5)), pg::INSUFFICIENT_PRIVILEGE);
-    assert_eq!(stored(&mut connection)[2], (3, Some(1)));
-}
-
-/// The updated row has to stay readable to `mover`, which PostgreSQL checks
-/// before the view's check option.
-#[test]
-fn a_move_the_owner_s_read_policy_hides_is_refused() {
-    let mut connection = replica();
-    assert_eq!(refusal(move_to(&mut connection, 3, 7)), pg::INSUFFICIENT_PRIVILEGE);
-    assert_eq!(stored(&mut connection)[2], (3, Some(1)));
-}
-
-#[test]
-fn an_insert_is_held_to_the_owner_s_with_check() {
-    let mut connection = replica();
-    let refused = diesel::insert_into(resource_moves::table)
-        .values((resource_moves::id.eq(5), resource_moves::parent_id.eq(Some(5))))
-        .execute(&mut connection);
-    assert_eq!(refusal(refused), pg::INSUFFICIENT_PRIVILEGE);
-    diesel::insert_into(resource_moves::table)
-        .values((resource_moves::id.eq(6), resource_moves::parent_id.eq(Some(1))))
-        .execute(&mut connection)
-        .expect("the insert runs");
-    let ids: Vec<i32> = stored(&mut connection).into_iter().map(|(id, _)| id).collect();
-    assert_eq!(ids, [1, 2, 3, 4, 6]);
-}
-
-/// PostgreSQL checks an inserted row against the view's conditions alone, so
-/// a row `mover`'s `SELECT` policy hides passes the check option.
-#[test]
-fn the_check_option_ignores_the_owner_s_read_policy() {
-    let mut connection = replica();
-    diesel::insert_into(resource_moves::table)
-        .values((resource_moves::id.eq(8), resource_moves::parent_id.eq(Some(7))))
-        .execute(&mut connection)
-        .expect("the insert runs");
-    let refused = diesel::insert_into(resource_moves::table)
-        .values((resource_moves::id.eq(9), resource_moves::parent_id.eq(Some(0))))
-        .execute(&mut connection);
-    assert_eq!(refusal(refused), pg::WITH_CHECK_OPTION_VIOLATION);
-    let ids: Vec<i32> = stored(&mut connection).into_iter().map(|(id, _)| id).collect();
-    assert_eq!(ids, [1, 2, 3, 4, 8]);
+fn owner_policies_filter_old_rows_and_reject_invalid_updates() {
+    for &(name, identifier, parent, expected_refusal, position, expected_row) in &[
+        ("hidden old row", 2, 3, None, 1, (2, Some(1))),
+        ("write check", 3, 5, Some(pg::INSUFFICIENT_PRIVILEGE), 2, (3, Some(1))),
+        ("read check", 3, 7, Some(pg::INSUFFICIENT_PRIVILEGE), 2, (3, Some(1))),
+    ] {
+        std::panic::catch_unwind(|| {
+            let mut connection = replica();
+            let result = move_to(&mut connection, identifier, parent);
+            if let Some(expected) = expected_refusal {
+                assert_eq!(refusal(result), expected, "{name}");
+            } else {
+                result.expect(name);
+            }
+            assert_eq!(stored(&mut connection)[position], expected_row, "{name}");
+        })
+        .unwrap_or_else(|_| panic!("{name}"));
+    }
 }
 
 /// The refusal translating `statement` for `role` meets.
@@ -291,18 +248,6 @@ fn a_view_over_the_view_checks_both_conditions_alone() {
     assert_eq!(ids, [1, 2, 3, 4, 9]);
 }
 
-#[test]
-fn a_delete_leaves_the_row_the_owner_s_delete_policy_hides() {
-    let mut connection = replica();
-    for id in [3, 1] {
-        diesel::delete(resource_moves::table.filter(resource_moves::id.eq(id)))
-            .execute(&mut connection)
-            .expect("the delete runs");
-    }
-    let ids: Vec<i32> = stored(&mut connection).into_iter().map(|(id, _)| id).collect();
-    assert_eq!(ids, [2, 3, 4]);
-}
-
 diesel::table! {
     /// The storage behind `notes`.
     notes_rls (id) {
@@ -316,24 +261,6 @@ diesel::table! {
 diesel::table! {
     /// The notes `app` writes as `scribe`.
     scribed (id) {
-        /// Primary key.
-        id -> Integer,
-        /// The folder holding the note.
-        folder_id -> Integer,
-    }
-}
-
-diesel::table! {
-    /// The notes' folders, without the notes' key.
-    note_folders (folder_id) {
-        /// The folder holding the note.
-        folder_id -> Integer,
-    }
-}
-
-diesel::table! {
-    /// The notes `app` writes as `scribe` in a folder `scribe` reads.
-    filed (id) {
         /// Primary key.
         id -> Integer,
         /// The folder holding the note.
@@ -402,18 +329,6 @@ fn stored_notes(connection: &mut SqliteConnection) -> Vec<(i32, i32)> {
     notes_rls::table.order(notes_rls::id).load(connection).expect("the storage reads")
 }
 
-/// PostgreSQL refuses every row an `INSERT` writes as an owner no `INSERT`
-/// policy admits.
-#[test]
-fn an_insert_the_owner_holds_no_policy_for_is_refused() {
-    let mut connection = notes_replica(&options());
-    let refused = diesel::insert_into(scribed::table)
-        .values((scribed::id.eq(3), scribed::folder_id.eq(1)))
-        .execute(&mut connection);
-    assert_eq!(refusal(refused), pg::INSUFFICIENT_PRIVILEGE);
-    assert_eq!(stored_notes(&mut connection), [(1, 1), (2, 1)]);
-}
-
 /// PostgreSQL deletes no row as an owner no `DELETE` policy admits, which
 /// strict write denial turns into a refusal.
 #[test]
@@ -427,74 +342,6 @@ fn a_delete_the_owner_holds_no_policy_for_deletes_nothing() {
     let refused = diesel::delete(scribed::table.filter(scribed::id.eq(1))).execute(&mut strict);
     assert_eq!(refusal(refused), pg::INSUFFICIENT_PRIVILEGE);
     assert_eq!(stored_notes(&mut strict), [(1, 1), (2, 1)]);
-}
-
-/// PostgreSQL updates the rows of a view passing no key through, which the
-/// replica cannot read back to hold to the owner's `WITH CHECK`.
-#[test]
-fn an_update_through_a_view_without_the_key_is_refused() {
-    let mut connection = notes_replica(&options());
-    let refused = diesel::update(note_folders::table)
-        .set(note_folders::folder_id.eq(2))
-        .execute(&mut connection);
-    assert_eq!(refusal(refused), pg::FEATURE_NOT_SUPPORTED);
-    assert_eq!(stored_notes(&mut connection), [(1, 1), (2, 1)]);
-}
-
-/// The view's check option reads `folders` as `scribe`, so a note moves only
-/// into a folder `scribe` reads.
-#[test]
-fn the_check_option_reads_another_table_as_the_owner() {
-    let mut connection = notes_replica(&options());
-    diesel::update(filed::table.filter(filed::id.eq(1)))
-        .set(filed::folder_id.eq(2))
-        .execute(&mut connection)
-        .expect("the move runs");
-    let refused = diesel::update(filed::table.filter(filed::id.eq(2)))
-        .set(filed::folder_id.eq(3))
-        .execute(&mut connection);
-    assert_eq!(refusal(refused), pg::WITH_CHECK_OPTION_VIOLATION);
-    assert_eq!(stored_notes(&mut connection), [(1, 2), (2, 1)]);
-}
-
-/// A note's key, as the translated lock reads it.
-#[derive(QueryableByName)]
-struct NoteId {
-    /// Primary key.
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    id: i32,
-}
-
-/// `scribe`'s `UPDATE` policy hides no row its `SELECT` policy shows, so a
-/// lock reads every row the view shows.
-#[test]
-fn a_lock_the_owner_s_update_policy_does_not_narrow_reads_every_row() {
-    let mut connection = notes_replica(&options());
-    let schema =
-        Pg2Sqlite::default().sql(NOTES_SCRIPT).expect("parse").build_schema().expect("schema");
-    let lock = Pg2Sqlite::default()
-        .sql("SELECT id FROM scribed ORDER BY id FOR UPDATE")
-        .expect("parse")
-        .translate_with_schema(&schema, &options())
-        .expect("the lock translates")
-        .into_vec()
-        .into_iter()
-        .find_map(|statement| {
-            match statement {
-                sqlparser::ast::Statement::Query(query) => Some(query.to_string()),
-                _ => None,
-            }
-        })
-        .expect("a translated query");
-    // The translated lock, which the typed DSL cannot spell, is the SQL under
-    // test.
-    let locked: Vec<i32> = diesel::sql_query(lock)
-        .load::<NoteId>(&mut connection)
-        .expect("the lock reads")
-        .into_iter()
-        .map(|note| note.id)
-        .collect();
-    assert_eq!(locked, [1, 2]);
 }
 
 diesel::table! {

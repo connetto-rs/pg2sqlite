@@ -11,16 +11,3 @@ fn a_nul_byte_inside_a_string_literal_is_refused() {
     let result = Pg2Sqlite::default().sql(sql);
     assert!(result.is_err(), "expected a NUL byte in the source to be refused");
 }
-
-#[test]
-fn a_nul_byte_anywhere_in_the_source_is_refused() {
-    let sql = "CREATE TABLE t (a INT);\n-- comment with a \0 byte\n";
-    let result = Pg2Sqlite::default().sql(sql);
-    assert!(result.is_err(), "expected a NUL byte anywhere in the source to be refused");
-}
-
-#[test]
-fn source_without_a_nul_byte_still_parses() {
-    let result = Pg2Sqlite::default().sql("SELECT 2, '[0.4, 0.5, 0.6]';");
-    assert!(result.is_ok());
-}

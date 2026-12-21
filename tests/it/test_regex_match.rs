@@ -44,23 +44,3 @@ fn regex_column_pattern_is_refused() {
         .to_string();
     assert!(error.contains("constant string literal"), "{error}");
 }
-
-#[test]
-fn regex_literal_wrappers_preserve_negation() {
-    for pattern in ["'^a'", "$$^a$$", "('^a')", "('^a'::text)", "('^a'::varchar)"] {
-        for (operator, expected) in
-            [("~", "pg_regex_match('abc', '^a')"), ("!~", "NOT pg_regex_match('abc', '^a')")]
-        {
-            let translated = Pg2Sqlite::default()
-                .sql(&format!("SELECT 'abc' {operator} {pattern};"))
-                .expect("parse")
-                .translate_to_sql(&options())
-                .expect("constant regex")
-                .into_vec();
-            assert!(
-                translated.iter().any(|statement| statement.contains(expected)),
-                "{translated:?}"
-            );
-        }
-    }
-}

@@ -269,43 +269,37 @@ impl Stamping {
 }
 
 #[test]
-fn insert_without_a_stamp_stays_unarchived() {
-    let mut stamping = Stamping::new();
-    stamping.write("INSERT INTO resources (id) VALUES (1)");
-    stamping.assert_stamp(1, "null", "insert without a value");
-}
-
-#[test]
-fn insert_with_a_stamp_reads_the_clock() {
-    let mut stamping = Stamping::new();
-    stamping
-        .write(&format!("INSERT INTO resources (id, archived_at) VALUES (1, '{}')", WRITTEN[0]));
-    stamping.assert_stamp(1, "clock", "insert with a value");
-}
-
-#[test]
-fn update_from_null_reads_the_clock() {
-    let mut stamping = Stamping::new();
-    stamping.write("INSERT INTO resources (id) VALUES (1)");
-    stamping.write(&format!("UPDATE resources SET archived_at = '{}' WHERE id = 1", WRITTEN[0]));
-    stamping.assert_stamp(1, "clock", "update from NULL");
-}
-
-#[test]
-fn update_to_null_unarchives() {
-    let mut stamping = Stamping::new();
-    stamping
-        .write(&format!("INSERT INTO resources (id, archived_at) VALUES (1, '{}')", WRITTEN[0]));
-    stamping.write("UPDATE resources SET archived_at = NULL WHERE id = 1");
-    stamping.assert_stamp(1, "null", "update to NULL");
-}
-
-#[test]
-fn update_between_two_stamps_keeps_the_first() {
-    let mut stamping = Stamping::new();
-    stamping
-        .write(&format!("INSERT INTO resources (id, archived_at) VALUES (1, '{}')", WRITTEN[0]));
-    stamping.remember(1);
-    stamping.write(&format!("UPDATE resources SET archived_at = '{}' WHERE id = 1", WRITTEN[1]));
-    stamping.assert_stamp(1, "kept", "update between two values");
+fn conditional_assignments_preserve_timestamp_branches() {
+    let insert_empty = "INSERT INTO resources (id) VALUES (1)";
+    let insert_stamp =
+        format!("INSERT INTO resources (id, archived_at) VALUES (1, '{}')", WRITTEN[0]);
+    let update_stamp = format!("UPDATE resources SET archived_at = '{}' WHERE id = 1", WRITTEN[0]);
+    let update_next_stamp =
+        format!("UPDATE resources SET archived_at = '{}' WHERE id = 1", WRITTEN[1]);
+    let cases: &[(&str, &[&str], Option<&str>, &str)] = &[
+        ("insert without a value", &[insert_empty], None, "null"),
+        ("insert with a value", &[&insert_stamp], None, "clock"),
+        ("update from NULL", &[insert_empty, &update_stamp], None, "clock"),
+        (
+            "update to NULL",
+            &[&insert_stamp, "UPDATE resources SET archived_at = NULL WHERE id = 1"],
+            None,
+            "null",
+        ),
+        ("update between two values", &[&insert_stamp], Some(&update_next_stamp), "kept"),
+    ];
+    for (case_name, writes, remembered_write, expected) in cases {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut stamping = Stamping::new();
+            for write in *writes {
+                stamping.write(write);
+            }
+            if let Some(write) = remembered_write {
+                stamping.remember(1);
+                stamping.write(write);
+            }
+            stamping.assert_stamp(1, expected, case_name);
+        }))
+        .unwrap_or_else(|_| panic!("{case_name}"));
+    }
 }

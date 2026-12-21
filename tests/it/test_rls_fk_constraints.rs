@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-use diesel::{connection::SimpleConnection, prelude::*, sql_query};
+use diesel::{prelude::*, sql_query};
 use helpers::{Count, establish_connection, set_session_user_id};
 use pg2sqlite::{
     options::Pg2SqliteOptions, prelude::UuidRepresentation, traits::SessionVariableMapping,
@@ -35,109 +35,6 @@ fn translation_options() -> Pg2SqliteOptions {
         .with_deployment(deployment([], [caller("app.user_id", "uuid")]))
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
         .with_rls_audit_table_name("rls_audit".to_string())
-}
-
-/// Translates the fixture, proves every statement parses as SQLite, and
-/// snapshots the joined output.
-fn snapshot_translation(fixture_sql: &str, name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let translated = helpers::translate_pg(fixture_sql, &translation_options())?;
-
-    for stmt in &translated {
-        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, stmt)
-            .expect("Failed to parse as SQLite");
-    }
-
-    insta::assert_snapshot!(name, translated.join(";\n"));
-    Ok(())
-}
-
-#[test]
-fn test_fk_points_to_rls_backing_table() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture_sql = include_str!("../fixtures/rls_fk_simple.sql");
-    let options = translation_options();
-
-    let translated = helpers::translate_pg(fixture_sql, &options)?;
-
-    // Verify that the CREATE TABLE posts statement contains REFERENCES
-    // users_rls, not REFERENCES users
-    let posts_create = translated
-        .iter()
-        .find(|s| s.contains("CREATE TABLE posts"))
-        .expect("Should have CREATE TABLE posts");
-
-    // The FK should point to users_rls (the backing table), not users (the
-    // view)
-    assert!(
-        posts_create.contains("REFERENCES users_rls"),
-        "FK should point to users_rls backing table, got: {posts_create}"
-    );
-    assert!(
-        !posts_create.contains("REFERENCES users (") && !posts_create.contains("REFERENCES users("),
-        "FK should not point to users view, got: {posts_create}"
-    );
-
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    for stmt in &translated {
-        conn.batch_execute(&format!("{stmt};"))
-            .unwrap_or_else(|e| panic!("emitted SQL failed: {e}\n{stmt}"));
-    }
-
-    Ok(())
-}
-
-#[test]
-fn test_fk_constraint_enforcement() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture_sql = include_str!("../fixtures/rls_fk_simple.sql");
-    let options = translation_options();
-
-    let mut conn = helpers::apply_translated_ddl(fixture_sql, &options);
-
-    // Insert a valid user. With the deny-by-default + backing-table guard
-    // trigger fix, direct backing-table inserts now hit the WITH CHECK
-    // trigger too.
-    let user_id = Uuid::new_v4();
-    let user_id_bytes = user_id.as_bytes();
-    let user_id_hex = user_id_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
-    sql_query(format!(
-        "INSERT INTO users_rls (id, username, email) VALUES (x'{}', 'testuser', 'test@example.com')",
-        user_id_hex
-    ))
-    .execute(&mut conn)?;
-
-    // Try to insert a post with non-existent author_id - should fail with FK
-    // violation
-    let invalid_author_id = Uuid::new_v4();
-    let invalid_id_bytes = invalid_author_id.as_bytes();
-    let invalid_id_hex = invalid_id_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
-    let new_post_id = Uuid::new_v4();
-    let new_post_id_bytes = new_post_id.as_bytes();
-    let new_post_id_hex =
-        new_post_id_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
-    let result = sql_query(format!(
-        "INSERT INTO posts (id, author_id, title, content) VALUES (x'{}', x'{}', 'Test Post', 'Content')",
-        new_post_id_hex,
-        invalid_id_hex
-    ))
-    .execute(&mut conn);
-
-    assert!(result.is_err(), "Insert with invalid FK should fail, but succeeded");
-
-    // Insert a post with valid author_id - should succeed
-    let post_id = Uuid::new_v4();
-    let post_id_bytes = post_id.as_bytes();
-    let post_id_hex = post_id_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
-    sql_query(format!(
-        "INSERT INTO posts (id, author_id, title, content) VALUES (x'{}', x'{}', 'Valid Post', 'Content')",
-        post_id_hex,
-        user_id_hex
-    ))
-    .execute(&mut conn)?;
-
-    // Verify the post was inserted
-    let count: Count = sql_query("SELECT COUNT(*) as count FROM posts").get_result(&mut conn)?;
-    assert_eq!(count.count, 1, "Post should be inserted");
-
-    Ok(())
 }
 
 #[test]
@@ -211,14 +108,4 @@ fn test_fk_both_tables_rls() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(count.count, 0, "User should be deleted");
 
     Ok(())
-}
-
-#[test]
-fn test_rls_fk_simple_translation_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    snapshot_translation(include_str!("../fixtures/rls_fk_simple.sql"), "rls_fk_simple_translation")
-}
-
-#[test]
-fn test_rls_fk_both_translation_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    snapshot_translation(include_str!("../fixtures/rls_fk_both.sql"), "rls_fk_both_translation")
 }

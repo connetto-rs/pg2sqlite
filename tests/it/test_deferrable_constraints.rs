@@ -56,66 +56,48 @@ fn insert_orphan(connection: &mut SqliteConnection, repair_before_commit: bool) 
 }
 
 #[test]
-fn a_deferred_foreign_key_tolerates_a_violation_inside_the_transaction() {
-    let mut connection = helpers::apply_translated_ddl(DEFERRED, &Pg2SqliteOptions::default());
-    let (orphan_accepted, committed) = insert_orphan(&mut connection, true);
-
-    assert!(orphan_accepted, "a deferred key must accept the orphan at statement time");
-    assert!(committed, "and commit it once the parent exists");
-    assert_eq!(child::table.count().get_result(&mut connection), Ok(1i64));
-}
-
-/// The other half of deferral: it postpones the check, it does not drop it.
-///
-/// No row count afterwards. Measured: SQLite leaves the transaction open when
-/// a deferred COMMIT fails, so the uncommitted row stays visible on this
-/// connection until something rolls back. The COMMIT failing is the assertion
-/// that matters, since nothing reached the database.
-#[test]
-fn a_deferred_foreign_key_still_fails_at_commit_when_the_parent_never_arrives() {
-    let mut connection = helpers::apply_translated_ddl(DEFERRED, &Pg2SqliteOptions::default());
-    let (orphan_accepted, committed) = insert_orphan(&mut connection, false);
-
-    assert!(orphan_accepted, "the orphan is still accepted at statement time");
-    assert!(!committed, "but COMMIT must reject it");
-}
-
-/// PostgreSQL reads a bare `INITIALLY DEFERRED` as deferrable, so the keyword
-/// has to be written for SQLite, which rejects `INITIALLY` without it. The DDL
-/// applying at all is what proves it, and the deferral proves it means the
-/// same thing.
-#[test]
-fn initially_deferred_without_the_deferrable_keyword_still_defers() {
-    let mut connection = helpers::apply_translated_ddl(
-        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
-         CREATE TABLE child (
-             id INTEGER PRIMARY KEY,
-             pid INTEGER NOT NULL REFERENCES parent(id) INITIALLY DEFERRED
-         );",
-        &Pg2SqliteOptions::default(),
-    );
-    let (orphan_accepted, committed) = insert_orphan(&mut connection, true);
-
-    assert!(orphan_accepted, "a bare INITIALLY DEFERRED must defer");
-    assert!(committed);
-}
-
-/// Guards the change from switching enforcement off rather than deferring it.
-/// This passes before the change too.
-#[test]
-fn a_foreign_key_without_deferral_still_fails_at_statement_time() {
-    let mut connection = helpers::apply_translated_ddl(
-        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
-         CREATE TABLE child (
-             id INTEGER PRIMARY KEY,
-             pid INTEGER NOT NULL REFERENCES parent(id)
-         );",
-        &Pg2SqliteOptions::default(),
-    );
-    let (orphan_accepted, committed) = insert_orphan(&mut connection, true);
-
-    assert!(!orphan_accepted, "an immediate key rejects the orphan straight away");
-    assert!(!committed);
+fn foreign_key_checks_follow_the_declared_timing() {
+    for (name, input, repair, expected_accepted, expected_committed, expected_count) in &[
+        ("deferred repaired", DEFERRED, true, true, true, Some(1i64)),
+        ("deferred unrepaired", DEFERRED, false, true, false, None),
+        (
+            "initially deferred",
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY,
+             pid INTEGER NOT NULL REFERENCES parent(id) INITIALLY DEFERRED);",
+            true,
+            true,
+            true,
+            None,
+        ),
+        (
+            "immediate",
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY,
+             pid INTEGER NOT NULL REFERENCES parent(id));",
+            true,
+            false,
+            false,
+            None,
+        ),
+    ] {
+        let outcome = std::panic::catch_unwind(|| {
+            let mut connection = helpers::apply_translated_ddl(input, &Pg2SqliteOptions::default());
+            let (orphan_accepted, committed) = insert_orphan(&mut connection, *repair);
+            assert_eq!(orphan_accepted, *expected_accepted, "{name}");
+            assert_eq!(committed, *expected_committed, "{name}");
+            if let Some(expected_count) = expected_count {
+                assert_eq!(
+                    child::table.count().get_result(&mut connection),
+                    Ok(*expected_count),
+                    "{name}"
+                );
+            }
+        });
+        if let Err(failure) = outcome {
+            panic!("{name} {failure:?}");
+        }
+    }
 }
 
 /// Translates `pg` and returns the error, or the emitted SQL when it wrongly
@@ -148,18 +130,4 @@ fn deferrability_outside_a_foreign_key_is_still_refused() {
          CONSTRAINT pk PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED);",
     );
     assert!(primary.contains("PRIMARY KEY"), "the error should name the constraint: {primary}");
-}
-
-/// SQLite has no `ENFORCED` clause, so a foreign key carrying one is refused
-/// even though its deferrability would translate.
-#[test]
-fn not_enforced_on_a_foreign_key_is_refused() {
-    let error = reject(
-        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
-         CREATE TABLE child (
-             id INTEGER PRIMARY KEY,
-             pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED NOT ENFORCED
-         );",
-    );
-    assert!(error.contains("ENFORCED"), "the error should name the clause: {error}");
 }

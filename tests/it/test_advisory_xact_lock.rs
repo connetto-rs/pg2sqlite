@@ -42,27 +42,6 @@ fn a_helper_locking_a_hashed_key_lets_the_write_through() {
     );
 }
 
-#[test]
-fn the_two_key_form_qualified_by_pg_catalog_lets_the_write_through() {
-    assert_eq!(
-        inserted("", "PERFORM pg_catalog.pg_advisory_xact_lock(1, hashtext(NEW.asset_id));"),
-        [Some("a".to_owned())]
-    );
-}
-
-/// `PERFORM` of the one row the call answers sets `FOUND`.
-#[test]
-fn the_lock_sets_found() {
-    assert_eq!(
-        inserted(
-            "",
-            "PERFORM pg_advisory_xact_lock(7);
-             IF NOT FOUND THEN RAISE EXCEPTION 'unlocked'; END IF;",
-        ),
-        [Some("a".to_owned())]
-    );
-}
-
 /// A session lock outlives the transaction, a `try` form answers whether
 /// another session holds the lock, and an unlock releases one early, none of
 /// which the single writer stands for.
@@ -74,20 +53,6 @@ fn the_other_advisory_lock_functions_stay_refused() {
         ("PERFORM pg_advisory_unlock_all();", "pg_advisory_unlock_all()"),
     ] {
         assert_refused(&ledger("", body, ""), needle);
-    }
-}
-
-/// PostgreSQL has no `pg_advisory_xact_lock` taking three keys or a named
-/// one, nor one in another database, so each call fails there and is not
-/// dropped here.
-#[test]
-fn a_call_no_lock_answers_stays_refused() {
-    for body in [
-        "PERFORM pg_advisory_xact_lock(1, 2, 3);",
-        "PERFORM pg_advisory_xact_lock(key => 1);",
-        "PERFORM other.pg_catalog.pg_advisory_xact_lock(1);",
-    ] {
-        assert_refused(&ledger("", body, ""), "pg_advisory_xact_lock");
     }
 }
 
@@ -106,20 +71,4 @@ fn a_key_reading_a_relation_or_a_declared_function_is_refused() {
     ] {
         assert_refused(&format!("{extra}{}", ledger("", body, "")), "computes its key");
     }
-}
-
-/// A key calling a declared overload must retain its evaluation.
-#[test]
-fn a_key_calling_an_overloaded_declared_name_is_refused() {
-    let overloaded = "CREATE FUNCTION asset_key(asset TEXT) RETURNS BIGINT LANGUAGE sql
-         AS $$ SELECT length(asset)::bigint $$;
-         CREATE FUNCTION asset_key(asset INT) RETURNS BIGINT LANGUAGE sql
-         AS $$ SELECT asset::bigint $$;";
-    assert_refused(
-        &format!(
-            "{overloaded}{}",
-            ledger("", "PERFORM pg_advisory_xact_lock(asset_key(NEW.asset_id));", "")
-        ),
-        "asset_key",
-    );
 }

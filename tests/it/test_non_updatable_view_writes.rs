@@ -50,50 +50,34 @@ fn refusal(schema: &str, write: &str) -> Option<(sqlstate::SqlState, String)> {
 }
 
 #[test]
-fn each_command_is_refused_as_postgresql_refuses_it() {
-    for (write, message) in [
-        ("INSERT INTO v VALUES (2, 6)", r#"cannot insert into view "v""#),
-        ("UPDATE v SET score = 7", r#"cannot update view "v""#),
-        ("DELETE FROM v", r#"cannot delete from view "v""#),
-    ] {
-        assert_eq!(
-            refusal(SCHEMA, write),
-            Some((pg::OBJECT_NOT_IN_PREREQUISITE_STATE, message.to_owned())),
-            "{write}"
-        );
-    }
-}
-
-/// An `INSTEAD OF UPDATE` trigger created after the view takes the updates,
-/// and the inserts stay refused.
-#[test]
-fn an_instead_of_trigger_takes_the_writes_of_its_command() {
-    let schema = format!(
+fn view_writes_require_an_instead_of_trigger_for_the_command() {
+    let triggered = format!(
         "{SCHEMA}
          CREATE FUNCTION rescore() RETURNS TRIGGER LANGUAGE plpgsql AS $$
          BEGIN UPDATE base SET score = NEW.score WHERE id = OLD.id; RETURN NEW; END $$;
          CREATE TRIGGER v_rescore INSTEAD OF UPDATE ON v FOR EACH ROW EXECUTE FUNCTION rescore();"
     );
-    assert_eq!(refusal(&schema, "UPDATE v SET score = 7"), None);
-    assert_eq!(
-        refusal(&schema, "INSERT INTO v VALUES (2, 6)"),
-        Some((pg::OBJECT_NOT_IN_PREREQUISITE_STATE, r#"cannot insert into view "v""#.to_owned()))
-    );
-}
-
-/// PostgreSQL refuses the write when a trigger body runs it, so the trigger
-/// translates and the write firing it fails.
-#[test]
-fn a_trigger_writing_the_view_fails_when_it_fires() {
-    let schema = format!(
-        "{SCHEMA}
-         CREATE TABLE resets (id INTEGER PRIMARY KEY);
-         CREATE FUNCTION wipe() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-         BEGIN DELETE FROM v; RETURN NEW; END $$;
-         CREATE TRIGGER resets_wipe AFTER INSERT ON resets FOR EACH ROW EXECUTE FUNCTION wipe();"
-    );
-    assert_eq!(
-        refusal(&schema, "INSERT INTO resets VALUES (1)"),
-        Some((pg::OBJECT_NOT_IN_PREREQUISITE_STATE, r#"cannot delete from view "v""#.to_owned()))
-    );
+    for (name, schema, write, message) in [
+        (
+            "unhandled insert",
+            SCHEMA,
+            "INSERT INTO v VALUES (2, 6)",
+            Some(r#"cannot insert into view "v""#),
+        ),
+        ("unhandled update", SCHEMA, "UPDATE v SET score = 7", Some(r#"cannot update view "v""#)),
+        ("unhandled delete", SCHEMA, "DELETE FROM v", Some(r#"cannot delete from view "v""#)),
+        ("handled update", triggered.as_str(), "UPDATE v SET score = 7", None),
+        (
+            "update trigger leaves insert unhandled",
+            triggered.as_str(),
+            "INSERT INTO v VALUES (2, 6)",
+            Some(r#"cannot insert into view "v""#),
+        ),
+    ] {
+        assert_eq!(
+            refusal(schema, write),
+            message.map(|message| (pg::OBJECT_NOT_IN_PREREQUISITE_STATE, message.to_owned())),
+            "{name}"
+        );
+    }
 }

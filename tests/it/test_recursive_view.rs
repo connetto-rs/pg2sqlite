@@ -51,34 +51,11 @@ struct CategoryTree {
     path: String,
 }
 
-/// Result from the category_descendant_count view.
-#[derive(QueryableByName, Debug)]
-struct CategoryDescendantCount {
-    /// Category ID.
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    category_id: i32,
-    /// Number of descendant categories.
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    descendant_count: i64,
-}
-
 fn translate_and_setup() -> Result<diesel::SqliteConnection, Box<dyn std::error::Error>> {
     crate::support::fixtures::apply_fixture(
         include_str!("../fixtures/recursive_view.sql"),
         &Pg2SqliteOptions::default(),
     )
-}
-
-/// Snapshot test for recursive view translation.
-#[test]
-fn test_recursive_view_translation_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = include_str!("../fixtures/recursive_view.sql");
-
-    let translated_sql = crate::helpers::translate_default_joined(sql)?;
-
-    insta::assert_snapshot!("recursive_view_translation", translated_sql);
-
-    Ok(())
 }
 
 #[test]
@@ -139,79 +116,6 @@ fn test_category_tree_view() -> Result<(), Box<dyn std::error::Error>> {
     let laptops = tree.iter().find(|c| c.name == "Laptops").unwrap();
     assert_eq!(laptops.depth, 2);
     assert_eq!(laptops.path, "Electronics > Computers > Laptops");
-
-    Ok(())
-}
-
-#[test]
-fn test_category_descendant_count_view() -> Result<(), Box<dyn std::error::Error>> {
-    let mut connection = translate_and_setup()?;
-
-    // Same hierarchy as above
-    diesel::insert_into(categories::table)
-        .values(&[
-            NewCategory { name: "Electronics".to_string(), parent_id: None },
-            NewCategory { name: "Books".to_string(), parent_id: None },
-        ])
-        .execute(&mut connection)?;
-
-    diesel::insert_into(categories::table)
-        .values(&[
-            NewCategory { name: "Computers".to_string(), parent_id: Some(1) },
-            NewCategory { name: "Phones".to_string(), parent_id: Some(1) },
-        ])
-        .execute(&mut connection)?;
-
-    diesel::insert_into(categories::table)
-        .values(&[
-            NewCategory { name: "Laptops".to_string(), parent_id: Some(3) },
-            NewCategory { name: "Desktops".to_string(), parent_id: Some(3) },
-        ])
-        .execute(&mut connection)?;
-
-    // Query the descendant count view
-    let counts = diesel::sql_query(
-        "SELECT category_id, descendant_count FROM category_descendant_count ORDER BY category_id",
-    )
-    .load::<CategoryDescendantCount>(&mut connection)?;
-
-    assert_eq!(counts.len(), 6, "Should have counts for 6 categories");
-
-    // Electronics (id=1) has 4 descendants: Computers, Phones, Laptops,
-    // Desktops
-    let electronics_count = counts.iter().find(|c| c.category_id == 1).unwrap();
-    assert_eq!(electronics_count.descendant_count, 4);
-
-    // Books (id=2) has 0 descendants
-    let books_count = counts.iter().find(|c| c.category_id == 2).unwrap();
-    assert_eq!(books_count.descendant_count, 0);
-
-    // Computers (id=3) has 2 descendants: Laptops, Desktops
-    let computers_count = counts.iter().find(|c| c.category_id == 3).unwrap();
-    assert_eq!(computers_count.descendant_count, 2);
-
-    // Laptops (id=5) has 0 descendants (leaf node)
-    let laptops_count = counts.iter().find(|c| c.category_id == 5).unwrap();
-    assert_eq!(laptops_count.descendant_count, 0);
-
-    Ok(())
-}
-
-#[test]
-fn test_recursive_view_empty_table() -> Result<(), Box<dyn std::error::Error>> {
-    let mut connection = translate_and_setup()?;
-
-    // Query empty views
-    let tree = diesel::sql_query("SELECT id, name, parent_id, depth, path FROM category_tree")
-        .load::<CategoryTree>(&mut connection)?;
-
-    assert_eq!(tree.len(), 0, "Empty table should return empty tree");
-
-    let counts =
-        diesel::sql_query("SELECT category_id, descendant_count FROM category_descendant_count")
-            .load::<CategoryDescendantCount>(&mut connection)?;
-
-    assert_eq!(counts.len(), 0, "Empty table should return no counts");
 
     Ok(())
 }

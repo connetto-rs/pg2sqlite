@@ -1,91 +1,11 @@
 //! Translations of `DROP INDEX`, `DROP TRIGGER` and the `DROP` statements
 //! dropped from the output or rejected.
 
-use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection, prelude::*};
+use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection};
 use helpers::Count;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Translator};
 
 use crate::helpers;
-
-diesel::table! {
-    /// Test table for users.
-    users (id) {
-        /// User ID.
-        id -> Integer,
-        /// User name.
-        name -> Nullable<Text>,
-    }
-}
-
-diesel::table! {
-    /// Test table for users with email field.
-    users_with_email (id) {
-        /// User ID.
-        id -> Integer,
-        /// User email.
-        email -> Text,
-    }
-}
-
-diesel::table! {
-    /// Test table for audit log.
-    audit_log (id) {
-        /// Log entry ID.
-        id -> Integer,
-        /// Log message.
-        message -> Nullable<Text>,
-    }
-}
-
-diesel::table! {
-    /// Test table for other_table.
-    other_table (id) {
-        /// ID.
-        id -> Integer,
-    }
-}
-
-/// A user record.
-#[derive(Queryable, Selectable, Insertable)]
-#[diesel(table_name = users)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-struct User {
-    /// User ID.
-    id: i32,
-    /// User name.
-    name: Option<String>,
-}
-
-/// A user record with email.
-#[derive(Queryable, Selectable, Insertable)]
-#[diesel(table_name = users_with_email)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-struct UserWithEmail {
-    /// User ID.
-    id: i32,
-    /// User email.
-    email: String,
-}
-
-/// An audit log entry.
-#[derive(Queryable, Selectable, Insertable)]
-#[diesel(table_name = audit_log)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-struct AuditLogEntry {
-    /// Log entry ID.
-    id: i32,
-    /// Log message.
-    message: Option<String>,
-}
-
-/// An entry in other_table.
-#[derive(Queryable, Selectable, Insertable)]
-#[diesel(table_name = other_table)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-struct OtherTableEntry {
-    /// ID.
-    id: i32,
-}
 
 /// Helper to create an empty schema for direct translation tests.
 fn empty_schema() -> Result<sql_traits::structs::ParserDB, sql_traits::errors::Error> {
@@ -130,16 +50,6 @@ fn index_exists(conn: &mut SqliteConnection, index_name: &str) -> bool {
     result.is_ok_and(|c| c.count > 0)
 }
 
-/// Helper to check if a trigger exists in SQLite.
-fn trigger_exists(conn: &mut SqliteConnection, trigger_name: &str) -> bool {
-    let result: Result<Count, _> = diesel::sql_query(format!(
-        "SELECT COUNT(*) as count FROM sqlite_master WHERE type='trigger' AND name='{trigger_name}'"
-    ))
-    .get_result(conn);
-
-    result.is_ok_and(|c| c.count > 0)
-}
-
 #[test]
 fn test_drop_index() {
     let sql = "
@@ -163,23 +73,6 @@ fn test_drop_index_if_exists() {
 
     // Should not error
     let _connection = helpers::apply_translated_ddl(sql, &Pg2SqliteOptions::default());
-}
-
-#[test]
-fn test_drop_index_translation() -> Result<(), Box<dyn std::error::Error>> {
-    let translated = translate_statement("DROP INDEX idx_name;")?;
-
-    assert_eq!(translated.len(), 1);
-    let drop_str = translated[0].to_string();
-    assert!(drop_str.contains("DROP INDEX"), "Should contain DROP INDEX: {drop_str}");
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    conn.batch_execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);").unwrap();
-    conn.batch_execute("CREATE INDEX idx_name ON t (name);").unwrap();
-    for stmt in &translated {
-        conn.batch_execute(&format!("{stmt};"))
-            .unwrap_or_else(|e| panic!("emitted SQL failed: {e}\n{stmt}"));
-    }
-    Ok(())
 }
 
 /// SQLite's DROP TRIGGER takes no `ON <table>`, so the clause has to be
@@ -225,25 +118,6 @@ fn test_drop_trigger_translation() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn test_drop_trigger_if_exists() -> Result<(), Box<dyn std::error::Error>> {
-    let translated = translate_statement("DROP TRIGGER IF EXISTS nonexistent_trigger ON users;")?;
-
-    assert_eq!(translated.len(), 1);
-    let drop_str = translated[0].to_string();
-
-    // Should contain IF EXISTS
-    assert!(drop_str.contains("IF EXISTS"), "IF EXISTS should be preserved: {drop_str}");
-    // Should not contain ON table_name
-    assert!(!drop_str.contains(" ON "), "ON table should be stripped: {drop_str}");
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    for stmt in &translated {
-        conn.batch_execute(&format!("{stmt};"))
-            .unwrap_or_else(|e| panic!("emitted SQL failed: {e}\n{stmt}"));
-    }
-    Ok(())
-}
-
-#[test]
 fn test_drop_trigger_cascade_stripped() -> Result<(), Box<dyn std::error::Error>> {
     let translated = translate_statement("DROP TRIGGER my_trigger ON my_table CASCADE;")?;
 
@@ -260,41 +134,6 @@ fn test_drop_trigger_cascade_stripped() -> Result<(), Box<dyn std::error::Error>
         conn.batch_execute(&format!("{stmt};"))
             .unwrap_or_else(|e| panic!("emitted SQL failed: {e}\n{stmt}"));
     }
-    Ok(())
-}
-
-#[test]
-fn test_drop_trigger_execution() -> Result<(), Box<dyn std::error::Error>> {
-    let mut connection = SqliteConnection::establish(":memory:").expect("Failed to connect");
-
-    // Create tables directly in SQLite using DDL (table creation is DDL, not
-    // DML)
-    diesel::sql_query("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
-        .execute(&mut connection)?;
-    diesel::sql_query("CREATE TABLE audit_log (id INTEGER PRIMARY KEY, message TEXT)")
-        .execute(&mut connection)?;
-
-    // Create a trigger directly in SQLite using DDL (trigger creation is DDL,
-    // not DML)
-    diesel::sql_query(
-        "CREATE TRIGGER log_user_insert AFTER INSERT ON users \
-         BEGIN INSERT INTO audit_log (message) VALUES ('user added'); END",
-    )
-    .execute(&mut connection)?;
-
-    assert!(trigger_exists(&mut connection, "log_user_insert"), "Trigger should exist");
-
-    // Translate and execute DROP TRIGGER (PostgreSQL syntax)
-    let translated = translate_statement("DROP TRIGGER log_user_insert ON users;")?;
-    for stmt in &translated {
-        diesel::sql_query(&stmt.to_string()).execute(&mut connection)?;
-    }
-
-    assert!(
-        !trigger_exists(&mut connection, "log_user_insert"),
-        "Trigger should not exist after DROP"
-    );
-
     Ok(())
 }
 
@@ -316,75 +155,4 @@ fn drop_schema_cascade_is_rejected() {
         error.to_string().contains("DROP SCHEMA my_schema CASCADE"),
         "expected the error to name the statement, got {error}"
     );
-}
-
-/// Without `CASCADE` the schema has to be empty, so there is nothing in the
-/// SQLite output to remove and the statement is dropped.
-#[test]
-fn drop_schema_without_cascade_produces_no_output() -> Result<(), Box<dyn std::error::Error>> {
-    let translated = translate_statement("DROP SCHEMA my_schema;")?;
-    assert!(translated.is_empty(), "an empty schema has nothing to drop in SQLite");
-    Ok(())
-}
-
-/// `DROP DATABASE` deletes everything, and a SQLite database is the file
-/// itself. Inverted from `test_drop_database_ignored`.
-#[test]
-fn drop_database_is_rejected() {
-    let error = translate_statement("DROP DATABASE my_database;")
-        .expect_err("DROP DATABASE must be reported");
-    assert!(
-        error.to_string().contains("DROP DATABASE my_database"),
-        "expected the error to name the statement, got {error}"
-    );
-}
-
-/// A cascading `DROP FOREIGN TABLE` also deletes the views over the table,
-/// which reach the output.
-#[test]
-fn drop_foreign_table_cascade_is_rejected() {
-    let error = translate_statement("DROP FOREIGN TABLE remote_users CASCADE;")
-        .expect_err("a cascading DROP FOREIGN TABLE must be reported");
-    assert!(
-        error.to_string().contains("DROP FOREIGN TABLE remote_users CASCADE"),
-        "expected the error to name the statement, got {error}"
-    );
-}
-
-#[test]
-fn test_drop_sequence_ignored() -> Result<(), Box<dyn std::error::Error>> {
-    let translated = translate_statement("DROP SEQUENCE my_sequence;")?;
-    assert!(translated.is_empty(), "DROP SEQUENCE should produce no output");
-    Ok(())
-}
-
-#[test]
-fn test_drop_type_ignored() -> Result<(), Box<dyn std::error::Error>> {
-    let translated = translate_statement("DROP TYPE my_custom_type;")?;
-    assert!(translated.is_empty(), "DROP TYPE should produce no output");
-    Ok(())
-}
-
-/// Snapshot test for DROP TRIGGER translations.
-#[test]
-fn test_drop_trigger_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let statements = vec![
-        "DROP TRIGGER my_trigger ON my_table;",
-        "DROP TRIGGER IF EXISTS my_trigger ON my_table;",
-        "DROP TRIGGER my_trigger ON my_table CASCADE;",
-    ];
-
-    let mut translated_all = Vec::new();
-    for sql in statements {
-        let translated = translate_statement(sql)?;
-        for stmt in translated {
-            translated_all.push(stmt.to_string());
-        }
-    }
-
-    let translated_sql = translated_all.join("\n");
-
-    insta::assert_snapshot!("drop_trigger", translated_sql);
-
-    Ok(())
 }

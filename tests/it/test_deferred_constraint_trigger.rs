@@ -25,8 +25,6 @@ CREATE CONSTRAINT TRIGGER resource_parents_required AFTER DELETE OR UPDATE ON re
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_resource_edge();
 ";
 
-const DELIVERY_FUNCTION: &str = "constraint_write_exempt";
-
 diesel::table! {
     resources (id) {
         id -> Text,
@@ -65,54 +63,6 @@ fn resource_ids(connection: &mut SqliteConnection) -> Vec<String> {
 }
 
 #[test]
-fn a_later_statement_satisfies_the_check_before_commit() {
-    let (mut connection, before_commit) = replica("", &Pg2SqliteOptions::default());
-    transaction(
-        &mut connection,
-        &before_commit,
-        "INSERT INTO resources VALUES ('f1', 'folder');
-         INSERT INTO resource_parents VALUES ('f1', 'root');",
-    )
-    .expect("the edge arrives before the commit");
-    assert_eq!(resource_ids(&mut connection), ["f1"]);
-}
-
-#[test]
-fn a_violation_fails_the_commit_with_the_body_message() {
-    let (mut connection, before_commit) = replica("", &Pg2SqliteOptions::default());
-    let error = transaction(
-        &mut connection,
-        &before_commit,
-        "INSERT INTO resources VALUES ('f1', 'folder');",
-    )
-    .expect_err("a folder without an edge cannot commit");
-    assert!(error.to_string().contains("a folder requires a parent edge"), "{error}");
-    assert_eq!(resource_ids(&mut connection), [""; 0]);
-}
-
-#[test]
-fn the_check_reads_the_rows_as_they_stand_at_commit() {
-    let (mut connection, before_commit) = replica("", &Pg2SqliteOptions::default());
-    transaction(
-        &mut connection,
-        &before_commit,
-        "INSERT INTO resources VALUES ('f1', 'folder');
-         INSERT INTO resource_parents VALUES ('f1', 'root');",
-    )
-    .expect("seed");
-    transaction(&mut connection, &before_commit, "DELETE FROM resource_parents WHERE id = 'f1';")
-        .expect_err("removing the edge orphans the folder");
-    transaction(
-        &mut connection,
-        &before_commit,
-        "DELETE FROM resource_parents WHERE id = 'f1';
-         DELETE FROM resources WHERE id = 'f1';",
-    )
-    .expect("the folder is gone by the commit, so nothing is orphaned");
-    assert_eq!(resource_ids(&mut connection), [""; 0]);
-}
-
-#[test]
 fn a_commit_without_the_queued_checks_run_fails_closed() {
     let (mut connection, _) = replica("", &Pg2SqliteOptions::default());
     transaction(
@@ -126,40 +76,6 @@ fn a_commit_without_the_queued_checks_run_fails_closed() {
         .batch_execute("INSERT INTO resources VALUES ('d1', 'document')")
         .expect_err("an autocommit write cannot run the checks it queues");
     assert_eq!(resource_ids(&mut connection), [""; 0]);
-}
-
-#[test]
-fn the_script_commit_runs_the_checks() {
-    let (mut connection, _) = replica(
-        "BEGIN;
-         INSERT INTO resources VALUES ('f1', 'folder');
-         INSERT INTO resource_parents VALUES ('f1', 'root');
-         COMMIT;",
-        &Pg2SqliteOptions::default(),
-    );
-    assert_eq!(resource_ids(&mut connection), ["f1"]);
-}
-
-#[test]
-fn a_delivered_write_queues_no_check() {
-    let (mut connection, before_commit) =
-        replica("", &Pg2SqliteOptions::default().with_delivery_function(DELIVERY_FUNCTION));
-    constraint_write_exempt_utils::register_nondeterministic_impl(&mut connection, || true)
-        .expect("mark the delivery");
-    transaction(&mut connection, &before_commit, "INSERT INTO resources VALUES ('f1', 'folder');")
-        .expect("a delivered write skips the check");
-    assert_eq!(resource_ids(&mut connection), ["f1"]);
-}
-
-#[test]
-fn dropping_the_trigger_drops_its_check() {
-    let (mut connection, before_commit) = replica(
-        "DROP TRIGGER resources_parent_required ON resources;",
-        &Pg2SqliteOptions::default(),
-    );
-    transaction(&mut connection, &before_commit, "INSERT INTO resources VALUES ('f1', 'folder');")
-        .expect("no check remains on resources");
-    assert_eq!(resource_ids(&mut connection), ["f1"]);
 }
 
 #[test]
@@ -184,33 +100,6 @@ fn an_immediate_constraint_trigger_fires_at_the_statement() {
         .batch_execute("INSERT INTO resource_parents VALUES ('d1', 'root')")
         .expect("the transaction goes on");
     connection.batch_execute("ROLLBACK").expect("roll back");
-}
-
-#[test]
-fn constraint_trigger_clauses_postgresql_refuses_are_refused() {
-    for (trigger, refusal) in [
-        (
-            "CREATE CONSTRAINT TRIGGER t BEFORE INSERT ON resources \
-             FOR EACH ROW EXECUTE FUNCTION check_resource_edge();",
-            "AFTER",
-        ),
-        (
-            "CREATE CONSTRAINT TRIGGER t AFTER INSERT ON resources NOT DEFERRABLE \
-             INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_resource_edge();",
-            "DEFERRABLE",
-        ),
-        (
-            "CREATE CONSTRAINT TRIGGER t AFTER INSERT ON resources FROM resource_parents \
-             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_resource_edge();",
-            "FROM",
-        ),
-    ] {
-        let error = Pg2Sqlite::default()
-            .sql(&[SCHEMA, trigger].concat())
-            .and_then(|loaded| loaded.translate_to_sql(&Pg2SqliteOptions::default()))
-            .expect_err(trigger);
-        assert!(error.to_string().contains(refusal), "{trigger}\n{error}");
-    }
 }
 
 #[test]

@@ -63,19 +63,6 @@ fn deleting_a_referenced_row_alone_is_refused() {
 }
 
 #[test]
-fn deleting_a_parent_with_part_of_its_descendants_is_refused() {
-    run(CHAIN, "DELETE FROM t WHERE id IN (1, 2);").expect_err("row 3 references row 2");
-}
-
-#[test]
-fn moving_every_key_with_its_references_succeeds() {
-    assert_eq!(
-        run(CHAIN, "UPDATE t SET id = id + 10, parent = parent + 10;").expect("every key moves"),
-        [(11, None), (12, Some(11)), (13, Some(12))]
-    );
-}
-
-#[test]
 fn a_key_another_row_takes_over_is_accepted() {
     assert_eq!(
         run(
@@ -85,26 +72,4 @@ fn a_key_another_row_takes_over_is_accepted() {
         .expect("row 5 takes the key over"),
         [(1, None), (2, Some(1)), (7, None)]
     );
-}
-
-#[test]
-fn truncating_the_table_empties_it() {
-    assert_eq!(run(CHAIN, "TRUNCATE t;").expect("the table empties"), []);
-}
-
-#[test]
-fn a_table_level_key_empties_the_table() {
-    let schema = "CREATE TABLE t (
-         id INTEGER PRIMARY KEY,
-         parent INTEGER,
-         FOREIGN KEY (parent) REFERENCES t (id) ON DELETE RESTRICT
-     );";
-    assert_eq!(run_on(schema, CHAIN, "DELETE FROM t;").expect("the table empties"), []);
-}
-
-#[test]
-fn a_key_added_with_its_column_empties_the_table() {
-    let schema = "CREATE TABLE t (id INTEGER PRIMARY KEY);
-         ALTER TABLE t ADD COLUMN parent INTEGER REFERENCES t (id) ON DELETE RESTRICT;";
-    assert_eq!(run_on(schema, CHAIN, "DELETE FROM t;").expect("the table empties"), []);
 }

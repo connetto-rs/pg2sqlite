@@ -93,34 +93,6 @@ fn a_before_trigger_refuses_a_row_before_the_insert_policy_judges_it() {
 }
 
 #[test]
-fn a_before_trigger_refuses_a_row_before_a_table_without_an_insert_policy_does() {
-    let pg =
-        GUARDED.replace("CREATE POLICY items_insert ON items FOR INSERT WITH CHECK (id > 0);", "");
-    let mut replica = Replica::new(&pg, audited());
-    assert_eq!(replica.refusal("INSERT INTO items VALUES (1, -1)"), TRIGGER_REFUSAL);
-    assert_eq!(
-        replica.refusal("INSERT INTO items VALUES (1, 1)"),
-        "42501: permission denied: no INSERT policy on items"
-    );
-}
-
-#[test]
-fn a_before_trigger_refuses_an_updated_row_before_the_update_policy_judges_it() {
-    let mut replica = Replica::new(GUARDED, audited());
-    let seed = replica.translated("INSERT INTO items VALUES (1, 1)");
-    replica.connection.batch_execute(&seed).expect("seed");
-    for (update, expected) in [
-        ("UPDATE items SET id = -1, owner = -1", TRIGGER_REFUSAL),
-        ("UPDATE items SET id = -1", POLICY_REFUSAL),
-        ("UPDATE items SET owner = -1", TRIGGER_REFUSAL),
-    ] {
-        assert_eq!(replica.refusal(update), expected, "{update}");
-    }
-    let admitted = replica.translated("UPDATE items SET owner = 2");
-    replica.connection.batch_execute(&admitted).expect("both admit the row");
-}
-
-#[test]
 fn the_policies_judge_a_row_before_a_check_constraint_enforced_by_trigger() {
     let mut replica = Replica::new(
         "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ

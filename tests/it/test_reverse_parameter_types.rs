@@ -50,29 +50,32 @@ fn seats(number: u32) -> (u32, String, ColumnStorage) {
 }
 
 #[test]
-fn uuid_compared_under_blob_storage_takes_a_uuid_from_sixteen_bytes() {
-    let (sql, parameters) =
-        reverse_with("SELECT user_id FROM members WHERE team_id = ?", UuidRepresentation::Blob);
-    assert_eq!(sql, "SELECT user_id FROM members WHERE team_id = $1");
-    assert_eq!(parameters, [uuid_blob(1)]);
-}
-
-#[test]
-fn uuid_compared_under_text_storage_takes_a_uuid_from_its_text() {
-    let (_, parameters) =
-        reverse_with("SELECT user_id FROM members WHERE team_id = ?", UuidRepresentation::Text);
-    assert_eq!(parameters, [(1, "UUID".to_owned(), ColumnStorage::UuidText)]);
-}
-
-#[test]
-fn either_side_of_a_comparison_reads_the_aliased_column() {
-    assert_eq!(
-        parameters(
-            "SELECT m.user_id FROM members AS m JOIN teams AS t ON t.id = m.team_id \
-             WHERE ? = t.id AND m.seats > ?"
+fn reverse_uuid_parameters_report_the_configured_representation() {
+    for (name, input, representation, storage, expected_sql) in &[
+        (
+            "blob",
+            "SELECT user_id FROM members WHERE team_id = ?",
+            UuidRepresentation::Blob,
+            ColumnStorage::UuidBlob,
+            Some("SELECT user_id FROM members WHERE team_id = $1"),
         ),
-        [uuid_blob(1), seats(2)]
-    );
+        (
+            "text",
+            "SELECT user_id FROM members WHERE team_id = ?",
+            UuidRepresentation::Text,
+            ColumnStorage::UuidText,
+            None,
+        ),
+    ] {
+        std::panic::catch_unwind(|| {
+            let (sql, parameters) = reverse_with(input, *representation);
+            if let Some(expected_sql) = expected_sql {
+                assert_eq!(sql, *expected_sql, "{name}");
+            }
+            assert_eq!(parameters, [(1, "UUID".to_owned(), *storage)], "{name}");
+        })
+        .unwrap_or_else(|_| panic!("{name}"));
+    }
 }
 
 #[test]
@@ -93,25 +96,6 @@ fn inserted_values_and_upsert_assignments_take_the_written_columns() {
              ON CONFLICT (team_id, user_id) DO UPDATE SET balance = ?"
         ),
         [uuid_blob(1), uuid_blob(2), balance(3), seats(4), balance(5)]
-    );
-}
-
-#[test]
-fn update_assignments_and_filters_take_their_columns() {
-    assert_eq!(
-        parameters("UPDATE members SET seats = ? WHERE team_id = ? AND user_id = ?"),
-        [seats(1), uuid_blob(2), uuid_blob(3)]
-    );
-}
-
-#[test]
-fn a_correlated_subquery_reads_the_enclosing_relation() {
-    assert_eq!(
-        parameters(
-            "SELECT user_id FROM members WHERE seats > \
-             (SELECT count(*) FROM teams WHERE teams.id = members.team_id AND members.user_id = ?)"
-        ),
-        [uuid_blob(1)]
     );
 }
 
@@ -137,12 +121,4 @@ fn a_reused_number_keeps_a_type_its_positions_agree_on() {
 #[test]
 fn a_reused_number_whose_positions_disagree_reports_nothing() {
     assert_eq!(parameters("SELECT user_id FROM members WHERE team_id = ?1 OR seats = ?1"), []);
-}
-
-#[test]
-fn reported_numbers_follow_sqlite_bind_indexes() {
-    assert_eq!(
-        parameters("SELECT user_id FROM members WHERE team_id = ?3 AND seats = ?"),
-        [uuid_blob(3), seats(4)]
-    );
 }

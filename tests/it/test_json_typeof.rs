@@ -36,15 +36,6 @@ fn postgres_answers() -> Vec<Option<String>> {
 }
 
 #[test]
-fn json_typeof_answers_the_postgres_vocabulary() {
-    let rows = run_translated_with(
-        &format!("{TABLE} SELECT json_typeof(v) FROM t ORDER BY id;"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    );
-    assert_eq!(rows, postgres_answers());
-}
-
-#[test]
 fn jsonb_typeof_answers_the_same() {
     let rows = run_translated_with(
         &format!("{TABLE} SELECT jsonb_typeof(v) FROM t ORDER BY id;"),

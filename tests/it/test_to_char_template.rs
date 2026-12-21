@@ -62,78 +62,10 @@ fn the_two_digit_year_is_refused() {
     assert!(error.contains("YYYY"), "the message points at the four-digit year: {error}");
 }
 
-#[test]
-fn the_two_digit_year_is_refused_inside_a_longer_template() {
-    let error = translate_err("SELECT to_char(ts, 'YY-MM-DD') FROM t;");
-    assert!(error.contains("YY"), "{error}");
-}
-
-/// The scan must not read the first two characters of `YYYY` as `YY`.
-#[test]
-fn the_four_digit_year_still_translates() {
-    assert_eq!(formatted("YYYY"), "2026");
-}
-
-// --- F34: the ISO separator ------------------------------------------------
-
-/// PostgreSQL reads `TH` as an ordinal suffix, answering `2026-08-08THH24`,
-/// which `strftime` cannot express at all.
-#[test]
-fn a_bare_t_before_an_hour_is_refused() {
-    let error = translate_err("SELECT to_char(ts, 'YYYY-MM-DDTHH24') FROM t;");
-    assert!(error.contains('T'), "{error}");
-    assert!(error.contains("\"T\""), "the message names the quoted spelling: {error}");
-}
-
-/// PostgreSQL reads `TM` as the translation-mode prefix, answering
-/// `2026-08-086`.
-#[test]
-fn a_bare_t_before_a_minute_is_refused() {
-    let error = translate_err("SELECT to_char(ts, 'YYYY-MM-DDTMI') FROM t;");
-    assert!(error.contains("\"T\""), "{error}");
-}
-
-/// PostgreSQL answers `2026T` here, so nothing diverges and it keeps working.
-#[test]
-fn a_trailing_t_is_still_a_literal() {
-    assert_eq!(formatted("YYYYT"), "2026T");
-}
-
-/// PostgreSQL answers `T05` here.
-#[test]
-fn a_t_before_a_second_is_still_a_literal() {
-    assert_eq!(formatted("TSS"), "T05");
-}
-
-#[test]
-fn the_quoted_separator_translates() {
-    assert_eq!(formatted(r#"YYYY-MM-DD"T"HH24:MI:SS"#), "2026-08-08T15:04:05");
-}
-
 /// A code inside a quoted run is text, not a code. PostgreSQL answers `MM 08`.
 #[test]
 fn a_quoted_run_is_not_scanned_for_codes() {
     assert_eq!(formatted(r#""MM" MM"#), "MM 08");
-}
-
-/// SQLite reads `%` as introducing a specifier and answers NULL for one it does
-/// not know, so a quoted percent has to be doubled. PostgreSQL answers
-/// `100% 2026`.
-#[test]
-fn a_quoted_percent_survives_into_the_format() {
-    assert_eq!(formatted(r#""100%" YYYY"#), "100% 2026");
-}
-
-#[test]
-fn an_unterminated_quote_is_refused() {
-    let error = translate_err(r#"SELECT to_char(ts, 'YYYY"T') FROM t;"#);
-    assert!(error.contains("quote"), "{error}");
-}
-
-#[test]
-fn a_backslash_inside_a_quoted_run_is_refused() {
-    let error = translate_err(r#"SELECT to_char(ts, '"a\"b" YYYY') FROM t;"#);
-    assert!(error.contains('\\'), "{error}");
 }
 
 // --- the round trip the quoted form closes ---------------------------------

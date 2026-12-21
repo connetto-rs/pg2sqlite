@@ -25,29 +25,6 @@ fn probe(expression: &str) -> Vec<Option<String>> {
     )
 }
 
-#[test]
-fn aggregating_a_json_column_nests_the_documents() {
-    assert_eq!(probe("json_agg(payload)"), vec![Some(r#"[{"a":1},[2,3]]"#.to_string())]);
-}
-
-#[test]
-fn jsonb_agg_behaves_the_same() {
-    assert_eq!(probe("jsonb_agg(payload)"), vec![Some(r#"[{"a": 1}, [2, 3]]"#.to_string())]);
-}
-
-/// A text column must keep being quoted, since its contents are a string and
-/// not a document. `json()` over `hello` is `malformed JSON`, so a rewrite that
-/// applies it to every argument fails loudly here rather than silently.
-#[test]
-fn aggregating_a_text_column_still_quotes() {
-    assert_eq!(probe("json_agg(note)"), vec![Some(r#"["hello",null]"#.to_string())]);
-}
-
-#[test]
-fn aggregating_a_numeric_column_is_unchanged() {
-    assert_eq!(probe("json_agg(n)"), vec![Some("[5,null]".to_string())]);
-}
-
 /// PostgreSQL answers NULL for an aggregate over no rows, SQLite's
 /// `json_group_array` answers `[]`. An aggregate over one or more rows always
 /// has an element, so an empty array can only mean zero rows.

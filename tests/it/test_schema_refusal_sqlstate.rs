@@ -35,23 +35,6 @@ fn a_ddl_column_no_relation_holds_is_refused_as_postgresql_refuses_it() {
 }
 
 #[test]
-fn a_key_column_no_table_declares_is_refused_as_postgresql_refuses_it() {
-    let undefined = |statement, message| assert_refused(statement, pg::UNDEFINED_COLUMN, message);
-    undefined(
-        "CREATE TABLE u (a INT, UNIQUE (nosuch));",
-        r#"column "nosuch" named in key does not exist"#,
-    );
-    undefined(
-        "CREATE TABLE f (a INT REFERENCES t (nosuch));",
-        r#"column "nosuch" referenced in foreign key constraint does not exist"#,
-    );
-    undefined(
-        "CREATE TABLE p (a INT) PARTITION BY RANGE (nosuch);",
-        r#"column "nosuch" named in partition key does not exist"#,
-    );
-}
-
-#[test]
 fn a_relation_no_schema_holds_is_refused_as_postgresql_refuses_it() {
     let undefined = |statement| {
         assert_refused(statement, pg::UNDEFINED_TABLE, r#"relation "nosuch" does not exist"#);

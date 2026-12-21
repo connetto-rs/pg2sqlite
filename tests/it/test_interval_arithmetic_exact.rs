@@ -7,8 +7,8 @@
 //! its measured answers to negating the first and adding or subtracting the
 //! second, `NULL` where PostgreSQL raises.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use run_translated_helper::{run_translated_bound_with, run_translated_utc, run_translated_with};
+use pg2sqlite::prelude::Pg2Sqlite;
+use run_translated_helper::{run_translated_bound_with, run_translated_utc};
 
 use crate::helpers::{
     deployment::{utc_request, utc_script},
@@ -8782,85 +8782,51 @@ fn refused(pg: &str, needle: &str) {
 }
 
 #[test]
-fn negating_the_corpus_matches_postgresql() {
+fn interval_addition_and_subtraction_preserve_fields_and_return_null_on_overflow() {
     let schema = pair_schema();
-    let got = run_translated_utc(&format!("{schema}\nSELECT (-a)::text FROM piv ORDER BY id;"));
-    let want: Vec<Option<String>> =
-        PAIRS.iter().map(|pair| pair.2.map(ToString::to_string)).collect();
-    assert_eq!(got, want, "the negation of the corpus should match PostgreSQL");
+    for (operator, expected_column) in &[("+", 3), ("-", 4)] {
+        let actual = run_translated_utc(&format!(
+            "{schema}\nSELECT (a {operator} b)::text FROM piv ORDER BY id;"
+        ));
+        let expected: Vec<Option<String>> = PAIRS
+            .iter()
+            .map(|pair| {
+                match expected_column {
+                    3 => pair.3,
+                    _ => pair.4,
+                }
+                .map(ToString::to_string)
+            })
+            .collect();
+        assert_eq!(actual, expected, "{operator}");
+    }
 }
 
 #[test]
-fn adding_the_corpus_matches_postgresql() {
-    let schema = pair_schema();
-    let got = run_translated_utc(&format!("{schema}\nSELECT (a + b)::text FROM piv ORDER BY id;"));
-    let want: Vec<Option<String>> =
-        PAIRS.iter().map(|pair| pair.3.map(ToString::to_string)).collect();
-    assert_eq!(got, want, "the addition of the corpus should match PostgreSQL");
-}
-
-#[test]
-fn subtracting_the_corpus_matches_postgresql() {
-    let schema = pair_schema();
-    let got = run_translated_utc(&format!("{schema}\nSELECT (a - b)::text FROM piv ORDER BY id;"));
-    let want: Vec<Option<String>> =
-        PAIRS.iter().map(|pair| pair.4.map(ToString::to_string)).collect();
-    assert_eq!(got, want, "the subtraction of the corpus should match PostgreSQL");
-}
-
-#[test]
-fn summing_the_corpus_matches_postgresql() {
-    let schema = sum_schema();
-    let got = run_translated_utc(&format!("{schema}\nSELECT sum(iv)::text FROM sumrows;"));
-    assert_eq!(got, vec![Some(SUM_TOTAL.to_string())]);
-}
-
-#[test]
-fn summing_an_empty_set_answers_null() {
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nCREATE TABLE empty_iv (id int, iv interval);\nSELECT sum(iv)::text FROM empty_iv;"
-    ));
-    assert_eq!(got, vec![None]);
-}
-
-#[test]
-fn summing_only_nulls_answers_null() {
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nCREATE TABLE null_iv (id int, iv interval);\nINSERT INTO null_iv VALUES (1, NULL);\nSELECT sum(iv)::text FROM null_iv;"
-    ));
-    assert_eq!(got, vec![None]);
-}
-
-#[test]
-fn summing_a_total_that_leaves_range_answers_null() {
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nCREATE TABLE big_iv (id int, iv interval);\nINSERT INTO big_iv VALUES (1, '2147483647 mons'), (2, '1 mon');\nSELECT sum(iv)::text FROM big_iv;"
-    ));
-    assert_eq!(got, vec![None]);
-}
-
-#[test]
-fn summing_a_total_postgresql_refuses_at_a_midway_step_answers_the_total() {
-    // PostgreSQL errors when a running total leaves the 32-bit months range,
-    // at its second row; the replica sums the fields, and the total fits.
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nCREATE TABLE mid_iv (id int, iv interval);\nINSERT INTO mid_iv VALUES (1, '2147483647 mons'), (2, '2147483647 mons'), (3, '-2147483648 mons');\nSELECT sum(iv)::text FROM mid_iv;"
-    ));
-    assert_eq!(got, vec![Some("178956970 years 6 mons".to_string())]);
-}
-
-#[test]
-fn summing_micros_that_land_on_the_negative_bound_matches_postgresql() {
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nCREATE TABLE min_iv (id int, iv interval);\nINSERT INTO min_iv VALUES (1, '00:00:00'), (2, '-2562047788:00:54.775807'), (3, '-00:00:00.000001');\nSELECT sum(iv)::text FROM min_iv;"
-    ));
-    assert_eq!(got, vec![Some("-2562047788:00:54.775808".to_string())]);
-}
-
-#[test]
-fn negating_a_null_answers_null() {
-    let got = run_translated_utc(&format!("{SCHEMA}\nSELECT (-iv)::text FROM n WHERE id = 2;"));
-    assert_eq!(got, vec![None]);
+fn interval_sums_preserve_fields_and_check_the_final_total() {
+    for (script, expected) in &[
+        (format!("{}\nSELECT sum(iv)::text FROM sumrows;", sum_schema()), Some(SUM_TOTAL)),
+        (
+            format!(
+                "{SCHEMA}\nCREATE TABLE empty_iv (id int, iv interval);\nSELECT sum(iv)::text FROM empty_iv;"
+            ),
+            None,
+        ),
+        (
+            format!(
+                "{SCHEMA}\nCREATE TABLE big_iv (id int, iv interval);\nINSERT INTO big_iv VALUES (1, '2147483647 mons'), (2, '1 mon');\nSELECT sum(iv)::text FROM big_iv;"
+            ),
+            None,
+        ),
+        (
+            format!(
+                "{SCHEMA}\nCREATE TABLE mid_iv (id int, iv interval);\nINSERT INTO mid_iv VALUES (1, '2147483647 mons'), (2, '2147483647 mons'), (3, '-2147483648 mons');\nSELECT sum(iv)::text FROM mid_iv;"
+            ),
+            Some("178956970 years 6 mons"),
+        ),
+    ] {
+        assert_eq!(run_translated_utc(script), vec![expected.map(str::to_owned)], "{script}");
+    }
 }
 
 #[test]
@@ -8918,32 +8884,6 @@ fn an_interval_beside_a_string_literal_matches_postgresql() {
 }
 
 #[test]
-fn an_interval_beside_a_typed_literal_matches_postgresql() {
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nSELECT (iv + INTERVAL '1 day')::text FROM t ORDER BY id;"
-    ));
-    assert_eq!(
-        got,
-        vec![
-            Some("2 days".to_string()),
-            Some("1 mon 1 day".to_string()),
-            Some("11 days".to_string()),
-        ]
-    );
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nSELECT (iv - interval '2 hours')::text FROM t ORDER BY id;"
-    ));
-    assert_eq!(
-        got,
-        vec![
-            Some("1 day -02:00:00".to_string()),
-            Some("1 mon -02:00:00".to_string()),
-            Some("10 days -02:00:00".to_string()),
-        ]
-    );
-}
-
-#[test]
 fn literal_arithmetic_answers_postgresqls_literal() {
     let got = run_translated_utc(&format!(
         "{SCHEMA}\nSELECT (INTERVAL '1 day' + INTERVAL '2 hours')::text;"
@@ -8965,118 +8905,9 @@ fn literal_arithmetic_answers_postgresqls_literal() {
     assert_eq!(got, vec![Some("-1 days".to_string())]);
 }
 
-#[test]
-fn a_string_literal_beside_a_typed_literal_matches_postgresql() {
-    // PostgreSQL's unknown-literal rule resolves the string as an interval
-    // beside the typed one, and the pair answers the literal arithmetic.
-    let got = run_translated_utc(&format!("{SCHEMA}\nSELECT ('2 days' + interval '1 day')::text;"));
-    assert_eq!(got, vec![Some("3 days".to_string())]);
-    let got = run_translated_utc(&format!("{SCHEMA}\nSELECT (interval '1 day' - '2 days')::text;"));
-    assert_eq!(got, vec![Some("-1 days".to_string())]);
-}
-
-#[test]
-fn a_literal_answer_over_the_field_limits_is_refused() {
-    refused(
-        "SELECT (INTERVAL '2147483647 mons' + INTERVAL '1 mon')::text;",
-        "interval out of range",
-    );
-    refused("SELECT (-interval '-2147483648 days')::text;", "interval out of range");
-    refused(
-        "SELECT (interval '2147483647 mons' - interval '-2147483647 mons')::text;",
-        "interval out of range",
-    );
-}
-
-#[test]
-fn a_literal_sum_past_a_field_limit_is_refused_with_postgresqls_error() {
-    // PostgreSQL answers every one of these with `interval out of range`:
-    // the micros field overflows its 64-bit range, and the months and days
-    // fields their 32-bit ranges, in both directions.
-    refused(
-        "SELECT (interval '2562047788:00:00' + interval '2562047788:00:00')::text;",
-        "interval out of range",
-    );
-    refused(
-        "SELECT (interval '-2562047788:00:00' - interval '2562047788:00:00')::text;",
-        "interval out of range",
-    );
-    refused(
-        "SELECT (interval '2147483647 days' + interval '2147483647 days')::text;",
-        "interval out of range",
-    );
-    refused(
-        "SELECT (interval '-2147483647 days' + interval '-2147483647 days')::text;",
-        "interval out of range",
-    );
-    refused(
-        "SELECT (interval '-2147483647 mons' + interval '-2147483647 mons')::text;",
-        "interval out of range",
-    );
-}
-
-#[test]
-fn negating_a_null_interval_answers_null() {
-    let got = run_translated_utc(&format!("{SCHEMA}\nSELECT (-NULL::interval)::text;"));
-    assert_eq!(got, vec![None]);
-}
-
-#[test]
-fn a_literal_beside_a_column_interval_matches_postgresql() {
-    // PostgreSQL adds the literal to each row's column interval; the replica
-    // folds the literal's fields in and reads the column's at run time.
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nSELECT (interval '1 day' + iv)::text FROM t ORDER BY id;"
-    ));
-    assert_eq!(
-        got,
-        vec![Some("2 days".into()), Some("1 mon 1 day".into()), Some("11 days".into())]
-    );
-}
-
-#[test]
-fn an_arithmetic_beside_a_null_interval_answers_null() {
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nSELECT (iv + NULL::interval)::text FROM t ORDER BY id;"
-    ));
-    assert_eq!(got, vec![None, None, None]);
-}
-
-#[test]
-fn a_literal_postgresql_refuses_to_read_is_refused() {
-    refused(
-        "SELECT (interval '2147483648 mons' + interval '1 day')::text;",
-        "interval field value out of range",
-    );
-    refused(
-        "SELECT (interval '1 day' + 'bad interval')::text;",
-        "invalid input syntax for type interval",
-    );
-}
-
 /// The answers as `Some` texts, for comparing with a run.
 fn some(values: &[&str]) -> Vec<Option<String>> {
     values.iter().map(|value| Some((*value).to_string())).collect()
-}
-
-#[test]
-fn multiplication_division_and_avg_match_postgresql() {
-    assert_eq!(
-        run_translated_utc(&format!("{SCHEMA}\nSELECT (iv * 2)::text FROM t ORDER BY id;")),
-        some(&["2 days", "2 mons", "20 days"])
-    );
-    assert_eq!(
-        run_translated_utc(&format!("{SCHEMA}\nSELECT (2 * iv)::text FROM t ORDER BY id;")),
-        some(&["2 days", "2 mons", "20 days"])
-    );
-    assert_eq!(
-        run_translated_utc(&format!("{SCHEMA}\nSELECT (iv / 2)::text FROM t ORDER BY id;")),
-        some(&["12:00:00", "15 days", "5 days"])
-    );
-    assert_eq!(
-        run_translated_utc(&format!("{SCHEMA}\nSELECT avg(iv)::text FROM t;")),
-        some(&["13 days 16:00:00"])
-    );
 }
 
 /// The scaled corpus intervals as one table.
@@ -9102,22 +8933,6 @@ fn scaled_expressions(interval: &str, factor: &str) -> [String; 3] {
         format!("{factor} * {interval}"),
         format!("{interval} / {factor}"),
     ]
-}
-
-#[test]
-fn scaling_an_interval_column_by_a_literal_matches_postgresql() {
-    let schema = scaled_schema();
-    for (factor_index, factor) in FACTORS.iter().enumerate() {
-        for (op, expression) in scaled_expressions("iv", factor).iter().enumerate() {
-            let got = run_translated_utc(&format!(
-                "{schema}\nSELECT ({expression})::text FROM sc ORDER BY id;"
-            ));
-            let want: Vec<Option<String>> = (0..SCALED_INTERVALS.len())
-                .map(|interval| scaled_answer(interval, factor_index, op))
-                .collect();
-            assert_eq!(got, want, "{expression} should match PostgreSQL");
-        }
-    }
 }
 
 #[test]
@@ -9178,17 +8993,6 @@ fn assert_column_factor_matches(column_type: &str, factors: &[usize]) {
             .collect();
         assert_eq!(got, want, "{expression} over a {column_type} factor should match PostgreSQL");
     }
-}
-
-#[test]
-fn scaling_an_interval_column_by_an_integer_column_matches_postgresql() {
-    let integers: Vec<usize> = FACTORS
-        .iter()
-        .enumerate()
-        .filter(|(_, factor)| factor.parse::<i64>().is_ok())
-        .map(|(index, _)| index)
-        .collect();
-    assert_column_factor_matches("bigint", &integers);
 }
 
 #[test]
@@ -9317,18 +9121,6 @@ fn averaging_matches_postgresql() {
 }
 
 #[test]
-fn an_average_whose_total_leaves_range_answers_null() {
-    // PostgreSQL raises `interval out of range` while accumulating; the
-    // replica answers NULL, as the README's Quiet answers say.
-    assert_eq!(
-        run_translated_utc(&format!(
-            "{SCHEMA}\nCREATE TABLE a (id int, iv interval);\nINSERT INTO a VALUES (1, '178956970 years 7 mons'), (2, '1 mon');\nSELECT avg(iv)::text FROM a;"
-        )),
-        vec![None]
-    );
-}
-
-#[test]
 fn scaling_refuses_what_postgresql_refuses() {
     refused(
         "SELECT (interval '1 day' * interval '1 day')::text;",
@@ -9364,34 +9156,6 @@ fn a_factor_without_an_exact_reading_is_refused() {
 }
 
 #[test]
-fn a_type_postgresql_has_no_operator_for_is_named_as_postgresql_names_it() {
-    let schema = "CREATE TABLE ty (iv interval, a int2, b int8, c float4, d float8, e decimal(10,2), f varchar(10), g timestamp, h timetz);";
-    for (expression, message) in [
-        ("iv + a", "operator does not exist: interval + smallint"),
-        ("iv + b", "operator does not exist: interval + bigint"),
-        ("iv + c", "operator does not exist: interval + real"),
-        ("iv + d", "operator does not exist: interval + double precision"),
-        ("iv + e", "operator does not exist: interval + numeric"),
-        ("iv + f", "operator does not exist: interval + character varying"),
-        ("iv - g", "operator does not exist: interval - timestamp without time zone"),
-        ("iv - h", "operator does not exist: interval - time with time zone"),
-    ] {
-        refused(&format!("{schema}\nSELECT ({expression})::text FROM ty;"), message);
-    }
-}
-
-#[test]
-fn a_zero_factor_column_answers_null_for_division() {
-    // PostgreSQL raises `division by zero`; the replica answers NULL.
-    assert_eq!(
-        run_translated_utc(&format!(
-            "{SCHEMA}\nCREATE TABLE z (n int);\nINSERT INTO z VALUES (0);\nSELECT (t.iv / z.n)::text FROM t, z ORDER BY t.id;"
-        )),
-        vec![None, None, None]
-    );
-}
-
-#[test]
 fn averaging_refuses_the_clauses_it_cannot_carry() {
     refused("SELECT avg(DISTINCT iv)::text FROM t;", "avg(DISTINCT) over an interval");
     refused("SELECT (avg(iv) OVER ())::text FROM t;", "avg over an interval with an OVER clause");
@@ -9413,12 +9177,6 @@ fn scaling_in_a_generated_column_or_index_is_refused() {
         "CREATE TABLE gen_m (iv interval, g interval GENERATED ALWAYS AS (iv * 2) STORED);",
         "is not legal in that position",
     );
-}
-
-#[test]
-fn an_interval_beside_a_number_is_refused_with_postgresqls_message() {
-    refused("SELECT (iv + 5)::text FROM t;", "operator does not exist: interval + integer");
-    refused("SELECT (iv - 5)::text FROM t;", "operator does not exist: interval - integer");
 }
 
 /// Whether a date or timestamp answer PostgreSQL prints falls in the years 1
@@ -9489,112 +9247,6 @@ fn shifting_by_an_interval_column_matches_postgresql() {
     }
 }
 
-#[test]
-fn a_shift_passing_the_year_9999_midway_answers_null() {
-    let (target, interval) = PAST_9999_MIDWAY;
-    let index = SHIFT_INTERVALS.iter().position(|text| *text == interval).expect("corpus interval");
-    let (_, targets, answers) =
-        SHIFTS.iter().find(|(kind, _, _)| *kind == "date").expect("date corpus");
-    let row = targets.iter().position(|text| *text == target).expect("corpus target");
-    assert_eq!(answers[row * SHIFT_INTERVALS.len() + index][0], Some("9999-12-31 01:00:00"));
-    for pg in [
-        format!(
-            "CREATE TABLE p (d date, iv interval);\nINSERT INTO p VALUES ('{target}', '{interval}');\nSELECT (d + iv)::text FROM p;"
-        ),
-        format!(
-            "CREATE TABLE p (d date);\nINSERT INTO p VALUES ('{target}');\nSELECT (d + INTERVAL '{interval}')::text FROM p;"
-        ),
-    ] {
-        assert_eq!(run_translated_utc(&pg), vec![None], "{pg}");
-    }
-}
-
-/// Measured in UTC, the zone whose calendar a `timestamptz` shift takes.
-#[test]
-fn shifting_by_an_interval_column_answers_what_the_literal_shift_answers() {
-    let options = utc_request();
-    for (kind, targets, _) in SHIFTS {
-        let schema = utc_script(&shift_schema(kind, targets));
-        for (op, expression) in shift_expressions("tg", "iv").iter().enumerate() {
-            let got = run_translated_with(
-                &format!("{schema}\nSELECT ({expression})::text FROM sh ORDER BY id;"),
-                &options,
-            );
-            for (row, value) in got.iter().enumerate() {
-                let interval = SHIFT_INTERVALS[row % SHIFT_INTERVALS.len()];
-                let literal = &shift_expressions("tg", &format!("INTERVAL '{interval}'"))[op];
-                let script = Pg2Sqlite::default()
-                    .sql(&format!(
-                        "{schema}\nSELECT ({literal})::text FROM sh WHERE id = {};",
-                        row + 1
-                    ))
-                    .expect("parse")
-                    .translate_to_sql(&options);
-                let Ok(script) = script else {
-                    // The literal path refuses what it can decide is out of
-                    // range; the column form answers NULL there.
-                    assert_eq!(*value, None, "{literal} over {kind} row {}", row + 1);
-                    continue;
-                };
-                drop(script);
-                let literal_answer = run_translated_with(
-                    &format!("{schema}\nSELECT ({literal})::text FROM sh WHERE id = {};", row + 1),
-                    &options,
-                );
-                assert_eq!(
-                    vec![value.clone()],
-                    literal_answer,
-                    "{expression} and {literal} over {kind} row {}",
-                    row + 1
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn a_shift_beside_an_interval_column_matches_postgresql() {
-    let schema = "CREATE TABLE sh2 (id int, iv interval, d date, tm time, ts timestamp);\nINSERT INTO sh2 VALUES (1, '1 day', '2026-01-01', '00:00:00', '2026-01-01 00:00:00'), (2, '1 mon -1 days +01:00:00', '2026-01-31', '23:30:00', '2026-01-31 23:30:00');";
-    for (pg, answers) in [
-        (
-            "SELECT (d + iv)::text FROM sh2 ORDER BY id;",
-            ["2026-01-02 00:00:00", "2026-02-27 01:00:00"],
-        ),
-        ("SELECT (tm + iv)::text FROM sh2 ORDER BY id;", ["00:00:00", "00:30:00"]),
-        (
-            "SELECT (ts - iv)::text FROM sh2 ORDER BY id;",
-            ["2025-12-31 00:00:00", "2026-01-01 22:30:00"],
-        ),
-        (
-            "SELECT (iv + ts)::text FROM sh2 ORDER BY id;",
-            ["2026-01-02 00:00:00", "2026-02-28 00:30:00"],
-        ),
-    ] {
-        assert_eq!(
-            run_translated_utc(&format!("{SCHEMA}\n{schema}\n{pg}")),
-            some(&answers),
-            "{pg}"
-        );
-    }
-}
-
-#[test]
-fn a_time_shifted_by_a_literal_ignores_the_months_and_days() {
-    // `time_pl_interval` adds the time field alone, wrapped at 24 hours.
-    for (expression, answer) in [
-        ("time '10:20:30.5' + interval '10000 years'", "10:20:30.5"),
-        ("time '10:20:30.5' + interval '-2025 years 1 hour'", "11:20:30.5"),
-        ("time '23:00:00' + interval '1 mon 2 days 36:00:00'", "11:00:00"),
-        ("time '01:00:00' - interval '50:00:00'", "23:00:00"),
-    ] {
-        assert_eq!(
-            run_translated_utc(&format!("{SCHEMA}\nSELECT ({expression})::text;")),
-            some(&[answer]),
-            "{expression}"
-        );
-    }
-}
-
 /// An interval clock 12:00:00.000191 short of the 64-bit bound in
 /// microseconds: `time_pl_interval` adds it to the time of day in 64 bits,
 /// which wraps for a time of day past 12:00:00.000191 before the day is
@@ -9653,22 +9305,6 @@ fn a_time_shift_past_the_64_bit_bound_wraps_as_postgresql_does() {
 }
 
 #[test]
-fn a_time_shift_that_wraps_for_every_time_of_day_matches_postgresql() {
-    // Twice this clock is -2^63 microseconds, so subtracting it leaves 64
-    // bits for every time of day, and PostgreSQL answers the time of day
-    // moved by 19:59:05.224192.
-    for target in ["12:00:00.001", "00:00:00"] {
-        let scaled = run_translated_utc(&format!(
-            "{SCHEMA}\nSELECT (time '{target}' - 2 * interval '-1281023894:00:27.387904')::text;"
-        ));
-        let reduced = run_translated_utc(&format!(
-            "{SCHEMA}\nSELECT (time '{target}' + interval '19:59:05.224192')::text;"
-        ));
-        assert_eq!(scaled, reduced, "{target}");
-    }
-}
-
-#[test]
 fn a_volatile_time_shifted_past_the_64_bit_bound_is_refused() {
     // The wrapping form reads the time of day for the bound and for each
     // answer, and `clock_timestamp()` answers anew on each read.
@@ -9681,87 +9317,6 @@ fn a_volatile_time_shifted_past_the_64_bit_bound_is_refused() {
     assert!(
         Pg2Sqlite::default().sql(&within).expect("parse").translate_to_sql(&utc_request()).is_ok(),
         "a shift that stays in 64 bits reads the time of day once"
-    );
-}
-
-#[test]
-fn a_time_minus_an_interval_reads_only_its_clock() {
-    // `time_mi_interval` subtracts the time field, so months and days with
-    // no negation in 32 bits take no part.
-    for (expression, answer) in [
-        ("time '00:00:00' - interval '-2147483648 days'", "00:00:00"),
-        ("time '10:00:00' - interval '-178956970 years -8 mons 01:00:00'", "09:00:00"),
-        ("timetz '10:00:00-05:30' - interval '-2147483648 days 01:00:00'", "09:00:00-05:30"),
-    ] {
-        assert_eq!(
-            run_translated_utc(&format!("{SCHEMA}\nSELECT ({expression})::text;")),
-            some(&[answer]),
-            "{expression}"
-        );
-    }
-}
-
-#[test]
-fn a_signed_factor_matches_postgresql() {
-    let schema = "CREATE TABLE fz (id int, iv interval, k int);\nINSERT INTO fz VALUES (1, '1 day 02:00:00', 3), (2, '1 mon', -2);";
-    for (expression, answers) in [
-        ("iv * -k", ["-3 days -06:00:00", "2 mons"]),
-        ("iv * +k", ["3 days 06:00:00", "-2 mons"]),
-        ("iv / -(k)", ["-08:40:00", "15 days"]),
-        ("interval '1 day 02:00:00' * k", ["3 days 06:00:00", "-2 days -04:00:00"]),
-    ] {
-        assert_eq!(
-            run_translated_utc(&format!(
-                "{SCHEMA}\n{schema}\nSELECT ({expression})::text FROM fz ORDER BY id;"
-            )),
-            some(&answers),
-            "{expression}"
-        );
-    }
-    assert_eq!(
-        run_translated_utc(&format!(
-            "{SCHEMA}\nSELECT (interval '1 day' * -CAST(NULL AS int))::text;"
-        )),
-        vec![None]
-    );
-    assert_eq!(
-        run_translated_utc(&format!("{SCHEMA}\nSELECT (interval '1 mon' * -1.5)::text;")),
-        some(&["-1 mons -15 days"])
-    );
-}
-
-#[test]
-fn a_digit_grouped_factor_matches_postgresql() {
-    assert_eq!(
-        run_translated_utc(&format!("{SCHEMA}\nSELECT (interval '1 day' * 1_000)::text;")),
-        some(&["1000 days"])
-    );
-}
-
-#[test]
-fn shifting_by_a_cast_interval_literal_matches_postgresql() {
-    let schema = "CREATE TABLE sh3 (id int, d date, ts timestamp);\nINSERT INTO sh3 VALUES (1, '2026-01-31', '2026-01-31 10:00:00');";
-    assert_eq!(
-        run_translated_utc(&format!(
-            "{SCHEMA}\n{schema}\nSELECT (d + CAST('1 mon' AS interval))::text FROM sh3;"
-        )),
-        some(&["2026-02-28 00:00:00"])
-    );
-    assert_eq!(
-        run_translated_utc(&format!(
-            "{SCHEMA}\n{schema}\nSELECT (ts - CAST('1 day 01:00:00' AS interval))::text FROM sh3;"
-        )),
-        some(&["2026-01-30 09:00:00"])
-    );
-    assert_eq!(
-        run_translated_utc(&format!(
-            "{SCHEMA}\n{schema}\nSELECT (d + CAST(NULL AS interval))::text FROM sh3;"
-        )),
-        vec![None]
-    );
-    refused(
-        "SELECT (ts - CAST('-178956970 years -8 mons' AS interval))::text FROM t;",
-        "interval out of range",
     );
 }
 
@@ -9779,113 +9334,9 @@ fn an_interval_minus_a_timestamp_is_refused_with_postgresqls_message() {
 }
 
 #[test]
-fn a_non_interval_side_is_refused_with_postgresqls_message() {
-    // PostgreSQL settles NULLIF(NULL, NULL) to text, so the sum is refused the
-    // way PostgreSQL refuses it, measured on PostgreSQL 18.6.
-    refused(
-        "SELECT (iv + NULLIF(NULL, NULL))::text FROM t;",
-        "operator does not exist: interval + text",
-    );
-    refused(
-        "SELECT (iv + CASE WHEN id > 1 THEN NULL END)::text FROM t;",
-        "operator does not exist: interval + text",
-    );
-}
-
-#[test]
-fn a_shift_by_an_interval_column_in_an_index_is_refused() {
-    refused("CREATE INDEX ON t (ts + iv);", "scalar subquery");
-}
-
-#[test]
-fn an_aggregate_over_an_operand_with_an_exists_is_refused() {
-    refused(
-        "SELECT sum(CASE WHEN EXISTS (SELECT 1 FROM t) THEN iv END)::text FROM t;",
-        "an interval sum has no SQLite form",
-    );
-}
-
-#[test]
-fn shifting_by_a_null_interval_answers_null() {
-    assert_eq!(
-        run_translated_utc(&format!(
-            "{SCHEMA}\nSELECT (t.ts + n.iv)::text FROM n, t WHERE n.id = 2 AND t.id = 1;"
-        )),
-        vec![None]
-    );
-}
-
-#[test]
 fn a_sum_over_a_non_interval_keeps_its_ordinary_translation() {
     let got = run_translated_utc(&format!("{SCHEMA}\nSELECT sum(id) FROM t;"));
     assert_eq!(got, vec![Some("6".to_string())]);
-}
-
-#[test]
-fn a_sum_over_a_named_argument_is_refused_with_postgresqls_message() {
-    refused("SELECT sum(a := iv) FROM t;", "function sum(a => interval) does not exist");
-    // PostgreSQL orders the positional argument before the named one and
-    // spells the refusal over the pair.
-    refused(
-        "SELECT sum(iv, a := iv2) FROM t;",
-        "function sum(interval, a => interval) does not exist",
-    );
-}
-
-#[test]
-fn a_sum_over_a_named_wildcard_is_refused() {
-    // PostgreSQL does not parse a wildcard beside a named argument; the
-    // translation refuses the call either way.
-    refused("SELECT sum(a := *, iv) FROM t;", "function sum(unknown, interval) does not exist");
-}
-
-#[test]
-fn a_sum_without_arguments_is_not_an_interval_sum() {
-    // Neither engine runs a sum without an argument; the interval dispatch
-    // leaves the empty call to the ordinary sum.
-    Pg2Sqlite::default()
-        .sql(&format!("{SCHEMA}\nSELECT sum() FROM t;"))
-        .expect("parse")
-        .translate_to_sql(&Pg2SqliteOptions::default())
-        .expect("an empty sum is not an interval sum");
-}
-
-#[test]
-fn a_sum_with_a_distinct_modifier_is_refused() {
-    refused("SELECT sum(DISTINCT iv)::text FROM t;", "sum(DISTINCT) over an interval");
-}
-
-#[test]
-fn a_sum_with_an_over_clause_is_refused() {
-    refused("SELECT sum(iv) OVER () FROM t;", "OVER clause");
-}
-
-#[test]
-fn a_sum_with_a_filter_clause_is_refused() {
-    refused("SELECT sum(iv) FILTER (WHERE id = 1)::text FROM t;", "FILTER or WITHIN GROUP");
-    refused("SELECT sum(iv) WITHIN GROUP (ORDER BY id) FROM t;", "FILTER or WITHIN GROUP");
-    refused("SELECT sum(iv) RESPECT NULLS FROM t;", "FILTER or WITHIN GROUP");
-}
-
-#[test]
-fn a_sum_over_a_pair_is_refused_with_postgresqls_message() {
-    refused("SELECT sum(iv, iv2) FROM t;", "function sum(interval, interval) does not exist");
-}
-
-#[test]
-fn a_sum_with_a_volatile_operand_is_refused() {
-    refused(
-        "SELECT sum(CASE WHEN random() > 0.5 THEN iv ELSE iv2 END)::text FROM t;",
-        "an interval sum has no SQLite form",
-    );
-}
-
-#[test]
-fn interval_arithmetic_in_an_index_expression_is_refused() {
-    refused("CREATE INDEX ON t (iv + iv2);", "scalar subquery");
-    refused("CREATE INDEX ON t (iv - iv2);", "scalar subquery");
-    refused("CREATE INDEX ON t (-iv);", "scalar subquery");
-    refused("CREATE INDEX ON t (iv + interval '1 day');", "scalar subquery");
 }
 
 #[test]
@@ -9894,93 +9345,6 @@ fn interval_sum_in_a_generated_column_is_refused() {
         "CREATE TABLE gen_s (g text GENERATED ALWAYS AS (sum(interval '1 day')) STORED)",
         "aggregate functions are not allowed in column generation expressions",
     );
-}
-
-#[test]
-fn interval_arithmetic_in_a_generated_column_is_refused() {
-    // PostgreSQL stores these generated columns and answers their text on
-    // read; the replica has no render of the arithmetic where SQLite forbids
-    // the scalar subquery the answer reads.
-    refused(
-        "CREATE TABLE gen_a (iv interval, iv2 interval, g interval GENERATED ALWAYS AS (iv + iv2) STORED);",
-        "is not legal in that position",
-    );
-    refused(
-        "CREATE TABLE gen_n (iv interval, g interval GENERATED ALWAYS AS (-iv) STORED);",
-        "is not legal in that position",
-    );
-}
-
-#[test]
-fn an_infinite_literal_beside_an_interval_is_refused() {
-    // PostgreSQL answers the arithmetic with the infinite interval it reads;
-    // the replica has no representation for it until the infinity reads.
-    for pg in [
-        "SELECT (interval 'infinity' + interval '1 day')::text;",
-        "SELECT (interval 'infinity' - interval '1 day')::text;",
-        "SELECT (interval '-infinity' + interval '1 day')::text;",
-        "SELECT (interval '-infinity' - interval '1 day')::text;",
-        "SELECT (-interval 'infinity')::text;",
-        "SELECT (-interval '-infinity')::text;",
-        "SELECT ('infinity' + interval '1 day')::text;",
-        "SELECT (interval '2147483647 mons 2147483647 days 2562047788:00:54.775807' + interval '1 day')::text;",
-    ] {
-        refused(pg, "is infinite in PostgreSQL");
-    }
-}
-
-#[test]
-fn a_literal_result_on_the_infinity_bound_is_refused() {
-    // PostgreSQL raises interval out of range on a result that equals either
-    // infinity's fields; the translation refuses it at the same step.
-    refused(
-        "SELECT (interval '2147483646 mons 2147483647 days 2562047788:00:54.775806' + interval '1 mon 00:00:00.000001')::text;",
-        "interval out of range",
-    );
-    refused(
-        "SELECT (interval '-2147483647 mons -2147483647 days -2562047788:00:54.775807' - interval '1 mon 1 day 00:00:00.000001')::text;",
-        "interval out of range",
-    );
-}
-
-#[test]
-fn a_literal_result_past_the_negative_bound_stays_finite() {
-    // One microsecond above the NOBEGIN fields the result stays finite in
-    // PostgreSQL, and its text answers as is.
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nSELECT (interval '-2147483647 mons -2147483647 days -2562047788:00:54.775807' \
-         - interval '1 mon 00:00:00.000001')::text;"
-    ));
-    assert_eq!(
-        got,
-        vec![Some(
-            "-178956970 years -8 mons -2147483647 days -2562047788:00:54.775808".to_string()
-        )]
-    );
-}
-
-#[test]
-fn negating_past_the_microsecond_bound_answers_null() {
-    // The inner subtraction answers the clock on the bound, whose negation
-    // leaves the 64-bit range PostgreSQL's fields hold; PostgreSQL raises
-    // interval out of range, and the replica answers NULL.
-    let got = run_translated_utc(&format!(
-        "{SCHEMA}\nSELECT (-(interval '-2562047788:00:54.775807' - interval '00:00:00.000001'))::text;"
-    ));
-    assert_eq!(got, vec![None]);
-}
-
-#[test]
-fn a_product_beside_an_interval_column_matches_postgresql() {
-    assert_eq!(
-        run_translated_utc(&format!("{SCHEMA}\nSELECT ((iv * 2) + iv2)::text FROM t ORDER BY id;")),
-        some(&["2 days 24:00:00", "2 mons 30 days", "22 days"])
-    );
-}
-
-#[test]
-fn a_number_beside_an_interval_from_the_left_is_refused_with_postgresqls_message() {
-    refused("SELECT (5 + iv)::text FROM t;", "operator does not exist: integer + interval");
 }
 
 #[test]

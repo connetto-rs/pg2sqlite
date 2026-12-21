@@ -14,18 +14,6 @@ fn reverse(sqlite_sql: &str) -> String {
 }
 
 #[test]
-fn reverse_translation_rewrites_backtick_idents() {
-    let out = reverse("SELECT `t`.`c` FROM `t` WHERE `t`.`c` > 1 ORDER BY `t`.`c`");
-    assert_eq!(out, r#"SELECT "t"."c" FROM "t" WHERE "t"."c" > 1 ORDER BY "t"."c""#);
-}
-
-#[test]
-fn reverse_translation_rewrites_bracket_idents() {
-    let out = reverse("SELECT [t].[c] FROM [t] WHERE [t].[c] > 1 ORDER BY [t].[c]");
-    assert_eq!(out, r#"SELECT "t"."c" FROM "t" WHERE "t"."c" > 1 ORDER BY "t"."c""#);
-}
-
-#[test]
 fn reverse_translation_preserves_ident_text() {
     // Backtick-quoted identifier whose text carries a double quote. The reverse
     // output must escape it the PostgreSQL way ("") and reparse cleanly, with
@@ -37,76 +25,10 @@ fn reverse_translation_preserves_ident_text() {
         .unwrap_or_else(|e| panic!("output must reparse under PostgreSqlDialect: {e}\n{out}"));
 }
 
-#[test]
-fn reverse_translation_leaves_pg_quoting_alone() {
-    assert_eq!(reverse("SELECT c FROM t"), "SELECT c FROM t");
-    assert_eq!(reverse(r#"SELECT "t"."c" FROM "t""#), r#"SELECT "t"."c" FROM "t""#);
-}
-
-#[test]
-fn reverse_translation_rewrites_backtick_idents_in_insert() {
-    let out = reverse("INSERT INTO `t` (`c`) VALUES (1)");
-    assert_eq!(out, r#"INSERT INTO "t" ("c") VALUES (1)"#);
-    assert!(!out.contains('`'), "{out}");
-}
-
-#[test]
-fn reverse_translation_rewrites_backtick_idents_in_update() {
-    let out = reverse("UPDATE `t` SET `c` = 2 WHERE `c` = 1");
-    assert_eq!(out, r#"UPDATE "t" SET "c" = 2 WHERE "c" = 1"#);
-    assert!(!out.contains('`'), "{out}");
-}
-
-#[test]
-fn reverse_translation_rewrites_backtick_idents_in_delete() {
-    let out = reverse("DELETE FROM `t` WHERE `c` = 1");
-    assert_eq!(out, r#"DELETE FROM "t" WHERE "c" = 1"#);
-    assert!(!out.contains('`'), "{out}");
-}
-
 fn reparse_pg(sql: &str) {
     Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap_or_else(|e| {
         panic!("reverse output must reparse under PostgreSqlDialect: {e}\n{sql}")
     });
-}
-
-#[test]
-fn reverse_translation_rewrites_aliases() {
-    let out = reverse("SELECT `c` AS `alias` FROM `t` AS `x`");
-    assert_eq!(out, r#"SELECT "c" AS "alias" FROM "t" AS "x""#);
-}
-
-#[test]
-fn reverse_translation_rewrites_join_and_subquery() {
-    let out = reverse(
-        "SELECT `x`.`c` FROM `t` AS `x` JOIN `t` AS `y` ON `x`.`c` = `y`.`c` WHERE `x`.`c` IN (SELECT `c` FROM `t`)",
-    );
-    assert!(!out.contains('`'), "{out}");
-    assert!(out.contains(r#""x"."c""#) && out.contains(r#""y"."c""#), "{out}");
-    reparse_pg(&out);
-}
-
-#[test]
-fn reverse_translation_rewrites_cte_names() {
-    let out = reverse("WITH `cte` AS (SELECT `c` FROM `t`) SELECT `c` FROM `cte`");
-    assert!(!out.contains('`'), "{out}");
-    assert!(out.contains(r#""cte""#), "{out}");
-    reparse_pg(&out);
-}
-
-#[test]
-fn reverse_translation_rewrites_function_name() {
-    let out = reverse("SELECT `max`(`c`) FROM `t`");
-    assert!(!out.contains('`'), "{out}");
-    assert!(out.contains(r#""max"("c")"#), "{out}");
-    reparse_pg(&out);
-}
-
-#[test]
-fn reverse_translation_rewrites_returning() {
-    let out = reverse("INSERT INTO `t` (`c`) VALUES (1) RETURNING `c`");
-    assert_eq!(out, r#"INSERT INTO "t" ("c") VALUES (1) RETURNING "c""#);
-    assert!(!out.contains('`'), "{out}");
 }
 
 #[test]

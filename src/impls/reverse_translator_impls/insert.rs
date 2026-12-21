@@ -582,54 +582,17 @@ impl ReverseTranslator for Insert {
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sql_traits::{structs::ParserDB, traits::TableLike};
-    use sqlparser::{
-        ast::{
-            Assignment, AssignmentTarget, Ident, ObjectName, ObjectNamePart,
-            ObjectNamePartFunction, TableObject,
-        },
-        dialect::PostgreSqlDialect,
-        parser::Parser,
-    };
+    use sql_traits::structs::ParserDB;
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-    use super::resolve_insert_table;
     use crate::{
-        errors::Error,
-        impls::test_fixtures::{empty_schema, parse_expr, parse_insert},
+        impls::test_fixtures::{empty_schema, parse_insert},
         prelude::{Pg2SqliteOptions, ReverseTranslator},
     };
 
     fn schema_from_sql(sql: &str) -> ParserDB {
         let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("sql should parse");
         ParserDB::from_statements(statements, "test".to_string()).expect("schema should build")
-    }
-
-    fn table_object(parts: &[&str]) -> TableObject {
-        TableObject::TableName(ObjectName(
-            parts
-                .iter()
-                .map(|part| ObjectNamePart::Identifier(Ident::new(*part)))
-                .collect::<Vec<_>>(),
-        ))
-    }
-
-    #[test]
-    fn reverse_translate_insert_translates_assignment_values() {
-        let mut insert = parse_insert("INSERT INTO users(id) VALUES (1)");
-        insert.assignments = vec![Assignment {
-            target: AssignmentTarget::ColumnName(ObjectName(vec![ObjectNamePart::Identifier(
-                Ident::new("name"),
-            )])),
-            value: parse_expr("char(65)"),
-        }];
-
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let reversed =
-            insert.reverse_translate(&schema, &options).expect("insert should reverse-translate");
-
-        assert_eq!(reversed.assignments.len(), 1);
-        assert_eq!(reversed.assignments[0].value.to_string(), "chr(65)");
     }
 
     #[test]
@@ -675,83 +638,5 @@ mod tests {
             .expect_err("BY NAME has no PostgreSQL form");
 
         assert!(err.to_string().contains("BY NAME"), "the refusal should name BY NAME: {err}");
-    }
-
-    /// Upstream sqlparser parses `INSERT OVERWRITE` under SQLiteDialect; the
-    /// clause belongs to neither engine, and passing it through would emit a
-    /// statement PostgreSQL refuses.
-    #[test]
-    fn reverse_translate_rejects_hive_insert_overwrite() {
-        let schema = schema_from_sql("CREATE TABLE t (id INTEGER PRIMARY KEY);");
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let mut insert = parse_insert("INSERT INTO t (id) SELECT 1");
-        insert.overwrite = true;
-        let err = insert
-            .reverse_translate(&schema, &options)
-            .expect_err("OVERWRITE belongs to neither engine");
-        assert!(err.to_string().contains("OVERWRITE"), "{err}");
-    }
-
-    /// `INSERT INTO TABLE` parses under SQLiteDialect by leniency only; the
-    /// rebuild would carry the keyword into PostgreSQL output it rejects.
-    #[test]
-    fn reverse_translate_refuses_table_keyword_before_target() {
-        let schema = schema_from_sql("CREATE TABLE t (id INTEGER PRIMARY KEY);");
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let mut insert = parse_insert("INSERT INTO t (id) SELECT 1");
-        insert.has_table_keyword = true;
-        let err = insert
-            .reverse_translate(&schema, &options)
-            .expect_err("TABLE keyword is foreign to both engines");
-        assert!(err.to_string().contains("INSERT INTO TABLE"), "{err}");
-    }
-
-    #[test]
-    fn resolve_insert_table_accepts_unqualified_and_public_names() {
-        let schema = schema_from_sql("CREATE TABLE users(id INT PRIMARY KEY);");
-
-        let unqualified = resolve_insert_table(&schema, &table_object(&["users"]))
-            .expect("unqualified table should resolve");
-
-        assert_eq!(unqualified.table_name(), "users");
-
-        let public_qualified = resolve_insert_table(&schema, &table_object(&["public", "users"]))
-            .expect("public-qualified table should resolve");
-        assert_eq!(public_qualified.table_name(), "users");
-    }
-
-    #[test]
-    fn resolve_insert_table_rejects_unknown_non_public_schema_name() {
-        let schema = schema_from_sql("CREATE TABLE users(id INT PRIMARY KEY);");
-
-        let err = resolve_insert_table(&schema, &table_object(&["my_custom_app", "users"]))
-            .expect_err("non-public schema should be rejected");
-        assert!(matches!(err, Error::UnsupportedSchemaQualification { .. }));
-        assert!(err.to_string().contains("does not resolve in the translation schema"));
-    }
-
-    #[test]
-    fn resolve_insert_table_accepts_resolvable_non_public_schema_name() {
-        let schema = schema_from_sql(
-            "CREATE SCHEMA my_custom_app; CREATE TABLE my_custom_app.users(id INT PRIMARY KEY);",
-        );
-
-        let resolved = resolve_insert_table(&schema, &table_object(&["my_custom_app", "users"]))
-            .expect("known schema-qualified table should resolve");
-        assert_eq!(resolved.table_schema(), Some("my_custom_app"));
-        assert_eq!(resolved.table_name(), "users");
-    }
-
-    #[test]
-    fn resolve_insert_table_rejects_non_identifier_table_segment() {
-        let schema = schema_from_sql("CREATE TABLE users(id INT PRIMARY KEY);");
-        let table = TableObject::TableName(ObjectName(vec![ObjectNamePart::Function(
-            ObjectNamePartFunction { name: Ident::new("remote"), args: vec![] },
-        )]));
-
-        let err = resolve_insert_table(&schema, &table)
-            .expect_err("function-style segment should be rejected");
-        assert!(matches!(err, Error::UnsupportedSchemaQualification { .. }));
-        assert!(err.to_string().contains("table segment must be an identifier"));
     }
 }

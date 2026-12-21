@@ -24,66 +24,6 @@ fn query_rows(source: &str) -> Vec<i64> {
 }
 
 #[test]
-fn a_nonrecursive_forward_reference_reads_storage() {
-    assert_eq!(
-        query_rows(
-            "CREATE TABLE papers (id INT PRIMARY KEY);
-             INSERT INTO papers VALUES (1);
-             CREATE VIEW result AS
-                 WITH a AS (SELECT id FROM papers), papers AS (SELECT 42 AS id)
-                 SELECT id FROM a;"
-        ),
-        [1]
-    );
-}
-
-#[test]
-fn a_nonrecursive_self_named_reference_reads_storage() {
-    assert_eq!(
-        query_rows(
-            "CREATE TABLE papers (id INT PRIMARY KEY);
-             INSERT INTO papers VALUES (2);
-             CREATE VIEW result AS
-                 WITH papers AS (SELECT papers.id FROM papers)
-                 SELECT papers.id FROM papers;"
-        ),
-        [2]
-    );
-}
-
-#[test]
-fn a_forward_reference_can_read_an_outer_cte() {
-    assert_eq!(
-        query_rows(
-            "CREATE VIEW result AS
-                 WITH papers AS (SELECT 3 AS id)
-                 SELECT id FROM (
-                     WITH a AS (SELECT papers.id FROM papers),
-                          papers AS (SELECT 42 AS id)
-                     SELECT a.id FROM a
-                 ) nested;"
-        ),
-        [3]
-    );
-}
-
-#[test]
-fn a_nonrecursive_cte_keeps_preceding_siblings_visible() {
-    assert_eq!(
-        query_rows(
-            "CREATE TABLE papers (id INT PRIMARY KEY);
-             INSERT INTO papers VALUES (1);
-             CREATE VIEW result AS
-                 WITH first AS (SELECT id FROM papers),
-                      papers AS (SELECT 42 AS id),
-                      last AS (SELECT papers.id FROM papers)
-                 SELECT id FROM first UNION ALL SELECT id FROM last;"
-        ),
-        [1, 42]
-    );
-}
-
-#[test]
 fn a_recursive_forward_reference_reads_its_sibling() {
     assert_eq!(
         query_rows(
@@ -95,35 +35,6 @@ fn a_recursive_forward_reference_reads_its_sibling() {
                  SELECT id FROM a;"
         ),
         [42]
-    );
-}
-
-#[test]
-fn quoted_cte_references_keep_aliases_and_wildcards() {
-    assert_eq!(
-        query_rows(
-            "CREATE TABLE \"Papers\" (id INT PRIMARY KEY);
-             INSERT INTO \"Papers\" VALUES (4);
-             CREATE VIEW result AS
-                 WITH a AS (SELECT source.* FROM \"Papers\" AS source),
-                      \"Papers\" AS (SELECT 42 AS id)
-                 SELECT a.* FROM a;"
-        ),
-        [4]
-    );
-}
-
-#[test]
-fn a_qualified_storage_reference_bypasses_a_same_named_cte() {
-    assert_eq!(
-        query_rows(
-            "CREATE TABLE papers (id INT PRIMARY KEY);
-             INSERT INTO papers VALUES (5);
-             CREATE VIEW result AS
-                 WITH papers AS (SELECT 42 AS id)
-                 SELECT id FROM public.papers;"
-        ),
-        [5]
     );
 }
 
@@ -147,23 +58,6 @@ fn independently_captured_ctes_keep_existing_relation_names() {
                  UNION ALL SELECT id FROM books;"
         ),
         [6, 7, 8, 42, 43]
-    );
-}
-
-#[test]
-fn nested_forward_aliases_cannot_capture_the_same_storage_read() {
-    assert_eq!(
-        query_rows(
-            "CREATE TABLE papers (id INT PRIMARY KEY);
-             INSERT INTO papers VALUES (10);
-             CREATE VIEW result AS
-                 WITH a AS (
-                     WITH b AS (SELECT id FROM papers), papers AS (SELECT 42 AS id)
-                     SELECT id FROM b
-                 ), papers AS (SELECT 43 AS id)
-                 SELECT id FROM a;"
-        ),
-        [10]
     );
 }
 

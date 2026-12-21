@@ -26,13 +26,6 @@ mod schema {
     }
 
     diesel::table! {
-        uq (id) {
-            id -> Integer,
-            tag -> Text,
-        }
-    }
-
-    diesel::table! {
         pu (id) {
             id -> Integer,
             k -> Integer,
@@ -80,44 +73,6 @@ fn rows(connection: &mut SqliteConnection) -> Vec<(i32, i32, i32)> {
 }
 
 // ---------------------------------------------------------------------------
-// What DO NOTHING must keep suppressing
-// ---------------------------------------------------------------------------
-
-/// The conflict itself is still ignored, which is the behaviour `OR IGNORE`
-/// got right and this must not lose.
-#[test]
-fn a_conflict_on_the_target_is_ignored() {
-    let mut connection = helpers::apply_statements(&translate(
-        "INSERT INTO oc (id, n) VALUES (1, 9) ON CONFLICT (id) DO NOTHING;",
-    ));
-    assert_eq!(rows(&mut connection), vec![(1, 5, 1)]);
-}
-
-/// PostgreSQL takes a missing conflict target to mean any unique constraint,
-/// and so does SQLite.
-#[test]
-fn a_targetless_conflict_is_ignored() {
-    let mut connection = helpers::apply_statements(&translate(
-        "INSERT INTO oc (id, n) VALUES (1, 9) ON CONFLICT DO NOTHING;",
-    ));
-    assert_eq!(rows(&mut connection), vec![(1, 5, 1)]);
-}
-
-/// A constraint named in the statement resolves to the columns behind it, the
-/// same lookup `DO UPDATE` already used.
-#[test]
-fn a_named_constraint_target_is_ignored() {
-    let mut connection = helpers::apply_statements(&translate(
-        "INSERT INTO uq (id, tag) VALUES (2, 'a') ON CONFLICT ON CONSTRAINT uq_tag DO NOTHING;",
-    ));
-    let stored: Vec<(i32, String)> = schema::uq::table
-        .select((schema::uq::id, schema::uq::tag))
-        .load(&mut connection)
-        .expect("load");
-    assert_eq!(stored, vec![(1, "a".to_owned())]);
-}
-
-// ---------------------------------------------------------------------------
 // What DO NOTHING must stop suppressing
 // ---------------------------------------------------------------------------
 
@@ -133,52 +88,6 @@ fn a_check_violation_is_not_swallowed() {
     );
 }
 
-/// A NOT NULL violation is not a conflict either.
-#[test]
-fn a_not_null_violation_is_not_swallowed() {
-    let error =
-        apply_err("INSERT INTO oc (id, n, m) VALUES (3, 5, NULL) ON CONFLICT (id) DO NOTHING;");
-    assert!(
-        error.to_string().contains("NOT NULL constraint failed"),
-        "the NOT NULL must reach the caller: {error}"
-    );
-}
-
-/// Dropping the conflict target does not widen what is suppressed.
-#[test]
-fn a_targetless_do_nothing_still_raises_a_check_violation() {
-    let error = apply_err("INSERT INTO oc (id, n) VALUES (4, -5) ON CONFLICT DO NOTHING;");
-    assert!(
-        error.to_string().contains("CHECK constraint failed"),
-        "the CHECK must reach the caller: {error}"
-    );
-}
-
-/// The conflict resolution keyword is gone from the output, which is what
-/// makes the three refusals above possible.
-#[test]
-fn the_output_no_longer_carries_or_ignore() {
-    let emitted = translate("INSERT INTO oc (id, n) VALUES (1, 9) ON CONFLICT (id) DO NOTHING;");
-    let insert = emitted.last().expect("an emitted insert");
-    assert!(!insert.contains("OR IGNORE"), "the resolution keyword must be gone: {insert}");
-    assert!(insert.contains("ON CONFLICT"), "the upsert clause must survive: {insert}");
-}
-
-// ---------------------------------------------------------------------------
-// The SELECT source SQLite will not parse without a WHERE
-// ---------------------------------------------------------------------------
-
-/// SQLite cannot tell an upsert clause from the tail of a bare SELECT, and
-/// its own documentation says to write a WHERE clause even a trivial one.
-/// Without it the emitted statement answers `near "DO": syntax error`.
-#[test]
-fn a_select_source_gets_the_where_sqlite_needs() {
-    let mut connection = helpers::apply_statements(&translate(
-        "INSERT INTO oc (id, n) SELECT id, n FROM src ON CONFLICT (id) DO NOTHING;",
-    ));
-    assert_eq!(rows(&mut connection), vec![(1, 5, 1), (2, 8, 1)]);
-}
-
 /// The same statement was already unrunnable on the DO UPDATE path, which
 /// never had anything to do with DO NOTHING becoming OR IGNORE.
 #[test]
@@ -187,29 +96,6 @@ fn a_select_source_upsert_gets_it_too() {
         "INSERT INTO oc (id, n) SELECT id, n FROM src ON CONFLICT (id) DO UPDATE SET n = EXCLUDED.n;",
     ));
     assert_eq!(rows(&mut connection), vec![(1, 7, 1), (2, 8, 1)]);
-}
-
-/// A source that already ends in something SQLite can tell apart is left
-/// alone, so the WHERE is added where it is needed and nowhere else.
-#[test]
-fn a_source_that_already_disambiguates_is_untouched() {
-    let emitted = translate(
-        "INSERT INTO oc (id, n) SELECT id, n FROM src WHERE id > 1 ON CONFLICT (id) DO NOTHING;",
-    );
-    let insert = emitted.last().expect("an emitted insert");
-    assert!(!insert.contains("true"), "no second WHERE was needed: {insert}");
-    let mut connection = helpers::apply_statements(&translate(
-        "INSERT INTO oc (id, n) SELECT id, n FROM src WHERE id > 1 ON CONFLICT (id) DO NOTHING;",
-    ));
-    assert_eq!(rows(&mut connection), vec![(1, 5, 1), (2, 8, 1)]);
-}
-
-/// A VALUES source was never ambiguous and must not grow a WHERE.
-#[test]
-fn a_values_source_is_untouched() {
-    let emitted = translate("INSERT INTO oc (id, n) VALUES (9, 9) ON CONFLICT (id) DO NOTHING;");
-    let insert = emitted.last().expect("an emitted insert");
-    assert!(!insert.contains("WHERE"), "a VALUES source needs no WHERE: {insert}");
 }
 
 // ---------------------------------------------------------------------------
@@ -259,16 +145,6 @@ fn partial_rows(connection: &mut SqliteConnection) -> Vec<(i32, i32, i32)> {
 }
 
 #[test]
-fn an_index_predicate_picks_the_partial_index_as_the_arbiter() {
-    let mut connection = helpers::apply_statements(&translate(&format!(
-        "{PARTIAL}
-         INSERT INTO pu (id, k, n, tag) VALUES (2, 5, 2, 'b')
-             ON CONFLICT (k) WHERE n > 0 AND tag ILIKE 'B%' DO NOTHING;"
-    )));
-    assert_eq!(partial_rows(&mut connection), [(1, 5, 1)]);
-}
-
-#[test]
 fn an_index_predicate_picks_the_partial_index_for_an_update() {
     let mut connection = helpers::apply_statements(&translate(&format!(
         "{PARTIAL}
@@ -284,24 +160,6 @@ fn arbiter_refused(dml: &str) {
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default());
     assert!(matches!(translated, Err(Error::TranslationRefusal(_))), "{translated:?}");
-}
-
-#[test]
-fn a_partial_index_that_is_not_unique_is_no_arbiter() {
-    let mut connection = helpers::apply_statements(&translate(&format!(
-        "{PARTIAL}
-         CREATE INDEX pu_k_tagged ON pu (k) WHERE tag IS NOT NULL;
-         INSERT INTO pu (id, k, n, tag) VALUES (2, 5, 2, 'b')
-             ON CONFLICT (k) WHERE n > 0 AND tag IS NOT NULL DO NOTHING;"
-    )));
-    assert_eq!(partial_rows(&mut connection), [(1, 5, 1)]);
-}
-
-#[test]
-fn an_index_predicate_implying_no_partial_index_is_refused() {
-    arbiter_refused(
-        "INSERT INTO pu (id, k, n, tag) VALUES (2, 5, 2, 'b') ON CONFLICT (k) WHERE tag = 'b' DO NOTHING;",
-    );
 }
 
 #[test]

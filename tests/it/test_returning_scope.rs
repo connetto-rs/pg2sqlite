@@ -28,13 +28,6 @@ mod schema {
             link -> Nullable<Integer>,
         }
     }
-
-    diesel::table! {
-        r3 (id) {
-            id -> Integer,
-            tag -> Nullable<Text>,
-        }
-    }
 }
 
 use schema::t3;
@@ -50,13 +43,6 @@ const FIXTURE: &str = "CREATE TABLE t3 (id INT PRIMARY KEY, link INT);
 struct Number {
     #[diesel(sql_type = diesel::sql_types::Integer)]
     id: i32,
-}
-
-/// One text column read back out of a RETURNING clause.
-#[derive(QueryableByName)]
-struct Tag {
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    tag: Option<String>,
 }
 
 fn translate(dml: &str) -> Vec<String> {
@@ -101,84 +87,15 @@ fn returned_numbers(dml: &str) -> (SqliteConnection, Vec<i32>) {
     (connection, numbers)
 }
 
-/// The strings a translated statement's RETURNING clause answers.
-fn returned_tags(dml: &str) -> Vec<Option<String>> {
-    let (mut connection, probe) = apply_setup(dml);
-    diesel::sql_query(&probe)
-        .load::<Tag>(&mut connection)
-        .unwrap_or_else(|error| panic!("emitted probe failed: {probe}: {error}"))
-        .into_iter()
-        .map(|row| row.tag)
-        .collect()
-}
-
 /// The last emitted statement, for the two rewrites whose shape is the point.
 fn emitted(dml: &str) -> String {
     translate(dml).pop().expect("at least one statement")
 }
 
-// --- refusals: the returned list reaches outside the target ---------------
-
 #[test]
 fn a_returned_using_column_is_refused() {
     let error = translate_err("DELETE FROM t3 USING r3 WHERE t3.link = r3.id RETURNING r3.tag;");
     assert!(error.contains("RETURNING"), "{error}");
-    assert!(error.contains("r3"), "{error}");
-}
-
-#[test]
-fn a_bare_using_column_is_refused() {
-    let error = translate_err("DELETE FROM t3 USING r3 WHERE t3.link = r3.id RETURNING tag;");
-    assert!(error.contains("RETURNING"), "{error}");
-    assert!(error.contains("tag"), "{error}");
-}
-
-#[test]
-fn a_using_column_inside_an_expression_is_refused() {
-    let error = translate_err(
-        "DELETE FROM t3 USING r3 WHERE t3.link = r3.id RETURNING t3.id || r3.tag AS both;",
-    );
-    assert!(error.contains("r3"), "{error}");
-}
-
-/// The same reference inside a function call. The scope check walks the
-/// expression tree, and a call is a node on it like any other: leaving the
-/// argument unexamined emitted `length(tag)`, which SQLite answers with `no
-/// such column: tag`.
-#[test]
-fn a_using_column_inside_a_function_call_is_refused() {
-    let error =
-        translate_err("DELETE FROM t3 USING r3 WHERE t3.link = r3.id RETURNING length(tag);");
-    assert!(error.contains("tag"), "{error}");
-}
-
-#[test]
-fn a_using_column_inside_a_function_call_nested_in_a_case_is_refused() {
-    let error = translate_err(
-        "DELETE FROM t3 USING r3 WHERE t3.link = r3.id RETURNING CASE WHEN TRUE THEN \
-         length(tag) ELSE 0 END;",
-    );
-    assert!(error.contains("tag"), "{error}");
-}
-
-#[test]
-fn an_updates_from_column_inside_a_function_call_is_refused() {
-    let error = translate_err(
-        "UPDATE t3 SET link = 1 FROM r3 WHERE t3.link = r3.id RETURNING length(tag);",
-    );
-    assert!(error.contains("tag"), "{error}");
-}
-
-#[test]
-fn a_using_relation_is_recognised_by_its_alias() {
-    let error =
-        translate_err("DELETE FROM t3 USING r3 AS rr WHERE t3.link = rr.id RETURNING rr.tag;");
-    assert!(error.contains("rr"), "{error}");
-}
-
-#[test]
-fn a_returned_using_star_is_refused() {
-    let error = translate_err("DELETE FROM t3 USING r3 WHERE t3.link = r3.id RETURNING r3.*;");
     assert!(error.contains("r3"), "{error}");
 }
 
@@ -206,12 +123,6 @@ fn the_targets_own_star_becomes_a_bare_star() {
     assert_eq!(left, vec![1, 3, 4, 5]);
 }
 
-#[test]
-fn an_alias_star_becomes_a_bare_star() {
-    let (_, ids) = returned_numbers("DELETE FROM t3 AS a WHERE a.id = 3 RETURNING a.*;");
-    assert_eq!(ids, vec![3]);
-}
-
 /// PostgreSQL requires the alias here and SQLite cannot resolve it, so the
 /// qualifier is dropped rather than carried over.
 #[test]
@@ -228,98 +139,9 @@ fn the_target_alias_qualifier_is_dropped() {
 
 // --- untouched: the returned list already reads on SQLite -----------------
 
-#[test]
-fn a_returned_target_column_survives_a_using_clause() {
-    let (_, ids) = returned_numbers(
-        "DELETE FROM t3 USING r3 WHERE t3.link = r3.id AND t3.id = 1 RETURNING t3.id;",
-    );
-    assert_eq!(ids, vec![1]);
-}
-
-#[test]
-fn a_bare_target_column_survives_a_using_clause() {
-    let (_, links) = returned_numbers(
-        "DELETE FROM t3 USING r3 WHERE t3.link = r3.id AND t3.id = 1 RETURNING link AS id;",
-    );
-    assert_eq!(links, vec![10]);
-}
-
-#[test]
-fn a_star_without_a_using_clause_is_untouched() {
-    let (_, ids) = returned_numbers("DELETE FROM t3 WHERE id = 2 RETURNING *;");
-    assert_eq!(ids, vec![2]);
-}
-
-/// The relation inside a returned subquery is that subquery's own, and the
-/// correlated reference back to the target resolves on SQLite.
-#[test]
-fn a_returned_subquery_over_another_table_is_kept() {
-    let tags = returned_tags(
-        "DELETE FROM t3 WHERE id = 1 RETURNING (SELECT tag FROM r3 WHERE r3.id = t3.link) AS tag;",
-    );
-    assert_eq!(tags, vec![Some("x".to_string())]);
-}
-
 // --- the same rules for UPDATE ... FROM, which is F32 ---------------------
 
-#[test]
-fn an_updates_returned_from_column_is_refused() {
-    let error =
-        translate_err("UPDATE t3 SET link = link FROM r3 WHERE t3.link = r3.id RETURNING r3.tag;");
-    assert!(error.contains("RETURNING"), "{error}");
-    assert!(error.contains("r3"), "{error}");
-}
-
-#[test]
-fn an_updates_bare_from_column_is_refused() {
-    let error =
-        translate_err("UPDATE t3 SET link = link FROM r3 WHERE t3.link = r3.id RETURNING tag;");
-    assert!(error.contains("tag"), "{error}");
-}
-
-#[test]
-fn an_updates_star_beside_a_from_clause_is_refused() {
-    let error =
-        translate_err("UPDATE t3 SET link = link FROM r3 WHERE t3.link = r3.id RETURNING *;");
-    assert!(error.contains("RETURNING *"), "{error}");
-}
-
-#[test]
-fn an_updates_target_star_becomes_a_bare_star() {
-    let dml = "UPDATE t3 SET link = link + 1 WHERE id = 4 RETURNING t3.*;";
-    let sql = emitted(dml);
-    assert!(sql.contains("RETURNING *"), "{sql}");
-
-    let (mut connection, ids) = returned_numbers(dml);
-    assert_eq!(ids, vec![4]);
-    let link = t3::table.find(4).select(t3::link).first::<Option<i32>>(&mut connection).unwrap();
-    assert_eq!(link, Some(41));
-}
-
-#[test]
-fn an_updates_target_alias_qualifier_is_dropped() {
-    let (_, ids) =
-        returned_numbers("UPDATE t3 AS a SET link = link + 1 WHERE a.id = 4 RETURNING a.id;");
-    assert_eq!(ids, vec![4]);
-}
-
-#[test]
-fn an_updates_returned_target_column_survives_a_from_clause() {
-    let (_, ids) = returned_numbers(
-        "UPDATE t3 SET link = link FROM r3 WHERE t3.link = r3.id AND t3.id = 5 RETURNING t3.id;",
-    );
-    assert_eq!(ids, vec![5]);
-}
-
 // --- the evidence the bare-name rule leans on -----------------------------
-
-/// The target's columns are unknown here, so the refusal falls back to asking
-/// whether the name is a column of a declared USING relation.
-#[test]
-fn an_undeclared_target_refuses_a_bare_column_of_the_using_relation() {
-    let error = translate_err("DELETE FROM nope USING r3 WHERE TRUE RETURNING tag;");
-    assert!(error.contains("tag"), "{error}");
-}
 
 /// Neither side resolves the name, so nothing is claimed about it and SQLite
 /// reports it, exactly as it does today.

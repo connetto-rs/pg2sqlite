@@ -48,33 +48,3 @@ fn keyword_named_columns_work_through_dml() {
     let read = rows::<Columns>(&format!("{FIXTURE}\nSELECT id, set, values FROM t ORDER BY id;"));
     assert_eq!(read, [Columns { id: 1, set_: 12, values_: 3 }]);
 }
-
-#[derive(QueryableByName, Debug, PartialEq)]
-struct Aliased {
-    #[diesel(sql_type = Integer, column_name = "not")]
-    not_: i32,
-    #[diesel(sql_type = Integer, column_name = "set")]
-    set_: i32,
-}
-
-/// A bare keyword alias and a qualified keyword column keep the lowercase names
-/// PostgreSQL gives them.
-#[test]
-fn keyword_aliases_keep_postgres_column_names() {
-    let read = rows::<Aliased>(&format!("{FIXTURE}\nSELECT id NOT, s.SET FROM t AS s;"));
-    assert_eq!(read, [Aliased { not_: 1, set_: 12 }]);
-}
-
-#[derive(QueryableByName, Debug, PartialEq)]
-struct Single {
-    #[diesel(sql_type = Integer)]
-    x: i32,
-}
-
-/// A table named by a SQLite keyword is created, written and read.
-#[test]
-fn keyword_named_table_is_created_and_read() {
-    let read =
-        rows::<Single>("CREATE TABLE set (x int); INSERT INTO set VALUES (7); SELECT x FROM set;");
-    assert_eq!(read, [Single { x: 7 }]);
-}

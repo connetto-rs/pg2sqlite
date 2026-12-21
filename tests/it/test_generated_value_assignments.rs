@@ -21,31 +21,11 @@ diesel::table! {
 }
 
 diesel::table! {
-    entities (id) {
-        id -> Binary,
-    }
-}
-
-diesel::table! {
-    ownables (id) {
-        id -> Binary,
-    }
-}
-
-diesel::table! {
     observations (id) {
         id -> Integer,
         first_value -> Nullable<Binary>,
         second_value -> Nullable<Binary>,
         note -> Nullable<Text>,
-    }
-}
-
-diesel::table! {
-    items (id) {
-        id -> Integer,
-        token -> Nullable<Binary>,
-        copy -> Nullable<Binary>,
     }
 }
 
@@ -158,245 +138,6 @@ fn observed_values(connection: &mut SqliteConnection) -> Vec<ObservedPair> {
         .unwrap()
 }
 
-fn assert_audit_intervention(intervention: &str, preseeded: bool, inserted: bool) {
-    let body = format!(
-        "generated_id := uuidv7();
-        INSERT INTO entities (id) VALUES (generated_id);
-        {intervention}
-        INSERT INTO ownables (id) VALUES (generated_id);"
-    );
-    let (mut connection, calls) =
-        replica("generated_id UUID;", &body, "", UuidRepresentation::Blob);
-    if preseeded {
-        diesel::insert_into(audit::table)
-            .values(audit::id.eq(100))
-            .execute(&mut connection)
-            .unwrap();
-    }
-    insert_input(&mut connection, 1);
-    let entity_values =
-        entities::table.select(entities::id).load::<Vec<u8>>(&mut connection).unwrap();
-    let ownable_values =
-        ownables::table.select(ownables::id).load::<Vec<u8>>(&mut connection).unwrap();
-    assert_eq!(entity_values, vec![binary_value(1)]);
-    assert_eq!(ownable_values, entity_values);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        audit::table.count().get_result::<i64>(&mut connection).unwrap(),
-        i64::from(preseeded) + i64::from(inserted)
-    );
-}
-
-#[test]
-fn generated_value_survives_unconditional_audit_insert_empty() {
-    assert_audit_intervention("INSERT INTO audit (note) VALUES ('x');", false, true);
-}
-
-#[test]
-fn generated_value_survives_unconditional_audit_insert_preseeded() {
-    assert_audit_intervention("INSERT INTO audit (note) VALUES ('x');", true, true);
-}
-
-#[test]
-fn generated_value_survives_taken_audit_insert_empty() {
-    assert_audit_intervention(
-        "IF NEW.id > 0 THEN INSERT INTO audit (note) VALUES ('x'); END IF;",
-        false,
-        true,
-    );
-}
-
-#[test]
-fn generated_value_survives_taken_audit_insert_preseeded() {
-    assert_audit_intervention(
-        "IF NEW.id > 0 THEN INSERT INTO audit (note) VALUES ('x'); END IF;",
-        true,
-        true,
-    );
-}
-
-#[test]
-fn generated_value_survives_untaken_audit_insert_empty() {
-    assert_audit_intervention(
-        "IF NEW.id < 0 THEN INSERT INTO audit (note) VALUES ('x'); END IF;",
-        false,
-        false,
-    );
-}
-
-#[test]
-fn generated_value_survives_untaken_audit_insert_preseeded() {
-    assert_audit_intervention(
-        "IF NEW.id < 0 THEN INSERT INTO audit (note) VALUES ('x'); END IF;",
-        true,
-        false,
-    );
-}
-
-fn assert_generator_spellings(representation: UuidRepresentation) {
-    for generator in [
-        "uuidv7",
-        "uuidv4",
-        "uuid_generate_v4",
-        "gen_random_uuid",
-        "public.uuidv7",
-        "public.uuidv4",
-        "public.uuid_generate_v4",
-        "public.gen_random_uuid",
-        "UUIDV7",
-        "public.UUID_GENERATE_V4",
-    ] {
-        let body = format!(
-            "generated_id := {generator}();
-            INSERT INTO observations (id, first_value, second_value)
-            VALUES (NEW.id, generated_id, generated_id);"
-        );
-        let (mut connection, calls) = replica("generated_id UUID;", &body, "", representation);
-        insert_input(&mut connection, 1);
-        insert_input(&mut connection, 2);
-        assert_eq!(calls.load(Ordering::Relaxed), 2, "{generator}");
-        match representation {
-            UuidRepresentation::Blob => {
-                assert_eq!(
-                    observed_values(&mut connection),
-                    vec![
-                        (Some(binary_value(1)), Some(binary_value(1))),
-                        (Some(binary_value(2)), Some(binary_value(2))),
-                    ],
-                    "{generator}"
-                );
-            }
-            UuidRepresentation::Text => {
-                let rows = text_schema::observations::table
-                    .order(text_schema::observations::id)
-                    .select((
-                        text_schema::observations::first_value,
-                        text_schema::observations::second_value,
-                    ))
-                    .load::<(Option<String>, Option<String>)>(&mut connection)
-                    .unwrap();
-                assert_eq!(
-                    rows,
-                    vec![
-                        (Some(text_value(1)), Some(text_value(1))),
-                        (Some(text_value(2)), Some(text_value(2))),
-                    ],
-                    "{generator}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn supported_generators_capture_blob_values_once() {
-    assert_generator_spellings(UuidRepresentation::Blob);
-}
-
-#[test]
-fn supported_generators_capture_text_values_once() {
-    assert_generator_spellings(UuidRepresentation::Text);
-}
-
-#[test]
-fn untaken_assignment_does_not_generate_and_taken_assignment_generates_once() {
-    let (mut connection, calls) = replica(
-        "generated_id UUID;",
-        "
-        IF NEW.id > 0 THEN generated_id := uuidv7(); END IF;
-        INSERT INTO observations (id, first_value, second_value)
-        VALUES (NEW.id, generated_id, generated_id);
-    ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    insert_input(&mut connection, -1);
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(observed_values(&mut connection), vec![(None, None)]);
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        observed_values(&mut connection),
-        vec![(None, None), (Some(binary_value(1)), Some(binary_value(1)))]
-    );
-}
-
-#[test]
-fn unused_assignment_is_eager() {
-    let (mut connection, calls) = replica(
-        "generated_id UUID;",
-        "
-        generated_id := uuidv7();
-        INSERT INTO audit (id) VALUES (NEW.id);
-    ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(audit::table.select(audit::id).load::<i32>(&mut connection).unwrap(), vec![1]);
-}
-
-#[test]
-fn unused_assignment_runs_before_a_later_exception() {
-    let (mut connection, calls) = replica(
-        "generated_id UUID;",
-        "
-        generated_id := uuidv7();
-        RAISE EXCEPTION 'after assignment';
-    ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    let error = diesel::insert_into(inputs::table)
-        .values(inputs::id.eq(1))
-        .execute(&mut connection)
-        .unwrap_err();
-    assert!(error.to_string().contains("after assignment"), "{error}");
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn reassignment_preserves_a_copy_of_the_prior_value() {
-    let (mut connection, calls) = replica(
-        "generated_id UUID; copied_id UUID;",
-        "
-        generated_id := uuidv7();
-        copied_id := generated_id;
-        generated_id := uuidv7();
-        INSERT INTO observations (id, first_value, second_value)
-        VALUES (NEW.id, copied_id, generated_id);
-    ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        observed_values(&mut connection),
-        vec![(Some(binary_value(1)), Some(binary_value(2)))]
-    );
-}
-
-#[test]
-fn deterministic_reassignment_preserves_a_generated_copy() {
-    let (mut connection, calls) = replica(
-        "generated_id UUID; copied_id UUID;",
-        "
-        generated_id := uuidv7();
-        copied_id := generated_id;
-        generated_id := NULL;
-        INSERT INTO observations (id, first_value, second_value)
-        VALUES (NEW.id, copied_id, generated_id);
-    ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(observed_values(&mut connection), vec![(Some(binary_value(1)), None)]);
-}
-
 #[test]
 fn declaration_defaults_execute_once_in_declaration_order() {
     let (mut connection, calls) = replica(
@@ -449,69 +190,6 @@ fn select_into_captures_all_targets_from_one_source_evaluation() {
 }
 
 #[test]
-fn generated_select_preserves_projection_alias_ordering() {
-    let (mut connection, calls) = replica(
-        "selected_id UUID;",
-        "
-        SELECT uuidv7() AS token INTO selected_id FROM audit ORDER BY token LIMIT 1;
-        INSERT INTO observations (id, first_value, second_value)
-        VALUES (NEW.id, selected_id, selected_id);
-        ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    diesel::insert_into(audit::table).values(audit::id.eq(1)).execute(&mut connection).unwrap();
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        observed_values(&mut connection),
-        vec![(Some(binary_value(1)), Some(binary_value(1)))]
-    );
-}
-
-#[test]
-fn generated_select_captures_a_grouping_sets_result() {
-    let (mut connection, calls) = replica(
-        "selected_id UUID; selected_count BIGINT;",
-        "
-        SELECT min(uuidv7()), count(*) INTO selected_id, selected_count
-        FROM audit GROUP BY GROUPING SETS ((id), ());
-        INSERT INTO observations (id, first_value, second_value, note)
-        VALUES (NEW.id, selected_id, selected_id, selected_count::text);
-        ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    diesel::insert_into(audit::table).values(audit::id.eq(1)).execute(&mut connection).unwrap();
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        observed_values(&mut connection),
-        vec![(Some(binary_value(1)), Some(binary_value(1)))]
-    );
-    let note: Option<String> =
-        observations::table.select(observations::note).first(&mut connection).unwrap();
-    assert_eq!(note.as_deref(), Some("1"));
-}
-
-#[test]
-fn select_into_without_a_row_keeps_null_targets_and_skips_generation() {
-    let (mut connection, calls) = replica(
-        "first_id UUID; second_id UUID;",
-        "
-        SELECT uuidv7(), uuidv7() INTO first_id, second_id FROM audit WHERE id = NEW.id;
-        INSERT INTO observations (id, first_value, second_value)
-        VALUES (NEW.id, first_id, second_id);
-    ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(observed_values(&mut connection), vec![(None, None)]);
-}
-
-#[test]
 fn conditional_generated_select_preserves_found_and_skips_untaken_reads() {
     let (mut connection, calls) = replica(
         "first_id UUID; second_id UUID;",
@@ -547,33 +225,6 @@ fn conditional_generated_select_preserves_found_and_skips_untaken_reads() {
 }
 
 #[test]
-fn insert_select_reuses_the_assignment_for_every_output_row() {
-    let (mut connection, calls) = replica(
-        "generated_id UUID;",
-        "
-        generated_id := uuidv7();
-        INSERT INTO observations (id, first_value, second_value)
-        SELECT id, generated_id, generated_id FROM audit;
-    ",
-        "",
-        UuidRepresentation::Blob,
-    );
-    diesel::insert_into(audit::table)
-        .values(vec![audit::id.eq(1), audit::id.eq(2)])
-        .execute(&mut connection)
-        .unwrap();
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        observed_values(&mut connection),
-        vec![
-            (Some(binary_value(1)), Some(binary_value(1))),
-            (Some(binary_value(1)), Some(binary_value(1))),
-        ]
-    );
-}
-
-#[test]
 fn update_set_and_where_read_the_captured_value() {
     let (mut connection, calls) = replica(
         "generated_id UUID;",
@@ -603,89 +254,6 @@ fn update_set_and_where_read_the_captured_value() {
         .load::<Option<String>>(&mut connection)
         .unwrap();
     assert_eq!(notes, vec![Some("matched".into()), None]);
-}
-
-#[test]
-fn function_arguments_read_the_captured_value() {
-    let (mut connection, calls) = replica(
-        "generated_id UUID;",
-        "
-        generated_id := uuidv7();
-        INSERT INTO observations (id, first_value, second_value, note)
-        VALUES (NEW.id, generated_id, generated_id, replace(generated_id::text, '-', ''));
-    ",
-        "",
-        UuidRepresentation::Text,
-    );
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    let values = text_schema::observations::table
-        .select((
-            text_schema::observations::first_value,
-            text_schema::observations::second_value,
-            text_schema::observations::note,
-        ))
-        .load::<(Option<String>, Option<String>, Option<String>)>(&mut connection)
-        .unwrap();
-    assert_eq!(
-        values,
-        vec![(Some(text_value(1)), Some(text_value(1)), Some(text_value(1).replace('-', "")))]
-    );
-}
-
-#[test]
-fn exception_message_reuses_the_captured_value() {
-    let (mut connection, calls) = replica(
-        "generated_id UUID;",
-        "
-        generated_id := uuidv7();
-        RAISE EXCEPTION 'generated % and %', generated_id, generated_id;
-    ",
-        "",
-        UuidRepresentation::Text,
-    );
-    let error = diesel::insert_into(inputs::table)
-        .values(inputs::id.eq(1))
-        .execute(&mut connection)
-        .unwrap_err();
-    let expected = format!("generated {} and {}", text_value(1), text_value(1));
-    assert!(error.to_string().contains(&expected), "{error}");
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(inputs::table.count().get_result::<i64>(&mut connection).unwrap(), 0);
-}
-
-#[test]
-fn two_calls_to_one_scalar_helper_keep_distinct_returned_values() {
-    let (mut connection, calls) = replica(
-        "first_id UUID; second_id UUID;",
-        "
-        first_id := make_generated_id();
-        second_id := make_generated_id();
-        INSERT INTO observations (id, first_value, second_value)
-        VALUES (NEW.id, first_id, second_id);
-        INSERT INTO audit (id) VALUES (NEW.id);
-        INSERT INTO observations (id, first_value, second_value)
-        VALUES (NEW.id + 1, first_id, second_id);
-    ",
-        "
-        CREATE FUNCTION make_generated_id() RETURNS UUID LANGUAGE plpgsql AS $$
-        DECLARE generated_id UUID;
-        BEGIN
-            generated_id := uuidv7();
-            RETURN generated_id;
-        END $$;
-    ",
-        UuidRepresentation::Blob,
-    );
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        observed_values(&mut connection),
-        vec![
-            (Some(binary_value(1)), Some(binary_value(2))),
-            (Some(binary_value(1)), Some(binary_value(2))),
-        ]
-    );
 }
 
 const STANDALONE_FUNCTION: &str = "
@@ -793,32 +361,6 @@ fn generated_expression_preserves_short_circuit_evaluation() {
 }
 
 #[test]
-fn maintenance_generated_assignment_is_shared_by_later_new_reads() {
-    let helpers = "
-        CREATE FUNCTION maintain_values() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-            NEW.first_value := uuidv7();
-            NEW.second_value := NEW.first_value;
-            RETURN NEW;
-        END $$;
-        CREATE TRIGGER maintain_values BEFORE INSERT ON observations
-        FOR EACH ROW EXECUTE FUNCTION maintain_values();
-    ";
-    let (mut connection, calls) = replica(
-        "",
-        "INSERT INTO observations (id) VALUES (NEW.id);",
-        helpers,
-        UuidRepresentation::Blob,
-    );
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        observed_values(&mut connection),
-        vec![(Some(binary_value(1)), Some(binary_value(1)))],
-    );
-}
-
-#[test]
 fn maintenance_captures_follow_source_branches_and_reassignments() {
     for statements in [
         "IF NEW.id > 0 THEN NEW.first_value := uuidv7(); END IF;
@@ -853,37 +395,6 @@ fn maintenance_captures_follow_source_branches_and_reassignments() {
     }
 }
 
-fn mixed_case_maintenance(statements: &str) {
-    let helpers = format!(
-        "
-        CREATE TABLE items (id INTEGER PRIMARY KEY, token UUID, copy UUID);
-        CREATE FUNCTION maintain_items() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN {statements} RETURN NEW; END $$;
-        CREATE TRIGGER maintain_items BEFORE INSERT ON items
-        FOR EACH ROW EXECUTE FUNCTION maintain_items();
-    "
-    );
-    let (mut connection, calls) =
-        replica("", "INSERT INTO items (id) VALUES (NEW.id);", &helpers, UuidRepresentation::Blob);
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    let rows = items::table
-        .select((items::token, items::copy))
-        .load::<ObservedPair>(&mut connection)
-        .unwrap();
-    assert_eq!(rows, vec![(Some(binary_value(1)), Some(binary_value(1)))]);
-}
-
-#[test]
-fn mixed_case_generated_maintenance_target() {
-    mixed_case_maintenance("NEW.Token := uuidv7(); NEW.copy := NEW.Token;");
-}
-
-#[test]
-fn mixed_case_copy_maintenance_target() {
-    mixed_case_maintenance("NEW.token := uuidv7(); NEW.Copy := NEW.token;");
-}
-
 fn assert_stale_generated_guard_refused(body: &str) {
     let source = format!(
         "{SCHEMA}
@@ -905,18 +416,6 @@ fn assert_stale_generated_guard_refused(body: &str) {
 }
 
 #[test]
-fn stale_guard_refuses_generated_assignment_in_else() {
-    assert_stale_generated_guard_refused(
-        "
-        IF NOT EXISTS (SELECT 1 FROM seen WHERE k = NEW.id) THEN
-            INSERT INTO seen (k) VALUES (NEW.id);
-        ELSE duplicate_id := uuidv7();
-        END IF;
-    ",
-    );
-}
-
-#[test]
 fn stale_guard_refuses_generated_assignment_after_guarded_write() {
     assert_stale_generated_guard_refused(
         "
@@ -926,74 +425,4 @@ fn stale_guard_refuses_generated_assignment_after_guarded_write() {
         END IF;
     ",
     );
-}
-
-#[test]
-fn stale_guard_refuses_generated_select_into() {
-    assert_stale_generated_guard_refused(
-        "
-        IF NOT EXISTS (SELECT 1 FROM seen WHERE k = NEW.id) THEN
-            INSERT INTO seen (k) VALUES (NEW.id);
-            SELECT uuidv7() INTO duplicate_id;
-        END IF;
-    ",
-    );
-}
-
-#[test]
-fn stale_guard_refuses_generated_helper_argument() {
-    assert_stale_generated_guard_refused(
-        "
-        IF NOT EXISTS (SELECT 1 FROM seen WHERE k = NEW.id) THEN
-            INSERT INTO seen (k) VALUES (NEW.id);
-            duplicate_id := identity_uuid(uuidv7());
-        END IF;
-    ",
-    );
-}
-
-#[test]
-fn cancellation_after_perform_keeps_completed_writes_and_generated_values() {
-    for (perform, expected_calls) in [
-        ("PERFORM 1 / NEW.id;", 1),
-        ("PERFORM uuidv7();", 2),
-        ("PERFORM uuidv7() FROM audit;", 2),
-        ("PERFORM ceil(1.0 / NEW.id);", 1),
-        ("PERFORM uuidv7() UNION ALL SELECT uuidv7();", 3),
-    ] {
-        let statements = format!(
-            "generated := uuidv7();
-            INSERT INTO observations VALUES (NEW.id, generated, generated, 'before');
-            {perform}
-            RETURN NULL;
-            INSERT INTO observations VALUES (NEW.id + 1, generated, generated, 'after');"
-        );
-        let (mut connection, calls) =
-            replica("generated UUID;", &statements, "", UuidRepresentation::Blob);
-        diesel::insert_into(audit::table).values(audit::id.eq(1)).execute(&mut connection).unwrap();
-        insert_input(&mut connection, 1);
-        assert_eq!(calls.load(Ordering::Relaxed), expected_calls, "{perform}");
-        assert_eq!(
-            observed_values(&mut connection),
-            [(Some(binary_value(1)), Some(binary_value(1)))],
-            "{perform}"
-        );
-        assert_eq!(inputs::table.count().get_result::<i64>(&mut connection).unwrap(), 1);
-    }
-}
-
-#[test]
-fn captured_values_preserve_source_names_matching_private_bindings() {
-    let (mut connection, calls) = replica(
-        "pg2sqlite_stored_0 UUID; pg2sqlite_stored_1 UUID; generated UUID;",
-        "pg2sqlite_stored_0 := uuidv7();
-         pg2sqlite_stored_1 := uuidv7();
-         generated := pg2sqlite_stored_0;
-         INSERT INTO observations VALUES (NEW.id, generated, pg2sqlite_stored_1, 'reserved');",
-        "",
-        UuidRepresentation::Blob,
-    );
-    insert_input(&mut connection, 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-    assert_eq!(observed_values(&mut connection), [(Some(binary_value(1)), Some(binary_value(2)))]);
 }

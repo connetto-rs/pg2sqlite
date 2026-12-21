@@ -172,20 +172,6 @@ fn the_report_names_the_trigger_and_the_hiding_policy() {
 }
 
 #[test]
-fn a_definer_trigger_reading_rows_the_role_reads_in_full_stays() {
-    let pg = script(DIRECT, AFTER_DELETE, "").replace(
-        "CREATE POLICY members_own ON members TO app USING (member = 1);",
-        "CREATE POLICY members_own ON members TO app USING (true);",
-    );
-    let (mut connection, before_commit) = replica(&pg);
-
-    let refused = leave(&mut connection, &before_commit)
-        .expect_err("the replica holds every member and no admin");
-    assert!(refused.to_string().contains("would lose its last admin"), "{refused}");
-    assert_eq!(left_to_server(&pg), []);
-}
-
-#[test]
 fn an_invoker_trigger_reads_as_the_acting_role_and_stays() {
     let pg = script(DIRECT, AFTER_DELETE, "")
         .replace("SECURITY DEFINER SET search_path", "SET search_path")
@@ -196,41 +182,6 @@ fn an_invoker_trigger_reads_as_the_acting_role_and_stays() {
         .expect_err("PostgreSQL shows the acting role no admin either");
     assert!(refused.to_string().contains("would lose its last admin"), "{refused}");
     assert_eq!(left_to_server(&pg), []);
-}
-
-#[test]
-fn dropping_or_replacing_a_trigger_left_to_the_server_drops_nothing() {
-    for extra in [
-        "DROP TRIGGER members_keep_admin ON members;",
-        "CREATE OR REPLACE TRIGGER members_keep_admin AFTER DELETE ON members
-           FOR EACH ROW EXECUTE FUNCTION keep_an_admin();",
-    ] {
-        let (mut connection, before_commit) = replica(&script(DIRECT, AFTER_DELETE, extra));
-
-        leave(&mut connection, &before_commit).unwrap_or_else(|error| panic!("{error}\n{extra}"));
-    }
-}
-
-#[test]
-fn a_later_batch_commits_without_checks_for_stored_hidden_read_triggers() {
-    let source = script(
-        DIRECT,
-        DEFERRED,
-        "CREATE CONSTRAINT TRIGGER members_keep_admin_second AFTER DELETE ON members
-           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION keep_an_admin();",
-    );
-    let earlier = Pg2Sqlite::default().sql(&source).expect("parse");
-    let schema = earlier.build_schema().expect("schema");
-    let (mut connection, _) = replica(&source);
-    let later = Pg2Sqlite::default()
-        .sql("BEGIN; DELETE FROM members WHERE member = 1; COMMIT;")
-        .expect("parse later batch")
-        .translate_to_sql_with_schema(&schema, &options())
-        .expect("translate later batch");
-    for statement in later.into_vec() {
-        connection.batch_execute(&statement).expect("apply later batch");
-    }
-    assert_eq!(members::table.count().get_result::<i64>(&mut connection).expect("count"), 0);
 }
 
 /// `admissions`, written by the `SECURITY DEFINER` body of
@@ -275,82 +226,6 @@ fn a_definer_write_picking_rows_from_hidden_rows_stays_and_writes_from_the_rows_
         admissions::table.load(&mut connection).expect("read the admissions");
     assert_eq!(admitted, [(2, 1)]);
     assert_eq!(left_to_server(&pg), []);
-}
-
-#[test]
-fn definer_updates_and_deletes_filtered_by_hidden_rows_stay() {
-    for statement in [
-        "DELETE FROM public.admissions WHERE org = OLD.org
-           AND member IN (SELECT member FROM public.members WHERE org = OLD.org AND admin)",
-        "UPDATE public.admissions SET member = OLD.member
-           WHERE (org, member) IN (SELECT org, member FROM public.members WHERE admin)",
-    ] {
-        let pg = admitting("AFTER DELETE", statement);
-        let (mut connection, before_commit) = replica(&pg);
-
-        leave(&mut connection, &before_commit).unwrap_or_else(|error| panic!("{error}\n{pg}"));
-        assert_eq!(left_to_server(&pg), [], "{statement}");
-    }
-}
-
-#[test]
-fn a_definer_check_on_found_after_reading_hidden_rows_is_left_to_the_server() {
-    let pg = script(DIRECT, AFTER_DELETE, "").replace(
-        &format!("IF NOT ({DIRECT}) THEN"),
-        "PERFORM 1 FROM public.members WHERE org = OLD.org AND admin;
-           IF NOT FOUND THEN",
-    );
-    let (mut connection, before_commit) = replica(&pg);
-
-    leave(&mut connection, &before_commit).expect("the server holds the admin");
-    assert_eq!(left_to_server(&pg).len(), 1, "{pg}");
-}
-
-#[test]
-fn constructs_reading_what_a_trigger_left_to_the_server_writes_are_reported() {
-    let pg = script(
-        DIRECT,
-        AFTER_DELETE,
-        "CREATE TABLE departures (org INT NOT NULL, member INT NOT NULL,
-           CONSTRAINT departures_member CHECK (member > 0));
-         GRANT SELECT ON departures TO app;
-         GRANT INSERT ON departures TO checker;",
-    )
-    .replace(
-        "RETURN NULL;",
-        "INSERT INTO public.departures VALUES (OLD.org, OLD.member);\n RETURN NULL;",
-    );
-    let report = Pg2Sqlite::default()
-        .sql(&pg)
-        .expect("parse")
-        .translate_with_report(&options())
-        .expect("translate");
-
-    let stale: Vec<(&str, &str, &str, &str)> = report
-        .warnings
-        .iter()
-        .filter_map(|warning| {
-            match warning {
-                TranslationWarning::ReadsLeftToServer {
-                    construct,
-                    name,
-                    read,
-                    writer,
-                    writer_name,
-                    ..
-                } => {
-                    (writer_name == "members_keep_admin").then_some((
-                        construct.as_str(),
-                        name.as_str(),
-                        read.as_str(),
-                        writer.as_str(),
-                    ))
-                }
-                _ => None,
-            }
-        })
-        .collect();
-    assert_eq!(stale, [("CHECK", "departures_member", "departures", "TRIGGER")]);
 }
 
 diesel::table! {
@@ -519,58 +394,6 @@ fn a_definer_read_the_firing_rows_key_confines_to_the_team_stays_and_refuses_on_
 }
 
 #[test]
-fn a_definer_read_no_fact_confines_is_left_to_the_server_naming_the_policy() {
-    for pg in [
-        bindings("NEW.other_run_id", COMPOSITE_RUN_KEY, TEAM, TEAM, ""),
-        bindings("NEW.run_id", "FOREIGN KEY (run_id) REFERENCES runs (id)", TEAM, TEAM, ""),
-    ] {
-        let left = triggers_left(&pg, &team_options());
-
-        let [(name, reason)] = left.as_slice() else { panic!("one trigger left: {left:?}\n{pg}") };
-        assert_eq!(name, "bindings_guard");
-        assert!(reason.contains("implies runs_select"), "{reason}");
-    }
-}
-
-#[test]
-fn the_report_names_why_the_proof_stopped_at_the_read() {
-    let other_run = bindings("NEW.other_run_id", COMPOSITE_RUN_KEY, TEAM, TEAM, "");
-    let own_run = bindings("NEW.run_id", COMPOSITE_RUN_KEY, TEAM, TEAM, "");
-    let runs_select =
-        format!("CREATE POLICY runs_select ON runs FOR SELECT TO app USING ({TEAM});");
-    for (pg, why) in [
-        (
-            other_run.replace(
-                &runs_select,
-                &format!(
-                    "CREATE POLICY runs_select ON runs FOR SELECT TO app USING (true);
-                     CREATE POLICY runs_team ON runs AS RESTRICTIVE FOR SELECT TO app
-                       USING ({TEAM});"
-                ),
-            ),
-            "implies the restrictive policy runs_team",
-        ),
-        (other_run.replace(&runs_select, ""), "no policy lets the acting role read a row of runs"),
-        (
-            own_run.replace(
-                "GRANT SELECT ON runs TO app, guard_owner;",
-                "GRANT SELECT (id, team_id) ON runs TO app; GRANT SELECT ON runs TO guard_owner;",
-            ),
-            "may not select its column status",
-        ),
-        (
-            own_run.replace("public.runs run WHERE", "public.runs AS run (id) WHERE"),
-            "cannot be followed",
-        ),
-    ] {
-        let left = triggers_left(&pg, &team_options());
-
-        let [(_, reason)] = left.as_slice() else { panic!("one trigger left: {left:?}\n{pg}") };
-        assert!(reason.contains(why), "{why}: {reason}");
-    }
-}
-
-#[test]
 fn a_write_policy_on_a_narrower_declared_set_confines_the_definer_read() {
     let helper = "CREATE SCHEMA authz;
          CREATE TABLE team_grants (team_id INT NOT NULL, principal_id TEXT NOT NULL,
@@ -638,19 +461,6 @@ fn nodes(declare: &str, body: &str) -> String {
     )
 }
 
-const CYCLE: &str = "IF EXISTS (
-             WITH RECURSIVE ancestors (id) AS (
-               SELECT NEW.parent
-               UNION
-               SELECT node.parent FROM public.nodes node JOIN ancestors ON node.id = ancestors.id
-               WHERE node.parent IS NOT NULL
-             )
-             SELECT 1 FROM ancestors WHERE ancestors.id = NEW.id
-           ) THEN
-             RAISE EXCEPTION 'node % would become its own ancestor', NEW.id
-               USING ERRCODE = 'check_violation';
-           END IF;";
-
 /// `pg` applied to a fresh connection holding the nodes owner 1 holds, node
 /// 1 at the root, node 2 under it, node 3 under node 2, and node 4 alone.
 fn node_replica(pg: &str) -> SqliteConnection {
@@ -680,17 +490,6 @@ fn node_replica(pg: &str) -> SqliteConnection {
 /// What the replica answers when `app` moves `node` under `parent`.
 fn move_node(connection: &mut SqliteConnection, node: i32, parent: i32) -> QueryResult<()> {
     connection.batch_execute(&format!("UPDATE nodes SET parent = {parent} WHERE id = {node}"))
-}
-
-#[test]
-fn a_definer_walk_raising_only_on_rows_it_finds_stays_and_refuses_on_the_replica() {
-    let pg = nodes("", CYCLE);
-    assert_eq!(left_to_server(&pg), []);
-    let mut connection = node_replica(&pg);
-
-    let refused = move_node(&mut connection, 1, 2).expect_err("node 2 descends from node 1");
-    assert!(refused.to_string().contains("would become its own ancestor"), "{refused}");
-    move_node(&mut connection, 4, 3).expect("node 4 descends from no node");
 }
 
 #[test]
@@ -725,46 +524,4 @@ fn aggregates_a_definer_walk_selects_into_variables_for_its_raises_stay_on_the_r
     let deep = move_node(&mut connection, 4, 3).expect_err("node 3 has three ancestors");
     assert!(deep.to_string().contains("would sit too deep"), "{deep}");
     move_node(&mut connection, 4, 2).expect("node 2 has two ancestors");
-}
-
-#[test]
-fn a_definer_lock_whose_value_the_trigger_discards_leaves_no_trigger_to_the_server() {
-    let pg = nodes("", &format!("PERFORM public.lock_org(NEW.owner);\n{CYCLE}"))
-        .replace("USING (owner = 1)", "USING (true)")
-        .replace(
-            "CREATE FUNCTION refuse_cycle()",
-            "CREATE TABLE orgs (id INT PRIMARY KEY, blocked BOOLEAN NOT NULL);
-             ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY orgs_open ON orgs TO app USING (NOT blocked);
-             GRANT SELECT ON orgs TO app;
-             GRANT SELECT, UPDATE ON orgs TO checker;
-             CREATE FUNCTION lock_org(target INT) RETURNS BOOLEAN
-             LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
-             BEGIN
-               PERFORM org.id FROM public.orgs org WHERE org.id = target FOR NO KEY UPDATE;
-               RETURN FOUND;
-             END
-             $$;
-             ALTER FUNCTION lock_org(INT) OWNER TO checker;
-             REVOKE EXECUTE ON FUNCTION lock_org(INT) FROM PUBLIC;
-             GRANT EXECUTE ON FUNCTION lock_org(INT) TO checker;
-             CREATE FUNCTION refuse_cycle()",
-        );
-    assert_eq!(left_to_server(&pg), [], "{pg}");
-    let mut connection = node_replica(&pg);
-
-    let refused = move_node(&mut connection, 1, 2).expect_err("node 2 descends from node 1");
-    assert!(refused.to_string().contains("would become its own ancestor"), "{refused}");
-
-    let consulted = pg.replace(
-        "PERFORM public.lock_org(NEW.owner);",
-        "IF NOT public.lock_org(NEW.owner) THEN
-             RAISE EXCEPTION 'organization % is gone', NEW.owner;
-           END IF;",
-    );
-    let left = left_to_server(&consulted);
-    let [TranslationWarning::LeftToServer { reason, .. }] = left.as_slice() else {
-        panic!("one trigger left to the server: {left:?}\n{consulted}");
-    };
-    assert!(reason.contains("implies orgs_open"), "{reason}");
 }

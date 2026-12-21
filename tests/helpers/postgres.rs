@@ -266,29 +266,6 @@ pub fn fresh_database_in_zone(zone: &str) -> PgConnection {
     connection
 }
 
-/// Reads every table once as a role that does not bypass row-level security.
-///
-/// This is the half a DDL check misses. A policy that consults another policy
-/// applies cleanly and only fails when something reads it, so applying the
-/// schema proves nothing on its own.
-///
-/// # Errors
-///
-/// Returns what PostgreSQL said about the first table it could not read.
-pub fn read_every_table(connection: &mut PgConnection, role: &str) -> Result<(), String> {
-    let probe = format!(
-        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role};
-         SET ROLE {role};
-         DO $$ DECLARE r record; n bigint; BEGIN
-           FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
-             EXECUTE format('SELECT count(*) FROM %I', r.tablename) INTO n;
-           END LOOP;
-         END $$;
-         RESET ROLE;"
-    );
-    connection.batch_execute(&probe).map_err(|error| error.to_string())
-}
-
 /// What a step did, for a comparison between the engines.
 ///
 /// A refusal compares as a refusal, since the two engines word their messages
@@ -314,79 +291,6 @@ impl Outcome {
     }
 }
 
-/// The fixtures, with what each one needs before PostgreSQL will take it.
-pub struct Fixture {
-    /// File name under `tests/fixtures`.
-    pub name: &'static str,
-    /// Fixtures that have to be applied first, in order.
-    pub requires: &'static [&'static str],
-    /// Set when PostgreSQL cannot take this input at all, with the reason.
-    pub skip: Option<&'static str>,
-}
-
-/// Every fixture in the tree. Measured against `postgres:18`, so the one
-/// exclusion is a fact rather than a precaution.
-pub const FIXTURES: &[Fixture] = &[
-    Fixture { name: "data_types_extended.sql", requires: &[], skip: None },
-    Fixture { name: "delete_using_rls.sql", requires: &[], skip: None },
-    Fixture { name: "drop_statements.sql", requires: &[], skip: None },
-    Fixture { name: "fts5_rls.sql", requires: &[], skip: None },
-    Fixture { name: "grant_filtering.sql", requires: &[], skip: None },
-    Fixture { name: "groups.sql", requires: &[], skip: None },
-    Fixture {
-        name: "missing_types.sql",
-        requires: &[],
-        skip: Some(
-            "declares NVARCHAR, which PostgreSQL does not have. The fixture exists to exercise a \
-             type alias in the translator, so it is not PostgreSQL source and never was.",
-        ),
-    },
-    Fixture { name: "recursive_view.sql", requires: &[], skip: None },
-    Fixture { name: "rls_all_policy.sql", requires: &[], skip: None },
-    Fixture { name: "rls_basic.sql", requires: &[], skip: None },
-    Fixture { name: "rls_current_user.sql", requires: &[], skip: None },
-    Fixture { name: "rls_fk_both.sql", requires: &[], skip: None },
-    Fixture { name: "rls_fk_simple.sql", requires: &[], skip: None },
-    Fixture { name: "rls_grants.sql", requires: &["groups.sql"], skip: None },
-    Fixture { name: "rls_multi_session_vars.sql", requires: &[], skip: None },
-    Fixture { name: "rls_multiple_policies.sql", requires: &[], skip: None },
-    Fixture { name: "rls_public_access.sql", requires: &[], skip: None },
-    Fixture { name: "rls_self_referential.sql", requires: &[], skip: None },
-    Fixture { name: "rls_tenant_isolation.sql", requires: &[], skip: None },
-    Fixture { name: "trigger_elsif_else.sql", requires: &[], skip: None },
-    Fixture { name: "trigger_issue.sql", requires: &[], skip: None },
-    Fixture { name: "trigger_uuid_insert.sql", requires: &[], skip: None },
-    Fixture { name: "trigger_with_recursive.sql", requires: &[], skip: None },
-    Fixture {
-        name: "vector_rls.sql",
-        requires: &[],
-        skip: Some(
-            "declares a `vector` column, which needs the pgvector extension and so a different \
-             image than the one this harness pins.",
-        ),
-    },
-    Fixture { name: "views.sql", requires: &[], skip: None },
-];
-
-/// A fixture's text with whatever it composes on top of already prepended.
-///
-/// # Panics
-///
-/// Panics when a fixture names a file that is not there.
-pub fn fixture_source(fixture: &Fixture) -> String {
-    let read = |name: &str| {
-        std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR")))
-            .unwrap_or_else(|error| panic!("read fixture {name}: {error}"))
-    };
-    let mut source = String::new();
-    for required in fixture.requires {
-        source.push_str(&read(required));
-        source.push('\n');
-    }
-    source.push_str(&read(fixture.name));
-    source
-}
-
 /// Additional setup for corpus-level tests, applied after the base prelude.
 ///
 /// The base prelude omits `uuid_generate_v4` because the fixtures do not need
@@ -394,41 +298,3 @@ pub fn fixture_source(fixture: &Fixture) -> String {
 pub const CORPUS_PRELUDE: &str = "
 CREATE FUNCTION uuid_generate_v4() RETURNS uuid LANGUAGE sql VOLATILE AS $$ SELECT gen_random_uuid() $$;
 ";
-
-/// Drops any role a fixture declares, so the fixture's own `CREATE ROLE` runs
-/// for real rather than colliding with the harness.
-///
-/// A role lives at cluster scope while every case gets a database of its own,
-/// so a name the harness pre-created, or an earlier case created, is still
-/// there. Dropping it first is what keeps the fixture applied verbatim, which
-/// matters when the point of the test is what PostgreSQL makes of the fixture
-/// as written. A role carrying privileges from an earlier case cannot be
-/// dropped, and that failure is deliberately left to surface rather than being
-/// swallowed, since it would mean a fixture is being applied twice to one
-/// cluster and the second run is no longer testing what it says.
-///
-/// # Panics
-///
-/// Panics when a declared role exists and cannot be dropped.
-pub fn drop_declared_roles(connection: &mut PgConnection, source: &str) {
-    for name in declared_roles(source) {
-        diesel::sql_query(format!("DROP ROLE IF EXISTS {name}"))
-            .execute(connection)
-            .unwrap_or_else(|error| panic!("drop role {name} the fixture declares: {error}"));
-    }
-}
-
-/// The role names a fixture declares, read off `CREATE ROLE <name>` and
-/// limited to plain identifiers, which is every one the fixtures use.
-fn declared_roles(source: &str) -> Vec<String> {
-    source
-        .match_indices("CREATE ROLE ")
-        .map(|(at, keyword)| {
-            source[at + keyword.len()..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect::<String>()
-        })
-        .filter(|name| !name.is_empty())
-        .collect()
-}

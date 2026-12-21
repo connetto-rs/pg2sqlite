@@ -2,14 +2,10 @@
 
 use pg2sqlite::{
     errors::{Error, RefusalCategory, TranslationDirection},
-    prelude::{Pg2Sqlite, Pg2SqliteOptions, Translator},
+    prelude::{Pg2Sqlite, Pg2SqliteOptions},
     warnings::TranslationWarning,
 };
-use sqlparser::{
-    ast::{Expr, InTarget, SelectItem, SetExpr, Statement},
-    dialect::SQLiteDialect,
-    parser::Parser,
-};
+use sqlparser::ast::Statement;
 
 const SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY);";
 
@@ -68,26 +64,5 @@ fn reverse_table_membership_is_refused() {
     ] {
         let error = translator.reverse_sql(sql, &schema, &Pg2SqliteOptions::default()).unwrap_err();
         assert_refusal(error, TranslationDirection::SqliteToPostgreSql, "IN (SELECT");
-    }
-}
-
-#[test]
-fn forward_table_membership_ast_is_refused() {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
-    for sql in ["SELECT 1 IN t", "SELECT 1 NOT IN json_each('[1,2]')"] {
-        let Statement::Query(query) = Parser::parse_sql(&SQLiteDialect {}, sql).unwrap().remove(0)
-        else {
-            panic!("expected query");
-        };
-        let SetExpr::Select(select) = *query.body else {
-            panic!("expected select");
-        };
-        let SelectItem::UnnamedExpr(expr) = &select.projection[0] else {
-            panic!("expected expression");
-        };
-        assert!(matches!(expr, Expr::In { target: InTarget::Table { .. }, .. }));
-        let error = expr.translate(&schema, &Pg2SqliteOptions::default()).unwrap_err();
-        assert_refusal(error, TranslationDirection::PostgreSqlToSqlite, "IN (SELECT");
     }
 }

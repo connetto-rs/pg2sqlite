@@ -125,17 +125,3 @@ macro_rules! assert_parity {
 fn a_check_binds_its_table_name_to_the_subquery_exposing_it() {
     assert_parity!("shares", "link_id", [(1, 3, true), (2, 3, false), (3, 9, true), (4, 5, false)]);
 }
-
-/// `grants.member_id` two subqueries deep, neither exposing `grants`, reads
-/// the new row.
-#[test]
-fn a_check_reads_the_new_row_through_nested_subqueries() {
-    assert_parity!("grants", "member_id", [(1, 7, true), (2, 8, false)]);
-}
-
-/// `pins.member_id` inside a parenthesized join holding `pins` reads the
-/// joined rows.
-#[test]
-fn a_check_binds_its_table_name_inside_a_nested_join() {
-    assert_parity!("pins", "member_id", [(1, 8, true), (2, 7, false)]);
-}

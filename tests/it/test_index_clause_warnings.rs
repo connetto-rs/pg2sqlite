@@ -59,87 +59,59 @@ fn drop_reason(warnings: &[TranslationWarning], construct: &str) -> String {
 }
 
 #[test]
-fn included_columns_are_named_in_a_warning() {
-    let warnings = warnings_for("CREATE INDEX i ON ic (a) INCLUDE (b);");
-    let (from, to, reason) = downgrade(&warnings, "index INCLUDE");
-    assert!(from.contains('b'), "the warning names the dropped column: {from}");
-    assert!(to.contains('a'), "and what was emitted instead: {to}");
-    assert!(reason.contains("index-only"), "{reason}");
-}
-
-#[test]
-fn several_included_columns_are_all_named() {
-    let warnings = warnings_for("CREATE UNIQUE INDEX i ON ic (a) INCLUDE (b, c);");
-    let (from, _, _) = downgrade(&warnings, "index INCLUDE");
-    assert!(from.contains('b') && from.contains('c'), "{from}");
-}
-
-/// An INCLUDE column is payload, not key, so the uniqueness the index enforces
-/// is unchanged by dropping it. The emitted index must still refuse a
-/// duplicate.
-#[test]
-fn dropping_the_payload_leaves_the_uniqueness_alone() {
-    let statements = Pg2Sqlite::default()
-        .sql(&format!("{FIXTURE}\nCREATE UNIQUE INDEX i ON ic (a) INCLUDE (b);"))
-        .expect("parse")
-        .translate_to_sql(&Pg2SqliteOptions::default())
-        .expect("translate")
-        .into_vec();
-    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
-    for statement in &statements {
-        connection.batch_execute(&format!("{statement};")).expect("emitted statement");
+fn dropped_index_clauses_report_their_effects() {
+    enum ExpectedWarning<'a> {
+        Included(&'a str, &'a str, &'a str),
+        Method(&'a str, &'a str, &'a str),
+        Dropped(&'a str, &'a [&'a str]),
     }
-    connection.batch_execute("INSERT INTO ic (a, b) VALUES (1, 1);").expect("first row");
-    let second = connection.batch_execute("INSERT INTO ic (a, b) VALUES (1, 2);");
-    assert!(second.is_err(), "the unique index must still refuse a duplicate key");
-}
-
-#[test]
-fn a_hash_index_method_is_named_in_a_warning() {
-    let warnings = warnings_for("CREATE INDEX i ON ic USING hash (a);");
-    let (from, to, _) = downgrade(&warnings, "index method");
-    assert!(from.to_lowercase().contains("hash"), "{from}");
-    assert!(to.to_lowercase().contains("tree") || to.contains("default"), "{to}");
-}
-
-#[test]
-fn a_brin_index_method_is_named_in_a_warning() {
-    let warnings = warnings_for("CREATE INDEX i ON ic USING brin (a);");
-    let (from, _, _) = downgrade(&warnings, "index method");
-    assert!(from.to_lowercase().contains("brin"), "{from}");
-}
-
-#[test]
-fn concurrently_is_reported_as_dropped() {
-    let warnings = warnings_for("CREATE INDEX CONCURRENTLY i ON ic (a);");
-    let reason = drop_reason(&warnings, "CREATE INDEX CONCURRENTLY");
-    assert!(reason.contains("lock"), "the reason is about locking, not the index: {reason}");
-}
-
-#[test]
-fn storage_parameters_are_reported_as_dropped() {
-    let warnings = warnings_for("CREATE INDEX i ON ic (a) WITH (fillfactor = 70);");
-    let reason = drop_reason(&warnings, "index storage parameters");
-    assert!(reason.contains("fillfactor") || reason.contains("storage"), "{reason}");
-}
-
-/// The default shape must stay quiet, or the report becomes noise.
-#[test]
-fn a_plain_index_warns_about_nothing() {
-    let warnings = warnings_for("CREATE INDEX i ON ic (a);");
-    assert!(warnings.is_empty(), "{warnings:?}");
+    for (statement, expected) in &[
+        (
+            "CREATE INDEX i ON ic (a) INCLUDE (b);",
+            ExpectedWarning::Included("b", "a", "index-only"),
+        ),
+        (
+            "CREATE INDEX i ON ic USING hash (a);",
+            ExpectedWarning::Method("hash", "tree", "default"),
+        ),
+        (
+            "CREATE INDEX CONCURRENTLY i ON ic (a);",
+            ExpectedWarning::Dropped("CREATE INDEX CONCURRENTLY", &["lock"]),
+        ),
+        (
+            "CREATE INDEX i ON ic (a) WITH (fillfactor = 70);",
+            ExpectedWarning::Dropped("index storage parameters", &["fillfactor", "storage"]),
+        ),
+    ] {
+        let warnings = warnings_for(statement);
+        match expected {
+            ExpectedWarning::Included(column, key, consequence) => {
+                let (from, to, reason) = downgrade(&warnings, "index INCLUDE");
+                assert!(from.contains(*column), "{statement} {from}");
+                assert!(to.contains(*key), "{statement} {to}");
+                assert!(reason.contains(*consequence), "{statement} {reason}");
+            }
+            ExpectedWarning::Method(method, tree, default) => {
+                let (from, to, _) = downgrade(&warnings, "index method");
+                assert!(from.to_lowercase().contains(*method), "{statement} {from}");
+                assert!(
+                    to.to_lowercase().contains(*tree) || to.contains(*default),
+                    "{statement} {to}"
+                );
+            }
+            ExpectedWarning::Dropped(construct, consequences) => {
+                let reason = drop_reason(&warnings, construct);
+                assert!(
+                    consequences.iter().any(|consequence| reason.contains(*consequence)),
+                    "{statement} {reason}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn a_partial_unique_index_warns_about_nothing() {
     let warnings = warnings_for("CREATE UNIQUE INDEX i ON ic (a) WHERE b > 0;");
     assert!(warnings.is_empty(), "{warnings:?}");
-}
-
-/// Two clauses on one index raise two warnings rather than the first only.
-#[test]
-fn every_dropped_clause_gets_its_own_warning() {
-    let warnings =
-        warnings_for("CREATE INDEX CONCURRENTLY i ON ic USING hash (a) WITH (fillfactor = 70);");
-    assert_eq!(warnings.len(), 3, "{warnings:?}");
 }

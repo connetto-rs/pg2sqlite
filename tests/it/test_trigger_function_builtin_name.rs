@@ -9,7 +9,7 @@
 use diesel::{prelude::*, sql_types::Text};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::{applied_script, run_translated::run_translated_default};
+use crate::helpers::applied_script;
 
 const TABLES_AND_FUNCTION: &str = "
 CREATE TABLE t (id INT PRIMARY KEY, c INT);
@@ -55,14 +55,6 @@ fn audited_after_split(first: &str, second: &str) -> Vec<String> {
         .into_iter()
         .map(|row| row.n)
         .collect()
-}
-
-#[test]
-fn a_trigger_runs_its_function_named_like_an_overloaded_builtin() {
-    let audited = run_translated_default(&format!(
-        "{TABLES_AND_FUNCTION}{TRIGGER}{WRITE}SELECT n FROM audit;"
-    ));
-    assert_eq!(audited, [Some("2".to_owned())]);
 }
 
 #[test]

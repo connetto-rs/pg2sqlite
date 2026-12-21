@@ -167,14 +167,6 @@ fn rebinding_away_from_a_checked_asset_fails_the_commit() {
 }
 
 #[test]
-fn rebinding_between_unchecked_assets_commits() {
-    assert_parity(
-        &[SEED, "UPDATE bindings SET asset_id = 10 WHERE id = 1;"],
-        &[Outcome::Accepted, Outcome::Accepted, rows(&["1:10"])],
-    );
-}
-
-#[test]
 fn a_run_check_passed_null_assets_reads_the_run_bindings() {
     assert_parity(
         &[

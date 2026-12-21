@@ -193,39 +193,6 @@ impl Events {
         );
     }
 
-    /// `UPDATE events SET at = {value}` stores what PostgreSQL stores under
-    /// `zone`, `expected`, and the same instant on the replica under
-    /// `options`.
-    pub(super) fn assert_assignment(
-        &self,
-        zone: &str,
-        value: &str,
-        options: &Pg2SqliteOptions,
-        expected: &str,
-    ) {
-        let update = format!("UPDATE events SET at = {value};");
-        let source = self.postgres_query_after(zone, &update, &select("at"));
-        assert_eq!(source, expected, "PostgreSQL under {zone}: {update}");
-        let mut statements = Pg2Sqlite::default()
-            .sql(&format!("{ROLES}{TABLE}{GRANT}{update}{};", select("at")))
-            .and_then(|source| source.translate(options))
-            .unwrap_or_else(|error| panic!("pg2sqlite refused {update}: {error}"))
-            .into_vec();
-        let query = statements.pop().expect("the translated SELECT").to_string();
-        let update = statements.pop().expect("the translated UPDATE").to_string();
-        let mut connection = self.replica(ROLES, options);
-        // The statement under test is runtime text no typed DSL carries.
-        diesel::sql_query(&update)
-            .execute(&mut connection)
-            .unwrap_or_else(|error| panic!("SQLite refused {update}: {error}"));
-        let replica = sqlite_query(&mut connection, &query);
-        assert_eq!(
-            instant(&replica),
-            instant(&source),
-            "{value} under {zone}: the replica stored {replica}, PostgreSQL {source}"
-        );
-    }
-
     /// PostgreSQL's answer for `expression` under `zone`, checked against
     /// `expected`, and the replica's under `roles` and `options`.
     fn answers(

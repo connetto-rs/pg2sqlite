@@ -165,41 +165,29 @@ fn assert_parity(predicate: &str, expected: [&[&str]; CALLERS.len()]) {
 }
 
 #[test]
-fn any_over_an_array_subquery_shows_the_same_rows() {
-    assert_parity(
-        &format!("project_id = ANY (ARRAY({OWNED_IDS}))"),
-        [&[], &["o1", "o2"], &["o3"], &["o4"], &[]],
-    );
-}
-
-#[test]
-fn all_over_an_array_subquery_shows_the_same_rows() {
-    assert_parity(
-        &format!("project_id <> ALL (ARRAY({OWNED_IDS}))"),
-        [
-            &["o1", "o2", "o3", "o4"],
-            &["o3", "o4"],
-            &["o1", "o2", "o4"],
-            &["o1", "o2", "o3"],
-            &["o1", "o2", "o3", "o4"],
-        ],
-    );
-}
-
-/// A `NULL` row leaves `= ANY` undecided unless another row matches.
-#[test]
-fn any_over_an_array_subquery_with_a_null_row_shows_the_same_rows() {
-    assert_parity(
-        &format!("project_id = ANY (ARRAY({OWNED_LINKS}))"),
-        [&[], &["o3"], &[], &["o4"], &[]],
-    );
-}
-
-/// A `NULL` row leaves `<> ALL` undecided for every order, so nothing shows.
-#[test]
-fn all_over_an_array_subquery_with_a_null_row_shows_the_same_rows() {
-    assert_parity(
-        &format!("project_id <> ALL (ARRAY({OWNED_LINKS}))"),
-        [&["o1", "o2", "o3", "o4"], &[], &[], &["o1", "o2", "o3"], &["o1", "o2", "o3", "o4"]],
-    );
+fn quantified_array_subqueries_preserve_membership_and_null_truth_rules() {
+    let cases: &[(String, [&[&str]; CALLERS.len()])] = &[
+        (
+            format!("project_id = ANY (ARRAY({OWNED_IDS}))"),
+            [&[], &["o1", "o2"], &["o3"], &["o4"], &[]],
+        ),
+        (
+            format!("project_id <> ALL (ARRAY({OWNED_IDS}))"),
+            [
+                &["o1", "o2", "o3", "o4"],
+                &["o3", "o4"],
+                &["o1", "o2", "o4"],
+                &["o1", "o2", "o3"],
+                &["o1", "o2", "o3", "o4"],
+            ],
+        ),
+        (format!("project_id = ANY (ARRAY({OWNED_LINKS}))"), [&[], &["o3"], &[], &["o4"], &[]]),
+        (
+            format!("project_id <> ALL (ARRAY({OWNED_LINKS}))"),
+            [&["o1", "o2", "o3", "o4"], &[], &[], &["o1", "o2", "o3"], &["o1", "o2", "o3", "o4"]],
+        ),
+    ];
+    for (predicate, expected) in cases {
+        assert_parity(predicate, *expected);
+    }
 }

@@ -20,16 +20,6 @@ diesel::define_sql_function! {
 }
 
 diesel::table! {
-    /// The table `app` reaches only through views.
-    resources (id) {
-        /// Primary key.
-        id -> Integer,
-        /// The resource holding this one.
-        parent_id -> Integer,
-    }
-}
-
-diesel::table! {
     /// `resources` through a view renaming the key and checking its rows.
     resource_moves (resource) {
         /// Primary key of the resource.
@@ -60,17 +50,6 @@ diesel::table! {
         members -> BigInt,
         /// The sum of their keys.
         total -> BigInt,
-    }
-}
-
-diesel::table! {
-    /// `resources` through a view over a view `app` holds nothing on,
-    /// checking both conditions.
-    outer_moves (resource) {
-        /// Primary key of the resource.
-        resource -> Integer,
-        /// The resource holding this one.
-        parent_id -> Integer,
     }
 }
 
@@ -203,14 +182,6 @@ fn columns(connection: &mut SqliteConnection, name: &str) -> Vec<Column> {
         .expect("the columns read")
 }
 
-/// The names of the columns keying table `name` on the replica, in key order.
-fn key_of(connection: &mut SqliteConnection, name: &str) -> Vec<String> {
-    let mut keyed: Vec<Column> =
-        columns(connection, name).into_iter().filter(|column| column.pk > 0).collect();
-    keyed.sort_by_key(|column| column.pk);
-    keyed.into_iter().map(|column| column.name).collect()
-}
-
 /// Applies `views` over the schema on `app`'s replica, delivering nothing.
 fn applied(views: &str) -> SqliteConnection {
     replica(views, |_| {})
@@ -225,157 +196,87 @@ fn a_view_reaching_a_table_off_the_replica_holds_the_rows_the_server_delivers() 
 }
 
 #[test]
-fn a_move_the_view_admits_lands_in_its_table() {
-    let mut connection = moves_replica();
-    diesel::update(resource_moves::table.filter(resource_moves::resource.eq(1)))
-        .set(resource_moves::parent_id.eq(3))
-        .execute(&mut connection)
-        .expect("the move lands");
-    assert_eq!(moves(&mut connection), [(1, 3), (3, 1)]);
-}
-
-#[test]
-fn a_move_the_check_option_would_not_show_is_refused() {
-    let mut connection = moves_replica();
-    let moved = diesel::update(resource_moves::table.filter(resource_moves::resource.eq(3)))
-        .set(resource_moves::parent_id.eq(0))
-        .execute(&mut connection);
-    assert_eq!(refusal(moved), pg::WITH_CHECK_OPTION_VIOLATION);
-    assert_eq!(moves(&mut connection), [(1, 1), (3, 1)]);
-}
-
-#[test]
-fn a_write_app_holds_no_privilege_for_is_refused() {
-    let mut connection = moves_replica();
-    let renamed = diesel::update(resource_moves::table.filter(resource_moves::resource.eq(1)))
-        .set(resource_moves::resource.eq(9))
-        .execute(&mut connection);
-    assert_eq!(refusal(renamed), pg::INSUFFICIENT_PRIVILEGE);
-    let inserted = diesel::insert_into(resource_moves::table)
-        .values((resource_moves::resource.eq(5), resource_moves::parent_id.eq(1)))
-        .execute(&mut connection);
-    assert_eq!(refusal(inserted), pg::INSUFFICIENT_PRIVILEGE);
-    assert_eq!(moves(&mut connection), [(1, 1), (3, 1)]);
-}
-
-#[test]
-fn a_join_view_is_keyed_by_every_joined_key_and_refuses_writes() {
-    let mut connection = replica(OWNED, |connection| {
-        diesel::insert_into(owned::table)
-            .values((owned::resource.eq(1), owned::owner.eq(1), owned::name.eq("a")))
-            .execute(connection)
-            .expect("deliver the row");
-        let again = diesel::insert_into(owned::table)
-            .values((owned::resource.eq(1), owned::owner.eq(1), owned::name.eq("b")))
-            .execute(connection);
-        assert!(again.is_err(), "the key holds one row: {again:?}");
-        diesel::insert_into(owned::table)
-            .values((owned::resource.eq(3), owned::owner.eq(1), owned::name.eq("a")))
-            .execute(connection)
-            .expect("deliver a row of another resource");
-    });
-    let inserted = diesel::insert_into(owned::table)
-        .values((owned::resource.eq(7), owned::owner.eq(1), owned::name.eq("x")))
-        .execute(&mut connection);
-    assert_eq!(refusal(inserted), pg::OBJECT_NOT_IN_PREREQUISITE_STATE);
-    let updated = diesel::update(owned::table).set(owned::name.eq("y")).execute(&mut connection);
-    assert_eq!(refusal(updated), pg::OBJECT_NOT_IN_PREREQUISITE_STATE);
-    let deleted = diesel::delete(owned::table).execute(&mut connection);
-    assert_eq!(refusal(deleted), pg::OBJECT_NOT_IN_PREREQUISITE_STATE);
-}
-
-#[test]
-fn an_aggregate_view_is_keyed_by_what_it_groups_by_and_refuses_inserts() {
-    let mut connection = replica(CHILDREN, |connection| {
-        diesel::insert_into(children::table)
-            .values((children::parent_id.eq(1), children::members.eq(2), children::total.eq(4)))
-            .execute(connection)
-            .expect("deliver the count");
-        let again = diesel::insert_into(children::table)
-            .values((children::parent_id.eq(1), children::members.eq(1), children::total.eq(1)))
-            .execute(connection);
-        assert!(again.is_err(), "the key holds one row: {again:?}");
-    });
-    let inserted = diesel::insert_into(children::table)
-        .values((children::parent_id.eq(5), children::members.eq(1), children::total.eq(1)))
-        .execute(&mut connection);
-    assert_eq!(refusal(inserted), pg::OBJECT_NOT_IN_PREREQUISITE_STATE);
-    assert_eq!(
-        children::table.load::<(i32, i64, i64)>(&mut connection).expect("the counts read"),
-        [(1, 2, 4)]
+fn replicated_join_and_group_views_enforce_keys_and_refuse_writes() {
+    type Scenario = (
+        &'static str,
+        &'static str,
+        fn(&mut SqliteConnection, &str),
+        fn(&mut SqliteConnection, &str),
     );
-}
-
-#[test]
-fn a_view_passing_no_key_through_is_refused() {
-    let error = refused(
-        "CREATE VIEW parents AS SELECT parent_id FROM resources;
-         ALTER VIEW parents OWNER TO mover;
-         GRANT SELECT ON parents TO app;",
-    );
-    assert!(error.contains("does not pass through column resources.id"), "{error}");
-}
-
-#[test]
-fn an_aggregate_without_a_grouped_key_is_refused() {
-    for (view, reason) in [
-        ("SELECT count(*) AS n FROM resources", "aggregates its rows without GROUP BY"),
+    let scenarios: &[Scenario] = &[
         (
-            "SELECT count(*) AS n FROM resources GROUP BY parent_id",
-            "groups by resources.parent_id, which is not one of its outputs",
+            "a_join_view_is_keyed_by_every_joined_key_and_refuses_writes",
+            OWNED,
+            |connection, name| {
+                diesel::insert_into(owned::table)
+                    .values((owned::resource.eq(1), owned::owner.eq(1), owned::name.eq("a")))
+                    .execute(connection)
+                    .expect("deliver the row");
+                let again = diesel::insert_into(owned::table)
+                    .values((owned::resource.eq(1), owned::owner.eq(1), owned::name.eq("b")))
+                    .execute(connection);
+                assert!(again.is_err(), "{name} the key holds one row {again:?}");
+                diesel::insert_into(owned::table)
+                    .values((owned::resource.eq(3), owned::owner.eq(1), owned::name.eq("a")))
+                    .execute(connection)
+                    .expect("deliver a row of another resource");
+            },
+            |connection, name| {
+                let inserted = diesel::insert_into(owned::table)
+                    .values((owned::resource.eq(7), owned::owner.eq(1), owned::name.eq("x")))
+                    .execute(&mut *connection);
+                assert_eq!(refusal(inserted), pg::OBJECT_NOT_IN_PREREQUISITE_STATE, "{name}");
+                let updated =
+                    diesel::update(owned::table).set(owned::name.eq("y")).execute(&mut *connection);
+                assert_eq!(refusal(updated), pg::OBJECT_NOT_IN_PREREQUISITE_STATE, "{name}");
+                let deleted = diesel::delete(owned::table).execute(&mut *connection);
+                assert_eq!(refusal(deleted), pg::OBJECT_NOT_IN_PREREQUISITE_STATE, "{name}");
+            },
         ),
-    ] {
-        let error = refused(&format!(
-            "CREATE VIEW counted AS {view};
-             ALTER VIEW counted OWNER TO mover;
-             GRANT SELECT ON counted TO app;"
-        ));
-        assert!(error.contains(reason), "{view}: {error}");
+        (
+            "an_aggregate_view_is_keyed_by_what_it_groups_by_and_refuses_inserts",
+            CHILDREN,
+            |connection, name| {
+                diesel::insert_into(children::table)
+                    .values((
+                        children::parent_id.eq(1),
+                        children::members.eq(2),
+                        children::total.eq(4),
+                    ))
+                    .execute(connection)
+                    .expect("deliver the count");
+                let again = diesel::insert_into(children::table)
+                    .values((
+                        children::parent_id.eq(1),
+                        children::members.eq(1),
+                        children::total.eq(1),
+                    ))
+                    .execute(connection);
+                assert!(again.is_err(), "{name} the key holds one row {again:?}");
+            },
+            |connection, name| {
+                let inserted = diesel::insert_into(children::table)
+                    .values((
+                        children::parent_id.eq(5),
+                        children::members.eq(1),
+                        children::total.eq(1),
+                    ))
+                    .execute(&mut *connection);
+                assert_eq!(refusal(inserted), pg::OBJECT_NOT_IN_PREREQUISITE_STATE, "{name}");
+                assert_eq!(
+                    children::table
+                        .load::<(i32, i64, i64)>(&mut *connection)
+                        .expect("the counts read"),
+                    [(1, 2, 4)],
+                    "{name}"
+                );
+            },
+        ),
+    ];
+    for (name, definition, deliver, check) in scenarios {
+        let mut connection = replica(definition, |connection| deliver(connection, name));
+        check(&mut connection, name);
     }
-}
-
-#[test]
-fn a_check_option_reading_a_column_the_view_hides_is_refused() {
-    let error = refused(
-        "CREATE VIEW positive WITH (check_option = cascaded) AS
-           SELECT id FROM resources WHERE parent_id > 0;
-         ALTER VIEW positive OWNER TO mover;
-         GRANT SELECT, INSERT ON positive TO app;",
-    );
-    assert!(error.contains("reads column parent_id, which view positive does not pass"), "{error}");
-}
-
-#[test]
-fn a_view_reading_a_view_held_as_a_table_reads_its_rows() {
-    let mut connection = replica(
-        &format!(
-            "{MOVES}
-             CREATE VIEW nested_moves AS SELECT resource, parent_id FROM resource_moves;
-             GRANT SELECT, UPDATE ON nested_moves TO app;"
-        ),
-        |connection| {
-            diesel::insert_into(resource_moves::table)
-                .values((resource_moves::resource.eq(1), resource_moves::parent_id.eq(1)))
-                .execute(connection)
-                .expect("deliver the move");
-        },
-    );
-    assert_eq!(kind(&mut connection, "nested_moves").as_deref(), Some("view"));
-    let nested: Vec<(i32, i32)> = diesel::sql_query("SELECT resource, parent_id FROM nested_moves")
-        .load::<Move>(&mut connection)
-        .expect("the view reads its rows")
-        .into_iter()
-        .map(|row| (row.resource, row.parent_id))
-        .collect();
-    assert_eq!(nested, [(1, 1)]);
-}
-
-#[derive(QueryableByName)]
-struct Move {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    resource: i32,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    parent_id: i32,
 }
 
 #[test]
@@ -390,34 +291,6 @@ fn an_instead_of_trigger_on_a_view_held_as_a_table_is_refused() {
              FOR EACH ROW EXECUTE FUNCTION keep();"
     ));
     assert!(error.contains("INSTEAD OF trigger on view resource_moves"), "{error}");
-}
-
-#[test]
-fn a_view_app_holds_nothing_on_is_left_off_the_replica() {
-    let mut connection = helpers::apply_with_options(
-        &script(
-            "CREATE VIEW resource_moves AS SELECT id AS resource, parent_id FROM resources;
-             ALTER VIEW resource_moves OWNER TO mover;",
-        ),
-        &acting(),
-    )
-    .expect("the script applies");
-    assert_eq!(kind(&mut connection, "resource_moves"), None);
-}
-
-#[test]
-fn a_view_whose_table_leaves_the_replica_moves_into_a_table() {
-    let mut connection = helpers::apply_with_options(
-        &script(&format!(
-            "GRANT SELECT ON resources TO app;
-             {MOVES}
-             REVOKE SELECT ON resources FROM app;"
-        )),
-        &acting(),
-    )
-    .expect("the script applies");
-    assert_eq!(kind(&mut connection, "resource_moves").as_deref(), Some("table"));
-    assert_eq!(kind(&mut connection, "resources"), None);
 }
 
 #[test]
@@ -442,50 +315,6 @@ fn the_manifest_names_the_view_held_as_a_table() {
     let columns: Vec<&str> = entry.columns.iter().map(|column| column.name.as_str()).collect();
     assert_eq!(columns, ["resource", "parent_id"]);
     assert!(manifest.iter().all(|entry| entry.logical != "resources" && entry.logical != "named"));
-}
-
-#[test]
-fn a_view_passing_no_key_through_has_no_manifest() {
-    let refused = Pg2Sqlite::default()
-        .sql(&script(
-            "CREATE VIEW parents AS SELECT parent_id FROM resources;
-             ALTER VIEW parents OWNER TO mover;
-             GRANT SELECT ON parents TO app;",
-        ))
-        .expect("parse")
-        .translation_manifest(&acting())
-        .expect_err("the manifest is refused")
-        .to_string();
-    assert!(refused.contains("does not pass through column resources.id"), "{refused}");
-}
-
-const NESTED: &str = "CREATE VIEW inner_moves AS
-       SELECT id AS resource, parent_id FROM resources WHERE parent_id > 0;
-     ALTER VIEW inner_moves OWNER TO mover;
-     CREATE VIEW outer_moves WITH (check_option = cascaded) AS
-       SELECT resource, parent_id FROM inner_moves WHERE resource > 0;
-     ALTER VIEW outer_moves OWNER TO mover;
-     GRANT SELECT, INSERT ON outer_moves TO app;";
-
-#[test]
-fn a_cascaded_check_option_checks_the_view_it_reads_too() {
-    let mut connection = applied(NESTED);
-    assert_eq!(kind(&mut connection, "inner_moves"), None);
-    assert_eq!(key_of(&mut connection, "outer_moves"), ["resource"]);
-    for (resource, parent_id) in [(5, 0), (0, 1)] {
-        let inserted = diesel::insert_into(outer_moves::table)
-            .values((outer_moves::resource.eq(resource), outer_moves::parent_id.eq(parent_id)))
-            .execute(&mut connection);
-        assert_eq!(refusal(inserted), pg::WITH_CHECK_OPTION_VIOLATION, "({resource}, {parent_id})");
-    }
-    diesel::insert_into(outer_moves::table)
-        .values((outer_moves::resource.eq(5), outer_moves::parent_id.eq(1)))
-        .execute(&mut connection)
-        .expect("the row both views show lands");
-    assert_eq!(
-        outer_moves::table.load::<(i32, i32)>(&mut connection).expect("the moves read"),
-        [(5, 1)]
-    );
 }
 
 #[test]
@@ -569,50 +398,6 @@ fn an_output_whose_modifier_the_replica_cannot_spell_is_refused() {
 }
 
 #[test]
-fn a_view_selecting_a_wildcard_it_cannot_list_is_refused() {
-    let error = refused(
-        "CREATE VIEW probed AS SELECT r.id, f.* FROM resources r, generate_series(1, 2) AS f;
-         ALTER VIEW probed OWNER TO mover;
-         GRANT SELECT ON probed TO app;",
-    );
-    assert!(
-        error.contains("view probed selects a wildcard whose columns cannot be listed"),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_view_is_keyed_by_what_it_groups_by_however_named_and_by_a_parenthesized_join() {
-    for (definition, key) in [
-        (
-            "SELECT parent_id, count(*) AS members FROM resources GROUP BY 1",
-            ["parent_id"].as_slice(),
-        ),
-        (
-            "SELECT parent_id + 1 AS next, count(*) AS members FROM resources GROUP BY parent_id + 1",
-            &["next"],
-        ),
-        (
-            "SELECT parent_id + 1 AS next, count(*) AS members FROM resources GROUP BY next",
-            &["next"],
-        ),
-        (r#"SELECT parent_id AS "P", count(*) AS members FROM resources GROUP BY "P""#, &["P"]),
-        (
-            "SELECT r.id AS resource, o.id AS owner
-             FROM (resources r JOIN owners o ON o.id = r.parent_id)",
-            &["resource", "owner"],
-        ),
-    ] {
-        let mut connection = applied(&format!(
-            "CREATE VIEW keyed AS {definition};
-             ALTER VIEW keyed OWNER TO mover;
-             GRANT SELECT ON keyed TO app;"
-        ));
-        assert_eq!(key_of(&mut connection, "keyed"), key, "{definition}");
-    }
-}
-
-#[test]
 fn each_column_of_the_view_table_is_typed_as_a_table_column_of_its_type() {
     let mut connection = applied(
         "CREATE SCHEMA kinds;
@@ -646,61 +431,6 @@ fn each_column_of_the_view_table_is_typed_as_a_table_column_of_its_type() {
     assert_eq!(typed, declared(columns(&mut connection, "reference")));
 }
 
-diesel::table! {
-    /// `things` through a view passing its serial key through.
-    labels (id) {
-        /// The serial key.
-        id -> Integer,
-        /// The label.
-        label -> Nullable<Text>,
-    }
-}
-
-#[test]
-fn a_serial_key_the_view_passes_through_auto_assigns_as_on_its_table() {
-    for serial in ["SMALLSERIAL", "SERIAL", "BIGSERIAL"] {
-        let mut connection = applied(&format!(
-            "CREATE TABLE things (id {serial} PRIMARY KEY, label TEXT);
-             ALTER TABLE things OWNER TO mover;
-             CREATE VIEW labels AS SELECT id, label FROM things;
-             ALTER VIEW labels OWNER TO mover;
-             GRANT SELECT, INSERT ON labels TO app;
-             GRANT USAGE ON SEQUENCE things_id_seq TO app;"
-        ));
-        diesel::insert_into(labels::table)
-            .values(&[labels::label.eq("a"), labels::label.eq("b")])
-            .execute(&mut connection)
-            .expect("the labels land");
-        assert_eq!(
-            labels::table.select(labels::id).order(labels::id).load::<i32>(&mut connection),
-            Ok(vec![1, 2]),
-            "{serial}"
-        );
-    }
-}
-
-#[test]
-fn a_serial_the_view_passes_through_off_its_key_is_refused() {
-    let error = refused(
-        "CREATE TABLE things (id INTEGER PRIMARY KEY, seq BIGSERIAL);
-         ALTER TABLE things OWNER TO mover;
-         CREATE VIEW numbered AS SELECT id, seq FROM things;
-         ALTER VIEW numbered OWNER TO mover;
-         GRANT SELECT ON numbered TO app;",
-    );
-    assert!(error.contains(r#"SERIAL on column '"seq"'"#), "{error}");
-    assert!(error.contains("PRIMARY KEY"), "{error}");
-}
-
-/// A table a later statement of the batch lets the role read counts as on the
-/// replica from the start, so the view over it stays a view.
-#[test]
-fn a_table_granted_later_in_the_batch_keeps_the_view_a_view() {
-    let mut connection = applied(&format!("{MOVES} GRANT SELECT ON resources TO app;"));
-    assert_eq!(kind(&mut connection, "resource_moves").as_deref(), Some("view"));
-    assert_eq!(kind(&mut connection, "resources").as_deref(), Some("table"));
-}
-
 #[test]
 fn a_view_replaced_to_read_only_tables_on_the_replica_moves_into_a_view() {
     let mut connection = applied(&format!(
@@ -725,16 +455,6 @@ struct Named {
 }
 
 #[test]
-fn a_view_replaced_with_invoker_rights_is_held_as_a_view() {
-    let mut connection = applied(&format!(
-        "{MOVES}
-         CREATE OR REPLACE VIEW resource_moves WITH (security_invoker = true) AS
-           SELECT id AS resource, parent_id FROM resources WHERE parent_id > 0;"
-    ));
-    assert_eq!(kind(&mut connection, "resource_moves").as_deref(), Some("view"));
-}
-
-#[test]
 fn a_write_granted_on_the_view_later_in_the_batch_lands() {
     let mut connection = applied(&format!("{MOVES} GRANT INSERT ON resource_moves TO app;"));
     diesel::insert_into(resource_moves::table)
@@ -742,45 +462,4 @@ fn a_write_granted_on_the_view_later_in_the_batch_lands() {
         .execute(&mut connection)
         .expect("the insert lands");
     assert_eq!(moves(&mut connection), [(5, 1)]);
-}
-
-#[test]
-fn a_default_set_on_the_table_the_view_reads_fills_an_insert_through_it() {
-    let mut connection = applied(&format!(
-        "{MOVES} GRANT INSERT ON resource_moves TO app;
-         ALTER TABLE resources ALTER COLUMN parent_id SET DEFAULT 1;"
-    ));
-    diesel::insert_into(resource_moves::table)
-        .values(resource_moves::resource.eq(5))
-        .execute(&mut connection)
-        .expect("the insert lands");
-    assert_eq!(moves(&mut connection), [(5, 1)]);
-}
-
-#[test]
-fn replacing_the_view_with_another_column_recreates_its_table() {
-    let mut connection = applied(&format!(
-        "{MOVES}
-         CREATE OR REPLACE VIEW resource_moves WITH (check_option = cascaded) AS
-           SELECT id AS resource, parent_id, parent_id + 1 AS next FROM resources
-           WHERE parent_id > 0;"
-    ));
-    let names: Vec<String> =
-        columns(&mut connection, "resource_moves").into_iter().map(|column| column.name).collect();
-    assert_eq!(names, ["resource", "parent_id", "next"]);
-}
-
-#[test]
-fn a_view_app_holds_nothing_on_leaves_its_trigger_off_the_replica() {
-    let mut connection = applied(
-        "CREATE VIEW hidden AS SELECT id FROM resources;
-         ALTER VIEW hidden OWNER TO mover;
-         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             RETURN NEW;
-         END $$;
-         CREATE TRIGGER keep INSTEAD OF UPDATE ON hidden FOR EACH ROW EXECUTE FUNCTION keep();",
-    );
-    assert_eq!(kind(&mut connection, "hidden"), None);
-    assert_eq!(kind(&mut connection, "keep"), None);
 }

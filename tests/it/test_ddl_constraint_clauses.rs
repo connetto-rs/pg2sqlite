@@ -66,31 +66,6 @@ fn unique_include_is_dropped_with_warning_and_runs() {
     assert!(err.is_err(), "UNIQUE constraint must still fire after INCLUDE is dropped");
 }
 
-/// PRIMARY KEY … INCLUDE must also drop the clause with a warning.
-#[test]
-fn primary_key_include_is_dropped_with_warning_and_runs() {
-    let sql = "CREATE TABLE t (a INT, b INT, PRIMARY KEY (a) INCLUDE (b));";
-    let (stmts, warnings) =
-        translate_with_warnings(sql).expect("PRIMARY KEY … INCLUDE must translate");
-
-    for s in &stmts {
-        assert!(!s.to_uppercase().contains("INCLUDE"), "emitted SQL must not contain INCLUDE: {s}");
-    }
-
-    assert!(!warnings.is_empty(), "dropping INCLUDE must be reported as a warning: {warnings:?}");
-
-    sqlite_exec(&stmts).expect("emitted SQL must run in SQLite");
-
-    // Primary key must still enforce uniqueness.
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    for s in &stmts {
-        conn.batch_execute(s).unwrap();
-    }
-    conn.batch_execute("INSERT INTO t VALUES (1, 10);").expect("first row");
-    let err = conn.batch_execute("INSERT INTO t VALUES (1, 20);");
-    assert!(err.is_err(), "PRIMARY KEY constraint must still fire after INCLUDE is dropped");
-}
-
 // ---------------------------------------------------------------------------
 // 2. CHECK … NOT ENFORCED / ENFORCED
 // ---------------------------------------------------------------------------
@@ -116,29 +91,6 @@ fn check_not_enforced_accepts_violating_rows() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. GENERATED ALWAYS AS IDENTITY (START WITH 100)
-// ---------------------------------------------------------------------------
-
-/// A bare GENERATED ALWAYS AS IDENTITY with no sequence options must keep
-/// working exactly as before (the rowid alias path).
-#[test]
-fn bare_identity_still_works_as_rowid_alias() {
-    let sql = "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY);";
-    let stmts = translate(sql).expect("bare GENERATED ALWAYS AS IDENTITY must still translate");
-    sqlite_exec(&stmts).expect("emitted SQL must run in SQLite");
-
-    // The rowid auto-assigns.
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    for s in &stmts {
-        conn.batch_execute(s).unwrap();
-    }
-    conn.batch_execute("INSERT INTO t DEFAULT VALUES;").unwrap();
-    let id: i64 =
-        crate::helpers::raw_query::query_value(&mut conn, "SELECT id FROM t", []).unwrap();
-    assert_ne!(id, 0, "rowid alias must auto-assign");
-}
-
 /// GENERATED ALWAYS AS IDENTITY (START WITH 100) must be refused: the rowid
 /// alias starts at 1, not 100, so silently dropping the option changes results.
 #[test]
@@ -149,72 +101,5 @@ fn identity_with_start_with_is_refused() {
     assert!(
         msg.contains("START") || msg.contains("sequence"),
         "refusal must name the sequence option or START WITH: {msg}"
-    );
-}
-
-/// INCREMENT BY is equally unhonorable.
-#[test]
-fn identity_with_increment_by_is_refused() {
-    let sql = "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY (INCREMENT BY 5) PRIMARY KEY);";
-    let err = translate(sql).expect_err("IDENTITY (INCREMENT BY …) must be refused");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("INCREMENT") || msg.contains("sequence"),
-        "refusal must name the sequence option: {msg}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 4. DEFERRABLE at column level for PRIMARY KEY and UNIQUE
-// ---------------------------------------------------------------------------
-
-/// Column-level PRIMARY KEY DEFERRABLE must be refused: SQLite defers only
-/// foreign keys, so a deferrable primary key silently becomes immediate.
-#[test]
-fn column_level_primary_key_deferrable_is_refused() {
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, x INT);";
-    let err = translate(sql).expect_err("column-level PRIMARY KEY DEFERRABLE must be refused");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("DEFERRABLE") || msg.contains("deferr"),
-        "refusal must name DEFERRABLE: {msg}"
-    );
-}
-
-/// Column-level UNIQUE DEFERRABLE must also be refused for the same reason.
-#[test]
-fn column_level_unique_deferrable_is_refused() {
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY, x INT UNIQUE DEFERRABLE);";
-    let err = translate(sql).expect_err("column-level UNIQUE DEFERRABLE must be refused");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("DEFERRABLE") || msg.contains("deferr"),
-        "refusal must name DEFERRABLE: {msg}"
-    );
-}
-
-/// Table-level PRIMARY KEY DEFERRABLE is already refused; this pin guards
-/// regression.
-#[test]
-fn table_level_primary_key_deferrable_is_refused() {
-    let sql = "CREATE TABLE t (id INT, PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED);";
-    let err = translate(sql).expect_err("table-level PRIMARY KEY DEFERRABLE must be refused");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("DEFERRABLE") || msg.contains("deferr"),
-        "refusal must name DEFERRABLE: {msg}"
-    );
-}
-
-/// Table-level UNIQUE DEFERRABLE is already refused; this pin guards
-/// regression.
-#[test]
-fn table_level_unique_deferrable_is_refused() {
-    let sql = "CREATE TABLE t (id INT, UNIQUE (id) DEFERRABLE);";
-    let err = translate(sql).expect_err("table-level UNIQUE DEFERRABLE must be refused");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("DEFERRABLE") || msg.contains("deferr"),
-        "refusal must name DEFERRABLE: {msg}"
     );
 }

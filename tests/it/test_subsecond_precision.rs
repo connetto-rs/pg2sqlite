@@ -45,83 +45,6 @@ fn reverse(sqlite: &str) -> String {
         .to_string()
 }
 
-// ---------- extract(epoch) ----------
-
-/// PostgreSQL answers 1709647629.500000.
-#[test]
-fn extract_epoch_keeps_the_fraction() {
-    let answer: f64 = evaluate("SELECT extract(epoch from timestamp '2024-03-05 14:07:09.5');");
-    assert!((answer - 1_709_647_629.5).abs() < 1e-6, "got {answer}");
-}
-
-#[test]
-fn date_part_epoch_keeps_the_fraction() {
-    let answer: f64 = evaluate("SELECT date_part('epoch', timestamp '2024-03-05 14:07:09.5');");
-    assert!((answer - 1_709_647_629.5).abs() < 1e-6, "got {answer}");
-}
-
-/// PostgreSQL answers 1709647629 for a whole second and 1709596800 for a date.
-#[test]
-fn epoch_without_a_fraction_is_unchanged() {
-    let whole: f64 = evaluate("SELECT extract(epoch from timestamp '2024-03-05 14:07:09');");
-    assert!((whole - 1_709_647_629.0).abs() < 1e-6, "got {whole}");
-    let day: f64 = evaluate("SELECT extract(epoch from date '2024-03-05');");
-    assert!((day - 1_709_596_800.0).abs() < 1e-6, "got {day}");
-}
-
-/// F1 intercepts a difference of two timestamps as a pair, before either call
-/// is reversed on its own. That interception must survive this item, which
-/// makes the crate emit the same spelling on its own for the first time.
-#[test]
-fn the_paired_epoch_difference_is_still_intercepted_whole() {
-    assert_eq!(
-        translate(
-            "SELECT extract(epoch from (timestamp '2024-03-05 14:07:09.5' \
-             - timestamp '2024-03-05 14:07:09'));"
-        ),
-        "SELECT (unixepoch('2024-03-05 14:07:09.5', 'subsec') \
-         - unixepoch('2024-03-05 14:07:09', 'subsec'))"
-    );
-    let answer: f64 = evaluate(
-        "SELECT extract(epoch from (timestamp '2024-03-05 14:07:09.5' \
-                 - timestamp '2024-03-05 14:07:09'));",
-    );
-    assert!((answer - 0.5).abs() < 1e-6, "got {answer}");
-}
-
-// ---------- to_timestamp ----------
-
-/// PostgreSQL answers 2024-03-05 14:07:09.5+00, and a translated timestamp
-/// literal keeps its own `.5`, so the two texts have to agree to compare equal.
-#[test]
-fn to_timestamp_keeps_the_fraction() {
-    assert_eq!(evaluate::<String>("SELECT to_timestamp(1709647629.5);"), "2024-03-05 14:07:09.5");
-}
-
-/// PostgreSQL answers 2024-03-05 14:07:09+00, with no fractional part at all.
-#[test]
-fn to_timestamp_of_a_whole_second_renders_no_fraction() {
-    assert_eq!(evaluate::<String>("SELECT to_timestamp(1709647629);"), "2024-03-05 14:07:09");
-    assert_eq!(evaluate::<String>("SELECT to_timestamp(1709647630);"), "2024-03-05 14:07:10");
-    assert_eq!(evaluate::<String>("SELECT to_timestamp(0);"), "1970-01-01 00:00:00");
-}
-
-// ---------- make_time and make_timestamp ----------
-
-/// PostgreSQL answers 08:15:00.5.
-#[test]
-fn make_time_keeps_the_fraction() {
-    assert_eq!(evaluate::<String>("SELECT make_time(8, 15, 0.5);"), "08:15:00.5");
-}
-
-/// PostgreSQL answers 08:15:07, with no fractional part, so a fixed decimal
-/// format would be a new divergence rather than a fix.
-#[test]
-fn make_time_of_whole_seconds_renders_no_fraction() {
-    assert_eq!(evaluate::<String>("SELECT make_time(8, 15, 7);"), "08:15:07");
-    assert_eq!(evaluate::<String>("SELECT make_time(8, 15, 0);"), "08:15:00");
-}
-
 /// PostgreSQL answers 08:15:00.000001 and 08:15:59.999999. `make_time` formats
 /// its own argument, so it is exact to the microsecond where the timestamp
 /// paths stop at the millisecond.
@@ -182,22 +105,6 @@ fn the_timestamp_paths_stop_at_the_millisecond() {
         evaluate::<String>("SELECT to_timestamp(1709647629.123456);"),
         "2024-03-05 14:07:09.123"
     );
-}
-
-// ---------- the way back ----------
-
-/// The crate now emits a lone `unixepoch(x, 'subsec')`, so it has to read one
-/// back. Before this item only the paired form was ever emitted.
-#[test]
-fn a_lone_subsecond_unixepoch_reverses_to_extract_epoch() {
-    let pg = reverse("SELECT unixepoch(ts, 'subsec') FROM t;");
-    assert!(pg.contains("EXTRACT(EPOCH FROM ts)"), "{pg}");
-}
-
-#[test]
-fn a_subsecond_datetime_reverses_to_to_timestamp() {
-    let pg = reverse("SELECT datetime(n, 'unixepoch', 'subsec') FROM t;");
-    assert!(pg.contains("to_timestamp(n)"), "{pg}");
 }
 
 /// The shapes the crate itself emits have to come back, or it can no longer

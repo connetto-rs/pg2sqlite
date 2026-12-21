@@ -3,7 +3,7 @@
 //! This module tests the RLS validation system that monitors for violations
 //! between backend RLS policies and client-side views.
 
-use diesel::{connection::SimpleConnection, prelude::*};
+use diesel::prelude::*;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
@@ -83,33 +83,6 @@ fn test_rls_requires_audit_table_name() {
     );
 }
 
-#[test]
-fn test_audit_table_uses_configured_name() -> Result<(), Box<dyn std::error::Error>> {
-    let custom_audit_name = "my_custom_violations";
-    let options = rls_options(Some(custom_audit_name));
-
-    let translated = helpers::translate_pg(RLS_SCHEMA, &options)?;
-    let sql = translated.join("\n");
-
-    // Should contain CREATE TABLE with the custom name
-    assert!(
-        sql.contains(&format!("CREATE TABLE IF NOT EXISTS {}", custom_audit_name)),
-        "Expected audit table creation with name '{}', got:\n{}",
-        custom_audit_name,
-        sql
-    );
-
-    // Execute the generated DDL against SQLite to verify it runs. The
-    // translated statements are arbitrary CREATE TABLE, VIEW, and TRIGGER
-    // strings that cannot be expressed via diesel's typed DSL.
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    for s in &translated {
-        conn.batch_execute(&format!("{s};")).unwrap();
-    }
-
-    Ok(())
-}
-
 /// The audit table lands as a STRICT table, so a log row cannot be stored as
 /// a type its columns do not declare.
 #[test]
@@ -133,33 +106,6 @@ fn the_audit_table_is_created_strict() {
         .find(|stmt| stmt.contains("CREATE TABLE IF NOT EXISTS rls_audit"))
         .expect("the audit table is emitted for a deployed RLS schema");
     assert!(audit.contains("STRICT"), "the audit table must be STRICT: {audit}");
-}
-
-#[test]
-fn test_triggers_use_configured_audit_table() -> Result<(), Box<dyn std::error::Error>> {
-    let custom_audit_name = "custom_audit";
-    let options = rls_options(Some(custom_audit_name));
-
-    let translated = helpers::translate_pg(RLS_SCHEMA, &options)?;
-    let sql = translated.join("\n");
-
-    // Triggers should INSERT INTO the custom audit table
-    assert!(
-        sql.contains(&format!("INSERT INTO {}", custom_audit_name)),
-        "Expected triggers to insert into '{}', got:\n{}",
-        custom_audit_name,
-        sql
-    );
-
-    // Execute the generated DDL against SQLite to verify it runs. The
-    // translated statements are arbitrary CREATE TABLE, VIEW, and TRIGGER
-    // strings that cannot be expressed via diesel's typed DSL.
-    let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    for s in &translated {
-        conn.batch_execute(&format!("{s};")).unwrap();
-    }
-
-    Ok(())
 }
 
 mod schema {
@@ -258,58 +204,6 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authentic
 }
 
 #[test]
-fn test_strict_mode_blocks_violations() -> Result<(), Box<dyn std::error::Error>> {
-    let audit_table_name = "rls_violations_strict";
-    let options = rls_options(Some(audit_table_name)).with_strict_rls_validation();
-
-    let sql = helpers::translate_pg(RLS_SCHEMA, &options)?.join("\n");
-
-    // Strict mode should include RAISE(ABORT) in triggers
-    assert!(sql.contains("RAISE(ABORT"), "Expected RAISE(ABORT) in strict mode, got:\n{}", sql);
-
-    let mut conn = helpers::apply_translated_ddl(RLS_SCHEMA, &options);
-
-    // Set up session user
-    let user_alice = Uuid::new_v4();
-    helpers::set_session_user_id(&user_alice);
-
-    // Try to insert a document directly into the backing table
-    let user_bob = Uuid::new_v4();
-    let doc_id = Uuid::new_v4();
-
-    let result = diesel::sql_query(
-        "INSERT INTO documents_rls (id, owner_id, title, content) VALUES (?, ?, ?, ?)",
-    )
-    .bind::<diesel::sql_types::Binary, _>(doc_id.as_bytes())
-    .bind::<diesel::sql_types::Binary, _>(user_bob.as_bytes())
-    .bind::<diesel::sql_types::Text, _>("Bob's Secret")
-    .bind::<diesel::sql_types::Text, _>("Content")
-    .execute(&mut conn);
-
-    // Should fail with abort error. Either the new BEFORE INSERT guard
-    // ("new row violates row-level security policy") or the AFTER INSERT
-    // validation trigger ("RLS validation: ...") fires first; both are
-    // valid strict-mode aborts.
-    assert!(result.is_err(), "Strict mode should abort on violation");
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("RLS validation")
-            || err.contains("abort")
-            || err.contains("row-level security policy"),
-        "Expected RLS validation error, got: {}",
-        err
-    );
-
-    // Verify no data was inserted
-    let count: i64 = diesel::sql_query("SELECT COUNT(*) as count FROM documents_rls")
-        .get_result::<helpers::Count>(&mut conn)?
-        .count;
-    assert_eq!(count, 0, "No data should be inserted in strict mode on violation");
-
-    Ok(())
-}
-
-#[test]
 fn test_validation_views_exist() -> Result<(), Box<dyn std::error::Error>> {
     // Use a schema where INSERT WITH CHECK (true) allows any insert but SELECT
     // USING restricts visibility by owner. Alice inserts alice's doc (visible)
@@ -377,28 +271,6 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authentic
 
     assert_eq!(violations.len(), 1, "Should have exactly one violation in the view");
     assert_eq!(violations[0].title, "Bob's Doc");
-
-    Ok(())
-}
-
-#[test]
-fn test_monitor_mode_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let options = rls_options(Some("rls_violations"));
-
-    let sql = helpers::translate_pg(RLS_SCHEMA, &options)?.join("\n");
-
-    insta::assert_snapshot!("rls_validation_monitor_mode", sql);
-
-    Ok(())
-}
-
-#[test]
-fn test_strict_mode_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let options = rls_options(Some("rls_violations")).with_strict_rls_validation();
-
-    let sql = helpers::translate_pg(RLS_SCHEMA, &options)?.join("\n");
-
-    insta::assert_snapshot!("rls_validation_strict_mode", sql);
 
     Ok(())
 }

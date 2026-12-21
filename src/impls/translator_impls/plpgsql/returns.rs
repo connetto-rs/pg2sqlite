@@ -80,34 +80,44 @@ fn may_return_in(conditional: &If) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use sqlparser_plpgsql::embedded::embedded_sql;
+    use crate::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-    use super::*;
-
-    fn statements(body: &str) -> Vec<Node> {
-        embedded_sql(body).expect("the body parses").statements
+    fn translate_body(body: &str) -> Vec<String> {
+        Pg2Sqlite::default()
+            .sql(&format!(
+                "CREATE TABLE events (id INTEGER PRIMARY KEY, a BOOLEAN, b BOOLEAN);
+                 CREATE FUNCTION on_event() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+                 DECLARE a BOOLEAN := NEW.a; b BOOLEAN := NEW.b;
+                 {body} $$;
+                 CREATE TRIGGER events_insert AFTER INSERT ON events
+                     FOR EACH ROW EXECUTE FUNCTION on_event();"
+            ))
+            .expect("schema parses")
+            .translate(&Pg2SqliteOptions::default())
+            .expect("trigger translates")
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
-    /// The statements after an `IF` that returns run only on the branches
-    /// that do not, and a `RETURN` ends its list.
     #[test]
-    fn what_follows_a_return_moves_into_the_branches_that_do_not_return() {
-        let moved = without_early_returns(statements(
+    fn early_return_excludes_following_statements_only_from_returning_branches() {
+        let translated = translate_body(
             "BEGIN
-                 IF a THEN RETURN; ELSIF b THEN PERFORM 1; END IF;
+                 IF a THEN RETURN NEW; ELSIF b THEN PERFORM 1; END IF;
                  PERFORM 2;
-                 RETURN;
+                 RETURN NEW;
                  PERFORM 3;
              END",
-        ));
-        let expected = statements(
+        );
+        let expected = translate_body(
             "BEGIN
-                 IF a THEN RETURN;
-                 ELSIF b THEN PERFORM 1; PERFORM 2; RETURN;
-                 ELSE PERFORM 2; RETURN;
+                 IF a THEN RETURN NEW;
+                 ELSIF b THEN PERFORM 1; PERFORM 2; RETURN NEW;
+                 ELSE PERFORM 2; RETURN NEW;
                  END IF;
              END",
         );
-        assert_eq!(moved, expected);
+        assert_eq!(translated, expected);
     }
 }

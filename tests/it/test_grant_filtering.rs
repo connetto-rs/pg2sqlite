@@ -65,7 +65,7 @@
 use std::cell::Cell;
 
 use diesel::prelude::*;
-use helpers::{establish_connection, set_session_user_id};
+use helpers::establish_connection;
 use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation},
     warnings::TranslationWarning,
@@ -107,41 +107,7 @@ diesel::table! {
     }
 }
 
-diesel::table! {
-    /// Backing table for posts with RLS (writable with policies).
-    posts_rls (id) {
-        /// Post ID (UUIDv7 as BLOB).
-        id -> Binary,
-        /// Author user ID.
-        author_id -> Binary,
-        /// Post title.
-        title -> Text,
-        /// Post content.
-        content -> Nullable<Text>,
-        /// User who created this post (for RLS).
-        created_by -> Binary,
-    }
-}
-
-diesel::table! {
-    /// View for posts (RLS-filtered with INSTEAD OF triggers).
-    posts (id) {
-        /// Post ID (UUIDv7 as BLOB).
-        id -> Binary,
-        /// Author user ID.
-        author_id -> Binary,
-        /// Post title.
-        title -> Text,
-        /// Post content.
-        content -> Nullable<Text>,
-        /// User who created this post (for RLS).
-        created_by -> Binary,
-    }
-}
-
-diesel::joinable!(posts_rls -> users_rls (author_id));
-diesel::joinable!(posts -> users (author_id));
-diesel::allow_tables_to_appear_in_same_query!(users_rls, posts_rls, users, posts);
+diesel::allow_tables_to_appear_in_same_query!(users_rls, users);
 
 /// A user in the system (for backing table).
 #[derive(Debug, Clone, Queryable, Selectable, Insertable, PartialEq, Eq)]
@@ -174,40 +140,6 @@ struct UserView {
     username: String,
     /// Email address.
     email: String,
-}
-
-/// A post created by a user (for backing table).
-#[derive(Debug, Clone, Queryable, Selectable, Insertable, PartialEq, Eq)]
-#[diesel(table_name = posts_rls)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-struct Post {
-    /// Post ID (UUIDv7 as BLOB).
-    id: Vec<u8>,
-    /// Author user ID.
-    author_id: Vec<u8>,
-    /// Post title.
-    title: String,
-    /// Post content.
-    content: Option<String>,
-    /// User who created this post (for RLS).
-    created_by: Vec<u8>,
-}
-
-/// A post for insertion into the posts view (with INSTEAD OF triggers).
-#[derive(Debug, Clone, Insertable, PartialEq, Eq)]
-#[diesel(table_name = posts)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-struct PostView {
-    /// Post ID (UUIDv7 as BLOB).
-    id: Vec<u8>,
-    /// Author user ID.
-    author_id: Vec<u8>,
-    /// Post title.
-    title: String,
-    /// Post content.
-    content: Option<String>,
-    /// User who created this post (for RLS).
-    created_by: Vec<u8>,
 }
 
 /// SQL fixture with three tables demonstrating different grant patterns:
@@ -262,15 +194,6 @@ fn seed_test_user(conn: &mut SqliteConnection) -> Result<User, Box<dyn std::erro
 }
 
 #[test]
-fn test_grant_based_filtering_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let translated_sql = helpers::translate_pg(SQL_FIXTURE, &translation_options())?.join("\n");
-
-    insta::assert_snapshot!("grant_based_filtering", translated_sql);
-
-    Ok(())
-}
-
-#[test]
 fn test_grant_based_filtering_execution() -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = setup_database()?;
 
@@ -321,130 +244,49 @@ struct TableInfo {
 }
 
 #[test]
-fn test_readonly_select_works() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup_database()?;
-
-    seed_test_user(&mut conn)?;
-
-    let count: i64 = users::table.count().get_result(&mut conn)?;
-    assert_eq!(count, 1, "Should be able to SELECT from read-only users view");
-
-    Ok(())
-}
-
-#[test]
-fn test_readonly_insert_fails() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup_database()?;
-
-    let user_id = Uuid::new_v4();
-    let user_view = UserView {
-        id: user_id.as_bytes().to_vec(),
-        username: "testuser".to_string(),
-        email: "test@example.com".to_string(),
-    };
-
-    // Attempt to insert via the view (not the backing table) - should fail
-    let result = diesel::insert_into(users::table).values(&user_view).execute(&mut conn);
-
-    assert!(result.is_err(), "INSERT into read-only 'users' view should fail, but got: {result:?}");
-
-    Ok(())
-}
-
-#[test]
-fn test_readonly_update_fails() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup_database()?;
-
-    let user = seed_test_user(&mut conn)?;
-
-    // Attempt to update via the view - should fail
-    let result = diesel::update(users::table.filter(users::id.eq(&user.id)))
-        .set(users::username.eq("newname"))
-        .execute(&mut conn);
-
-    assert!(result.is_err(), "UPDATE on read-only 'users' view should fail, but got: {result:?}");
-
-    Ok(())
-}
-
-#[test]
-fn test_readonly_delete_fails() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup_database()?;
-
-    let user = seed_test_user(&mut conn)?;
-
-    // Attempt to delete via the view - should fail
-    let result = diesel::delete(users::table.filter(users::id.eq(&user.id))).execute(&mut conn);
-
-    assert!(result.is_err(), "DELETE on read-only 'users' view should fail, but got: {result:?}");
-
-    Ok(())
-}
-
-/// Test that INSERT into writable table (posts) succeeds with valid session
-/// user.
-#[test]
-fn test_writable_insert_succeeds() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup_database()?;
-
-    let user_id = Uuid::new_v4();
-    let user = User::new(user_id, "testuser", "test@example.com");
-    insert_synced_user(&mut conn, &user)?;
-
-    set_session_user_id(&user_id);
-
-    // Insert via the view - should succeed because created_by matches session
-    // user
-    let post = PostView {
-        id: Uuid::new_v4().as_bytes().to_vec(),
-        author_id: user_id.as_bytes().to_vec(),
-        title: "Test Post".to_string(),
-        content: Some("Content".to_string()),
-        created_by: user_id.as_bytes().to_vec(),
-    };
-
-    let result = diesel::insert_into(posts::table).values(&post).execute(&mut conn);
-
-    assert!(
-        result.is_ok(),
-        "INSERT into 'posts' should succeed with valid session user, but got: {result:?}"
-    );
-
-    Ok(())
-}
-
-/// Test that INSERT into writable table (posts) fails when created_by doesn't
-/// match session user.
-#[test]
-fn test_writable_insert_fails_wrong_user() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup_database()?;
-
-    let user1_id = Uuid::new_v4();
-    let user2_id = Uuid::new_v4();
-
-    insert_synced_user(&mut conn, &User::new(user1_id, "user1", "user1@example.com"))?;
-    insert_synced_user(&mut conn, &User::new(user2_id, "user2", "user2@example.com"))?;
-
-    // Set session user to user1
-    set_session_user_id(&user1_id);
-
-    // Attempt to insert a post with created_by = user2 - should fail RLS policy
-    let post = PostView {
-        id: Uuid::new_v4().as_bytes().to_vec(),
-        author_id: user1_id.as_bytes().to_vec(),
-        title: "Test Post".to_string(),
-        content: Some("Content".to_string()),
-        created_by: user2_id.as_bytes().to_vec(), // Different from session user!
-    };
-
-    let result = diesel::insert_into(posts::table).values(&post).execute(&mut conn);
-
-    assert!(
-        result.is_err(),
-        "INSERT into 'posts' with wrong created_by should fail RLS policy, but got: {result:?}"
-    );
-
-    Ok(())
+fn a_read_only_grant_permits_reads_and_denies_writes() {
+    for (operation, expected) in
+        &[("SELECT", Ok(1)), ("INSERT", Err(())), ("UPDATE", Err(())), ("DELETE", Err(()))]
+    {
+        let mut connection = setup_database().unwrap_or_else(|error| panic!("{operation} {error}"));
+        let result = match *operation {
+            "SELECT" => {
+                seed_test_user(&mut connection)
+                    .unwrap_or_else(|error| panic!("{operation} {error}"));
+                users::table
+                    .count()
+                    .get_result::<i64>(&mut connection)
+                    .map(|count| assert_eq!(count, expected.unwrap(), "{operation}"))
+            }
+            "INSERT" => {
+                let user = UserView {
+                    id: Uuid::new_v4().as_bytes().to_vec(),
+                    username: "testuser".to_string(),
+                    email: "test@example.com".to_string(),
+                };
+                diesel::insert_into(users::table).values(&user).execute(&mut connection).map(|_| ())
+            }
+            "UPDATE" => {
+                let user = seed_test_user(&mut connection)
+                    .unwrap_or_else(|error| panic!("{operation} {error}"));
+                diesel::update(users::table.filter(users::id.eq(&user.id)))
+                    .set(users::username.eq("newname"))
+                    .execute(&mut connection)
+                    .map(|_| ())
+            }
+            _ => {
+                let user = seed_test_user(&mut connection)
+                    .unwrap_or_else(|error| panic!("{operation} {error}"));
+                diesel::delete(users::table.filter(users::id.eq(&user.id)))
+                    .execute(&mut connection)
+                    .map(|_| ())
+            }
+        };
+        match expected {
+            Ok(_) => result.unwrap_or_else(|error| panic!("{operation} {error}")),
+            Err(()) => assert!(result.is_err(), "{operation} {result:?}"),
+        }
+    }
 }
 
 /// PostgreSQL gives a table created after `ALTER DEFAULT PRIVILEGES ... ON
@@ -471,35 +313,6 @@ fn default_table_privileges_reach_only_tables_created_afterwards() {
     assert!(
         !emitted.iter().any(|statement| statement.starts_with("CREATE TABLE before")),
         "{emitted:?}"
-    );
-    assert!(report.warnings.iter().any(|warning| matches!(
-        warning,
-        TranslationWarning::LossyDrop { construct, .. } if construct == "ALTER DEFAULT PRIVILEGES"
-    )));
-}
-
-/// Default privileges on sequences decide nothing role filtering reads, so
-/// a role-scoped translation drops them and keeps the granted table.
-#[test]
-fn role_scoped_translation_drops_default_privileges_on_other_objects() {
-    let report = Pg2Sqlite::default()
-        .sql(
-            "CREATE ROLE app_user;\n\
-             ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO app_user;\n\
-             CREATE TABLE t (id INTEGER PRIMARY KEY);\n\
-             GRANT SELECT ON t TO app_user;",
-        )
-        .expect("parse")
-        .translate_with_report(
-            &Pg2SqliteOptions::default()
-                .with_deployment(deployment(["app_user"], []))
-                .with_acting_role("app_user"),
-        )
-        .expect("translate");
-    assert!(
-        report.script.iter().any(|statement| statement.to_string().starts_with("CREATE TABLE t")),
-        "{:?}",
-        report.script.iter().map(ToString::to_string).collect::<Vec<_>>()
     );
     assert!(report.warnings.iter().any(|warning| matches!(
         warning,

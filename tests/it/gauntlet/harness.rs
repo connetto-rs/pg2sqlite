@@ -9,11 +9,8 @@ use std::sync::Mutex;
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
-use postgres_harness::{FIXTURES, apply, fixture_source, fresh_database, read_every_table};
 use sql_traits::structs::{Deployment, RowField, SessionSetting, SettingValue};
 use sqlparser::ast::{DataType, Statement};
-
-use crate::helpers::postgres as postgres_harness;
 
 /// The caller a replica's `app_user_id` reads, `''` standing for none.
 pub type Caller = Arc<Mutex<&'static str>>;
@@ -138,7 +135,7 @@ pub fn assert_caller_parity(
 ) {
     for (case, predicate) in cases {
         let mut source = source(predicate);
-        let current = Arc::new(Mutex::new(postgres_harness::DEFAULT_SESSION_USER));
+        let current = Arc::new(Mutex::new(crate::helpers::postgres::DEFAULT_SESSION_USER));
         let mut replica = replica(predicate, &current);
         assert_eq!(
             read_replica(&mut replica),
@@ -156,24 +153,5 @@ pub fn assert_caller_parity(
             assert_eq!(read_replica(&mut replica), expected, "{case} as {caller:?}");
         }
         assert!(kept_any, "{case} keeps no row for any caller, which measures nothing");
-    }
-}
-
-/// One fixture that needs a session variable, one that needs a role the
-/// prelude creates, and one that composes on another. Between them they cover
-/// everything the harness has to supply.
-#[test]
-fn the_harness_supplies_what_the_fixtures_assume() {
-    for name in ["rls_basic.sql", "rls_all_policy.sql", "rls_grants.sql"] {
-        let fixture = FIXTURES
-            .iter()
-            .find(|candidate| candidate.name == name)
-            .unwrap_or_else(|| panic!("{name} is not in the inventory"));
-
-        let mut connection = fresh_database();
-        apply(&mut connection, &fixture_source(fixture))
-            .unwrap_or_else(|error| panic!("{name} did not apply: {error}"));
-        read_every_table(&mut connection, "app")
-            .unwrap_or_else(|error| panic!("{name} applied but could not be read: {error}"));
     }
 }

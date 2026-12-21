@@ -4,10 +4,8 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, ReverseTranslator};
 use sql_traits::structs::ParserDB;
 use sqlparser::{
     ast::{
-        AccessExpr, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator,
-        FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, LimitClause, ObjectName,
-        ObjectNamePart, Offset, OffsetRows, Query, SelectItem, SetExpr, Statement, Subscript,
-        TableObject,
+        Function, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
+        Query, SetExpr, Statement, TableObject,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -37,10 +35,6 @@ fn parse_insert(sql: &str) -> sqlparser::ast::Insert {
     } else {
         panic!("expected insert statement");
     }
-}
-
-fn parse_expr(sql: &str) -> Expr {
-    Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).unwrap().parse_expr().unwrap()
 }
 
 fn schema() -> ParserDB {
@@ -121,101 +115,4 @@ fn reverse_statement_covers_table_function_and_query_setexpr_variants() {
         .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
         .expect("delete tables list should reverse");
     assert!(matches!(out.statement, Statement::Delete(_)));
-}
-
-#[test]
-fn reverse_statement_covers_expression_and_limit_checker_variants() {
-    let schema = schema();
-    // The subject is the expression walker, so the placeholder name is
-    // declared. An undeclared one is refused, which
-    // `tests/it/test_reverse_unknown_functions.rs` pins.
-    let options = Pg2SqliteOptions::default().with_user_defined_functions(["custom_fn"]);
-
-    let trim_expr = Expr::Trim {
-        expr: Box::new(Expr::Identifier(Ident::new("name"))),
-        trim_where: None,
-        trim_what: None,
-        trim_characters: Some(vec![Expr::Value(sqlparser::ast::ValueWithSpan::from(
-            sqlparser::ast::Value::SingleQuotedString("x".to_string()),
-        ))]),
-    };
-    let substring_expr = Expr::Substring {
-        expr: Box::new(Expr::Identifier(Ident::new("name"))),
-        substring_from: Some(Box::new(Expr::Value(sqlparser::ast::ValueWithSpan::from(
-            sqlparser::ast::Value::Number("1".to_string(), false),
-        )))),
-        substring_for: Some(Box::new(Expr::Value(sqlparser::ast::ValueWithSpan::from(
-            sqlparser::ast::Value::Number("2".to_string(), false),
-        )))),
-        special: true,
-        shorthand: true,
-    };
-    let overlay_expr = Expr::Overlay {
-        expr: Box::new(Expr::Identifier(Ident::new("name"))),
-        overlay_what: Box::new(Expr::Value(sqlparser::ast::ValueWithSpan::from(
-            sqlparser::ast::Value::SingleQuotedString("x".to_string()),
-        ))),
-        overlay_from: Box::new(Expr::Value(sqlparser::ast::ValueWithSpan::from(
-            sqlparser::ast::Value::Number("1".to_string(), false),
-        ))),
-        overlay_for: Some(Box::new(Expr::Value(sqlparser::ast::ValueWithSpan::from(
-            sqlparser::ast::Value::Number("1".to_string(), false),
-        )))),
-    };
-    let compound_access = Expr::CompoundFieldAccess {
-        root: Box::new(Expr::Identifier(Ident::new("payload"))),
-        access_chain: vec![
-            AccessExpr::Subscript(Subscript::Index {
-                index: Expr::Value(sqlparser::ast::ValueWithSpan::from(
-                    sqlparser::ast::Value::Number("1".to_string(), false),
-                )),
-            }),
-            AccessExpr::Dot(Expr::Identifier(Ident::new("field"))),
-        ],
-    };
-
-    let function_expr = Expr::Function(Function {
-        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("custom_fn"))]),
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: vec![
-                FunctionArg::Named {
-                    name: Ident::new("named"),
-                    arg: FunctionArgExpr::Expr(Expr::Identifier(Ident::new("name"))),
-                    operator: FunctionArgOperator::RightArrow,
-                },
-                FunctionArg::ExprNamed {
-                    name: Expr::Identifier(Ident::new("expr_name")),
-                    arg: FunctionArgExpr::Expr(Expr::Identifier(Ident::new("payload"))),
-                    operator: FunctionArgOperator::Equals,
-                },
-            ],
-            clauses: vec![],
-        }),
-        filter: Some(Box::new(parse_expr("1 = 1"))),
-        null_treatment: None,
-        over: None,
-        within_group: vec![],
-        parameters: FunctionArguments::None,
-        uses_odbc_syntax: false,
-        keep: None,
-    });
-
-    for expr in [trim_expr, substring_expr, overlay_expr, compound_access, function_expr] {
-        let mut query = parse_query("SELECT 1 FROM users");
-        if let SetExpr::Select(select) = query.body.as_mut() {
-            select.projection = vec![SelectItem::UnnamedExpr(expr)];
-            select.group_by = GroupByExpr::Expressions(vec![parse_expr("1")], vec![]);
-        }
-        query.limit_clause = Some(LimitClause::LimitOffset {
-            limit: Some(parse_expr("10")),
-            offset: Some(Offset { value: parse_expr("1"), rows: OffsetRows::None }),
-            limit_by: vec![parse_expr("2")],
-        });
-        let stmt = Statement::Query(Box::new(query));
-        let out = stmt
-            .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
-            .expect("query with expression should reverse");
-        assert!(matches!(out.statement, Statement::Query(_)));
-    }
 }

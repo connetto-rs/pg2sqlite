@@ -44,33 +44,37 @@ fn applied() -> SqliteConnection {
 }
 
 #[test]
-fn a_row_the_guard_permits_is_inserted() {
-    let mut connection = applied();
-    crate::helpers::raw_query::execute(&mut connection, "INSERT INTO t VALUES (1, 5)", [])
-        .expect("a positive value is allowed");
-    let stored: i64 = crate::helpers::raw_query::query_value(
-        &mut connection,
-        "SELECT val FROM t WHERE id = 1",
-        [],
-    )
-    .expect("row");
-    assert_eq!(stored, 5);
-}
-
-#[test]
-fn a_row_the_guard_rejects_aborts() {
-    let mut connection = applied();
-    let error =
-        crate::helpers::raw_query::execute(&mut connection, "INSERT INTO t VALUES (2, -1)", [])
-            .expect_err("a negative value must abort");
-    assert!(
-        error.to_string().contains("val must not be negative"),
-        "the abort must carry the message, got: {error}"
-    );
-    let remaining: i64 =
-        crate::helpers::raw_query::query_value(&mut connection, "SELECT count(*) FROM t", [])
-            .expect("count");
-    assert_eq!(remaining, 0, "the rejected row must not be stored");
+fn a_guarded_raise_permits_matching_rows_and_aborts_rejected_rows() {
+    for (statement, expected) in &[
+        ("INSERT INTO t VALUES (1, 5)", Ok(5)),
+        ("INSERT INTO t VALUES (2, -1)", Err("val must not be negative")),
+    ] {
+        let mut connection = applied();
+        let result = crate::helpers::raw_query::execute(&mut connection, statement, []);
+        match expected {
+            Ok(value) => {
+                result.unwrap_or_else(|error| panic!("{statement} {error}"));
+                let stored: i64 = crate::helpers::raw_query::query_value(
+                    &mut connection,
+                    "SELECT val FROM t WHERE id = 1",
+                    [],
+                )
+                .unwrap_or_else(|error| panic!("{statement} {error}"));
+                assert_eq!(stored, *value, "{statement}");
+            }
+            Err(message) => {
+                let error = result.expect_err(statement);
+                assert!(error.to_string().contains(*message), "{statement} {error}");
+                let remaining: i64 = crate::helpers::raw_query::query_value(
+                    &mut connection,
+                    "SELECT count(*) FROM t",
+                    [],
+                )
+                .unwrap_or_else(|error| panic!("{statement} {error}"));
+                assert_eq!(remaining, 0, "{statement}");
+            }
+        }
+    }
 }
 
 /// PostgreSQL refuses a RAISE whose `%` placeholders and arguments differ in

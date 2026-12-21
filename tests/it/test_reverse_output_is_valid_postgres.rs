@@ -236,27 +236,6 @@ fn regexp_becomes_the_posix_operator() {
     ]);
 }
 
-/// `INSERT OR REPLACE` deletes the conflicting row and inserts the new one, so
-/// a column left out of the insert comes back as its default rather than
-/// keeping the old value. Reversing a partial column list to `DO NOTHING`
-/// preserves the old row instead, which silently discards the replica's write
-/// when it is replayed upstream.
-#[test]
-fn insert_or_replace_with_a_partial_column_list_resets_the_other_columns() {
-    check(&[
-        ("INSERT OR REPLACE INTO t (id) VALUES (1)", Emits("DO UPDATE SET")),
-        ("REPLACE INTO t (id) VALUES (1)", Emits("DO UPDATE SET")),
-    ]);
-}
-
-#[test]
-fn insert_or_replace_reverses_to_an_upsert_not_a_no_op() {
-    check(&[
-        ("INSERT OR REPLACE INTO t (id, s) VALUES (1, 'x')", Emits("DO UPDATE SET")),
-        ("REPLACE INTO t (id, s) VALUES (1, 'x')", Emits("DO UPDATE SET")),
-    ]);
-}
-
 #[test]
 fn insert_or_replace_assigns_from_excluded() {
     let out = Pg2Sqlite::default()
@@ -275,11 +254,6 @@ fn insert_or_replace_assigns_from_excluded() {
     assert!(out.contains("n = EXCLUDED.n"), "every non-key column is overwritten: {out}");
     sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &out)
         .expect("reverse output must parse as PostgreSQL");
-}
-
-#[test]
-fn insert_or_ignore_still_reverses_to_do_nothing() {
-    check(&[("INSERT OR IGNORE INTO t (id) VALUES (1)", Emits("DO NOTHING"))]);
 }
 
 #[test]

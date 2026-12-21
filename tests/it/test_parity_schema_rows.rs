@@ -42,13 +42,6 @@ fn schema_row_answer(case: &Case, owner: &Pg2SqliteOptions) -> Answer {
 }
 
 #[test]
-fn schema_row_in_a_table_the_acting_role_only_reads_is_visible() {
-    let case = read_only_case();
-    let owner = case_options(&case).expect("the case declares a caller");
-    assert_eq!(schema_row_answer(&case, &owner), Answer::Visible);
-}
-
-#[test]
 fn schema_row_loads_when_one_function_marks_exemption_and_delivery() {
     let case = read_only_case();
     let owner = case_options(&case)

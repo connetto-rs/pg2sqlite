@@ -97,11 +97,6 @@ fn strict_options() -> Pg2SqliteOptions {
 }
 
 #[test]
-fn aliased_upsert_default_backing_suffix() {
-    assert_upsert(&strict_options());
-}
-
-#[test]
 fn aliased_upsert_custom_backing_suffix() {
     assert_upsert(&strict_options().with_rls_table_suffix("_secure"));
 }

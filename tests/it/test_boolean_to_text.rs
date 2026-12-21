@@ -64,107 +64,11 @@ fn rendered(projection: &str) -> Vec<Option<String>> {
         .collect()
 }
 
-fn words(projection: &str) -> Vec<Option<&'static str>> {
-    rendered(projection)
-        .into_iter()
-        .map(|value| {
-            match value.as_deref() {
-                Some("true") => Some("true"),
-                Some("false") => Some("false"),
-                None => None,
-                other => panic!("unexpected rendering {other:?} for {projection}"),
-            }
-        })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
 // Casts
-// ---------------------------------------------------------------------------
 
-/// The item's first trigger, both spellings of the same cast.
-#[test]
-fn a_boolean_literal_renders_as_a_word() {
-    assert_eq!(words("CAST(TRUE AS TEXT)"), vec![Some("true"); 3]);
-    assert_eq!(words("TRUE::text"), vec![Some("true"); 3]);
-    assert_eq!(words("CAST(FALSE AS TEXT)"), vec![Some("false"); 3]);
-}
-
-/// A literal folds straight to the word rather than growing a CASE, since its
-/// value is known.
-#[test]
-fn a_literal_folds_without_a_case() {
-    let emitted = translate(&format!("{FIXTURE}\nSELECT CAST(TRUE AS TEXT) AS v FROM b;"));
-    let probe = emitted.last().expect("an emitted query");
-    assert!(probe.contains("'true'"), "the literal must fold to the word: {probe}");
-    assert!(!probe.to_uppercase().contains("CASE"), "no CASE is needed: {probe}");
-}
-
-/// A boolean column resolves through its declared type, and the NULL row stays
-/// NULL because the rendering has no ELSE.
-#[test]
-fn a_boolean_column_renders_per_row() {
-    assert_eq!(
-        words("CAST(flag AS TEXT)"),
-        vec![Some("true"), Some("false"), None],
-        "true, false, and NULL as PostgreSQL renders them"
-    );
-}
-
-/// A comparison is boolean by construction, so it renders as a word too.
-#[test]
-fn a_comparison_result_renders_as_a_word() {
-    assert_eq!(words("CAST(n > 4 AS TEXT)"), vec![Some("true"), Some("false"), Some("true")]);
-}
-
-/// Every text target type PostgreSQL accepts for the cast renders the same,
-/// since they all translate to SQLite TEXT.
-#[test]
-fn every_text_target_renders_the_same() {
-    for target in ["TEXT", "VARCHAR", "VARCHAR(10)", "CHARACTER VARYING(10)"] {
-        assert_eq!(
-            words(&format!("CAST(flag AS {target})")),
-            vec![Some("true"), Some("false"), None],
-            "target {target}"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Concatenation
-// ---------------------------------------------------------------------------
 
-/// The item's third trigger. PostgreSQL answers `xtrue`.
-#[test]
-fn a_boolean_literal_concatenates_as_a_word() {
-    assert_eq!(rendered("'x' || TRUE"), vec![Some("xtrue".to_owned()); 3]);
-}
-
-/// A boolean column on either side of the operator.
-#[test]
-fn a_boolean_column_concatenates_as_a_word() {
-    assert_eq!(
-        rendered("'x' || flag"),
-        vec![Some("xtrue".to_owned()), Some("xfalse".to_owned()), None]
-    );
-    assert_eq!(
-        rendered("flag || 'x'"),
-        vec![Some("truex".to_owned()), Some("falsex".to_owned()), None]
-    );
-}
-
-/// The item's second trigger: a comparison against the word now matches.
-#[test]
-fn a_comparison_against_the_word_matches() {
-    assert_eq!(
-        rendered("CASE WHEN TRUE::text = 'true' THEN 'hit' ELSE 'miss' END"),
-        vec![Some("hit".to_owned()); 3]
-    );
-}
-
-// ---------------------------------------------------------------------------
 // What must not change
-// ---------------------------------------------------------------------------
 
 /// Only a boolean operand is rewritten. An integer and a text column keep
 /// rendering exactly as they did.

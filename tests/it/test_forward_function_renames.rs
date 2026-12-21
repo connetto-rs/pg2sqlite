@@ -13,48 +13,6 @@ fn default_opts() -> Pg2SqliteOptions {
 }
 
 #[test]
-fn btrim_renames_to_trim() {
-    let sql = "SELECT btrim('  hello  ')";
-    let result = translate_sql(sql, &default_opts()).unwrap();
-    let lower = result.to_lowercase();
-    assert!(
-        lower.contains("trim(") && !lower.contains("btrim"),
-        "btrim should rename to trim: {result}"
-    );
-    sqlite_accepts(&result);
-}
-
-#[test]
-fn jsonb_array_length_renames_to_json_array_length() {
-    let sql = "SELECT jsonb_array_length('[1,2,3]')";
-    let result = translate_sql(sql, &default_opts()).unwrap();
-    let lower = result.to_lowercase();
-    assert!(
-        lower.contains("json_array_length("),
-        "jsonb_array_length should rename to json_array_length: {result}"
-    );
-    sqlite_accepts(&result);
-}
-
-#[test]
-fn json_typeof_renames_to_json_type() {
-    let sql = "SELECT json_typeof('\"hello\"')";
-    let result = translate_sql(sql, &default_opts()).unwrap();
-    let lower = result.to_lowercase();
-    assert!(lower.contains("json_type("), "json_typeof should rename to json_type: {result}");
-    sqlite_accepts(&result);
-}
-
-#[test]
-fn jsonb_typeof_renames_to_json_type() {
-    let sql = "SELECT jsonb_typeof('\"hello\"')";
-    let result = translate_sql(sql, &default_opts()).unwrap();
-    let lower = result.to_lowercase();
-    assert!(lower.contains("json_type("), "jsonb_typeof should rename to json_type: {result}");
-    sqlite_accepts(&result);
-}
-
-#[test]
 fn quote_nullable_renames_to_quote() {
     let sql = "SELECT quote_nullable('hello')";
     let result = translate_sql(sql, &default_opts()).unwrap();
@@ -140,46 +98,25 @@ fn pg_parses(sql: &str) {
         .unwrap_or_else(|e| panic!("reverse output must parse as PostgreSQL: {e}\n{sql}"));
 }
 
-/// PostgreSQL's `ascii('')` answers 0, measured on 18. The plain rename to
-/// `unicode` answers NULL for the same input, measured on SQLite 3.51, so the
-/// empty string needs its own treatment.
 #[test]
-fn ascii_of_the_empty_string_is_zero() {
-    let stmts = helpers::translate_pg("SELECT ascii('')", &default_opts())
-        .expect("translation must succeed");
-    let result =
-        stmts.into_iter().find(|s| !s.starts_with("PRAGMA")).expect("expected a SELECT statement");
-    // The SQL under test is translator output, a runtime string, so the raw
-    // query interface is the correct one.
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    let value: Option<i64> =
-        crate::helpers::raw_query::query_value(&mut conn, &result, []).unwrap();
-    assert_eq!(
-        value,
-        Some(0),
-        "PostgreSQL answers 0 for ascii(''), the translation must too: {result}"
-    );
-}
-
-/// The inputs the rename already gets right, pinned so the empty-string fix
-/// cannot trade them away: NULL propagates and a non-empty string answers its
-/// first code point, `ascii('ab')` being 97 on both engines.
-#[test]
-fn ascii_keeps_null_and_first_character_semantics() {
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    for (pg_sql, expected) in [
+fn ascii_preserves_empty_null_and_first_character_values() {
+    for (input, expected) in &[
+        ("SELECT ascii('')", Some(0)),
         ("SELECT ascii(NULL)", None),
         ("SELECT ascii('a')", Some(97)),
         ("SELECT ascii('ab')", Some(97)),
     ] {
-        let stmts =
-            helpers::translate_pg(pg_sql, &default_opts()).expect("translation must succeed");
-        let result = stmts
+        let statements = helpers::translate_pg(input, &default_opts())
+            .unwrap_or_else(|error| panic!("{input} {error}"));
+        let output = statements
             .into_iter()
-            .find(|s| !s.starts_with("PRAGMA"))
-            .expect("expected a SELECT statement");
+            .find(|statement| !statement.starts_with("PRAGMA"))
+            .unwrap_or_else(|| panic!("{input} missing SELECT"));
+        let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:")
+            .unwrap_or_else(|error| panic!("{input} {error}"));
         let value: Option<i64> =
-            crate::helpers::raw_query::query_value(&mut conn, &result, []).unwrap();
-        assert_eq!(value, expected, "{pg_sql} translated to: {result}");
+            crate::helpers::raw_query::query_value(&mut connection, &output, [])
+                .unwrap_or_else(|error| panic!("{input} {error}"));
+        assert_eq!(value, *expected, "{input} {output}");
     }
 }

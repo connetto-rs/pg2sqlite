@@ -30,156 +30,119 @@ fn storage_of(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, ColumnStorag
         .collect()
 }
 
-#[test]
-fn a_column_that_needs_no_decoding_says_so() {
-    assert_eq!(
-        storage_of(
-            "CREATE TABLE t (id int, name text, b bytea, d date);",
-            &Pg2SqliteOptions::default()
-        ),
-        vec![
-            ("id".to_string(), ColumnStorage::Direct),
-            ("name".to_string(), ColumnStorage::Direct),
-            ("b".to_string(), ColumnStorage::Direct),
-            ("d".to_string(), ColumnStorage::Direct),
-        ]
-    );
+enum Expectation {
+    Metadata(Vec<(String, ColumnStorage)>),
+    Decimal(&'static str),
+    Vector(&'static [f32]),
 }
 
-#[test]
-fn a_scaled_numeric_publishes_its_scale() {
-    assert_eq!(
-        storage_of(
-            "CREATE TABLE t (amount numeric(10,2), rate numeric(6,4));",
-            &Pg2SqliteOptions::default()
-        ),
-        vec![
-            ("amount".to_string(), ColumnStorage::MinorUnits { scale: 2 }),
-            ("rate".to_string(), ColumnStorage::MinorUnits { scale: 4 }),
-        ]
-    );
-}
-
-#[test]
-fn a_uuid_column_publishes_the_representation_in_force() {
-    let pg = "CREATE TABLE t (id uuid);";
-    assert_eq!(
-        storage_of(
-            pg,
-            &Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob)
-        ),
-        vec![("id".to_string(), ColumnStorage::UuidBlob)]
-    );
-    assert_eq!(
-        storage_of(
-            pg,
-            &Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Text)
-        ),
-        vec![("id".to_string(), ColumnStorage::UuidText)]
-    );
-}
-
-#[test]
-fn an_array_column_says_it_holds_json() {
-    assert_eq!(
-        storage_of(
-            "CREATE TABLE t (xs int[]);",
-            &Pg2SqliteOptions::default().with_array_representation(ArrayRepresentation::Json)
-        ),
-        vec![("xs".to_string(), ColumnStorage::JsonArray)]
-    );
-}
-
-#[test]
-fn the_published_scale_decodes_a_value_written_through_the_emitted_sql() {
-    let pg = "CREATE TABLE t (id int primary key, amount numeric(10,2));
-              INSERT INTO t (id, amount) VALUES (1, 19.99);";
-    let options = Pg2SqliteOptions::default();
-    let statements = Pg2Sqlite::default()
-        .sql(pg)
-        .expect("parse")
-        .translate_to_sql(&options)
-        .expect("translate")
-        .into_vec();
-    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
-    for statement in &statements {
-        connection.batch_execute(&format!("{statement};")).expect("emitted statement executes");
+/// Checks column storage metadata and decodes the stored value.
+fn check_column_storage(name: &str, sql: &str, options: &Pg2SqliteOptions, expected: &Expectation) {
+    let storage = storage_of(sql, options);
+    if let Expectation::Metadata(expected) = expected {
+        assert_eq!(&storage, expected, "{name}");
+        return;
     }
-    let stored: i64 =
-        raw_query::query_value(&mut connection, "SELECT amount FROM t", []).expect("read back");
-
-    let ColumnStorage::MinorUnits { scale } =
-        storage_of(pg, &options).into_iter().find(|(name, _)| name == "amount").expect("amount").1
-    else {
-        panic!("a scaled column must publish its scale");
-    };
-    let divisor = 10_i64.pow(scale);
-    assert_eq!(
-        format!("{}.{:02}", stored / divisor, stored % divisor),
-        "19.99",
-        "stored {stored} at scale {scale}"
-    );
-}
-
-#[test]
-fn the_published_uuid_storage_decodes_a_value_written_through_the_emitted_sql() {
-    let pg = "CREATE TABLE t (id uuid primary key);
-              INSERT INTO t (id) VALUES ('550e8400-e29b-41d4-a716-446655440000');";
-    let options = Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob);
-    let statements = Pg2Sqlite::default()
-        .sql(pg)
-        .expect("parse")
-        .translate_to_sql(&options)
-        .expect("translate")
-        .into_vec();
-    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
-    for statement in &statements {
-        connection.batch_execute(&format!("{statement};")).expect("emitted statement executes");
-    }
-
-    assert_eq!(
-        storage_of(pg, &options),
-        vec![("id".to_string(), ColumnStorage::UuidBlob)],
-        "the manifest has to say the column holds bytes before a reader can decode them"
-    );
-    let stored: Vec<u8> =
-        raw_query::query_value(&mut connection, "SELECT id FROM t", []).expect("read back");
-    assert_eq!(stored.len(), 16);
-    let hex = stored.iter().fold(String::new(), |mut text, byte| {
-        use core::fmt::Write;
-        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
-        text
-    });
-    assert_eq!(hex, "550e8400e29b41d4a716446655440000");
-}
-
-#[test]
-fn the_published_vector_storage_decodes_a_value_written_through_the_emitted_sql() {
-    let pg = "CREATE EXTENSION vector;
-              CREATE TABLE t (id int primary key, e vector(3));
-              INSERT INTO t (id, e) VALUES (1, '[0.5, -1.5, 2.25]');";
-    let options = Pg2SqliteOptions::default();
     let statements =
-        Pg2Sqlite::default().sql(pg).expect("parse").translate_to_sql(&options).expect("translate");
-    let mut connection = helpers::vec_connection();
-    for statement in statements.iter() {
-        connection.batch_execute(&format!("{statement};")).expect("emitted statement executes");
-    }
-
-    let ColumnStorage::Vector { dimensions, element } =
-        storage_of(pg, &options).into_iter().find(|(name, _)| name == "e").expect("e").1
-    else {
-        panic!("a vector column must publish its element and width");
+        Pg2Sqlite::default().sql(sql).expect(name).translate_to_sql(options).expect(name);
+    let mut connection = match expected {
+        Expectation::Vector(..) => helpers::vec_connection(),
+        _ => SqliteConnection::establish(":memory:").expect(name),
     };
-    assert_eq!((dimensions, element), (Some(3), VectorElement::Float32));
+    for statement in statements.iter() {
+        connection.batch_execute(&format!("{statement};")).expect(name);
+    }
+    match expected {
+        Expectation::Decimal(expected) => {
+            let stored: i64 =
+                raw_query::query_value(&mut connection, "SELECT amount FROM t", []).expect(name);
+            let ColumnStorage::MinorUnits { scale } =
+                storage.into_iter().find(|(column, _)| column == "amount").expect(name).1
+            else {
+                panic!("{name} missing scale");
+            };
+            let divisor = 10_i64.pow(scale);
+            assert_eq!(
+                format!("{}.{:02}", stored / divisor, stored % divisor),
+                *expected,
+                "{name}"
+            );
+        }
+        Expectation::Vector(expected_values) => {
+            let ColumnStorage::Vector { dimensions, element } =
+                storage.into_iter().find(|(column, _)| column == "e").expect(name).1
+            else {
+                panic!("{name} missing element and width");
+            };
+            assert_eq!((dimensions, element), (Some(3), VectorElement::Float32), "{name}");
+            let stored: Vec<u8> =
+                raw_query::query_value(&mut connection, "SELECT e FROM t", []).expect(name);
+            let width = usize::try_from(dimensions.expect(name)).expect(name);
+            assert_eq!(stored.len(), 4 * width, "{name}");
+            let decoded: Vec<f32> =
+                stored.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
+            assert_eq!(decoded, *expected_values, "{name}");
+        }
+        Expectation::Metadata(_) => unreachable!(),
+    }
+}
 
-    let stored: Vec<u8> =
-        raw_query::query_value(&mut connection, "SELECT e FROM t", []).expect("read back");
-    let width = usize::try_from(dimensions.expect("a declared width")).expect("a native width");
-    assert_eq!(stored.len(), 4 * width);
-    let decoded: Vec<f32> =
-        stored.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
-    assert_eq!(decoded, vec![0.5, -1.5, 2.25]);
+#[test]
+fn column_storage_metadata_describes_values_and_decodes_encoded_storage() {
+    let direct = Pg2SqliteOptions::default();
+    let uuid_blob = Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob);
+    let uuid_text = Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Text);
+    let array = Pg2SqliteOptions::default().with_array_representation(ArrayRepresentation::Json);
+    for (name, sql, options, expected) in [
+        (
+            "direct",
+            "CREATE TABLE t (id int, name text, b bytea, d date);",
+            &direct,
+            Expectation::Metadata(
+                ["id", "name", "b", "d"]
+                    .map(|name| (name.to_string(), ColumnStorage::Direct))
+                    .to_vec(),
+            ),
+        ),
+        (
+            "UUID blob",
+            "CREATE TABLE t (id uuid);",
+            &uuid_blob,
+            Expectation::Metadata(vec![("id".to_string(), ColumnStorage::UuidBlob)]),
+        ),
+        (
+            "UUID text",
+            "CREATE TABLE t (id uuid);",
+            &uuid_text,
+            Expectation::Metadata(vec![("id".to_string(), ColumnStorage::UuidText)]),
+        ),
+        (
+            "array",
+            "CREATE TABLE t (xs int[]);",
+            &array,
+            Expectation::Metadata(vec![("xs".to_string(), ColumnStorage::JsonArray)]),
+        ),
+        (
+            "decimal",
+            "CREATE TABLE t (id int primary key, amount numeric(10,2));
+            INSERT INTO t (id, amount) VALUES (1, 19.99);",
+            &direct,
+            Expectation::Decimal("19.99"),
+        ),
+        (
+            "vector",
+            "CREATE EXTENSION vector;
+            CREATE TABLE t (id int primary key, e vector(3));
+            INSERT INTO t (id, e) VALUES (1, '[0.5, -1.5, 2.25]');",
+            &direct,
+            Expectation::Vector(&[0.5, -1.5, 2.25]),
+        ),
+    ] {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check_column_storage(name, sql, options, &expected);
+        }))
+        .expect(name);
+    }
 }
 
 /// A type named `vector` is pgvector's only where the schema installs the

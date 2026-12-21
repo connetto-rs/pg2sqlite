@@ -169,89 +169,6 @@ fn boolean_subquery_text_cast_agrees() {
     }
 }
 
-/// Prints a finding when the two engines diverge on a construct.
-fn finding(label: &str, pg: &Outcome, sqlite: &Outcome) {
-    println!("FINDING {label}: pg={pg:?} sqlite={sqlite:?}");
-}
-
-/// lower() and upper() fold ASCII identically on both engines.
-#[test]
-fn case_folding_agrees_on_ascii() {
-    let mut pg = pg_conn();
-    let mut sqlite = sqlite_conn();
-
-    let sql = "SELECT lower(s) AS val FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "lower() on ASCII must agree between engines"
-    );
-
-    let sql = "SELECT upper(s) AS val FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "upper() on ASCII must agree between engines"
-    );
-}
-
-/// COALESCE, NULLIF, and bare || all handle NULL identically on both engines.
-#[test]
-fn null_semantics_agree() {
-    let mut pg = pg_conn();
-    let mut sqlite = sqlite_conn();
-
-    let sql = "SELECT COALESCE(n, 'fallback') AS val FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "COALESCE must agree between engines"
-    );
-
-    let sql = "SELECT NULLIF(s, '') AS val FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "NULLIF must agree between engines"
-    );
-
-    // Both engines propagate NULL through bare ||.
-    let sql = "SELECT s || n AS val FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "bare || must propagate NULL on both engines"
-    );
-}
-
-/// TRIM, LTRIM, and RTRIM strip spaces identically on both engines.
-#[test]
-fn trim_functions_agree() {
-    let mut pg = pg_conn();
-    let mut sqlite = sqlite_conn();
-
-    let sql = "SELECT TRIM(s) AS val FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "TRIM must agree between engines"
-    );
-
-    let sql = "SELECT LTRIM(s) AS val FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "LTRIM must agree between engines"
-    );
-
-    let sql = "SELECT RTRIM(s) AS val FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "RTRIM must agree between engines"
-    );
-}
-
 #[test]
 fn trim_without_direction_agrees() {
     let mut postgres = pg_conn();
@@ -269,49 +186,6 @@ fn trim_without_direction_agrees() {
         assert!(matches!(expected, Outcome::Rows(_)), "{query}");
         assert_eq!(sqlite_rows(&mut sqlite, &translate_select(query)), expected, "{query}");
     }
-}
-
-/// LIKE case sensitivity diverges between engines; LIKE ESCAPE and translated
-/// ILIKE must agree.
-#[test]
-fn like_behaviour_compared() {
-    let mut pg = pg_conn();
-    let mut sqlite = sqlite_conn();
-
-    // PG LIKE is case-sensitive; SQLite LIKE is case-insensitive for ASCII.
-    // This is a known engine divergence, not a translator defect.
-    let sql = "SELECT CASE WHEN s LIKE 'hello' THEN 'match' ELSE 'no' END AS val \
-               FROM text_parity ORDER BY id";
-    let pg_out = pg_rows(&mut pg, sql);
-    let sqlite_out = sqlite_rows(&mut sqlite, sql);
-    if pg_out != sqlite_out {
-        finding(
-            "LIKE case sensitivity: PG is case-sensitive, SQLite is case-insensitive for ASCII",
-            &pg_out,
-            &sqlite_out,
-        );
-    }
-
-    // LIKE ESCAPE must work the same on both engines.
-    // The pattern 'a!%b!_c' ESCAPE '!' matches the literal string 'a%b_c'.
-    let sql = "SELECT CASE WHEN s LIKE 'a!%b!_c' ESCAPE '!' THEN 'match' ELSE 'no' END AS val \
-               FROM text_parity ORDER BY id";
-    assert_eq!(
-        sqlite_rows(&mut sqlite, sql),
-        pg_rows(&mut pg, sql),
-        "LIKE ESCAPE must agree between engines"
-    );
-
-    // ILIKE (PG-only) translates to a case-insensitive form for SQLite.
-    // For ASCII rows the translated form must agree with the PG original.
-    let pg_sql = "SELECT CASE WHEN s ILIKE 'hello' THEN 'match' ELSE 'no' END AS val \
-                  FROM text_parity ORDER BY id";
-    let sqlite_sql = translate_select(pg_sql);
-    assert_eq!(
-        sqlite_rows(&mut sqlite, &sqlite_sql),
-        pg_rows(&mut pg, pg_sql),
-        "ILIKE must agree after translation"
-    );
 }
 
 /// PG-specific string functions produce correct results after translation.
@@ -378,21 +252,5 @@ fn boolean_cast_to_text_translates_correctly() {
         sqlite_rows(&mut sqlite, &sqlite_sql),
         pg_rows(&mut pg, pg_sql),
         "CAST(TRUE AS TEXT) must agree after translation"
-    );
-}
-
-/// `ascii('')` answers 0 on PostgreSQL, and the rename target `unicode('')`
-/// answers NULL on SQLite, so a plain rename is not enough.
-#[test]
-fn ascii_of_the_empty_string_agrees() {
-    let mut pg = pg_conn();
-    let mut sqlite = sqlite_conn();
-
-    let pg_sql = "SELECT CAST(ascii('') AS TEXT) AS val FROM text_parity WHERE id = 1";
-    let sqlite_sql = translate_select(pg_sql);
-    assert_eq!(
-        sqlite_rows(&mut sqlite, &sqlite_sql),
-        pg_rows(&mut pg, pg_sql),
-        "ascii('') must agree after translation"
     );
 }

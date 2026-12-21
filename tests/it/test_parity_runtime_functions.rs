@@ -43,19 +43,23 @@ fn seeded_row_answer(case: &Case, owner: &Pg2SqliteOptions) -> Answer {
 }
 
 #[test]
-fn schema_reading_lower_and_upper_loads_under_case_fold_functions() {
-    let case = checked_case("email = lower(email) AND upper(email) = 'A@B.C'");
-    let owner = case_options(&case)
-        .expect("the case declares a caller")
-        .with_case_fold_functions(CaseFoldFunctions::new("pg_lower", "pg_upper"));
-    assert_eq!(seeded_row_answer(&case, &owner), Answer::Visible);
-}
-
-#[test]
-fn schema_reading_a_regex_match_loads_under_regex_functions() {
-    let case = checked_case("email ~ '^[a-z]+@'");
-    let owner = case_options(&case)
-        .expect("the case declares a caller")
-        .with_regex_functions(RegexFunctions::new("pg_regex_match"));
-    assert_eq!(seeded_row_answer(&case, &owner), Answer::Visible);
+fn parity_replay_installs_runtime_functions_for_schema_checks() {
+    for (check, configure) in [
+        (
+            "email = lower(email) AND upper(email) = 'A@B.C'",
+            (|options: Pg2SqliteOptions| {
+                options.with_case_fold_functions(CaseFoldFunctions::new("pg_lower", "pg_upper"))
+            }) as fn(Pg2SqliteOptions) -> Pg2SqliteOptions,
+        ),
+        (
+            "email ~ '^[a-z]+@'",
+            (|options: Pg2SqliteOptions| {
+                options.with_regex_functions(RegexFunctions::new("pg_regex_match"))
+            }) as fn(Pg2SqliteOptions) -> Pg2SqliteOptions,
+        ),
+    ] {
+        let case = checked_case(check);
+        let owner = configure(case_options(&case).expect("the case declares a caller"));
+        assert_eq!(seeded_row_answer(&case, &owner), Answer::Visible, "{check}");
+    }
 }

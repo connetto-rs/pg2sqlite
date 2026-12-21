@@ -20,10 +20,6 @@ fn rev(sqlite_sql: &str) -> Result<String, pg2sqlite::errors::Error> {
     helpers::reverse_sql_joined(sqlite_sql, &schema())
 }
 
-fn assert_emits(sqlite_sql: &str, want: &str) {
-    helpers::assert_reverse_emits(rev, sqlite_sql, want);
-}
-
 fn assert_rejected_with(sqlite_sql: &str, want: &str) {
     match rev(sqlite_sql) {
         Ok(out) => panic!("{sqlite_sql}\n  expected Err containing {want:?}, got: {out}"),
@@ -35,40 +31,6 @@ fn assert_rejected_with(sqlite_sql: &str, want: &str) {
             );
         }
     }
-}
-
-// === #> and #>> operator: SQLite JSONPath -> PostgreSQL text-array path ======
-
-/// A single-key JSONPath right operand is converted to a text-array path.
-#[test]
-fn hash_arrow_converts_sqlite_json_path() {
-    assert_emits("SELECT payload #> '$.a' FROM t", "#> '{a}'");
-}
-
-/// Same for the text form `#>>`.
-#[test]
-fn hash_long_arrow_converts_sqlite_json_path() {
-    assert_emits("SELECT payload #>> '$.a' FROM t", "#>> '{a}'");
-}
-
-/// A dotted path expands to a multi-key text array.
-#[test]
-fn hash_arrow_nested_path_expands_to_multi_key() {
-    assert_emits("SELECT payload #> '$.a.b' FROM t", "#> '{a,b}'");
-}
-
-/// A non-literal right operand cannot be read at translation time and is
-/// refused rather than passed through.
-#[test]
-fn hash_arrow_non_literal_right_operand_is_refused() {
-    assert_rejected_with("SELECT payload #> id FROM t", "string literal");
-}
-
-/// A path containing an array index has no text-array equivalent and is
-/// refused.
-#[test]
-fn hash_arrow_array_index_path_is_refused() {
-    assert_rejected_with("SELECT payload #> '$.a[0]' FROM t", "cannot be converted");
 }
 
 /// The PostgreSQL the reverse direction answers for what the forward direction
@@ -92,13 +54,6 @@ fn round_trip(select: &str) -> String {
     pg
 }
 
-/// Round-trip: the forward direction emits `->` chains for `#>`, and those
-/// chains pass through the reverse translator as valid PostgreSQL.
-#[test]
-fn hash_arrow_round_trip_forward_output_is_valid_postgres() {
-    round_trip("SELECT payload #> '{a}' FROM t");
-}
-
 /// The forward direction's collations exist only on the replica, so the
 /// PostgreSQL it reverses to carries none.
 #[test]
@@ -120,46 +75,14 @@ fn jsonb_collations_do_not_reach_postgres() {
 
 // === unixepoch(x) one-argument form: whole seconds ==========================
 
-/// SQLite's one-argument `unixepoch(x)` answers whole seconds, exactly like
-/// the zero-argument form. The same `floor(...)::BIGINT` wrap applies.
 #[test]
-fn unixepoch_one_arg_emits_floor_and_bigint_cast() {
-    let pg = rev("SELECT unixepoch(ts) FROM t").expect("one-arg unixepoch reverses");
-    assert!(pg.contains("floor"), "the fraction must be floored: {pg}");
-    assert!(pg.contains("EPOCH"), "must use EXTRACT EPOCH: {pg}");
-    assert!(pg.contains("BIGINT"), "SQLite answers an integer: {pg}");
-}
-
-/// The `subsec` modifier keeps the fraction; the floor must not appear.
-#[test]
-fn unixepoch_subsec_form_stays_unfloored() {
-    let pg = rev("SELECT unixepoch(ts, 'subsec') FROM t").expect("subsec unixepoch reverses");
-    assert!(pg.contains("EPOCH"), "{pg}");
-    assert!(!pg.contains("floor"), "subsec is faithful, no floor: {pg}");
-    assert!(!pg.contains("BIGINT"), "subsec is not cast to bigint: {pg}");
-}
-
-// === json_type(x) one-argument form: vocabulary refusal =====================
-
-/// PostgreSQL's `jsonb_typeof` collapses SQLite's `'integer'` and `'real'`
-/// into `'number'`, and `'true'` and `'false'` into `'boolean'`. No readable
-/// static rewrite maps all six SQLite names faithfully, so the one-argument
-/// form is refused with an explanation.
-#[test]
-fn json_type_one_arg_is_refused() {
-    let err =
-        rev("SELECT json_type(payload) FROM t").expect_err("json_type one-arg must be refused");
-    let msg = err.to_string();
-    // The message must name the vocabulary problem so the caller knows why.
-    assert!(
-        msg.contains("number") || msg.contains("boolean") || msg.contains("vocabulary"),
-        "error must explain the vocabulary mismatch: {msg}"
-    );
-}
-
-/// The two-argument form does path extraction and is not affected by the
-/// one-argument refusal.
-#[test]
-fn json_type_two_arg_path_form_still_reverses() {
-    assert_emits("SELECT json_type(payload, '$.a') FROM t", "jsonb_typeof");
+fn reverse_unixepoch_preserves_whole_and_fractional_seconds() {
+    for (statement, whole_seconds) in
+        [("SELECT unixepoch(ts) FROM t", true), ("SELECT unixepoch(ts, 'subsec') FROM t", false)]
+    {
+        let output = rev(statement).unwrap_or_else(|error| panic!("{statement} {error}"));
+        assert!(output.contains("EPOCH"), "{statement} {output}");
+        assert_eq!(output.contains("floor"), whole_seconds, "{statement} {output}");
+        assert_eq!(output.contains("BIGINT"), whole_seconds, "{statement} {output}");
+    }
 }

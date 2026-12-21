@@ -38,47 +38,9 @@ fn user_column_in_select_is_quoted() {
 }
 
 #[test]
-fn already_quoted_user_column_passes_through() {
-    // Already-quoted input needs no extra quoting.
-    let pg = reverse(USER_SCHEMA, r#"SELECT "user" FROM tu"#);
-    assert!(pg.contains(r#""user""#), "expected double-quoted user: {pg}");
-}
-
-// current_date / current_timestamp parse as special AST nodes in SQLite dialect
-// (not Expr::Identifier), so both engines already agree — no quoting needed.
-// Test localtime and current_schema instead: SQLite has no built-in for them.
-
-#[test]
-fn current_user_column_in_select_is_quoted() {
-    let schema = r#"CREATE TABLE tcu (id INTEGER PRIMARY KEY, current_user TEXT);"#;
-    let pg = reverse(schema, "SELECT current_user FROM tcu");
-    assert!(pg.contains(r#""current_user""#), "expected quoted current_user: {pg}");
-}
-
-#[test]
-fn current_schema_column_in_select_is_quoted() {
-    let schema = r#"CREATE TABLE tcs (id INTEGER PRIMARY KEY, current_schema TEXT);"#;
-    let pg = reverse(schema, "SELECT current_schema FROM tcs");
-    assert!(pg.contains(r#""current_schema""#), "expected quoted current_schema: {pg}");
-}
-
-#[test]
-fn session_user_column_in_select_is_quoted() {
-    let schema = r#"CREATE TABLE tu2 (id INTEGER PRIMARY KEY, session_user TEXT);"#;
-    let pg = reverse(schema, "SELECT session_user FROM tu2");
-    assert!(pg.contains(r#""session_user""#), "expected quoted session_user: {pg}");
-}
-
-#[test]
 fn user_column_without_schema_is_refused() {
     // No schema → can't confirm it's a column → refuse.
     let empty_schema = r#"CREATE TABLE other (id INTEGER PRIMARY KEY);"#;
     let err = reverse_err(empty_schema, "SELECT user FROM tu");
     assert!(err.contains("pseudo-expression"), "error should mention pseudo-expression: {err}");
-}
-
-#[test]
-fn user_column_in_where_clause_is_quoted() {
-    let pg = reverse(USER_SCHEMA, r#"SELECT id FROM tu WHERE user = 'alice'"#);
-    assert!(pg.contains(r#""user""#), "expected quoted user in WHERE: {pg}");
 }

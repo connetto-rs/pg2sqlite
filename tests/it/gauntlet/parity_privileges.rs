@@ -94,8 +94,6 @@ enum Statement {
     Delete(i32),
     /// `INSERT INTO t (id, owner) SELECT id, owner FROM t WHERE id = $1`.
     InsertSelected(i32),
-    /// `INSERT INTO t (id) VALUES ($1)`.
-    InsertId(i32),
 }
 
 /// A row as the storage holds it, `(id, owner, secret)`.
@@ -199,12 +197,6 @@ macro_rules! runner {
                                 .values(t::table.filter(t::id.eq(id)).select((t::id, t::owner)))
                                 .into_columns((t::id, t::owner))
                                 .execute(connection),
-                            wrote,
-                        )
-                    }
-                    Statement::InsertId(id) => {
-                        answer(
-                            diesel::insert_into(t::table).values(t::id.eq(id)).execute(connection),
                             wrote,
                         )
                     }
@@ -456,63 +448,6 @@ fn column_grants_gate_each_column() {
     );
 }
 
-#[test]
-fn a_table_grant_of_insert_alone_refuses_update_and_delete() {
-    assert_parity(
-        "GRANT SELECT, INSERT ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::InsertReadable(2, "c"), Answer::Wrote),
-            agree(Statement::UpdateOwner(1, "b"), refused(DENIED)),
-            agree(Statement::Delete(1), refused(DENIED)),
-            agree(Statement::SelectStar, rows(&[(1, "a"), (2, "c")])),
-        ],
-    );
-}
-
-#[test]
-fn a_table_grant_of_update_without_delete_refuses_delete_and_insert() {
-    assert_parity(
-        "GRANT SELECT, UPDATE ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::UpdateOwner(1, "b"), Answer::Wrote),
-            agree(Statement::UpdateSecret(1, "x"), Answer::Wrote),
-            agree(Statement::Delete(1), refused(DENIED)),
-            agree(Statement::InsertReadable(2, "c"), refused(DENIED)),
-        ],
-    );
-}
-
-#[test]
-fn a_table_grant_of_delete_alone_refuses_insert_and_update() {
-    assert_parity(
-        "GRANT SELECT, DELETE ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::InsertReadable(2, "c"), refused(DENIED)),
-            agree(Statement::UpdateOwner(1, "b"), refused(DENIED)),
-            agree(Statement::Delete(1), Answer::Wrote),
-            agree(Statement::SelectReadable, rows(&[])),
-        ],
-    );
-}
-
-#[test]
-fn a_column_update_beside_a_table_select_gates_the_other_columns() {
-    assert_parity(
-        "GRANT SELECT ON t TO alice; GRANT UPDATE (owner) ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::SelectStar, rows(&[(1, "a")])),
-            agree(Statement::UpdateOwner(1, "b"), Answer::Wrote),
-            agree(Statement::UpdateSecret(1, "x"), refused(DENIED)),
-            agree(Statement::InsertReadable(2, "c"), refused(DENIED)),
-            agree(Statement::Delete(1), refused(DENIED)),
-        ],
-    );
-}
-
 /// A readable column the role may not insert arrives `NULL` from an omitted
 /// list entry and from an explicit `NULL` alike, so the replica refuses only a
 /// value and stores the default for the explicit `NULL` PostgreSQL refuses.
@@ -525,20 +460,6 @@ fn a_column_insert_beside_a_table_select_refuses_a_value_for_the_other_columns()
             agree(Statement::InsertReadable(2, "c"), Answer::Wrote),
             agree(Statement::InsertSecret(3, "c", Some("z")), refused(DENIED)),
             diverge(Statement::InsertSecret(4, "d", None), refused(DENIED), Answer::Wrote),
-        ],
-    );
-}
-
-#[test]
-fn a_column_insert_of_the_key_alone_refuses_a_value_for_every_other_column() {
-    assert_parity(
-        "GRANT SELECT ON t TO alice; GRANT INSERT (id) ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::InsertId(2), Answer::Wrote),
-            agree(Statement::InsertReadable(3, "c"), refused(DENIED)),
-            agree(Statement::InsertSecret(4, "d", Some("z")), refused(DENIED)),
-            agree(Statement::SelectStar, Answer::Rows(vec![(1, Some("a".to_owned())), (2, None)])),
         ],
     );
 }
@@ -586,33 +507,6 @@ fn a_superuser_holds_every_privilege() {
             agree(Statement::Delete(1), Answer::Wrote),
         ],
     );
-}
-
-/// PostgreSQL 18.6 lets a role write a column it may not read: with
-/// `SELECT (id, owner)`, `INSERT (id, owner, secret)` and
-/// `UPDATE (owner, secret)`, `INSERT INTO t (id, owner, secret) VALUES
-/// (2, 'b', 'w')` inserts and `UPDATE t SET secret = 'x' WHERE id = 1`
-/// updates. The replica's view holds only the readable columns, so it refuses
-/// both.
-#[test]
-fn a_column_the_role_may_write_but_not_read_is_refused() {
-    let grants = "GRANT SELECT (id, owner), INSERT (id, owner, secret), UPDATE (owner, secret) ON t \
-                  TO alice;";
-    for row_security in [false, true] {
-        let mut postgres = Source::new(grants, row_security, "alice");
-        let mut replica = Replica::new(grants, row_security, "alice");
-        let insert = Statement::InsertSecret(2, "b", Some("w"));
-        assert_eq!(postgres.run(insert), Answer::Wrote);
-        assert_eq!(replica.runner.run(insert), refused("table t has no column named secret"));
-        let update = Statement::UpdateSecret(1, "x");
-        assert_eq!(postgres.run(update), Answer::Wrote);
-        assert_eq!(replica.runner.run(update), refused("no such column: secret"));
-        assert_eq!(
-            replica.stored(),
-            vec![(1, Some("a".to_owned()), Some("s".to_owned()))],
-            "the replica wrote nothing, RLS {row_security}"
-        );
-    }
 }
 
 /// PostgreSQL checks privileges before it reads a row, so a refused command

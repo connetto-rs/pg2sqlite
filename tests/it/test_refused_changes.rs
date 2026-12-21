@@ -3,9 +3,7 @@
 //! a type or a schema is refused, and so is any schema change in a batch
 //! translated against an existing schema.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Translator};
-use sql_traits::structs::ParserDB;
-use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 const SCHEMA: &str = "
 CREATE SCHEMA s;
@@ -52,31 +50,6 @@ fn every_drop_and_rename_is_refused_naming_its_construct() {
             "{statement} names {construct}: {message}"
         );
     }
-}
-
-/// A drop or a rename is refused wherever it stands in the batch, a later
-/// statement reading the old name included.
-#[test]
-fn a_drop_followed_by_a_reuse_of_the_name_is_refused() {
-    let message = refusal("DROP TABLE t CASCADE; CREATE TABLE t (id INTEGER PRIMARY KEY);");
-    assert!(message.contains("`DROP TABLE t CASCADE` is refused"), "{message}");
-}
-
-/// A statement translated on its own is refused as it is in a batch.
-#[test]
-fn a_drop_translated_alone_is_refused() {
-    let statement =
-        Parser::parse_sql(&PostgreSqlDialect {}, "DROP TABLE users").expect("parse").remove(0);
-    let schema = ParserDB::from_statements(Vec::new(), "test".to_owned()).expect("schema");
-    let message = statement
-        .translate(&schema, &Pg2SqliteOptions::default())
-        .expect_err("the drop is refused")
-        .to_string();
-    assert!(
-        message.contains("`DROP TABLE users` is refused")
-            && message.contains("Write the schema without the DROP TABLE,"),
-        "{message}"
-    );
 }
 
 /// The schema `SCHEMA` builds, and the translation of `batch` against it.

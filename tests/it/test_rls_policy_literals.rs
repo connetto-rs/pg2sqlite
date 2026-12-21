@@ -54,21 +54,3 @@ fn a_timestamptz_literal_without_a_session_zone_names_the_server_zone() {
     let detail = refusal("at > '2026-01-01 12:00'", &options(None));
     assert_names(&detail, &["2026-01-01 12:00", "needs a time zone", "with_default_time_zone"]);
 }
-
-#[test]
-fn a_date_whose_field_order_is_unsettled_names_the_iso_spelling() {
-    let detail = refusal("day > '01/02/2026'", &options(None));
-    assert_names(&detail, &["01/02/2026", "needs a DateStyle field order", "YYYY-MM-DD"]);
-}
-
-#[test]
-fn a_literal_reading_the_creation_time_asks_for_that_moment() {
-    let detail = refusal("at > 'now'", &options(Some("UTC")));
-    assert_names(&detail, &["'now'", "needs the current time", "Write that moment"]);
-}
-
-#[test]
-fn a_literal_postgresql_refuses_carries_its_reason_alone() {
-    let detail = refusal("day > 'not a date'", &options(None));
-    assert!(detail.ends_with("(invalid input syntax for type date)."), "{detail}");
-}

@@ -1,11 +1,11 @@
 //! Fixtures shared by the `#[cfg(test)]` modules under `src/`.
 
 #[cfg(not(feature = "std"))]
-use alloc::{string::ToString, vec, vec::Vec};
+use alloc::{string::ToString, vec::Vec};
 
-use sql_traits::structs::{ColumnScope, IdentifierCase, ParserDB};
+use sql_traits::structs::ParserDB;
 use sqlparser::{
-    ast::{Insert, LimitClause, Offset, OffsetRows, Query, Select, SetExpr, Statement},
+    ast::{Insert, Query, Select, SetExpr, Statement},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -44,29 +44,4 @@ pub(crate) fn select_mut(query: &mut Query) -> &mut Select {
         panic!("expected select");
     };
     select
-}
-
-/// A `LIMIT` clause carrying an `OFFSET` and a `LIMIT BY` entry.
-pub(crate) fn limit_offset_clause() -> LimitClause {
-    LimitClause::LimitOffset {
-        limit: Some(parse_expr("10")),
-        offset: Some(Offset { value: parse_expr("1"), rows: OffsetRows::None }),
-        limit_by: vec![parse_expr("2")],
-    }
-}
-
-/// Runs `f` with the schema built from `schema_sql` and options scoped to
-/// `query_sql`.
-pub(crate) fn with_scoped_options<F, T>(schema_sql: &str, query_sql: &str, f: F) -> T
-where
-    F: for<'a> FnOnce(&'a ParserDB, &crate::options::TranslationContext<'a, ParserDB>) -> T,
-{
-    let schema = ParserDB::parse(&PostgreSqlDialect {}, schema_sql).unwrap();
-    let options =
-        crate::options::TranslationContext::from_owned(crate::prelude::Pg2SqliteOptions::default());
-    let query =
-        Parser::new(&PostgreSqlDialect {}).try_with_sql(query_sql).unwrap().parse_query().unwrap();
-    let scope = ColumnScope::from_query(&query, &schema, IdentifierCase::AsWritten).unwrap();
-    let scoped = options.with_scope(&scope);
-    f(&schema, &scoped)
 }

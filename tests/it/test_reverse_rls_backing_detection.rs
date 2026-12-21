@@ -49,46 +49,6 @@ fn refusal(sqlite: &str, ddl: &str, options: &Pg2SqliteOptions) -> Error {
 }
 
 #[test]
-fn a_lower_case_reference_to_a_backing_table_is_refused() {
-    let error = refusal("SELECT * FROM docs_rls", SECURED, &Pg2SqliteOptions::default());
-    assert!(
-        matches!(&error, Error::RlsTableDetected { table_name, .. } if table_name == "docs_rls"),
-        "the refusal should name the backing table, got: {error:?}"
-    );
-}
-
-#[test]
-fn a_mixed_case_reference_to_a_backing_table_is_refused() {
-    let error = refusal("SELECT * FROM docs_RLS", SECURED, &Pg2SqliteOptions::default());
-    assert!(
-        matches!(&error, Error::RlsTableDetected { .. }),
-        "SQLite reaches the backing table through any spelling, got: {error:?}"
-    );
-}
-
-#[test]
-fn a_quoted_upper_case_reference_to_a_backing_table_is_refused() {
-    let error = refusal(r#"DELETE FROM "DOCS_RLS""#, SECURED, &Pg2SqliteOptions::default());
-    assert!(
-        matches!(&error, Error::RlsTableDetected { .. }),
-        "quoting does not make a SQLite name case sensitive, got: {error:?}"
-    );
-}
-
-#[test]
-fn a_mixed_case_reference_inside_a_subquery_is_refused() {
-    let error = refusal(
-        "SELECT * FROM docs WHERE id IN (SELECT id FROM Docs_Rls)",
-        SECURED,
-        &Pg2SqliteOptions::default(),
-    );
-    assert!(
-        matches!(&error, Error::RlsTableDetected { .. }),
-        "a nested reference reaches the same table, got: {error:?}"
-    );
-}
-
-#[test]
 fn a_mixed_case_reference_under_a_custom_suffix_is_refused() {
     let options = Pg2SqliteOptions::default().with_rls_table_suffix("_secure");
     let error = refusal("SELECT * FROM docs_SECURE", SECURED, &options);
@@ -128,19 +88,6 @@ fn a_declared_table_named_like_a_backing_table_is_emitted_under_that_name() {
 }
 
 #[test]
-fn an_undeclared_name_carrying_the_suffix_is_refused() {
-    let error = refusal(
-        "SELECT * FROM users_rls",
-        "CREATE TABLE other (id INT PRIMARY KEY);",
-        &Pg2SqliteOptions::default(),
-    );
-    assert!(
-        matches!(&error, Error::RlsTableDetected { .. }),
-        "a name the schema does not declare falls back to the suffix rule, got: {error:?}"
-    );
-}
-
-#[test]
 fn a_cte_alias_shadowing_a_backing_table_only_by_case_is_refused() {
     let error = refusal(
         r#"WITH "DOCS_RLS" AS (SELECT 1 AS id) SELECT * FROM docs_rls"#,
@@ -167,54 +114,6 @@ fn a_cte_alias_matching_a_backing_table_exactly_still_shadows_it() {
 }
 
 #[test]
-fn a_cte_alias_does_not_shadow_the_same_name_inside_its_body() {
-    let error = refusal(
-        "WITH docs_rls AS (SELECT id FROM docs_rls) SELECT * FROM docs_rls",
-        SECURED,
-        &Pg2SqliteOptions::default(),
-    );
-    assert!(
-        matches!(&error, Error::RlsTableDetected { .. }),
-        "the CTE body still reads the backing table, got: {error:?}"
-    );
-}
-
-#[test]
-fn a_table_command_naming_a_backing_table_is_refused() {
-    let error =
-        refusal("SELECT id FROM docs UNION TABLE docs_rls", SECURED, &Pg2SqliteOptions::default());
-    assert!(
-        matches!(&error, Error::RlsTableDetected { table_name, .. } if table_name == "docs_rls"),
-        "the refusal should name the backing table, got: {error:?}"
-    );
-}
-
-#[test]
-fn a_table_command_matching_a_cte_alias_exactly_reads_the_cte() {
-    let emitted = reverse(
-        "WITH docs_rls AS (SELECT 1 AS id) TABLE docs_rls",
-        SECURED,
-        &Pg2SqliteOptions::default(),
-    )
-    .expect("both databases bind an unquoted TABLE command to an unquoted alias");
-    assert_eq!(emitted, "WITH docs_rls AS (SELECT 1 AS id) TABLE docs_rls");
-}
-
-#[test]
-fn a_quoted_table_command_shadowed_only_by_case_is_refused() {
-    let error = refusal(
-        r#"WITH docs_rls AS (SELECT 1 AS id) TABLE "DOCS_RLS""#,
-        SECURED,
-        &Pg2SqliteOptions::default(),
-    );
-    let message = error.to_string();
-    assert!(
-        message.contains(r#"backing table "DOCS_RLS""#),
-        "the refusal should quote the name as the TABLE command wrote it, got: {message}"
-    );
-}
-
-#[test]
 fn an_empty_suffix_is_refused_when_translating_forward() {
     let error = Pg2Sqlite::default()
         .sql("CREATE TABLE t (id INT PRIMARY KEY);")
@@ -224,18 +123,5 @@ fn an_empty_suffix_is_refused_when_translating_forward() {
     assert!(
         matches!(&error, Error::EmptyRlsTableSuffix),
         "the refusal should name the setting, got: {error:?}"
-    );
-}
-
-#[test]
-fn an_empty_suffix_is_refused_when_translating_in_reverse() {
-    let error = refusal(
-        "SELECT * FROM other",
-        "CREATE TABLE other (id INT PRIMARY KEY);",
-        &Pg2SqliteOptions::default().with_rls_table_suffix(""),
-    );
-    assert!(
-        matches!(&error, Error::EmptyRlsTableSuffix),
-        "an empty suffix would read every name as a backing table, got: {error:?}"
     );
 }

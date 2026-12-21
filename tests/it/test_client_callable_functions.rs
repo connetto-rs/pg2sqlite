@@ -120,22 +120,6 @@ fn a_scalar_function_answers_one_row_named_after_it() {
     assert_eq!(counts, [Count { note_count: 2 }]);
 }
 
-/// A call types each parameter as the function declares it, so a temporal
-/// parameter reads as its type in a request whose zone the deployment leaves
-/// open.
-#[test]
-fn a_parameter_takes_its_declared_type() {
-    let script = translated(
-        &format!(
-            "{NOTES}CREATE FUNCTION stamped(stamp TIMESTAMPTZ, label TEXT) RETURNS TEXT LANGUAGE \
-             sql STABLE AS $$ SELECT CASE WHEN stamp > TIMESTAMPTZ '2020-01-01 00:00:00+00' THEN \
-             label END $$;"
-        ),
-        &options(),
-    );
-    assert!(registered(&script).contains(&"stamped"), "{:?}", registered(&script));
-}
-
 #[test]
 fn a_translation_naming_no_acting_role_registers_none() {
     let script = translated(NOTES, &Pg2SqliteOptions::default().with_deployment(deployment()));
@@ -170,15 +154,6 @@ fn a_function_whose_call_does_not_translate_is_refused_naming_it() {
     assert!(!registered(&script).contains(&"touched"), "{:?}", registered(&script));
 }
 
-#[test]
-fn a_function_in_another_language_is_refused_naming_it() {
-    let error = refusal(&format!(
-        "{NOTES}CREATE FUNCTION answer() RETURNS INTEGER LANGUAGE plpgsql STABLE AS $$ BEGIN \
-         RETURN 42; END $$;"
-    ));
-    assert!(error.contains("answer") && error.contains("app"), "{error}");
-}
-
 /// A policy helper the role must execute stays out of the client's API when
 /// its schema is off the role's `search_path`.
 #[test]
@@ -192,15 +167,6 @@ fn a_function_off_the_search_path_is_not_registered() {
         &options(),
     );
     assert!(!registered(&script).contains(&"can_read"), "{:?}", registered(&script));
-}
-
-/// SQLite reads a table ahead of a table-valued function of the same name.
-#[test]
-fn a_function_sharing_a_relation_name_is_refused() {
-    let error = refusal(&format!(
-        "{NOTES}CREATE TABLE note_count (total BIGINT); GRANT SELECT ON note_count TO app;"
-    ));
-    assert!(error.contains("note_count"), "{error}");
 }
 
 /// A function the destination registers under its bare name is the

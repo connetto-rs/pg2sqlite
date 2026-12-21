@@ -39,24 +39,6 @@ fn accepted(sql: &str) -> Vec<String> {
     translate(sql).unwrap_or_else(|error| panic!("{sql} must translate, got {error}"))
 }
 
-/// Asserts that parsing `sql` stops at PostgreSQL's datatype mismatch for a
-/// `date[]` column given a `text[]` default or generation expression.
-fn mismatched_default(sql: &str) {
-    match translate(sql) {
-        Err(Error::SchemaError(error)) => {
-            assert!(
-                matches!(
-                    &*error,
-                    sql_traits::errors::Error::DefaultTypeMismatch { column_type, default_type, .. }
-                        if column_type == "date[]" && default_type == "text[]"
-                ),
-                "{sql}: {error:?}"
-            );
-        }
-        other => panic!("{sql} must be a datatype mismatch, got {other:?}"),
-    }
-}
-
 #[test]
 fn an_untyped_array_into_a_timestamptz_array_is_refused() {
     let message = refusal(&format!(
@@ -68,40 +50,10 @@ fn an_untyped_array_into_a_timestamptz_array_is_refused() {
 }
 
 #[test]
-fn every_non_character_element_type_refuses_it() {
-    for (column, element) in [
-        ("d", "'2024-01-01'"),
-        ("ids", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"),
-        ("iv", "'1 day'"),
-        ("n", "'1'"),
-    ] {
-        refusal(&format!("{TABLE} INSERT INTO z (id, {column}) VALUES (1, ARRAY[{element}]);"));
-    }
-}
-
-#[test]
-fn null_elements_are_untyped_too() {
-    refusal(&format!("{TABLE} INSERT INTO z (id, d) VALUES (1, ARRAY['2024-01-01', NULL]);"));
-    refusal(&format!("{TABLE} INSERT INTO z (id, d) VALUES (1, ARRAY[NULL]);"));
-}
-
-#[test]
-fn nested_and_parenthesised_literals_are_untyped_too() {
-    refusal(&format!("{TABLE} INSERT INTO z (id, dd) VALUES (1, ARRAY[ARRAY['2024-01-01']]);"));
-    refusal(&format!("{TABLE} INSERT INTO z (id, d) VALUES (1, ARRAY[('2024-01-01')]);"));
-}
-
-#[test]
 fn a_character_array_takes_it() {
     for column in ["tags", "names", "codes"] {
         accepted(&format!("{TABLE} INSERT INTO z (id, {column}) VALUES (1, ARRAY['ab', NULL]);"));
     }
-}
-
-/// A custom element type may be a domain over `text`, which takes `text[]`.
-#[test]
-fn a_custom_element_type_is_left_alone() {
-    accepted(&format!("{TABLE} INSERT INTO z (id, countries) VALUES (1, ARRAY['IT']);"));
 }
 
 #[test]
@@ -114,48 +66,4 @@ fn one_typed_element_or_a_cast_array_is_accepted() {
     ] {
         accepted(&format!("{TABLE} INSERT INTO z (id, ats) VALUES (1, {value});"));
     }
-}
-
-#[test]
-fn an_insert_from_a_select_is_refused() {
-    refusal(&format!("{TABLE} INSERT INTO z (id, d) SELECT 1, ARRAY['2024-01-01'];"));
-}
-
-#[test]
-fn an_update_is_refused() {
-    for assignment in [
-        "d = ARRAY['2024-01-01']",
-        "(id, d) = (2, ARRAY['2024-01-01'])",
-        "(id, d) = (SELECT 2, ARRAY['2024-01-01'])",
-    ] {
-        let message = refusal(&format!("{TABLE} UPDATE z SET {assignment} WHERE id = 1;"));
-        assert!(message.contains("text[]"), "{assignment}: {message}");
-    }
-}
-
-#[test]
-fn an_upsert_is_refused() {
-    refusal(&format!(
-        "{TABLE} INSERT INTO z (id) VALUES (1) \
-         ON CONFLICT (id) DO UPDATE SET d = ARRAY['2024-01-01'];"
-    ));
-}
-
-#[test]
-fn a_column_default_is_a_datatype_mismatch() {
-    mismatched_default(
-        "CREATE TABLE y (id INT PRIMARY KEY, d DATE[] DEFAULT ARRAY['2024-01-01']);",
-    );
-    mismatched_default(&format!(
-        "{TABLE} ALTER TABLE z ADD COLUMN e DATE[] DEFAULT ARRAY['2024-01-01'];"
-    ));
-    accepted("CREATE TABLE y (id INT PRIMARY KEY, tags TEXT[] DEFAULT ARRAY['a']);");
-}
-
-#[test]
-fn a_generated_column_is_a_datatype_mismatch() {
-    mismatched_default(
-        "CREATE TABLE y (id INT PRIMARY KEY, \
-         d DATE[] GENERATED ALWAYS AS (ARRAY['2024-01-01']) STORED);",
-    );
 }

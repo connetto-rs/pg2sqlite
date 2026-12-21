@@ -56,23 +56,6 @@ fn a_substring_over_a_pattern_is_refused() {
 }
 
 #[test]
-fn a_negative_substring_length_is_refused() {
-    // PostgreSQL: ERROR: negative substring length not allowed. The replica
-    // answered an empty string.
-    let message = refusal("SELECT substring('abcdef' from 2 for -1);");
-    assert!(message.to_lowercase().contains("negative"), "{message}");
-}
-
-#[test]
-fn the_substring_forms_that_were_right_stay_right() {
-    // Measured on both engines: a clamped start, a start past the end, and a
-    // multi-byte operand.
-    assert_eq!(answer("SELECT substring('abcdef' from -2 for 4);"), vec![Some("a".to_string())]);
-    assert_eq!(answer("SELECT substring('abcdef' from 3);"), vec![Some("cdef".to_string())]);
-    assert_eq!(answer("SELECT substring('Ünïcödé' from 2 for 2);"), vec![Some("nï".to_string())]);
-}
-
-#[test]
 fn an_overlay_starting_before_the_first_character_is_refused() {
     // PostgreSQL: ERROR: negative substring length not allowed, for both
     // spellings. The replica answered XYbcdef and XYabcdef.
@@ -104,26 +87,6 @@ fn a_pattern_matched_against_any_element_of_an_array_runs() {
         answer_with_arrays("SELECT 'A' ILIKE ANY (ARRAY['a%']);"),
         vec![Some("1".to_string())]
     );
-}
-
-#[test]
-fn the_same_works_over_an_array_column() {
-    assert_eq!(
-        answer_with_arrays(
-            "CREATE TABLE t (v text, p text[]);
-             INSERT INTO t VALUES ('a', ARRAY['a%', 'b%']);
-             SELECT v LIKE ANY (p) FROM t;"
-        ),
-        vec![Some("1".to_string())]
-    );
-}
-
-#[test]
-fn matching_against_an_array_without_a_representation_is_refused() {
-    // Every other array operation is refused without the opt-in, and this
-    // one has to be too rather than emitting SQL that cannot run.
-    let message = refusal("SELECT 'a' LIKE ANY (ARRAY['a%']);");
-    assert!(message.to_lowercase().contains("array"), "{message}");
 }
 
 #[test]

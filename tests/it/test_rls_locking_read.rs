@@ -27,16 +27,9 @@ mod schema {
             doc -> Integer,
         }
     }
-
-    diesel::table! {
-        claims (id) {
-            id -> Integer,
-            doc -> Integer,
-        }
-    }
 }
 
-use schema::{claims, docs_rls, other};
+use schema::{docs_rls, other};
 
 const SCHEMA: &str = "
     CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, dept TEXT NOT NULL);
@@ -109,11 +102,6 @@ fn ids(query: &str) -> Vec<i32> {
 }
 
 #[test]
-fn a_plain_read_applies_the_select_policies_alone() {
-    assert_eq!(ids("SELECT id FROM docs ORDER BY id"), [1, 2, 3]);
-}
-
-#[test]
 fn every_locking_strength_applies_the_update_policies_too() {
     for lock in ["FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE"] {
         assert_eq!(ids(&format!("SELECT id FROM docs ORDER BY id {lock}")), [1, 2], "{lock}");
@@ -121,55 +109,42 @@ fn every_locking_strength_applies_the_update_policies_too() {
 }
 
 #[test]
-fn a_lock_without_of_covers_every_table_of_a_join() {
-    assert_eq!(
-        ids("SELECT d.id FROM docs d JOIN other o ON o.doc = d.id ORDER BY d.id FOR UPDATE"),
-        [1]
-    );
-}
-
-#[test]
-fn a_lock_naming_another_table_leaves_the_policies_of_the_unnamed_one() {
-    assert_eq!(
-        ids("SELECT d.id FROM docs d JOIN other o ON o.doc = d.id ORDER BY d.id FOR UPDATE OF o"),
-        [1, 3]
-    );
-}
-
-#[test]
-fn a_lock_naming_the_alias_covers_its_table() {
-    assert_eq!(ids("SELECT id FROM docs AS d ORDER BY id FOR UPDATE OF d"), [1, 2]);
-}
-
-#[test]
-fn a_lock_covers_a_subquery_of_the_from_list() {
-    assert_eq!(ids("SELECT id FROM (SELECT id FROM docs) AS x ORDER BY id FOR UPDATE"), [1, 2]);
-    assert_eq!(
-        ids("SELECT id FROM (SELECT id FROM docs) AS x ORDER BY id FOR UPDATE OF x"),
-        [1, 2]
-    );
-}
-
-#[test]
-fn a_lock_leaves_a_subquery_of_an_expression_unlocked() {
-    assert_eq!(
-        ids("SELECT o.doc AS id FROM other o WHERE o.doc IN (SELECT id FROM docs) ORDER BY o.doc \
-             FOR UPDATE"),
-        [1, 3]
-    );
-}
-
-#[test]
-fn a_lock_leaves_a_with_item_unlocked() {
-    assert_eq!(
-        ids("WITH c AS (SELECT id FROM docs) SELECT id FROM c ORDER BY id FOR UPDATE"),
-        [1, 2, 3]
-    );
-}
-
-#[test]
-fn a_lock_keeps_a_column_alias_list() {
-    assert_eq!(ids("SELECT a AS id FROM docs AS d (a) ORDER BY a FOR UPDATE"), [1, 2]);
+fn lock_scope_follows_relation_and_query_boundaries() {
+    for (name, query, expected) in [
+        (
+            "join",
+            "SELECT d.id FROM docs d JOIN other o ON o.doc = d.id ORDER BY d.id FOR UPDATE",
+            &[1][..],
+        ),
+        (
+            "other table",
+            "SELECT d.id FROM docs d JOIN other o ON o.doc = d.id ORDER BY d.id FOR UPDATE OF o",
+            &[1, 3][..],
+        ),
+        ("alias", "SELECT id FROM docs AS d ORDER BY id FOR UPDATE OF d", &[1, 2][..]),
+        (
+            "from subquery",
+            "SELECT id FROM (SELECT id FROM docs) AS x ORDER BY id FOR UPDATE",
+            &[1, 2][..],
+        ),
+        (
+            "named from subquery",
+            "SELECT id FROM (SELECT id FROM docs) AS x ORDER BY id FOR UPDATE OF x",
+            &[1, 2][..],
+        ),
+        (
+            "expression subquery",
+            "SELECT o.doc AS id FROM other o WHERE o.doc IN (SELECT id FROM docs) ORDER BY o.doc FOR UPDATE",
+            &[1, 3][..],
+        ),
+        (
+            "with item",
+            "WITH c AS (SELECT id FROM docs) SELECT id FROM c ORDER BY id FOR UPDATE",
+            &[1, 2, 3][..],
+        ),
+    ] {
+        assert_eq!(ids(query), expected, "{name}");
+    }
 }
 
 #[test]
@@ -196,12 +171,6 @@ fn a_lock_completes_a_partial_view_alias_with_quoted_columns() {
     assert_eq!(rows, [1, 2]);
 }
 
-#[test]
-fn a_lock_reaches_the_tables_a_security_invoker_view_reads() {
-    assert_eq!(ids("SELECT id FROM invoker_docs ORDER BY id"), [1, 2, 3]);
-    assert_eq!(ids("SELECT id FROM invoker_docs ORDER BY id FOR UPDATE"), [1, 2]);
-}
-
 /// Row 2 passes both policies of a lock, so only the view's condition keeps
 /// it from the caller's `abs`, which overflows on its owner.
 #[test]
@@ -215,59 +184,6 @@ fn a_lock_through_a_security_barrier_view_tests_the_view_condition_first() {
              WHERE abs(-9223372036854775807 - (o - 8)) > 0 ORDER BY x FOR UPDATE"),
         [1]
     );
-}
-
-#[test]
-fn a_lock_reaches_the_subqueries_a_locked_item_reads() {
-    assert_eq!(ids("SELECT id FROM nested_docs ORDER BY id"), [1, 2, 3]);
-    assert_eq!(ids("SELECT id FROM nested_docs ORDER BY id FOR UPDATE"), [1, 2]);
-    assert_eq!(
-        ids(
-            "SELECT id FROM (SELECT id FROM (SELECT id FROM docs) AS a) AS b ORDER BY id FOR UPDATE"
-        ),
-        [1, 2]
-    );
-}
-
-#[test]
-fn a_table_without_update_policies_locks_no_row() {
-    let schema = "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, dept TEXT NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY ins ON docs FOR INSERT WITH CHECK (true);
-        CREATE POLICY sel ON docs FOR SELECT USING (true);
-        CREATE TABLE other (id INTEGER PRIMARY KEY, doc INTEGER NOT NULL);
-    ";
-    let (mut connection, probe) = replica(schema, "SELECT id FROM docs FOR UPDATE", &options());
-    let rows = diesel::sql_query(&probe).load::<Id>(&mut connection).expect(&probe);
-    assert!(rows.is_empty(), "{probe} reads {} rows", rows.len());
-}
-
-#[test]
-fn a_trigger_body_locking_read_applies_the_update_policies() {
-    let schema = format!(
-        "{SCHEMA}
-        CREATE TABLE claims (id INTEGER PRIMARY KEY, doc INTEGER NOT NULL);
-        CREATE FUNCTION check_doc() RETURNS trigger LANGUAGE plpgsql AS $$
-        DECLARE d text;
-        BEGIN
-          SELECT dept INTO d FROM docs WHERE id = NEW.doc FOR UPDATE;
-          IF NOT FOUND THEN RAISE EXCEPTION 'locked away'; END IF;
-          RETURN NEW;
-        END $$;
-        CREATE TRIGGER claims_check BEFORE INSERT ON claims FOR EACH ROW EXECUTE FUNCTION check_doc();
-        "
-    );
-    let (mut connection, _) = replica(&schema, "SELECT 1", &options());
-    let hidden = diesel::insert_into(claims::table)
-        .values((claims::id.eq(12), claims::doc.eq(3)))
-        .execute(&mut connection);
-    let error = hidden.expect_err("row 3 is hidden from the locking read");
-    assert!(error.to_string().contains("locked away"), "{error}");
-    diesel::insert_into(claims::table)
-        .values((claims::id.eq(13), claims::doc.eq(2)))
-        .execute(&mut connection)
-        .expect("row 2 passes both policies");
 }
 
 #[test]

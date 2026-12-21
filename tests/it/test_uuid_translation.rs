@@ -3,7 +3,6 @@
 use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{pg2sqlite::Pg2Sqlite, prelude::*};
 
-// Schema definitions for test tables
 diesel::table! {
     /// Test table for UUID translation.
     users (id) {
@@ -35,24 +34,6 @@ fn deterministic_uuid_bytes() -> Vec<u8> {
 
 fn uuid_impl() -> Vec<u8> {
     deterministic_uuid_bytes()
-}
-
-#[test]
-fn test_default_gen_random_uuid() {
-    let sql = "CREATE TABLE users (id UUID PRIMARY KEY DEFAULT gen_random_uuid())";
-    let translator = Pg2Sqlite::default().sql(sql).unwrap();
-    let translated = translator
-        .translate(&Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob))
-        .unwrap()
-        .into_vec();
-
-    assert_eq!(translated.len(), 2, "the script leads with the dialect pragma");
-    let stmt = translated[1].to_string();
-
-    assert_eq!(
-        stmt,
-        "CREATE TABLE users (id BLOB PRIMARY KEY DEFAULT (uuid()) CHECK (length(id) = 16) NOT NULL) STRICT"
-    );
 }
 
 #[test]

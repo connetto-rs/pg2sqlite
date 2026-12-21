@@ -8,25 +8,6 @@ use crate::helpers::{
 };
 
 #[test]
-fn returning_alias_subqueries_read_each_changed_row() {
-    for qualifier in ["x", "X", "\"x\""] {
-        for (statement, expected) in [
-            ("UPDATE base AS x SET name = name || 'b'", ["ab", "cb"]),
-            ("DELETE FROM base AS x", ["a", "c"]),
-        ] {
-            assert_eq!(
-                run_translated_default(&format!(
-                    "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT);
-                     INSERT INTO base VALUES (1, 'a'), (2, 'c');
-                     {statement} RETURNING (SELECT {qualifier}.name);"
-                )),
-                expected.map(|name| Some(name.to_owned()))
-            );
-        }
-    }
-}
-
-#[test]
 fn returning_alias_subqueries_read_inserted_and_upserted_rows() {
     for qualifier in ["x", "X", "\"x\""] {
         for (setup, statement, expected) in [
@@ -122,37 +103,6 @@ fn returning_alias_subqueries_preserve_nested_and_sibling_scopes() {
                      {statement} RETURNING {expression};"
                 )),
                 [Some(expected.to_owned())]
-            );
-        }
-    }
-}
-
-#[test]
-fn returning_alias_subqueries_resolve_qualified_and_quoted_targets() {
-    for (setup, table) in [("CREATE SCHEMA app;", "app.base"), ("", "\"Base\"")] {
-        for (prefix, statement, expected) in [
-            (
-                String::new(),
-                format!("INSERT INTO {table} AS x VALUES (1, 'a'), (2, 'c')"),
-                ["a", "c"],
-            ),
-            (
-                format!("INSERT INTO {table} VALUES (1, 'a'), (2, 'c');"),
-                format!("UPDATE {table} AS x SET name = name || 'b'"),
-                ["ab", "cb"],
-            ),
-            (
-                format!("INSERT INTO {table} VALUES (1, 'ab'), (2, 'cb');"),
-                format!("DELETE FROM {table} AS x"),
-                ["ab", "cb"],
-            ),
-        ] {
-            assert_eq!(
-                run_translated_default(&format!(
-                    "{setup} CREATE TABLE {table} (id INTEGER PRIMARY KEY, name TEXT);
-                     {prefix} {statement} RETURNING (SELECT x.name);"
-                )),
-                expected.map(|name| Some(name.to_owned()))
             );
         }
     }

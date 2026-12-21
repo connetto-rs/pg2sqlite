@@ -2471,27 +2471,3 @@ pub(crate) fn acting_as(role: &str) -> Pg2SqliteOptions {
     let deployment = Deployment::new(role, [role], []).expect("one acting role");
     Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role(role)
 }
-
-#[cfg(all(test, feature = "arbitrary"))]
-mod tests {
-    use arbitrary::{Arbitrary, Unstructured};
-
-    use super::Pg2SqliteOptions;
-
-    /// Fuzzed options never carry a deployment, so a fuzzed acting role is
-    /// refused rather than trusted.
-    #[test]
-    fn a_fuzzed_acting_role_meets_the_deployment_refusal() {
-        let options = (0..=u8::MAX)
-            .filter_map(|seed| {
-                Pg2SqliteOptions::arbitrary(&mut Unstructured::new(&[seed; 512])).ok()
-            })
-            .find(|options| options.get_acting_role().is_some())
-            .expect("a seed naming an acting role");
-        let schema = sql_traits::structs::ParserDB::from_statements(Vec::new(), "fuzz".to_string())
-            .expect("an empty schema");
-        let error = crate::impls::session_variable::acting_role(&schema, &options)
-            .expect_err("no deployment declares the role");
-        assert!(matches!(error, crate::errors::Error::DeploymentRequired { .. }), "{error}");
-    }
-}

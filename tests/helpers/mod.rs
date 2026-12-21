@@ -426,37 +426,6 @@ pub fn execute_all(pg: &str, options: &Pg2SqliteOptions) {
     applied_script(&translate_script(pg, options).expect("translation should succeed"), None);
 }
 
-/// Applies everything `pg` emits except the query under test, then returns
-/// that query once SQLite has accepted it.
-///
-/// The query is picked with [`user_statement_of`], so a `SELECT
-/// CreateSpatialIndex(...)` emitted by a GiST index is applied as setup
-/// rather than mistaken for the query the test asserts on.
-///
-/// # Panics
-///
-/// Panics when translation fails, when no user `SELECT` is emitted, or when
-/// SQLite rejects any emitted statement.
-pub fn prepared_user_select(pg: &str, options: &Pg2SqliteOptions) -> String {
-    let script = translate_script(pg, options).expect("translation should succeed");
-    let statements: Vec<&str> = script.iter().map(String::as_str).collect();
-    let select = statements
-        .iter()
-        .position(|statement| is_user_statement(statement, "SELECT"))
-        .unwrap_or_else(|| panic!("no user SELECT in:\n{}", statements.join("\n")));
-
-    let mut connection = applied_script(&script, Some(select));
-    diesel::sql_query(format!("EXPLAIN {}", statements[select]))
-        .load::<diesel_dynamic_schema::dynamic_value::DynamicRow<
-            diesel_dynamic_schema::dynamic_value::NamedField<run_translated::TextCell>,
-        >>(&mut connection)
-        .unwrap_or_else(|error| {
-            panic!("SQLite must accept the query: {error}\n{}", statements[select])
-        });
-
-    statements[select].to_owned()
-}
-
 /// The C entry point `sqlite3_vec_init` really has, which the `sqlite-vec`
 /// crate declares without parameters.
 type ExtensionInit = unsafe extern "C" fn(

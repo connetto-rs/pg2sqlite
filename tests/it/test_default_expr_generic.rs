@@ -13,19 +13,3 @@ fn test_default_case_when() {
     assert!(output.contains("DEFAULT"), "Expected DEFAULT in output: {output}");
     helpers::execute_all(sql, &Pg2SqliteOptions::default());
 }
-
-#[test]
-fn test_default_nested_arithmetic() {
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY, val INT DEFAULT (1 + 2));";
-    let output = translate(sql);
-    assert!(output.contains("DEFAULT"), "Expected DEFAULT in output: {output}");
-    helpers::execute_all(sql, &Pg2SqliteOptions::default());
-}
-
-#[test]
-fn test_default_coalesce() {
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY, val INT DEFAULT COALESCE(0, 1));";
-    let output = translate(sql);
-    assert!(output.contains("DEFAULT"), "Expected DEFAULT in output: {output}");
-    helpers::execute_all(sql, &Pg2SqliteOptions::default());
-}

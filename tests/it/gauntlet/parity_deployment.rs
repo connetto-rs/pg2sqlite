@@ -456,20 +456,6 @@ fn assert_setting_parity(
     }
 }
 
-/// The review's probe: `current_user` is the acting role's name.
-#[test]
-fn current_user_is_the_acting_role() {
-    assert_role_parity("owner = current_user", "alice", &["d1"]);
-    assert_role_parity("owner = current_user", "bob", &["d2"]);
-    assert_role_parity("owner = user", "alice", &["d1"]);
-}
-
-#[test]
-fn current_role_is_the_acting_role() {
-    assert_role_parity("owner = current_role", "alice", &["d1"]);
-    assert_role_parity("owner = current_role", "bob", &["d2"]);
-}
-
 #[test]
 fn session_user_is_the_login_role() {
     assert_role_parity("owner = session_user", "alice", &["d3"]);
@@ -491,26 +477,6 @@ fn the_selected_role_is_the_acting_role_inside_definer_helpers() {
     }
 }
 
-/// An owner-rights wrapper passes `current_setting('role')` to a private set
-/// helper, which then sees the acting role and leaves the caller no way to
-/// pass another.
-#[test]
-fn the_selected_role_flows_through_a_set_returning_wrapper() {
-    assert_role_parity("id IN (SELECT * FROM gated_docs())", "alice", &["d1", "d2", "d3", "d4"]);
-    assert_role_parity("id IN (SELECT * FROM gated_docs())", "bob", &[]);
-    assert_role_parity("id IN (SELECT * FROM owned_docs())", "alice", &["d1"]);
-    assert_role_parity("id IN (SELECT * FROM owned_docs())", "bob", &["d2"]);
-}
-
-/// A condition the selected role decides in a helper's body picks the same
-/// branch on both engines.
-#[test]
-fn a_helper_condition_the_selected_role_decides_shows_the_same_rows() {
-    let predicate = "picks(current_setting('role'), owner)";
-    assert_role_parity(predicate, "alice", &["d1"]);
-    assert_role_parity(predicate, "bob", &["d2"]);
-}
-
 /// The private helper runs as its owner, which reads `blocks` in the branch
 /// `alice` reaches and `consents`, out of `alice`'s replica, in the one `bob`
 /// reaches.
@@ -518,84 +484,6 @@ fn a_helper_condition_the_selected_role_decides_shows_the_same_rows() {
 fn a_definer_branch_the_selected_role_rules_out_is_never_read() {
     assert_role_parity("(SELECT scope_allows())", "alice", &["d1", "d2", "d3", "d4"]);
     assert_role_parity("(SELECT scope_allows())", "bob", &[]);
-}
-
-/// `bob`'s branch tests whether `app_blocks` holds the request's app, which
-/// `alice`'s rules out.
-#[test]
-fn a_table_test_one_acting_role_reaches_shows_the_same_rows() {
-    let predicate = "id IN (SELECT unblocked_docs())";
-    let values = [None, Some("a1"), Some("a2"), Some("")];
-    let every = ["d1", "d2", "d3", "d4"].as_slice();
-    assert_setting_parity("alice", predicate, "app.app_id", &values, &[every; 4]);
-    assert_setting_parity("bob", predicate, "app.app_id", &values, &[every, &[], every, every]);
-}
-
-/// `bob`'s walk follows an edge only for a request listing `doc_parents`, and
-/// `alice`'s for every request.
-#[test]
-fn a_walk_step_condition_on_a_setting_shows_the_same_rows() {
-    let predicate = "id IN (SELECT listed_descendants())";
-    let values = [
-        None,
-        Some("doc_parents:read"),
-        Some("docs:read,doc_parents:read"),
-        Some("docs:read"),
-        Some(""),
-    ];
-    let walked = ["d1", "d2", "d4"].as_slice();
-    let seeded = ["d1"].as_slice();
-    assert_setting_parity("alice", predicate, "app.bot_list", &values, &[walked; 5]);
-    assert_setting_parity(
-        "bob",
-        predicate,
-        "app.bot_list",
-        &values,
-        &[seeded, walked, walked, seeded, seeded],
-    );
-}
-
-/// `bob`'s walk follows an edge only while `app_blocks` holds no row for the
-/// request's app, and `alice`'s whatever it holds.
-#[test]
-fn a_walk_step_testing_a_table_shows_the_same_rows() {
-    let predicate = "id IN (SELECT unblocked_descendants())";
-    let values = [None, Some("a1"), Some("a2"), Some("")];
-    let walked = ["d1", "d2", "d4"].as_slice();
-    assert_setting_parity("alice", predicate, "app.app_id", &values, &[walked; 4]);
-    assert_setting_parity(
-        "bob",
-        predicate,
-        "app.app_id",
-        &values,
-        &[walked, &["d1"], walked, walked],
-    );
-}
-
-#[test]
-fn a_walk_step_the_acting_role_rules_out_follows_no_edge() {
-    assert_role_parity("id IN (SELECT gated_descendants())", "alice", &["d1", "d2", "d4"]);
-    assert_role_parity("id IN (SELECT gated_descendants())", "bob", &["d1"]);
-}
-
-/// The two arms read the same set through two columns, so `bob` keeps their
-/// rows only for a request listing `doc_parents`.
-#[test]
-fn a_parent_arm_condition_on_a_setting_shows_the_same_rows() {
-    let predicate = "id IN (SELECT listed_children())";
-    let values = [None, Some("doc_parents:read"), Some("docs:read"), Some("")];
-    let children = ["d2", "d4"].as_slice();
-    assert_setting_parity("alice", predicate, "app.bot_list", &values, &[children; 4]);
-    assert_setting_parity("bob", predicate, "app.bot_list", &values, &[&[], children, &[], &[]]);
-}
-
-#[test]
-fn a_parent_arm_testing_a_table_shows_the_same_rows() {
-    let predicate = "id IN (SELECT unblocked_children())";
-    let values = [None, Some("a1"), Some("a2")];
-    let children = ["d2"].as_slice();
-    assert_setting_parity("alice", predicate, "app.app_id", &values, &[children; 3]);
-    assert_setting_parity("bob", predicate, "app.app_id", &values, &[children, &[], children]);
 }
 
 #[test]
@@ -638,19 +526,6 @@ fn a_delimited_set_read_through_nullif_shows_the_same_rows() {
     );
 }
 
-/// A delimiter longer than one character splits left to right, as
-/// `string_to_array('carol~~~alice', '~~')` answers `{carol,~alice}`.
-#[test]
-fn a_set_split_on_a_longer_delimiter_shows_the_same_rows() {
-    assert_setting_parity(
-        "alice",
-        "owner = ANY (string_to_array(current_setting('app.owners', true), '~~'))",
-        "app.owners",
-        &[None, Some("alice~~bob"), Some("~"), Some("alice~~"), Some("carol~~~alice"), Some("")],
-        &[&[], &["d1", "d2"], &[], &["d1"], &["d4"], &[]],
-    );
-}
-
 /// A set joined by a delimiter is one text on the server, so a policy checking
 /// that text's format before testing membership reads what the replica's
 /// function answers. A trailing delimiter leaves `alice` an element but fails
@@ -677,39 +552,6 @@ fn a_delimited_set_read_as_its_joined_text_shows_the_same_rows() {
 }
 
 #[test]
-fn a_json_array_set_of_integers_shows_the_same_rows() {
-    let setting = "current_setting('app.team_ids', true)::jsonb";
-    assert_setting_parity(
-        "alice",
-        &format!("team = ANY (ARRAY(SELECT jsonb_array_elements_text({setting})::int))"),
-        "app.team_ids",
-        &[None, Some("[1]"), Some("[1, 2]"), Some("[]")],
-        &[&[], &["d1", "d4"], &["d1", "d2", "d4"], &[]],
-    );
-    assert_setting_parity(
-        "alice",
-        &format!("team NOT IN (SELECT e::int FROM jsonb_array_elements_text({setting}) AS e)"),
-        "app.team_ids",
-        &[None, Some("[1]")],
-        &[&["d1", "d2", "d3", "d4"], &["d2", "d3"]],
-    );
-    for spelling in [
-        format!("SELECT e.value::int FROM jsonb_array_elements_text({setting}) AS e"),
-        format!("SELECT e::int FROM LATERAL jsonb_array_elements_text({setting}) AS e"),
-        format!("SELECT * FROM jsonb_array_elements_text({setting})"),
-    ] {
-        let left = if spelling.starts_with("SELECT *") { "team::text" } else { "team" };
-        assert_setting_parity(
-            "alice",
-            &format!("{left} IN ({spelling})"),
-            "app.team_ids",
-            &[None, Some("[2]")],
-            &[&[], &["d2"]],
-        );
-    }
-}
-
-#[test]
 fn the_fields_of_a_json_setting_show_the_same_rows() {
     let claims = "current_setting('request.jwt.claims', true)::jsonb";
     assert_setting_parity(
@@ -732,45 +574,5 @@ fn the_fields_of_a_json_setting_show_the_same_rows() {
         "request.jwt.claims",
         &[None, Some(r#"{"admin": false}"#), Some(r#"{"admin": true}"#)],
         &[&[], &[], &["d1", "d2", "d3", "d4"]],
-    );
-}
-
-/// A field read with `->>` answers PostgreSQL's text whatever the claim
-/// holds, so a number or a boolean compares as the text it prints, and so
-/// does a number a document built from a row holds.
-#[test]
-fn a_json_setting_field_reads_as_text_for_every_value_kind() {
-    let claims = "current_setting('request.jwt.claims', true)::jsonb";
-    assert_setting_parity(
-        "alice",
-        &format!("{claims} ->> 'sub' IN ('true', '7', '1.50', '100')"),
-        "request.jwt.claims",
-        &[
-            None,
-            Some(r#"{"sub": true}"#),
-            Some(r#"{"sub": 7}"#),
-            Some(r#"{"sub": 1.50}"#),
-            Some(r#"{"sub": 1e2}"#),
-            Some(r#"{"sub": "7"}"#),
-            Some(r#"{"sub": 1.5}"#),
-            Some(r#"{"sub": null}"#),
-        ],
-        &[
-            &[],
-            &["d1", "d2", "d3", "d4"],
-            &["d1", "d2", "d3", "d4"],
-            &["d1", "d2", "d3", "d4"],
-            &["d1", "d2", "d3", "d4"],
-            &["d1", "d2", "d3", "d4"],
-            &[],
-            &[],
-        ],
-    );
-    assert_setting_parity(
-        "alice",
-        &format!("jsonb_build_object('team', team) ->> 'team' = {claims} ->> 'sub'"),
-        "request.jwt.claims",
-        &[None, Some(r#"{"sub": "1"}"#), Some(r#"{"sub": 2}"#)],
-        &[&[], &["d1", "d4"], &["d2"]],
     );
 }

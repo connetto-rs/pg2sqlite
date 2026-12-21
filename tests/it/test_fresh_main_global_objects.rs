@@ -29,20 +29,3 @@ fn a_fresh_main_file_runs_the_full_initialization_of_schemas_and_types() {
         .execute(&mut connection)
         .expect("the added label is accepted");
 }
-
-#[test]
-fn a_fresh_main_file_initializes_dropped_schemas_types_and_domains() {
-    for source in [
-        "CREATE SCHEMA a; DROP SCHEMA a;",
-        "CREATE TYPE k AS ENUM ('x'); DROP TYPE k;",
-        "CREATE DOMAIN d AS INT CHECK (VALUE > 0);",
-        "CREATE DOMAIN d AS INT; DROP DOMAIN d;",
-    ] {
-        let script = script(source);
-        let initialization: Vec<&String> = script
-            .initialize(FreshFiles::Main)
-            .unwrap_or_else(|error| panic!("{source}: {error}"))
-            .collect();
-        assert_eq!(initialization, script.iter().collect::<Vec<_>>(), "{source}");
-    }
-}

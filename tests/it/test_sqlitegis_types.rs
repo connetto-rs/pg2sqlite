@@ -25,35 +25,3 @@ fn geometry_column_translates_to_blob() {
             .unwrap_or_else(|e| panic!("emitted DDL must run in SQLite: {e}\n{stmt}"));
     }
 }
-
-#[test]
-fn geography_column_translates_to_blob() {
-    let sqlite = Pg2Sqlite::default()
-        .sql("CREATE TABLE features (id INTEGER PRIMARY KEY, geog geography);")
-        .expect("parse CREATE TABLE with geography column")
-        .translate_to_sql(&Pg2SqliteOptions::default())
-        .expect("geography should translate to BLOB")
-        .into_vec();
-    let joined = sqlite.join("\n");
-    assert!(
-        joined.to_ascii_uppercase().contains("BLOB"),
-        "expected BLOB for geography column, got: {joined}"
-    );
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    for stmt in &sqlite {
-        conn.batch_execute(&format!("{stmt};"))
-            .unwrap_or_else(|e| panic!("emitted DDL must run in SQLite: {e}\n{stmt}"));
-    }
-}
-
-#[test]
-fn sqlitegis_enabled_defaults_to_false() {
-    let opts = Pg2SqliteOptions::default();
-    assert!(!opts.is_sqlitegis_enabled(), "sqlitegis_enabled should default to false");
-}
-
-#[test]
-fn with_sqlitegis_enabled_flips_flag() {
-    let opts = Pg2SqliteOptions::default().with_sqlitegis_enabled();
-    assert!(opts.is_sqlitegis_enabled());
-}

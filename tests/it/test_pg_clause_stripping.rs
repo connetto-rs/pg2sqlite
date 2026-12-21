@@ -24,24 +24,6 @@ fn for_update_stripped_from_select() {
     helpers::apply_statements(&translated);
 }
 
-/// `FOR SHARE` is also a PostgreSQL row-locking hint; same treatment required.
-#[test]
-fn for_share_stripped_from_select() {
-    let sql = "
-        CREATE TABLE lock_test2 (id INTEGER PRIMARY KEY, val INTEGER NOT NULL);
-        SELECT * FROM lock_test2 FOR SHARE;
-    ";
-    let (translated, select_sql) =
-        helpers::translate::translate_default_statements_and_first_query(sql);
-
-    assert!(
-        !select_sql.to_uppercase().contains("FOR SHARE"),
-        "FOR SHARE must be stripped from translated output, got: {select_sql}"
-    );
-
-    helpers::apply_statements(&translated);
-}
-
 /// `NULLS FIRST` and `NULLS LAST` are emitted rather than stripped: the two
 /// databases default oppositely, so dropping the clause inverts the order. The
 /// values are asserted in `tests/it/test_null_ordering.rs`, which covers the

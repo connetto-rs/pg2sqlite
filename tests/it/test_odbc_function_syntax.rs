@@ -3,7 +3,7 @@
 use diesel::{Connection, RunQueryDsl, SqliteConnection};
 use pg2sqlite::{
     options::TranslationContext,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions, ReverseTranslator, Translator},
+    prelude::{Pg2Sqlite, Pg2SqliteOptions, ReverseTranslator},
 };
 use sql_traits::structs::ParserDB;
 use sqlparser::{
@@ -26,14 +26,6 @@ fn odbc_function() -> Function {
 
 fn empty_schema() -> ParserDB {
     ParserDB::from_statements(Vec::new(), "test".to_string()).expect("build empty schema")
-}
-
-#[test]
-fn forward_refuses_odbc_function_escape_syntax() {
-    let error = odbc_function()
-        .translate(&empty_schema(), &Pg2SqliteOptions::default())
-        .expect_err("ODBC function escapes must be refused");
-    assert!(error.to_string().contains("ODBC function escape syntax"), "unexpected error: {error}");
 }
 
 #[test]

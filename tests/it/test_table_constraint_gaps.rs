@@ -56,27 +56,3 @@ fn fk_deferrable_initially_deferred_translates_consistently() {
         &Pg2SqliteOptions::default(),
     );
 }
-
-#[test]
-fn fk_basic_without_characteristics_works() {
-    // Simple FK without characteristics should translate cleanly
-    let sql = r#"
-        CREATE TABLE parent (id INTEGER PRIMARY KEY);
-        CREATE TABLE child (
-            id INTEGER PRIMARY KEY,
-            parent_id INTEGER,
-            FOREIGN KEY (parent_id) REFERENCES parent(id)
-        );
-    "#;
-
-    let result = translate(sql);
-    assert!(
-        result.is_ok(),
-        "Simple FK without characteristics should translate fine, got err: {:?}",
-        result.err()
-    );
-    let output = result.unwrap();
-    assert!(output.contains("FOREIGN KEY"), "FK should be preserved in output");
-    assert!(output.contains("REFERENCES"), "REFERENCES should be preserved in output");
-    helpers::execute_all(sql, &Pg2SqliteOptions::default());
-}

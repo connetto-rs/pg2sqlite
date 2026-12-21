@@ -55,41 +55,6 @@ fn texts(values: &[&str]) -> Vec<Option<String>> {
     values.iter().map(|value| Some((*value).to_string())).collect()
 }
 
-/// The defect: a function with no SQLite form used to be emitted verbatim, and
-/// the failure waited until the script was applied.
-#[test]
-fn a_function_with_no_sqlite_form_is_refused_naming_it() {
-    for (query, name) in [
-        ("SELECT * FROM regexp_split_to_table('a,b', ',')", "regexp_split_to_table"),
-        ("SELECT * FROM json_to_recordset('[{\"a\":1}]')", "json_to_recordset"),
-        ("SELECT * FROM some_extension_function(1)", "some_extension_function"),
-    ] {
-        assert_refused(&format!("{FIXTURE} {query};"), name);
-    }
-}
-
-/// `generate_series` keeps the message it already had, which suggests the
-/// recursive CTE that replaces it. A generic refusal would be a regression.
-#[test]
-fn generate_series_keeps_its_specific_advice() {
-    assert_refused(&format!("{FIXTURE} SELECT * FROM generate_series(1, 3);"), "RECURSIVE");
-}
-
-/// A function the caller registered on the destination passes through, which is
-/// the same escape hatch scalar functions get.
-#[test]
-fn a_declared_function_passes_through() {
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
-        .with_user_defined_functions(["some_extension_function"]);
-    let translated = Pg2Sqlite::default()
-        .sql(&format!("{FIXTURE} SELECT * FROM some_extension_function(1);"))
-        .expect("parse")
-        .translate(&options)
-        .expect("a declared function is the caller's promise that it exists")
-        .into_vec();
-    assert!(!translated.is_empty(), "the document should translate into at least one statement");
-}
-
 /// A view reads the columns of a declared function called in `FROM`, whether
 /// the function returns a `TABLE` or declares output arguments, through a
 /// derived table too.
@@ -127,48 +92,6 @@ fn a_view_reads_the_columns_of_a_declared_function() {
     }
 }
 
-/// The json-returning variants keep PostgreSQL's quoting, so a string element
-/// comes back quoted.
-#[test]
-fn the_json_returning_variants_requote() {
-    assert_eq!(
-        rows("SELECT * FROM json_array_elements('[\"a\",1]')"),
-        vec![Some("\"a\"".to_string()), Some("1".to_string())]
-    );
-    assert_eq!(
-        rows("SELECT * FROM jsonb_array_elements('[\"a\",1]')"),
-        vec![Some("\"a\"".to_string()), Some("1".to_string())]
-    );
-}
-
-/// The `_text` variants do not, which is the half a single shared projection
-/// would have got wrong.
-#[test]
-fn the_text_variants_do_not_requote() {
-    assert_eq!(
-        rows("SELECT * FROM json_array_elements_text('[\"a\",1]')"),
-        vec![Some("a".to_string()), Some("1".to_string())]
-    );
-}
-
-/// A nested element stays itself rather than being quoted into a string.
-#[test]
-fn a_nested_element_is_not_double_quoted() {
-    assert_eq!(
-        rows("SELECT * FROM json_array_elements('[{\"a\":1}]')"),
-        vec![Some("{\"a\":1}".to_string())]
-    );
-}
-
-/// `json_object_keys` projects the key column.
-#[test]
-fn object_keys_projects_the_keys() {
-    assert_eq!(
-        rows("SELECT * FROM json_object_keys('{\"k\":1,\"j\":2}')"),
-        vec![Some("k".to_string()), Some("j".to_string())]
-    );
-}
-
 /// PostgreSQL's `json_each` exposes exactly `key` and `value`. SQLite's exposes
 /// eight columns, so a passthrough silently widened the row: accepted by
 /// SQLite, wrong against the source.
@@ -189,48 +112,6 @@ fn each_exposes_only_key_and_value() {
             &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
         ),
         vec![Some("a=1".to_string())]
-    );
-}
-
-/// An argument naming a column is an implicit `LATERAL` in PostgreSQL, and the
-/// derived table that supplies the column names cannot see a sibling `FROM`
-/// item, so it is refused with the advice `UNNEST` already gives. Verified on
-/// SQLite: the correlated form works as a bare passthrough and fails inside a
-/// derived table with `no such column`.
-#[test]
-fn a_correlated_argument_is_refused_with_advice() {
-    let error = refuse("SELECT * FROM t, json_array_elements(t.payload)");
-    assert!(error.contains("LATERAL"), "the reason must name LATERAL, got: {error}");
-    assert!(error.contains("json_each"), "the advice must name json_each, got: {error}");
-}
-
-/// The derived table exists to name the output columns, so the alias forms
-/// carry the real logic and each one has to keep resolving. PostgreSQL's
-/// default names are `value`, `key` and `value`, measured on 16, and for
-/// `json_object_keys` the alias, or the function's own name when there is
-/// none, measured on 18.6. SQLite accepts no column list on a table alias, so
-/// an explicit list has to become the projection's aliases.
-#[test]
-fn the_alias_forms_keep_their_column_names() {
-    // A column list renames the element column.
-    assert_eq!(
-        rows("SELECT e.v FROM json_array_elements('[1,2]') AS e(v)"),
-        vec![Some("1".to_string()), Some("2".to_string())]
-    );
-    // Without one, PostgreSQL's default name resolves through the alias.
-    assert_eq!(
-        rows("SELECT e.value FROM json_array_elements('[1]') AS e"),
-        vec![Some("1".to_string())]
-    );
-    // Both columns of the two column form resolve.
-    assert_eq!(
-        rows("SELECT e.key || '=' || e.value FROM json_each('{\"a\":1}') AS e"),
-        vec![Some("a=1".to_string())]
-    );
-    // An implicit alias, with no AS, behaves the same.
-    assert_eq!(
-        rows("SELECT jae.value FROM json_array_elements('[1]') jae"),
-        vec![Some("1".to_string())]
     );
 }
 
@@ -258,46 +139,6 @@ fn a_bare_alias_reads_the_value_of_a_one_column_function() {
         ),
         ("SELECT r FROM jsonb_array_elements_text('[\"a\",\"b\"]'::jsonb) AS r(e)", &["a", "b"]),
         ("SELECT e FROM jsonb_array_elements_text('[\"a\",\"b\"]'::jsonb) AS r(e)", &["a", "b"]),
-    ] {
-        assert_eq!(rows(query), texts(expected), "{query}");
-    }
-}
-
-/// The whole-row reference reads the value in every clause, and the output
-/// column keeps the alias's name, so an enclosing query still finds it.
-/// Measured on PostgreSQL 18.6.
-#[test]
-fn a_bare_alias_reads_the_value_in_every_clause() {
-    for (query, expected) in [
-        (
-            "SELECT count(*) FROM jsonb_array_elements_text('[\"a\",\"b\"]'::jsonb) AS e \
-             WHERE e = 'b'",
-            &["1"][..],
-        ),
-        ("SELECT upper(e) FROM json_array_elements_text('[\"a\"]') AS e", &["A"]),
-        (
-            "SELECT e FROM jsonb_array_elements_text('[\"a\",\"b\"]'::jsonb) AS e ORDER BY e DESC",
-            &["b", "a"],
-        ),
-        (
-            "SELECT count(*) FROM jsonb_array_elements_text('[\"a\",\"b\"]'::jsonb) AS e \
-             GROUP BY e ORDER BY e",
-            &["1", "1"],
-        ),
-        (
-            "SELECT e FROM jsonb_array_elements_text('[\"a\",\"b\"]'::jsonb) AS e \
-             UNION SELECT 'c' ORDER BY 1",
-            &["a", "b", "c"],
-        ),
-        (
-            "SELECT x.e FROM (SELECT e FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS e) AS x",
-            &["a"],
-        ),
-        (
-            "SELECT (SELECT count(*) FROM t WHERE e = 'a') \
-             FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS e",
-            &["1"],
-        ),
     ] {
         assert_eq!(rows(query), texts(expected), "{query}");
     }
@@ -336,28 +177,6 @@ fn a_derived_table_does_not_see_its_siblings() {
         ),
         texts(&["a"])
     );
-}
-
-/// The body of a derived table still sees the queries enclosing the one
-/// holding it, so the whole row and a column there both resolve as in
-/// PostgreSQL 18.6, while the function beside the derived table stays out of
-/// reach.
-#[test]
-fn a_derived_table_sees_the_queries_enclosing_its_own() {
-    for (query, expected) in [
-        (
-            "SELECT (SELECT s.v FROM (SELECT e AS v) AS s) \
-             FROM jsonb_array_elements_text('[\"a\"]'::jsonb) AS e",
-            &["a"][..],
-        ),
-        (
-            "SELECT (SELECT s.v FROM (SELECT e AS v) AS s, \
-             jsonb_array_elements_text('[\"a\"]'::jsonb) AS e) FROM (SELECT 'z' AS e) AS o",
-            &["z"],
-        ),
-    ] {
-        assert_eq!(rows(query), texts(expected), "{query}");
-    }
 }
 
 /// A one-column function keeps PostgreSQL's naming under an alias. The

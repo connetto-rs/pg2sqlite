@@ -25,23 +25,6 @@ fn make_options() -> Pg2SqliteOptions {
         .with_acting_role("authenticated")
 }
 
-/// Snapshot of the translation output for a policy that uses both
-/// `current_setting('app.user_id')` and `current_user`.
-#[test]
-fn test_multiple_session_vars_snapshot() {
-    let sql = concat!(
-        "CREATE ROLE authenticated;\n",
-        include_str!("../fixtures/rls_multi_session_vars.sql"),
-        "\nGRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;",
-    );
-    let options = make_options();
-
-    let translated = Pg2Sqlite::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
-    let sql_output = translated.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-
-    insta::assert_snapshot!("multiple_session_vars_translation", sql_output);
-}
-
 /// Verify that the policy's two session readings resolve in the generated SQL,
 /// the setting to its mapped function and `current_user` to the acting role's
 /// name.

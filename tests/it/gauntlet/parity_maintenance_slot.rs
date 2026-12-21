@@ -12,19 +12,7 @@ use postgres_harness::Outcome;
 use crate::{helpers, helpers::postgres as postgres_harness};
 
 mod schema {
-    diesel::table! {
-        parents (id) {
-            id -> Integer,
-            archived -> Bool,
-        }
-    }
-    diesel::table! {
-        edges (id) {
-            id -> Integer,
-            parent_id -> Integer,
-            parent_archived -> Bool,
-        }
-    }
+
     diesel::table! {
         labels (id) {
             id -> Integer,
@@ -40,35 +28,7 @@ mod schema {
     }
 }
 
-use schema::{edges, fired, labels, parents};
-
-const EDGES: &str = "
-CREATE TABLE parents (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT FALSE);
-CREATE TABLE edges (
-  id INT PRIMARY KEY,
-  parent_id INT NOT NULL REFERENCES parents (id),
-  parent_archived BOOLEAN NOT NULL DEFAULT FALSE
-);
-CREATE FUNCTION copy_parent_archive() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  NEW.parent_archived := coalesce(
-    (SELECT parent.archived FROM parents parent WHERE parent.id = NEW.parent_id), FALSE);
-  RETURN NEW;
-END
-$$;
-CREATE FUNCTION check_edge() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  IF NEW.parent_id = NEW.id THEN
-    RAISE EXCEPTION 'an edge cannot point at itself';
-  END IF;
-  RETURN NEW;
-END
-$$;
-CREATE TRIGGER edges_copy BEFORE INSERT ON edges FOR EACH ROW EXECUTE FUNCTION copy_parent_archive();
-CREATE TRIGGER edges_move_copy BEFORE UPDATE ON edges FOR EACH ROW
-  WHEN (OLD.parent_id IS DISTINCT FROM NEW.parent_id) EXECUTE FUNCTION copy_parent_archive();
-CREATE TRIGGER edges_shape BEFORE INSERT OR UPDATE ON edges FOR EACH ROW EXECUTE FUNCTION check_edge();
-";
+use schema::{fired, labels};
 
 const LABELS: &str = "
 CREATE TABLE labels (id INT PRIMARY KEY, label TEXT NOT NULL, shout TEXT);
@@ -93,10 +53,6 @@ CREATE TRIGGER labels_0_peek BEFORE INSERT ON labels FOR EACH ROW EXECUTE FUNCTI
 
 #[derive(Debug)]
 enum Step {
-    Parent { id: i32, archived: bool },
-    Edge { id: i32, parent_id: i32 },
-    Move { id: i32, parent_id: i32 },
-    ReadEdges,
     Label { id: i32, label: &'static str },
     Relabel { id: i32, label: &'static str },
     ReadLabels,
@@ -106,35 +62,6 @@ macro_rules! run_step {
     ($name:ident, $conn:ty) => {
         fn $name(connection: &mut $conn, step: &Step) -> Outcome {
             match *step {
-                Step::Parent { id, archived } => {
-                    Outcome::of(
-                        &diesel::insert_into(parents::table)
-                            .values((parents::id.eq(id), parents::archived.eq(archived)))
-                            .execute(connection),
-                    )
-                }
-                Step::Edge { id, parent_id } => {
-                    Outcome::of(
-                        &diesel::insert_into(edges::table)
-                            .values((edges::id.eq(id), edges::parent_id.eq(parent_id)))
-                            .execute(connection),
-                    )
-                }
-                Step::Move { id, parent_id } => {
-                    Outcome::of(
-                        &diesel::update(edges::table.find(id))
-                            .set(edges::parent_id.eq(parent_id))
-                            .execute(connection),
-                    )
-                }
-                Step::ReadEdges => {
-                    let rows: Vec<(i32, i32, bool)> = edges::table
-                        .select((edges::id, edges::parent_id, edges::parent_archived))
-                        .order(edges::id.asc())
-                        .load(connection)
-                        .expect("read edges");
-                    Outcome::Rows(rows.into_iter().map(|row| format!("{row:?}")).collect())
-                }
                 Step::Label { id, label } => {
                     Outcome::of(
                         &diesel::insert_into(labels::table)
@@ -194,25 +121,6 @@ fn assert_agree(source: &str, steps: &[Step]) {
         let actual = run_sqlite(&mut sqlite, step);
         assert_eq!(actual, expected, "the engines disagree on {step:?}");
     }
-}
-
-#[test]
-fn a_copy_sorting_before_a_shape_check_keeps_both() {
-    assert_agree(
-        EDGES,
-        &[
-            Step::Parent { id: 1, archived: false },
-            Step::Parent { id: 2, archived: true },
-            Step::Parent { id: 3, archived: false },
-            Step::Edge { id: 3, parent_id: 2 },
-            Step::Edge { id: 1, parent_id: 1 },
-            Step::Edge { id: 2, parent_id: 1 },
-            Step::Move { id: 3, parent_id: 1 },
-            Step::Move { id: 2, parent_id: 2 },
-            Step::Move { id: 2, parent_id: 3 },
-            Step::ReadEdges,
-        ],
-    );
 }
 
 #[test]

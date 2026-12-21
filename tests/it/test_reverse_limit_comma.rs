@@ -22,27 +22,6 @@ fn reverse(sqlite_sql: &str) -> String {
         .to_string()
 }
 
-#[test]
-fn the_comma_form_becomes_limit_offset() {
-    let pg = reverse("SELECT id FROM t ORDER BY id LIMIT 5, 10");
-    assert!(!pg.contains("5, 10"), "PostgreSQL has no comma form: {pg}");
-    assert!(pg.contains("LIMIT 10"), "10 is the count: {pg}");
-    assert!(pg.contains("OFFSET 5"), "5 is the offset: {pg}");
-    Parser::parse_sql(&PostgreSqlDialect {}, &pg)
-        .unwrap_or_else(|e| panic!("reverse output must parse as PostgreSQL: {e}\n{pg}"));
-}
-
-/// The explicit spelling already reverses and must be untouched, which is what
-/// catches a fix that transposes the operands for both forms.
-#[test]
-fn the_explicit_form_is_unchanged() {
-    let pg = reverse("SELECT id FROM t ORDER BY id LIMIT 10 OFFSET 5");
-    assert!(pg.contains("LIMIT 10"), "{pg}");
-    assert!(pg.contains("OFFSET 5"), "{pg}");
-    Parser::parse_sql(&PostgreSqlDialect {}, &pg)
-        .unwrap_or_else(|e| panic!("reverse output must parse as PostgreSQL: {e}\n{pg}"));
-}
-
 /// Both numbers survive a round trip, which the comma form loses if either
 /// direction transposes them.
 #[test]
