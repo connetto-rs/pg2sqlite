@@ -697,6 +697,7 @@ fn translate_trim<DB: sql_traits::traits::DatabaseLike>(
         Some(TrimWhereField::Leading) => Some("LTRIM"),
         Some(TrimWhereField::Trailing) => Some("RTRIM"),
         Some(TrimWhereField::Both) => Some("TRIM"),
+        None if trim_what.is_some() => Some("TRIM"),
         None => None,
     };
 

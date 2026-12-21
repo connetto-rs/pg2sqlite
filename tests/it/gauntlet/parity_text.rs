@@ -217,6 +217,25 @@ fn trim_functions_agree() {
     );
 }
 
+#[test]
+fn trim_without_direction_agrees() {
+    let mut postgres = pg_conn();
+    let mut sqlite = sqlite_conn();
+
+    for query in [
+        "SELECT TRIM('x' FROM 'xxa') AS val",
+        "SELECT TRIM(FROM ' a ') AS val",
+        "SELECT TRIM('Helo ' FROM s) AS val FROM text_parity ORDER BY id",
+        "SELECT TRIM(s) AS val FROM text_parity ORDER BY id",
+        "SELECT TRIM(s, 'Helo ') AS val FROM text_parity ORDER BY id",
+        "SELECT TRIM(BOTH 'x' FROM 'xxa') AS val",
+    ] {
+        let expected = pg_rows(&mut postgres, query);
+        assert!(matches!(expected, Outcome::Rows(_)), "{query}");
+        assert_eq!(sqlite_rows(&mut sqlite, &translate_select(query)), expected, "{query}");
+    }
+}
+
 /// LIKE case sensitivity diverges between engines; LIKE ESCAPE and translated
 /// ILIKE must agree.
 #[test]
