@@ -687,6 +687,38 @@ fn a_later_batch_reads_declared_columns_of_an_earlier_qualified_invoker_view() {
     assert_eq!(rows, [Paper { paper_id: 11, title: "shared to bob".to_owned() }]);
 }
 
+#[test]
+fn a_later_batch_reads_an_earlier_unqualified_owner_view() {
+    #[derive(QueryableByName)]
+    struct Reader {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        grantee: String,
+    }
+
+    let earlier =
+        format!("{PAPERS} CREATE VIEW paper_readers AS SELECT grantee FROM paper_shares;");
+    let schema = Pg2Sqlite::default().sql(&earlier).expect("parse").build_schema().expect("schema");
+    let initial = translate(&earlier, &placed_options()).expect("translate the earlier view");
+    let later = Pg2Sqlite::default()
+        .sql("SELECT grantee FROM paper_readers ORDER BY grantee;")
+        .expect("parse")
+        .translate_to_sql_with_schema(&schema, &placed_options())
+        .expect("translate the later read");
+    let query = later.iter().find(|statement| statement.starts_with("SELECT ")).expect("query");
+    let files = Files::new("earlier-owner-view");
+    let mut connection = files.connect("alice");
+    run(&mut connection, initial.initialize(FreshFiles::Both).expect("initialize"));
+    seed_papers(&mut connection);
+    // The emitted query is the artifact under test.
+    let readers = diesel::sql_query(query)
+        .load::<Reader>(&mut connection)
+        .expect("read the earlier view")
+        .into_iter()
+        .map(|row| row.grantee)
+        .collect::<Vec<_>>();
+    assert_eq!(readers, ["alice", "bob"]);
+}
+
 /// An earlier table whose key is a serial, plain or with row-level security,
 /// is read by a later batch.
 #[test]
