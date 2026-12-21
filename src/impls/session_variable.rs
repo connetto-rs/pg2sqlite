@@ -497,7 +497,8 @@ fn path_display(path: &[String]) -> String {
 
 /// What reading the session as one value becomes. The role a definer body
 /// runs as is its owner, while the role a request selected stays the acting
-/// role there.
+/// role there. A setting reads as the text `current_setting` answers, which
+/// the replica renders from the stored form its paired function answers.
 pub(crate) fn translate_session_read<DB: sql_traits::traits::DatabaseLike>(
     read: &SessionRead,
     schema: &DB,
@@ -523,8 +524,63 @@ pub(crate) fn translate_session_read<DB: sql_traits::traits::DatabaseLike>(
     };
     let setting = setting(name, options)?;
     match setting.one_value(None, schema)? {
-        OneValue::Typed(_) => Ok(setting.call()),
+        OneValue::Typed(declared) => {
+            let read = simple_function_expr("current_setting", vec![string_literal(name)], None);
+            stored_text(&setting.pattern(), declared, &read, setting.call(), schema, options)
+        }
         OneValue::Document(fields) => Err(whole_document(setting, fields)),
+    }
+}
+
+/// The text PostgreSQL renders a value of `declared` as, from the `stored`
+/// form [`stored_value`] gives it, `read` being the reading `stored` stands
+/// for. The stored form of `''` renders as `''`, the text it came from.
+fn stored_text<DB: sql_traits::traits::DatabaseLike>(
+    pattern: &str,
+    declared: &DataType,
+    read: &Expr,
+    stored: Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Expr, Error> {
+    use crate::impls::{
+        bind_once::bind_once,
+        translator_impls::{
+            expr::boolean_text, json_value::uuid_text, uuid::is_blob_uuid_representation,
+        },
+    };
+    match TypeKind::of(written_type(declared, schema).as_ref(), schema) {
+        TypeKind::Uuid if is_blob_uuid_representation(options) => {
+            let empty = stored_value(pattern, declared, string_literal(""), schema, options)?;
+            bind_once("The text of a uuid setting", [read], [stored], options, |[value]| {
+                let is_empty = Expr::BinaryOp {
+                    left: Box::new(value.clone()),
+                    op: BinaryOperator::Eq,
+                    right: Box::new(empty),
+                };
+                case_when(is_empty, string_literal(""), Some(uuid_text(value)))
+            })
+        }
+        TypeKind::Text | TypeKind::VarChar { .. } | TypeKind::Uuid => Ok(stored),
+        TypeKind::Integer(_) => {
+            Ok(Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(stored),
+                data_type: DataType::Text,
+                format: None,
+            })
+        }
+        TypeKind::Boolean => {
+            bind_once("The text of a boolean setting", [read], [stored], options, |[value]| {
+                boolean_text(value.clone())
+            })
+        }
+        _ => {
+            Err(Error::SessionVariableTypeUnreadable {
+                pattern: pattern.to_string(),
+                declared: declared.to_string(),
+            })
+        }
     }
 }
 
@@ -793,7 +849,7 @@ pub(crate) fn translate_json_read<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The stored form of a text the statement reads as `declared`, `cast` being
-/// the type it casts the text to.
+/// the type it casts the text to, or the text itself when uncast.
 fn typed_reading<DB: sql_traits::traits::DatabaseLike>(
     pattern: &str,
     declared: &DataType,
@@ -817,13 +873,7 @@ fn typed_reading<DB: sql_traits::traits::DatabaseLike>(
             })
         }
         Some(_) => stored_value(pattern, declared, text, schema, options),
-        None if is_text_type(declared, schema) => Ok(text),
-        None => {
-            Err(Error::SessionVariableCastMissing {
-                pattern: pattern.to_string(),
-                declared: declared.to_string(),
-            })
-        }
+        None => Ok(text),
     }
 }
 

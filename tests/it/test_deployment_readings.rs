@@ -608,13 +608,13 @@ fn a_decided_operand_neutral_to_its_connective_is_dropped() {
 #[test]
 fn a_coalesced_condition_returned_through_a_wrapper_is_not_read_from_text() {
     let translated = translate(
-        &wrapped("SELECT coalesce(current_setting('app.user_id', true) = 'x', FALSE)"),
+        &wrapped("SELECT coalesce(current_setting('app.tags', true) = 'x', FALSE)"),
         &options(),
     )
     .expect("translates");
-    assert!(translated.ends_with("WHERE coalesce(app_user_id() = 'x', false)"), "{translated}");
+    assert!(translated.ends_with("WHERE coalesce(app_tags() = 'x', false)"), "{translated}");
     let translated = translate(
-        &wrapped("SELECT coalesce(current_setting('app.user_id', true) = 'x', 'yes')"),
+        &wrapped("SELECT coalesce(current_setting('app.tags', true) = 'x', 'yes')"),
         &options(),
     )
     .expect("translates");
@@ -861,14 +861,17 @@ fn a_set_unpacked_where_a_table_goes_reads_its_declared_rows() {
 }
 
 #[test]
-fn a_set_element_read_without_its_declared_type_is_refused() {
-    let missing = refusal(
+fn a_set_element_read_as_another_type_than_declared_is_refused() {
+    let uncast = translate(
         "SELECT id FROM t WHERE owner = ANY(string_to_array(current_setting('app.teams', true), ','));",
         &options(),
-    );
+    )
+    .expect("an uncast element reads as its text");
     assert!(
-        matches!(&missing, Error::SessionVariableCastMissing { declared, .. } if declared == "INTEGER"),
-        "{missing}"
+        uncast.contains("owner IN (WITH RECURSIVE pg2sqlite_split")
+            && uncast.contains("SELECT pg2sqlite_element FROM pg2sqlite_split")
+            && !uncast.contains("CAST("),
+        "{uncast}"
     );
     let other = refusal(
         "SELECT id FROM t WHERE team = ANY(string_to_array(current_setting('app.teams', true), ',')::bigint[]);",
@@ -907,15 +910,36 @@ fn a_field_the_deployment_does_not_declare_is_refused() {
 }
 
 #[test]
-fn a_field_read_as_another_type_than_declared_is_refused() {
-    let missing = refusal(
+fn an_uncast_field_read_answers_the_field_text() {
+    let translated = translate(
         "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims')::jsonb ->> 'sub';",
         &options(),
-    );
+    )
+    .expect("translates");
     assert!(
-        matches!(&missing, Error::SessionVariableCastMissing { declared, .. } if declared == "UUID"),
-        "{missing}"
+        translated.ends_with(r#"WHERE owner = pg_jsonb_text(request_jwt_claims() -> '$."sub"')"#),
+        "{translated}"
     );
+}
+
+#[test]
+fn an_uncast_read_of_a_type_without_a_text_rule_is_refused() {
+    let deployment =
+        Deployment::new("web", ["alice", "bob"], [caller("app.amount", "numeric(10,2)")])
+            .expect("a valid deployment");
+    let options = base()
+        .with_deployment(deployment)
+        .with_acting_role("alice")
+        .with_session_variable(SessionVariableMapping::new("app.amount", "app_amount"));
+    let error = refusal("SELECT id FROM t WHERE owner = current_setting('app.amount');", &options);
+    assert!(
+        matches!(&error, Error::SessionVariableTypeUnreadable { declared, .. } if declared == "NUMERIC(10,2)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_field_read_as_another_type_than_declared_is_refused() {
     let other = refusal(
         "SELECT id FROM t WHERE team = (current_setting('request.jwt.claims')::jsonb ->> 'sub')::int;",
         &options(),
