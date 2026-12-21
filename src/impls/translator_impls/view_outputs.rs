@@ -301,7 +301,7 @@ fn leading_select(query: &Query) -> Option<&Select> {
 }
 
 fn spelled(name: &str, quoted: bool) -> Ident {
-    if quoted { Ident::with_quote('"', name) } else { Ident::new(name) }
+    crate::impls::object_name::written_ident(name, quoted)
 }
 
 fn address<T>(node: &T) -> usize {

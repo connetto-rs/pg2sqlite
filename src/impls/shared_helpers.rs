@@ -6554,11 +6554,7 @@ pub(crate) fn renamed_derived_factor<
                         match output {
                             QueryOutput::Column { name, .. } => {
                                 Some(name.map(|(name, quoted)| {
-                                    if quoted {
-                                        Ident::with_quote('"', name)
-                                    } else {
-                                        Ident::new(name)
-                                    }
+                                    crate::impls::object_name::written_ident(name, quoted)
                                 }))
                             }
                             QueryOutput::Unexpanded { .. } => None,
@@ -6666,13 +6662,7 @@ pub(crate) fn renamed_relation_factor<DB: sql_traits::traits::DatabaseLike>(
 
     let declared: Vec<Ident> = table
         .columns(written)?
-        .map(|column| {
-            if column.column_name_is_quoted() {
-                Ident::with_quote('"', column.column_name())
-            } else {
-                Ident::new(column.column_name())
-            }
-        })
+        .map(|column| crate::impls::object_name::declared_column_ident(&column))
         .collect();
 
     if alias.columns.len() > declared.len() {

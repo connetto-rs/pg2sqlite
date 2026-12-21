@@ -405,16 +405,10 @@ pub(crate) fn quoted_ident(name: &str) -> Ident {
     if quote_identifier(name) == name { Ident::new(name) } else { Ident::with_quote('"', name) }
 }
 
-/// The name `target` spells, schema first when it has one, each part quoted
-/// as written.
+/// The name `target` spells, schema first when it has one, each part spelled
+/// by [`written_ident`].
 pub(crate) fn target_object_name(target: &TargetName<'_>) -> ObjectName {
-    let part = |name: &str, quoted: bool| {
-        ObjectNamePart::Identifier(if quoted {
-            Ident::with_quote('"', name)
-        } else {
-            Ident::new(name)
-        })
-    };
+    let part = |name: &str, quoted: bool| ObjectNamePart::Identifier(written_ident(name, quoted));
     ObjectName(
         target
             .schema()
@@ -444,9 +438,15 @@ pub(crate) fn declared_column_ident<T: sql_traits::traits::ColumnLike>(column: &
     written_ident(column.column_name(), column.column_name_is_quoted())
 }
 
-/// `value` as a statement writes it, quoted when PostgreSQL stores it so.
+/// `value` as a statement writes it, `quoted` when PostgreSQL stores it as
+/// it is, delimited only where folding the bare name would change it.
 pub(crate) fn written_ident(value: &str, quoted: bool) -> Ident {
-    if quoted { Ident::with_quote('"', value) } else { Ident::new(value) }
+    let folds_to_itself =
+        value.chars().next().is_some_and(|first| first == '_' || first.is_ascii_lowercase())
+            && value.chars().all(|character| {
+                character == '_' || character.is_ascii_lowercase() || character.is_ascii_digit()
+            });
+    if quoted && !folds_to_itself { Ident::with_quote('"', value) } else { Ident::new(value) }
 }
 
 #[cfg(all(test, feature = "std"))]

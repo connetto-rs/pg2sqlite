@@ -140,14 +140,7 @@ fn table_columns<DB: sql_traits::traits::DatabaseLike>(
     Ok(table
         .columns(schema)?
         .filter(|column| column.generation_expression().is_none())
-        .map(|column| {
-            let name = column.column_name().to_string();
-            if column.column_name_is_quoted() {
-                Ident::with_quote('"', name)
-            } else {
-                Ident::new(name)
-            }
-        })
+        .map(crate::impls::object_name::declared_column_ident)
         .collect())
 }
 

@@ -35,7 +35,7 @@ use crate::{
         expression_type::parse_type_name,
         object_name::{
             last_ident_value_or_display, normalize_declared_relation_name_for_sqlite,
-            resolve_translation_table, sqlite_unqualified_object_name,
+            resolve_translation_table, sqlite_unqualified_object_name, written_ident,
         },
         scoped_relations::relation_occurrences,
         session_variable,
@@ -235,9 +235,9 @@ pub(crate) fn sqlite_name<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<ObjectName, Error> {
     let mut parts = Vec::with_capacity(2);
     if let Some(qualifier) = view.view_schema() {
-        parts.push(spelled(qualifier, view.view_schema_is_quoted()));
+        parts.push(written_ident(qualifier, view.view_schema_is_quoted()));
     }
-    parts.push(spelled(view.view_name(), view.view_name_is_quoted()));
+    parts.push(written_ident(view.view_name(), view.view_name_is_quoted()));
     let name = ObjectName::from(parts);
     if view.is_temporary() {
         Ok(sqlite_unqualified_object_name(&name))
@@ -722,8 +722,8 @@ fn catalog_type<T: ViewLike>(
         let schema = type_name.schema().unwrap_or_default();
         return Ok(DataType::Custom(
             ObjectName::from(vec![
-                spelled(schema, type_name.schema_is_quoted()),
-                spelled(type_name.name(), type_name.name_is_quoted()),
+                written_ident(schema, type_name.schema_is_quoted()),
+                written_ident(type_name.name(), type_name.name_is_quoted()),
             ]),
             Vec::new(),
         ));
@@ -760,10 +760,6 @@ fn catalog_type<T: ViewLike>(
     };
     let text = if array { format!("{modified}[]") } else { modified };
     parse_type_name(&text).ok_or_else(unspelled)
-}
-
-fn spelled(name: &str, quoted: bool) -> Ident {
-    if quoted { Ident::with_quote('"', name) } else { Ident::new(name) }
 }
 
 /// The refusal of `view`, whose rows the table holding it cannot key because

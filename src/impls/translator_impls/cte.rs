@@ -40,7 +40,7 @@ pub(super) fn pin_output_names<DB: sql_traits::traits::DatabaseLike>(
                 known = false;
                 break;
             };
-            names.push(if quoted { Ident::with_quote('"', name) } else { Ident::new(name) });
+            names.push(crate::impls::object_name::written_ident(name, quoted));
         }
         let distinct = names.iter().enumerate().all(|(index, name)| {
             names[..index].iter().all(|earlier| !earlier.value.eq_ignore_ascii_case(&name.value))

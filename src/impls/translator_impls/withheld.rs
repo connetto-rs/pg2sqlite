@@ -148,7 +148,7 @@ impl Withheld {
                             quoted,
                         )
                     })
-                    .map(|_| if quoted { Ident::with_quote('"', name) } else { Ident::new(name) })
+                    .map(|_| crate::impls::object_name::written_ident(name, quoted))
             })
             .collect())
     }
