@@ -137,7 +137,7 @@ fn a_policy_reading_the_column_through_a_helper_is_named() {
     assert!(
         shown.contains(
             &"kept POLICY memberships_insert on memberships reads accepted_by_id of invitations \
-              through pending_invitations(), which FOREIGN KEY (accepted_by_id) REFERENCES users on \
+              through pending_invitations(), which FOREIGN KEY invitations_accepted_by_id_fkey on \
               invitations changes on the server alone, so the replica decides on them as they \
               were before"
                 .to_owned()
@@ -150,7 +150,7 @@ fn a_policy_reading_the_column_through_a_helper_is_named() {
             "POLICY",
             "memberships_insert",
             "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
+            "invitations_accepted_by_id_fkey"
         )]),
     );
 }
@@ -256,7 +256,7 @@ CREATE TRIGGER invitation_emails_readdress INSTEAD OF UPDATE ON invitation_email
             "TRIGGER",
             "invitation_emails_readdress",
             "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
+            "invitations_accepted_by_id_fkey"
         )]),
     );
 }
@@ -286,7 +286,7 @@ CREATE TRIGGER invitations_once BEFORE UPDATE ON invitations
             "TRIGGER",
             "invitations_once",
             "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
+            "invitations_accepted_by_id_fkey"
         )]),
     );
 }
@@ -325,7 +325,7 @@ CREATE TRIGGER invitation_view_readdress INSTEAD OF UPDATE ON invitation_view
             "TRIGGER",
             "invitation_view_readdress",
             "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
+            "invitations_accepted_by_id_fkey"
         )]),
     );
 }
@@ -427,13 +427,13 @@ CREATE TRIGGER invitations_frozen AFTER UPDATE ON invitations
                 "TRIGGER",
                 "invitations_once",
                 "accepted_by_id of invitations",
-                "(accepted_by_id) REFERENCES users"
+                "invitations_accepted_by_id_fkey"
             ),
             (
                 "TRIGGER",
                 "invitations_frozen",
                 "accepted_by_id of invitations",
-                "(accepted_by_id) REFERENCES users"
+                "invitations_accepted_by_id_fkey"
             ),
         ]),
     );
@@ -465,7 +465,7 @@ CREATE TABLE team_members (team_id INT NOT NULL, organization_id INT NOT NULL,
             "PRIMARY KEY",
             "team_members_pkey",
             "team_id, user_id of team_members",
-            "(organization_id, user_id) REFERENCES memberships"
+            "team_members_organization_id_user_id_fkey"
         )]),
     );
     assert_eq!(
@@ -500,13 +500,13 @@ CREATE TRIGGER invitations_once BEFORE UPDATE ON invitations
             "TRIGGER",
             "invitations_once",
             "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
+            "invitations_accepted_by_id_fkey"
         )]),
     );
 }
 
 #[test]
-fn a_key_declared_twice_is_named_once() {
+fn keys_declared_over_the_same_columns_keep_their_own_names() {
     let pg = INVITATIONS
         .replace(
             "CREATE TABLE users (id INT PRIMARY KEY);",
@@ -540,15 +540,21 @@ GRANT SELECT ON invitations TO app;",
         owned(&[
             (
                 "FOREIGN KEY",
-                "(accepted_by_id) REFERENCES users",
+                "invitations_accepted_by_id_fkey1",
                 "accepted_by_id of invitations",
-                "(accepted_by_id) REFERENCES users"
+                "invitations_accepted_by_id_fkey"
+            ),
+            (
+                "FOREIGN KEY",
+                "invitations_accepted_by_id_fkey2",
+                "accepted_by_id of invitations",
+                "invitations_accepted_by_id_fkey"
             ),
             (
                 "POLICY",
                 "memberships_insert",
                 "accepted_by_id of invitations",
-                "(accepted_by_id) REFERENCES users"
+                "invitations_accepted_by_id_fkey"
             ),
         ]),
     );
@@ -572,7 +578,7 @@ GRANT UPDATE ON memberships TO app;
             "POLICY",
             "memberships_move",
             "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users"
+            "invitations_accepted_by_id_fkey"
         )]),
     );
 }
@@ -599,7 +605,7 @@ CREATE UNIQUE INDEX invitations_open_email ON invitations (email) WHERE accepted
             construct,
             name,
             "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users",
+            "invitations_accepted_by_id_fkey",
         )]);
         assert!(named.contains(&expected[0]), "{expected:?} in {named:#?}");
     }
@@ -710,7 +716,7 @@ fn helper_declarations_branches_and_returns_name_their_reads() {
                 "TRIGGER",
                 "invitations_checked",
                 "accepted_by_id of invitations",
-                "(accepted_by_id) REFERENCES users",
+                "invitations_accepted_by_id_fkey",
             )]),
             "{body}",
         );
@@ -741,7 +747,7 @@ fn a_helper_reached_through_two_callers_names_the_first_read_path_once() {
             "TRIGGER",
             "invitations_checked",
             "accepted_by_id of invitations",
-            "(accepted_by_id) REFERENCES users",
+            "invitations_accepted_by_id_fkey",
         )]),
     );
 }

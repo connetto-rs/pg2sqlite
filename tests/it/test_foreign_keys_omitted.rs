@@ -308,7 +308,7 @@ CREATE TRIGGER memberships_audit AFTER INSERT ON memberships
         [(
             "PRIMARY KEY".to_owned(),
             "team_members_pkey".to_owned(),
-            "(organization_id, user_id) REFERENCES memberships".to_owned(),
+            "team_members_organization_id_user_id_fkey".to_owned(),
         )]
     );
 }

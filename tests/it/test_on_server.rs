@@ -81,6 +81,37 @@ fn notes_options() -> Pg2SqliteOptions {
 }
 
 #[test]
+fn an_unnamed_cascade_names_its_writer_alike_over_both_catalogs() {
+    let sql = "CREATE TABLE parents (id INT PRIMARY KEY);
+               CREATE TABLE children (id INT PRIMARY KEY,
+                 parent_id INT REFERENCES parents ON DELETE CASCADE);";
+    let options = Pg2SqliteOptions::default().with_foreign_keys_omitted();
+    assert_eq!(
+        on_server(sql, |server| server.translate_with_report(&options)).expect("server report"),
+        local(sql).translate_with_report(&options).expect("local report")
+    );
+}
+
+#[test]
+fn an_unnamed_foreign_key_reader_is_named_alike_over_both_catalogs() {
+    let sql = "CREATE ROLE member;
+               CREATE TABLE parents (id INT PRIMARY KEY, handle INT UNIQUE);
+               CREATE TABLE children (id INT PRIMARY KEY,
+                 parent_id INT REFERENCES parents (handle) ON DELETE SET NULL,
+                 FOREIGN KEY (parent_id) REFERENCES parents (id));
+               GRANT SELECT (id) ON parents TO member;
+               GRANT SELECT ON children TO member;";
+    let options = Pg2SqliteOptions::default()
+        .with_server_derived_write_function("derived")
+        .with_deployment(deployment(["member"], []))
+        .with_acting_role("member");
+    assert_eq!(
+        on_server(sql, |server| server.translate_with_report(&options)).expect("server report"),
+        local(sql).translate_with_report(&options).expect("local report")
+    );
+}
+
+#[test]
 fn an_unnamed_index_in_a_transaction_block_translates_alike_over_both_catalogs() {
     let sql = r#"CREATE TABLE t (id INT, "Name" TEXT);
                  BEGIN;
