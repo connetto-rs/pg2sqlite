@@ -3,7 +3,7 @@
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::*;
 
-use crate::helpers::replay::run;
+use crate::helpers::{catalogs::BothCatalogs, replay::run};
 
 mod schema {
     diesel::table! {
@@ -37,6 +37,14 @@ mod schema {
 }
 
 fn translated(sql: &str) -> Script<String> {
+    BothCatalogs::default()
+        .sql(sql)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default().with_attached_tables("shared", ["papers"]))
+        .expect("translate")
+}
+
+fn translated_parserdb(sql: &str) -> Script<String> {
     Pg2Sqlite::default()
         .sql(sql)
         .expect("parse")
@@ -97,7 +105,7 @@ fn a_failed_source_transaction_rolls_back_both_file_initializers() {
         INSERT INTO papers VALUES(1, 'first');
         INSERT INTO papers VALUES(1, 'duplicate');
         COMMIT;";
-    let script = translated(sql);
+    let script = translated_parserdb(sql);
     let files = tempfile::TempDir::new().expect("files");
     let mut connection = connection(&files, "main.db");
     let failure = script
