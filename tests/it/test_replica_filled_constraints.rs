@@ -27,6 +27,50 @@ CREATE TRIGGER items_fill_slug BEFORE INSERT ON items
   FOR EACH ROW EXECUTE FUNCTION fill_slug();
 ";
 
+pub(super) const MIXED_CHECKS: &str = "
+CREATE TABLE items (id INT PRIMARY KEY CHECK (id > 0), name TEXT NOT NULL, slug TEXT,
+  CONSTRAINT filled CHECK (slug = name || '!'),
+  CONSTRAINT clock CHECK (now() > TIMESTAMPTZ '2000-01-01 00:00:00+00'));
+CREATE FUNCTION fill_slug() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.slug := NEW.name || '!';
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER items_fill_slug BEFORE INSERT ON items
+  FOR EACH ROW EXECUTE FUNCTION fill_slug();
+";
+
+#[test]
+fn filled_clock_and_plain_checks_each_enforce_their_rows() {
+    let output = helpers::translate_default_joined(MIXED_CHECKS).expect("translate");
+    assert!(output.contains("CHECK (id > 0)"), "{output}");
+    for event in ["insert", "update"] {
+        for name in ["filled", "clock"] {
+            assert!(output.contains(&format!("CREATE TRIGGER items_{name}_{event} ")), "{output}");
+        }
+        assert!(!output.contains(&format!("items_items_id_check_{event}")));
+    }
+    let mut connection = helpers::apply_default(MIXED_CHECKS).expect("apply");
+    diesel::insert_into(items::table)
+        .values((items::id.eq(1), items::name.eq("item"), items::slug.eq("wrong")))
+        .execute(&mut connection)
+        .expect("the trigger repairs the checked column");
+    assert_eq!(
+        items::table.select(items::slug).first::<Option<String>>(&mut connection).expect("row"),
+        Some("item!".to_owned())
+    );
+    diesel::insert_into(items::table)
+        .values((items::id.eq(-1), items::name.eq("item")))
+        .execute(&mut connection)
+        .expect_err("the plain check refuses the row");
+    let error = diesel::update(items::table)
+        .set(items::slug.eq("wrong"))
+        .execute(&mut connection)
+        .expect_err("the filled check refuses the update");
+    assert!(error.to_string().contains("filled"), "{error}");
+}
+
 #[test]
 fn a_filled_check_without_translation_is_dropped_only_when_asked() {
     let error = Pg2Sqlite::default()

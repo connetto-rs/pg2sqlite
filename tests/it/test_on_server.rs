@@ -426,6 +426,32 @@ mod check_identity {
     }
 
     #[test]
+    fn mixed_clock_plain_and_filled_checks_keep_their_enforcement_over_both_catalogs() {
+        for (sql, relation, names) in [
+            (crate::test_clock_checks::MIXED_CHECKS, "stamped", &["stamped_started_at_check"][..]),
+            (
+                crate::test_replica_filled_constraints::MIXED_CHECKS,
+                "items",
+                &["filled", "clock"][..],
+            ),
+        ] {
+            let parsed = local(sql)
+                .translate_to_sql(&Pg2SqliteOptions::default())
+                .expect("the parsed catalog translates");
+            let server = on_server_to_sql(sql).expect("the server catalog translates");
+            for script in [&parsed, &server] {
+                assert!(script.iter().any(|statement| statement.contains("CHECK (id > 0)")));
+                for name in names {
+                    for event in ["insert", "update"] {
+                        let prefix = format!("CREATE TRIGGER {relation}_{name}_{event} ");
+                        assert!(script.iter().any(|statement| statement.starts_with(&prefix)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_unnamed_clock_check_keeps_its_catalog_name() {
         let sql = "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ CHECK \
                    (started_at <= now() + interval '5 minutes'), note TEXT);";

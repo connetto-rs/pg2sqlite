@@ -58,6 +58,30 @@ fn refusal(result: Result<usize, DieselError>) -> String {
 const TOLERANT: &str = "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ CHECK \
                         (started_at <= now() + interval '5 minutes'), note TEXT);";
 
+pub(super) const MIXED_CHECKS: &str = "CREATE TABLE stamped (id INT PRIMARY KEY CHECK (id > 0), \
+     started_at TIMESTAMPTZ CHECK (started_at <= now()), note TEXT);";
+
+#[test]
+fn a_plain_check_and_a_clock_check_both_enforce_their_rows() {
+    let output = helpers::translate_default_joined(MIXED_CHECKS).expect("translate");
+    assert!(output.contains("CHECK (id > 0)"), "{output}");
+    for event in ["insert", "update"] {
+        assert!(
+            output.contains(&format!("CREATE TRIGGER stamped_stamped_started_at_check_{event} ")),
+            "{output}"
+        );
+        assert!(!output.contains(&format!("stamped_stamped_id_check_{event}")));
+    }
+    let mut connection = helpers::apply_default(MIXED_CHECKS).expect("apply");
+    let past = stamp(&mut connection, "-1 hour");
+    let future = stamp(&mut connection, "+1 hour");
+    insert(&mut connection, 1, Some(&past)).expect("both checks pass");
+    refusal(insert(&mut connection, -1, Some(&past)));
+    assert!(
+        refusal(insert(&mut connection, 2, Some(&future))).contains("stamped_started_at_check")
+    );
+}
+
 #[test]
 fn a_clock_check_admits_a_row_stamped_now_and_null_and_refuses_one_an_hour_ahead() {
     let mut connection = helpers::apply_default(TOLERANT).expect("the translated table applies");
