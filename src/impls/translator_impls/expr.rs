@@ -5,7 +5,7 @@ use sql_traits::{
     structs::{Collation, ColumnDefinition},
     traits::{ColumnCollation, ColumnLike, DataTypeLike as _, DatabaseLike, TableLike},
 };
-use sql_values::postgres::{BuiltinType, PgArray, PgValue};
+use sql_values::postgres::{BuiltinType, ExtractField, PgArray, PgValue};
 use sqlparser::{
     ast::{
         AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, DataType,
@@ -23,8 +23,8 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         datetime_helpers::{
-            DatePartKey, canonical_timestamptz_text, datetime_field_key,
-            is_offset_less_timestamp_call, local_timestamp_text,
+            canonical_timestamptz_text, extract_field_of, is_offset_less_timestamp_call,
+            local_timestamp_text, reads_offset,
         },
         expr_helpers::{
             case_when, for_each_child_expr, is_not_null, is_null, nested, not_predicate,
@@ -262,35 +262,28 @@ fn translate_extract<DB: sql_traits::traits::DatabaseLike>(
                 .to_string(),
         ));
     }
+    let unit = extract_field_of(field).ok_or_else(|| {
+        crate::errors::Error::forward_refusal(format!(
+            "EXTRACT({field} FROM ...): PostgreSQL answers `unit \"{field}\" not recognized`"
+        ))
+    })?;
     // The offset fields answer the instant's UTC offset, not a wall clock.
-    let unit = match field {
-        DateTimeField::Timezone => Some("timezone"),
-        DateTimeField::TimezoneHour => Some("timezone_hour"),
-        DateTimeField::TimezoneMinute => Some("timezone_minute"),
-        _ => None,
-    };
-    if let Some(unit) = unit {
+    if reads_offset(unit) {
         let operation = format!("extract({unit} from {expr})");
         return crate::impls::zone_clock::zoned_offset_of(
             unit, expr, &operation, schema, options, emit,
         );
     }
-    let key = datetime_field_key(field).ok_or_else(|| {
-        crate::errors::Error::forward_refusal(format!(
-            "EXTRACT({field}) is not supported in SQLite. Supported fields: \
-             YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, DOW, DOY, EPOCH, WEEK, ISODOW, ISOYEAR."
-        ))
-    })?;
     // `extract(epoch from (a - b))` asks for the seconds in a difference
     // PostgreSQL answers as an interval, which erases the interval before it
     // needs a value of its own.
-    if key == DatePartKey::Epoch
+    if unit == ExtractField::Epoch
         && let Some(result) = epoch_of_temporal_difference(expr, schema, options, emit)
     {
         return result;
     }
     let operation = format!("extract({field} from {expr})");
-    crate::impls::zone_clock::zoned_date_part(key, expr, &operation, schema, options, emit)
+    crate::impls::zone_clock::zoned_date_part(unit, expr, &operation, schema, options, emit)
 }
 /// True when `expr` is an array: an `ARRAY[...]` literal, or a column declared
 /// with an array type.
@@ -5937,7 +5930,7 @@ mod tests {
         assert!(week.to_string().contains("'%V'"), "week must use the ISO format: {week}");
 
         let extracted_day_of_year = translate_extract(
-            &DateTimeField::DayOfYear,
+            &DateTimeField::Doy,
             &parse_expr("created_at"),
             &schema,
             &options,
@@ -5947,7 +5940,7 @@ mod tests {
         assert!(extracted_day_of_year.to_string().contains("strftime('%j'"));
 
         let extracted_day_of_week = translate_extract(
-            &DateTimeField::DayOfWeek,
+            &DateTimeField::Dow,
             &parse_expr("created_at"),
             &schema,
             &options,

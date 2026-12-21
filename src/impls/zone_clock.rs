@@ -9,6 +9,7 @@
 //! since SQLite's own `localtime` and `utc` modifiers read the host
 //! process's zone.
 
+use sql_values::postgres::ExtractField;
 use sqlparser::ast::{BinaryOperator, Expr};
 use sqlparser_expr_eval::syntax::boolean_by_construction;
 
@@ -18,9 +19,9 @@ use crate::{
     errors::Error,
     impls::{
         datetime_helpers::{
-            DatePartKey, build_date_part_expr, build_strftime_call, canonical_timestamptz_text,
-            local_timestamp_text, pg_to_char_format_to_strftime, split_at_offset_codes,
-            time_of_day, to_char_zone_codes, to_char_zone_codes_to_literals,
+            SqliteDatePart, build_strftime_call, canonical_timestamptz_text, local_timestamp_text,
+            pg_to_char_format_to_strftime, split_at_offset_codes, time_of_day, to_char_zone_codes,
+            to_char_zone_codes_to_literals,
         },
         expr_helpers::{case_when, concat, is_null},
         function_helpers::{integer_literal, simple_function_expr, string_literal},
@@ -443,27 +444,34 @@ pub(crate) fn timestamptz_text_form<DB: sql_traits::traits::DatabaseLike>(
 /// UTC, and an operand the zone's wall clock would read twice that cannot be
 /// replayed.
 pub(crate) fn zoned_date_part<DB: sql_traits::traits::DatabaseLike>(
-    key: DatePartKey,
+    field: ExtractField,
     expr: &Expr,
     operation: &str,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
-    let answer = match key {
-        DatePartKey::Year | DatePartKey::IsoYear | DatePartKey::Epoch => InfiniteAnswer::Signed,
+    let part = SqliteDatePart::of(field).ok_or_else(|| {
+        Error::forward_refusal(format!(
+            "{operation} is not supported in SQLite. Supported fields: year, month, day, \
+             hour, minute, second, week, dow, doy, isodow, isoyear, epoch, timezone, \
+             timezone_hour, timezone_minute."
+        ))
+    })?;
+    let answer = match field {
+        ExtractField::Year | ExtractField::IsoYear | ExtractField::Epoch => InfiniteAnswer::Signed,
         _ => InfiniteAnswer::Null,
     };
     let kind = temporal_kind_of(expr, schema, options);
     let zoned = match kind {
-        Some(TemporalKind::TimestampTz) if key != DatePartKey::Epoch => {
+        Some(TemporalKind::TimestampTz) if part != SqliteDatePart::Epoch => {
             let zoned = zoned_wall_clock(operation, "read the wall clock of", schema, options)?;
             if zoned.local_reads_twice() && !is_replayable(expr, options) {
                 return Err(reject_duplicated_operand(operation, expr));
             }
             Some(zoned)
         }
-        None if key != DatePartKey::Epoch => {
+        None if part != SqliteDatePart::Epoch => {
             unsettled_operand_refusal(operation, expr, schema, options)?;
             None
         }
@@ -475,7 +483,7 @@ pub(crate) fn zoned_date_part<DB: sql_traits::traits::DatabaseLike>(
             Some(zoned) => zoned.local(value),
             None => value,
         };
-        Ok(build_date_part_expr(key, local))
+        Ok(part.of_value(local))
     };
     if matches!(kind, Some(TemporalKind::Time { .. })) {
         return read(value);
@@ -493,7 +501,7 @@ pub(crate) fn zoned_date_part<DB: sql_traits::traits::DatabaseLike>(
 /// UTC, an operand type the offset does not apply to, and an operand that
 /// cannot be replayed, the offset reading it twice.
 pub(crate) fn zoned_offset_of<DB: sql_traits::traits::DatabaseLike>(
-    unit: &str,
+    unit: ExtractField,
     expr: &Expr,
     operation: &str,
     schema: &DB,
@@ -540,15 +548,17 @@ pub(crate) fn zoned_offset_of<DB: sql_traits::traits::DatabaseLike>(
         }
         let offset = offset_seconds(zoned.local(translated.clone()), translated);
         Ok(match unit {
-            "timezone" => offset,
-            "timezone_hour" => bin(offset, BinaryOperator::Divide, integer_literal(3600)),
-            _ => {
+            ExtractField::TimezoneHour => {
+                bin(offset, BinaryOperator::Divide, integer_literal(3600))
+            }
+            ExtractField::TimezoneMinute => {
                 bin(
                     bin(offset, BinaryOperator::Divide, integer_literal(60)),
                     BinaryOperator::Modulo,
                     integer_literal(60),
                 )
             }
+            _ => offset,
         })
     })
 }

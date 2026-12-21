@@ -3,6 +3,7 @@
 use alloc::borrow::Cow;
 use core::ops::Range;
 
+use sql_values::postgres::ExtractField;
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, DateTimeField, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, Value, ValueWithSpan,
@@ -17,115 +18,77 @@ use crate::errors::Error;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 
-/// Canonical date/time part keys used for shared mappings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DatePartKey {
-    Year,
-    Month,
-    Day,
-    Hour,
-    Minute,
-    Second,
-    DayOfWeek,
-    DayOfYear,
-    Epoch,
-    /// ISO 8601 week number, Monday based, week 1 holding the first Thursday.
-    Week,
-    /// The year that ISO week belongs to, which differs from the calendar year
-    /// at a boundary: 2023-01-01 is week 52 of 2022.
-    IsoYear,
-    /// ISO weekday, Monday as 1 through Sunday as 7, where `DayOfWeek` counts
-    /// Sunday as 0.
-    IsoDayOfWeek,
-}
-
-/// Parse a PostgreSQL `date_part` / `extract` textual field into a canonical
-/// key.
+/// The field PostgreSQL reads an `EXTRACT` field as, `None` for one it does
+/// not recognize.
 #[must_use]
-pub(crate) fn parse_date_part_key(field: &str) -> Option<DatePartKey> {
-    match field.to_ascii_lowercase().as_str() {
-        "year" | "years" => Some(DatePartKey::Year),
-        "month" | "months" => Some(DatePartKey::Month),
-        "day" | "days" => Some(DatePartKey::Day),
-        "hour" | "hours" => Some(DatePartKey::Hour),
-        "minute" | "minutes" => Some(DatePartKey::Minute),
-        "second" | "seconds" => Some(DatePartKey::Second),
-        "dow" | "weekday" => Some(DatePartKey::DayOfWeek),
-        "doy" => Some(DatePartKey::DayOfYear),
-        "epoch" => Some(DatePartKey::Epoch),
-        "week" | "weeks" => Some(DatePartKey::Week),
-        "isoyear" => Some(DatePartKey::IsoYear),
-        "isodow" => Some(DatePartKey::IsoDayOfWeek),
-        _ => None,
-    }
-}
-
-/// Convert a parsed [`DateTimeField`] to a canonical key.
-#[must_use]
-pub(crate) fn datetime_field_key(field: &DateTimeField) -> Option<DatePartKey> {
+pub(crate) fn extract_field_of(field: &DateTimeField) -> Option<ExtractField> {
     match field {
-        DateTimeField::Year | DateTimeField::Years => Some(DatePartKey::Year),
-        DateTimeField::Month | DateTimeField::Months => Some(DatePartKey::Month),
-        DateTimeField::Day | DateTimeField::Days => Some(DatePartKey::Day),
-        DateTimeField::Hour | DateTimeField::Hours => Some(DatePartKey::Hour),
-        DateTimeField::Minute | DateTimeField::Minutes => Some(DatePartKey::Minute),
-        DateTimeField::Second | DateTimeField::Seconds => Some(DatePartKey::Second),
-        // PostgreSQL EXTRACT(DOW/DOY ...) uses Dow/Doy variants, not the
-        // MySQL-style DayOfWeek/DayOfYear variants. Map both so either form
-        // works.
-        DateTimeField::Dow | DateTimeField::DayOfWeek => Some(DatePartKey::DayOfWeek),
-        DateTimeField::Doy | DateTimeField::DayOfYear => Some(DatePartKey::DayOfYear),
-        DateTimeField::Epoch => Some(DatePartKey::Epoch),
-        DateTimeField::Week(_) | DateTimeField::Weeks | DateTimeField::IsoWeek => {
-            Some(DatePartKey::Week)
+        DateTimeField::Custom(name) => ExtractField::parse(&name.value),
+        field => ExtractField::parse(&field.to_string()),
+    }
+}
+
+/// Whether `field` reads the UTC offset of an instant rather than its wall
+/// clock.
+#[must_use]
+pub(crate) const fn reads_offset(field: ExtractField) -> bool {
+    matches!(
+        field,
+        ExtractField::Timezone | ExtractField::TimezoneHour | ExtractField::TimezoneMinute
+    )
+}
+
+/// How SQLite reads one wall clock field of a date or time value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SqliteDatePart {
+    /// `unixepoch(x, 'subsec')`, since `strftime('%s', x)` drops the fraction
+    /// PostgreSQL carries. SQLite holds milliseconds where PostgreSQL holds
+    /// microseconds, so the two agree to three decimal places and no further.
+    Epoch,
+    /// `CAST(strftime('%f', x) AS REAL)`, the seconds with their fraction.
+    Seconds,
+    /// `CAST(strftime(format, x) AS INTEGER)`.
+    Integer(&'static str),
+}
+
+impl SqliteDatePart {
+    /// The reading of `field`, `None` for a field SQLite has none of.
+    #[must_use]
+    pub(crate) const fn of(field: ExtractField) -> Option<Self> {
+        Some(match field {
+            ExtractField::Epoch => Self::Epoch,
+            ExtractField::Second => Self::Seconds,
+            ExtractField::Year => Self::Integer("%Y"),
+            ExtractField::Month => Self::Integer("%m"),
+            ExtractField::Day => Self::Integer("%d"),
+            ExtractField::Hour => Self::Integer("%H"),
+            ExtractField::Minute => Self::Integer("%M"),
+            ExtractField::DayOfWeek => Self::Integer("%w"),
+            ExtractField::DayOfYear => Self::Integer("%j"),
+            // %V is the ISO week, Monday based, where %W is Sunday based and
+            // disagrees at every year boundary. Same for %G against %Y and %u
+            // against %w.
+            ExtractField::Week => Self::Integer("%V"),
+            ExtractField::IsoYear => Self::Integer("%G"),
+            ExtractField::IsoDayOfWeek => Self::Integer("%u"),
+            _ => return None,
+        })
+    }
+
+    /// The read of this part out of `value_expr`.
+    #[must_use]
+    pub(crate) fn of_value(self, value_expr: Expr) -> Expr {
+        let (format, data_type) = match self {
+            Self::Epoch => return build_subsecond_unixepoch_call(value_expr),
+            Self::Seconds => ("%f", DataType::Real),
+            Self::Integer(format) => (format, DataType::Integer(None)),
+        };
+        Expr::Cast {
+            expr: Box::new(build_strftime_call(format, value_expr)),
+            data_type,
+            format: None,
+            kind: CastKind::Cast,
         }
-        DateTimeField::Isoyear => Some(DatePartKey::IsoYear),
-        DateTimeField::Isodow => Some(DatePartKey::IsoDayOfWeek),
-        _ => None,
-    }
-}
-
-/// Convert a canonical key to SQLite `strftime` format and cast type.
-#[must_use]
-pub(crate) fn strftime_mapping_for_key(key: DatePartKey) -> (&'static str, DataType) {
-    match key {
-        DatePartKey::Year => ("%Y", DataType::Integer(None)),
-        DatePartKey::Month => ("%m", DataType::Integer(None)),
-        DatePartKey::Day => ("%d", DataType::Integer(None)),
-        DatePartKey::Hour => ("%H", DataType::Integer(None)),
-        DatePartKey::Minute => ("%M", DataType::Integer(None)),
-        DatePartKey::Second => ("%f", DataType::Real),
-        DatePartKey::DayOfWeek => ("%w", DataType::Integer(None)),
-        DatePartKey::DayOfYear => ("%j", DataType::Integer(None)),
-        // `build_date_part_expr` answers EPOCH before reaching here, so `%s`,
-        // which has no fractional part, is never emitted.
-        DatePartKey::Epoch => ("%s", DataType::Real),
-        // %V is the ISO week, Monday based, where %W is Sunday based and
-        // disagrees at every year boundary. Same for %G against %Y and %u
-        // against %w.
-        DatePartKey::Week => ("%V", DataType::Integer(None)),
-        DatePartKey::IsoYear => ("%G", DataType::Integer(None)),
-        DatePartKey::IsoDayOfWeek => ("%u", DataType::Integer(None)),
-    }
-}
-
-/// The whole of one date part, which for `EPOCH` is not a `strftime` call.
-///
-/// `strftime('%s', x)` answers whole seconds, so it drops the fraction
-/// PostgreSQL carries. `unixepoch(x, 'subsec')` keeps it, and is SQLite 3.42,
-/// inside the declared floor. SQLite holds milliseconds where PostgreSQL holds
-/// microseconds, so the two agree to three decimal places and no further.
-#[must_use]
-pub(crate) fn build_date_part_expr(key: DatePartKey, value_expr: Expr) -> Expr {
-    if key == DatePartKey::Epoch {
-        return build_subsecond_unixepoch_call(value_expr);
-    }
-    let (format_str, cast_type) = strftime_mapping_for_key(key);
-    Expr::Cast {
-        expr: Box::new(build_strftime_call(format_str, value_expr)),
-        data_type: cast_type,
-        format: None,
-        kind: CastKind::Cast,
     }
 }
 

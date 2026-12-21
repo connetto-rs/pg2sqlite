@@ -260,6 +260,22 @@ fn date_part_epoch() {
     assert_eq!(eval_dt_f64("date_part('epoch', ts)"), Some(1_709_647_629.0));
 }
 
+/// PostgreSQL 18 reads `y` and `secs` as `year` and `second`, in `date_part`
+/// and in `EXTRACT` alike.
+#[test]
+fn field_aliases_read_as_postgresql_reads_them() {
+    assert_eq!(eval_dt_i64("date_part('y', ts)"), Some(2024));
+    assert_eq!(eval_dt_i64("EXTRACT(y FROM ts)"), Some(2024));
+    assert_eq!(eval_dt_f64("date_part('secs', ts)"), Some(9.0));
+}
+
+/// PostgreSQL 18 refuses `weekday` with `unit "weekday" not recognized`.
+#[test]
+fn a_field_postgresql_does_not_recognize_is_refused() {
+    let err = translate_err(&format!("{DT_DDL}\nSELECT date_part('weekday', ts) FROM t;"));
+    assert!(err.contains("weekday"), "expected a refusal naming the field, got: {err}");
+}
+
 // ── date_trunc
 // ────────────────────────────────────────────────────────────────
 
