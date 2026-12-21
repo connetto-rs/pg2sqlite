@@ -598,3 +598,65 @@ fn reads_temporary_relation<DB: sql_traits::traits::DatabaseLike>(
     }
     Ok(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use sql_traits::{
+        prelude::ParserDBDialect,
+        structs::{ParserDB, ParserDBBuilder, ViewMetadata},
+    };
+    use sqlparser::dialect::PostgreSqlDialect;
+
+    use super::*;
+
+    #[test]
+    fn declared_view_refuses_ambiguous_destination() -> Result<(), sql_traits::errors::Error> {
+        let written = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE VIEW public.visible AS SELECT 1 AS value",
+        )?;
+        let view = Arc::new(
+            written
+                .views()
+                .next()
+                .ok_or(sqlparser::parser::ParserError::ParserError(
+                    "Expected a stored view".to_owned(),
+                ))?
+                .clone(),
+        );
+        let query = Box::new(view.declaration().query().clone());
+        let schema: ParserDB =
+            ParserDBBuilder::new("translation_db".to_owned(), ParserDBDialect::default())
+                .add_view(Arc::clone(&view), ViewMetadata::default())
+                .add_view(view, ViewMetadata::default())
+                .into();
+        let declaration = CreateView {
+            or_alter: false,
+            or_replace: false,
+            materialized: false,
+            secure: false,
+            copy_grants: false,
+            name: ObjectName::from(vec![Ident::new("public"), Ident::new("visible")]),
+            name_before_not_exists: false,
+            columns: Vec::new(),
+            query,
+            options: CreateTableOptions::default(),
+            cluster_by: Vec::new(),
+            comment: None,
+            if_not_exists: false,
+            temporary: false,
+            to: None,
+            params: None,
+            with_no_schema_binding: false,
+            check_option: None,
+        };
+
+        assert!(matches!(
+            Source::declared(&declaration, &written, &schema),
+            Err(Error::LookupError(LookupError::AmbiguousTableLookup { .. }))
+        ));
+        Ok(())
+    }
+}
