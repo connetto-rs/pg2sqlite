@@ -74,6 +74,21 @@ fn initialized(
 }
 
 #[test]
+fn a_statement_emitting_nothing_leaves_the_script_unchanged() {
+    let translate = |sql: &str| {
+        Pg2Sqlite::default()
+            .sql(sql)
+            .expect("parse")
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect("translate")
+    };
+    assert_eq!(
+        translate("CREATE ROLE reader; CREATE TABLE notes (id INT PRIMARY KEY);"),
+        translate("CREATE TABLE notes (id INT PRIMARY KEY);"),
+    );
+}
+
+#[test]
 fn a_failed_source_transaction_rolls_back_both_file_initializers() {
     let sql = "BEGIN;
         CREATE TABLE notes(id INT PRIMARY KEY);
