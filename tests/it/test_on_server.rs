@@ -647,6 +647,36 @@ fn catalog_literal_subquery_check(predicate: &str) {
 }
 
 #[test]
+fn literal_cast_beside_array_subquery_keeps_projection_type() {
+    let policy = |predicate: &str| {
+        format!(
+            "CREATE ROLE member;
+             CREATE TABLE projects (id TEXT PRIMARY KEY);
+             CREATE TABLE orders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id));
+             GRANT SELECT ON projects, orders TO member;
+             ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY orders_read ON orders FOR SELECT TO member USING ({predicate});"
+        )
+    };
+    let options = notes_options();
+    let canonical =
+        policy("project_id = 'example' AND project_id IN (SELECT projects.id FROM projects)");
+    let expected = local(&canonical).translate_to_sql(&options).expect("IN projection type");
+    let sql = policy(
+        "project_id = 'example'::text AND project_id = ANY (ARRAY(SELECT projects.id FROM projects))",
+    );
+    assert_eq!(
+        local(&sql).translate_to_sql(&options).expect("local array projection type"),
+        expected
+    );
+    assert_eq!(
+        on_server(&sql, |server| server.translate_to_sql(&options))
+            .expect("server array projection type"),
+        expected
+    );
+}
+
+#[test]
 fn catalog_literal_subquery_numeric_check() {
     catalog_literal_subquery_check("EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5)");
 }

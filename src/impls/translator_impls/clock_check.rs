@@ -177,8 +177,10 @@ fn clock_expression<DB: sql_traits::traits::DatabaseLike>(
     emit: WarningSink<'_>,
 ) -> Option<Expr> {
     let mut warnings: Vec<TranslationWarning> = Vec::new();
+    let check_options = options.without_subqueries();
+    let catalog_options = check_options.with_catalog_expression();
     let condition = sqlparser_expr_eval::minimal_parentheses(expression.clone())
-        .translate_with_warnings(schema, &options.without_subqueries(), &mut |warning| {
+        .translate_with_warnings(schema, &catalog_options, &mut |warning| {
             warnings.push(warning);
         })
         .ok()

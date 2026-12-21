@@ -175,7 +175,8 @@ fn body<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Body, Error> {
     let written = options.written_schema().unwrap_or(schema);
     let pinned = super::view_outputs::pin_outputs(source.query, written)?;
-    let mut query = pinned.translate_with_warnings(schema, options, emit)?;
+    let catalog_options = options.with_catalog_expression();
+    let mut query = pinned.translate_with_warnings(schema, &catalog_options, emit)?;
     let unfiltered = retarget_reads(&mut query, source, schema, options, checked, emit)?;
     if source.security_barrier {
         query = super::cte::fenced(query);

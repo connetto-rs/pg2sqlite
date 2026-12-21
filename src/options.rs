@@ -425,7 +425,7 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// Whether every relation available to the input is present in the schema.
     schema_is_complete: bool,
     subqueries_allowed: bool,
-    literal_casts_normalized: bool,
+    literal_casts_normalized: Option<bool>,
     /// The schema as the statement being translated was written, which names
     /// a wildcard's columns before a later column change.
     written_schema: Option<&'a DB>,
@@ -531,7 +531,7 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     parameter_types: &'a [sqlparser::ast::DataType],
     schema_is_complete: bool,
     subqueries_allowed: bool,
-    literal_casts_normalized: bool,
+    literal_casts_normalized: Option<bool>,
     written_schema: Option<&'a DB>,
     body_key_schema: Option<&'a DB>,
     running_as: Option<crate::impls::translator_impls::definer::ActionOwner<'a, DB>>,
@@ -624,7 +624,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             parameter_types: &[],
             schema_is_complete: false,
             subqueries_allowed: true,
-            literal_casts_normalized: false,
+            literal_casts_normalized: None,
             written_schema: None,
             body_key_schema: None,
             running_as: None,
@@ -646,9 +646,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         context
     }
 
-    /// Whether this expression's literal casts have been normalized.
+    /// Whether literal cast normalization is disabled or complete.
     pub(crate) fn literal_casts_normalized(&self) -> bool {
-        self.literal_casts_normalized
+        self.literal_casts_normalized.unwrap_or(true)
+    }
+
+    /// The same context normalizing expressions stored in the catalog.
+    pub(crate) fn with_catalog_expression(&self) -> TranslationContext<'_, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.literal_casts_normalized = Some(false);
+        fields.into_context(self.scope, self.outer)
     }
 
     /// The same scope recording whether its current expression is normalized.
@@ -657,7 +664,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         normalized: bool,
     ) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
-        fields.literal_casts_normalized = normalized;
+        fields.literal_casts_normalized = self.literal_casts_normalized.map(|_| normalized);
         fields.into_context(self.scope, self.outer)
     }
 
@@ -796,6 +803,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.declaration = Some(declaration);
+        fields.literal_casts_normalized =
+            matches!(declaration, Declaration::Policy(_)).then_some(false);
         fields.into_context(self.scope, self.outer)
     }
 
@@ -966,7 +975,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             parameter_types: &[],
             schema_is_complete: self.schema_is_complete,
             subqueries_allowed: self.subqueries_allowed,
-            literal_casts_normalized: false,
+            literal_casts_normalized: None,
             written_schema: None,
             body_key_schema: self.body_key_schema,
             running_as: self.running_as,
@@ -1635,7 +1644,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             parameter_types: &[],
             schema_is_complete: false,
             subqueries_allowed: true,
-            literal_casts_normalized: false,
+            literal_casts_normalized: None,
             written_schema: None,
             body_key_schema: None,
             running_as: None,
