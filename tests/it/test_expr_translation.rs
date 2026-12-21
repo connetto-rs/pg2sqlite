@@ -862,9 +862,9 @@ fn extract_unsupported_field_message_lists_week_isodow_isoyear() {
         .translate_to_sql(&Pg2SqliteOptions::default())
         .expect_err("EXTRACT(QUARTER) must fail")
         .to_string();
-    assert!(err.contains("WEEK"), "EXTRACT refusal must list WEEK, got: {err}");
-    assert!(err.contains("ISODOW"), "EXTRACT refusal must list ISODOW, got: {err}");
-    assert!(err.contains("ISOYEAR"), "EXTRACT refusal must list ISOYEAR, got: {err}");
+    assert!(err.contains("week"), "EXTRACT refusal must list week, got: {err}");
+    assert!(err.contains("isodow"), "EXTRACT refusal must list isodow, got: {err}");
+    assert!(err.contains("isoyear"), "EXTRACT refusal must list isoyear, got: {err}");
 }
 
 /// to_char with MS code must name "MS" in the refusal, not just "M". R2-LOW.

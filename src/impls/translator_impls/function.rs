@@ -1,5 +1,6 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Function` type.
+use sql_values::postgres::ExtractField;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, DuplicateTreatment, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, UnaryOperator, Value,
@@ -18,8 +19,8 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         datetime_helpers::{
-            DatePartKey, build_date_trunc_quarter_call, build_date_trunc_week_call,
-            build_date_trunc_year_span_call, build_strftime_call, parse_date_part_key,
+            build_date_trunc_quarter_call, build_date_trunc_week_call,
+            build_date_trunc_year_span_call, build_strftime_call, reads_offset,
         },
         expr_helpers::{case_when, is_not_null, is_null},
         function_helpers::{
@@ -2089,35 +2090,26 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 reject_over_on_scalar(&func)?;
                 let (field_str, ts_expr) =
                     literal_field_argument(&self.args, "date_part", "'year'")?;
-                // The offset fields answer the instant's UTC offset.
-                if matches!(field_str.as_str(), "timezone" | "timezone_hour" | "timezone_minute") {
-                    let operation = format!("date_part('{field_str}', {ts_expr})");
-                    return zoned_offset_of(
-                        field_str.as_str(),
-                        ts_expr,
-                        &operation,
-                        schema,
-                        options,
-                        emit,
-                    );
-                }
-                let key = parse_date_part_key(&field_str).ok_or_else(|| {
+                let field = ExtractField::parse(&field_str).ok_or_else(|| {
                     crate::errors::Error::forward_refusal(format!(
-                        "date_part('{field_str}', ...) is not supported in SQLite. \
-                                 Supported fields: year, month, day, hour, minute, second, \
-                                 week, dow, doy, epoch."
+                        "date_part('{field_str}', ...): PostgreSQL answers \
+                         `unit \"{field_str}\" not recognized`"
                     ))
                 })?;
+                let operation = format!("date_part('{field_str}', {ts_expr})");
+                // The offset fields answer the instant's UTC offset.
+                if reads_offset(field) {
+                    return zoned_offset_of(field, ts_expr, &operation, schema, options, emit);
+                }
                 // The same composite `extract(epoch from (a - b))` takes,
                 // spelled as a function.
-                if key == DatePartKey::Epoch
+                if field == ExtractField::Epoch
                     && let Some(result) =
                         epoch_of_temporal_difference(ts_expr, schema, options, emit)
                 {
                     return result;
                 }
-                let operation = format!("date_part('{field_str}', {ts_expr})");
-                zoned_date_part(key, ts_expr, &operation, schema, options, emit)
+                zoned_date_part(field, ts_expr, &operation, schema, options, emit)
             }
             FunctionTranslation::ToChar => {
                 reject_over_on_scalar(&func)?;
