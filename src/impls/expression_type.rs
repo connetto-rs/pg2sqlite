@@ -13,7 +13,11 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
-use sqlparser_expr_eval::syntax::boolean_by_construction;
+use sqlparser_expr_eval::{
+    literal_type,
+    sql_values::postgres::{BuiltinType, number_literal_type},
+    syntax::{boolean_by_construction, signed_number},
+};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -47,6 +51,15 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Cow<'e, str>>, Error> {
+    // PostgreSQL folds the minuses into the constant, so
+    // `-9223372036854775808` is a `bigint` whose digits alone are `numeric`.
+    if let Expr::UnaryOp { op: UnaryOperator::Minus, .. } = expr
+        && let Some((digits, negated)) = signed_number(expr, false)
+    {
+        return Ok(number_literal_type(digits, negated)
+            .and_then(builtin_type_name)
+            .map(Cow::Borrowed));
+    }
     Ok(match expr {
         Expr::Nested(inner) => type_name(inner, schema, options)?,
         Expr::Cast { data_type, .. } => Some(normalize_sqlparser_type(data_type)),
@@ -245,30 +258,20 @@ pub(crate) fn parse_type_name(name: &str) -> Option<DataType> {
 /// The type PostgreSQL gives a literal, or [`None`] for one it does not
 /// type on sight.
 fn literal_type_name(value: &Value) -> Option<&'static str> {
-    match value {
-        Value::Null
-        | Value::SingleQuotedString(_)
-        | Value::DollarQuotedString(_)
-        | Value::EscapedStringLiteral(_)
-        | Value::UnicodeStringLiteral(_) => Some(UNKNOWN),
-        Value::Boolean(_) => Some("BOOLEAN"),
-        Value::Number(digits, _) => Some(number_type_name(digits)),
-        _ => None,
-    }
+    builtin_type_name(literal_type(value)?)
 }
 
-/// `integer`, `bigint` or `numeric`, the narrowest of them that holds the
-/// numeric literal `digits`, as PostgreSQL's scanner picks.
-fn number_type_name(digits: &str) -> &'static str {
-    if digits.contains(['.', 'e', 'E']) {
-        "NUMERIC"
-    } else if digits.parse::<i32>().is_ok() {
-        "INT"
-    } else if digits.parse::<i64>().is_ok() {
-        "BIGINT"
-    } else {
-        "NUMERIC"
-    }
+/// The name [`type_name`] spells a literal's type with, or [`None`] for a
+/// type it does not name.
+fn builtin_type_name(builtin: BuiltinType) -> Option<&'static str> {
+    Some(match builtin {
+        BuiltinType::Unknown => UNKNOWN,
+        BuiltinType::Boolean => "BOOLEAN",
+        BuiltinType::Integer => "INT",
+        BuiltinType::Bigint => "BIGINT",
+        BuiltinType::Numeric(_) => "NUMERIC",
+        _ => return None,
+    })
 }
 
 /// The type `call` returns, resolved by sql-traits against the schema and

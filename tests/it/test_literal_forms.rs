@@ -34,6 +34,29 @@ fn refusal(pg: &str) -> String {
         .to_string()
 }
 
+/// The first column `select` answers, translated and run.
+fn selected(select: &str) -> Vec<Option<String>> {
+    run_translated_with(&format!("{select};"), &Pg2SqliteOptions::default())
+}
+
+#[test]
+fn integer_spellings_divide_as_the_integers_postgresql_types_them() {
+    // PostgreSQL 18 types 0xff and 1_000 integer, and -9223372036854775808
+    // bigint.
+    assert_eq!(selected("SELECT 0xff / 2"), vec![Some("127".to_string())]);
+    assert_eq!(selected("SELECT 1_000 / 3"), vec![Some("333".to_string())]);
+    assert_eq!(
+        selected("SELECT -9223372036854775808 / 2"),
+        vec![Some("-4611686018427387904".to_string())]
+    );
+}
+
+#[test]
+fn an_integer_spelling_argument_reads_as_its_value() {
+    // PostgreSQL 18 answers 1.23.
+    assert_eq!(selected("SELECT round(1.2345, 0x2)::text"), vec![Some("1.23".to_string())]);
+}
+
 #[test]
 fn a_dollar_quoted_literal_stores_its_text() {
     assert_eq!(stored("$$hello$$"), vec![Some("hello".to_string())]);
