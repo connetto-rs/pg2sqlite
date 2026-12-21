@@ -120,6 +120,15 @@ CREATE POLICY docs_read ON docs FOR SELECT USING (id IN (SELECT docs_with()));
     }
 }
 
+#[test]
+fn stored_catalog_names_print_alike_over_both_catalogs() {
+    let options = notes_options();
+    assert_eq!(
+        local(NOTES).translate_to_sql(&options).expect("local translation"),
+        on_server(NOTES, |server| server.translate_to_sql(&options)).expect("server translation"),
+    );
+}
+
 const NOTES: &str = "CREATE ROLE member;
 CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL);
 GRANT SELECT, INSERT ON notes TO member;
