@@ -12,8 +12,9 @@ use sql_traits::{
     utils::walk::{Walk, walk_statements_mut},
 };
 use sqlparser::ast::{
-    AlterTableOperation, ColumnOption, CreateTable, CreateTrigger, FromTable, ObjectName,
-    ObjectNamePart, ObjectType, SetExpr, Statement, TableConstraint, TableFactor, TableObject,
+    AlterTableOperation, ColumnOption, CreateTable, CreateTableOptions, CreateTrigger, CreateView,
+    Expr, FromTable, Ident, ObjectName, ObjectNamePart, ObjectType, SetExpr, SqlOption, Statement,
+    TableConstraint, TableFactor, TableObject, Value, ViewColumnDef,
 };
 
 #[cfg(not(feature = "std"))]
@@ -21,7 +22,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        object_name::{last_ident_value_or_display, quoted_ident},
+        object_name::{last_ident_value_or_display, quoted_ident, written_ident},
         privileges::has_backing_table,
         scoped_relations::relation_occurrences,
         translator_impls::{
@@ -29,7 +30,6 @@ use crate::{
             overlay::{is_overlaid, is_overlay_table},
             reentry::is_marker_table,
             rls::resolve_trigger_table_name,
-            table_shape::creation,
         },
     },
     manifest::Placement,
@@ -352,6 +352,50 @@ fn earlier_creation<DB: sql_traits::traits::DatabaseLike>(
         .views()
         .find(|view| !view.is_temporary() && view.view_name().eq_ignore_ascii_case(name))
         .map(creation))
+}
+
+/// The `CREATE VIEW` declaring `view` as its schema holds it.
+fn creation<T: ViewLike>(view: &T) -> Statement {
+    let spelled = written_ident;
+    let mut name = Vec::with_capacity(2);
+    if let Some(qualifier) = view.view_schema() {
+        name.push(spelled(qualifier, view.view_schema_is_quoted()));
+    }
+    name.push(spelled(view.view_name(), view.view_name_is_quoted()));
+    let options = if view.is_security_invoker() {
+        CreateTableOptions::With(vec![SqlOption::KeyValue {
+            key: ObjectName::from(vec![Ident::new("security_invoker")]),
+            value: Expr::Value(Value::Boolean(true).with_empty_span()),
+        }])
+    } else {
+        CreateTableOptions::None
+    };
+    Statement::CreateView(CreateView {
+        or_alter: false,
+        or_replace: false,
+        materialized: false,
+        secure: false,
+        name: ObjectName::from(name),
+        name_before_not_exists: false,
+        columns: view
+            .declared_column_names()
+            .iter()
+            .map(|(column, quoted)| {
+                ViewColumnDef { name: spelled(column, *quoted), data_type: None, options: None }
+            })
+            .collect(),
+        query: Box::new(view.definition().clone()),
+        options,
+        cluster_by: Vec::new(),
+        comment: None,
+        with_no_schema_binding: false,
+        if_not_exists: false,
+        temporary: view.is_temporary(),
+        to: None,
+        params: None,
+        copy_grants: false,
+        check_option: None,
+    })
 }
 
 /// The fresh-file selections that replay a source unit.
