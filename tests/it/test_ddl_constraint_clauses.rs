@@ -95,51 +95,24 @@ fn primary_key_include_is_dropped_with_warning_and_runs() {
 // 2. CHECK … NOT ENFORCED / ENFORCED
 // ---------------------------------------------------------------------------
 
-/// `CHECK (x > 0) NOT ENFORCED` is a MySQL spelling; PostgreSQL 17 rejects it.
-/// The translator must refuse it at both the column and table constraint level.
 #[test]
-fn check_not_enforced_column_level_is_refused() {
-    // sqlparser may or may not parse this under PostgreSqlDialect; if it does,
-    // the translator must refuse it.
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY, x INT CHECK (x > 0) NOT ENFORCED);";
-    match translate(sql) {
-        Err(e) => {
-            let msg = e.to_string();
-            assert!(
-                msg.contains("ENFORCED") || msg.contains("enforced"),
-                "refusal must name NOT ENFORCED: {msg}"
-            );
+fn check_not_enforced_accepts_violating_rows() {
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY CHECK (id > 0), x INT CHECK (x > 0) NOT ENFORCED)",
+        "CREATE TABLE t (id INT PRIMARY KEY CHECK (id > 0), x INT, CHECK (x > 0) NOT ENFORCED)",
+        "CREATE TABLE t (id INT PRIMARY KEY CHECK (id > 0), x INT); ALTER TABLE t ADD CONSTRAINT positive CHECK (x > 0) NOT ENFORCED",
+    ] {
+        let statements = translate(sql).expect("unenforced checks translate");
+        let mut connection = SqliteConnection::establish(":memory:").unwrap();
+        for statement in statements {
+            connection.batch_execute(&statement).unwrap();
         }
-        Ok(stmts) => {
-            // If the parser accepted it and we emitted SQL, SQLite must also
-            // accept it — but this path indicates an unhandled passthrough.
-            // Force the test to observe the SQL so we can see what happened.
-            panic!(
-                "CHECK NOT ENFORCED passed through without refusal; emitted: {}",
-                stmts.join("; ")
-            );
-        }
-    }
-}
-
-/// Table-level CHECK … NOT ENFORCED must also be refused.
-#[test]
-fn check_not_enforced_table_level_is_refused() {
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY, x INT, CHECK (x > 0) NOT ENFORCED);";
-    match translate(sql) {
-        Err(e) => {
-            let msg = e.to_string();
-            assert!(
-                msg.contains("ENFORCED") || msg.contains("enforced"),
-                "refusal must name NOT ENFORCED: {msg}"
-            );
-        }
-        Ok(stmts) => {
-            panic!(
-                "CHECK NOT ENFORCED passed through without refusal; emitted: {}",
-                stmts.join("; ")
-            );
-        }
+        connection.batch_execute("INSERT INTO t VALUES (1, -1)").unwrap();
+        connection.batch_execute("UPDATE t SET x = -2 WHERE id = 1").unwrap();
+        let value: i64 =
+            crate::helpers::raw_query::query_value(&mut connection, "SELECT x FROM t", []).unwrap();
+        assert_eq!(value, -2);
+        assert!(connection.batch_execute("INSERT INTO t VALUES (-1, 1)").is_err());
     }
 }
 

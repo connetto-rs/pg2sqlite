@@ -268,8 +268,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
     }
 }
 
-/// The triggers filling a column of `columns` that `check` reads, none for a
-/// check the table translation refuses as `NOT ENFORCED`.
+/// The triggers filling a column of `columns` that an enforced `check` reads.
 fn check_fillers<'f, 'c>(
     check: &CheckConstraint,
     columns: &[&'c Ident],

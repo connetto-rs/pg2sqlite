@@ -79,6 +79,31 @@ fn a_clock_check_admits_a_row_stamped_now_and_null_and_refuses_one_an_hour_ahead
     );
 }
 
+#[test]
+fn not_enforced_clock_checks_leave_enforced_checks_active() {
+    let schema = "CREATE TABLE stamped (
+        id INT PRIMARY KEY CHECK (id > 0),
+        started_at TIMESTAMPTZ CHECK (started_at <= now()) NOT ENFORCED,
+        note TEXT,
+        CHECK (started_at >= now() + interval '1 day') NOT ENFORCED)";
+    let mut connection = helpers::apply_default(schema).expect("the translated table applies");
+    let ahead = stamp(&mut connection, "+1 hour");
+    insert(&mut connection, 1, Some(&ahead)).unwrap();
+    let behind = stamp(&mut connection, "-1 hour");
+    diesel::update(stamped::table.find(1))
+        .set(stamped::started_at.eq(&behind))
+        .execute(&mut connection)
+        .unwrap();
+    assert_eq!(
+        stamped::table
+            .select(stamped::started_at)
+            .first::<Option<String>>(&mut connection)
+            .unwrap(),
+        Some(behind)
+    );
+    assert!(insert(&mut connection, -1, Some(&ahead)).is_err());
+}
+
 /// Whether the statement applies the server's rows.
 static EXEMPT: AtomicBool = AtomicBool::new(true);
 

@@ -223,10 +223,12 @@ pub(crate) fn check_clauses(trigger: &CreateTrigger) -> Result<(), Error> {
     if let Some(ConstraintCharacteristics { deferrable, initially, enforced }) =
         &trigger.characteristics
     {
-        if enforced.is_some() {
-            return Err(Error::forward_refusal(
-                "a constraint trigger takes no ENFORCED or NOT ENFORCED clause in PostgreSQL.",
-            ));
+        if let Some(enforced) = enforced {
+            let clause = if *enforced { "ENFORCED" } else { "NOT ENFORCED" };
+            return Err(Error::Postgres {
+                sqlstate: sqlstate::pg::FEATURE_NOT_SUPPORTED,
+                message: format!("TRIGGER constraints cannot be marked {clause}"),
+            });
         }
         if *deferrable == Some(false) && *initially == Some(DeferrableInitial::Deferred) {
             return Err(Error::forward_refusal(

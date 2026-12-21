@@ -461,19 +461,41 @@ fn a_server_trigger_s_untranslated_when_leaves_every_update_to_it() {
 }
 
 #[test]
-fn a_filled_check_marked_not_enforced_is_refused_as_such() {
+fn a_filled_check_marked_not_enforced_accepts_violating_updates() {
     let schema = SCHEMA.replacen(
         "CHECK (parent_kind <> 'ownable')",
         "CHECK (parent_kind <> 'ownable') NOT ENFORCED",
         1,
     );
     assert_ne!(schema, SCHEMA);
-    let error = Pg2Sqlite::default()
-        .sql(&schema)
-        .expect("parse")
-        .translate(&options())
-        .expect_err("SQLite cannot keep a check it does not enforce");
-    assert!(error.to_string().contains("NOT ENFORCED"), "{error}");
+    let mut connection =
+        helpers::apply_with_options(&schema, &options()).expect("apply the replica");
+    diesel::insert_into(children::table)
+        .values((
+            children::id.eq(1),
+            children::parent_id.eq(7),
+            children::parent_kind.eq("ownable"),
+            children::previous_kind.eq(""),
+        ))
+        .execute(&mut connection)
+        .unwrap();
+    diesel::update(children::table)
+        .set(children::parent_kind.eq("ownable"))
+        .execute(&mut connection)
+        .unwrap();
+    assert_eq!(
+        children::table
+            .select(children::parent_kind)
+            .first::<Option<String>>(&mut connection)
+            .unwrap(),
+        Some("ownable".to_owned())
+    );
+    assert!(
+        diesel::update(children::table)
+            .set(children::note.eq(""))
+            .execute(&mut connection)
+            .is_err()
+    );
 }
 
 #[test]

@@ -165,8 +165,7 @@ impl Withheld {
 
     /// `create_table` without the `NOT NULL`s of the withheld columns, the
     /// checks reading one and the `NULLS NOT DISTINCT` of a key over one,
-    /// which stays a plain key. A `NOT ENFORCED` check stays for the table
-    /// translation to refuse.
+    /// which stays a plain key.
     pub(crate) fn release<'t>(&self, create_table: &'t CreateTable) -> Cow<'t, CreateTable> {
         let columns: Vec<Cow<'_, ColumnDef>> =
             create_table.columns.iter().map(|column| self.release_column(column)).collect();
