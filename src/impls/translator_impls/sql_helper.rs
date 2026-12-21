@@ -32,10 +32,10 @@ use alloc::{borrow::Cow, rc::Rc};
 use core::{borrow::Borrow, convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
-    errors::LookupError,
     structs::{
-        Assumption, ColumnDefinition, Deployment, ExpressionContext, ExpressionScope, FunctionKind,
-        IdentifierCase, Raising, ReturnedOutput, ReturnedValue, TargetName, UnqualifiedName,
+        Assumption, CallResolution, ColumnDefinition, Deployment, ExpressionContext,
+        ExpressionScope, FunctionKind, IdentifierCase, Raising, ReturnedOutput, ReturnedValue,
+        TargetName, UnqualifiedName,
     },
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, RoleLike, SchemaLike, TableLike,
@@ -84,80 +84,117 @@ use crate::{
         },
     },
     options::{InlinedBody, TranslationContext},
-    traits::{TranslatorWithContext, schema::lookup_target},
+    traits::TranslatorWithContext,
     warnings::WarningSink,
 };
 
 type Role<DB> = <DB as DatabaseLike>::Role;
 
-/// The function the schema declares under `name`, outside `pg_catalog`.
-///
-/// `None` for a name the schema does not declare, for a builtin, which
-/// resolves to `pg_catalog`, and for an unqualified name the destination
-/// registers under `with_user_defined_functions`, which is a claim the caller
-/// made about that very name.
-///
-/// # Errors
-///
-/// Propagates a lookup failure, an overloaded name among them.
+/// The declared overload selected by `call`, excluding destination functions.
 pub(crate) fn declared_helper<'s, DB: sql_traits::traits::DatabaseLike>(
-    name: &ObjectName,
+    call: &Function,
     schema: &'s DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<&'s DB::Function>, Error> {
-    if let [ObjectNamePart::Identifier(name)] = name.0.as_slice()
+    if let [ObjectNamePart::Identifier(name)] = call.name.0.as_slice()
         && options.declares_user_defined_function(&name.value)
     {
         return Ok(None);
     }
-    schema_helper(name, schema)
+    schema_helper(call, schema, options)
 }
 
-/// The function the schema declares under `name`, outside `pg_catalog`, or
-/// `None` for a name the schema does not declare and for a builtin.
-///
-/// # Errors
-///
-/// Propagates a lookup failure, an overloaded name among them.
+/// The declared overload selected by `call`, outside `pg_catalog`.
 pub(crate) fn schema_helper<'s, DB: sql_traits::traits::DatabaseLike>(
-    name: &ObjectName,
+    call: &Function,
     schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Option<&'s DB::Function>, Error> {
-    let Some(target) = lookup_target(name) else { return Ok(None) };
-    match schema.resolve_target_function(target.clone(), IdentifierCase::AsWritten) {
-        Ok(function) => Ok(function.filter(|function| !in_pg_catalog(*function))),
-        // The catalog holds the name, so the ambiguous lookup settles to the
-        // builtins.
-        Err(LookupError::AmbiguousFunctionLookup { .. }) if pg_catalog_holds(schema, &target) => {
-            Ok(None)
+    let mut reached = false;
+    let mut declared = false;
+    for function in schema.functions_reached_by(call, IdentifierCase::AsWritten)? {
+        reached = true;
+        if !in_pg_catalog(function) {
+            declared = true;
+            break;
         }
-        Err(error) => Err(error.into()),
     }
+    if !declared
+        && (reached
+            || !last_ident(&call.name).is_some_and(|name| {
+                schema.functions_named(&name.value).any(|function| !in_pg_catalog(function))
+            }))
+    {
+        return Ok(None);
+    }
+    Ok(resolved_function(call, schema, options)?.filter(|function| !in_pg_catalog(*function)))
+}
+
+/// The function selected by the call's argument types.
+fn resolved_function<'schema, DB: sql_traits::traits::DatabaseLike>(
+    call: &Function,
+    schema: &'schema DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<&'schema DB::Function>, Error> {
+    let argument_types = crate::impls::expression_type::argument_type_names(call, |argument| {
+        crate::impls::expression_type::type_name(argument, schema, options)
+    })?;
+    let argument_types = argument_types.iter().map(Option::as_deref).collect::<Vec<_>>();
+    match resolved_call(call, schema, &argument_types)? {
+        Some(CallResolution::Selected(selected)) => Ok(Some(selected.function())),
+        Some(CallResolution::Undetermined(functions)) => {
+            match functions.as_slice() {
+                [function] => Ok(Some(*function)),
+                functions if functions.iter().any(|function| !in_pg_catalog(*function)) => {
+                    Err(refusal(&call.name, "argument types do not select a single overload"))
+                }
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Resolves argument types, preserving PostgreSQL's call refusals.
+pub(crate) fn resolved_call<'schema, DB: sql_traits::traits::DatabaseLike>(
+    call: &Function,
+    schema: &'schema DB,
+    argument_types: &[Option<&str>],
+) -> Result<Option<CallResolution<'schema, DB>>, Error> {
+    use sql_traits::errors::Unresolved;
+
+    let reason = match schema.resolve_call(call, argument_types, IdentifierCase::AsWritten)? {
+        Some(CallResolution::NotFound) => Unresolved::DoesNotExist,
+        Some(CallResolution::Ambiguous(_)) => Unresolved::NotUnique,
+        Some(CallResolution::UnboundPolymorphic(_)) => Unresolved::PolymorphicUnknown,
+        resolution => return Ok(resolution),
+    };
+    let case = IdentifierCase::AsWritten;
+    let function_name = call
+        .name
+        .0
+        .iter()
+        .filter_map(ObjectNamePart::as_ident)
+        .map(|name| case.compared_form(&name.value, name.quote_style.is_some()).into_owned())
+        .collect::<Vec<_>>()
+        .join(".");
+    let argument_types = argument_types
+        .iter()
+        .map(|argument| {
+            let argument = argument.unwrap_or("unknown");
+            crate::impls::expression_type::parse_type_name(argument)
+                .as_ref()
+                .and_then(sqlparser_expr_eval::builtin_type)
+                .map_or(argument, |data_type| data_type.diagnostic_name())
+                .into()
+        })
+        .collect();
+    Err(sql_traits::errors::Error::UnresolvedCall { function_name, argument_types, reason }.into())
 }
 
 /// Whether `function` is one of PostgreSQL's own.
 pub(crate) fn in_pg_catalog<T: sql_traits::traits::FunctionLike>(function: &T) -> bool {
     function.target_name().schema().is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
-}
-
-/// Whether `pg_catalog` declares the name `target` carries, which settles an
-/// ambiguous name lookup to the builtins, no helper.
-fn pg_catalog_holds<DB: sql_traits::traits::DatabaseLike>(
-    schema: &DB,
-    target: &TargetName<'_>,
-) -> bool {
-    let case = IdentifierCase::AsWritten;
-    let name = case.compared_form(target.name(), target.name_is_quoted());
-    match target.schema() {
-        Some(stored) => case.compared_form(stored, target.schema_is_quoted()) == "pg_catalog",
-        None => {
-            schema.functions_named(target.name()).any(|function| {
-                let stored = function.target_name();
-                case.compared_form(stored.name(), stored.name_is_quoted()) == name
-                    && in_pg_catalog(function)
-            })
-        }
-    }
 }
 
 /// What a call to a `LANGUAGE sql` function the schema declares is written
@@ -195,7 +232,7 @@ pub(crate) fn inlined_call<'s, DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'s, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Inlined>, Error> {
-    let helper = declared_helper(&call.name, schema, options)?;
+    let helper = declared_helper(call, schema, options)?;
     let Some(helper) = helper.filter(|helper| written_in_sql(*helper)) else { return Ok(None) };
     let caller = calling_role(schema, options)?;
     let mut inliner =
@@ -372,7 +409,7 @@ fn expanded_expression<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &TranslationContext<'s, DB>,
 ) -> Option<(Expr, &'s DB::DataType)> {
-    let helper = declared_helper(&call.name, schema, options).ok()??;
+    let helper = declared_helper(call, schema, options).ok()??;
     if !written_in_sql(helper) {
         return None;
     }
@@ -402,7 +439,7 @@ fn fold_stood_in<V: Borrow<Expr>, DB: sql_traits::traits::DatabaseLike>(
     let bound = |expr: &Expr| stood_in(expr).map(|index| values[index].borrow());
     let decider = Decider { schema, options, bound: &bound };
     let mut check = |call: &Function| {
-        match (declared_helper(&call.name, schema, options)?, role) {
+        match (declared_helper(call, schema, options)?, role) {
             (Some(helper), Some(role)) => check_privileges(&call.name, helper, role, schema),
             _ => Ok(()),
         }
@@ -521,7 +558,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             self.options.running_as().map(ActionOwner::name),
             &body,
         )?;
-        check_groups_no_rows(name, &body, self.schema)?;
+        check_groups_no_rows(name, helper, &body, self.schema)?;
         self.check_immutable(helper, &body)?;
         self.qualify_calls(name, helper, &mut body)?;
         let parameters = Parameters::of_expression(&body, helper, self.schema, arguments.len())?;
@@ -632,10 +669,14 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             _ => None,
         };
         let validator_name = resolved.as_ref().unwrap_or(written);
-        let validator =
-            declared_helper(validator_name, self.schema, self.options)?.filter(|function| {
-                function.stored_language().as_deref() == Some("plpgsql") && !function.returns_set()
-            });
+        let validator = declared_helper(
+            &crate::impls::function_helpers::relation_function(validator_name, &[]),
+            self.schema,
+            self.options,
+        )?
+        .filter(|function| {
+            function.stored_language().as_deref() == Some("plpgsql") && !function.returns_set()
+        });
         let (Some(validator), Some(deployment)) = (validator, self.options.get_deployment()) else {
             return Ok(None);
         };
@@ -978,21 +1019,19 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
     fn expand(&mut self, body: &mut Expr, role: Option<ActionOwner<'s, DB>>) -> Result<(), Error> {
         let flow = walk_expressions_mut(body, |expr| {
             let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
-            let expanded =
-                declared_helper(&call.name, self.schema, self.options).and_then(|helper| {
-                    match helper {
-                        Some(helper)
-                            if !written_in_sql(helper)
-                                || (self.keep_sets && helper.returns_set()) =>
-                        {
-                            Ok(None)
-                        }
-                        Some(helper) => {
-                            self.call(call, helper, role).map(|expansion| self.place(expansion))
-                        }
-                        None => Ok(None),
+            let expanded = declared_helper(call, self.schema, self.options).and_then(|helper| {
+                match helper {
+                    Some(helper)
+                        if !written_in_sql(helper) || (self.keep_sets && helper.returns_set()) =>
+                    {
+                        Ok(None)
                     }
-                });
+                    Some(helper) => {
+                        self.call(call, helper, role).map(|expansion| self.place(expansion))
+                    }
+                    None => Ok(None),
+                }
+            });
             match expanded {
                 Ok(Some(expanded)) => {
                     *expr = expanded;
@@ -2516,6 +2555,7 @@ fn check_volatility<F: FunctionLike>(name: &ObjectName, helper: &F) -> Result<()
 /// place of the call it would fold the caller's.
 fn check_groups_no_rows<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
+    helper: &DB::Function,
     body: &Expr,
     schema: &DB,
 ) -> Result<(), Error> {
@@ -2523,7 +2563,7 @@ fn check_groups_no_rows<DB: sql_traits::traits::DatabaseLike>(
     #[derive(Default)]
     struct OuterCalls {
         depth: usize,
-        calls: Vec<Function>,
+        calls: Vec<Expr>,
     }
     impl sqlparser::ast::Visitor for OuterCalls {
         type Break = Infallible;
@@ -2539,20 +2579,20 @@ fn check_groups_no_rows<DB: sql_traits::traits::DatabaseLike>(
         }
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-            if let Expr::Function(call) = expr
-                && self.depth == 0
-            {
-                self.calls.push(call.clone());
+            if matches!(expr, Expr::Function(_)) && self.depth == 0 {
+                self.calls.push(expr.clone());
             }
             ControlFlow::Continue(())
         }
     }
     let mut outer = OuterCalls::default();
     let _: ControlFlow<Infallible> = walk(body, &mut outer);
-    for call in &outer.calls {
+    for expression in &outer.calls {
+        let Expr::Function(call) = expression else { unreachable!() };
         let groups = call.over.is_some()
             || crate::impls::translator_impls::query::is_aggregate_call(call)
-            || declared_kind(call, schema)?.is_some_and(|kind| kind != FunctionKind::Normal);
+            || declared_kind(expression, helper, schema)?
+                .is_some_and(|kind| kind != FunctionKind::Normal);
         if groups {
             return Err(refusal(
                 name,
@@ -2567,16 +2607,25 @@ fn check_groups_no_rows<DB: sql_traits::traits::DatabaseLike>(
     Ok(())
 }
 
-/// The kind of the function the schema declares under the name `call`
-/// calls, `None` for a name it does not declare or declares several times.
+/// The kind of the overload selected by `call`.
 fn declared_kind<DB: sql_traits::traits::DatabaseLike>(
-    call: &Function,
+    call: &Expr,
+    helper: &DB::Function,
     schema: &DB,
 ) -> Result<Option<FunctionKind>, Error> {
-    let Some(target) = lookup_target(&call.name) else { return Ok(None) };
-    let declared = match schema.resolve_target_function(target, IdentifierCase::AsWritten) {
-        Err(LookupError::AmbiguousFunctionLookup { .. }) => None,
-        resolved => resolved?,
+    let scope = ExpressionScope::FunctionBody(helper);
+    let context =
+        ExpressionContext::for_expression(call, &scope, schema, IdentifierCase::AsWritten)?;
+    let application = context.call(call)?;
+    let declared = match application.as_ref().map(|application| application.resolution()) {
+        Some(CallResolution::Selected(selected)) => Some(selected.function()),
+        Some(CallResolution::Undetermined(functions)) => {
+            match functions.as_slice() {
+                [function] => Some(*function),
+                _ => None,
+            }
+        }
+        _ => None,
     };
     Ok(declared.map(|function| function.kind(schema)).transpose()?)
 }

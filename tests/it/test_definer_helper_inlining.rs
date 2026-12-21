@@ -496,15 +496,16 @@ fn a_schema_qualified_builtin_is_no_helper_call() {
     assert!(view.ends_with("lower('W')))"), "{view}");
 }
 
-/// A name the schema declares twice settles on no one function by name, and
-/// the lookup's refusal says so.
 #[test]
-fn an_overloaded_declared_function_is_refused() {
-    let overloads = "CREATE FUNCTION pick(x INT) RETURNS TEXT LANGUAGE sql AS $$ SELECT 'a' $$;\
-                     CREATE FUNCTION pick(x TEXT) RETURNS TEXT LANGUAGE sql AS $$ SELECT 'b' $$;";
-    let error =
-        refusal(&format!("{overloads}{}", read_policy("id IN (SELECT pick(1))")), &options());
-    assert!(error.to_string().contains("pick"), "{error}");
+fn an_overloaded_declared_function_uses_the_argument_type() {
+    let overloads = "CREATE FUNCTION pick(x INT) RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$ SELECT 'a' $$;\
+                     CREATE FUNCTION pick(x TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$ SELECT 'b' $$;";
+    let script =
+        translated(&format!("{overloads}{}", read_policy("id IN (SELECT pick(1))")), &options());
+    assert_eq!(
+        statement(&script, "docs"),
+        "CREATE VIEW docs AS SELECT id FROM docs_rls WHERE (id IN (SELECT CAST('a' AS TEXT)))"
+    );
 }
 
 #[test]

@@ -176,7 +176,7 @@ fn set_call<'q, 's, DB: sql_traits::traits::DatabaseLike>(
     let Some(Expr::Function(call)) = query_projection(subquery) else { return Ok(None) };
     // A helper returning one value stands for its body, which the call's
     // ordinary translation writes in place of it.
-    let helper = declared_helper(&call.name, schema, options)?;
+    let helper = declared_helper(call, schema, options)?;
     Ok(helper.filter(|helper| helper.returns_set()).map(|helper| (call, helper)))
 }
 
@@ -220,7 +220,14 @@ pub(crate) fn helper_rows<DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<TableFactor>, Error> {
-    let Some(helper) = declared_helper(name, schema, options)? else { return Ok(None) };
+    let Some(helper) = declared_helper(
+        &crate::impls::function_helpers::relation_function(name, arguments),
+        schema,
+        options,
+    )?
+    else {
+        return Ok(None);
+    };
     let Some(function) = last_ident(name) else { return Ok(None) };
     let relation = alias.map_or(function, |alias| &alias.name).clone();
     let mut columns = returned_columns(helper, schema);
@@ -326,7 +333,14 @@ pub(crate) fn check_lateral_calls<DB: sql_traits::traits::DatabaseLike>(
             if reaches { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         })
         .is_break();
-        if reads_column && declared_helper(name, schema, options)?.is_some() {
+        if reads_column
+            && declared_helper(
+                &crate::impls::function_helpers::relation_function(name, arguments),
+                schema,
+                options,
+            )?
+            .is_some()
+        {
             return Err(Error::forward_refusal(format!(
                 "{name}() is passed a column beside another item of the FROM list, which \
                  PostgreSQL reads LATERAL, reaching that item, and SQLite has no LATERAL. Call \

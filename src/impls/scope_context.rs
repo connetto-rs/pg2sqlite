@@ -285,7 +285,7 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
                     if builtin(call).is_none()
                         && session_variable::session_read_of_function(call).is_none()
                         && !matches!(
-                            declared_helper(&call.name, self.scope.schema, self.scope.options),
+                            declared_helper(call, self.scope.schema, self.scope.options),
                             Ok(Some(helper)) if !helper.returns_set()
                         ) =>
                 {
@@ -314,7 +314,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Context for DecidingContext<'_, '_, D
     fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Error> {
         let mut callees = self.scope.callees(call)?;
         let (schema, options) = (self.scope.schema, self.scope.options);
-        if let Ok(Some(helper)) = declared_helper(&call.name, schema, options)
+        if let Ok(Some(helper)) = declared_helper(call, schema, options)
             && never_raises(&call.name, helper, schema, options)
         {
             for callee in &mut callees {

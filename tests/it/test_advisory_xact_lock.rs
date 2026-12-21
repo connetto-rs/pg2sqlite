@@ -108,8 +108,7 @@ fn a_key_reading_a_relation_or_a_declared_function_is_refused() {
     }
 }
 
-/// A key calling a name the schema declares twice resolves to no single
-/// function, so the call is refused rather than dropped.
+/// A key calling a declared overload must retain its evaluation.
 #[test]
 fn a_key_calling_an_overloaded_declared_name_is_refused() {
     let overloaded = "CREATE FUNCTION asset_key(asset TEXT) RETURNS BIGINT LANGUAGE sql

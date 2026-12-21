@@ -9,6 +9,7 @@ use alloc::{
 use core::ops::ControlFlow;
 
 use sql_traits::{
+    structs::{CallResolution, IdentifierCase},
     traits::FunctionLike,
     utils::walk::{Walk, walk},
 };
@@ -33,7 +34,7 @@ use crate::{
         batch_cache::address,
         translator_impls::{
             plpgsql::{fold, relations_read, written_relations},
-            sql_helper::declared_helper,
+            sql_helper::{in_pg_catalog, resolved_call},
         },
     },
     options::TranslationContext,
@@ -445,17 +446,46 @@ struct Calls<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
     called: Vec<&'s DB::Function>,
 }
 
-impl<DB: sql_traits::traits::DatabaseLike> Calls<'_, '_, '_, DB> {
-    fn call(&mut self, name: &ObjectName) -> ControlFlow<Error> {
-        match declared_helper(name, self.schema, self.options) {
-            Ok(Some(helper)) => {
-                if !self.called.iter().any(|seen| core::ptr::eq(*seen, helper)) {
-                    self.called.push(helper);
+impl<'schema, DB: sql_traits::traits::DatabaseLike> Calls<'schema, '_, '_, DB> {
+    fn call(&mut self, call: &sqlparser::ast::Function) -> Result<(), Error> {
+        if let [ObjectNamePart::Identifier(name)] = call.name.0.as_slice()
+            && self.options.declares_user_defined_function(&name.value)
+        {
+            return Ok(());
+        }
+        if !self
+            .schema
+            .functions_reached_by(call, IdentifierCase::AsWritten)?
+            .any(|function| !in_pg_catalog(function))
+        {
+            return Ok(());
+        }
+        let argument_types =
+            crate::impls::expression_type::argument_type_names(call, |argument| {
+                match crate::impls::expression_type::type_name(argument, self.schema, self.options)
+                {
+                    // A function body is read without its caller's column
+                    // scope.
+                    Err(Error::UnresolvedColumnReference { .. }) => Ok(None),
+                    typed => typed,
                 }
-                ControlFlow::Continue(())
+            })?;
+        let argument_types = argument_types.iter().map(Option::as_deref).collect::<Vec<_>>();
+        match resolved_call(call, self.schema, &argument_types)? {
+            Some(CallResolution::Selected(selected)) => self.keep(selected.function()),
+            Some(CallResolution::Undetermined(functions)) => {
+                for function in functions {
+                    self.keep(function);
+                }
             }
-            Ok(None) => ControlFlow::Continue(()),
-            Err(error) => ControlFlow::Break(error),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, helper: &'schema DB::Function) {
+        if !in_pg_catalog(helper) && !self.called.iter().any(|seen| core::ptr::eq(*seen, helper)) {
+            self.called.push(helper);
         }
     }
 }
@@ -465,15 +495,23 @@ impl<DB: sql_traits::traits::DatabaseLike> Visitor for Calls<'_, '_, '_, DB> {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Error> {
         match expr {
-            Expr::Function(call) => self.call(&call.name),
+            Expr::Function(call) => {
+                self.call(call).map_or_else(ControlFlow::Break, |()| ControlFlow::Continue(()))
+            }
             _ => ControlFlow::Continue(()),
         }
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Error> {
         match factor {
-            TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } => {
-                self.call(name)
+            TableFactor::Table {
+                name,
+                args: Some(sqlparser::ast::TableFunctionArgs { args, .. }),
+                ..
+            }
+            | TableFactor::Function { name, args, .. } => {
+                self.call(&crate::impls::function_helpers::relation_function(name, args))
+                    .map_or_else(ControlFlow::Break, |()| ControlFlow::Continue(()))
             }
             _ => ControlFlow::Continue(()),
         }

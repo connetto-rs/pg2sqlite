@@ -609,12 +609,12 @@ fn arguments_other_than_positional_are_refused() {
 
 #[test]
 fn an_argument_count_the_declaration_does_not_take_is_refused() {
-    for (condition, reason) in [
-        ("authz.owns()", "fewer arguments than it declares"),
-        ("authz.owns(NEW.owner_id, NEW.owner_id)", "more arguments than it declares"),
+    for (condition, signature) in [
+        ("authz.owns()", "authz.owns()"),
+        ("authz.owns(NEW.owner_id, NEW.owner_id)", "authz.owns(uuid, uuid)"),
     ] {
         let error = trigger_refusal(OWNS, condition);
-        assert!(error.contains("authz.owns()") && error.contains(reason), "{condition}: {error}");
+        assert_eq!(error, format!("Schema error: Function `{signature}` does not exist."));
     }
 }
 

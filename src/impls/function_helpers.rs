@@ -217,6 +217,25 @@ pub(crate) fn simple_function_expr(name: &str, args: Vec<Expr>, over: Option<Win
     })
 }
 
+/// A scalar call carrying the name and arguments of a relation call.
+pub(crate) fn relation_function(name: &ObjectName, arguments: &[FunctionArg]) -> Function {
+    Function {
+        name: name.clone(),
+        uses_odbc_syntax: false,
+        keep: None,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: arguments.to_vec(),
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    }
+}
+
 /// `trim(text, <blanks>)`, stripping the blanks C's `isspace` names, as
 /// PostgreSQL's input functions trim. SQLite's one-argument `trim` strips only
 /// spaces.
