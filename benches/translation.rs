@@ -171,6 +171,72 @@ fn bench_rls_translation(c: &mut Criterion) {
     group.finish();
 }
 
+/// A schema of `tables` tables, each read under a policy calling a definer
+/// helper on each of its `calls` columns.
+fn helper_calls_sql(tables: usize, calls: usize) -> String {
+    use core::fmt::Write as _;
+    let mut sql = String::from(
+        "CREATE ROLE app NOLOGIN;
+CREATE ROLE authz_owner NOLOGIN;
+CREATE SCHEMA authz;
+GRANT USAGE ON SCHEMA authz TO app, authz_owner;
+CREATE TABLE memberships (resource UUID NOT NULL, member UUID NOT NULL, revoked_at TIMESTAMPTZ, PRIMARY KEY (resource, member));
+GRANT SELECT ON memberships TO authz_owner, app;
+CREATE FUNCTION authz.can_read(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT resource IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.memberships m
+    WHERE m.resource = resource AND m.revoked_at IS NULL
+  )
+$$;
+ALTER FUNCTION authz.can_read(UUID) OWNER TO authz_owner;
+GRANT EXECUTE ON FUNCTION authz.can_read(UUID) TO app;
+",
+    );
+    let condition = (0..calls)
+        .map(|column| format!("authz.can_read(c{column})"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    for table in 0..tables {
+        write!(sql, "CREATE TABLE t{table} (id UUID PRIMARY KEY").unwrap();
+        for column in 0..calls {
+            write!(sql, ", c{column} UUID").unwrap();
+        }
+        write!(
+            sql,
+            ");
+ALTER TABLE t{table} ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON t{table} TO app;
+CREATE POLICY t{table}_read ON t{table} FOR SELECT TO app USING ({condition});
+"
+        )
+        .unwrap();
+    }
+    sql
+}
+
+/// Translates policies whose conditions call one helper many times, where
+/// what the helper's body raises is the same answer at every call.
+fn bench_policy_helper_calls(c: &mut Criterion) {
+    let deployment =
+        sql_traits::structs::Deployment::new("app", ["app"], []).expect("a valid deployment");
+    let options = Pg2SqliteOptions::default()
+        .with_uuid_representation(UuidRepresentation::Text)
+        .with_deployment(deployment)
+        .with_acting_role("app")
+        .with_rls_audit_table_name("rls_audit");
+    let mut group = c.benchmark_group("policy_helper_calls");
+    group.sample_size(10);
+    for (tables, calls) in [(4, 8), (8, 16)] {
+        let sql = helper_calls_sql(tables, calls);
+        let parsed = Pg2Sqlite::default().sql(&sql).unwrap();
+        group.bench_function(BenchmarkId::new("full", format!("{tables}x{calls}")), |b| {
+            b.iter(|| black_box(parsed.translate(&options).unwrap()));
+        });
+    }
+    group.finish();
+}
+
 /// Benchmarks parsing and translating each of `statements` against the
 /// statement schema, each id under `function` when given.
 fn bench_statements(
@@ -558,6 +624,7 @@ criterion_group!(
     benches,
     bench_schema_translation,
     bench_rls_translation,
+    bench_policy_helper_calls,
     bench_select_statements,
     bench_insert_statements,
     bench_update_statements,

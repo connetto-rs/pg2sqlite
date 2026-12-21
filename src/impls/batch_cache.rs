@@ -7,7 +7,7 @@ use alloc::{
 };
 
 use sql_traits::{errors::ReturnedValuesError, structs::ReturnedValue};
-use sqlparser::ast::CreateTrigger;
+use sqlparser::ast::{CreateTrigger, ObjectName};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -48,6 +48,8 @@ pub(crate) struct BatchCache {
     pub(crate) unconfined_definer_reads: UnconfinedDefinerReads,
     /// What each function's output parameters hold when it returns.
     pub(crate) returned_values: ReturnedValues,
+    /// Whether a call to each helper never raises.
+    pub(crate) never_raises: NeverRaises,
     /// What each trigger function does, read through the helpers it calls.
     pub(crate) chains: Chains,
     /// What each role holds on each table.
@@ -88,6 +90,7 @@ impl BatchCache {
     pub(crate) fn take_role_independent(&mut self) -> RoleIndependent {
         RoleIndependent {
             returned_values: core::mem::take(&mut self.returned_values),
+            never_raises: core::mem::take(&mut self.never_raises),
             chains: core::mem::take(&mut self.chains),
             role_tables: core::mem::take(&mut self.role_tables),
             keys: core::mem::take(&mut self.keys),
@@ -100,6 +103,7 @@ impl BatchCache {
     /// translation of the same batch under another role.
     pub(crate) fn adopt(&mut self, kept: RoleIndependent) {
         self.returned_values = kept.returned_values;
+        self.never_raises = kept.never_raises;
         self.chains = kept.chains;
         self.role_tables = kept.role_tables;
         self.keys = kept.keys;
@@ -112,6 +116,7 @@ impl BatchCache {
 #[derive(Default)]
 pub(crate) struct RoleIndependent {
     returned_values: ReturnedValues,
+    never_raises: NeverRaises,
     chains: Chains,
     role_tables: RoleTables,
     keys: KeptKeys,
@@ -450,6 +455,29 @@ impl ReturnedValues {
     /// Keeps `returned` for the function at `function` against `schema`.
     pub(crate) fn keep(&mut self, schema: usize, function: usize, returned: Rc<Returned>) {
         self.0.insert((schema, function), returned);
+    }
+}
+
+/// Whether a call to each function never raises, by the address of the
+/// schema and of the function, beside the name each call writes it by. Past
+/// them, the answer reads only the deployment the batch's options name.
+#[derive(Default, Clone)]
+pub(crate) struct NeverRaises(BTreeMap<(usize, usize), Vec<(ObjectName, bool)>>);
+
+impl NeverRaises {
+    /// What is kept for a call to the function at `function`, written as
+    /// `name`, against `schema`.
+    pub(crate) fn of(&self, schema: usize, function: usize, name: &ObjectName) -> Option<bool> {
+        self.0
+            .get(&(schema, function))?
+            .iter()
+            .find_map(|(written, answer)| (written == name).then_some(*answer))
+    }
+
+    /// Keeps `answer` for a call to the function at `function`, written as
+    /// `name`, against `schema`.
+    pub(crate) fn keep(&mut self, schema: usize, function: usize, name: &ObjectName, answer: bool) {
+        self.0.entry((schema, function)).or_default().push((name.clone(), answer));
     }
 }
 
