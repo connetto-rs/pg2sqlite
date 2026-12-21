@@ -54,12 +54,7 @@ const DATE_FUNCTIONS: [&str; 7] =
 /// Takes the checks that read the clock out of `create_table`, answering the
 /// definition the table is created from and those checks.
 ///
-/// A column's check stays for the column translation when the caller drops
-/// every column check, and a check refused there stays to be refused, so only
-/// a check that translates and reads the clock leaves. Its warnings are
-/// reported here, once, since the table translation no longer sees it. A
-/// table the schema does not hold, `stored` absent, keeps its checks for the
-/// table translation, which refuses one reading the clock.
+/// A table absent from the catalog keeps its checks for the table translation.
 ///
 /// `options` is the table's scope, which every check reads its columns from.
 ///
@@ -68,7 +63,7 @@ const DATE_FUNCTIONS: [&str; 7] =
 /// Propagates a failed schema lookup.
 pub(crate) fn split_clock_checks<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
-    stored: Option<&DB::Table>,
+    (stored, checks): (Option<&DB::Table>, &mut [Option<&DB::CheckConstraint>]),
     schema: &DB,
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
@@ -76,46 +71,51 @@ pub(crate) fn split_clock_checks<'t, DB: sql_traits::traits::DatabaseLike>(
     let Some(stored) = stored else {
         return Ok((Cow::Borrowed(create_table), Vec::new()));
     };
-    let taken = clock_checks_of(create_table, schema, options, emit);
+    let taken = clock_checks_of(create_table, schema, options);
     if taken.is_empty() {
         return Ok((Cow::Borrowed(create_table), Vec::new()));
     }
 
-    let names = constraint_names(stored, &taken, schema)?;
     let column_names: Vec<&Ident> =
         create_table.columns.iter().map(|column| &column.name).collect();
     let mut table = create_table.clone();
     // Last first, so every earlier slot keeps its position.
-    for (slot, ..) in taken.iter().rev() {
+    for slot in taken.iter().rev() {
         match *slot {
             Slot::Column(column, option) => drop(table.columns[column].options.remove(option)),
             Slot::Table(index) => drop(table.constraints.remove(index)),
         }
     }
     let relation = stored.stored_table_name();
-    let checks = taken
-        .into_iter()
-        .zip(names)
-        .map(|((_, check, mut condition), name)| {
-            warn_no_inherit_dropped("CHECK ... NO INHERIT", "CHECK", check.no_inherit, emit);
-            read_through_new(&mut condition, &column_names);
-            TriggerConstraint {
-                message: crate::write_guard::check_violation(&relation, &name),
-                name,
-                broken: negate(condition),
-                reads: column_names
-                    .iter()
-                    .filter(|column| reads_column(&check.expr, column))
-                    .map(|column| (*column).clone())
-                    .collect(),
-                // PostgreSQL rechecks the whole row on any update.
-                insert: Enforced::Always,
-                update: Enforced::Always,
-                judged: Judged::Written,
-            }
-        })
-        .collect();
-    Ok((Cow::Owned(table), checks))
+    let mut constraints = Vec::new();
+    for held in checks {
+        let Some(check) = *held else { continue };
+        if !check.is_enforced() {
+            continue;
+        }
+        let expression = check.expression(schema);
+        let Some(mut condition) = clock_expression(expression, schema, options, emit) else {
+            continue;
+        };
+        let name = constraint_name(check, schema)?;
+        warn_no_inherit_dropped("CHECK ... NO INHERIT", "CHECK", check.no_inherit(), emit);
+        read_through_new(&mut condition, &column_names);
+        constraints.push(TriggerConstraint {
+            message: crate::write_guard::check_violation(&relation, &name),
+            name,
+            broken: negate(condition),
+            reads: column_names
+                .iter()
+                .filter(|column| reads_column(expression, column))
+                .map(|column| (*column).clone())
+                .collect(),
+            insert: Enforced::Always,
+            update: Enforced::Always,
+            judged: Judged::Written,
+        });
+        *held = None;
+    }
+    Ok((Cow::Owned(table), constraints))
 }
 
 /// Where a check sits in its table's definition.
@@ -127,46 +127,36 @@ enum Slot {
     Table(usize),
 }
 
-/// The checks of `create_table` that leave it for triggers, with their slots
-/// and translated conditions.
+/// The slots of written checks that leave the table for triggers.
 ///
-/// A column's check stays for the column translation when the caller drops
-/// every column check, and a check refused there stays to be refused.
-fn clock_checks_of<'t, DB: sql_traits::traits::DatabaseLike>(
-    create_table: &'t CreateTable,
+/// A check whose translation fails stays for the table translation.
+fn clock_checks_of<DB: sql_traits::traits::DatabaseLike>(
+    create_table: &CreateTable,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
-    emit: WarningSink<'_>,
-) -> Vec<(Slot, &'t CheckConstraint, Expr)> {
+) -> Vec<Slot> {
     let check_options = options.without_subqueries();
     let mut taken = Vec::new();
-    if !options.is_remove_unsupported_check_constraints_enabled() {
-        for (column_index, column) in create_table.columns.iter().enumerate() {
-            for (option_index, option) in column.options.iter().enumerate() {
-                if let ColumnOption::Check(check) = &option.option
-                    && let Some(condition) = clock_condition(check, schema, &check_options, emit)
-                {
-                    taken.push((Slot::Column(column_index, option_index), check, condition));
-                }
+    for (column_index, column) in create_table.columns.iter().enumerate() {
+        for (option_index, option) in column.options.iter().enumerate() {
+            if let ColumnOption::Check(check) = &option.option
+                && clock_condition(check, schema, &check_options, &mut |_| {}).is_some()
+            {
+                taken.push(Slot::Column(column_index, option_index));
             }
         }
     }
     for (index, constraint) in create_table.constraints.iter().enumerate() {
         if let TableConstraint::Check(check) = constraint
-            && let Some(condition) = clock_condition(check, schema, &check_options, emit)
+            && clock_condition(check, schema, &check_options, &mut |_| {}).is_some()
         {
-            taken.push((Slot::Table(index), check, condition));
+            taken.push(Slot::Table(index));
         }
     }
     taken
 }
 
-/// The translated condition of `check` when it reads the clock, `None` when it
-/// does not or does not translate.
-///
-/// A `NOT ENFORCED` check needs no trigger.
-/// The warnings a translation that reads the clock reports reach `emit`, and
-/// the others are discarded, since the table translation reports them again.
+/// The translated clock condition of an enforced written check.
 fn clock_condition<DB: sql_traits::traits::DatabaseLike>(
     check: &CheckConstraint,
     schema: &DB,
@@ -176,9 +166,21 @@ fn clock_condition<DB: sql_traits::traits::DatabaseLike>(
     if check.enforced == Some(false) {
         return None;
     }
+    clock_expression(&check.expr, schema, check_options, emit)
+}
+
+/// Translates a stored condition when it reads the clock.
+fn clock_expression<DB: sql_traits::traits::DatabaseLike>(
+    expression: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) -> Option<Expr> {
     let mut warnings: Vec<TranslationWarning> = Vec::new();
-    let condition = sqlparser_expr_eval::minimal_parentheses(check.expr.as_ref().clone())
-        .translate_with_warnings(schema, check_options, &mut |warning| warnings.push(warning))
+    let condition = sqlparser_expr_eval::minimal_parentheses(expression.clone())
+        .translate_with_warnings(schema, &options.without_subqueries(), &mut |warning| {
+            warnings.push(warning);
+        })
         .ok()
         .filter(reads_clock)?;
     for warning in warnings {
@@ -187,58 +189,17 @@ fn clock_condition<DB: sql_traits::traits::DatabaseLike>(
     Some(condition)
 }
 
-/// The names PostgreSQL gives the checks in `taken`, in order.
-fn constraint_names<DB: sql_traits::traits::DatabaseLike>(
-    stored: &DB::Table,
-    taken: &[(Slot, &CheckConstraint, Expr)],
+/// The catalog name of a check enforced by triggers.
+pub(super) fn constraint_name<DB: sql_traits::traits::DatabaseLike>(
+    check: &DB::CheckConstraint,
     schema: &DB,
-) -> Result<Vec<String>, Error> {
-    let names = check_names(stored, taken.iter().map(|(_, check, _)| *check), schema)?;
-    taken
-        .iter()
-        .zip(names)
-        .map(|((_, check, _), name)| {
-            let unnamed = || {
-                Error::forward_refusal(format!(
-                    "CHECK ({}) on {} reads the clock, and the translation schema holds no check \
-                     of the table with that expression to name the triggers enforcing it after.",
-                    check.expr,
-                    crate::impls::object_name::stored_table_name(stored)
-                ))
-            };
-            name.ok_or_else(unnamed)
-        })
-        .collect()
-}
-
-/// The names PostgreSQL gives `checks`, checks of `stored` in order, `None`
-/// for one the schema holds no named check of `stored` with its expression
-/// for.
-///
-/// The schema holds the table's checks in the order they are written, columns
-/// first, so each check is the first one not yet named that has its
-/// expression.
-pub(super) fn check_names<'c, DB: sql_traits::traits::DatabaseLike>(
-    stored: &DB::Table,
-    checks: impl IntoIterator<Item = &'c CheckConstraint>,
-    schema: &DB,
-) -> Result<Vec<Option<String>>, Error> {
-    let mut held: Vec<_> = stored.check_constraints(schema)?.map(Some).collect();
-    checks
-        .into_iter()
-        .map(|check| {
-            let held_check = held
-                .iter_mut()
-                .find(|held| {
-                    held.is_some_and(|held| held.expression(schema) == check.expr.as_ref())
-                })
-                .and_then(Option::take);
-            held_check
-                .map_or(Ok(None), |held| held.constraint_name(schema))
-                .map(|name| name.map(Cow::into_owned))
-                .map_err(Error::from)
-        })
-        .collect()
+) -> Result<String, Error> {
+    check.constraint_name(schema)?.map(Cow::into_owned).ok_or_else(|| {
+        Error::forward_refusal(format!(
+            "CHECK ({}) has no catalog name for its enforcing triggers.",
+            check.expression(schema)
+        ))
+    })
 }
 
 /// Refuses a translated check condition that reads the clock, which only a

@@ -91,35 +91,39 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                 }
                 Ok(Some(self.clone()))
             }
-            // Translate CHECK constraints to SQLite CHECK syntax.
-            // When `remove_unsupported_check_constraints` is set, silently drop
-            // them instead.
             ColumnOption::Check(check) => {
-                if check.enforced == Some(false)
-                    || options.is_remove_unsupported_check_constraints_enabled()
-                {
-                    Ok(None)
-                } else {
-                    warn_no_inherit_dropped(
-                        "CHECK ... NO INHERIT",
-                        "CHECK",
-                        check.no_inherit,
-                        emit,
-                    );
-                    let translated_expr =
-                        sqlparser_expr_eval::minimal_parentheses(check.expr.as_ref().clone())
-                            .translate_with_warnings(schema, options, emit)?;
-                    refuse_clock_check(&check.expr, &translated_expr)?;
-                    Ok(Some(ColumnOptionDef {
-                        name: self.name.clone(),
-                        option: ColumnOption::Check(sqlparser::ast::CheckConstraint {
-                            name: check.name.clone(),
-                            expr: Box::new(translated_expr),
-                            enforced: check.enforced,
-                            no_inherit: false,
-                            on_conflict: check.on_conflict,
-                        }),
-                    }))
+                if check.enforced == Some(false) {
+                    return Ok(None);
+                }
+                let options = options.without_subqueries();
+                let translated =
+                    sqlparser_expr_eval::minimal_parentheses(check.expr.as_ref().clone())
+                        .translate_with_warnings(schema, &options, emit)
+                        .and_then(|condition| {
+                            refuse_clock_check(&check.expr, &condition)?;
+                            Ok(condition)
+                        });
+                match translated {
+                    Ok(condition) => {
+                        warn_no_inherit_dropped(
+                            "CHECK ... NO INHERIT",
+                            "CHECK",
+                            check.no_inherit,
+                            emit,
+                        );
+                        Ok(Some(ColumnOptionDef {
+                            name: self.name.clone(),
+                            option: ColumnOption::Check(sqlparser::ast::CheckConstraint {
+                                name: check.name.clone(),
+                                expr: Box::new(condition),
+                                enforced: check.enforced,
+                                no_inherit: false,
+                                on_conflict: check.on_conflict,
+                            }),
+                        }))
+                    }
+                    Err(_) if options.is_remove_unsupported_check_constraints_enabled() => Ok(None),
+                    Err(error) => Err(error),
                 }
             }
             // Silently drop options that are either SQLite defaults or have no

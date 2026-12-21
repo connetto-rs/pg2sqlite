@@ -327,6 +327,198 @@ fn constraint_trigger_enforcement_clauses_report_postgres_refusals() {
     }
 }
 
+mod check_removal {
+    use super::{Pg2SqliteOptions, local, on_server};
+
+    #[test]
+    fn supported_clock_column_checks_keep_their_triggers_when_dropping_unsupported_checks() {
+        let sql = "CREATE TABLE stamped (started_at TIMESTAMPTZ CHECK (started_at <= now()));";
+        let options = Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
+        let parsed = local(sql).translate_to_sql(&options).expect("the parsed catalog translates");
+        let server = on_server(sql, |server| server.translate_to_sql(&options))
+            .expect("the server catalog translates");
+        for script in [&parsed, &server] {
+            for event in ["insert", "update"] {
+                let trigger = format!("CREATE TRIGGER stamped_stamped_started_at_check_{event} ");
+                assert!(script.iter().any(|statement| statement.starts_with(&trigger)));
+            }
+        }
+    }
+
+    #[test]
+    fn only_unsupported_column_checks_are_dropped_over_both_catalogs() {
+        let sql = "CREATE TABLE products (price INT CHECK (price > 0), \
+                   label TEXT CHECK (starts_with(label, 'x')));";
+        let options = Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
+        let parsed = local(sql).translate_to_sql(&options).expect("the parsed catalog translates");
+        let server = on_server(sql, |server| server.translate_to_sql(&options))
+            .expect("the server catalog translates");
+        for script in [&parsed, &server] {
+            assert!(script.iter().any(|statement| statement.contains("price > 0")));
+            assert!(script.iter().all(|statement| !statement.contains("starts_with")));
+        }
+        assert_eq!(server, parsed);
+    }
+}
+
+mod check_identity {
+    #[test]
+    fn dropping_an_unsupported_filled_check_keeps_not_null_over_both_catalogs() {
+        let sql = crate::test_replica_filled_constraints::required_slug_schema();
+        let options =
+            super::Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
+        let parsed = super::local(&sql).translate_to_sql(&options).expect("parsed catalog");
+        let server = super::on_server(&sql, |server| server.translate_to_sql(&options))
+            .expect("server catalog");
+        for script in [&parsed, &server] {
+            assert!(script.iter().all(|statement| !statement.contains("starts_with")));
+            for event in ["insert", "update"] {
+                let prefix = format!("CREATE TRIGGER items_items_slug_not_null_{event} ");
+                assert!(script.iter().any(|statement| statement.starts_with(&prefix)));
+            }
+        }
+        let error = super::on_server_to_sql(&sql).expect_err("starts_with has no translation");
+        assert!(error.to_string().contains("starts_with"), "{error}");
+        super::with_database(|connection| {
+            use diesel::connection::SimpleConnection;
+            connection.batch_execute(&sql).expect("PostgreSQL accepts the schema");
+            connection
+                .batch_execute("INSERT INTO items (id, name) VALUES (1, 'item')")
+                .expect("the trigger fills the required slug");
+            let error = connection
+                .batch_execute("UPDATE items SET slug = 'other'")
+                .expect_err("PostgreSQL enforces the supported check");
+            assert!(error.to_string().contains("items_check"), "{error}");
+            let error = connection
+                .batch_execute("UPDATE items SET slug = NULL")
+                .expect_err("PostgreSQL enforces NOT NULL");
+            assert!(error.to_string().contains("null value in column \"slug\""), "{error}");
+        });
+    }
+
+    use super::{Pg2SqliteOptions, Script, local, on_server_to_sql};
+
+    /// The names of the emitted clock-check triggers.
+    fn trigger_names(script: &Script<String>) -> Vec<&str> {
+        script
+            .iter()
+            .filter_map(|statement| {
+                statement
+                    .strip_prefix("CREATE TRIGGER ")?
+                    .split_once(" BEFORE ")
+                    .map(|(name, _)| name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn duplicate_unnamed_clock_checks_keep_distinct_catalog_names() {
+        let sql = "CREATE TABLE stamped (started_at TIMESTAMPTZ, \
+                   CHECK (started_at <= now()), CHECK (started_at <= now()));";
+        let parsed = local(sql)
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect("the parsed catalog translates");
+        let server = on_server_to_sql(sql).expect("the server catalog translates");
+        for script in [&parsed, &server] {
+            for name in ["stamped_started_at_check", "stamped_started_at_check1"] {
+                let message = format!("violates check constraint \"{name}\"");
+                assert!(script.iter().any(|statement| statement.contains(&message)));
+            }
+        }
+        let expected = [
+            "stamped_stamped_started_at_check_insert",
+            "stamped_stamped_started_at_check_update",
+            "stamped_stamped_started_at_check1_insert",
+            "stamped_stamped_started_at_check1_update",
+        ];
+        assert_eq!(trigger_names(&server), expected);
+        assert_eq!(trigger_names(&parsed), expected);
+    }
+
+    #[test]
+    fn a_named_clock_check_keeps_its_catalog_name() {
+        let sql = "CREATE TABLE stamped (started_at TIMESTAMPTZ, \
+                   CONSTRAINT bounded CHECK (started_at <= now()));";
+        let parsed = local(sql)
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect("the parsed catalog translates");
+        let server = on_server_to_sql(sql).expect("the server catalog translates");
+        let expected = ["stamped_bounded_insert", "stamped_bounded_update"];
+        assert_eq!(trigger_names(&server), expected);
+        assert_eq!(trigger_names(&parsed), expected);
+    }
+
+    #[test]
+    fn an_unenforced_clock_check_has_no_triggers_over_both_catalogs() {
+        use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
+
+        let sql = crate::test_clock_checks::UNENFORCED_CLOCK;
+        let parsed =
+            local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("parsed catalog");
+        let server = on_server_to_sql(sql).expect("server catalog");
+        let past = "INSERT INTO stamped (id, started_at) VALUES \
+                    (1, '2000-01-01 00:00:00.000000+00:00')";
+        let future = "INSERT INTO stamped (id, started_at) VALUES \
+                      (2, '9999-01-01 00:00:00.000000+00:00')";
+        super::with_database(|connection| {
+            connection.batch_execute(sql).expect("PostgreSQL accepts the schema");
+            connection.batch_execute(past).expect("PostgreSQL ignores the unenforced check");
+            assert!(connection.batch_execute(future).is_err());
+        });
+        for script in [&parsed, &server] {
+            assert_eq!(trigger_names(script), ["stamped_bounded_insert", "stamped_bounded_update"]);
+            assert!(script.iter().all(|statement| !statement.contains("ignored")));
+            let mut connection = SqliteConnection::establish(":memory:").expect("SQLite");
+            script.register_functions(&mut connection).expect("register functions");
+            for statement in script.iter() {
+                connection.batch_execute(statement).expect("apply");
+            }
+            connection.batch_execute(past).expect("the unenforced check is ignored");
+            assert!(connection.batch_execute(future).is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_clock_plain_and_filled_checks_keep_their_enforcement_over_both_catalogs() {
+        for (sql, relation, names) in [
+            (crate::test_clock_checks::MIXED_CHECKS, "stamped", &["stamped_started_at_check"][..]),
+            (
+                crate::test_replica_filled_constraints::MIXED_CHECKS,
+                "items",
+                &["filled", "clock"][..],
+            ),
+        ] {
+            let parsed = local(sql)
+                .translate_to_sql(&Pg2SqliteOptions::default())
+                .expect("the parsed catalog translates");
+            let server = on_server_to_sql(sql).expect("the server catalog translates");
+            for script in [&parsed, &server] {
+                assert!(script.iter().any(|statement| statement.contains("CHECK (id > 0)")));
+                for name in names {
+                    for event in ["insert", "update"] {
+                        let prefix = format!("CREATE TRIGGER {relation}_{name}_{event} ");
+                        assert!(script.iter().any(|statement| statement.starts_with(&prefix)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unnamed_clock_check_keeps_its_catalog_name() {
+        let sql = "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ CHECK \
+                   (started_at <= now() + interval '5 minutes'), note TEXT);";
+        let parsed = local(sql)
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect("the parsed catalog translates");
+        let server = on_server_to_sql(sql).expect("the server catalog translates");
+        let expected =
+            ["stamped_stamped_started_at_check_insert", "stamped_stamped_started_at_check_update"];
+        assert_eq!(trigger_names(&server), expected);
+        assert_eq!(trigger_names(&parsed), expected);
+    }
+}
+
 const NOTES: &str = "CREATE ROLE member;
 CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL);
 GRANT SELECT, INSERT ON notes TO member;

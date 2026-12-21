@@ -172,10 +172,9 @@ fn test_column_level_check_is_translated() {
     helpers::apply_bare_statements(&stmts);
 }
 
-/// Column-level CHECK constraints are silently dropped when
-/// `remove_unsupported_check_constraints` is set.
+/// A supported column check is kept when unsupported checks are dropped.
 #[test]
-fn test_column_level_check_is_dropped_with_option() {
+fn test_supported_column_level_check_is_kept_with_option() {
     let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, price INTEGER CHECK (price > 0));";
     let options = Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
 
@@ -183,12 +182,7 @@ fn test_column_level_check_is_dropped_with_option() {
     let stmts: Vec<String> = translated.iter().map(ToString::to_string).collect();
     let sql_output = stmts.join("\n");
 
-    // The user-declared column-level CHECK is dropped; translator-added range
-    // bounds (e.g. for INTEGER) are not user-declared and are kept.
-    assert!(
-        !sql_output.contains("price > 0"),
-        "user column-level CHECK should be dropped, got: {sql_output}"
-    );
+    assert!(sql_output.contains("price > 0"), "the supported check is kept");
     // Execute the emitted DDL to prove real SQLite accepts the translated
     // schema.
     helpers::apply_bare_statements(&stmts);
