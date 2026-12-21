@@ -9,7 +9,10 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use diesel::{QueryResult, RunQueryDsl, SqliteConnection, prelude::*, sql_types::Bool};
+use diesel::{
+    QueryResult, RunQueryDsl, SqliteConnection, connection::SimpleConnection, prelude::*,
+    sql_types::Bool,
+};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, TranslationWarning};
 
 use crate::helpers;
@@ -20,14 +23,6 @@ diesel::table! {
         parent_id -> Nullable<Integer>,
         parent_kind -> Nullable<Text>,
         note -> Nullable<Text>,
-    }
-}
-
-diesel::table! {
-    parents_rls (id) {
-        id -> Integer,
-        kind -> Text,
-        owner_id -> Integer,
     }
 }
 
@@ -82,10 +77,9 @@ fn options() -> Pg2SqliteOptions {
         .with_delivery_function("derived_write_exempt")
 }
 
-/// The replica of `schema` holding the parents the acting role reads, a
-/// folder 7, an archive 8 and a project 9, but not the parent 10 it cannot
-/// read.
-fn replica(schema: &str) -> SqliteConnection {
+/// The replica of `schema` after the server delivered the rows `delivered`
+/// writes.
+fn delivered(schema: &str, delivered: &str) -> SqliteConnection {
     let mut connection =
         helpers::apply_with_options(schema, &options()).expect("apply the replica");
     let exempt = Arc::new(AtomicBool::new(true));
@@ -94,22 +88,19 @@ fn replica(schema: &str) -> SqliteConnection {
         delivering.load(Ordering::Relaxed)
     })
     .expect("register the delivery function");
-    diesel::insert_into(parents_rls::table)
-        .values(
-            [(7, "folder"), (8, "archive"), (9, "project")]
-                .map(|(id, kind)| {
-                    (
-                        parents_rls::id.eq(id),
-                        parents_rls::kind.eq(kind),
-                        parents_rls::owner_id.eq(1),
-                    )
-                })
-                .to_vec(),
-        )
-        .execute(&mut connection)
-        .expect("the server delivers the parents");
+    connection.batch_execute(delivered).expect("the server delivers its rows");
     exempt.store(false, Ordering::Relaxed);
     connection
+}
+
+/// The parents the acting role reads, a folder 7, an archive 8 and a
+/// project 9, but not the parent 10 it cannot read.
+const PARENTS: &str = "INSERT INTO parents_rls (id, kind, owner_id) VALUES (7, 'folder', 1), \
+                       (8, 'archive', 1), (9, 'project', 1);";
+
+/// The replica of `schema` holding [`PARENTS`].
+fn replica(schema: &str) -> SqliteConnection {
+    delivered(schema, PARENTS)
 }
 
 fn insert(connection: &mut SqliteConnection, id: i32, parent: i32) -> QueryResult<usize> {
@@ -251,6 +242,149 @@ CREATE TRIGGER nodes_stamp BEFORE INSERT ON nodes FOR EACH ROW EXECUTE FUNCTION 
     insert(&mut connection, 1, 7).expect("a folder child passes the check");
     refused(insert(&mut connection, 3, 9), PROJECT_REFUSAL);
     insert(&mut connection, 2, 10).expect("the server decides on a parent the replica lacks");
+}
+
+/// [`SCHEMA`] with each parent keyed within a namespace, so the key fixing
+/// `parent_kind` reads two columns the client writes.
+fn namespaced() -> String {
+    let schema = SCHEMA
+        .replacen(
+            "CREATE TABLE parents (id INT PRIMARY KEY, kind TEXT NOT NULL, owner_id INT NOT NULL,\n  \
+             UNIQUE (id, kind));",
+            "CREATE TABLE parents (namespace_id INT, id INT, kind TEXT NOT NULL, owner_id INT NOT \
+             NULL,\n  PRIMARY KEY (namespace_id, id), UNIQUE (namespace_id, id, kind));",
+            1,
+        )
+        .replacen("  parent_id INT,\n", "  parent_namespace_id INT,\n  parent_id INT,\n", 1)
+        .replacen(
+            "FOREIGN KEY (parent_id, parent_kind) REFERENCES parents (id, kind)",
+            "FOREIGN KEY (parent_namespace_id, parent_id, parent_kind)\n    REFERENCES parents \
+             (namespace_id, id, kind)",
+            1,
+        )
+        .replacen(
+            "WHERE parent.id = NEW.parent_id;",
+            "WHERE parent.namespace_id = NEW.parent_namespace_id AND parent.id = NEW.parent_id;",
+            1,
+        );
+    assert_eq!(schema.matches("namespace_id").count(), 8, "{schema}");
+    schema
+}
+
+#[test]
+fn a_key_over_two_written_columns_reads_the_parent_both_name() {
+    let mut connection = delivered(
+        &namespaced(),
+        "INSERT INTO parents_rls (namespace_id, id, kind, owner_id) VALUES (1, 7, 'folder', 1), \
+         (1, 8, 'archive', 1), (1, 9, 'project', 1);",
+    );
+    let mut insert = |id: i32, namespace: i32, parent: i32| {
+        diesel::sql_query(format!(
+            "INSERT INTO nodes (id, parent_namespace_id, parent_id) VALUES ({id}, {namespace}, \
+             {parent})"
+        ))
+        .execute(&mut connection)
+    };
+    insert(1, 1, 7).expect("PostgreSQL copies folder before the policy reads it");
+    refused(insert(2, 1, 8), POLICY_REFUSAL);
+    refused(insert(3, 1, 9), PROJECT_REFUSAL);
+    insert(4, 2, 9).expect("the server decides on a parent the replica lacks");
+}
+
+#[test]
+fn a_check_reading_two_columns_keys_fix_from_one_parent_reads_both() {
+    let schema = SCHEMA
+        .replacen("  UNIQUE (id, kind));", "  UNIQUE (id, kind), UNIQUE (id, owner_id));", 1)
+        .replacen("  parent_kind TEXT,\n", "  parent_kind TEXT,\n  parent_owner_id INT,\n", 1)
+        .replacen(
+            "CHECK ((parent_id IS NULL) = (parent_kind IS NULL))",
+            "CHECK ((parent_id IS NULL) = (parent_kind IS NULL)\n    AND (parent_id IS NULL) = \
+             (parent_owner_id IS NULL)),\n  CONSTRAINT nodes_parent_owner_fkey FOREIGN KEY \
+             (parent_id, parent_owner_id)\n    REFERENCES parents (id, owner_id)",
+            1,
+        )
+        .replacen(
+            "CHECK (parent_kind <> 'project')",
+            "CHECK (coalesce(parent_kind, parent_owner_id::text) <> 'project')",
+            1,
+        )
+        .replacen(
+            "SELECT parent.kind INTO NEW.parent_kind",
+            "SELECT parent.kind, parent.owner_id INTO NEW.parent_kind, NEW.parent_owner_id",
+            1,
+        );
+    assert_eq!(schema.matches("parent_owner_id").count(), 5, "{schema}");
+    let mut connection = replica(&schema);
+    insert(&mut connection, 1, 7).expect("a folder child passes the check");
+    refused(insert(&mut connection, 3, 9), PROJECT_REFUSAL);
+    insert(&mut connection, 2, 10).expect("the server decides on a parent the replica lacks");
+}
+
+#[test]
+fn a_column_two_conditional_triggers_fill_is_left_to_the_server_where_either_fires() {
+    let mut schema = SCHEMA.replacen(
+        "REFERENCES parents (id, kind),",
+        "REFERENCES parents (id, kind) DEFERRABLE INITIALLY DEFERRED,",
+        1,
+    );
+    schema.push_str(
+        "CREATE TRIGGER nodes_recopy BEFORE UPDATE ON nodes
+  FOR EACH ROW WHEN (NEW.note = 'recopy') EXECUTE FUNCTION copy_kind();
+",
+    );
+    let mut connection = delivered(
+        &schema,
+        &format!(
+            "{PARENTS} INSERT INTO nodes_rls (id, parent_id, parent_kind) VALUES (1, 8, 'archive');"
+        ),
+    );
+    update(&mut connection, 8, Some("recopy")).expect("the server copies the kind it judges");
+    refused(update(&mut connection, 8, Some("kept")), POLICY_REFUSAL);
+    update(&mut connection, 7, Some("kept")).expect("the server copies the kind of a new parent");
+}
+
+#[test]
+fn a_parent_the_acting_role_cannot_read_leaves_the_reads_to_the_server() {
+    let schema = SCHEMA.replacen(
+        "GRANT SELECT ON parents TO app, archivist;",
+        "GRANT SELECT ON parents TO archivist;",
+        1,
+    );
+    assert_ne!(schema, SCHEMA);
+    let mut connection = delivered(&schema, "");
+    insert(&mut connection, 1, 9).expect("the server decides on a parent the replica lacks");
+    let reported = left(&schema);
+    assert!(reported.contains(&reports(&[("POLICY", "nodes_insert", false)])[0]), "{reported:?}");
+}
+
+#[test]
+fn a_trigger_also_firing_on_delete_is_reported_filling_on_insert() {
+    let schema = SCHEMA.replacen(
+        "CREATE TRIGGER nodes_copy BEFORE INSERT ON nodes",
+        "CREATE TRIGGER nodes_copy BEFORE INSERT OR DELETE ON nodes",
+        1,
+    );
+    assert_ne!(schema, SCHEMA);
+    let reason = Pg2Sqlite::default()
+        .sql(&schema)
+        .expect("parse")
+        .translate_with_report(&options())
+        .expect("translate")
+        .warnings
+        .into_iter()
+        .find_map(|warning| {
+            match warning {
+                TranslationWarning::LeftToServer { name, reason, .. } if name == "nodes_insert" => {
+                    Some(reason)
+                }
+                _ => None,
+            }
+        })
+        .expect("nodes_insert is reported");
+    assert!(
+        reason.starts_with("TRIGGER nodes_copy on nodes fills parent_kind on INSERT and "),
+        "{reason}"
+    );
 }
 
 fn insert_root(connection: &mut SqliteConnection, id: i32) -> QueryResult<usize> {

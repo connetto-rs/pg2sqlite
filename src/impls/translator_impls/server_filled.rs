@@ -124,19 +124,11 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     }
 
     let table = last_ident_value_or_display(&create_table.name);
-    let derived = match resolve_declared_table(schema, create_table)? {
-        Some(declared) => Some(ServerFilled::of(declared, &TriggerEvent::Insert, schema, options)?),
-        None => None,
-    };
-    let site = Site {
-        table,
-        relation,
-        stored,
-        written,
-        options,
-        columns: &columns,
-        derived: derived.as_ref(),
-    };
+    let declared = resolve_declared_table(schema, create_table)?
+        .expect("the batch holding the filling triggers declares their table");
+    let derived = ServerFilled::of(declared, &TriggerEvent::Insert, schema, options)?;
+    let site =
+        Site { table, relation, stored, written, options, columns: &columns, derived: &derived };
     let mut enforced = Vec::new();
     for held in held_checks {
         let Some(check) = *held else { continue };
@@ -190,7 +182,7 @@ struct Site<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
     columns: &'a [&'a Ident],
     /// The table's columns the triggers left to the server fill, as an
     /// `INSERT` reads them.
-    derived: Option<&'a ServerFilled>,
+    derived: &'a ServerFilled,
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
@@ -221,7 +213,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             .map(fold)
             .filter(|column| fillings.iter().any(|filling| filling.filler.fills(column)))
             .collect();
-        let referencing = derived.and_then(|derived| derived.fixing(&filled));
+        let referencing = derived.fixing(&filled);
         let condition = if insert.is_some() || update.is_some() || referencing.is_some() {
             match expression.translate_with_warnings(*written, &options.without_subqueries(), emit)
             {
@@ -232,8 +224,8 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
         } else {
             None
         };
-        let condition = match (referencing, *derived, condition) {
-            (Some(referencing), Some(derived), Some(condition)) => {
+        let condition = match (referencing, condition) {
+            (Some(referencing), Some(condition)) => {
                 return Ok(Some(self.keyed(
                     no_inherit,
                     condition,
@@ -243,7 +235,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
                     emit,
                 )));
             }
-            (_, _, condition) => condition,
+            (_, condition) => condition,
         };
         let (insert, update) = if condition.is_some() { (insert, update) } else { (None, None) };
         // A row PostgreSQL delivered met the check, and still does while its
@@ -294,9 +286,11 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             reads.iter().cloned().chain(moved).collect()
         });
         read_through_new(&mut condition, self.columns);
-        if let Some(warning) = derived.rewrite(&mut condition, "NEW", ("CHECK", &name)) {
-            emit(warning);
-        }
+        emit(
+            derived
+                .rewrite(&mut condition, "NEW", ("CHECK", &name))
+                .expect("the check reads a column a key fixes"),
+        );
         let (insert, update) = enforcement(Some(Vec::new()), Some(Vec::new()), changing.as_deref());
         TriggerConstraint {
             message: crate::write_guard::check_violation(self.relation, &name),

@@ -14,17 +14,14 @@
 //! no key fixes the column, takes the value that never makes the condition
 //! refuse, leaving the decision to the server.
 
-use alloc::collections::BTreeSet;
+use alloc::{borrow::Cow, collections::BTreeSet};
 use core::{ops::ControlFlow, ptr};
 
 use sql_traits::{
     traits::{ColumnLike, ForeignKeyLike, TableLike},
     utils::walk::walk_expressions_mut,
 };
-use sqlparser::ast::{
-    BinaryOperator, Expr, Ident, ObjectName, TableAlias, TableFactor, TriggerEvent, UnaryOperator,
-    Value,
-};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectName, TriggerEvent, UnaryOperator, Value};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -33,8 +30,8 @@ use crate::{
     impls::{
         derived_writes::{Filler, fillers},
         expr_helpers::{case_when, is_not_null, is_null},
-        object_name::quoted_ident,
-        query_builder::{from_relation, plain_table_factor, single_expr_query},
+        object_name::{declared_column_ident, quoted_ident},
+        query_builder::{aliased_table_factor, from_relation, single_expr_query},
         translator_impls::{
             create_trigger::translate_when,
             off_replica::OffReplica,
@@ -124,15 +121,10 @@ impl FixingKey {
                     right: Box::new(right),
                 }
             });
-        let mut relation = plain_table_factor(ObjectName::from(vec![quoted_ident(&self.rows)]));
-        if let TableFactor::Table { alias, .. } = &mut relation {
-            *alias = Some(TableAlias {
-                explicit: true,
-                name: Ident::new(REFERENCED),
-                columns: Vec::new(),
-                at: None,
-            });
-        }
+        let relation = aliased_table_factor(
+            ObjectName::from(vec![quoted_ident(&self.rows)]),
+            Some(Ident::new(REFERENCED)),
+        );
         Expr::Subquery(Box::new(single_expr_query(
             referenced(&self.value),
             from_relation(relation),
@@ -143,16 +135,7 @@ impl FixingKey {
 
 /// `column`'s name folded as PostgreSQL folds it.
 fn folded<C: ColumnLike>(column: &C) -> String {
-    fold(&written(column))
-}
-
-/// `column`'s name as written.
-fn written<C: ColumnLike>(column: &C) -> Ident {
-    if column.column_name_is_quoted() {
-        Ident::with_quote('"', column.column_name())
-    } else {
-        Ident::new(column.column_name())
-    }
+    fold(&declared_column_ident(column))
 }
 
 /// The foreign key of `table` fixing its column `column`, as the module
@@ -178,17 +161,13 @@ fn fixing_key<'db, DB: sql_traits::traits::DatabaseLike>(
         if OffReplica::of_table(parent, schema, options)?.is_some() {
             continue;
         }
-        let Some((_, value)) = key.pairs().iter().find(|(host, _)| ptr::eq(*host, column)) else {
-            continue;
-        };
-        let name = key.foreign_key().constraint_name(schema)?.map_or_else(
-            || {
-                let columns: Vec<&str> =
-                    key.pairs().iter().map(|(host, _)| host.column_name()).collect();
-                format!("({}) REFERENCES {}", columns.join(", "), parent.table_name())
-            },
-            |name| name.into_owned(),
-        );
+        let (_, value) = key
+            .pairs()
+            .iter()
+            .find(|(host, _)| ptr::eq(*host, column))
+            .expect("a key assigning a column holds it");
+        let name =
+            key.foreign_key().constraint_name(schema)?.map(Cow::into_owned).unwrap_or_default();
         return Ok(Some(FixingKey {
             null_when_unset: key.proves_null_when_unset(),
             name,
