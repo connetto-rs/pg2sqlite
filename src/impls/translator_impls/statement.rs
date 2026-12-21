@@ -968,6 +968,10 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
         | AlterTableOperation::ForceRowLevelSecurity
         | AlterTableOperation::NoForceRowLevelSecurity
         | AlterTableOperation::OwnerTo { .. } => Ok(None),
+        AlterTableOperation::AddConstraint {
+            constraint: sqlparser::ast::TableConstraint::Check(check),
+            ..
+        } if check.enforced == Some(false) => Ok(None),
         // A key into a table off the replica, left to the server, into hidden
         // rows, or whose actions the replica runs as triggers marking the
         // server's writes adds nothing.

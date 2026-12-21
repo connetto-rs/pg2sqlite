@@ -57,9 +57,10 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
             ColumnOption::Unique(unique_constraint) => {
                 if let Some(characteristics) = unique_constraint.characteristics {
                     return Err(
-                        crate::impls::translator_impls::constraint_characteristic::deferrability_outside_a_foreign_key(
+                        crate::impls::translator_impls::constraint_characteristic::unsupported_key_characteristics(
                             "UNIQUE",
                             characteristics,
+                            true,
                         ),
                     );
                 }
@@ -80,9 +81,10 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
             ColumnOption::PrimaryKey(pk) => {
                 if let Some(characteristics) = pk.characteristics {
                     return Err(
-                        crate::impls::translator_impls::constraint_characteristic::deferrability_outside_a_foreign_key(
+                        crate::impls::translator_impls::constraint_characteristic::unsupported_key_characteristics(
                             "PRIMARY KEY",
                             characteristics,
+                            true,
                         ),
                     );
                 }
@@ -92,15 +94,9 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
             // When `remove_unsupported_check_constraints` is set, silently drop
             // them instead.
             ColumnOption::Check(check) => {
-                if check.enforced == Some(false) {
-                    return Err(crate::errors::Error::forward_refusal(format!(
-                        "CHECK ({}) NOT ENFORCED cannot be translated. NOT ENFORCED is a MySQL \
-                         clause that PostgreSQL 17 does not accept, so input containing it is \
-                         not the PostgreSQL this crate translates.",
-                        check.expr
-                    )));
-                }
-                if options.is_remove_unsupported_check_constraints_enabled() {
+                if check.enforced == Some(false)
+                    || options.is_remove_unsupported_check_constraints_enabled()
+                {
                     Ok(None)
                 } else {
                     warn_no_inherit_dropped(

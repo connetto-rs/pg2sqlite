@@ -15,7 +15,7 @@ use crate::{
         shared_helpers::match_partial_not_supported_error,
         translator_impls::{
             clock_check::refuse_clock_check,
-            constraint_characteristic::deferrability_outside_a_foreign_key,
+            constraint_characteristic::unsupported_key_characteristics,
             hidden_referenced_rows::no_sqlite_key,
         },
     },
@@ -76,9 +76,10 @@ impl crate::traits::translator::TranslatorWithContext for TableConstraint {
                     emit,
                 )?;
                 if let Some(characteristics) = pk_constraint.characteristics {
-                    return Err(deferrability_outside_a_foreign_key(
+                    return Err(unsupported_key_characteristics(
                         "PRIMARY KEY",
                         characteristics,
+                        false,
                     ));
                 }
                 updated_pk.include = drop_include("PRIMARY KEY", &pk_constraint.include, emit);
@@ -94,7 +95,7 @@ impl crate::traits::translator::TranslatorWithContext for TableConstraint {
                     emit,
                 )?;
                 if let Some(characteristics) = unique_constraint.characteristics {
-                    return Err(deferrability_outside_a_foreign_key("UNIQUE", characteristics));
+                    return Err(unsupported_key_characteristics("UNIQUE", characteristics, false));
                 }
                 updated_unique.include = drop_include("UNIQUE", &unique_constraint.include, emit);
                 // `NOT DISTINCT` becomes a companion index instead.
@@ -117,7 +118,15 @@ impl crate::traits::translator::TranslatorWithContext for TableConstraint {
             // verbatim, and none has a SQLite form, so each produced SQL that
             // could not run. There is no wildcard arm on purpose: a new
             // `sqlparser` variant fails to compile until it is classified.
-            Self::Exclude(exclude) => Err(exclusion_refusal(exclude)),
+            Self::Exclude(exclude) => {
+                if let Some(characteristics) = exclude
+                    .characteristics
+                    .filter(|characteristics| characteristics.enforced.is_some())
+                {
+                    return Err(unsupported_key_characteristics("EXCLUDE", characteristics, false));
+                }
+                Err(exclusion_refusal(exclude))
+            }
             Self::Index(index) => {
                 Err(crate::errors::Error::forward_refusal(format!(
                     "{index} cannot be translated. SQLite declares an index with a CREATE INDEX \
@@ -151,10 +160,7 @@ pub(crate) fn exclusion_refusal(exclude: &dyn core::fmt::Display) -> crate::erro
     ))
 }
 
-/// Translates a table-level `CHECK`, refusing the `NOT ENFORCED` spelling.
-///
-/// `NOT ENFORCED` is MySQL's; PostgreSQL 17 rejects it, so input carrying it
-/// is not the PostgreSQL this crate translates.
+/// Translates an enforced table-level `CHECK`.
 fn translate_check_constraint<DB: sql_traits::traits::DatabaseLike>(
     check_constraint: &sqlparser::ast::CheckConstraint,
     schema: &DB,
@@ -162,12 +168,7 @@ fn translate_check_constraint<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<TableConstraint>, crate::errors::Error> {
     if check_constraint.enforced == Some(false) {
-        return Err(crate::errors::Error::forward_refusal(format!(
-            "CHECK ({}) NOT ENFORCED cannot be translated. NOT ENFORCED is a MySQL clause that \
-             PostgreSQL 17 does not accept, so input containing it is not the PostgreSQL this \
-             crate translates.",
-            check_constraint.expr
-        )));
+        return Ok(Vec::new());
     }
     let options = options.without_subqueries();
     let translated = check_constraint

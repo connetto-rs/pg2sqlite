@@ -11,7 +11,7 @@ use crate::no_std::prelude::*;
 /// SQLite honours deferred foreign keys, so `DEFERRABLE` and `INITIALLY` pass
 /// through. It has no `ENFORCED` clause, and it carries deferrability nowhere
 /// but a foreign key clause, so the `PRIMARY KEY` and `UNIQUE` call sites
-/// refuse before reaching here, through `deferrability_outside_a_foreign_key`.
+/// refuse before reaching here, through `unsupported_key_characteristics`.
 impl crate::traits::translator::TranslatorWithContext for ConstraintCharacteristics {
     type SQLiteEntry = ConstraintCharacteristics;
 
@@ -41,24 +41,27 @@ impl crate::traits::translator::TranslatorWithContext for ConstraintCharacterist
     }
 }
 
-/// Reports deferrability on a constraint that is not a foreign key.
-///
-/// PostgreSQL 17 accepts the clause and means it: measured over a `UNIQUE
-/// DEFERRABLE INITIALLY DEFERRED` column, two rows holding the same value
-/// coexist inside one transaction and the `COMMIT` answers `duplicate key
-/// value violates unique constraint`. SQLite's grammar carries `DEFERRABLE`
-/// and `INITIALLY` only on a foreign key clause, where it defers for real,
-/// and on a `PRIMARY KEY`, `UNIQUE` or `CHECK` constraint it answers `near
-/// "DEFERRABLE": syntax error`.
-///
-/// So the clause is refused rather than dropped: dropping it moves the check
-/// from the commit to the statement, and a transaction PostgreSQL accepts,
-/// one that holds a duplicate only in the middle of its work, would then be
-/// refused.
-pub(crate) fn deferrability_outside_a_foreign_key(
+/// Refuses enforcement clauses or unrepresentable deferral on a key.
+pub(crate) fn unsupported_key_characteristics(
     constraint: &str,
     characteristics: ConstraintCharacteristics,
+    inline_column: bool,
 ) -> crate::errors::Error {
+    if let Some(enforced) = characteristics.enforced {
+        let clause = if enforced { "ENFORCED" } else { "NOT ENFORCED" };
+        return crate::errors::Error::Postgres {
+            sqlstate: if inline_column {
+                sqlstate::pg::SYNTAX_ERROR
+            } else {
+                sqlstate::pg::FEATURE_NOT_SUPPORTED
+            },
+            message: if inline_column {
+                format!("misplaced {clause} clause")
+            } else {
+                format!("{constraint} constraints cannot be marked {clause}")
+            },
+        };
+    }
     crate::errors::Error::forward_refusal(format!(
         "{characteristics} on a {constraint} constraint cannot be translated. PostgreSQL checks \
          such a constraint at the commit, and SQLite carries DEFERRABLE and INITIALLY only on a \

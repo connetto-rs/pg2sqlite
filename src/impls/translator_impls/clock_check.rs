@@ -164,7 +164,7 @@ fn clock_checks_of<'t, DB: sql_traits::traits::DatabaseLike>(
 /// The translated condition of `check` when it reads the clock, `None` when it
 /// does not or does not translate.
 ///
-/// A `NOT ENFORCED` check is left to the table translation, which refuses it.
+/// A `NOT ENFORCED` check needs no trigger.
 /// The warnings a translation that reads the clock reports reach `emit`, and
 /// the others are discarded, since the table translation reports them again.
 fn clock_condition<DB: sql_traits::traits::DatabaseLike>(

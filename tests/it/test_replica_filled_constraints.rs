@@ -49,17 +49,22 @@ fn a_filled_check_without_translation_is_dropped_only_when_asked() {
 }
 
 #[test]
-fn a_filled_check_marked_not_enforced_is_refused_as_such() {
+fn a_filled_check_marked_not_enforced_accepts_violating_updates() {
     let schema = SCHEMA.replacen(
         "slug TEXT,\n  CHECK (starts_with(slug, name)));",
-        "slug TEXT CHECK (slug = name || '!') NOT ENFORCED);",
+        "slug TEXT CHECK (slug = name || '!') NOT ENFORCED, CHECK (name <> ''));",
         1,
     );
     assert_ne!(schema, SCHEMA);
-    let error = Pg2Sqlite::default()
-        .sql(&schema)
-        .expect("parse")
-        .translate(&Pg2SqliteOptions::default())
-        .expect_err("SQLite cannot keep a check it does not enforce");
-    assert!(error.to_string().contains("NOT ENFORCED"), "{error}");
+    let mut connection = helpers::apply_default(&schema).expect("apply the replica");
+    diesel::insert_into(items::table)
+        .values((items::id.eq(1), items::name.eq("item")))
+        .execute(&mut connection)
+        .unwrap();
+    diesel::update(items::table).set(items::slug.eq("other")).execute(&mut connection).unwrap();
+    assert_eq!(
+        items::table.select(items::slug).first::<Option<String>>(&mut connection).unwrap(),
+        Some("other".to_owned())
+    );
+    assert!(diesel::update(items::table).set(items::name.eq("")).execute(&mut connection).is_err());
 }

@@ -371,6 +371,29 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuilt_table_omits_only_unenforced_checks() {
+        let schema = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE checks (id INT PRIMARY KEY CHECK (id > 0),
+             value INT CHECK (value > 0) NOT ENFORCED,
+             CHECK (value < 0) NOT ENFORCED);",
+        )
+        .unwrap();
+        let declared = as_declared(stored(&schema, "checks"), &schema).unwrap();
+        assert_eq!(
+            declared.constraints.iter().filter(|constraint| {
+                matches!(constraint, TableConstraint::Check(check) if check.enforced == Some(false))
+            }).count(),
+            2
+        );
+        let translated = rebuilt(&schema, "checks").unwrap().to_string();
+        assert!(translated.contains("CHECK (id > 0)"), "{translated}");
+        assert!(!translated.contains("CHECK (value > 0)"), "{translated}");
+        assert!(!translated.contains("CHECK (value < 0)"), "{translated}");
+        assert!(!translated.contains("ENFORCED"), "{translated}");
+    }
+
+    #[test]
     fn a_rebuilt_table_declares_what_the_catalog_holds() {
         let schema = ParserDB::parse(
             &PostgreSqlDialect {},

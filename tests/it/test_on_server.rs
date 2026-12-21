@@ -130,6 +130,203 @@ fn stored_catalog_names_print_alike_over_both_catalogs() {
     );
 }
 
+#[test]
+fn not_enforced_checks_accept_violating_rows_over_both_catalogs() {
+    use diesel::{Connection, sqlite::SqliteConnection};
+
+    for schema in [
+        "CREATE TABLE checks (id INT PRIMARY KEY CHECK (id > 0), value INT CHECK (value > 0) NOT ENFORCED)",
+        "CREATE TABLE checks (id INT PRIMARY KEY CHECK (id > 0), value INT, CHECK (value > 0) NOT ENFORCED)",
+        "CREATE TABLE checks (id INT PRIMARY KEY CHECK (id > 0), value INT); ALTER TABLE checks ADD CONSTRAINT positive CHECK (value > 0) NOT ENFORCED",
+    ] {
+        with_database(|connection| {
+            connection.batch_execute(schema).unwrap();
+            connection.batch_execute("INSERT INTO checks VALUES (1, -1)").unwrap();
+            let unenforced = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "(SELECT count(*) FROM pg_constraint WHERE conrelid = 'checks'::regclass AND contype = 'c' AND NOT conenforced)",
+            ))
+            .get_result::<i64>(connection)
+            .unwrap();
+            assert_eq!(unenforced, 1);
+        });
+        for script in [
+            local(schema).translate_to_sql(&Pg2SqliteOptions::default()).unwrap(),
+            on_server_to_sql(schema).unwrap(),
+        ] {
+            let mut connection = SqliteConnection::establish(":memory:").unwrap();
+            script.register_functions(&mut connection).unwrap();
+            for statement in script.iter() {
+                connection.batch_execute(statement).unwrap();
+            }
+            connection.batch_execute("INSERT INTO checks VALUES (1, -1)").unwrap();
+            connection.batch_execute("UPDATE checks SET value = -2").unwrap();
+            let value: i64 = crate::helpers::raw_query::query_value(
+                &mut connection,
+                "SELECT value FROM checks",
+                [],
+            )
+            .unwrap();
+            assert_eq!(value, -2);
+            assert!(connection.batch_execute("INSERT INTO checks VALUES (-1, 1)").is_err());
+        }
+    }
+}
+
+#[test]
+fn not_enforced_checks_survive_catalog_reconstruction_and_trigger_paths() {
+    use diesel::{Connection, sqlite::SqliteConnection};
+
+    let schemas = [
+        "CREATE TABLE checks (id INT PRIMARY KEY CHECK (id > 0),
+           value TIMESTAMPTZ CHECK (value <= now()) NOT ENFORCED,
+           CHECK (value >= now() + interval '1 day') NOT ENFORCED);",
+        "CREATE TABLE checks (id INT PRIMARY KEY CHECK (id > 0), value TEXT
+           CHECK (value = 'forbidden') NOT ENFORCED);
+         CREATE FUNCTION fill_value() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.value := 'filled'; RETURN NEW; END $$;
+         CREATE TRIGGER fill_value BEFORE INSERT ON checks
+           FOR EACH ROW EXECUTE FUNCTION fill_value();",
+        "CREATE TABLE checks (id INT PRIMARY KEY CHECK (id > 0),
+           value TEXT CHECK (value = 'forbidden') NOT ENFORCED);
+         ALTER TABLE checks ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY all_rows ON checks USING (true) WITH CHECK (true);",
+    ];
+    for (index, schema) in schemas.into_iter().enumerate() {
+        let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
+        for script in [
+            local(schema).translate_to_sql(&options).unwrap(),
+            on_server(schema, |server| server.translate_to_sql(&options)).unwrap(),
+        ] {
+            let mut connection = SqliteConnection::establish(":memory:").unwrap();
+            script.register_functions(&mut connection).unwrap();
+            for statement in script.iter() {
+                connection.batch_execute(statement).unwrap();
+            }
+            let value = if index == 0 { "2099-01-01 00:00:00.000000+00:00" } else { "accepted" };
+            connection.batch_execute(&format!("INSERT INTO checks VALUES (1, '{value}')")).unwrap();
+            let stored: String = crate::helpers::raw_query::query_value(
+                &mut connection,
+                "SELECT value FROM checks",
+                [],
+            )
+            .unwrap();
+            assert_eq!(stored, if index == 1 { "filled" } else { value });
+            connection.batch_execute(&format!("UPDATE checks SET value = '{value}'")).unwrap();
+            assert!(
+                connection
+                    .batch_execute(&format!("INSERT INTO checks VALUES (-1, '{value}')"))
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn not_enforced_checks_on_withheld_columns_accept_violating_writes() {
+    use diesel::{Connection, sqlite::SqliteConnection};
+
+    let schema = "CREATE ROLE app;
+        CREATE TABLE checks (id INT PRIMARY KEY CHECK (id > 0),
+          value TEXT DEFAULT 'accepted' CHECK (value = 'forbidden') NOT ENFORCED);
+        GRANT SELECT (id), INSERT (id), UPDATE (id) ON checks TO app;";
+    with_database(|connection| {
+        connection.batch_execute(schema).unwrap();
+        connection
+            .batch_execute(
+                "SET ROLE app; INSERT INTO checks (id) VALUES (1); UPDATE checks SET id = 2",
+            )
+            .unwrap();
+        assert!(connection.batch_execute("INSERT INTO checks (id) VALUES (-1)").is_err());
+    });
+    let options = Pg2SqliteOptions::default()
+        .with_deployment(deployment(["app"], []))
+        .with_acting_role("app");
+    for script in [
+        local(schema).translate_to_sql(&options).unwrap(),
+        on_server(schema, |server| server.translate_to_sql(&options)).unwrap(),
+    ] {
+        let mut connection = SqliteConnection::establish(":memory:").unwrap();
+        script.register_functions(&mut connection).unwrap();
+        for statement in script.iter() {
+            connection.batch_execute(statement).unwrap();
+        }
+        connection.batch_execute("INSERT INTO checks (id) VALUES (1)").unwrap();
+        connection.batch_execute("UPDATE checks SET id = 2 WHERE id = 1").unwrap();
+        let identifier: i64 =
+            crate::helpers::raw_query::query_value(&mut connection, "SELECT id FROM checks", [])
+                .unwrap();
+        assert_eq!(identifier, 2);
+        assert!(connection.batch_execute("INSERT INTO checks (id) VALUES (-1)").is_err());
+    }
+}
+
+#[test]
+fn key_enforcement_clauses_report_postgres_refusals() {
+    for clause in ["ENFORCED", "NOT ENFORCED"] {
+        for kind in ["PRIMARY KEY", "UNIQUE"] {
+            for inline in [true, false] {
+                let schema = if inline {
+                    format!("CREATE TABLE checks (id INT {kind} {clause});")
+                } else {
+                    format!("CREATE TABLE checks (id INT, {kind} (id) {clause});")
+                };
+                let (state, expected) = if inline {
+                    (sqlstate::pg::SYNTAX_ERROR, format!("misplaced {clause} clause"))
+                } else {
+                    (
+                        sqlstate::pg::FEATURE_NOT_SUPPORTED,
+                        format!("{kind} constraints cannot be marked {clause}"),
+                    )
+                };
+                let server = refusal(&schema);
+                assert_eq!(server.sqlstate(), state);
+                assert_eq!(server.message(), expected);
+                let error = local(&schema).translate(&Pg2SqliteOptions::default()).unwrap_err();
+                let postgres = error.postgres_error().expect("a PostgreSQL refusal");
+                assert_eq!(postgres.sqlstate(), state);
+                assert_eq!(postgres.message(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn exclusion_enforcement_clauses_report_postgres_refusals() {
+    for clause in ["ENFORCED", "NOT ENFORCED"] {
+        let schema =
+            format!("CREATE TABLE checks (id INT, EXCLUDE USING btree (id WITH =) {clause});");
+        let expected = format!("EXCLUDE constraints cannot be marked {clause}");
+        let server = refusal(&schema);
+        assert_eq!(server.sqlstate(), sqlstate::pg::FEATURE_NOT_SUPPORTED);
+        assert_eq!(server.message(), expected);
+        let error = local(&schema).translate(&Pg2SqliteOptions::default()).unwrap_err();
+        let postgres = error.postgres_error().expect("a PostgreSQL refusal");
+        assert_eq!(postgres.sqlstate(), sqlstate::pg::FEATURE_NOT_SUPPORTED);
+        assert_eq!(postgres.message(), expected);
+    }
+}
+
+#[test]
+fn constraint_trigger_enforcement_clauses_report_postgres_refusals() {
+    for clause in ["ENFORCED", "NOT ENFORCED"] {
+        let schema = format!(
+            "CREATE TABLE checks (id INT PRIMARY KEY);
+            CREATE FUNCTION check_row() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NEW; END $$;
+            CREATE CONSTRAINT TRIGGER check_row AFTER INSERT ON checks {clause}
+            FOR EACH ROW EXECUTE FUNCTION check_row();"
+        );
+        let expected = format!("TRIGGER constraints cannot be marked {clause}");
+        let server = refusal(&schema);
+        assert_eq!(server.sqlstate(), sqlstate::pg::FEATURE_NOT_SUPPORTED);
+        assert_eq!(server.message(), expected);
+        let error = local(&schema).translate(&Pg2SqliteOptions::default()).unwrap_err();
+        let postgres = error.postgres_error().expect("a PostgreSQL refusal");
+        assert_eq!(postgres.sqlstate(), sqlstate::pg::FEATURE_NOT_SUPPORTED);
+        assert_eq!(postgres.message(), expected);
+    }
+}
+
 const NOTES: &str = "CREATE ROLE member;
 CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL);
 GRANT SELECT, INSERT ON notes TO member;
