@@ -483,7 +483,7 @@ pub(crate) fn is_boolean_expression<DB: sql_traits::traits::DatabaseLike>(
             TypeKind::of(crate::impls::type_kind::written_type(data_type, schema).as_ref(), schema)
                 == TypeKind::Boolean
         }
-        _ if boolean_by_construction(expr) => true,
+        _ if answers_boolean(expr) => true,
         _ => {
             declared_type_matches(expr, schema, options, |declared| {
                 matches!(declared.to_ascii_lowercase().as_str(), "boolean" | "bool")
