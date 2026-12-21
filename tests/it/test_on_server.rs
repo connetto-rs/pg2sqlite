@@ -122,10 +122,11 @@ CREATE POLICY docs_read ON docs FOR SELECT USING (id IN (SELECT docs_with()));
 
 #[test]
 fn stored_catalog_names_print_alike_over_both_catalogs() {
-    let options = notes_options();
+    let sql = "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
+        SELECT * FROM notes AS renamed (note_id);";
     assert_eq!(
-        local(NOTES).translate_to_sql(&options).expect("local translation"),
-        on_server(NOTES, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(sql).translate_to_sql(&Pg2SqliteOptions::default()).expect("local translation"),
+        on_server_to_sql(sql).expect("server translation"),
     );
 }
 

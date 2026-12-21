@@ -2704,11 +2704,7 @@ fn check_session_reads<'f, N: Walk, F: FunctionLike + 'f>(
 
 /// The identifier a parameter declared as `name` is referenced by.
 fn identifier(name: &TargetName<'_>) -> Ident {
-    if name.name_is_quoted() {
-        Ident::with_quote('"', name.name())
-    } else {
-        Ident::new(name.name())
-    }
+    crate::impls::object_name::written_ident(name.name(), name.name_is_quoted())
 }
 
 /// One parameter of a call, with the argument bound to it.

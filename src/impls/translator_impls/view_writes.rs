@@ -36,7 +36,7 @@ use crate::{
     errors::Error,
     impls::{
         derived_writes::{Event, FiringTrigger},
-        object_name::{declared_column_ident, last_ident},
+        object_name::{declared_column_ident, last_ident, written_ident},
         privileges::RoleTable,
         query_builder::aliased_table_factor,
         returning_rows::ReturningRows,
@@ -666,11 +666,7 @@ pub(super) fn written_relation<DB: sql_traits::traits::DatabaseLike>(
             if let Some(schema_name) = table.table_schema().filter(|name| *name != "pg_temp") {
                 parts.push(stored_ident(schema_name));
             }
-            parts.push(if table.table_name_is_quoted() {
-                Ident::with_quote('"', table.table_name())
-            } else {
-                Ident::new(table.table_name())
-            });
+            parts.push(written_ident(table.table_name(), table.table_name_is_quoted()));
             (
                 ObjectName::from(parts),
                 columns.iter().map(|column| column.map(declared_column_ident)).collect(),
@@ -1000,11 +996,7 @@ fn last_part(name: &ObjectName) -> Ident {
 
 /// `name` as an identifier PostgreSQL reads back as it is stored.
 fn stored_ident(name: &str) -> Ident {
-    let plain = name.chars().next().is_some_and(|first| first == '_' || first.is_ascii_lowercase())
-        && name.chars().all(|character| {
-            character == '_' || character.is_ascii_lowercase() || character.is_ascii_digit()
-        });
-    if plain { Ident::new(name) } else { Ident::with_quote('"', name) }
+    written_ident(name, true)
 }
 
 fn qualified(qualifier: &Ident, column: &Ident) -> Expr {

@@ -330,7 +330,7 @@ pub(crate) fn locked_factor<DB: sql_traits::traits::DatabaseLike>(
     columns.extend(view.declared_column_names().iter().skip(written.len()).map(
         |(column, quoted)| {
             TableAliasColumnDef {
-                name: if *quoted { Ident::with_quote('"', column) } else { Ident::new(column) },
+                name: crate::impls::object_name::written_ident(column, *quoted),
                 data_type: None,
             }
         },

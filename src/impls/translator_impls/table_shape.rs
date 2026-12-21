@@ -20,7 +20,10 @@ use super::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::{ast_builder, object_name::sqlite_unqualified_object_name},
+    impls::{
+        ast_builder,
+        object_name::{sqlite_unqualified_object_name, written_ident},
+    },
     options::TranslationContext,
     warnings::{TranslationWarning, WarningSink},
 };
@@ -388,9 +391,7 @@ fn reshaped_views<DB: sql_traits::traits::DatabaseLike>(
 
 /// The `CREATE VIEW` declaring `view` as its schema holds it.
 pub(crate) fn creation<T: ViewLike>(view: &T) -> Statement {
-    let spelled = |name: &str, quoted: bool| {
-        if quoted { Ident::with_quote('"', name) } else { Ident::new(name) }
-    };
+    let spelled = written_ident;
     let mut name = Vec::with_capacity(2);
     if let Some(qualifier) = view.view_schema() {
         name.push(spelled(qualifier, view.view_schema_is_quoted()));

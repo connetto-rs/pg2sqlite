@@ -55,7 +55,7 @@ use crate::{
         function_helpers::{
             number_literal, query_projection, simple_function_expr, string_literal,
         },
-        object_name::{declared_column_ident, last_ident, stored_table_name},
+        object_name::{declared_column_ident, last_ident, stored_table_name, written_ident},
         privileges::{RoleTable, has_backing_table},
         query_builder::{
             aliased_table_factor, from_relation, make_query, make_simple_select,
@@ -470,13 +470,7 @@ fn returned_columns<DB: sql_traits::traits::DatabaseLike>(
 ) -> Vec<Ident> {
     helper
         .returned_columns(schema)
-        .map(|(column, _)| {
-            if column.name_is_quoted() {
-                Ident::with_quote('"', column.name())
-            } else {
-                Ident::new(column.name())
-            }
-        })
+        .map(|(column, _)| written_ident(column.name(), column.name_is_quoted()))
         .collect()
 }
 
@@ -811,9 +805,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         arguments: &[Value],
     ) -> (ObjectName, Vec<FunctionArg>) {
         let target = function.target_name();
-        let ident = |name: &str, quoted: bool| {
-            if quoted { Ident::with_quote('"', name) } else { Ident::new(name) }
-        };
+        let ident = written_ident;
         let mut name = Vec::new();
         if let Some(schema) = target.schema() {
             name.push(ObjectNamePart::Identifier(ident(schema, target.schema_is_quoted())));

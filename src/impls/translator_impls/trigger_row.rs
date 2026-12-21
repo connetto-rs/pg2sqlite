@@ -157,11 +157,7 @@ pub(crate) struct TriggerRow<'a, DB: sql_traits::traits::DatabaseLike> {
 
 /// `column`'s name, spelled as it was declared.
 fn declared_name<T: sql_traits::traits::ColumnLike>(column: &T) -> Ident {
-    if column.column_name_is_quoted() {
-        Ident::with_quote('"', column.column_name())
-    } else {
-        Ident::new(column.column_name())
-    }
+    crate::impls::object_name::declared_column_ident(column)
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> TriggerRow<'_, DB> {
