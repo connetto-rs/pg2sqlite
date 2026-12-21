@@ -524,6 +524,7 @@ fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
         schema,
         &declared.with_pseudo_row_scope(&scope),
     )
+    .map(|expression| Cow::Owned(sqlparser_expr_eval::minimal_parentheses(expression.into_owned())))
 }
 
 /// Combines a gate the way PostgreSQL does:

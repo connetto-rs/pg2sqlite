@@ -170,13 +170,13 @@ fn translate_check_constraint<DB: sql_traits::traits::DatabaseLike>(
         )));
     }
     let options = options.without_subqueries();
-    let translated = check_constraint
-        .expr
-        .translate_with_warnings(schema, &options, emit)
-        .and_then(|translated_expr| {
-            refuse_clock_check(&check_constraint.expr, &translated_expr)?;
-            Ok(translated_expr)
-        });
+    let translated =
+        sqlparser_expr_eval::minimal_parentheses(check_constraint.expr.as_ref().clone())
+            .translate_with_warnings(schema, &options, emit)
+            .and_then(|translated_expr| {
+                refuse_clock_check(&check_constraint.expr, &translated_expr)?;
+                Ok(translated_expr)
+            });
     match translated {
         Ok(translated_expr) => {
             crate::impls::translator_impls::column_option::warn_no_inherit_dropped(

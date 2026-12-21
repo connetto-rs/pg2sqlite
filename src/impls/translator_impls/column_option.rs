@@ -72,7 +72,8 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                 Ok(Some(ColumnOptionDef {
                     name: self.name.clone(),
                     option: ColumnOption::Default(parenthesize_default(
-                        expr.translate_with_warnings(schema, options, emit)?,
+                        sqlparser_expr_eval::minimal_parentheses(expr.clone())
+                            .translate_with_warnings(schema, options, emit)?,
                     )),
                 }))
             }
@@ -110,7 +111,8 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                         emit,
                     );
                     let translated_expr =
-                        check.expr.translate_with_warnings(schema, options, emit)?;
+                        sqlparser_expr_eval::minimal_parentheses(check.expr.as_ref().clone())
+                            .translate_with_warnings(schema, options, emit)?;
                     refuse_clock_check(&check.expr, &translated_expr)?;
                     Ok(Some(ColumnOptionDef {
                         name: self.name.clone(),

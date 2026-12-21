@@ -80,7 +80,9 @@ pub(crate) fn declared_default<DB: sql_traits::traits::DatabaseLike>(
     column
         .default_expression()
         .map(|expr| {
-            let scaled = scaled_default(data_type, &name, expr, schema)?;
+            let scaled = sqlparser_expr_eval::minimal_parentheses(scaled_default(
+                data_type, &name, expr, schema,
+            )?);
             if kind == TypeKind::Uuid && is_blob_uuid_representation(options) {
                 wrap_uuid_column_default(&name, scaled, options)
             } else if crate::impls::temporal_literals::temporal_literal_kind(&kind).is_some() {
