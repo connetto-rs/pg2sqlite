@@ -281,7 +281,7 @@ fn every_default_shape_produces_runnable_ddl() {
     assert!(ddl.contains("literal TEXT DEFAULT 'a'"), "{ddl}");
     assert!(ddl.contains("signed INTEGER DEFAULT -1"), "{ddl}");
     assert!(ddl.contains("arithmetic INTEGER DEFAULT (1 + 2)"), "{ddl}");
-    assert!(ddl.contains("casted TEXT DEFAULT (CAST('hello' AS TEXT))"), "{ddl}");
+    assert!(ddl.contains("casted TEXT DEFAULT 'hello'"), "{ddl}");
     assert!(ddl.contains("keyword TEXT DEFAULT CURRENT_DATE"), "{ddl}");
     assert!(
         ddl.contains("call TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now'))"),

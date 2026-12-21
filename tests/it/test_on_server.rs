@@ -66,6 +66,34 @@ fn refusal(sql: &str) -> pg2sqlite::postgres::ServerRefusal {
     }
 }
 
+#[test]
+fn literal_text_casts_preserve_default_and_comparison_values() {
+    with_database(|connection| {
+        connection
+            .batch_execute(
+                "CREATE TABLE defaults (casted TEXT DEFAULT 'hello'::text, bare TEXT DEFAULT 'hello');
+                 INSERT INTO defaults DEFAULT VALUES;",
+            )
+            .expect("the defaults run");
+        let defaults_agree = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "(SELECT casted = bare AND pg_typeof(casted) = pg_typeof(bare) FROM defaults)",
+        ))
+        .get_result::<bool>(connection)
+        .expect("the default values and types are readable");
+        assert!(defaults_agree);
+
+        let comparisons_agree = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "(SELECT bool_and(
+                (owner::text = 'alice'::text) IS NOT DISTINCT FROM (owner::text = 'alice')
+                AND pg_typeof(owner::text = 'alice'::text) = pg_typeof(owner::text = 'alice')
+              ) FROM (VALUES ('alice'::text), ('bob'::text), (NULL::text)) AS owners(owner))",
+        ))
+        .get_result::<bool>(connection)
+        .expect("the comparison values and types are readable");
+        assert!(comparisons_agree);
+    });
+}
+
 mod helper_projection_alias {
     use diesel::{RunQueryDsl, connection::SimpleConnection};
 
@@ -596,6 +624,54 @@ fn catalog_literal_numeric_subquery_uses_its_own_scope() {
     assert_eq!(
         on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation"),
         local(sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+/// Compares a subquery write policy over both catalogs.
+fn catalog_literal_subquery_check(predicate: &str) {
+    let sql = format!(
+        "CREATE ROLE member;
+         CREATE TABLE notes (id INT PRIMARY KEY, luck FLOAT DEFAULT random(), threshold FLOAT, team TEXT);
+         CREATE TABLE charms (luck FLOAT, team TEXT);
+         CREATE TABLE middle (luck TEXT);
+         GRANT SELECT, INSERT ON notes TO member;
+         GRANT SELECT ON charms, middle TO member;
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY notes_write ON notes FOR INSERT TO member WITH CHECK ({predicate});"
+    );
+    let options = notes_options();
+    assert_eq!(
+        on_server(&sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(&sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+#[test]
+fn catalog_literal_subquery_numeric_check() {
+    catalog_literal_subquery_check("EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5)");
+}
+
+#[test]
+fn catalog_literal_subquery_text_check() {
+    catalog_literal_subquery_check("EXISTS (SELECT 1 FROM charms WHERE charms.team = 'eng')");
+}
+
+#[test]
+fn catalog_literal_subquery_correlated_check() {
+    catalog_literal_subquery_check(
+        "EXISTS (SELECT 1 FROM charms WHERE charms.team = notes.team AND notes.threshold > 0.5)",
+    );
+}
+
+#[test]
+fn catalog_literal_subquery_shadowing_check() {
+    catalog_literal_subquery_check("EXISTS (SELECT 1 FROM middle WHERE middle.luck = 'eng')");
+}
+
+#[test]
+fn catalog_literal_subquery_middle_scope_check() {
+    catalog_literal_subquery_check(
+        "EXISTS (SELECT 1 FROM middle WHERE EXISTS (SELECT 1 FROM charms WHERE middle.luck = 'eng'))",
     );
 }
 

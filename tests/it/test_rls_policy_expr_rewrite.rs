@@ -47,7 +47,7 @@ fn rls_with_check_function_arg_rewrite_executes_in_sqlite() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Regression: non-session CAST nodes in policies must be preserved.
+/// Column casts remain when the comparison resolves its literal.
 #[test]
 fn rls_policy_preserves_non_session_casts() -> Result<(), Box<dyn std::error::Error>> {
     let sql = r#"
@@ -69,10 +69,7 @@ fn rls_policy_preserves_non_session_casts() -> Result<(), Box<dyn std::error::Er
         all_sql.contains("CAST(NEW.owner AS TEXT)"),
         "left-side CAST should be preserved in generated trigger SQL, got:\n{all_sql}"
     );
-    assert!(
-        all_sql.contains("CAST('alice' AS TEXT)"),
-        "right-side CAST should be preserved in generated trigger SQL, got:\n{all_sql}"
-    );
+    assert!(all_sql.contains("CAST(NEW.owner AS TEXT) = 'alice'"), "{all_sql}");
 
     Ok(())
 }

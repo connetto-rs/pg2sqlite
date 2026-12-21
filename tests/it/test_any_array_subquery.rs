@@ -62,6 +62,18 @@ fn membership_over_an_array_subquery_translates_as_in() {
     }
 }
 
+#[test]
+fn literal_cast_beside_array_subquery_keeps_projection_type() {
+    assert_eq!(
+        translated(&format!(
+            "SELECT id FROM orders WHERE project_id = 'example'::text AND project_id = ANY (ARRAY({OWNED}));"
+        )),
+        translated(&format!(
+            "SELECT id FROM orders WHERE project_id = 'example' AND project_id IN ({OWNED});"
+        )),
+    );
+}
+
 /// A write policy is where the translation duplicates the predicate into a
 /// trigger guard, so it is refused unless the predicate can be evaluated twice.
 /// The subquery membership qualifies, in either spelling.
