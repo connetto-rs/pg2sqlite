@@ -327,6 +327,22 @@ fn constraint_trigger_enforcement_clauses_report_postgres_refusals() {
     }
 }
 
+mod check_identity {
+    use super::{Pg2SqliteOptions, local, on_server_to_sql};
+
+    #[test]
+    fn an_unnamed_clock_check_translates_alike_over_both_catalogs() {
+        let sql = "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ CHECK \
+                   (started_at <= now() + interval '5 minutes'), note TEXT);";
+        assert_eq!(
+            on_server_to_sql(sql).expect("the server catalog translates"),
+            local(sql)
+                .translate_to_sql(&Pg2SqliteOptions::default())
+                .expect("the parsed catalog translates")
+        );
+    }
+}
+
 const NOTES: &str = "CREATE ROLE member;
 CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL);
 GRANT SELECT, INSERT ON notes TO member;
