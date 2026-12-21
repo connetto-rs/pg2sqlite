@@ -70,7 +70,9 @@ use crate::{
         batch_cache::{Returned, address},
         bind_once::is_atomic,
         expr_helpers::is_null,
-        object_name::{last_ident, resolve_translation_table, same_identifier, target_object_name},
+        object_name::{
+            diagnostic_function_name, last_ident, resolve_translation_table, same_identifier,
+        },
         privileges::{RoleTable, names_table_with_backing},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor,
@@ -520,6 +522,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             self.enclosing(helper),
             self.options.running_as().map(ActionOwner::name),
             &body,
+            self.schema,
         )?;
         check_groups_no_rows(name, &body, self.schema)?;
         self.check_immutable(helper, &body)?;
@@ -695,7 +698,13 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             .zip(substitution.selected)
             .filter_map(|((value, _), selected)| value.expression().filter(|_| selected));
         for held in held {
-            check_session_reads(validator_name, self.enclosing(validator), running_as, held)?;
+            check_session_reads(
+                validator_name,
+                self.enclosing(validator),
+                running_as,
+                held,
+                self.schema,
+            )?;
             self.check_immutable(validator, held)?;
         }
         Ok(Some(body))
@@ -774,8 +783,9 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             .find(|function| function.volatility() == FunctionBehavior::Immutable);
         match immutable {
             Some(immutable) => {
-                Err(refusal(
-                    &target_object_name(&immutable.target_name()),
+                Err(catalog_refusal(
+                    self.schema,
+                    immutable,
                     "is IMMUTABLE yet reads the session, so PostgreSQL may fold the call to the \
                      value it has when a statement is planned and keep it while the session \
                      changes",
@@ -813,6 +823,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             self.enclosing(helper),
             self.options.running_as().map(ActionOwner::name),
             &statement,
+            self.schema,
         )?;
         self.check_immutable(helper, &statement)?;
         self.qualify_calls(name, helper, &mut statement)?;
@@ -1507,7 +1518,11 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
         let mut ctes = Vec::new();
         let mut from = Vec::new();
         if !self.arguments.is_empty() {
-            ctes.push(cte(self.relation.clone(), Vec::new(), self.arguments(placeholder, schema)));
+            ctes.push(cte(
+                self.relation.clone(),
+                Vec::new(),
+                arguments_row(self.arguments(placeholder, schema)),
+            ));
             from = from_relation(plain_table_factor(ObjectName::from(vec![self.relation])));
         }
         let mut query = match self.answered {
@@ -1562,32 +1577,24 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
         query
     }
 
-    /// The one row of arguments, each `NULL` of its type when `placeholder`.
-    fn arguments(&self, placeholder: bool, schema: &DB) -> Query {
-        let projection = self
-            .arguments
-            .iter()
-            .enumerate()
-            .map(|(position, (value, data_type))| {
-                SelectItem::ExprWithAlias {
-                    expr: if placeholder {
-                        Expr::Cast {
-                            kind: CastKind::Cast,
-                            expr: Box::new(Expr::Value(Value::Null.into())),
-                            data_type: data_type.spelled(schema).into_owned(),
-                            format: None,
-                        }
-                    } else {
-                        value.clone()
-                    },
-                    alias: Ident::new(format!("argument_{}", position + 1)),
+    /// The arguments, each `NULL` of its type when `placeholder`.
+    fn arguments<'a>(
+        &'a self,
+        placeholder: bool,
+        schema: &'a DB,
+    ) -> impl Iterator<Item = Expr> + 'a {
+        self.arguments.iter().map(move |(value, data_type)| {
+            if placeholder {
+                Expr::Cast {
+                    kind: CastKind::Cast,
+                    expr: Box::new(Expr::Value(Value::Null.into())),
+                    data_type: data_type.spelled(schema).into_owned(),
+                    format: None,
                 }
-            })
-            .collect();
-        make_query(
-            None,
-            SetExpr::Select(Box::new(make_simple_select(projection, Vec::new(), None))),
-        )
+            } else {
+                value.clone()
+            }
+        })
     }
 
     /// The SQLite query answering the call where `options` reaches it, through
@@ -1624,7 +1631,7 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
             .map(|(argument, _)| argument)
             .find(|argument| !is_atomic(argument) && !is_replayable(argument, options))
             .cloned();
-        let arguments = (count > 0).then(|| self.arguments(false, schema));
+        let arguments = (count > 0).then(|| self.arguments(false, schema).collect::<Vec<_>>());
         let columns = match &self.answered {
             Answered::Value(_) => vec![Ident::new(VALUE)],
             Answered::Rows { columns, .. } => {
@@ -1637,8 +1644,9 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
         });
         if !called || reads_the_written_table {
             if let Some(argument) = changing.filter(|_| called) {
-                return Err(refusal(
-                    &target_object_name(&helper.target_name()),
+                return Err(catalog_refusal(
+                    schema,
+                    helper,
                     &format!(
                         "reads the table the INSERT writes, so its body is written in place, and \
                          is passed {argument}, which may answer differently on each evaluation \
@@ -1647,7 +1655,8 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
                 ));
             }
             if let (Some((index, mut cte)), Some(arguments)) = (slot, arguments) {
-                *cte.query = arguments.translate_with_warnings(schema, options, emit)?;
+                *cte.query =
+                    arguments_row(arguments).translate_with_warnings(schema, options, emit)?;
                 body.with.get_or_insert_with(empty_with).cte_tables.insert(index, cte);
             }
             return Ok(body);
@@ -1656,26 +1665,10 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
         if let (Some((index, mut cte)), Some(arguments)) = (slot, arguments) {
             *cte.query = parameters_row(count);
             body.with.get_or_insert_with(empty_with).cte_tables.insert(index, cte);
-            let translated = arguments.translate_with_warnings(schema, options, emit)?;
-            let SetExpr::Select(select) = *translated.body else {
-                return Err(refusal(
-                    &target_object_name(&helper.target_name()),
-                    "has arguments its translation lost track of",
-                ));
-            };
-            for item in select.projection {
-                match item {
-                    SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => {
-                        passed.push(expr);
-                    }
-                    _ => {
-                        return Err(refusal(
-                            &target_object_name(&helper.target_name()),
-                            "has arguments its translation lost track of",
-                        ));
-                    }
-                }
-            }
+            passed = arguments
+                .iter()
+                .map(|argument| argument.translate_with_warnings(schema, options, emit))
+                .collect::<Result<_, _>>()?;
         }
         Ok(helper_call(helper, &columns, &[], passed, body, options))
     }
@@ -1696,12 +1689,8 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
         let body_options = options.with_inlined_body(&frame, owner);
         let mut translated =
             self.into_query(true, schema).translate_with_warnings(schema, &body_options, emit)?;
-        let lost = || {
-            refusal(
-                &target_object_name(&helper.target_name()),
-                "has arguments its translation lost track of",
-            )
-        };
+        let lost =
+            || catalog_refusal(schema, helper, "has arguments its translation lost track of");
         // The arguments are the caller's, so they stay out of the body's
         // reads.
         let slot = if passes {
@@ -1728,11 +1717,20 @@ const VALUE: &str = "value";
 /// The one row of a helper function's parameters, `?k` under the name the
 /// body reads the argument at position `k` by.
 fn parameters_row(count: usize) -> Query {
-    let projection = (1..=count)
-        .map(|position| {
+    arguments_row(
+        (1..=count).map(|position| Expr::Value(Value::Placeholder(format!("?{position}")).into())),
+    )
+}
+
+/// The argument expressions under the names their helper body reads.
+fn arguments_row(arguments: impl IntoIterator<Item = Expr>) -> Query {
+    let projection = arguments
+        .into_iter()
+        .enumerate()
+        .map(|(position, expr)| {
             SelectItem::ExprWithAlias {
-                expr: Expr::Value(Value::Placeholder(format!("?{position}")).into()),
-                alias: Ident::new(format!("argument_{position}")),
+                expr,
+                alias: Ident::new(format!("argument_{}", position + 1)),
             }
         })
         .collect();
@@ -2118,8 +2116,9 @@ fn read_backing_tables<DB: sql_traits::traits::DatabaseLike>(
     let WithNames(named) = named;
     for name in named {
         if names_table_with_backing(schema, &ObjectName::from(vec![name.clone()]), options)? {
-            return Err(refusal(
-                &target_object_name(&helper.target_name()),
+            return Err(catalog_refusal(
+                schema,
+                helper,
                 &format!(
                     "names a WITH query {name} after a table with row-level security, which its \
                      translation could not tell apart from the table"
@@ -2649,6 +2648,7 @@ fn check_session_reads<'f, N: Walk, F: FunctionLike + 'f>(
     enclosing: impl Iterator<Item = &'f F>,
     running_as: Option<&str>,
     body: &N,
+    schema: &F::DB,
 ) -> Result<(), Error> {
     let reads = session_reads(body);
     if reads.is_empty() {
@@ -2665,10 +2665,10 @@ fn check_session_reads<'f, N: Walk, F: FunctionLike + 'f>(
         ));
     }
     for function in enclosing {
-        let name = &target_object_name(&function.target_name());
         if reads_role && function.security_mode() == FunctionSecurity::Definer {
-            return Err(refusal(
-                name,
+            return Err(catalog_refusal(
+                schema,
+                function,
                 "is SECURITY DEFINER and reads the current role, itself or through a function \
                  it calls, which there names its owner and in place of the call would name the \
                  caller",
@@ -2689,8 +2689,9 @@ fn check_session_reads<'f, N: Walk, F: FunctionLike + 'f>(
                 }
             });
             if read {
-                return Err(refusal(
-                    name,
+                return Err(catalog_refusal(
+                    schema,
+                    function,
                     &format!(
                         "sets {set} for its own duration and reads it, itself or through a \
                          function it calls, which in place of the call would read the caller's"
@@ -3106,6 +3107,15 @@ impl Parameters {
             ControlFlow::Continue(()) => Ok(()),
             ControlFlow::Break(error) => Err(error),
         }
+    }
+}
+
+/// Refuses a catalog function, qualifying its name according to search-path
+/// visibility.
+fn catalog_refusal<F: FunctionLike>(schema: &F::DB, function: &F, reason: &str) -> Error {
+    match diagnostic_function_name(schema, function) {
+        Ok(name) => refusal(&name, reason),
+        Err(error) => error,
     }
 }
 

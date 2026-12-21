@@ -4,8 +4,8 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{IdentifierCase, TargetName},
-    traits::{DatabaseLike, IndexLike, TableLike, ViewLike},
+    structs::{IdentifierCase, TargetName, WrittenRelation},
+    traits::{DatabaseLike, FunctionLike, IndexLike, Relation, SequenceLike, TableLike, ViewLike},
     utils::{
         identifier_resolution::{identifiers_match, is_temporary_schema},
         walk::{WalkMut, walk_expressions, walk_expressions_mut},
@@ -24,6 +24,74 @@ pub(crate) const COLUMN_LOOKUP_CASE: IdentifierCase = IdentifierCase::Folded;
 /// Returns the last identifier segment of an object name.
 pub(crate) fn last_ident(name: &ObjectName) -> Option<&Ident> {
     name.0.last().and_then(ObjectNamePart::as_ident)
+}
+
+/// The diagnostic spelling of a stored relation, bare only when its name
+/// reaches it.
+pub(crate) fn diagnostic_relation_name<DB: DatabaseLike>(
+    schema: &DB,
+    relation: &WrittenRelation<'_, DB>,
+) -> Result<ObjectName, Error> {
+    let target = match relation {
+        WrittenRelation::Table { table, .. } | WrittenRelation::ForeignTable { table, .. } => {
+            stored_table_target(*table)
+        }
+        WrittenRelation::View { view, .. } => view.target_name(),
+    };
+    let bare = TargetName::new(target.name(), target.name_is_quoted());
+    let visible =
+        schema.resolve_target_relation(bare, IdentifierCase::AsWritten)?.is_some_and(|relation| {
+            let reached = match relation {
+                Relation::Table(table) | Relation::ForeignTable(table) => {
+                    stored_table_target(table)
+                }
+                Relation::View(view) => view.target_name(),
+                Relation::MaterializedView(view) => view.target_name(),
+                Relation::Sequence(sequence) => sequence.target_name(),
+            };
+            same_stored_target(&target, &reached)
+        });
+    Ok(diagnostic_target_name(&target, visible))
+}
+
+/// The diagnostic spelling of a function, qualified when its bare name is
+/// ambiguous or hidden.
+pub(crate) fn diagnostic_function_name<F: FunctionLike>(
+    schema: &F::DB,
+    function: &F,
+) -> Result<ObjectName, Error> {
+    let target = function.target_name();
+    let bare = TargetName::new(target.name(), target.name_is_quoted());
+    let visible = match schema.resolve_target_function(bare, IdentifierCase::AsWritten) {
+        Ok(reached) => {
+            reached.is_some_and(|reached| same_stored_target(&target, &reached.target_name()))
+        }
+        Err(LookupError::AmbiguousFunctionLookup { .. }) => false,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(diagnostic_target_name(&target, visible))
+}
+
+/// Whether two catalog names identify the same object.
+fn same_stored_target(left: &TargetName<'_>, right: &TargetName<'_>) -> bool {
+    identifiers_match(left.name(), left.name_is_quoted(), right.name(), right.name_is_quoted())
+        && identifiers_match(
+            left.schema().unwrap_or("public"),
+            left.schema_is_quoted(),
+            right.schema().unwrap_or("public"),
+            right.schema_is_quoted(),
+        )
+}
+
+/// The spelling of `target`, including its catalog schema when it is hidden.
+fn diagnostic_target_name(target: &TargetName<'_>, visible: bool) -> ObjectName {
+    let name = TargetName::new(target.name(), target.name_is_quoted());
+    let name = if visible {
+        name
+    } else {
+        name.with_schema(target.schema().unwrap_or("public"), target.schema_is_quoted())
+    };
+    target_object_name(&name)
 }
 
 /// Whether two written identifiers name the same object, as PostgreSQL folds
