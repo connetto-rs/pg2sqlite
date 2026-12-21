@@ -483,7 +483,7 @@ pub(crate) fn server_filled<'o, DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &'o TranslationContext<'_, DB>,
 ) -> Result<Vec<Filler<'o>>, Error> {
-    fillers(table, schema, options, true)
+    fillers(&TableKey::from(table), schema, options, true)
 }
 
 /// The `BEFORE` row triggers the batch leaves on `table` that the replica
@@ -498,26 +498,30 @@ pub(crate) fn replica_filled<'o, DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &'o TranslationContext<'_, DB>,
 ) -> Result<Vec<Filler<'o>>, Error> {
-    fillers(table, schema, options, false)
+    fillers(&TableKey::from(table), schema, options, false)
 }
 
-/// The `BEFORE` row triggers the batch leaves on `table` that assign fields
-/// of `NEW`, those the replica leaves to the server when `left_out` and those
-/// it runs otherwise. One the acting role never fires is neither.
-fn fillers<'o, DB: sql_traits::traits::DatabaseLike>(
-    table: &CreateTable,
+/// The `BEFORE` row triggers the batch leaves on the table `key` names that
+/// assign fields of `NEW`, those the replica leaves to the server when
+/// `left_out` and those it runs otherwise. One the acting role never fires is
+/// neither.
+///
+/// # Errors
+///
+/// Fails as [`chain::read`] does.
+pub(crate) fn fillers<'o, DB: sql_traits::traits::DatabaseLike>(
+    key: &TableKey,
     schema: &DB,
     options: &'o TranslationContext<'_, DB>,
     left_out: bool,
 ) -> Result<Vec<Filler<'o>>, Error> {
-    let key = TableKey::from(table);
     let mut filled = Vec::new();
     for trigger in options.batch_triggers() {
         let writes_row = trigger
             .events
             .iter()
             .any(|event| matches!(event, TriggerEvent::Insert | TriggerEvent::Update(_)));
-        if trigger.table != key
+        if trigger.table != *key
             || trigger.period != Some(TriggerPeriod::Before)
             || !trigger.row_level
             || !writes_row

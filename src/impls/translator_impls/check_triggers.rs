@@ -210,14 +210,37 @@ pub(crate) fn and(left: Expr, right: Expr) -> Expr {
 }
 
 /// `broken`, which reads the written row through `NEW`, read from the row
-/// `table` holds at the written row's `rowid`.
+/// `table` holds at the written row's `rowid`. A column is named through the
+/// table where `broken` reads another relation, whose columns a bare name
+/// could reach.
 fn breaks_stored(table: &ObjectName, mut broken: Expr) -> Expr {
+    let nests = sql_traits::utils::walk::walk_expressions(&broken, |node| {
+        if matches!(
+            node,
+            Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::In { target: sqlparser::ast::InTarget::Subquery(_), .. }
+        ) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
     let _: ControlFlow<()> = walk_expressions_mut(&mut broken, |node| {
         if let Expr::CompoundIdentifier(parts) = node
             && let [row, column] = parts.as_mut_slice()
             && row.value.eq_ignore_ascii_case("NEW")
         {
-            *node = Expr::Identifier(core::mem::replace(column, Ident::new("")));
+            let column = core::mem::replace(column, Ident::new(""));
+            *node = if nests {
+                let mut name: Vec<Ident> =
+                    table.0.iter().filter_map(|part| part.as_ident().cloned()).collect();
+                name.push(column);
+                Expr::CompoundIdentifier(name)
+            } else {
+                Expr::Identifier(column)
+            };
         }
         ControlFlow::Continue(())
     });
