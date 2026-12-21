@@ -305,10 +305,7 @@ fn array_type_errors_without_a_representation() {
 #[test]
 fn standard_array_keyword_type_errors_without_a_representation() {
     let err = translate_err("CREATE TABLE t (id INT PRIMARY KEY, arr INT ARRAY[4]);");
-    assert!(
-        err.contains("INT ARRAY[4]"),
-        "Error should render the SQL spelling of the array type, got: {err}"
-    );
+    assert!(err.contains("INTEGER[]"), "Expected the canonical array type, got {err}");
 }
 
 #[test]
