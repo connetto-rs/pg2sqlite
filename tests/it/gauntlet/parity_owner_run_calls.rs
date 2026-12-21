@@ -6,9 +6,7 @@
 //! that makes no call, goes through, and only the run reaching the call
 //! raises `42501`.
 
-use diesel::{
-    pg::PgConnection, prelude::*, result::Error as DieselError, sqlite::SqliteConnection,
-};
+use diesel::{prelude::*, result::Error as DieselError, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{
     Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, SqlState, postgres_error,
 };
@@ -159,20 +157,20 @@ where
 
 /// The schema on PostgreSQL, seeded as the superuser, then acting as `app`
 /// with `alice` signed in.
-fn source() -> PgConnection {
+fn source() -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     let role = WRITER.trim_end_matches(';');
     let script = format!(
         "DO $$ BEGIN {role}; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END \
          $$;{SCHEMA}"
     );
-    postgres_harness::apply(&mut connection, &script)
+    postgres_harness::apply(connection.connection(), &script)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
-    seed(&mut connection);
-    postgres_harness::set_session_user(&mut connection, "alice");
+    seed(connection.connection());
+    postgres_harness::set_session_user(connection.connection(), "alice");
     // Taking on another role is a session command the query DSL has no form
     // for.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("act as app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("act as app");
     connection
 }
 
@@ -226,7 +224,7 @@ fn a_call_the_running_role_may_not_make_raises_only_where_a_run_reaches_it() {
         (Step::SetStatus(4, "completed"), None),
         (Step::SetStatus(5, "completed"), not_the_caller),
     ] {
-        let on_postgres: Answer = run!(&mut postgres, step, |error: DieselError| {
+        let on_postgres: Answer = run!(postgres.connection(), step, |error: DieselError| {
             let DieselError::DatabaseError(_, information) = error else {
                 panic!("{step:?} failed on PostgreSQL with {error}");
             };
@@ -246,9 +244,11 @@ fn a_call_the_running_role_may_not_make_raises_only_where_a_run_reaches_it() {
     }
     // Reading the storage as its owner is a session command the query DSL
     // has no form for.
-    diesel::sql_query("RESET ROLE").execute(&mut postgres).expect("reset the role");
-    let stored: Vec<Stored> =
-        procedures::table.order(procedures::id).load(&mut postgres).expect("read PostgreSQL");
+    diesel::sql_query("RESET ROLE").execute(postgres.connection()).expect("reset the role");
+    let stored: Vec<Stored> = procedures::table
+        .order(procedures::id)
+        .load(postgres.connection())
+        .expect("read PostgreSQL");
     let replicated: Vec<Stored> =
         procedures::table.order(procedures::id).load(&mut sqlite).expect("read the replica");
     assert_eq!(replicated, stored);

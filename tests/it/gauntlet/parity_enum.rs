@@ -8,7 +8,6 @@
 //! operator against an enum.
 
 use diesel::{
-    pg::PgConnection,
     prelude::*,
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
@@ -60,7 +59,7 @@ fn options() -> Pg2SqliteOptions {
 /// The same source applied to both engines, and the schema the SQLite side
 /// translates later statements against.
 struct Replicas {
-    postgres: PgConnection,
+    postgres: postgres_harness::ServerDatabase,
     sqlite: SqliteConnection,
     schema: ParserDB,
 }
@@ -68,7 +67,7 @@ struct Replicas {
 impl Replicas {
     fn new(source: &str) -> Self {
         let mut postgres = postgres_harness::fresh_database();
-        postgres_harness::apply(&mut postgres, source)
+        postgres_harness::apply(postgres.connection(), source)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the source: {error}"));
         let parsed = Pg2Sqlite::default().sql(source).expect("parse");
         let mut sqlite = establish_connection();
@@ -99,7 +98,7 @@ impl Replicas {
             .fold(diesel::sql_query(probe).into_boxed(), |query, value| {
                 query.bind::<Text, _>(value.to_string())
             })
-            .load::<Cell>(&mut self.postgres)
+            .load::<Cell>(self.postgres.connection())
             .unwrap_or_else(|error| panic!("PostgreSQL refused {probe}: {error}"));
         let translated = self
             .translated(probe)
@@ -119,7 +118,7 @@ impl Replicas {
 
     /// Asserts PostgreSQL rejects `statement` and the translator refuses it.
     fn assert_refused(&mut self, statement: &str) {
-        let postgres = diesel::sql_query(statement).execute(&mut self.postgres);
+        let postgres = diesel::sql_query(statement).execute(self.postgres.connection());
         assert!(postgres.is_err(), "PostgreSQL ran {statement}");
         let translated = self.translated(statement);
         assert!(translated.is_err(), "{statement} translated to {translated:?}");
@@ -128,7 +127,7 @@ impl Replicas {
     /// Runs the write `statement` on both engines and asserts both accept it
     /// or both refuse it, the translator's refusal counting as a refusal.
     fn assert_same_write(&mut self, statement: &str, accepted: bool) {
-        let postgres = diesel::sql_query(statement).execute(&mut self.postgres);
+        let postgres = diesel::sql_query(statement).execute(self.postgres.connection());
         let sqlite = self.translated(statement).map(|translated| {
             let executed = diesel::sql_query(&translated).execute(&mut self.sqlite);
             (translated, executed)
@@ -292,7 +291,7 @@ fn casts_ranges_and_generated_columns_read_labels() {
 fn a_cast_of_an_undeclared_value_reads_null() {
     let mut replicas = Replicas::new(SOURCE);
     let probe = "SELECT CAST(column1 AS role) AS v FROM (VALUES ('owner')) AS given";
-    assert!(diesel::sql_query(probe).load::<Cell>(&mut replicas.postgres).is_err());
+    assert!(diesel::sql_query(probe).load::<Cell>(replicas.postgres.connection()).is_err());
     let translated = replicas.translated(probe).expect("translate");
     let sqlite = diesel::sql_query(&translated)
         .load::<Cell>(&mut replicas.sqlite)

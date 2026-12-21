@@ -92,9 +92,9 @@ fn values_options() -> Pg2SqliteOptions {
 
 // ── setup ─────────────────────────────────────────────────────────────────────
 
-fn setup_pg() -> PgConnection {
+fn setup_pg() -> postgres_harness::ServerDatabase {
     let mut conn = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut conn, &format!("{SCHEMA}{SEEDS}"))
+    postgres_harness::apply(conn.connection(), &format!("{SCHEMA}{SEEDS}"))
         .expect("apply schema and seeds to PostgreSQL");
     conn
 }
@@ -211,7 +211,7 @@ fn scalar_aggregates_treat_null_and_empty_set_consistently() {
     let mut sq = setup_sq_diesel();
 
     // count(*): typed diesel; same i64 on both backends.
-    let pg_count = vals::table.count().get_result::<i64>(&mut pg).expect("count pg");
+    let pg_count = vals::table.count().get_result::<i64>(pg.connection()).expect("count pg");
     let sq_count = vals::table.count().get_result::<i64>(&mut sq).expect("count sq");
     assert_eq!(pg_count, sq_count, "count all rows");
 
@@ -219,7 +219,7 @@ fn scalar_aggregates_treat_null_and_empty_set_consistently() {
     let pg_n = vals::table
         .filter(vals::n.is_not_null())
         .count()
-        .get_result::<i64>(&mut pg)
+        .get_result::<i64>(pg.connection())
         .expect("count n pg");
     let sq_n = vals::table
         .filter(vals::n.is_not_null())
@@ -229,21 +229,27 @@ fn scalar_aggregates_treat_null_and_empty_set_consistently() {
     assert_eq!(pg_n, sq_n, "count non-null n");
 
     // sum(n): typed; PG bigint and SQLite integer both arrive as Option<i64>.
-    let pg_sum =
-        vals::table.select(dsl::sum(vals::n)).get_result::<Option<i64>>(&mut pg).expect("sum pg");
+    let pg_sum = vals::table
+        .select(dsl::sum(vals::n))
+        .get_result::<Option<i64>>(pg.connection())
+        .expect("sum pg");
     let sq_sum =
         vals::table.select(dsl::sum(vals::n)).get_result::<Option<i64>>(&mut sq).expect("sum sq");
     assert_eq!(pg_sum, sq_sum, "sum n");
 
     // min/max(n): typed; both return Option<i32>.
-    let pg_min =
-        vals::table.select(dsl::min(vals::n)).get_result::<Option<i32>>(&mut pg).expect("min n pg");
+    let pg_min = vals::table
+        .select(dsl::min(vals::n))
+        .get_result::<Option<i32>>(pg.connection())
+        .expect("min n pg");
     let sq_min =
         vals::table.select(dsl::min(vals::n)).get_result::<Option<i32>>(&mut sq).expect("min n sq");
     assert_eq!(pg_min, sq_min, "min n");
 
-    let pg_max =
-        vals::table.select(dsl::max(vals::n)).get_result::<Option<i32>>(&mut pg).expect("max n pg");
+    let pg_max = vals::table
+        .select(dsl::max(vals::n))
+        .get_result::<Option<i32>>(pg.connection())
+        .expect("max n pg");
     let sq_max =
         vals::table.select(dsl::max(vals::n)).get_result::<Option<i32>>(&mut sq).expect("max n sq");
     assert_eq!(pg_max, sq_max, "max n");
@@ -251,7 +257,7 @@ fn scalar_aggregates_treat_null_and_empty_set_consistently() {
     // min/max(s): typed; both return Option<String>. NULLs excluded by MIN/MAX.
     let pg_mins = vals::table
         .select(dsl::min(vals::s))
-        .get_result::<Option<String>>(&mut pg)
+        .get_result::<Option<String>>(pg.connection())
         .expect("min s pg");
     let sq_mins = vals::table
         .select(dsl::min(vals::s))
@@ -261,7 +267,7 @@ fn scalar_aggregates_treat_null_and_empty_set_consistently() {
 
     let pg_maxs = vals::table
         .select(dsl::max(vals::s))
-        .get_result::<Option<String>>(&mut pg)
+        .get_result::<Option<String>>(pg.connection())
         .expect("max s pg");
     let sq_maxs = vals::table
         .select(dsl::max(vals::s))
@@ -273,13 +279,13 @@ fn scalar_aggregates_treat_null_and_empty_set_consistently() {
     // there is no Rust type that diesel can load from both backends without a
     // backend-specific cast.
     let q = "SELECT avg(n)::text AS val FROM vals";
-    assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_diesel(&mut sq, q), "avg n");
+    assert_sql_scalar(&pg_sql(pg.connection(), q), &sq_sql_diesel(&mut sq, q), "avg n");
 
     // empty set: typed count returns 0, typed sum returns NULL.
     let pg_ec = vals::table
         .filter(vals::id.lt(0))
         .count()
-        .get_result::<i64>(&mut pg)
+        .get_result::<i64>(pg.connection())
         .expect("empty count pg");
     let sq_ec = vals::table
         .filter(vals::id.lt(0))
@@ -291,7 +297,7 @@ fn scalar_aggregates_treat_null_and_empty_set_consistently() {
     let pg_empty_sum = vals::table
         .filter(vals::id.lt(0))
         .select(dsl::sum(vals::n))
-        .get_result::<Option<i64>>(&mut pg)
+        .get_result::<Option<i64>>(pg.connection())
         .expect("empty sum pg");
     let sqlite_empty_sum = vals::table
         .filter(vals::id.lt(0))
@@ -301,7 +307,7 @@ fn scalar_aggregates_treat_null_and_empty_set_consistently() {
     assert_eq!(pg_empty_sum, sqlite_empty_sum, "sum empty set");
 
     let q = "SELECT avg(n)::text AS val FROM vals WHERE id < 0";
-    assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_diesel(&mut sq, q), "avg empty set");
+    assert_sql_scalar(&pg_sql(pg.connection(), q), &sq_sql_diesel(&mut sq, q), "avg empty set");
 }
 
 #[test]
@@ -312,11 +318,15 @@ fn string_agg_with_ordering_agrees() {
 
     // NULLs excluded by string_agg; ORDER BY s gives hello,hello,world.
     let q = "SELECT string_agg(s, ',' ORDER BY s) AS val FROM vals";
-    assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_diesel(&mut sq, q), "string_agg ordered");
+    assert_sql_scalar(
+        &pg_sql(pg.connection(), q),
+        &sq_sql_diesel(&mut sq, q),
+        "string_agg ordered",
+    );
 
     // Empty set yields NULL on both.
     let q = "SELECT string_agg(s, ',' ORDER BY s) AS val FROM vals WHERE id < 0";
-    assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_diesel(&mut sq, q), "string_agg empty");
+    assert_sql_scalar(&pg_sql(pg.connection(), q), &sq_sql_diesel(&mut sq, q), "string_agg empty");
 }
 
 #[test]
@@ -329,10 +339,14 @@ fn array_agg_element_count_agrees() {
     let mut sq = setup_sq_diesel();
 
     let q = "SELECT cardinality(array_agg(n))::text AS val FROM vals";
-    assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_diesel(&mut sq, q), "array_agg all");
+    assert_sql_scalar(&pg_sql(pg.connection(), q), &sq_sql_diesel(&mut sq, q), "array_agg all");
 
     let q = "SELECT cardinality(array_agg(n))::text AS val FROM vals WHERE n IS NOT NULL";
-    assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_diesel(&mut sq, q), "array_agg non-null");
+    assert_sql_scalar(
+        &pg_sql(pg.connection(), q),
+        &sq_sql_diesel(&mut sq, q),
+        "array_agg non-null",
+    );
 }
 
 #[test]
@@ -350,7 +364,7 @@ fn statistical_aggregates_agree_within_tolerance() {
         ("SELECT var_pop(r)::text AS val FROM vals WHERE id < 0", "var_pop empty"),
         ("SELECT corr(n, r)::text AS val FROM vals WHERE id < 0", "corr empty"),
     ] {
-        assert_sql_scalar(&pg_sql(&mut pg, q), &sq_sql_diesel(&mut sq, q), label);
+        assert_sql_scalar(&pg_sql(pg.connection(), q), &sq_sql_diesel(&mut sq, q), label);
     }
 }
 
@@ -388,7 +402,7 @@ fn values_query_clauses_agree() {
             format!("SELECT 'c' AS column1, 'w' AS column2 UNION ALL ({values})"),
         ] {
             let expected = diesel::sql_query(&query)
-                .load::<ValuesRow>(&mut postgres)
+                .load::<ValuesRow>(postgres.connection())
                 .unwrap_or_else(|error| panic!("PostgreSQL refused {query}\n{error}"));
             let translated = translate_last(&query);
             let actual = diesel::sql_query(&translated)

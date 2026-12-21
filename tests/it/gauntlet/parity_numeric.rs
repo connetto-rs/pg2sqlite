@@ -135,7 +135,7 @@ fn numeric_typed_division_keeps_the_fraction() {
 
     let base = Pg2Sqlite::default().sql(QUOTIENTS).expect("parse quotients DDL");
     let mut pg_conn = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut pg_conn, QUOTIENTS).expect("apply quotients DDL to PG");
+    postgres_harness::apply(pg_conn.connection(), QUOTIENTS).expect("apply quotients DDL to PG");
     let mut sqlite_conn = sqlite_setup(&base);
 
     let rows = [
@@ -152,14 +152,17 @@ fn numeric_typed_division_keeps_the_fraction() {
             readings::u.eq(Some(5)),
         ),
     ];
-    diesel::insert_into(readings::table).values(&rows).execute(&mut pg_conn).expect("PG insert");
+    diesel::insert_into(readings::table)
+        .values(&rows)
+        .execute(pg_conn.connection())
+        .expect("PG insert");
     diesel::insert_into(readings::table)
         .values(&rows)
         .execute(&mut sqlite_conn)
         .expect("SQLite insert");
 
     let read = || quotients::table.order(quotients::id).select(quotients::all_columns);
-    let expected: Vec<QuotientRow> = read().load(&mut pg_conn).expect("PG read");
+    let expected: Vec<QuotientRow> = read().load(pg_conn.connection()).expect("PG read");
     let answered: Vec<QuotientRow> = read().load(&mut sqlite_conn).expect("SQLite read");
     assert_eq!(answered, expected);
 }
@@ -215,7 +218,7 @@ fn numeric_assignments_convert_to_the_column() {
         }
     };
     let mut pg_conn = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut pg_conn, LEDGER).expect("apply ledger DDL to PG");
+    postgres_harness::apply(pg_conn.connection(), LEDGER).expect("apply ledger DDL to PG");
     let mut sqlite_conn = sqlite_setup(&base);
 
     let writes = [
@@ -230,7 +233,7 @@ fn numeric_assignments_convert_to_the_column() {
          SELECT 5, count(*) FROM ledger WHERE price = (SELECT rate FROM ledger WHERE id = 2)",
     ];
     for write in writes {
-        postgres_harness::apply(&mut pg_conn, write).expect("PG write");
+        postgres_harness::apply(pg_conn.connection(), write).expect("PG write");
         // The translated statement is the system under test, so it runs as
         // written.
         diesel::sql_query(translate_dml(&base, write))
@@ -251,11 +254,14 @@ fn numeric_assignments_convert_to_the_column() {
             .val
         };
         let expected = (
-            pg_column(&mut pg_conn, "price").map(|text| to_minor_units(&text, scale("price"))),
-            pg_column(&mut pg_conn, "rate").map(|text| to_minor_units(&text, scale("rate"))),
-            pg_column(&mut pg_conn, "units").map(|text| to_minor_units(&text, scale("units"))),
-            pg_column(&mut pg_conn, "whole").map(|text| to_minor_units(&text, 0)),
-            pg_column(&mut pg_conn, "label"),
+            pg_column(pg_conn.connection(), "price")
+                .map(|text| to_minor_units(&text, scale("price"))),
+            pg_column(pg_conn.connection(), "rate")
+                .map(|text| to_minor_units(&text, scale("rate"))),
+            pg_column(pg_conn.connection(), "units")
+                .map(|text| to_minor_units(&text, scale("units"))),
+            pg_column(pg_conn.connection(), "whole").map(|text| to_minor_units(&text, 0)),
+            pg_column(pg_conn.connection(), "label"),
         );
         let stored: LedgerRow = ledger::table
             .filter(ledger::id.eq(id))

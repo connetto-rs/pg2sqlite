@@ -4,7 +4,7 @@
 //! Each scenario runs the same writes on both engines and compares whether
 //! each write is accepted and what the tables hold after.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::{Outcome, apply, fresh_database};
 
@@ -66,7 +66,7 @@ CREATE TRIGGER admins_keep_last AFTER DELETE ON admins
 ";
 
 macro_rules! last_admin_runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -76,7 +76,7 @@ macro_rules! last_admin_runner {
                 use self::schema::{admins, organizations};
                 diesel::insert_into(organizations::table)
                     .values(organizations::id.eq(1))
-                    .execute(&mut self.connection)
+                    .execute((&mut self.connection)$(.$access())?)
                     .expect("seed organization 1");
                 // Organization 2 has admins and no row to lock.
                 diesel::insert_into(admins::table)
@@ -85,14 +85,14 @@ macro_rules! last_admin_runner {
                         (admins::organization.eq(1), admins::member.eq("bob")),
                         (admins::organization.eq(2), admins::member.eq("cy")),
                     ])
-                    .execute(&mut self.connection)
+                    .execute((&mut self.connection)$(.$access())?)
                     .expect("seed admins");
             }
 
             fn remove(&mut self, member: &str) -> QueryResult<usize> {
                 use self::schema::admins;
                 diesel::delete(admins::table.filter(admins::member.eq(member)))
-                    .execute(&mut self.connection)
+                    .execute((&mut self.connection)$(.$access())?)
             }
 
             fn state(&mut self) -> (Vec<String>, Vec<String>) {
@@ -100,12 +100,12 @@ macro_rules! last_admin_runner {
                 let admins = admins::table
                     .select(admins::member)
                     .order(admins::member)
-                    .load(&mut self.connection)
+                    .load((&mut self.connection)$(.$access())?)
                     .expect("read admins");
                 let removals = removals::table
                     .select(removals::member)
                     .order(removals::member)
-                    .load(&mut self.connection)
+                    .load((&mut self.connection)$(.$access())?)
                     .expect("read removals");
                 (admins, removals)
             }
@@ -113,7 +113,7 @@ macro_rules! last_admin_runner {
     };
 }
 
-last_admin_runner!(LastAdminPostgres, PgConnection);
+last_admin_runner!(LastAdminPostgres, postgres_harness::ServerDatabase, connection);
 last_admin_runner!(LastAdminSqlite, SqliteConnection);
 
 fn translated(source: &str, options: &Pg2SqliteOptions) -> pg2sqlite::script::Script<String> {
@@ -139,7 +139,7 @@ fn replica(statements: &pg2sqlite::script::Script<String>) -> SqliteConnection {
 #[test]
 fn a_performed_helper_checks_and_returns_as_postgres_does() {
     let mut postgres = LastAdminPostgres { connection: fresh_database() };
-    apply(&mut postgres.connection, LAST_ADMIN).expect("apply the schema on PostgreSQL");
+    apply(postgres.connection.connection(), LAST_ADMIN).expect("apply the schema on PostgreSQL");
     let mut sqlite = LastAdminSqlite {
         connection: replica(&translated(LAST_ADMIN, &Pg2SqliteOptions::default())),
     };

@@ -167,16 +167,17 @@ const FOUNDED_BY_BOUND_OWNER: Scenario = Scenario {
 
 /// `scenario` on PostgreSQL, seeded as the superuser, then acting as `app`
 /// with `nina` signed in.
-fn postgres(scenario: &Scenario, seeded: &[(&str, &str)]) -> PgConnection {
+fn postgres(scenario: &Scenario, seeded: &[(&str, &str)]) -> postgres_harness::ServerDatabase {
     let mut connection = fresh_database();
-    apply(&mut connection, &scenario.postgres_script()).expect("apply the schema on PostgreSQL");
+    apply(connection.connection(), &scenario.postgres_script())
+        .expect("apply the schema on PostgreSQL");
     if !seeded.is_empty() {
         diesel::insert_into(schema::organizations::table)
             .values((
                 schema::organizations::id.eq("org2"),
                 schema::organizations::created_by.eq("nina"),
             ))
-            .execute(&mut connection)
+            .execute(connection.connection())
             .expect("seed org2");
         for &(principal, granted) in seeded {
             diesel::insert_into(schema::organization_grants::table)
@@ -185,14 +186,14 @@ fn postgres(scenario: &Scenario, seeded: &[(&str, &str)]) -> PgConnection {
                     schema::organization_grants::principal_id.eq(principal),
                     schema::organization_grants::role.eq(granted),
                 ))
-                .execute(&mut connection)
+                .execute(connection.connection())
                 .expect("seed grant");
         }
     }
-    set_session_user(&mut connection, "nina");
+    set_session_user(connection.connection(), "nina");
     // Taking on another role is a session command the query DSL has no form
     // for.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("act as app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("act as app");
     connection
 }
 
@@ -303,10 +304,10 @@ fn a_bypassing_owner_founds_the_organization_the_caller_inserts() {
     let mut pg = postgres(&scenario, &[]);
     let mut sqlite = replica(&translate(&scenario.source()).expect("translate"), &[]);
 
-    assert_eq!(found_org3(&mut pg), Outcome::Accepted);
+    assert_eq!(found_org3(pg.connection()), Outcome::Accepted);
     assert_eq!(found_org3(&mut sqlite), Outcome::Accepted);
     // The owner's rights end with the trigger body.
-    assert_eq!(grant_nora(&mut pg), Outcome::Refused);
+    assert_eq!(grant_nora(pg.connection()), Outcome::Refused);
     assert_eq!(grant_nora(&mut sqlite), Outcome::Refused);
     let backing = diesel::insert_into(schema::organization_grants_rls::table)
         .values((
@@ -318,7 +319,7 @@ fn a_bypassing_owner_founds_the_organization_the_caller_inserts() {
     assert_eq!(Outcome::of(&backing), Outcome::Refused);
 
     let founded = vec![("org3".to_owned(), "nina".to_owned(), "admin".to_owned())];
-    assert_eq!(pg_grants_held(&mut pg), founded);
+    assert_eq!(pg_grants_held(pg.connection()), founded);
     assert_eq!(sqlite_grants_held(&mut sqlite), founded);
 }
 
@@ -326,7 +327,7 @@ fn a_bypassing_owner_founds_the_organization_the_caller_inserts() {
 fn an_owner_the_policies_bind_founds_nothing() {
     let scenario = FOUNDED_BY_BOUND_OWNER;
     let mut pg = postgres(&scenario, &[]);
-    assert_eq!(found_org3(&mut pg), Outcome::Refused);
+    assert_eq!(found_org3(pg.connection()), Outcome::Refused);
 
     let message = translate(&scenario.source())
         .expect_err("SQLite cannot apply the owner's policies")
@@ -346,7 +347,9 @@ fn a_trigger_naming_its_function_in_another_database_is_refused() {
            FOR EACH ROW EXECUTE FUNCTION elsewhere.authz.noop();",
     ]
     .concat();
-    let pg = apply(&mut fresh_database(), &source).expect_err("PostgreSQL refuses it");
+    let pg = apply(fresh_database().connection(), &source)
+        .expect_err("PostgreSQL refuses it")
+        .to_string();
     assert!(pg.contains("cross-database references are not implemented"), "{pg}");
     let message = translate(&source).expect_err("pg2sqlite refuses it").to_string();
     assert!(message.contains("elsewhere.authz.noop"), "{message}");

@@ -48,9 +48,9 @@ fn corpus_verdict_classification() {
             let translator_accepts = crate::helpers::translate_pg(&full, &opts).is_ok();
 
             let mut conn = fresh_database();
-            apply(&mut conn, CORPUS_PRELUDE).expect("apply corpus prelude");
-            apply(&mut conn, FIXTURE).expect("apply corpus fixture");
-            let pg_result = apply(&mut conn, row);
+            apply(conn.connection(), CORPUS_PRELUDE).expect("apply corpus prelude");
+            apply(conn.connection(), FIXTURE).expect("apply corpus fixture");
+            let pg_result = apply(conn.connection(), row);
             let pg_accepts = pg_result.is_ok();
 
             match (translator_accepts, pg_accepts) {
@@ -58,7 +58,7 @@ fn corpus_verdict_classification() {
                 (false, false) => both_refuse += 1,
                 (false, true) => translator_refuses += 1,
                 (true, false) => {
-                    let pg_err = pg_result.unwrap_err();
+                    let pg_err = pg_result.unwrap_err().to_string();
                     forbidden.push(((*group).to_string(), (*row).to_string(), pg_err));
                 }
             }

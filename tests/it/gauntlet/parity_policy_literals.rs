@@ -5,7 +5,7 @@
 //! deployment names that zone as the server's default. The rows each engine
 //! shows the acting role are compared.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use super::harness::apply_with_seed;
@@ -56,12 +56,16 @@ mod schema {
 fn postgres(zone: &str) -> Vec<i32> {
     use schema::events;
 
-    let mut connection: PgConnection = postgres_harness::fresh_database_in_zone(zone);
-    postgres_harness::apply(&mut connection, &format!("{SCHEMA}{SEED}"))
+    let mut connection = postgres_harness::fresh_database_in_zone(zone);
+    postgres_harness::apply(connection.connection(), &format!("{SCHEMA}{SEED}"))
         .expect("apply the schema and its rows");
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("act as app");
-    events::table.select(events::id).order(events::id).load(&mut connection).expect("read as app")
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("act as app");
+    events::table
+        .select(events::id)
+        .order(events::id)
+        .load(connection.connection())
+        .expect("read as app")
 }
 
 /// The ids the replica shows `app` when the deployment's server zone is

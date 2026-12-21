@@ -2,7 +2,7 @@
 //! column named like a column of the checked table. PostgreSQL binds the bare
 //! name to the row source, the innermost relation holding it.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2Sqlite;
 use rosetta_uuid::Uuid;
 
@@ -53,15 +53,15 @@ extern "SQL" {
 }
 
 /// A session of the `app` role holding [`LINKS`].
-fn postgres() -> PgConnection {
+fn postgres() -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, SCHEMA)
+    postgres_harness::apply(connection.connection(), SCHEMA)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
-    postgres_harness::apply(&mut connection, "GRANT SELECT, INSERT ON shares TO app;")
+    postgres_harness::apply(connection.connection(), "GRANT SELECT, INSERT ON shares TO app;")
         .unwrap_or_else(|error| panic!("PostgreSQL refused the grant: {error}"));
     for (name, value) in [("app.link_ids", LINKS), ("role", "app")] {
         diesel::select(set_config(name, value, false))
-            .execute(&mut connection)
+            .execute(connection.connection())
             .unwrap_or_else(|error| panic!("set {name}: {error}"));
     }
     connection
@@ -103,7 +103,7 @@ fn a_check_binds_a_bare_name_to_the_row_source_holding_it() {
     let mut source = postgres();
     let mut replica = sqlite();
     for (id, link_id, admitted) in [(2, HELD, true), (3, UNHELD, false)] {
-        let expected = insert!(&mut source, id, link_id);
+        let expected = insert!(source.connection(), id, link_id);
         assert_eq!(expected.is_ok(), admitted, "PostgreSQL on share {id}: {expected:?}");
         let answered = insert!(&mut replica, id, link_id);
         assert_eq!(answered.is_ok(), admitted, "SQLite on share {id}: {answered:?}");

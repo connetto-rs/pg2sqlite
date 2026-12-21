@@ -2,7 +2,6 @@
 //! it on PostgreSQL and the replica.
 
 use diesel::{
-    pg::PgConnection,
     prelude::*,
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
@@ -58,9 +57,9 @@ impl Events {
     /// `statements` ran over the row.
     fn postgres_query_after(&self, zone: &str, statements: &str, query: &str) -> String {
         let at = self.at;
-        let mut connection: PgConnection = postgres_harness::fresh_database_in_zone(zone);
+        let mut connection = postgres_harness::fresh_database_in_zone(zone);
         postgres_harness::apply(
-            &mut connection,
+            connection.connection(),
             &format!(
                 "{TABLE} INSERT INTO events VALUES (1, '{at}', '{TS}', '{SPAN}');{statements}"
             ),
@@ -68,7 +67,7 @@ impl Events {
         .expect("apply the schema, its row and the statements");
         // The query under test is runtime text no typed DSL carries.
         diesel::sql_query(query)
-            .get_result::<TextRow>(&mut connection)
+            .get_result::<TextRow>(connection.connection())
             .unwrap_or_else(|error| panic!("PostgreSQL refused {query}: {error}"))
             .val
             .expect("a non-NULL answer")

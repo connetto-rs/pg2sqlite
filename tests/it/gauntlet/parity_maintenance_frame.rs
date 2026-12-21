@@ -53,9 +53,9 @@ const SEED: &str = "INSERT INTO items (id, tag, note) VALUES (1, 'a', 'n');";
 
 /// Applies `batch` on both engines and answers the replica's statements to
 /// run before each commit.
-fn engines(batch: &str) -> (PgConnection, SqliteConnection, Vec<String>) {
+fn engines(batch: &str) -> (postgres_harness::ServerDatabase, SqliteConnection, Vec<String>) {
     let mut postgres = fresh_database();
-    apply(&mut postgres, batch)
+    apply(postgres.connection(), batch)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
     let script = Pg2Sqlite::default()
@@ -112,7 +112,7 @@ macro_rules! observe {
 /// Asserts both engines agree on `transactions` after `batch`.
 fn assert_agree(batch: &str, transactions: &[&str]) {
     let (mut postgres, mut sqlite, before_commit) = engines(batch);
-    let expected = observe!(&mut postgres, &[], transactions);
+    let expected = observe!(postgres.connection(), &[], transactions);
     let actual = observe!(&mut sqlite, &before_commit, transactions);
     assert_eq!(actual, expected, "the replica disagrees with PostgreSQL");
 }

@@ -4,7 +4,7 @@
 //! Each fixture fires its triggers with the same writes on both engines and
 //! compares what they left in `items` and `log`.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::Outcome;
@@ -171,7 +171,7 @@ enum Step {
 }
 
 macro_rules! runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -187,26 +187,26 @@ macro_rules! runner {
                         Outcome::of(
                             &diesel::insert_into(items::table)
                                 .values(rows)
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::Update { id, val } => {
                         Outcome::of(
                             &diesel::update(items::table.find(*id))
                                 .set(items::val.eq(*val))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::Delete(id) => {
                         Outcome::of(
-                            &diesel::delete(items::table.find(*id)).execute(&mut self.connection),
+                            &diesel::delete(items::table.find(*id)).execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::ReadItems => {
                         let rows: Vec<(i32, Option<i32>)> = items::table
                             .select((items::id, items::val))
                             .order(items::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read items");
                         Outcome::Rows(
                             rows.into_iter().map(|(id, val)| format!("{id}:{val:?}")).collect(),
@@ -216,7 +216,7 @@ macro_rules! runner {
                         let rows: Vec<(i32, String)> = log::table
                             .select((log::id, log::branch))
                             .order(log::seq.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read log");
                         Outcome::Rows(
                             rows.into_iter().map(|(id, branch)| format!("{id}:{branch}")).collect(),
@@ -228,14 +228,14 @@ macro_rules! runner {
     };
 }
 
-runner!(PgRunner, PgConnection);
+runner!(PgRunner, postgres_harness::ServerDatabase, connection);
 runner!(SqliteRunner, SqliteConnection);
 
 /// Runs `steps` against `triggers` on both engines, comparing every step.
 fn assert_engines_agree(triggers: &str, steps: &[Step]) {
     let fixture = format!("{TABLES}{triggers}");
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, &fixture).expect("apply fixture to PostgreSQL");
+    postgres_harness::apply(postgres.connection(), &fixture).expect("apply fixture to PostgreSQL");
     let translated = Pg2Sqlite::default()
         .sql(&fixture)
         .expect("parse fixture")

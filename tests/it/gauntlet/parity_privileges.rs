@@ -8,7 +8,7 @@
 //! different wrappers. The few places where the replica cannot answer as
 //! PostgreSQL does are spelled out step by step, with both answers.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{
     manifest::WrapperKind,
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
@@ -121,14 +121,14 @@ fn answer<T>(result: QueryResult<T>, read: impl FnOnce(T) -> Answer) -> Answer {
 /// same diesel either way, but each connection type needs its own copy, and
 /// spelling out the backend bounds costs more than this does.
 macro_rules! runner {
-    ($name:ident, $conn:ty) => {
+    ($name:ident, $conn:ty $(, $access:ident)?) => {
         struct $name {
             connection: $conn,
         }
 
         impl $name {
             fn run(&mut self, statement: Statement) -> Answer {
-                let connection = &mut self.connection;
+                let connection = (&mut self.connection)$(.$access())?;
                 let wrote = |_: usize| Answer::Wrote;
                 match statement {
                     Statement::SelectReadable => {
@@ -206,7 +206,7 @@ macro_rules! runner {
     };
 }
 
-runner!(PgRunner, PgConnection);
+runner!(PgRunner, postgres_harness::ServerDatabase, connection);
 runner!(SqliteRunner, SqliteConnection);
 
 /// The source, acting as one role.
@@ -219,11 +219,11 @@ impl Source {
     fn new(grants: &str, row_security: bool, acting: &str) -> Self {
         let mut connection = postgres_harness::fresh_database();
         let security = if row_security { ROW_SECURITY } else { "" };
-        postgres_harness::apply(&mut connection, &format!("{TABLE}{security}{grants}"))
+        postgres_harness::apply(connection.connection(), &format!("{TABLE}{security}{grants}"))
             .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
         diesel::insert_into(t::table)
             .values((t::id.eq(1), t::owner.eq("a"), t::secret.eq("s")))
-            .execute(&mut connection)
+            .execute(connection.connection())
             .expect("seed the row");
         let mut source = Self { runner: PgRunner { connection }, acting: acting.to_owned() };
         source.act();
@@ -233,7 +233,7 @@ impl Source {
     fn act(&mut self) {
         // A role switch has no typed DSL form.
         diesel::sql_query(format!("SET ROLE {}", self.acting))
-            .execute(&mut self.runner.connection)
+            .execute(self.runner.connection.connection())
             .expect("set the acting role");
     }
 
@@ -245,10 +245,12 @@ impl Source {
     fn stored(&mut self) -> Vec<Stored> {
         // A role switch has no typed DSL form.
         diesel::sql_query("RESET ROLE")
-            .execute(&mut self.runner.connection)
+            .execute(self.runner.connection.connection())
             .expect("reset the role");
-        let stored =
-            t::table.order(t::id).load(&mut self.runner.connection).expect("read the storage");
+        let stored = t::table
+            .order(t::id)
+            .load(self.runner.connection.connection())
+            .expect("read the storage");
         self.act();
         stored
     }
@@ -396,10 +398,12 @@ fn a_policy_reads_a_column_the_role_cannot() {
     let mut postgres = Source::new(grants, true, "alice");
     let mut replica = Replica::new(grants, true, "alice");
     // A role switch has no typed DSL form.
-    diesel::sql_query("RESET ROLE").execute(&mut postgres.runner.connection).expect("reset");
+    diesel::sql_query("RESET ROLE")
+        .execute(postgres.runner.connection.connection())
+        .expect("reset");
     diesel::insert_into(t::table)
         .values((t::id.eq(hidden.0), t::owner.eq(hidden.1), t::secret.eq(hidden.2)))
-        .execute(&mut postgres.runner.connection)
+        .execute(postgres.runner.connection.connection())
         .expect("store the hidden row");
     postgres.act();
     replica.store(hidden);
@@ -466,10 +470,6 @@ fn a_column_insert_beside_a_table_select_refuses_a_value_for_the_other_columns()
 
 #[test]
 fn a_grant_reaches_the_acting_role_through_an_inherited_role() {
-    let mut postgres = postgres_harness::fresh_database();
-    // Role membership has no typed DSL form, and is idempotent cluster-wide.
-    postgres_harness::apply(&mut postgres, "GRANT privilege_group TO privilege_member;")
-        .expect("make privilege_member a member of privilege_group");
     assert_parity(
         "GRANT SELECT (id, owner), UPDATE (owner) ON t TO privilege_group;",
         "privilege_member",
@@ -562,7 +562,9 @@ fn a_role_that_cannot_read_the_key_cannot_update_or_delete_on_the_replica() {
         let owners = t::table.select(t::owner).order(t::owner);
         assert_eq!(
             owners.load::<Option<String>>(&mut replica.runner.connection).expect("read owners"),
-            owners.load::<Option<String>>(&mut postgres.runner.connection).expect("read owners"),
+            owners
+                .load::<Option<String>>(postgres.runner.connection.connection())
+                .expect("read owners"),
         );
         let rename = || diesel::update(t::table.filter(t::owner.eq("a"))).set(t::owner.eq("b"));
         let remove = diesel::delete(t::table.filter(t::owner.eq("a")));
@@ -575,12 +577,12 @@ fn a_role_that_cannot_read_the_key_cannot_update_or_delete_on_the_replica() {
             refused(refusal)
         );
         assert_eq!(
-            answer(rename().execute(&mut postgres.runner.connection), |_| Answer::Wrote),
+            answer(rename().execute(postgres.runner.connection.connection()), |_| Answer::Wrote),
             Answer::Wrote
         );
         let remove = diesel::delete(t::table.filter(t::owner.eq("b")));
         assert_eq!(
-            answer(remove.execute(&mut postgres.runner.connection), |_| Answer::Wrote),
+            answer(remove.execute(postgres.runner.connection.connection()), |_| Answer::Wrote),
             Answer::Wrote
         );
         assert_eq!(

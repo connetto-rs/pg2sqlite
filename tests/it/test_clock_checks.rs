@@ -88,7 +88,8 @@ fn a_repeated_if_not_exists_table_with_a_clock_check_is_a_no_op() {
     let once = TOLERANT.replacen("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1);
     let twice = format!("{once}\n{once}");
     let mut postgres = helpers::postgres::fresh_database();
-    helpers::postgres::apply(&mut postgres, &twice).expect("PostgreSQL skips the second table");
+    helpers::postgres::apply(postgres.connection(), &twice)
+        .expect("PostgreSQL skips the second table");
     assert_eq!(
         helpers::translate_default_joined(&twice).expect("the repeated table translates"),
         helpers::translate_default_joined(&once).expect("the table translates"),
@@ -116,7 +117,7 @@ fn assert_if_not_exists_named_table_skipped_beside(existing: &str, table: &str) 
     );
     let skipped = format!("{existing}\n{once}");
     let mut postgres = helpers::postgres::fresh_database();
-    helpers::postgres::apply(&mut postgres, &skipped).expect("PostgreSQL skips the table");
+    helpers::postgres::apply(postgres.connection(), &skipped).expect("PostgreSQL skips the table");
     assert_eq!(
         helpers::translate_default_joined(&skipped).expect("the skipped table translates"),
         helpers::translate_default_joined(existing).expect("the existing relation translates"),

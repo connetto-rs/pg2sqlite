@@ -14,7 +14,7 @@
 //! translation under strict validation, which sends `RETURNING` and
 //! `ON CONFLICT` past the view, so the translation refuses the draws there.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{
     errors::Error,
     manifest::WrapperKind,
@@ -127,14 +127,14 @@ fn answer<T>(result: QueryResult<T>, read: impl FnOnce(T) -> Answer) -> Answer {
 /// same diesel either way, but each connection type needs its own copy, and
 /// spelling out the backend bounds costs more than this does.
 macro_rules! runner {
-    ($name:ident, $conn:ty) => {
+    ($name:ident, $conn:ty, $borrow:expr) => {
         struct $name {
             connection: $conn,
         }
 
         impl $name {
             fn run(&mut self, statement: Statement) -> Answer {
-                let connection = &mut self.connection;
+                let connection = ($borrow)(&mut self.connection);
                 let wrote = |_: usize| Answer::Wrote;
                 match statement {
                     Statement::Select => {
@@ -197,8 +197,8 @@ macro_rules! runner {
     };
 }
 
-runner!(PgRunner, PgConnection);
-runner!(SqliteRunner, SqliteConnection);
+runner!(PgRunner, postgres_harness::ServerDatabase, postgres_harness::ServerDatabase::connection);
+runner!(SqliteRunner, SqliteConnection, std::convert::identity);
 
 /// The source, acting as one role.
 struct Source {
@@ -210,13 +210,13 @@ impl Source {
     fn new(table: &str, grants: &str, row_security: bool, acting: &str) -> Self {
         let mut connection = postgres_harness::fresh_database();
         let security = if row_security { ROW_SECURITY } else { "" };
-        postgres_harness::apply(&mut connection, &format!("{table}{security}{grants}"))
+        postgres_harness::apply(connection.connection(), &format!("{table}{security}{grants}"))
             .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
         // The seed draws the key, so the sequence stands where the replica's
         // high-water mark does.
         diesel::insert_into(t::table)
             .values(t::body.eq("a"))
-            .execute(&mut connection)
+            .execute(connection.connection())
             .expect("seed the row");
         let mut source = Self { runner: PgRunner { connection }, acting: acting.to_owned() };
         source.act();
@@ -226,7 +226,7 @@ impl Source {
     fn act(&mut self) {
         // A role switch has no typed DSL form.
         diesel::sql_query(format!("SET ROLE {}", self.acting))
-            .execute(&mut self.runner.connection)
+            .execute(self.runner.connection.connection())
             .expect("set the acting role");
     }
 
@@ -238,10 +238,12 @@ impl Source {
     fn stored(&mut self) -> Vec<Stored> {
         // A role switch has no typed DSL form.
         diesel::sql_query("RESET ROLE")
-            .execute(&mut self.runner.connection)
+            .execute(self.runner.connection.connection())
             .expect("reset the role");
-        let stored =
-            t::table.order(t::id).load(&mut self.runner.connection).expect("read the storage");
+        let stored = t::table
+            .order(t::id)
+            .load(self.runner.connection.connection())
+            .expect("read the storage");
         self.act();
         stored
     }
@@ -525,8 +527,8 @@ fn assert_view_draw_checks_the_caller(grants: &str) {
     for (engine, drawn, keyed) in [
         (
             "PostgreSQL",
-            answer(drawn().execute(&mut postgres.runner.connection), wrote),
-            answer(keyed().execute(&mut postgres.runner.connection), wrote),
+            answer(drawn().execute(postgres.runner.connection.connection()), wrote),
+            answer(keyed().execute(postgres.runner.connection.connection()), wrote),
         ),
         (
             "the replica",

@@ -1,6 +1,7 @@
 //! Shared test helpers for pg2sqlite integration tests.
 
 pub mod case_fold_functions;
+pub mod catalogs;
 pub mod deployment;
 pub mod emitted_corpus;
 pub mod jsonb_functions;

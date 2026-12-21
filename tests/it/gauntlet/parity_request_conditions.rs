@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 // `register_impl` takes an unwind-safe closure, which a poisoning mutex is.
 use std::sync::Mutex;
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
@@ -165,15 +165,15 @@ fn policy(predicate: &str) -> String {
     format!("CREATE POLICY docs_read ON docs FOR SELECT USING ({predicate});")
 }
 
-fn postgres(predicate: &str) -> PgConnection {
+fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     for script in [PG_OWNER, SCHEMA, PG_READER_GRANTS, &policy(predicate)] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
     }
-    seed!(&mut connection, source, docs);
+    seed!(connection.connection(), source, docs);
     diesel::select(set_config("role", "app", false))
-        .execute(&mut connection)
+        .execute(connection.connection())
         .expect("set role app");
     connection
 }
@@ -205,14 +205,14 @@ fn a_request_condition_keeps_the_rows_postgresql_keeps() {
         let mut source = postgres(predicate);
         let current = Arc::new(Mutex::new(None));
         let mut replica = sqlite(predicate, &current);
-        let mut answers = vec![visible(&mut source)];
+        let mut answers = vec![visible(source.connection())];
         assert_eq!(visible(&mut replica), answers[0], "{case} before any request");
         for request in REQUESTS {
             diesel::select(set_config("app.bot_list", request, false))
-                .execute(&mut source)
+                .execute(source.connection())
                 .unwrap_or_else(|error| panic!("set app.bot_list: {error}"));
             *current.lock().expect("the request lock") = Some(request);
-            let expected = visible(&mut source);
+            let expected = visible(source.connection());
             assert_eq!(visible(&mut replica), expected, "{case} under {request:?}");
             answers.push(expected);
         }

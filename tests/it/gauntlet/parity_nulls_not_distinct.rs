@@ -1,7 +1,7 @@
 //! Parity for `NULLS NOT DISTINCT`, where PostgreSQL and the translated SQLite
 //! must accept or refuse each write as the scenario says.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::Outcome;
@@ -74,14 +74,14 @@ enum Step {
 }
 
 macro_rules! runner {
-    ($name:ident, $conn:ty) => {
+    ($name:ident, $conn:ty $(, $access:ident)?) => {
         struct $name {
             connection: $conn,
         }
 
         impl $name {
             fn step(&mut self, step: &Step) -> Outcome {
-                let connection = &mut self.connection;
+                let connection = (&mut self.connection)$(.$access())?;
                 match *step {
                     Step::InsertPair { id, a, b } => {
                         Outcome::of(
@@ -135,7 +135,7 @@ macro_rules! runner {
 
             /// The stored ids, table by table.
             fn stored(&mut self) -> [Vec<i32>; 4] {
-                let connection = &mut self.connection;
+                let connection = (&mut self.connection)$(.$access())?;
                 [
                     pairs::table.select(pairs::id).order(pairs::id).load(connection),
                     children::table.select(children::id).order(children::id).load(connection),
@@ -148,7 +148,7 @@ macro_rules! runner {
     };
 }
 
-runner!(PgRunner, PgConnection);
+runner!(PgRunner, postgres_harness::ServerDatabase, connection);
 runner!(SqliteRunner, SqliteConnection);
 
 fn scenario() -> Vec<(Step, Outcome)> {
@@ -186,7 +186,7 @@ fn scenario() -> Vec<(Step, Outcome)> {
 #[test]
 fn nulls_not_distinct_engines_agree() {
     let mut postgres = PgRunner { connection: postgres_harness::fresh_database() };
-    postgres_harness::apply(&mut postgres.connection, SOURCE)
+    postgres_harness::apply(postgres.connection.connection(), SOURCE)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the source: {error}"));
 
     let translated = Pg2Sqlite::default()

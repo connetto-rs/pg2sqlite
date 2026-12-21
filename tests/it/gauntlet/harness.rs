@@ -128,7 +128,7 @@ pub fn caller_replica(
 pub fn assert_caller_parity(
     cases: &[(&str, &str)],
     callers: &[&'static str],
-    source: impl Fn(&str) -> PgConnection,
+    source: impl Fn(&str) -> crate::helpers::postgres::ServerDatabase,
     replica: impl Fn(&str, &Caller) -> SqliteConnection,
     read_source: impl Fn(&mut PgConnection) -> Vec<String>,
     read_replica: impl Fn(&mut SqliteConnection) -> Vec<String>,
@@ -139,16 +139,16 @@ pub fn assert_caller_parity(
         let mut replica = replica(predicate, &current);
         assert_eq!(
             read_replica(&mut replica),
-            read_source(&mut source),
+            read_source(source.connection()),
             "{case} before any caller"
         );
         let mut kept_any = false;
         for caller in callers {
             diesel::select(set_config("app.user_id", caller, false))
-                .execute(&mut source)
+                .execute(source.connection())
                 .expect("set app.user_id");
             *current.lock().expect("the caller lock") = caller;
-            let expected = read_source(&mut source);
+            let expected = read_source(source.connection());
             kept_any |= !expected.is_empty();
             assert_eq!(read_replica(&mut replica), expected, "{case} as {caller:?}");
         }

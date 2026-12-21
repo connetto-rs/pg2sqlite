@@ -1,7 +1,7 @@
 //! Parity for `BEFORE` row triggers that assign `NEW` columns, which the
 //! replica runs as an `UPDATE` of the written row.
 
-use diesel::{pg::PgConnection, prelude::*, sql_types::Text, sqlite::SqliteConnection};
+use diesel::{prelude::*, sql_types::Text, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::Outcome;
 use sql_traits::structs::ParserDB;
@@ -21,9 +21,10 @@ fn replica(source: &str) -> (SqliteConnection, ParserDB) {
 }
 
 /// A PostgreSQL connection holding `source`.
-fn source_database(source: &str) -> PgConnection {
+fn source_database(source: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, source).expect("PostgreSQL applies the fixture");
+    postgres_harness::apply(connection.connection(), source)
+        .expect("PostgreSQL applies the fixture");
     connection
 }
 
@@ -77,7 +78,7 @@ enum EventStep {
 }
 
 macro_rules! event_runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty, $borrow:expr) => {
         struct $name {
             connection: $connection,
         }
@@ -89,34 +90,34 @@ macro_rules! event_runner {
                         Outcome::of(
                             &diesel::insert_into(inserted::table)
                                 .values((inserted::id.eq(id), inserted::note.eq(note)))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     EventStep::Seed { id } => {
                         Outcome::of(
                             &diesel::insert_into(updated::table)
                                 .values(updated::id.eq(id))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     EventStep::Update { id, op } => {
                         Outcome::of(
                             &diesel::update(updated::table.find(id))
                                 .set(updated::op.eq(op))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     EventStep::ReadInserted => {
                         let rows: Vec<(i32, Option<String>, Option<String>)> = inserted::table
                             .order(inserted::id.asc())
-                            .load(&mut self.connection)
+                            .load(($borrow)(&mut self.connection))
                             .expect("read inserted");
                         Outcome::Rows(rows.into_iter().map(|row| format!("{row:?}")).collect())
                     }
                     EventStep::ReadUpdated => {
                         let rows: Vec<(i32, Option<String>)> = updated::table
                             .order(updated::id.asc())
-                            .load(&mut self.connection)
+                            .load(($borrow)(&mut self.connection))
                             .expect("read updated");
                         Outcome::Rows(rows.into_iter().map(|row| format!("{row:?}")).collect())
                     }
@@ -126,8 +127,12 @@ macro_rules! event_runner {
     };
 }
 
-event_runner!(EventSourceRunner, PgConnection);
-event_runner!(EventReplicaRunner, SqliteConnection);
+event_runner!(
+    EventSourceRunner,
+    postgres_harness::ServerDatabase,
+    postgres_harness::ServerDatabase::connection
+);
+event_runner!(EventReplicaRunner, SqliteConnection, std::convert::identity);
 
 /// `TG_OP` and `TG_TABLE_NAME` name the event and table the trigger fired
 /// for, and `OLD` reads NULL on `INSERT`, in a value the trigger assigns.
@@ -195,7 +200,7 @@ fn read_stamp(id: i32) -> String {
 
 /// A PostgreSQL statement run on both engines, translated for the replica.
 struct Stamping {
-    source: PgConnection,
+    source: postgres_harness::ServerDatabase,
     replica: SqliteConnection,
     schema: ParserDB,
 }
@@ -236,7 +241,7 @@ impl Stamping {
     /// SQL type carries a `timestamptz` on both backends.
     fn write(&mut self, statement: &str) {
         diesel::sql_query(statement)
-            .execute(&mut self.source)
+            .execute(self.source.connection())
             .unwrap_or_else(|error| panic!("PostgreSQL refused {statement}: {error}"));
         let last = self.prepare(statement);
         diesel::sql_query(&last)
@@ -249,7 +254,7 @@ impl Stamping {
     fn assert_stamp(&mut self, id: i32, expected: &str, case: &str) {
         let query = read_stamp(id);
         let source = diesel::sql_query(&query)
-            .get_result::<Answer>(&mut self.source)
+            .get_result::<Answer>(self.source.connection())
             .unwrap_or_else(|error| panic!("PostgreSQL refused {query}: {error}"))
             .answer;
         assert_eq!(source, expected, "PostgreSQL on {case}");

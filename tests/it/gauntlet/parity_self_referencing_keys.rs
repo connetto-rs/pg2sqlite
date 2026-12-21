@@ -135,8 +135,8 @@ fn deletes_every_descendant(
     replica_ids: fn(&mut SqliteConnection) -> Vec<i32>,
 ) {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, schema).expect("apply the schema");
-    postgres_harness::apply(&mut postgres, seed).expect("seed PostgreSQL");
+    postgres_harness::apply(postgres.connection(), schema).expect("apply the schema");
+    postgres_harness::apply(postgres.connection(), seed).expect("seed PostgreSQL");
     let mut replicas = ["OFF", "ON"].map(|recursive_triggers| {
         let (mut connection, depth) = replica(schema, seed, recursive_triggers);
         // An observer of the replica alone, outside the translated schema.
@@ -151,9 +151,9 @@ fn deletes_every_descendant(
         (recursive_triggers, connection, depth)
     });
     for (write, named) in writes {
-        let before = postgres_ids(&mut postgres);
-        postgres_harness::apply(&mut postgres, write).expect(write);
-        let expected = postgres_ids(&mut postgres);
+        let before = postgres_ids(postgres.connection());
+        postgres_harness::apply(postgres.connection(), write).expect(write);
+        let expected = postgres_ids(postgres.connection());
         let mut descendants: Vec<i32> =
             before.into_iter().filter(|id| *id != *named && !expected.contains(id)).collect();
         descendants.sort_unstable();

@@ -225,15 +225,15 @@ fn policy(predicate: &str) -> String {
     format!("CREATE POLICY docs_read ON docs FOR SELECT USING ({predicate});")
 }
 
-fn postgres(predicate: &str) -> PgConnection {
+fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     for script in [PG_OWNER, SCHEMA, PG_READER_GRANTS, &policy(predicate)] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
     }
-    seed!(&mut connection, source, docs);
+    seed!(connection.connection(), source, docs);
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
@@ -283,9 +283,9 @@ fn a_helper_returning_a_settings_elements_keeps_the_rows_postgresql_keeps() {
         let mut replica = sqlite(predicate, &current);
         let (mut kept_any, mut dropped_any) = (false, false);
         for request in REQUESTS {
-            send(&mut source, request);
+            send(source.connection(), request);
             *current.lock().expect("the request lock") = request;
-            let expected = visible(&mut source);
+            let expected = visible(source.connection());
             kept_any |= !expected.is_empty();
             dropped_any |= expected.len() < DOCS.len();
             assert_eq!(visible(&mut replica), expected, "{case} under {request:?}");

@@ -132,11 +132,11 @@ fn execute_ddl(connection: &mut SqliteConnection, statements: &[String]) {
 }
 
 /// Both engines with `batch` applied.
-fn engines(batch: &str) -> (PgConnection, SqliteConnection) {
+fn engines(batch: &str) -> (postgres_harness::ServerDatabase, SqliteConnection) {
     let mut postgres = postgres_harness::fresh_database();
     let mut sqlite = establish_connection();
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    postgres_harness::apply(&mut postgres, batch)
+    postgres_harness::apply(postgres.connection(), batch)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
     let translated = Pg2Sqlite::default().sql(batch).expect("parse").translate_to_sql(&options);
     execute_ddl(&mut sqlite, &translated.expect("translate").into_vec());
@@ -146,7 +146,7 @@ fn engines(batch: &str) -> (PgConnection, SqliteConnection) {
 fn assert_agree(batch: &str, steps: &[Step]) {
     let (mut postgres, mut sqlite) = engines(batch);
     for step in steps {
-        let expected = run_postgres(&mut postgres, step);
+        let expected = run_postgres(postgres.connection(), step);
         let actual = run_sqlite(&mut sqlite, step);
         assert_eq!(actual, expected, "the engines disagree on {step:?}");
     }
@@ -193,7 +193,7 @@ fn maintenance_without_an_accessible_row_identity_is_refused() {
                  CREATE TRIGGER items_maintain BEFORE INSERT ON items
                      FOR EACH ROW EXECUTE FUNCTION maintain();";
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, batch).expect("PostgreSQL accepts the table");
+    postgres_harness::apply(postgres.connection(), batch).expect("PostgreSQL accepts the table");
     let error = Pg2Sqlite::default()
         .sql(batch)
         .expect("parse")

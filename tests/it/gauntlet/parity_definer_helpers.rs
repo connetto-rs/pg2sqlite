@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2Sqlite;
 use postgres_harness::Outcome;
 
@@ -382,7 +382,7 @@ macro_rules! seed {
 /// Writes the runner once per connection type. The statements are the same
 /// diesel either way, but each connection type needs its own copy.
 macro_rules! runner {
-    ($name:ident, $conn:ty { $($(#[$doc:meta])* $field:ident: $type:ty,)* }) => {
+    ($name:ident, $conn:ty $(, $access:ident)? { $($(#[$doc:meta])* $field:ident: $type:ty,)* }) => {
         struct $name {
             connection: $conn,
             $($(#[$doc])* $field: $type,)*
@@ -391,7 +391,7 @@ macro_rules! runner {
         impl $name {
             #[expect(clippy::too_many_lines, reason = "one arm per kind of step")]
             fn step(&mut self, step: &Step) -> Outcome {
-                let connection = &mut self.connection;
+                let connection = (&mut self.connection)$(.$access())?;
                 match *step {
                     Step::Caller(caller) => {
                         self.act_as(caller);
@@ -536,7 +536,7 @@ macro_rules! runner {
     };
 }
 
-runner!(PgRunner, PgConnection {});
+runner!(PgRunner, postgres_harness::ServerDatabase, connection {});
 runner!(SqliteRunner, SqliteConnection {
     /// The caller `app_user()` answers.
     caller: Arc<Mutex<Option<String>>>,
@@ -549,15 +549,15 @@ impl PgRunner {
             || "RESET app.user_id".to_owned(),
             |caller| format!("SET app.user_id = '{caller}'"),
         );
-        diesel::sql_query(set).execute(&mut self.connection).expect("set app.user_id");
+        diesel::sql_query(set).execute(self.connection.connection()).expect("set app.user_id");
     }
 
     fn stored(&mut self) -> Outcome {
         // A role switch has no typed DSL form. The superuser reads past every
         // policy.
-        diesel::sql_query("RESET ROLE").execute(&mut self.connection).expect("reset role");
+        diesel::sql_query("RESET ROLE").execute(self.connection.connection()).expect("reset role");
         let stored = stored!(
-            &mut self.connection,
+            self.connection.connection(),
             organizations,
             teams,
             projects,
@@ -566,7 +566,9 @@ impl PgRunner {
             team_grants,
             project_grants
         );
-        diesel::sql_query("SET ROLE app").execute(&mut self.connection).expect("set role app");
+        diesel::sql_query("SET ROLE app")
+            .execute(self.connection.connection())
+            .expect("set role app");
         stored
     }
 }
@@ -592,11 +594,12 @@ impl SqliteRunner {
 
 fn pg_runner() -> PgRunner {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, R100)
+    postgres_harness::apply(connection.connection(), R100)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
-    postgres_harness::apply(&mut connection, PG_READER_GRANTS).expect("grant the reader role");
+    postgres_harness::apply(connection.connection(), PG_READER_GRANTS)
+        .expect("grant the reader role");
     seed!(
-        &mut connection,
+        connection.connection(),
         organizations,
         teams,
         projects,
@@ -606,7 +609,7 @@ fn pg_runner() -> PgRunner {
         project_grants
     );
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     PgRunner { connection }
 }
 

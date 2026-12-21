@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 // `register_impl` takes an unwind-safe closure, which a poisoning mutex is.
 use std::sync::Mutex;
 
-use diesel::{data_types::PgTimestamp, pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{data_types::PgTimestamp, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2Sqlite;
 use rosetta_uuid::Uuid;
 
@@ -250,15 +250,15 @@ fn policy(predicate: &str) -> String {
     format!("CREATE POLICY docs_read ON docs FOR SELECT USING ({predicate});")
 }
 
-fn postgres(predicate: &str) -> PgConnection {
+fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     for script in [PG_OWNER, SCHEMA, PG_READER_GRANTS, &policy(predicate)] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
     }
-    seed!(&mut connection, source, docs, PG_PAST, PG_FUTURE);
+    seed!(connection.connection(), source, docs, PG_PAST, PG_FUTURE);
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
@@ -299,15 +299,15 @@ fn a_set_of_rows_keeps_the_rows_postgresql_keeps() {
         let mut source = postgres(predicate);
         let current = Arc::new(Mutex::new(None));
         let mut replica = sqlite(predicate, &current);
-        let expected = visible(&mut source);
+        let expected = visible(source.connection());
         assert!(agrees(&visible(&mut replica), &expected), "{case} before any request");
         let (mut kept_any, mut raised_any) = (false, false);
         for links in REQUESTS {
             diesel::select(set_config("app.link_ids", links, false))
-                .execute(&mut source)
+                .execute(source.connection())
                 .unwrap_or_else(|error| panic!("set app.link_ids: {error}"));
             *current.lock().expect("the request lock") = Some(links);
-            let expected = visible(&mut source);
+            let expected = visible(source.connection());
             kept_any |= expected.as_ref().is_ok_and(|rows| !rows.is_empty());
             raised_any |= expected.is_err();
             let answered = visible(&mut replica);
@@ -367,10 +367,10 @@ fn a_replica_read_of_the_presented_pairs_reverses_to_the_links_postgresql_keeps(
     let mut kept_any = false;
     for links in REQUESTS {
         diesel::select(set_config("app.link_ids", links, false))
-            .execute(&mut source)
+            .execute(source.connection())
             .unwrap_or_else(|error| panic!("set app.link_ids: {error}"));
         *current.lock().expect("the request lock") = Some(links);
-        let Ok(expected) = linked_docs(&mut source, &reversed) else { continue };
+        let Ok(expected) = linked_docs(source.connection(), &reversed) else { continue };
         kept_any |= !expected.is_empty();
         let answered = linked_docs(&mut replica, REPLICA_READ);
         assert!(

@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 
 use super::harness::apply_with_seed;
@@ -110,15 +110,15 @@ where
     orders::table.select(orders::id).order(orders::id.asc()).load(connection).expect("read orders")
 }
 
-fn postgres(policy: &str) -> PgConnection {
+fn postgres(policy: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, &format!("{SCHEMA}{policy}"))
+    postgres_harness::apply(connection.connection(), &format!("{SCHEMA}{policy}"))
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
-    postgres_harness::apply(&mut connection, "GRANT SELECT ON projects, orders TO app;")
+    postgres_harness::apply(connection.connection(), "GRANT SELECT ON projects, orders TO app;")
         .expect("grant reads to app");
-    seed!(&mut connection, orders);
+    seed!(connection.connection(), orders);
     // Role and session settings have no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
@@ -150,11 +150,11 @@ fn assert_parity(predicate: &str, expected: [&[&str]; CALLERS.len()]) {
     for (caller, expected) in CALLERS.into_iter().zip(expected) {
         if let Some(owner) = caller {
             diesel::sql_query(format!("SET app.owner = '{owner}'"))
-                .execute(&mut source)
+                .execute(source.connection())
                 .expect("set app.owner");
         }
         OWNER.with(|current| *current.borrow_mut() = caller.map(str::to_owned));
-        let source_rows = visible_orders(&mut source);
+        let source_rows = visible_orders(source.connection());
         assert_eq!(source_rows, expected, "PostgreSQL, {caller:?} reading under {predicate}");
         assert_eq!(
             visible_orders(&mut replica),

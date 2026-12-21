@@ -93,14 +93,14 @@ fn replica() -> Replica {
     Replica { connection, before_commit }
 }
 
-fn postgres() -> PgConnection {
+fn postgres() -> postgres_harness::ServerDatabase {
     let mut connection = fresh_database();
     let script = format!(
         "DO $$ BEGIN {OWNER}; \
          EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;\
          {SOURCE}"
     );
-    apply(&mut connection, &script).expect("apply the schema on PostgreSQL");
+    apply(connection.connection(), &script).expect("apply the schema on PostgreSQL");
     connection
 }
 
@@ -137,10 +137,13 @@ fn assert_parity(transactions: &[&str], expected: &[Outcome]) {
     let mut postgres = postgres();
     let mut on_postgres: Vec<Outcome> = transactions
         .iter()
-        .map(|writes| Outcome::of(&transaction(&mut postgres, &[], writes)))
+        .map(|writes| Outcome::of(&transaction(postgres.connection(), &[], writes)))
         .collect();
     on_postgres.push(held(
-        bindings::table.order(bindings::id).load(&mut postgres).expect("read on PostgreSQL"),
+        bindings::table
+            .order(bindings::id)
+            .load(postgres.connection())
+            .expect("read on PostgreSQL"),
     ));
     assert_eq!(on_postgres, expected, "PostgreSQL disagrees with the expectation");
     let Replica { mut connection, before_commit } = replica();

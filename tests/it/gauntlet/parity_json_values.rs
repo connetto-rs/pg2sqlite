@@ -98,9 +98,9 @@ struct Val {
     val: Option<String>,
 }
 
-fn setup_pg() -> PgConnection {
+fn setup_pg() -> postgres_harness::ServerDatabase {
     let mut conn = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut conn, &format!("SET TimeZone = 'UTC';{SCHEMA}{SEEDS}"))
+    postgres_harness::apply(conn.connection(), &format!("SET TimeZone = 'UTC';{SCHEMA}{SEEDS}"))
         .expect("apply schema and seeds to PostgreSQL");
     conn
 }
@@ -207,8 +207,8 @@ fn json_constructors_convert_every_argument_as_postgresql_does() {
         .filter_map(|(expression, rows)| {
             let filter = rows.filter();
             let filter = filter.as_str();
-            let expected = postgres_answer(&mut pg, expression, filter);
-            let actual = sqlite_answer(&mut pg, &mut sqlite, expression, filter);
+            let expected = postgres_answer(pg.connection(), expression, filter);
+            let actual = sqlite_answer(pg.connection(), &mut sqlite, expression, filter);
             (actual.as_ref() != Ok(&expected)).then(|| {
                 format!("{expression} {filter}\n  postgres: {expected:?}\n  sqlite:   {actual:?}")
             })

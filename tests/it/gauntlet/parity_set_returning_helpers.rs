@@ -140,13 +140,18 @@ fn a_parameter_read_in_a_with_query_answers_each_call_as_postgresql_does() {
         replica.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
     let mut postgres = fresh_database();
-    apply(&mut postgres, LINES).expect("apply the schema on PostgreSQL");
-    diesel::insert_into(models::table).values(&MODELS[..]).execute(&mut postgres).expect("seed");
+    apply(postgres.connection(), LINES).expect("apply the schema on PostgreSQL");
+    diesel::insert_into(models::table)
+        .values(&MODELS[..])
+        .execute(postgres.connection())
+        .expect("seed");
     diesel::insert_into(models::table).values(&MODELS[..]).execute(&mut replica).expect("seed");
     let text = |value: &str| Some(value.to_owned());
 
-    let on_postgres: Vec<ModelParts> =
-        model_parts::table.order(model_parts::id).load(&mut postgres).expect("read on PostgreSQL");
+    let on_postgres: Vec<ModelParts> = model_parts::table
+        .order(model_parts::id)
+        .load(postgres.connection())
+        .expect("read on PostgreSQL");
     assert_eq!(
         on_postgres,
         [
@@ -162,7 +167,8 @@ fn a_parameter_read_in_a_with_query_answers_each_call_as_postgresql_does() {
         model_parts::table.order(model_parts::id).load(&mut replica).expect("read on the replica");
     assert_eq!(on_replica, on_postgres, "the replica disagrees with PostgreSQL");
 
-    let on_postgres: Vec<PartPair> = part_pairs::table.load(&mut postgres).expect("read pairs");
+    let on_postgres: Vec<PartPair> =
+        part_pairs::table.load(postgres.connection()).expect("read pairs");
     assert_eq!(
         on_postgres,
         [(text("arm"), text("hand"), text("arm"), text("root"))],
@@ -173,9 +179,9 @@ fn a_parameter_read_in_a_with_query_answers_each_call_as_postgresql_does() {
 
     // Taking on another role is a session command the query DSL has no form
     // for.
-    diesel::sql_query("SET ROLE app").execute(&mut postgres).expect("act as app");
+    diesel::sql_query("SET ROLE app").execute(postgres.connection()).expect("act as app");
     let on_postgres: Vec<CalledPair> =
-        diesel::sql_query(CALLED_PAIR).load(&mut postgres).expect("call on PostgreSQL");
+        diesel::sql_query(CALLED_PAIR).load(postgres.connection()).expect("call on PostgreSQL");
     assert_eq!(
         on_postgres,
         [CalledPair { first_part: text("arm"), second_part: text("hand") }],

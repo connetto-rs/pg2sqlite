@@ -230,13 +230,13 @@ fn postgres_rows() -> Vec<AuditRow> {
     use schema::audit_text;
     let mut connection = postgres_harness::fresh_database();
     postgres_harness::apply(
-        &mut connection,
+        connection.connection(),
         &format!("SET TimeZone = 'UTC';{SCHEMA}{SEEDS}{}", writes()),
     )
     .expect("apply the script to PostgreSQL");
     audit_text::table
         .order(audit_text::seq.asc())
-        .load(&mut connection)
+        .load(connection.connection())
         .expect("read PostgreSQL's audit rows")
 }
 
@@ -314,7 +314,7 @@ fn compared(pg: &mut PgConnection, rows: Vec<AuditRow>) -> Vec<Compared> {
 #[test]
 fn whole_rows_convert_and_compare_as_postgresql_does() {
     let mut pg = postgres_harness::fresh_database();
-    let expected = compared(&mut pg, postgres_rows());
+    let expected = compared(pg.connection(), postgres_rows());
     let ops: Vec<&str> = expected.iter().map(|row| row.2.as_str()).collect();
     assert_eq!(
         ops,
@@ -347,6 +347,6 @@ fn whole_rows_convert_and_compare_as_postgresql_does() {
         "the writes fire what the comparisons say, the update changing nothing and the \
          updates changing only removed keys included",
     );
-    let actual = compared(&mut pg, sqlite_rows());
+    let actual = compared(pg.connection(), sqlite_rows());
     assert_eq!(actual, expected);
 }

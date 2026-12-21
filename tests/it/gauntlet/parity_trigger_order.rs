@@ -1,7 +1,7 @@
 //! Parity for row triggers sharing a table, timing and event, which
 //! PostgreSQL fires in name order whatever order they were created in.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::Outcome;
@@ -80,7 +80,7 @@ enum Step {
 }
 
 macro_rules! runner {
-    ($name:ident, $conn:ty) => {
+    ($name:ident, $conn:ty, $borrow:expr) => {
         struct $name {
             connection: $conn,
         }
@@ -92,19 +92,20 @@ macro_rules! runner {
                         Outcome::of(
                             &diesel::insert_into(items::table)
                                 .values((items::id.eq(id), items::val.eq(val)))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     Step::Update { id, val } => {
                         Outcome::of(
                             &diesel::update(items::table.find(id))
                                 .set(items::val.eq(val))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     Step::Delete { id } => {
                         Outcome::of(
-                            &diesel::delete(items::table.find(id)).execute(&mut self.connection),
+                            &diesel::delete(items::table.find(id))
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     Step::ReadFired => {
@@ -112,7 +113,7 @@ macro_rules! runner {
                             fired::table
                                 .select(fired::marker)
                                 .order(fired::seq.asc())
-                                .load(&mut self.connection)
+                                .load(($borrow)(&mut self.connection))
                                 .expect("read fired"),
                         )
                     }
@@ -120,7 +121,7 @@ macro_rules! runner {
                         let rows: Vec<(i32, i32)> = items::table
                             .select((items::id, items::val))
                             .order(items::id.asc())
-                            .load(&mut self.connection)
+                            .load(($borrow)(&mut self.connection))
                             .expect("read items");
                         Outcome::Rows(
                             rows.into_iter().map(|(id, val)| format!("{id}:{val}")).collect(),
@@ -132,8 +133,8 @@ macro_rules! runner {
     };
 }
 
-runner!(PgRunner, PgConnection);
-runner!(SqliteRunner, SqliteConnection);
+runner!(PgRunner, postgres_harness::ServerDatabase, postgres_harness::ServerDatabase::connection);
+runner!(SqliteRunner, SqliteConnection, std::convert::identity);
 
 /// Inserts that pass and fail each veto, updates either side of the `WHEN`
 /// threshold, and deletes either side of the other `WHEN`.
@@ -173,7 +174,7 @@ fn execute_ddl(connection: &mut SqliteConnection, statements: &[String]) {
 fn postgres_with(scripts: &[&str]) -> PgRunner {
     let mut connection = postgres_harness::fresh_database();
     for script in scripts {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the script: {error}"));
     }
     PgRunner { connection }

@@ -1,18 +1,13 @@
 //! Batches translated over the catalog of the PostgreSQL server they run on.
 
-use std::sync::LazyLock;
-
-use diesel::{PgConnection, RunQueryDsl, connection::SimpleConnection, define_sql_function};
-use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder, test_support::Pool};
+use diesel::{RunQueryDsl, connection::SimpleConnection, define_sql_function};
+use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder};
 use pg2sqlite::{
     postgres::{OnServer, Server},
     prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, Script, Translator},
 };
 
-use crate::helpers::deployment::deployment;
-
-static POOL: LazyLock<Pool> =
-    LazyLock::new(|| Pool::from_env(std::env::temp_dir()).expect("the pool's variables parse"));
+use crate::helpers::{catalogs::with_database, deployment::deployment};
 
 define_sql_function! {
     /// The database the connection is using.
@@ -29,18 +24,6 @@ define_sql_function! {
     fn to_regclass(
         name: diesel::sql_types::Text,
     ) -> diesel::sql_types::Nullable<diesel::sql_types::Oid>;
-}
-
-/// What `run` answers over a connection to an empty database of a leased
-/// cluster, its roles dropped when the lease closes.
-fn with_database<T>(run: impl FnOnce(&mut PgConnection) -> T) -> T {
-    let lease = POOL.lease().expect("a cluster comes free");
-    let answer = {
-        let database = lease.create_database().expect("the database is created");
-        run(&mut database.connect().expect("the database accepts"))
-    };
-    lease.close().expect("the cluster resets");
-    answer
 }
 
 /// What `translate` answers for `sql` run on an empty database of a leased

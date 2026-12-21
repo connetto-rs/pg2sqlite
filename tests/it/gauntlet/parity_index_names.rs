@@ -112,7 +112,7 @@ fn has_companion(connection: &mut SqliteConnection) -> bool {
 #[test]
 fn unnamed_indexes_take_postgresql_names() {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, SOURCE)
+    postgres_harness::apply(postgres.connection(), SOURCE)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the source: {error}"));
 
     let translated = Pg2Sqlite::default()
@@ -124,6 +124,6 @@ fn unnamed_indexes_take_postgresql_names() {
     let mut sqlite = establish_connection();
     execute_ddl(&mut sqlite, &translated);
 
-    assert_eq!(sqlite_names(&mut sqlite), postgres_names(&mut postgres));
+    assert_eq!(sqlite_names(&mut sqlite), postgres_names(postgres.connection()));
     assert!(has_companion(&mut sqlite), "missing {COMPANION}");
 }

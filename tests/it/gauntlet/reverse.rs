@@ -486,7 +486,7 @@ fn reverse_output_runs_in_postgres() {
     let schema = build_schema();
     let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
     let mut conn = fresh_database();
-    apply(&mut conn, SCHEMA_DDL).expect("schema applied to fresh database");
+    apply(conn.connection(), SCHEMA_DDL).expect("schema applied to fresh database");
 
     let mut failures: Vec<String> = Vec::new();
     let mut n: usize = 0;
@@ -506,9 +506,9 @@ fn reverse_output_runs_in_postgres() {
         };
 
         let name = format!("gauntlet_{n}");
-        match apply(&mut conn, &format!("PREPARE {name} AS {pg_sql}")) {
+        match apply(conn.connection(), &format!("PREPARE {name} AS {pg_sql}")) {
             Ok(()) => {
-                apply(&mut conn, &format!("DEALLOCATE {name}"))
+                apply(conn.connection(), &format!("DEALLOCATE {name}"))
                     .expect("DEALLOCATE should not fail");
             }
             Err(e) => {
@@ -530,7 +530,7 @@ fn reverse_output_runs_in_postgres() {
             }
             Ok(stmts) => stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "),
         };
-        match apply(&mut conn, &pg_sql) {
+        match apply(conn.connection(), &pg_sql) {
             Ok(()) => {}
             Err(e) => {
                 failures.push(format!(
@@ -557,8 +557,8 @@ fn reverse_output_runs_in_postgres() {
         };
 
         let name = format!("gauntlet_{n}");
-        match apply(&mut conn, &format!("PREPARE {name} AS {pg_sql}")) {
-            Err(e) if e.to_lowercase().contains(&fragment.to_lowercase()) => {
+        match apply(conn.connection(), &format!("PREPARE {name} AS {pg_sql}")) {
+            Err(e) if e.to_string().to_lowercase().contains(&fragment.to_lowercase()) => {
                 // Expected refusal.
             }
             Err(e) => {
@@ -567,7 +567,7 @@ fn reverse_output_runs_in_postgres() {
                 ));
             }
             Ok(()) => {
-                apply(&mut conn, &format!("DEALLOCATE {name}")).ok();
+                apply(conn.connection(), &format!("DEALLOCATE {name}")).ok();
                 failures.push(format!(
                     "[known_refusal] PostgreSQL accepted {sqlite_input:?} which was expected to be refused\n  translated: {pg_sql}\n  to fix: move this to ACCEPT_CASES"
                 ));
@@ -610,7 +610,7 @@ fn reverse_output_runs_in_postgres() {
 fn a_reversed_session_variable_runs_in_postgres() {
     let schema = build_schema();
     let mut connection = fresh_database();
-    apply(&mut connection, SCHEMA_DDL).expect("schema applied to fresh database");
+    apply(connection.connection(), SCHEMA_DDL).expect("schema applied to fresh database");
 
     let untyped = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
         .with_session_variable(SessionVariableMapping::new("app.user_id", "app_user_id"))
@@ -647,9 +647,9 @@ fn a_reversed_session_variable_runs_in_postgres() {
         };
 
         let name = format!("session_{index}");
-        match apply(&mut connection, &format!("PREPARE {name} AS {postgres}")) {
+        match apply(connection.connection(), &format!("PREPARE {name} AS {postgres}")) {
             Ok(()) => {
-                apply(&mut connection, &format!("DEALLOCATE {name}"))
+                apply(connection.connection(), &format!("DEALLOCATE {name}"))
                     .expect("DEALLOCATE should not fail");
             }
             Err(error) => {
@@ -690,8 +690,9 @@ fn the_reverse_of_unicode_agrees_with_sqlite_on_the_empty_string() {
     let mut connection = fresh_database();
     // The SQL under test is reverse-translator output, a runtime string the
     // typed DSL cannot express.
-    let rows: Vec<MaybeInteger> =
-        sql_query(&pg_sql).load(&mut connection).expect("PostgreSQL runs the reverse output");
+    let rows: Vec<MaybeInteger> = sql_query(&pg_sql)
+        .load(connection.connection())
+        .expect("PostgreSQL runs the reverse output");
     assert_eq!(rows.len(), 1, "one row expected: {pg_sql}");
     assert_eq!(
         rows[0].val, None,
@@ -730,7 +731,9 @@ const STORED_ROWS: &str = "\
 /// The pair a caller really has: the PostgreSQL `stored` table, the SQLite
 /// replica this crate's forward translation builds from it, and the schema
 /// the reverse direction reads.
-fn stored_pair(options: &Pg2SqliteOptions) -> (SqliteConnection, PgConnection, ParserDB) {
+fn stored_pair(
+    options: &Pg2SqliteOptions,
+) -> (SqliteConnection, postgres_harness::ServerDatabase, ParserDB) {
     let replica = Pg2Sqlite::default()
         .sql(&format!("{STORED_DDL}{STORED_ROWS}"))
         .expect("the fixture parses")
@@ -744,7 +747,8 @@ fn stored_pair(options: &Pg2SqliteOptions) -> (SqliteConnection, PgConnection, P
     }
 
     let mut postgres = fresh_database();
-    apply(&mut postgres, &format!("{STORED_DDL}{STORED_ROWS}")).expect("the fixture applies");
+    apply(postgres.connection(), &format!("{STORED_DDL}{STORED_ROWS}"))
+        .expect("the fixture applies");
 
     let schema = Pg2Sqlite::default()
         .sql(STORED_DDL)
@@ -806,7 +810,7 @@ fn assert_reversed_reads_match(cases: &[&str]) {
     let failures: Vec<String> = cases
         .iter()
         .filter_map(|sqlite_sql| {
-            read_divergence(sqlite_sql, &mut sqlite, &mut postgres, &schema, &options)
+            read_divergence(sqlite_sql, &mut sqlite, postgres.connection(), &schema, &options)
         })
         .collect();
 
@@ -871,7 +875,7 @@ fn reversed_storage_wrapper_writes_store_what_the_replica_stored() {
             Ok(statements) => {
                 let reversed =
                     statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-                if let Err(error) = apply(&mut postgres, &reversed) {
+                if let Err(error) = apply(postgres.connection(), &reversed) {
                     failures.push(format!(
                         "{sqlite_sql:?}\n  reversed: {reversed}\n  server refused: {error}"
                     ));
@@ -881,7 +885,7 @@ fn reversed_storage_wrapper_writes_store_what_the_replica_stored() {
         }
     }
     failures.extend(STORED_READS.iter().filter_map(|sqlite_sql| {
-        read_divergence(sqlite_sql, &mut sqlite, &mut postgres, &schema, &options)
+        read_divergence(sqlite_sql, &mut sqlite, postgres.connection(), &schema, &options)
     }));
 
     assert!(

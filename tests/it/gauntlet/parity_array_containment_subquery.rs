@@ -132,18 +132,18 @@ where
     edges::table.select(edges::id).order(edges::id.asc()).load(connection).expect("read edges")
 }
 
-fn postgres(policies: &str) -> PgConnection {
+fn postgres(policies: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, &format!("{SCHEMA}{policies}"))
+    postgres_harness::apply(connection.connection(), &format!("{SCHEMA}{policies}"))
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
     postgres_harness::apply(
-        &mut connection,
+        connection.connection(),
         "GRANT SELECT ON projects TO app; GRANT SELECT, DELETE ON edges TO app;",
     )
     .expect("grant reads and deletes to app");
-    seed!(&mut connection, edges);
+    seed!(connection.connection(), edges);
     // Role and session settings have no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
@@ -184,8 +184,8 @@ fn assert_read_parity(predicate: &str, expected: [&[&str]; CALLERS.len()]) {
     let mut source = postgres(&policy);
     let mut replica = sqlite(&policy);
     for (caller, expected) in CALLERS.into_iter().zip(expected) {
-        act_as(caller, &mut source);
-        let source_rows = visible_edges(&mut source);
+        act_as(caller, source.connection());
+        let source_rows = visible_edges(source.connection());
         assert_eq!(source_rows, expected, "PostgreSQL, {caller:?} reading under {predicate}");
         assert_eq!(
             visible_edges(&mut replica),

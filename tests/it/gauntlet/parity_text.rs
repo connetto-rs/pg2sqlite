@@ -49,12 +49,12 @@ fn seed_rows() -> Vec<Row> {
     ]
 }
 
-fn pg_conn() -> PgConnection {
+fn pg_conn() -> postgres_harness::ServerDatabase {
     let mut conn = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut conn, TABLE_DDL).expect("create table on pg");
+    postgres_harness::apply(conn.connection(), TABLE_DDL).expect("create table on pg");
     diesel::insert_into(text_parity::table)
         .values(seed_rows())
-        .execute(&mut conn)
+        .execute(conn.connection())
         .expect("seed rows on pg");
     conn
 }
@@ -142,7 +142,7 @@ fn single_argument_coalesce_agrees() {
         let sql = format!("SELECT ({expression})::text AS val");
         assert_eq!(
             sqlite_rows(&mut sqlite, &translate_select(&sql)),
-            pg_rows(&mut postgres, &sql),
+            pg_rows(postgres.connection(), &sql),
             "{expression}"
         );
     }
@@ -163,7 +163,7 @@ fn boolean_subquery_text_cast_agrees() {
         let sql = format!("SELECT ({expression})::text AS val");
         assert_eq!(
             sqlite_rows(&mut sqlite, &translate_select(&sql)),
-            pg_rows(&mut postgres, &sql),
+            pg_rows(postgres.connection(), &sql),
             "{expression}"
         );
     }
@@ -182,7 +182,7 @@ fn trim_without_direction_agrees() {
         "SELECT TRIM(s, 'Helo ') AS val FROM text_parity ORDER BY id",
         "SELECT TRIM(BOTH 'x' FROM 'xxa') AS val",
     ] {
-        let expected = pg_rows(&mut postgres, query);
+        let expected = pg_rows(postgres.connection(), query);
         assert!(matches!(expected, Outcome::Rows(_)), "{query}");
         assert_eq!(sqlite_rows(&mut sqlite, &translate_select(query)), expected, "{query}");
     }
@@ -200,7 +200,7 @@ fn pg_string_functions_translate_correctly() {
         let sqlite_sql = translate_select(pg_sql);
         assert_eq!(
             sqlite_rows(&mut sqlite, &sqlite_sql),
-            pg_rows(&mut pg, pg_sql),
+            pg_rows(pg.connection(), pg_sql),
             "char_length must agree after translation"
         );
     }
@@ -211,7 +211,7 @@ fn pg_string_functions_translate_correctly() {
         let sqlite_sql = translate_select(pg_sql);
         assert_eq!(
             sqlite_rows(&mut sqlite, &sqlite_sql),
-            pg_rows(&mut pg, pg_sql),
+            pg_rows(pg.connection(), pg_sql),
             "SUBSTRING FROM FOR must agree after translation"
         );
     }
@@ -222,7 +222,7 @@ fn pg_string_functions_translate_correctly() {
         let sqlite_sql = translate_select(pg_sql);
         assert_eq!(
             sqlite_rows(&mut sqlite, &sqlite_sql),
-            pg_rows(&mut pg, pg_sql),
+            pg_rows(pg.connection(), pg_sql),
             "POSITION IN must agree after translation"
         );
     }
@@ -233,7 +233,7 @@ fn pg_string_functions_translate_correctly() {
         let sqlite_sql = translate_select(pg_sql);
         assert_eq!(
             sqlite_rows(&mut sqlite, &sqlite_sql),
-            pg_rows(&mut pg, pg_sql),
+            pg_rows(pg.connection(), pg_sql),
             "CONCAT must agree after translation"
         );
     }
@@ -250,7 +250,7 @@ fn boolean_cast_to_text_translates_correctly() {
     let sqlite_sql = translate_select(pg_sql);
     assert_eq!(
         sqlite_rows(&mut sqlite, &sqlite_sql),
-        pg_rows(&mut pg, pg_sql),
+        pg_rows(pg.connection(), pg_sql),
         "CAST(TRUE AS TEXT) must agree after translation"
     );
 }

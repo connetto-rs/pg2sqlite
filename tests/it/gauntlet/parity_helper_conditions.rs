@@ -982,15 +982,15 @@ fn policy(predicate: &str) -> String {
     format!("CREATE POLICY docs_read ON docs FOR SELECT USING ({predicate});")
 }
 
-fn postgres(policy: &str) -> PgConnection {
+fn postgres(policy: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     for script in [PG_OWNER, SCHEMA, PG_READER_GRANTS, policy] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
     }
-    seed!(&mut connection, source, docs, PG_PAST, PG_FUTURE);
+    seed!(connection.connection(), source, docs, PG_PAST, PG_FUTURE);
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
@@ -1056,13 +1056,13 @@ fn every_helper_condition_keeps_the_rows_postgresql_keeps() {
         let mut source = postgres(&read);
         let current = Arc::new(Mutex::new(UNSENT));
         let mut replica = sqlite(&read, &current);
-        let expected = visible(&mut source);
+        let expected = visible(source.connection());
         assert_eq!(visible(&mut replica), expected, "{case} before any request");
         let mut kept_any = !expected.is_empty();
         for request in REQUESTS {
-            send(&mut source, request);
+            send(source.connection(), request);
             *current.lock().expect("the request lock") = request;
-            let expected = visible(&mut source);
+            let expected = visible(source.connection());
             kept_any |= !expected.is_empty();
             assert_eq!(visible(&mut replica), expected, "{case} under {request:?}");
         }
@@ -1110,11 +1110,11 @@ fn an_insert_checked_against_a_helpers_one_value_ends_as_on_postgresql() {
         let current = Arc::new(Mutex::new(UNSENT));
         let mut replica = sqlite(&check, &current);
         for (index, request) in REQUESTS.into_iter().enumerate() {
-            send(&mut source, request);
+            send(source.connection(), request);
             *current.lock().expect("the request lock") = request;
             for org in ["o1", "o4"] {
                 let id = format!("n{index}{org}");
-                let expected = outcome(insert_page!(&mut source, source, &id, org));
+                let expected = outcome(insert_page!(source.connection(), source, &id, org));
                 let replicated = outcome(insert_page!(&mut replica, replica, &id, org));
                 assert_eq!(
                     replicated, expected,

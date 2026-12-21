@@ -3,7 +3,7 @@
 //! trigger returns and the replica on the row once its `AFTER` rewrite of the
 //! trigger has run.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::{Outcome, apply, fresh_database};
 
@@ -89,14 +89,14 @@ enum Step {
 }
 
 macro_rules! runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
 
         impl $name {
             fn step(&mut self, step: Step) -> Outcome {
-                let connection = &mut self.connection;
+                let connection = (&mut self.connection)$(.$access())?;
                 match step {
                     Step::Node { id, parent_id } => {
                         Outcome::of(
@@ -152,12 +152,12 @@ macro_rules! runner {
     };
 }
 
-runner!(SourceRunner, PgConnection);
+runner!(SourceRunner, postgres_harness::ServerDatabase, connection);
 runner!(ReplicaRunner, SqliteConnection);
 
 fn assert_agree(steps: &[Step]) {
     let mut source = SourceRunner { connection: fresh_database() };
-    apply(&mut source.connection, SCHEMA).expect("PostgreSQL applies the schema");
+    apply(source.connection.connection(), SCHEMA).expect("PostgreSQL applies the schema");
     let statements = Pg2Sqlite::default()
         .sql(SCHEMA)
         .expect("parse the schema")

@@ -5,7 +5,7 @@
 //! Each fixture fires its trigger with the same writes on both engines and
 //! compares what it left in storage.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::Outcome;
@@ -75,7 +75,7 @@ enum Step {
 }
 
 macro_rules! runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -87,21 +87,21 @@ macro_rules! runner {
                         Outcome::of(
                             &diesel::insert_into(parents::table)
                                 .values((parents::id.eq(*id), parents::label.eq(*label)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertChild { id, parent } => {
                         Outcome::of(
                             &diesel::insert_into(children::table)
                                 .values((children::id.eq(*id), children::parent.eq(*parent)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::ReadAudit => {
                         let rows: Vec<(i32, String)> = audit::table
                             .select((audit::child, audit::outcome))
                             .order(audit::child.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read audit");
                         Outcome::Rows(
                             rows.into_iter()
@@ -113,7 +113,7 @@ macro_rules! runner {
                         let rows: Vec<(i32, Option<String>)> = parents::table
                             .select((parents::id, parents::label))
                             .order(parents::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read parents");
                         Outcome::Rows(
                             rows.into_iter().map(|(id, label)| format!("{id}:{label:?}")).collect(),
@@ -123,7 +123,7 @@ macro_rules! runner {
                         let rows: Vec<(i32, Option<String>)> = children::table
                             .select((children::id, children::label))
                             .order(children::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read children");
                         Outcome::Rows(
                             rows.into_iter().map(|(id, label)| format!("{id}:{label:?}")).collect(),
@@ -135,7 +135,7 @@ macro_rules! runner {
     };
 }
 
-runner!(PostgresRunner, PgConnection);
+runner!(PostgresRunner, postgres_harness::ServerDatabase, connection);
 runner!(SqliteRunner, SqliteConnection);
 
 /// Fires `triggers` with a child of an existing parent and one of a missing
@@ -146,7 +146,7 @@ fn assert_parity(triggers: &str) {
     let mut postgres = PostgresRunner {
         connection: {
             let mut connection = postgres_harness::fresh_database();
-            postgres_harness::apply(&mut connection, &fixture)
+            postgres_harness::apply(connection.connection(), &fixture)
                 .expect("apply fixture to PostgreSQL");
             connection
         },

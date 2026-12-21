@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, RegexFunctions, SessionVariableMapping};
 use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
@@ -360,14 +360,17 @@ fn policy(predicate: &str) -> String {
     format!("CREATE POLICY docs_read ON docs FOR SELECT USING ({predicate});")
 }
 
-fn postgres(predicate: &str, acting: &str) -> PgConnection {
+fn postgres(predicate: &str, acting: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, &format!("{PG_OWNER}{SCHEMA}{}", policy(predicate)))
-        .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
-    seed!(&mut connection, docs);
+    postgres_harness::apply(
+        connection.connection(),
+        &format!("{PG_OWNER}{SCHEMA}{}", policy(predicate)),
+    )
+    .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
+    seed!(connection.connection(), docs);
     // A role switch has no typed DSL form.
     diesel::sql_query(format!("SET ROLE {acting}"))
-        .execute(&mut connection)
+        .execute(connection.connection())
         .expect("set the acting role");
     connection
 }
@@ -415,7 +418,7 @@ fn sqlite(predicate: &str, acting: &str) -> SqliteConnection {
 /// Reads `docs` as `acting` on both engines, checking PostgreSQL against
 /// `expected` so the fixture cannot drift into agreeing on nothing.
 fn assert_role_parity(predicate: &str, acting: &str, expected: &[&str]) {
-    let source_rows = visible_docs(&mut postgres(predicate, acting));
+    let source_rows = visible_docs(postgres(predicate, acting).connection());
     assert_eq!(source_rows, expected, "PostgreSQL, {acting} reading under {predicate}");
     assert_eq!(
         visible_docs(&mut sqlite(predicate, acting)),
@@ -439,11 +442,11 @@ fn assert_setting_parity(
     for (value, expected) in values.iter().zip(expected) {
         if let Some(value) = value {
             diesel::select(set_config(setting, value, false))
-                .execute(&mut source)
+                .execute(source.connection())
                 .expect("set the setting");
         }
         SETTING.with(|current| *current.borrow_mut() = value.map(str::to_owned));
-        let source_rows = visible_docs(&mut source);
+        let source_rows = visible_docs(source.connection());
         assert_eq!(
             &source_rows, expected,
             "PostgreSQL, {acting} with {setting} = {value:?} under {predicate}"

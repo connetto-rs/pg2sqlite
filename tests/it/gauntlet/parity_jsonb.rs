@@ -8,7 +8,6 @@
 //! each prints as written.
 
 use diesel::{
-    pg::PgConnection,
     prelude::*,
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
@@ -42,15 +41,15 @@ fn options() -> Pg2SqliteOptions {
 /// What PostgreSQL does with `steps` over `schema`, and the rows `queries`
 /// read after them.
 fn postgres(schema: &str, steps: &[Step], queries: &[&str]) -> (Vec<Outcome>, Vec<Vec<String>>) {
-    let mut connection: PgConnection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, schema).expect("apply the schema");
+    let mut connection = postgres_harness::fresh_database();
+    postgres_harness::apply(connection.connection(), schema).expect("apply the schema");
     let outcomes = steps
         .iter()
         .map(|step| {
             let statement = match step {
                 Step::Sql(statement) => (*statement).to_owned(),
             };
-            match postgres_harness::apply(&mut connection, &statement) {
+            match postgres_harness::apply(connection.connection(), &statement) {
                 Ok(()) => Outcome::Accepted,
                 Err(_) => Outcome::Refused,
             }
@@ -60,7 +59,7 @@ fn postgres(schema: &str, steps: &[Step], queries: &[&str]) -> (Vec<Outcome>, Ve
         .iter()
         .map(|query| {
             // The query under test is runtime text no typed DSL carries.
-            read(diesel::sql_query(*query).load::<Row>(&mut connection), query)
+            read(diesel::sql_query(*query).load::<Row>(connection.connection()), query)
         })
         .collect();
     (outcomes, rows)

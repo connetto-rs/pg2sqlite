@@ -63,13 +63,10 @@ sqlippy = { git = "https://github.com/connetto-rs/SQLippy", branch = "main" }
 zerocopy = "0.8.48"
 rand = "0.10.1"
 tempfile = "3.27"
-testcontainers-modules = { version = "0.15", features = ["postgres"] }
-testcontainers = { version = "0.27", features = ["blocking"] }
-parking_lot = "0.13.0"
-# Leases the PostgreSQL 18 clusters the `postgres` tests run batches on.
+# Leases the PostgreSQL 18 clusters the tests run batches on.
 pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["test-support"] }
-# The tests register the replica's functions through `diesel` and replay sql-traits' parity fixtures.
-pg2sqlite = { path = ".", features = ["diesel", "parity"] }
+# The tests register the replica's functions through `diesel`, replay sql-traits' parity fixtures and translate over the server's catalog.
+pg2sqlite = { path = ".", features = ["diesel", "parity", "postgres"] }
 
 # Optional integration gated by the `sqlitegis` feature. Declared in
 # `[dependencies]` (not `[dev-dependencies]`) because Cargo only honors

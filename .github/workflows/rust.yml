@@ -68,7 +68,22 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
+      # The tests lease native PostgreSQL 18 clusters from `pg_diesel`'s pool.
+      - name: Install PostgreSQL 18 for the native cluster pool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf > /dev/null
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-18=18.7-1.pgdg26.04+5 \
+            postgresql-18-postgis-3=3.7.0+dfsg-3.pgdg26.04+1 \
+            postgresql-18-postgis-3-scripts=3.7.0+dfsg-3.pgdg26.04+1 \
+            postgresql-18-pgvector=1.0.0-1.pgdg26.04+1
+
       - name: Run tests under coverage
+        env:
+          PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
         run: cargo llvm-cov --release --all-features --workspace --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
@@ -81,6 +96,8 @@ jobs:
       # The doctests link the libraries the coverage run built, under its
       # environment and target directory. Instrumenting the doctests themselves needs nightly.
       - name: Run doc tests
+        env:
+          PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
         run: |
           source <(cargo llvm-cov show-env --sh)
           CARGO_TARGET_DIR=target/llvm-cov-target cargo test --doc --release --all-features --workspace

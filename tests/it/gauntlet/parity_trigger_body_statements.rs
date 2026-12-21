@@ -4,7 +4,7 @@
 //! Each fixture runs the same writes on both engines and compares what the
 //! trigger left in storage, which is where `FOUND` and the locked read show.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::Outcome;
@@ -26,9 +26,9 @@ fn apply_to_sqlite(fixture: &str) -> SqliteConnection {
 }
 
 /// Applies `fixture` to a fresh PostgreSQL database.
-fn apply_to_postgres(fixture: &str) -> PgConnection {
+fn apply_to_postgres(fixture: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, fixture).expect("apply fixture to PostgreSQL");
+    postgres_harness::apply(connection.connection(), fixture).expect("apply fixture to PostgreSQL");
     connection
 }
 
@@ -68,7 +68,7 @@ enum FoundStep {
 }
 
 macro_rules! found_runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -80,21 +80,21 @@ macro_rules! found_runner {
                         Outcome::of(
                             &diesel::insert_into(parents::table)
                                 .values(parents::id.eq(*id))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     FoundStep::InsertChild { id, parent } => {
                         Outcome::of(
                             &diesel::insert_into(children::table)
                                 .values((children::id.eq(*id), children::parent.eq(*parent)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     FoundStep::ReadAudit => {
                         let rows: Vec<(i32, String)> = audit::table
                             .select((audit::child, audit::outcome))
                             .order(audit::child.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read audit");
                         Outcome::Rows(
                             rows.into_iter()
@@ -106,7 +106,7 @@ macro_rules! found_runner {
                         let rows: Vec<i32> = children::table
                             .select(children::id)
                             .order(children::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read children");
                         Outcome::Rows(rows.into_iter().map(|id| id.to_string()).collect())
                     }
@@ -114,7 +114,7 @@ macro_rules! found_runner {
                         let rows: Vec<i32> = parents::table
                             .select(parents::id)
                             .order(parents::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read parents");
                         Outcome::Rows(rows.into_iter().map(|id| id.to_string()).collect())
                     }
@@ -124,7 +124,7 @@ macro_rules! found_runner {
     };
 }
 
-found_runner!(FoundPostgresRunner, PgConnection);
+found_runner!(FoundPostgresRunner, postgres_harness::ServerDatabase, connection);
 found_runner!(FoundSqliteRunner, SqliteConnection);
 
 fn found_scenario() -> Vec<FoundStep> {
@@ -264,7 +264,7 @@ enum LockStep {
 }
 
 macro_rules! lock_runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -276,7 +276,7 @@ macro_rules! lock_runner {
                         Outcome::of(
                             &diesel::insert_into(organizations::table)
                                 .values((organizations::id.eq(*id), organizations::name.eq(*name)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     LockStep::InsertMember { id, organization } => {
@@ -286,14 +286,14 @@ macro_rules! lock_runner {
                                     members::id.eq(*id),
                                     members::organization.eq(*organization),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     LockStep::ReadMembers => {
                         let rows: Vec<(i32, Option<String>)> = members::table
                             .select((members::id, members::organization_name))
                             .order(members::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read members");
                         Outcome::Rows(
                             rows.into_iter()
@@ -307,7 +307,7 @@ macro_rules! lock_runner {
     };
 }
 
-lock_runner!(LockPostgresRunner, PgConnection);
+lock_runner!(LockPostgresRunner, postgres_harness::ServerDatabase, connection);
 lock_runner!(LockSqliteRunner, SqliteConnection);
 
 /// Every row-locking clause reads the same rows on both engines, `SKIP

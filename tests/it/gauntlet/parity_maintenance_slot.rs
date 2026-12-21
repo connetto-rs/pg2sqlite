@@ -101,7 +101,7 @@ run_step!(run_sqlite, SqliteConnection);
 
 fn assert_agree(source: &str, steps: &[Step]) {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, source)
+    postgres_harness::apply(postgres.connection(), source)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
     let mut sqlite = establish_connection();
     let translated = Pg2Sqlite::default()
@@ -117,7 +117,7 @@ fn assert_agree(source: &str, steps: &[Step]) {
             .unwrap_or_else(|error| panic!("DDL failed: {error}\n{statement}"));
     }
     for step in steps {
-        let expected = run_postgres(&mut postgres, step);
+        let expected = run_postgres(postgres.connection(), step);
         let actual = run_sqlite(&mut sqlite, step);
         assert_eq!(actual, expected, "the engines disagree on {step:?}");
     }

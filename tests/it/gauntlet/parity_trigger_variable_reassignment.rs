@@ -4,7 +4,7 @@
 //! Each fixture fires its trigger with the same writes on both engines and
 //! compares what it left in `log`.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::Outcome;
@@ -59,7 +59,7 @@ enum Step {
 }
 
 macro_rules! runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -71,21 +71,21 @@ macro_rules! runner {
                         Outcome::of(
                             &diesel::insert_into(items::table)
                                 .values((items::id.eq(*id), items::val.eq(*val)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::Update { id, val } => {
                         Outcome::of(
                             &diesel::update(items::table.filter(items::id.eq(*id)))
                                 .set(items::val.eq(*val))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::ReadLog => {
                         let rows: Vec<(i32, String)> = log::table
                             .select((log::id, log::branch))
                             .order(log::seq.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read log");
                         Outcome::Rows(
                             rows.into_iter().map(|(id, branch)| format!("{id}:{branch}")).collect(),
@@ -97,7 +97,7 @@ macro_rules! runner {
     };
 }
 
-runner!(PostgresRunner, PgConnection);
+runner!(PostgresRunner, postgres_harness::ServerDatabase, connection);
 runner!(SqliteRunner, SqliteConnection);
 
 /// Fires `triggers` with one row that grows and one that shrinks, and asserts
@@ -107,7 +107,7 @@ fn assert_parity(triggers: &str) {
     let mut postgres = PostgresRunner {
         connection: {
             let mut connection = postgres_harness::fresh_database();
-            postgres_harness::apply(&mut connection, &fixture)
+            postgres_harness::apply(connection.connection(), &fixture)
                 .expect("apply fixture to PostgreSQL");
             connection
         },

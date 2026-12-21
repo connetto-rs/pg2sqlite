@@ -189,9 +189,9 @@ fn options() -> Pg2SqliteOptions {
 }
 
 /// Opens a fresh PostgreSQL database and applies the schema and seed data.
-fn pg_setup() -> PgConnection {
+fn pg_setup() -> postgres_harness::ServerDatabase {
     let mut conn = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut conn, &format!("{SCHEMA_PG}{SEED_PG}"))
+    postgres_harness::apply(conn.connection(), &format!("{SCHEMA_PG}{SEED_PG}"))
         .expect("apply datetime schema and seed");
     conn
 }
@@ -308,7 +308,7 @@ fn datetime_expressions_agree() {
 
     // Compare <expr> over <ids>. Records a known divergence or fails.
     let mut cmp = |label: &'static str, expr: &str, ids: &[i32]| {
-        let pg_v = pg_eval(&mut pg, expr, ids);
+        let pg_v = pg_eval(pg.connection(), expr, ids);
         let sq_v = sqlite_eval(&mut sqlite, expr, ids);
         if pg_v != sq_v {
             let detail = format!("{label}: pg={pg_v:?} sqlite={sq_v:?}");
@@ -464,7 +464,7 @@ fn to_char_iso_codes_agree() {
     let expr = "to_char(d, 'IYYY-IW-ID')";
     assert_eq!(
         sqlite_eval(&mut sqlite, expr, ALL),
-        pg_eval(&mut pg, expr, ALL),
+        pg_eval(pg.connection(), expr, ALL),
         "ISO to_char codes must agree after translation"
     );
 }

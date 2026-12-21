@@ -7,7 +7,7 @@
 //! same parent on both engines and compares whether the write is accepted,
 //! which child the refusal names and what the tables hold after.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use postgres_harness::{Outcome, apply, fresh_database};
 
@@ -82,7 +82,7 @@ const CHILDREN: [(i32, i32, i32); 6] =
     [(11, 1, 1), (12, 1, 2), (21, 2, 20), (22, 2, 3), (31, 3, 30), (32, 3, 40)];
 
 macro_rules! runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty, $borrow:expr) => {
         struct $name {
             connection: $connection,
         }
@@ -93,7 +93,7 @@ macro_rules! runner {
                 for parent in 1..=4 {
                     diesel::insert_into(parents::table)
                         .values(parents::id.eq(parent))
-                        .execute(&mut self.connection)
+                        .execute(($borrow)(&mut self.connection))
                         .expect("seed a parent");
                 }
                 for (id, parent, weight) in CHILDREN {
@@ -103,7 +103,7 @@ macro_rules! runner {
                             children::parent_id.eq(parent),
                             children::weight.eq(weight),
                         ))
-                        .execute(&mut self.connection)
+                        .execute(($borrow)(&mut self.connection))
                         .expect("seed a child");
                 }
             }
@@ -112,7 +112,7 @@ macro_rules! runner {
                 use self::schema::parents;
                 diesel::update(parents::table.filter(parents::id.eq(parent)))
                     .set(parents::closed.eq(true))
-                    .execute(&mut self.connection)
+                    .execute(($borrow)(&mut self.connection))
             }
 
             fn closed(&mut self) -> Vec<i32> {
@@ -121,15 +121,15 @@ macro_rules! runner {
                     .filter(parents::closed)
                     .select(parents::id)
                     .order(parents::id)
-                    .load(&mut self.connection)
+                    .load(($borrow)(&mut self.connection))
                     .expect("read the parents")
             }
         }
     };
 }
 
-runner!(Postgres, PgConnection);
-runner!(Sqlite, SqliteConnection);
+runner!(Postgres, postgres_harness::ServerDatabase, postgres_harness::ServerDatabase::connection);
+runner!(Sqlite, SqliteConnection, std::convert::identity);
 
 fn replica(source: &str) -> SqliteConnection {
     let statements = Pg2Sqlite::default()
@@ -161,7 +161,7 @@ fn named_children(error: &diesel::result::Error) -> Vec<i32> {
 fn checks_every_row_as_postgres_does(body: &str) {
     let source = trigger(body);
     let mut postgres = Postgres { connection: fresh_database() };
-    apply(&mut postgres.connection, &source).expect("apply the schema on PostgreSQL");
+    apply(postgres.connection.connection(), &source).expect("apply the schema on PostgreSQL");
     let mut sqlite = Sqlite { connection: replica(&source) };
     postgres.seed();
     sqlite.seed();

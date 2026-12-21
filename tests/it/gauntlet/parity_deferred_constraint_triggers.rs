@@ -66,9 +66,9 @@ fn replica() -> Replica {
     Replica { connection, before_commit }
 }
 
-fn postgres() -> PgConnection {
+fn postgres() -> postgres_harness::ServerDatabase {
     let mut connection = fresh_database();
-    apply(&mut connection, SOURCE).expect("apply the schema on PostgreSQL");
+    apply(connection.connection(), SOURCE).expect("apply the schema on PostgreSQL");
     connection
 }
 
@@ -106,12 +106,12 @@ fn run<C: SimpleConnection>(
 /// resources left after the last, and that PostgreSQL leaves `expected`.
 fn assert_parity(transactions: &[&str], expected: &[Outcome]) {
     let mut postgres = postgres();
-    let mut on_postgres = run(&mut postgres, &[], transactions);
+    let mut on_postgres = run(postgres.connection(), &[], transactions);
     on_postgres.push(Outcome::Rows(
         resources::table
             .select(resources::id)
             .order(resources::id)
-            .load(&mut postgres)
+            .load(postgres.connection())
             .expect("read the resources on PostgreSQL"),
     ));
     assert_eq!(on_postgres, expected, "PostgreSQL disagrees with the expectation");

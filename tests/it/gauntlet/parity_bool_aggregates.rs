@@ -119,10 +119,10 @@ macro_rules! seed {
 }
 
 /// Both engines with [`SCHEMA`] applied and seeded.
-fn engines() -> (PgConnection, SqliteConnection) {
+fn engines() -> (postgres_harness::ServerDatabase, SqliteConnection) {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, SCHEMA).expect("PostgreSQL takes the schema");
-    seed!(&mut postgres);
+    postgres_harness::apply(postgres.connection(), SCHEMA).expect("PostgreSQL takes the schema");
+    seed!(postgres.connection());
 
     let translated = Pg2Sqlite::default()
         .sql(SCHEMA)
@@ -209,7 +209,7 @@ fn postgres_flags(postgres: &mut PgConnection, sql: &str) -> Vec<(i32, Option<bo
 fn boolean_aggregates_answer_as_postgresql_does() {
     let (mut postgres, mut sqlite) = engines();
     for probe in CALL_PROBES.iter().chain(CONTEXT_PROBES) {
-        let source = postgres_flags(&mut postgres, probe);
+        let source = postgres_flags(postgres.connection(), probe);
         let translated = translated_probe(probe);
         translated.register_functions(&mut sqlite).expect("register probe helper functions");
         let translated = translated.iter().last().expect("a translated probe").to_string();
@@ -237,8 +237,8 @@ fn boolean_aggregates_answer_as_postgresql_does() {
 #[test]
 fn boolean_aggregate_lowering_reverses_to_the_aggregate() {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, SCHEMA).expect("PostgreSQL takes the schema");
-    seed!(&mut postgres);
+    postgres_harness::apply(postgres.connection(), SCHEMA).expect("PostgreSQL takes the schema");
+    seed!(postgres.connection());
     let schema = Pg2Sqlite::default().sql(SCHEMA).unwrap().build_schema().unwrap();
     for probe in CALL_PROBES {
         let translated = translated_probe(probe);
@@ -250,8 +250,8 @@ fn boolean_aggregate_lowering_reverses_to_the_aggregate() {
             .expect("a reversed probe")
             .to_string();
         assert_eq!(
-            postgres_flags(&mut postgres, &reversed),
-            postgres_flags(&mut postgres, probe),
+            postgres_flags(postgres.connection(), &reversed),
+            postgres_flags(postgres.connection(), probe),
             "{probe}\ntranslated: {translated}\nreversed: {reversed}"
         );
     }

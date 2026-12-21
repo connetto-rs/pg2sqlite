@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 // `register_impl` takes an unwind-safe closure, which a poisoning mutex is.
 use std::sync::Mutex;
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
@@ -212,15 +212,15 @@ fn policy(predicate: &str) -> String {
     format!("CREATE POLICY organizations_read ON organizations FOR SELECT USING ({predicate});")
 }
 
-fn postgres(predicate: &str) -> PgConnection {
+fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     for script in [PG_OWNER, SCHEMA, PG_READER_GRANTS, &policy(predicate)] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
     }
-    seed!(&mut connection, source, organizations);
+    seed!(connection.connection(), source, organizations);
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
@@ -260,7 +260,11 @@ fn every_request_comparison_holds_on_the_row_postgresql_keeps() {
         let mut source = postgres(predicate);
         let current = Arc::new(Mutex::new(None));
         let mut replica = sqlite(predicate, &current);
-        assert_eq!(visible(&mut replica), visible(&mut source), "{case} before any request");
+        assert_eq!(
+            visible(&mut replica),
+            visible(source.connection()),
+            "{case} before any request"
+        );
         let mut kept_any = false;
         for request in REQUESTS {
             let (namespace, installation) = request;
@@ -269,11 +273,11 @@ fn every_request_comparison_holds_on_the_row_postgresql_keeps() {
                 ("app.installation_id", installation),
             ] {
                 diesel::select(set_config(name, value, false))
-                    .execute(&mut source)
+                    .execute(source.connection())
                     .unwrap_or_else(|error| panic!("set {name}: {error}"));
             }
             *current.lock().expect("the request lock") = Some(request);
-            let expected = visible(&mut source);
+            let expected = visible(source.connection());
             kept_any |= !expected.is_empty();
             assert_eq!(visible(&mut replica), expected, "{case} under {request:?}");
         }

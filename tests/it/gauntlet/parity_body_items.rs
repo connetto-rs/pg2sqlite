@@ -7,7 +7,7 @@
 //! reader, reading items out of order or merging an item with a call keeps
 //! rows PostgreSQL does not.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 
 use super::harness::{Caller, assert_caller_parity, caller_replica};
 use crate::helpers::postgres as postgres_harness;
@@ -202,15 +202,15 @@ fn policy(predicate: &str) -> String {
     format!("CREATE POLICY resources_read ON resources FOR SELECT USING ({predicate});")
 }
 
-fn postgres(predicate: &str) -> PgConnection {
+fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     for script in [PG_OWNER, SCHEMA, PG_READER_GRANTS, &policy(predicate)] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
     }
-    seed!(&mut connection, source, resources);
+    seed!(connection.connection(), source, resources);
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 

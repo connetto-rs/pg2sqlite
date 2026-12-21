@@ -124,10 +124,10 @@ where
 fn a_recursive_walk_stepping_through_a_lateral_union_reads_the_same_rows_on_both_engines() {
     let mut postgres = postgres_harness::fresh_database();
     let mut sqlite = establish_connection();
-    seed!(&mut postgres);
+    seed!(postgres.connection());
     seed!(&mut sqlite);
 
-    let expected = pairs(WALK, &mut postgres);
+    let expected = pairs(WALK, postgres.connection());
     let reached_from = |node: &str| {
         expected
             .iter()
@@ -148,7 +148,7 @@ fn a_recursive_walk_stepping_through_a_lateral_union_reads_the_same_rows_on_both
 fn a_lateral_union_in_set_operations_conditions_and_joins_reads_the_same_rows_on_both_engines() {
     let mut postgres = postgres_harness::fresh_database();
     let mut sqlite = establish_connection();
-    seed!(&mut postgres);
+    seed!(postgres.connection());
     seed!(&mut sqlite);
 
     let arms = "SELECT e.parent_id AS parent FROM edges e WHERE e.id = n.id
@@ -169,7 +169,7 @@ fn a_lateral_union_in_set_operations_conditions_and_joins_reads_the_same_rows_on
              LEFT JOIN owned w ON w.project_id = n.id CROSS JOIN LATERAL ({arms}) step"
         ),
     ] {
-        let expected = pairs(&query, &mut postgres);
+        let expected = pairs(&query, postgres.connection());
         assert!(!expected.is_empty(), "{query} reads no row, which measures nothing");
         assert_eq!(pairs(&translated(&query), &mut sqlite), expected, "{query}");
     }

@@ -50,9 +50,9 @@ fn replica(select: &str) -> Vec<Option<String>> {
     )
 }
 
-fn utc_postgresql() -> PgConnection {
+fn utc_postgresql() -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database_in_zone("UTC");
-    postgres_harness::apply(&mut connection, SCHEMA).expect("PostgreSQL takes the schema");
+    postgres_harness::apply(connection.connection(), SCHEMA).expect("PostgreSQL takes the schema");
     connection
 }
 
@@ -79,7 +79,7 @@ fn assert_parity(expressions: &[&str]) {
     let mismatches: Vec<String> = expressions
         .iter()
         .filter_map(|expression| {
-            let expected = postgresql(&mut connection, expression);
+            let expected = postgresql(connection.connection(), expression);
             let got = replica(expression);
             let agree = expected.len() == got.len()
                 && expected
@@ -255,7 +255,10 @@ fn a_float_infinity_reverses_to_one_postgresql_reads() {
         let reversed = crate::helpers::reverse_translate_sql(&format!("SELECT {sqlite}"))
             .expect("the REAL infinity reverses");
         let expression = reversed.strip_prefix("SELECT ").expect("a select");
-        assert_eq!(postgresql(&mut connection, expression), vec![Some(printed.to_string()); 4]);
+        assert_eq!(
+            postgresql(connection.connection(), expression),
+            vec![Some(printed.to_string()); 4]
+        );
     }
 }
 

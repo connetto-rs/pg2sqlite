@@ -186,7 +186,6 @@ mod test_odbc_function_syntax;
 mod test_off_replica_writes;
 mod test_on_conflict_constraint;
 mod test_on_conflict_do_nothing;
-#[cfg(feature = "postgres")]
 mod test_on_server;
 mod test_operator_translation_gaps;
 mod test_options_builder;

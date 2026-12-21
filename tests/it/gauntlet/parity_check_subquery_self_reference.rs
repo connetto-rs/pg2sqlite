@@ -3,9 +3,7 @@
 //! `FROM` item exposing that name, and to the new row only when no subquery
 //! between the reference and the check exposes it.
 
-use diesel::{
-    connection::SimpleConnection, pg::PgConnection, prelude::*, sqlite::SqliteConnection,
-};
+use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2Sqlite;
 
 use super::harness::{apply_with_seed, link_set_options};
@@ -59,7 +57,7 @@ extern "SQL" {
 }
 
 /// A seeded session of the `app` role.
-fn postgres() -> PgConnection {
+fn postgres() -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     for (what, sql) in [
         ("schema", SCHEMA),
@@ -69,11 +67,11 @@ fn postgres() -> PgConnection {
             "GRANT SELECT ON members, tags TO app; GRANT SELECT, INSERT ON shares, grants, pins TO app;",
         ),
     ] {
-        postgres_harness::apply(&mut connection, sql)
+        postgres_harness::apply(connection.connection(), sql)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the {what}: {error}"));
     }
     diesel::select(set_config("role", "app", false))
-        .execute(&mut connection)
+        .execute(connection.connection())
         .unwrap_or_else(|error| panic!("set role: {error}"));
     connection
 }
@@ -111,7 +109,7 @@ macro_rules! assert_parity {
         let mut source = postgres();
         let mut replica = sqlite();
         for (id, value, admitted) in $cases {
-            let expected = insert!(&mut source, $table, $column, id, value);
+            let expected = insert!(source.connection(), $table, $column, id, value);
             assert_eq!(expected.is_ok(), admitted, "PostgreSQL on {} {id}: {expected:?}", $table);
             let answered = insert!(&mut replica, $table, $column, id, value);
             assert_eq!(answered.is_ok(), admitted, "SQLite on {} {id}: {answered:?}", $table);
