@@ -229,7 +229,7 @@ mod stored_expressions {
         for (operator, answer) in [("*", 10), ("/", 2), ("%", 1), ("+", 7), ("-", 3)] {
             predicates.push(format!("prefix || first {operator} second = '1{answer}'"));
             predicates.push(format!("first {operator} second || suffix = '{answer}5'"));
-            // Prefix ~ with + or - is tracked in upstream/sqlparser-prefix-tilde-precedence.md.
+            // datafusion-sqlparser-rs#3156 binds + and - inside prefix ~
             if !matches!(operator, "+" | "-") {
                 predicates.push(format!("~first {operator} second = {}", !answer));
             }
