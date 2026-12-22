@@ -84,6 +84,109 @@ fn an_unenforced_clock_check_emits_no_triggers_beside_an_enforced_one() {
 }
 
 #[test]
+fn a_repeated_if_not_exists_table_with_a_clock_check_is_a_no_op() {
+    let once = TOLERANT.replacen("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1);
+    let twice = format!("{once}\n{once}");
+    let mut postgres = helpers::postgres::fresh_database();
+    helpers::postgres::apply(&mut postgres, &twice).expect("PostgreSQL skips the second table");
+    assert_eq!(
+        helpers::translate_default_joined(&twice).expect("the repeated table translates"),
+        helpers::translate_default_joined(&once).expect("the table translates"),
+    );
+    let mut connection = helpers::apply_default(&twice).expect("the replica applies");
+    let ahead = stamp(&mut connection, "+1 hour");
+    insert(&mut connection, 1, None).expect("the table accepts a row");
+    refusal(insert(&mut connection, 2, Some(&ahead)));
+}
+
+/// Asserts that PostgreSQL skips `CREATE TABLE IF NOT EXISTS stamped` after
+/// `existing` takes the name and that the translation emits nothing for it.
+fn assert_if_not_exists_table_skipped_beside(existing: &str) {
+    assert_if_not_exists_named_table_skipped_beside(existing, "stamped");
+}
+
+/// Asserts that PostgreSQL skips `CREATE TABLE IF NOT EXISTS` naming the
+/// table `table` after `existing` takes the name and that the translation
+/// emits nothing for it.
+fn assert_if_not_exists_named_table_skipped_beside(existing: &str, table: &str) {
+    let once = TOLERANT.replacen(
+        "CREATE TABLE stamped",
+        &format!("CREATE TABLE IF NOT EXISTS {table}"),
+        1,
+    );
+    let skipped = format!("{existing}\n{once}");
+    let mut postgres = helpers::postgres::fresh_database();
+    helpers::postgres::apply(&mut postgres, &skipped).expect("PostgreSQL skips the table");
+    assert_eq!(
+        helpers::translate_default_joined(&skipped).expect("the skipped table translates"),
+        helpers::translate_default_joined(existing).expect("the existing relation translates"),
+    );
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_a_view_is_a_no_op() {
+    assert_if_not_exists_table_skipped_beside("CREATE VIEW stamped AS SELECT 1 AS id;");
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_a_sequence_is_a_no_op() {
+    assert_if_not_exists_table_skipped_beside("CREATE SEQUENCE stamped;");
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_a_foreign_table_is_a_no_op() {
+    assert_if_not_exists_table_skipped_beside(
+        "CREATE EXTENSION IF NOT EXISTS postgres_fdw; CREATE SERVER remote FOREIGN DATA WRAPPER \
+         postgres_fdw; CREATE FOREIGN TABLE stamped (id INT) SERVER remote;",
+    );
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_a_composite_type_is_a_no_op() {
+    assert_if_not_exists_table_skipped_beside("CREATE TYPE stamped AS (id INT);");
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_an_index_is_a_no_op() {
+    assert_if_not_exists_table_skipped_beside(
+        "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT); CREATE INDEX stamped ON notes (body);",
+    );
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_an_index_in_its_schema_is_a_no_op() {
+    assert_if_not_exists_named_table_skipped_beside(
+        "CREATE SCHEMA app; CREATE TABLE app.notes (id INT PRIMARY KEY, body TEXT); CREATE INDEX \
+         stamped ON app.notes (body);",
+        "app.stamped",
+    );
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_a_primary_key_index_is_a_no_op() {
+    assert_if_not_exists_named_table_skipped_beside(
+        "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);",
+        "notes_pkey",
+    );
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_an_unnamed_unique_index_is_a_no_op() {
+    assert_if_not_exists_named_table_skipped_beside(
+        "CREATE TABLE notes (id INT, body TEXT UNIQUE);",
+        "notes_body_key",
+    );
+}
+
+#[test]
+fn an_if_not_exists_table_named_as_a_named_unique_index_is_a_no_op() {
+    assert_if_not_exists_named_table_skipped_beside(
+        "CREATE TABLE notes (id INT, body TEXT, CONSTRAINT stamped UNIQUE (body));",
+        "stamped",
+    );
+}
+
+#[test]
 fn a_caller_built_catalog_without_a_check_name_is_refused() {
     use std::sync::Arc;
 

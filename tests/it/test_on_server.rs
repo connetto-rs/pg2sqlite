@@ -1941,3 +1941,107 @@ mod column_unique_nulls {
         assert_writes_like_postgres("UNIQUE NULLS DISTINCT");
     }
 }
+
+mod if_not_exists_under_search_path {
+    use super::{
+        Error, Pg2SqliteOptions, Script, SimpleConnection, local, on_server_in_schemas,
+        with_database,
+    };
+
+    /// The relations PostgreSQL holds in `app`.
+    fn app_relations(connection: &mut diesel::PgConnection) -> Vec<String> {
+        #[derive(diesel::QueryableByName)]
+        struct Relation {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            name: String,
+        }
+        diesel::RunQueryDsl::load::<Relation>(
+            diesel::sql_query(
+                "SELECT relname::text AS name FROM pg_class WHERE relnamespace = \
+                 'app'::regnamespace ORDER BY 1",
+            ),
+            connection,
+        )
+        .expect("the relations read")
+        .into_iter()
+        .map(|relation| relation.name)
+        .collect()
+    }
+
+    /// Asserts that `translated` skips the table exactly when PostgreSQL does,
+    /// a created table being either emitted or refused for taking a name
+    /// SQLite already holds.
+    fn assert_skipped(
+        catalog: &str,
+        translated: Result<Script<String>, Error>,
+        without_table: &Script<String>,
+        created: bool,
+    ) {
+        match translated {
+            Ok(script) => assert_eq!(&script != without_table, created, "{catalog}: {script:?}"),
+            Err(Error::EmittedNameCollision { .. }) if created => {}
+            Err(error) => panic!("{catalog} refuses the batch: {error:?}"),
+        }
+    }
+
+    /// Asserts that both catalogs skip `CREATE TABLE IF NOT EXISTS t` under
+    /// `SET search_path = app` after `existing` exactly when PostgreSQL does.
+    fn assert_matches_postgres(existing: &str) {
+        let prefix = format!("CREATE SCHEMA app; {existing} SET search_path = app;");
+        let batch = format!("{prefix} CREATE TABLE IF NOT EXISTS t (id INT);");
+        let created = with_database(|connection| {
+            connection.batch_execute(&prefix).expect("PostgreSQL runs the prefix");
+            let before = app_relations(connection);
+            connection
+                .batch_execute("CREATE TABLE IF NOT EXISTS t (id INT);")
+                .expect("PostgreSQL runs the table");
+            before != app_relations(connection)
+        });
+        let options = Pg2SqliteOptions::default();
+        let parsed = |sql: &str| local(sql).translate_to_sql(&options);
+        let server = |sql: &str| {
+            on_server_in_schemas(sql, &["public", "app"], |server| {
+                server.translate_to_sql(&options)
+            })
+        };
+        assert_skipped(
+            "the parsed catalog",
+            parsed(&batch),
+            &parsed(&prefix).expect("the parsed catalog translates the prefix"),
+            created,
+        );
+        assert_skipped(
+            "the server catalog",
+            server(&batch),
+            &server(&prefix).expect("the server catalog translates the prefix"),
+            created,
+        );
+    }
+
+    #[test]
+    fn a_table_in_the_path_schema_skips_it() {
+        assert_matches_postgres("CREATE TABLE app.t (id INT);");
+    }
+
+    #[test]
+    fn a_table_outside_the_path_schema_lets_it_be_created() {
+        assert_matches_postgres("CREATE TABLE t (id INT);");
+    }
+
+    #[test]
+    fn an_index_in_the_path_schema_skips_it() {
+        assert_matches_postgres(
+            "CREATE TABLE app.notes (id INT, body TEXT); CREATE INDEX t ON app.notes (body);",
+        );
+    }
+
+    #[test]
+    fn a_key_index_in_the_path_schema_skips_it() {
+        assert_matches_postgres("CREATE TABLE app.notes (id INT CONSTRAINT t PRIMARY KEY);");
+    }
+
+    #[test]
+    fn a_composite_type_in_the_path_schema_skips_it() {
+        assert_matches_postgres("CREATE TYPE app.t AS (id INT);");
+    }
+}
