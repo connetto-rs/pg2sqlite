@@ -2849,12 +2849,18 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 ))
             }
             FunctionTranslation::CaseFold(case) => {
-                let exprs = extract_exactly(&func.args, 1, &func.name.to_string())?;
+                let expressions = extract_exactly(&func.args, 1, &func.name.to_string())?;
                 reject_over_on_scalar(&func)?;
-                let function = case_fold::fold_function(case, &func, &exprs, schema, options)?;
+                let operand = crate::impls::scope_context::bare_literals(
+                    expressions[0].clone(),
+                    Some(&sqlparser::ast::DataType::Text),
+                    schema,
+                    options,
+                )?;
+                let function = case_fold::fold_function(case, &func, &[&operand], schema, options)?;
                 Ok(simple_function_expr(
                     function,
-                    vec![exprs[0].translate_with_warnings(schema, options, emit)?],
+                    vec![operand.translate_with_warnings(schema, options, emit)?],
                     None,
                 ))
             }

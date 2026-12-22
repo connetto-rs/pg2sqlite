@@ -321,6 +321,7 @@ pub(crate) fn locked_factor<DB: sql_traits::traits::DatabaseLike>(
     }
     let body = options.derived_table_body(factor);
     let body = body.with_cte_clause(None);
+    let body = body.with_catalog_expression();
     let reference = alias.map_or_else(
         || last_ident(name).cloned().unwrap_or_else(|| Ident::new(view.view_name())),
         |alias| alias.name.clone(),

@@ -143,7 +143,10 @@ pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
     table
         .columns(schema)?
         .map(|column| {
-            let generated = column.generation_expression().cloned();
+            let generated = column
+                .generation_expression()
+                .cloned()
+                .map(crate::impls::scope_context::stored_spelling);
             // A serial's stored default draws its sequence, which the rowid
             // alias answers for.
             let declared = if column.is_serial(schema) {
@@ -522,12 +525,16 @@ fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
     let scope =
         sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
     let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
-    super::sql_helper::decided_condition(
-        term.expression().expression(),
+    let scoped = declared.with_pseudo_row_scope(&scope);
+    let expression = crate::impls::scope_context::bare_literals(
+        term.expression().expression().clone(),
+        Some(&sqlparser::ast::DataType::Boolean),
         schema,
-        &declared.with_pseudo_row_scope(&scope),
-    )
-    .map(|expression| Cow::Owned(sqlparser_expr_eval::minimal_parentheses(expression.into_owned())))
+        &scoped,
+    )?;
+    super::sql_helper::decided_condition(&expression, schema, &scoped).map(|expression| {
+        Cow::Owned(sqlparser_expr_eval::minimal_parentheses(expression.into_owned()))
+    })
 }
 
 /// Combines a gate the way PostgreSQL does:

@@ -215,8 +215,12 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             .collect();
         let referencing = derived.fixing(&filled);
         let condition = if insert.is_some() || update.is_some() || referencing.is_some() {
-            match expression.translate_with_warnings(*written, &options.without_subqueries(), emit)
-            {
+            let subquery_free = options.without_subqueries();
+            match expression.translate_with_warnings(
+                *written,
+                &subquery_free.with_catalog_expression(),
+                emit,
+            ) {
                 Ok(condition) => Some(condition),
                 Err(_) if options.is_remove_unsupported_check_constraints_enabled() => None,
                 Err(error) => return Err(error),
@@ -257,6 +261,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             insert,
             update,
             judged: Judged::Written,
+            is_check: true,
         }))
     }
 
@@ -300,6 +305,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             insert,
             update,
             judged: Judged::Written,
+            is_check: true,
         }
     }
 
@@ -331,6 +337,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             insert,
             update,
             judged: Judged::Written,
+            is_check: false,
         })
     }
 }

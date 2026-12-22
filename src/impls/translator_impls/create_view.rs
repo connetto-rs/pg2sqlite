@@ -174,7 +174,10 @@ fn body<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Body, Error> {
     let written = options.written_schema().unwrap_or(schema);
-    let pinned = super::view_outputs::pin_outputs(source.query, written)?;
+    let pinned = crate::impls::scope_context::stored_spelling(super::view_outputs::pin_outputs(
+        source.query,
+        written,
+    )?);
     let catalog_options = options.with_catalog_expression();
     let mut query = pinned.translate_with_warnings(schema, &catalog_options, emit)?;
     let unfiltered = retarget_reads(&mut query, source, schema, options, checked, emit)?;
@@ -334,7 +337,7 @@ fn retarget_reads<DB: sql_traits::traits::DatabaseLike>(
     let mut backings = BTreeMap::new();
     for name in relation_occurrences(source.query) {
         let Some(identifier) = last_ident(&name) else { continue };
-        let Some(target) = crate::traits::schema::lookup_target(&name) else { continue };
+        let Some(target) = crate::impls::object_name::lookup_target(&name) else { continue };
         let (is_temporary, namespace, quoted) =
             match written.resolve_target_relation(target, IdentifierCase::AsWritten)? {
                 Some(Relation::Table(table)) => {
@@ -586,8 +589,8 @@ fn reads_temporary_relation<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     query: &Query,
 ) -> Result<bool, LookupError> {
-    for name in relation_occurrences(query) {
-        let Some(target) = crate::traits::schema::lookup_target(&name) else { continue };
+    let names = relation_occurrences(query);
+    for target in names.iter().filter_map(crate::impls::object_name::lookup_target) {
         let temporary = match schema.resolve_target_relation(target, IdentifierCase::AsWritten)? {
             Some(Relation::Table(table)) => table.is_temporary(),
             Some(Relation::View(view)) => view.is_temporary(),

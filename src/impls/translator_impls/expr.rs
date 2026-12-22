@@ -4590,19 +4590,16 @@ impl crate::traits::translator::TranslatorWithContext for Expr {
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         if !options.literal_casts_normalized()
             && !matches!(self, Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-            && let Some(has_cast) = cast_in_query_free_expression(self)
         {
             let normalized = options.with_literal_casts_normalized(true);
-            if has_cast {
-                let expression = crate::impls::scope_context::bare_literals(
-                    self.clone(),
-                    None,
-                    schema,
-                    options,
-                )?;
-                if expression != *self {
-                    return expression.translate_with_warnings(schema, &normalized, emit);
-                }
+            let expression = if cast_in_query_free_expression(self) == Some(true) {
+                crate::impls::scope_context::bare_literals(self.clone(), None, schema, options)?
+            } else {
+                self.clone()
+            };
+            let expression = crate::impls::scope_context::stored_spelling(expression);
+            if expression != *self {
+                return expression.translate_with_warnings(schema, &normalized, emit);
             }
             return self.translate_with_warnings(schema, &normalized, emit);
         }
@@ -4763,6 +4760,42 @@ impl TranslateUnfinished for Expr {
                         high: Box::new(high_v),
                     })
                 })?
+            }
+            Expr::BinaryOp {
+                left,
+                op:
+                    operator @ (BinaryOperator::PGLikeMatch
+                    | BinaryOperator::PGNotLikeMatch
+                    | BinaryOperator::PGILikeMatch
+                    | BinaryOperator::PGNotILikeMatch),
+                right,
+            } => {
+                let negated = matches!(
+                    operator,
+                    BinaryOperator::PGNotLikeMatch | BinaryOperator::PGNotILikeMatch
+                );
+                let pattern = if matches!(
+                    operator,
+                    BinaryOperator::PGILikeMatch | BinaryOperator::PGNotILikeMatch
+                ) {
+                    Expr::ILike {
+                        negated,
+                        any: false,
+                        expr: left.clone(),
+                        pattern: right.clone(),
+                        escape_char: None,
+                    }
+                } else {
+                    Expr::Like {
+                        negated,
+                        any: false,
+                        kind: LikeKind::Like,
+                        expr: left.clone(),
+                        pattern: right.clone(),
+                        escape_char: None,
+                    }
+                };
+                pattern.translate_with_warnings(schema, options, emit)?
             }
             Expr::BinaryOp { left, op, right } => {
                 translate_binary_op(left, op, right, schema, options, emit)?

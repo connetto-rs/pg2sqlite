@@ -15,7 +15,6 @@ use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 pub(crate) use chain::Chains;
 use columns::Columns;
-pub(crate) use firing::FiringTrigger;
 pub(crate) use readers::reads_left_to_server;
 use sql_traits::{
     structs::{ActingRole, DefinerReading, UnconfinedRead, Unconfinement},

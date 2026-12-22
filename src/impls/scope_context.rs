@@ -275,6 +275,12 @@ pub(crate) fn bare_literals<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
+/// `node` with each spelling PostgreSQL stores alike written one way and
+/// without the parentheses its SQL does not need, as either catalog holds it.
+pub(crate) fn stored_spelling<N: sql_traits::utils::walk::WalkMut>(node: N) -> N {
+    sqlparser_expr_eval::minimal_parentheses(sqlparser_expr_eval::stored_forms(node))
+}
+
 /// Whether `expr` may hold an infinity once SQLite's date functions read it.
 /// Text holds none in PostgreSQL but reads as one here, and so may a value of
 /// a type the statement does not settle.

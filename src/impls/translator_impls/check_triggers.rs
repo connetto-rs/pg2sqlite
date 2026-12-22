@@ -87,6 +87,9 @@ pub(crate) struct TriggerConstraint {
     pub(crate) insert: Enforced,
     pub(crate) update: Enforced,
     pub(crate) judged: Judged,
+    /// Whether the constraint is a `CHECK`, which PostgreSQL judges by name
+    /// after every `NOT NULL` in column order.
+    pub(crate) is_check: bool,
 }
 
 /// The verbs naming the triggers a constraint enforced on `insert` and on

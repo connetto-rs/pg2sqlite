@@ -108,6 +108,20 @@ pub(crate) fn scalar_subquery_projection(expr: &Expr) -> Option<&Expr> {
     query_projection(query)
 }
 
+/// Writes `expr`, when it is `(SELECT f(...) AS f)` with the output name
+/// PostgreSQL prints for the call, as `(SELECT f(...))`, the same value.
+pub(crate) fn drop_call_output_name(expr: &mut Expr) {
+    if let Expr::Subquery(query) = expr
+        && matches!(query_projection(query), Some(Expr::Function(_)))
+        && let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut()
+        && let [item] = select.projection.as_mut_slice()
+        && let sqlparser::ast::SelectItem::ExprWithAlias { expr: projected, .. } = item
+    {
+        let projected = core::mem::replace(projected, Expr::Value(Value::Null.into()));
+        *item = sqlparser::ast::SelectItem::UnnamedExpr(projected);
+    }
+}
+
 /// The one expression `SELECT <expr>` projects, when the query reads nothing
 /// and answers exactly that.
 #[must_use]

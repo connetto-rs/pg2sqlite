@@ -1717,7 +1717,7 @@ pub fn reverse_translate_function<DB: sql_traits::traits::DatabaseLike>(
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement};
+    use sqlparser::ast::{Expr, SelectItem, Statement};
 
     use crate::{
         impls::test_fixtures::empty_schema,
@@ -1727,18 +1727,16 @@ mod tests {
     fn reverse_expression(sql: &str) -> Expr {
         let translated = Pg2Sqlite::default()
             .reverse_sql(sql, &empty_schema(), &Pg2SqliteOptions::default())
-            .unwrap_or_else(|error| panic!("{sql} {error}"));
-        let Statement::Query(query) = translated.into_iter().next().expect(sql).statement else {
-            panic!("{sql} expected query");
-        };
-        let SetExpr::Select(select) = *query.body else {
-            panic!("{sql} expected select");
-        };
-        let SelectItem::UnnamedExpr(expression) = select.projection.into_iter().next().expect(sql)
-        else {
-            panic!("{sql} expected expression");
-        };
-        expression
+            .expect(sql);
+        projected(&translated.first().expect(sql).statement).cloned().expect(sql)
+    }
+
+    /// The first expression `statement` projects, when it is a `SELECT`.
+    fn projected(statement: &Statement) -> Option<&Expr> {
+        let Statement::Query(query) = statement else { return None };
+        let first = query.body.as_select()?.projection.first()?;
+        let SelectItem::UnnamedExpr(expression) = first else { return None };
+        Some(expression)
     }
 
     #[test]

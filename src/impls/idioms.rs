@@ -568,6 +568,16 @@ pub(crate) fn extract_nullif_wrapped<'e>(
     inner_name: &str,
     sentinel: &str,
 ) -> Option<&'e Function> {
+    let (inner, compared) = nullif_wrapped_call(func, inner_name)?;
+    (crate::impls::function_helpers::single_quoted_literal(compared) == Some(sentinel))
+        .then_some(inner)
+}
+
+/// The call and comparison operand of `NULLIF(<inner_name>(...), ...)`.
+pub(crate) fn nullif_wrapped_call<'e>(
+    func: &'e Function,
+    inner_name: &str,
+) -> Option<(&'e Function, &'e Expr)> {
     let outer_name = func.name.0.last().and_then(|p| p.as_ident())?;
     if !outer_name.value.eq_ignore_ascii_case("nullif") {
         return None;
@@ -581,12 +591,6 @@ pub(crate) fn extract_nullif_wrapped<'e>(
     if !found.value.eq_ignore_ascii_case(inner_name) {
         return None;
     }
-    let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan {
-        value: Value::SingleQuotedString(found_sentinel),
-        ..
-    }))) = second
-    else {
-        return None;
-    };
-    (found_sentinel == sentinel).then_some(inner)
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(compared)) = second else { return None };
+    Some((inner, compared))
 }
