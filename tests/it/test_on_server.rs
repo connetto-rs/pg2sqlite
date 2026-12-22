@@ -1891,3 +1891,53 @@ fn a_refusal_inside_a_transaction_block_rolls_the_block_back() {
     });
     assert_eq!(gone, None);
 }
+
+mod column_unique_nulls {
+    use super::{Pg2SqliteOptions, SimpleConnection, local, on_server, with_database};
+
+    /// The rows written one by one into `t (id, body)`.
+    const WRITES: [&str; 4] = [
+        "INSERT INTO t VALUES (1, NULL);",
+        "INSERT INTO t VALUES (2, NULL);",
+        "INSERT INTO t VALUES (3, 'calm');",
+        "INSERT INTO t VALUES (4, 'busy');",
+    ];
+
+    /// Asserts that the replica of `body` accepts and refuses each of
+    /// [`WRITES`] as PostgreSQL does, over both catalogs.
+    fn assert_writes_like_postgres(body: &str) {
+        let sql = format!("CREATE TABLE t (id INT PRIMARY KEY, body TEXT {body});");
+        let expected: Vec<bool> = with_database(|connection| {
+            connection.batch_execute(&sql).expect("PostgreSQL accepts the table");
+            WRITES.iter().map(|write| connection.batch_execute(write).is_ok()).collect()
+        });
+        let options = Pg2SqliteOptions::default();
+        for (catalog, script) in [
+            ("the parsed catalog", local(&sql).translate_to_sql(&options)),
+            ("the server catalog", on_server(&sql, |server| server.translate_to_sql(&options))),
+        ] {
+            let script = script.unwrap_or_else(|error| panic!("{catalog} refuses: {error:?}"));
+            let mut replica = crate::helpers::applied_script(&script, None);
+            let accepted: Vec<bool> = WRITES
+                .iter()
+                .map(|write| crate::helpers::raw_query::execute(&mut replica, write, []).is_ok())
+                .collect();
+            assert_eq!(accepted, expected, "{catalog}: {script:?}");
+        }
+    }
+
+    #[test]
+    fn an_unnamed_column_key_refuses_a_second_null() {
+        assert_writes_like_postgres("UNIQUE NULLS NOT DISTINCT");
+    }
+
+    #[test]
+    fn a_named_column_key_refuses_a_second_null() {
+        assert_writes_like_postgres("CONSTRAINT body_once UNIQUE NULLS NOT DISTINCT");
+    }
+
+    #[test]
+    fn a_nulls_distinct_column_key_admits_a_second_null() {
+        assert_writes_like_postgres("UNIQUE NULLS DISTINCT");
+    }
+}
