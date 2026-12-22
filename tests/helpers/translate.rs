@@ -3,6 +3,8 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 /// Asserts that translating `pg` with default options is refused, and that
 /// the refusal names `needle`.
 ///
@@ -11,6 +13,15 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 /// Panics when parsing fails, when the translation succeeds, or when the
 /// refusal does not name `needle`.
 pub fn assert_refused(pg: &str, needle: &str) {
+    let error = BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .expect_err("should be refused at translation time");
+    assert!(error.to_string().contains(needle), "refusal {error} should name {needle}");
+}
+
+pub fn assert_refused_parserdb(pg: &str, needle: &str) {
     let error = Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -25,6 +36,19 @@ pub fn assert_refused(pg: &str, needle: &str) {
 /// Drop-in replacement for the boilerplate `fn translate` repeated across
 /// test files.
 pub fn translate_default(sql: &str) -> String {
+    BothCatalogs::default()
+        .sql(sql)
+        .unwrap()
+        .translate(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .unwrap()
+        .into_vec()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn translate_default_parserdb(sql: &str) -> String {
     Pg2Sqlite::default()
         .sql(sql)
         .unwrap()
@@ -40,6 +64,15 @@ pub fn translate_default(sql: &str) -> String {
 /// Translates `pg` SQL with default options and returns the error message as a
 /// string. Panics when the translation does not produce an error.
 pub fn translate_default_err(sql: &str) -> String {
+    BothCatalogs::default()
+        .sql(sql)
+        .unwrap()
+        .translate(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .unwrap_err()
+        .to_string()
+}
+
+pub fn translate_default_err_parserdb(sql: &str) -> String {
     Pg2Sqlite::default()
         .sql(sql)
         .unwrap()
@@ -67,6 +100,21 @@ pub fn translate_statements_and_first_query(
     options: &Pg2SqliteOptions,
 ) -> (Vec<String>, String) {
     use sqlparser::ast::Statement;
+    let statements =
+        BothCatalogs::default().sql(sql).unwrap().translate(options).unwrap().into_vec();
+    let first_query = statements
+        .iter()
+        .find(|s| matches!(s, Statement::Query(_)))
+        .expect("script should emit a query")
+        .to_string();
+    (statements.iter().map(ToString::to_string).collect(), first_query)
+}
+
+pub fn translate_statements_and_first_query_parserdb(
+    sql: &str,
+    options: &Pg2SqliteOptions,
+) -> (Vec<String>, String) {
+    use sqlparser::ast::Statement;
     let statements = Pg2Sqlite::default().sql(sql).unwrap().translate(options).unwrap().into_vec();
     let first_query = statements
         .iter()
@@ -79,6 +127,13 @@ pub fn translate_statements_and_first_query(
 /// [`translate_statements_and_first_query`] with default options.
 pub fn translate_default_statements_and_first_query(sql: &str) -> (Vec<String>, String) {
     translate_statements_and_first_query(
+        sql,
+        &super::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+    )
+}
+
+pub fn translate_default_statements_and_first_query_parserdb(sql: &str) -> (Vec<String>, String) {
+    translate_statements_and_first_query_parserdb(
         sql,
         &super::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
     )

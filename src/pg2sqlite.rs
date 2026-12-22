@@ -1744,6 +1744,14 @@ impl Pg2Sqlite {
                     reason: REASON_TABLE_EXISTS,
                 };
             }
+            if let Statement::Drop { object_type: ObjectType::Type, names, cascade, .. } = statement
+            {
+                crate::impls::enum_type::drop_type(
+                    names,
+                    *cascade,
+                    &*shared_snapshot(&mut input, current)?,
+                )?;
+            }
             if Self::changes_columns(statement)
                 || Self::adds_foreign_key(statement)
                 || matches!(

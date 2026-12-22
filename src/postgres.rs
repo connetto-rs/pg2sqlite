@@ -4,7 +4,9 @@ use core::fmt;
 
 use diesel::{
     ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection, QueryDsl, RunQueryDsl,
-    connection::SimpleConnection, define_sql_function, sql_types::Text,
+    connection::{AnsiTransactionManager, SimpleConnection, TransactionManager},
+    define_sql_function,
+    sql_types::Text,
 };
 use pg_diesel::{
     PgDieselDatabase,
@@ -275,6 +277,29 @@ fn open_after(statement: &Statement, open: bool) -> bool {
     }
 }
 
+/// Runs `statement` on `connection`, `open` telling whether a transaction
+/// block is open before it. A statement opening or closing the block goes
+/// through diesel's transaction manager, which then nests the catalog reads
+/// of a snapshot in a savepoint of the block.
+fn execute(
+    connection: &mut PgConnection,
+    statement: SourceStatement<'_>,
+    open: bool,
+) -> diesel::result::QueryResult<()> {
+    match statement.statement() {
+        Statement::StartTransaction { .. } if !open => {
+            AnsiTransactionManager::begin_transaction_sql(connection, statement.text())
+        }
+        Statement::Commit { chain: false, .. } if open => {
+            AnsiTransactionManager::commit_transaction(connection)
+        }
+        Statement::Rollback { chain: false, savepoint: None } if open => {
+            AnsiTransactionManager::rollback_transaction(connection)
+        }
+        _ => connection.batch_execute(statement.text()),
+    }
+}
+
 /// The batch running on a server, statement by statement.
 ///
 /// Dropping it rolls back a transaction block the batch left open.
@@ -327,7 +352,7 @@ impl Drop for ServerIngestor<'_> {
     fn drop(&mut self) {
         if self.open {
             // The error the batch stopped on is the one reported.
-            let _ = self.connection.batch_execute("ROLLBACK");
+            let _ = AnsiTransactionManager::rollback_transaction(self.connection);
         }
     }
 }
@@ -340,8 +365,7 @@ impl Ingestion for ServerIngestor<'_> {
     }
 
     fn apply(mut self, statement: SourceStatement<'_>) -> Result<(Self, Option<Ident>), Error> {
-        self.connection
-            .batch_execute(statement.text())
+        execute(self.connection, statement, self.open)
             .map_err(|error| refusal(error, statement))?;
         self.open = open_after(statement.statement(), self.open);
         let name = match statement.statement() {
@@ -373,8 +397,7 @@ impl Ingestion for ServerIngestor<'_> {
 
     fn finish(mut self) -> Result<PgDieselDatabase, Error> {
         if self.open {
-            self.connection
-                .batch_execute("ROLLBACK")
+            AnsiTransactionManager::rollback_transaction(self.connection)
                 .map_err(|error| Error::Server(Box::new(error)))?;
             self.open = false;
         }

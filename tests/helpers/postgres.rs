@@ -13,7 +13,11 @@ use diesel::{
     prelude::*,
     sql_types::{Bool, Text},
 };
-use pg_diesel::test_support::{CLUSTERS_VARIABLE, ClusterSource, DIR_VARIABLE, Lease, Pool};
+use pg_diesel::{
+    PgDieselDatabase,
+    database::PgDieselDatabaseBuilder,
+    test_support::{CLUSTERS_VARIABLE, ClusterSource, DIR_VARIABLE, Lease, Pool},
+};
 
 /// The clusters every test reaching PostgreSQL leases from, two per test
 /// thread. A test holding one cluster as its witness takes a second while
@@ -109,6 +113,8 @@ pub struct ServerDatabase {
     /// The connection to the database, closed before the lease resets the
     /// cluster.
     connection: PgConnection,
+    /// The database's name.
+    name: String,
     /// The cluster holding the database.
     lease: Lease,
 }
@@ -123,17 +129,43 @@ impl ServerDatabase {
     #[must_use]
     pub fn empty() -> Self {
         let lease = POOL.lease().expect("a cluster comes free");
-        let connection = lease
-            .create_database()
-            .expect("the database is created")
-            .connect()
-            .expect("the database accepts");
-        Self { connection, lease }
+        let (connection, name) = {
+            let database = lease.create_database().expect("the database is created");
+            (database.connect().expect("the database accepts"), database.name().to_owned())
+        };
+        Self { connection, name, lease }
     }
 
     /// The connection to the database.
     pub fn connection(&mut self) -> &mut PgConnection {
         &mut self.connection
+    }
+
+    /// The catalog of the database read from `schemas` inside one
+    /// `REPEATABLE READ READ ONLY` transaction.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the catalog cannot be read.
+    pub fn catalog<I, S>(&mut self, schemas: I) -> PgDieselDatabase
+    where
+        I: IntoIterator<Item = S>,
+        S: ToString + AsRef<str>,
+    {
+        let Self { connection, name, .. } = self;
+        connection
+            .build_transaction()
+            .repeatable_read()
+            .read_only()
+            .run(|connection| {
+                PgDieselDatabase::try_from(
+                    PgDieselDatabaseBuilder::default()
+                        .connection(connection)
+                        .catalog(name)
+                        .schemas(schemas),
+                )
+            })
+            .expect("the catalog reads")
     }
 }
 
