@@ -57,8 +57,8 @@ use crate::{
         object_name::{
             append_suffix, last_ident, last_ident_value_or_display,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
-            resolve_declared_table, resolve_translation_table, sqlite_unqualified_object_name,
-            unqualify_own_columns,
+            resolve_declared_table, resolve_declared_table_in, resolve_translation_table,
+            sqlite_unqualified_object_name, unqualify_own_columns,
         },
         placeholder::rewrite_placeholders_for_sqlite,
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
@@ -502,7 +502,7 @@ fn translate_create_table<DB: sql_traits::traits::DatabaseLike>(
     // raw node degrades the wrapper to deny-by-default. The asymmetry is
     // written up in docs/sql_traits_policies_on_stale_node.md. The role arm
     // below already resolves the same way.
-    let table = resolve_declared_table(schema, create_table)?.ok_or_else(|| {
+    let table = resolve_declared_table_in(schema, options, create_table)?.ok_or_else(|| {
         sql_traits::errors::ObjectKind::Table.not_in_database(create_table.table_name())
     })?;
     if table.has_row_level_security(schema)? {
@@ -529,7 +529,7 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
     let Some(role) = crate::impls::session_variable::acting_role(schema, options)? else {
         return Ok(None);
     };
-    let Some(table) = resolve_declared_table(schema, create_table)? else {
+    let Some(table) = resolve_declared_table_in(schema, options, create_table)? else {
         return Ok(None);
     };
 
@@ -577,8 +577,10 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
         crate::impls::interval::ddl::companions(create_table, schema, options)?;
     // A later DROP COLUMN may strip the table as written of a clock check.
     let written = options.written_schema().unwrap_or(schema);
-    let table_scope =
-        crate::options::table_column_scope(resolve_declared_table(written, create_table)?, written);
+    let table_scope = crate::options::table_column_scope(
+        resolve_declared_table(written, written, create_table)?,
+        written,
+    );
     let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
     let (checked_table, enforced) = check_triggers::split(
         create_table,
@@ -599,7 +601,7 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     refuse_overlaid_stored_judgement(create_table, &enforced, schema, options)?;
     let enforcing_triggers = enforced.into_triggers(&emitted_table.name, options);
     let referenced_sides = declared(&create_table.name, None, schema, options, emit)?;
-    let overlaid = resolve_declared_table(schema, create_table)?
+    let overlaid = resolve_declared_table_in(schema, options, create_table)?
         .is_some_and(|table| overlay::is_overlaid(table, options));
 
     let mut statements = vec![Statement::CreateTable(emitted_table)];
@@ -631,7 +633,7 @@ fn refuse_overlaid_stored_judgement<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let Some(constraint) = enforced.judged_stored() else { return Ok(()) };
-    match resolve_declared_table(schema, create_table)? {
+    match resolve_declared_table_in(schema, options, create_table)? {
         Some(table) if overlay::is_overlaid(table, options) => {
             Err(Error::forward_refusal(format!(
                 "Constraint {constraint} on {} reads a column a BEFORE trigger fills, which the \
@@ -655,7 +657,8 @@ fn overlay_if_derived<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(), Error> {
-    let Some(table) = resolve_declared_table(schema, create_table)? else { return Ok(()) };
+    let table = resolve_declared_table_in(schema, options, create_table)?
+        .expect("every caller resolved the declared table first");
     if !overlay::is_overlaid(table, options) {
         return Ok(());
     }

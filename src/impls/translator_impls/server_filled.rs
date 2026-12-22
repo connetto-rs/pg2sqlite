@@ -124,7 +124,7 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     }
 
     let table = last_ident_value_or_display(&create_table.name);
-    let declared = resolve_declared_table(schema, create_table)?
+    let declared = resolve_declared_table(schema, written, create_table)?
         .expect("the batch holding the filling triggers declares their table");
     let derived = ServerFilled::of(declared, &TriggerEvent::Insert, schema, options)?;
     let site =

@@ -26,7 +26,7 @@ use crate::{
         function_helpers::{integer_literal, simple_function_expr},
         object_name::{
             COLUMN_LOOKUP_CASE, last_ident, last_ident_value_or_display, quoted_ident,
-            resolve_declared_table, target_object_name,
+            resolve_declared_table_in, target_object_name,
         },
         translator_impls::{expr::sqlite_collation, insert::postgres_constraint_name},
     },
@@ -97,7 +97,7 @@ pub(crate) fn table_companions<DB: sql_traits::traits::DatabaseLike>(
         return Ok(Vec::new());
     }
 
-    let table = resolve_declared_table(schema, create_table)?;
+    let table = resolve_declared_table_in(schema, options, create_table)?;
     let scope = table.map(|table| {
         sql_traits::structs::ColumnScope::for_table(
             table,

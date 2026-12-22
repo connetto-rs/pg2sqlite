@@ -140,7 +140,7 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(Cow<'t, CreateTable>, TriggerConstraints), Error> {
-    let stored = resolve_declared_table(written, create_table)?;
+    let stored = resolve_declared_table(written, written, create_table)?;
     let relation = stored.map_or_else(
         || last_ident_value_or_display(&create_table.name),
         |stored| stored.stored_table_name().into_owned(),

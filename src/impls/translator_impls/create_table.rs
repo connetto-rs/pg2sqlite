@@ -133,7 +133,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
         // being defined is the scope every expression below resolves against.
         let written = options.written_schema().unwrap_or(schema);
         let table_scope = crate::options::table_column_scope(
-            crate::impls::object_name::resolve_declared_table(written, self)?,
+            crate::impls::object_name::resolve_declared_table(written, written, self)?,
             written,
         );
         let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
