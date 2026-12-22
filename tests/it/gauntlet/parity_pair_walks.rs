@@ -6,9 +6,10 @@
 //! off another row, keeps rows PostgreSQL does not.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
+use pg2sqlite::prelude::Pg2Sqlite;
 
-use super::harness::{Caller, assert_caller_parity, caller_replica};
-use crate::helpers::postgres as postgres_harness;
+use super::harness::{Caller, assert_caller_parity, caller_options, caller_replica_from_script};
+use crate::helpers::{catalogs::on_server, postgres as postgres_harness};
 
 const OWNER: &str = "CREATE ROLE pair_walks_owner NOLOGIN BYPASSRLS;";
 
@@ -253,7 +254,11 @@ fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
 
 /// The replica, whose `app.user_id` reads `caller`.
 fn sqlite(predicate: &str, caller: &Caller) -> SqliteConnection {
-    caller_replica(&format!("{OWNER}{SCHEMA}{}", policy(predicate)), caller, |connection| {
+    let batch =
+        Pg2Sqlite::default().sql(&format!("{OWNER}{SCHEMA}{}", policy(predicate))).expect("parse");
+    let translated = on_server(&batch, |server| server.translate(&caller_options()))
+        .expect("the server catalog translates");
+    caller_replica_from_script(translated, caller, |connection| {
         seed!(connection, replica, grantees_rls);
     })
 }

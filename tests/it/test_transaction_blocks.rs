@@ -15,7 +15,7 @@ use pg2sqlite::{
 };
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 const TABLE: &str = "CREATE TABLE t (a int);";
 
@@ -26,6 +26,15 @@ fn answer(pg: &str) -> Vec<Option<String>> {
 
 /// The refusal `pg` earns.
 fn refusal(pg: &str) -> String {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("fixture parses")
+        .translate(&Pg2SqliteOptions::default())
+        .expect_err("expected a refusal")
+        .to_string()
+}
+
+fn refusal_parserdb(pg: &str) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("fixture parses")
@@ -36,7 +45,7 @@ fn refusal(pg: &str) -> String {
 
 /// The warnings `pg` emits.
 fn warnings(pg: &str) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("fixture parses")
         .translate_with_report(&Pg2SqliteOptions::default())
@@ -51,7 +60,7 @@ fn warned_about(pg: &str, construct: &str) -> bool {
 
 #[test]
 fn a_table_created_in_a_transaction_left_open_is_rolled_back_with_it() {
-    let manifest = Pg2Sqlite::default()
+    let manifest = BothCatalogs::default()
         .sql(&format!("{TABLE} BEGIN; CREATE TABLE rolled_back (a int);"))
         .expect("fixture parses")
         .translation_manifest(&Pg2SqliteOptions::default())
@@ -116,7 +125,7 @@ fn a_read_only_transaction_is_refused_and_the_message_says_why() {
     // Measured: the insert inside it earns `cannot execute INSERT in a
     // read-only transaction` and the table stays empty, so dropping the clause
     // would turn that error into a write that succeeds.
-    let message = refusal(&format!(
+    let message = refusal_parserdb(&format!(
         "{TABLE} BEGIN; SET TRANSACTION READ ONLY; INSERT INTO t VALUES (1); COMMIT;"
     ));
     assert!(message.contains("read-only"), "{message}");
@@ -132,8 +141,9 @@ fn importing_another_transactions_snapshot_is_refused() {
     // The transaction is meant to see exactly what another one sees, and
     // SQLite has no way to join a snapshot, so dropping it would leave the
     // transaction reading its own.
-    let message =
-        refusal(&format!("{TABLE} BEGIN; SET TRANSACTION SNAPSHOT '00000003-0000001B-1';"));
+    let message = refusal_parserdb(&format!(
+        "{TABLE} BEGIN; SET TRANSACTION SNAPSHOT '00000003-0000001B-1';"
+    ));
     assert!(message.contains("SNAPSHOT"), "{message}");
     assert!(message.to_lowercase().contains("another transaction"), "{message}");
 }

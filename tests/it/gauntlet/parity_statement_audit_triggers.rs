@@ -5,9 +5,9 @@
 //! both engines' rows are compared sorted.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{jsonb_functions, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, jsonb_functions, postgres as postgres_harness};
 
 diesel::table! {
     item_copies (namespace_id, id) {
@@ -180,7 +180,7 @@ macro_rules! copies {
 }
 
 fn replica() -> SqliteConnection {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))

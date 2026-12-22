@@ -3,10 +3,13 @@
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 mod schema {
     diesel::table! {
@@ -154,7 +157,7 @@ fn scenario() -> Vec<Step> {
 }
 
 fn translate(source: &str) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

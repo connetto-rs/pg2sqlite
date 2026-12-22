@@ -5,6 +5,8 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const SCHEMA: &str = "
 CREATE SCHEMA s;
 CREATE TYPE mood AS ENUM ('happy', 'sad');
@@ -15,7 +17,7 @@ CREATE FUNCTION f() RETURNS INTEGER LANGUAGE sql AS $$ SELECT 1 $$;
 
 /// The refusal message of translating `statement` after [`SCHEMA`].
 fn refusal(statement: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!("{SCHEMA}{statement}"))
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

@@ -5,9 +5,11 @@ use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection}
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sqlparser::ast::Statement;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn translate(sql: &str) -> Result<Vec<Statement>, Box<dyn std::error::Error>> {
     let translated =
-        Pg2Sqlite::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
+        BothCatalogs::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
     Ok(translated)
 }
 

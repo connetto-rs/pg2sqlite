@@ -11,6 +11,7 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 use postgres_harness::{Outcome, apply, fresh_database, set_session_user};
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
     postgres as postgres_harness,
 };
@@ -107,7 +108,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translate(source: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Ok(Pg2Sqlite::default().sql(source)?.translate_to_sql(&options())?.into_vec())
+    Ok(BothCatalogs::default().sql(source)?.translate_to_sql(&options())?.into_vec())
 }
 
 /// One owner running one trigger function over the shared tables.
@@ -351,6 +352,10 @@ fn a_trigger_naming_its_function_in_another_database_is_refused() {
         .expect_err("PostgreSQL refuses it")
         .to_string();
     assert!(pg.contains("cross-database references are not implemented"), "{pg}");
-    let message = translate(&source).expect_err("pg2sqlite refuses it").to_string();
+    let message = Pg2Sqlite::default()
+        .sql(&source)
+        .and_then(|batch| batch.translate_to_sql(&options()))
+        .expect_err("pg2sqlite refuses it")
+        .to_string();
     assert!(message.contains("elsewhere.authz.noop"), "{message}");
 }

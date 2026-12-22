@@ -7,6 +7,8 @@ use pg2sqlite::{
 };
 use sqlparser::ast::Statement;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY);";
 
 fn assert_refusal(error: Error, direction: TranslationDirection, construct: &str) {
@@ -20,7 +22,7 @@ fn assert_refusal(error: Error, direction: TranslationDirection, construct: &str
 
 #[test]
 fn foreign_data_wrapper_is_reported_as_a_lossy_drop() {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql("CREATE FOREIGN DATA WRAPPER remote NO HANDLER NO VALIDATOR;")
         .unwrap()
         .translate_with_report(&Pg2SqliteOptions::default())
@@ -52,8 +54,7 @@ fn rules_and_trigger_alterations_are_refused() {
 
 #[test]
 fn reverse_table_membership_is_refused() {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(SCHEMA).unwrap();
     for sql in [
         "SELECT 1 IN t",
         "SELECT 1 NOT IN main.t",
@@ -62,7 +63,7 @@ fn reverse_table_membership_is_refused() {
         "DELETE FROM t WHERE id NOT IN t",
         "SELECT 1 IN (SELECT id FROM t WHERE id IN t)",
     ] {
-        let error = translator.reverse_sql(sql, &schema, &Pg2SqliteOptions::default()).unwrap_err();
+        let error = translator.reverse_sql(sql, &Pg2SqliteOptions::default()).unwrap_err();
         assert_refusal(error, TranslationDirection::SqliteToPostgreSql, "IN (SELECT");
     }
 }

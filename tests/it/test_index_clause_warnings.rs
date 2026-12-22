@@ -11,16 +11,15 @@
 //! worth nothing.
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
-use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
-};
+use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationWarning};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const FIXTURE: &str = "CREATE TABLE ic (a INT, b INT, c TEXT);";
 
 /// Translates, runs every emitted statement, and returns the warnings.
 fn warnings_for(ddl: &str) -> Vec<TranslationWarning> {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&format!("{FIXTURE}\n{ddl}"))
         .expect("parse")
         .translate_with_report(&Pg2SqliteOptions::default())

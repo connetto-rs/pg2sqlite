@@ -36,6 +36,10 @@ fn tr_err(pg: &str) -> pg2sqlite::errors::Error {
     translate_pg(pg, &opts()).expect_err("translation must fail")
 }
 
+fn tr_err_parserdb(pg: &str) -> pg2sqlite::errors::Error {
+    crate::helpers::translate_pg_parserdb(pg, &opts()).expect_err("translation must fail")
+}
+
 /// Scalar integer result with column alias `r`, fetched through
 /// `diesel::sql_query` because the statement under test is the translator's
 /// output text.
@@ -131,7 +135,7 @@ fn historical_factorial_operators_are_refused() {
         "SELECT count(*)! AS n FROM (SELECT 1) AS q",
         "SELECT 1 WHERE 3 ! = 6",
     ] {
-        let pg2sqlite::errors::Error::TranslationRefusal(refusal) = tr_err(source) else {
+        let pg2sqlite::errors::Error::TranslationRefusal(refusal) = tr_err_parserdb(source) else {
             panic!("expected a structured translation refusal for {source}");
         };
         assert_eq!(
@@ -157,7 +161,7 @@ fn geometric_prefix_operators_are_refused() {
         ("SELECT ?| NULL", "?|"),
         ("CREATE VIEW v AS SELECT#NULL::path", "#"),
     ] {
-        let pg2sqlite::errors::Error::TranslationRefusal(refusal) = tr_err(source) else {
+        let pg2sqlite::errors::Error::TranslationRefusal(refusal) = tr_err_parserdb(source) else {
             panic!("expected a structured translation refusal for {source}");
         };
         assert_eq!(

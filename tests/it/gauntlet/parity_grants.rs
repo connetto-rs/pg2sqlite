@@ -19,13 +19,14 @@
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::{establish_connection, set_session_user_id};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 use postgres_harness::Outcome;
 use rosetta_uuid::Uuid;
 
 use crate::{
     helpers,
     helpers::{
+        catalogs::BothCatalogs,
         deployment::{caller, deployment},
         postgres as postgres_harness,
     },
@@ -374,9 +375,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn sqlite_runner() -> SqliteRunner {
-    let translated = Pg2Sqlite::default()
-        .sql("CREATE ROLE postgres;")
-        .expect("parse the schema owner")
+    let translated = BothCatalogs::default()
         .sql(GROUPS)
         .expect("parse the groups fixture")
         .sql(GRANTS)

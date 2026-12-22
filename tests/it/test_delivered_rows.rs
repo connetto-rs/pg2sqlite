@@ -3,7 +3,9 @@
 //! replica` fires none of the table's triggers.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     /// The table whose `stamped` a maintenance trigger writes on every write.
@@ -103,7 +105,7 @@ CREATE TRIGGER edges_copy_archive BEFORE INSERT OR UPDATE ON edges
 
 fn replica() -> SqliteConnection {
     let options = Pg2SqliteOptions::default().with_delivery_function("delivery_exempt");
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate_to_sql(&options)

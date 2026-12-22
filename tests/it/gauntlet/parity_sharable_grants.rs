@@ -14,11 +14,13 @@
 use std::sync::{Arc, Mutex};
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::Pg2Sqlite;
 use postgres_harness::Outcome;
 
 use super::harness::apply_with_seed;
-use crate::{helpers::postgres as postgres_harness, test_definer_helper_inlining::options};
+use crate::{
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+    test_definer_helper_inlining::options,
+};
 
 /// The owner every helper runs as, exempt from the policies it reads past.
 const OWNER: &str = "CREATE ROLE sharing_owner NOLOGIN BYPASSRLS;";
@@ -370,7 +372,7 @@ fn pg_runner() -> PgRunner {
 }
 
 fn sqlite_runner() -> SqliteRunner {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{OWNER}{SCHEMA}"))
         .expect("parse")
         .translate(&options())

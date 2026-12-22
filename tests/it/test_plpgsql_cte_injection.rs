@@ -12,7 +12,6 @@
 //! execution with its effect asserted row by row.
 
 use diesel::connection::SimpleConnection;
-use helpers::translate_sql;
 use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
 use crate::helpers;
@@ -53,10 +52,11 @@ fn plpgsql_cte_injection_inside_case() {
         $$ LANGUAGE plpgsql;
         CREATE TRIGGER case_trigger BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION case_fn();
         "#;
-    let sql = translate_sql(pg, &options).unwrap();
+    let sql = helpers::translate_sql_parserdb(pg, &options).unwrap();
     assert!(sql.contains("counts"), "CTE 'counts' should appear in translated output: {sql}");
-    let mut conn =
-        helpers::apply_bare_statements(&helpers::translate_pg(pg, &options).expect("translate"));
+    let mut conn = helpers::apply_bare_statements(
+        &helpers::translate_pg_parserdb(pg, &options).expect("translate"),
+    );
     // The CASE reads COUNT(*) at BEFORE INSERT time: 0 rows for the first
     // insert, 1 row for the second.
     conn.batch_execute("INSERT INTO t (id, val) VALUES (X'01', 10);").expect("first insert");

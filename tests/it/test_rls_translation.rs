@@ -7,12 +7,15 @@
 //! 3. INSTEAD OF triggers for INSERT, UPDATE, DELETE operations
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
 use crate::{
     helpers,
-    helpers::deployment::{caller, deployment},
+    helpers::{
+        catalogs::BothCatalogs,
+        deployment::{caller, deployment},
+    },
 };
 
 /// Diesel table definition for the documents view.
@@ -182,8 +185,10 @@ fn test_missing_session_variable_mapping_error() -> Result<(), Box<dyn std::erro
     // Note: NOT calling .with_session_variable()
 
     // Translation should fail with SessionVariableMappingNotFound error
-    let result =
-        Pg2Sqlite::default().sql(sql)?.translate(&options).map(pg2sqlite::script::Script::into_vec);
+    let result = BothCatalogs::default()
+        .sql(sql)?
+        .translate(&options)
+        .map(pg2sqlite::script::Script::into_vec);
 
     assert!(
         result.is_err(),

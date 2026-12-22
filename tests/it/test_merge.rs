@@ -28,7 +28,9 @@
 //! would need the target's full index set, which the translation schema filters
 //! out (plan item R83). So the check cannot even be performed today.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const BASE: &str = "
     CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER);
@@ -38,7 +40,7 @@ const BASE: &str = "
 /// Translates `pg` and returns the error message, failing if translation
 /// succeeds.
 fn rejection(pg: &str) -> String {
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(pg)
         .expect("the fixture must parse")
         .translate(&Pg2SqliteOptions::default())

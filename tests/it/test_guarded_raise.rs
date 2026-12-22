@@ -15,6 +15,8 @@ use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, val INT);
      CREATE FUNCTION reject_negative() RETURNS trigger AS $$
      BEGIN
@@ -28,7 +30,7 @@ const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, val INT);
          EXECUTE FUNCTION reject_negative();";
 
 fn applied() -> SqliteConnection {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

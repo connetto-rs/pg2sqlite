@@ -45,7 +45,7 @@ fn corpus_verdict_classification() {
     for (group, rows) in CORPUS_GROUPS {
         for row in *rows {
             let full = format!("{FIXTURE}\n{row}");
-            let translator_accepts = crate::helpers::translate_pg(&full, &opts).is_ok();
+            let translator_accepts = crate::helpers::translate_pg_parserdb(&full, &opts).is_ok();
 
             let mut conn = fresh_database();
             apply(conn.connection(), CORPUS_PRELUDE).expect("apply corpus prelude");

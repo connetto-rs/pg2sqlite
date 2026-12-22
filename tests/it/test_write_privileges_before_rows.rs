@@ -25,7 +25,7 @@ use pg2sqlite_runtime::statement_refusals::{Authorizer, TABLE};
 use sql_traits::structs::ParserDB;
 use sqlstate::pg;
 
-use crate::helpers::deployment::deployment;
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
 
 diesel::define_sql_function! {
     /// Whether the statement applies the server's rows past the guards.
@@ -135,7 +135,7 @@ fn replica_of(
         state.load(Ordering::Relaxed)
     })
     .unwrap();
-    let script = Pg2Sqlite::default().sql(sql).unwrap().translate_to_sql(options).unwrap();
+    let script = BothCatalogs::default().sql(sql).unwrap().translate_to_sql(options).unwrap();
     connection.batch_execute(&script.into_vec().join(";\n")).unwrap();
     diesel::insert_into(items::table).values(items::id.eq(1)).execute(&mut connection).unwrap();
     exempt.store(false, Ordering::Relaxed);
@@ -259,7 +259,7 @@ fn the_record_outlives_a_rolled_back_change() {
 /// name is refused rather than emptied.
 #[test]
 fn a_source_table_named_as_the_record_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(&format!("{SCHEMA} CREATE TABLE {TABLE} (id INT); GRANT SELECT ON {TABLE} TO app;"))
         .unwrap()
         .translate_to_sql(&as_app())

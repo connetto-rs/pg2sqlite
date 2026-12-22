@@ -3,9 +3,9 @@
 #![allow(dead_code, clippy::cast_sign_loss, clippy::cast_precision_loss)]
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, support::fts5::DOCUMENTS_SQL};
+use crate::{helpers, helpers::catalogs::BothCatalogs, support::fts5::DOCUMENTS_SQL};
 
 diesel::table! {
     /// Documents table for full-text search testing.
@@ -78,7 +78,7 @@ fn a_conditional_fts_document_is_refused() {
             to_tsvector('english', (CASE WHEN flag THEN title ELSE body END) || extra)
         );
     ";
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(sql)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())
@@ -303,7 +303,7 @@ fn test_ts_rank_error_message() {
     ";
 
     let options = Pg2SqliteOptions::default();
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&options)
@@ -319,7 +319,7 @@ fn test_ts_rank_error_message() {
 
 #[test]
 fn a_table_without_a_primary_key_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(
             "CREATE TABLE notes (body TEXT);
              CREATE INDEX notes_search ON notes USING GIN (to_tsvector('english', body));",
@@ -369,7 +369,7 @@ fn a_partial_index_backfills_rows_outside_its_predicate() {
 /// index's size, so the dropped predicate is reported as a warning.
 #[test]
 fn a_partial_full_text_index_warns_that_it_drops_its_predicate() {
-    let warnings = Pg2Sqlite::default()
+    let warnings = BothCatalogs::default()
         .sql(PARTIAL_GIN_SQL)
         .expect("parse")
         .translate_with_report(&Pg2SqliteOptions::default())

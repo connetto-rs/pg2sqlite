@@ -14,7 +14,7 @@ use pg2sqlite::{
 };
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::{execute_all, run_translated as run_translated_helper};
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 fn default_opts() -> Pg2SqliteOptions {
     crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
@@ -39,6 +39,18 @@ fn query_rows(pg: &str, opts: &Pg2SqliteOptions) -> Vec<Option<String>> {
 
 /// Expect translation to fail with a message containing `needle`.
 fn expect_refusal(pg: &str, opts: &Pg2SqliteOptions, needle: &str) {
+    let err = BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate(opts)
+        .expect_err("expected a refusal");
+    assert!(
+        err.to_string().contains(needle),
+        "refusal message must contain {needle:?}, got: {err}"
+    );
+}
+
+fn expect_refusal_parserdb(pg: &str, opts: &Pg2SqliteOptions, needle: &str) {
     let err = Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -52,7 +64,7 @@ fn expect_refusal(pg: &str, opts: &Pg2SqliteOptions, needle: &str) {
 
 /// Translate and return the warnings.
 fn warnings(pg: &str, opts: &Pg2SqliteOptions) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_with_report(opts)
@@ -96,7 +108,7 @@ fn a_finite_string_literal_in_a_double_column_still_translates() {
 #[test]
 fn bit_varying_n_accepts_at_boundary_and_rejects_past_it() {
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql("CREATE TABLE t (col bit varying(3));")
         .expect("parse")
         .translate_to_sql(&default_opts())
@@ -131,7 +143,7 @@ fn bit_literals_store_expanded_digits() {
 fn a_non_binary_digit_in_a_bit_column_is_refused() {
     // PostgreSQL answers `"2" is not a valid binary digit`; the replica
     // stored '012' because the CHECK counted length only.
-    expect_refusal(
+    expect_refusal_parserdb(
         "CREATE TABLE t (col bit(3));
          INSERT INTO t (col) VALUES ('012');",
         &default_opts(),
@@ -143,7 +155,7 @@ fn a_non_binary_digit_in_a_bit_column_is_refused() {
 fn a_non_binary_value_written_later_fails_the_check() {
     // A write the translator never sees must fail in the replica too.
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql("CREATE TABLE t (col bit(3));")
         .expect("parse")
         .translate_to_sql(&default_opts())
@@ -162,7 +174,7 @@ fn a_non_binary_value_written_later_fails_the_check() {
 #[test]
 fn bytea_odd_nibble_hex_literal_is_refused() {
     // '\xfff' has 3 hex digits — odd number of nibbles — PostgreSQL refuses.
-    expect_refusal(
+    expect_refusal_parserdb(
         "CREATE TABLE t (col bytea);
          INSERT INTO t VALUES ('\\xfff');",
         &default_opts(),
@@ -185,7 +197,7 @@ fn bytea_hex_value_is_accessible_after_insert() {
 #[test]
 fn smallint_above_upper_bound_is_rejected() {
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql("CREATE TABLE t (col smallint);")
         .expect("parse")
         .translate_to_sql(&default_opts())
@@ -229,7 +241,7 @@ fn arrays_built_from_blob_stored_elements_are_refused() {
         ("SELECT array_replace(tags, NULL, b) FROM t;", "BYTEA"),
         ("SELECT CAST(NULL AS UUID[]) FROM t;", "UUID"),
     ] {
-        expect_refusal(
+        expect_refusal_parserdb(
             &format!("{schema} {query}"),
             &blob_uuid_array_opts(),
             &format!("a JSON array cannot hold the BLOB {element} is stored as"),
@@ -248,7 +260,7 @@ fn a_literal_argument_picks_the_overload_whose_result_decides_the_refusal() {
          CREATE FUNCTION h(x TEXT[]) RETURNS TEXT LANGUAGE sql AS $$ SELECT 'a' $$;";
     let opts = array_opts().with_user_defined_functions(["g", "h"]);
     for refused in ["g(1)", "g(true)", "h(ARRAY[id])"] {
-        expect_refusal(
+        expect_refusal_parserdb(
             &format!("{schema} SELECT ARRAY[{refused}] FROM t;"),
             &opts,
             "a JSON array cannot hold the BLOB BYTEA is stored as",
@@ -336,7 +348,7 @@ fn bytea_operators_postgresql_cannot_resolve_are_refused() {
         ("SELECT b || 'abc' FROM t;", "bytea literal 'abc' is not in the PostgreSQL hex format"),
         ("SELECT 'abc' || b FROM t;", "bytea literal 'abc' is not in the PostgreSQL hex format"),
     ] {
-        expect_refusal(
+        expect_refusal_parserdb(
             &format!("{schema} {query}"),
             &default_opts().with_user_defined_functions(["g"]),
             needle,
@@ -349,7 +361,7 @@ fn an_array_of_a_subquery_with_no_readable_type_still_translates() {
     // A PL/pgSQL variable is read through a subquery the statement's scope
     // does not record, and a function relation's columns are opaque. Neither
     // says the element is a BLOB, so the array translates.
-    execute_all(
+    crate::helpers::execute_all_parserdb(
         "CREATE TABLE t (id INTEGER PRIMARY KEY);
          CREATE TABLE log (id INTEGER PRIMARY KEY, tags INT[]);
          CREATE TABLE src (id INTEGER PRIMARY KEY, v INTEGER);
@@ -362,7 +374,7 @@ fn an_array_of_a_subquery_with_no_readable_type_still_translates() {
          INSERT INTO t VALUES (1);",
         &array_opts(),
     );
-    execute_all(
+    crate::helpers::execute_all_parserdb(
         "CREATE TABLE t (id INT PRIMARY KEY);
          SELECT ARRAY[(SELECT name FROM pragma_table_info('t') LIMIT 1)] FROM t;",
         &array_opts().with_user_defined_functions(["pragma_table_info"]),
@@ -407,7 +419,7 @@ fn string_cast_to_integer_array_is_refused() {
 
 #[test]
 fn uuid_text_invalid_literal_is_refused() {
-    expect_refusal(
+    expect_refusal_parserdb(
         "CREATE TABLE t (id uuid);
          INSERT INTO t VALUES ('not-a-uuid'::uuid);",
         &text_uuid_opts(),
@@ -565,7 +577,7 @@ fn interval_literals_normalize_units_signs_and_clocks() {
 /// Refuses a literal written into a temporal column of `kind`, returning the
 /// message.
 fn temporal_refusal(kind: &str, literal: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!(
             "CREATE TABLE t (v {kind});
              INSERT INTO t (v) VALUES ('{literal}');"
@@ -619,7 +631,7 @@ fn an_invalid_typed_temporal_literal_is_refused() {
         "time with time zone '03:04:05+99'",
         "timestamptz '2024-13-01 00:00:00'",
     ] {
-        expect_refusal(&format!("SELECT {typed};"), &default_opts(), "out of range");
+        expect_refusal_parserdb(&format!("SELECT {typed};"), &default_opts(), "out of range");
     }
 }
 
@@ -633,6 +645,18 @@ fn a_non_temporal_typed_string_keeps_its_cast() {
 /// Refuses a literal written into a column of interval type `column`,
 /// returning the message.
 fn interval_refusal(column: &str, literal: &str) -> String {
+    BothCatalogs::default()
+        .sql(&format!(
+            "CREATE TABLE t (iv {column});
+             INSERT INTO t (iv) VALUES ('{literal}');"
+        ))
+        .expect("parse")
+        .translate(&default_opts())
+        .expect_err("expected a refusal")
+        .to_string()
+}
+
+fn interval_refusal_parserdb(column: &str, literal: &str) -> String {
     Pg2Sqlite::default()
         .sql(&format!(
             "CREATE TABLE t (iv {column});
@@ -670,7 +694,7 @@ fn an_interval_postgresql_refuses_is_refused_with_its_message() {
         ("2147483648 days", FIELD),
         ("178956971 years", "interval out of range"),
     ] {
-        let refusal = interval_refusal("interval", literal);
+        let refusal = interval_refusal_parserdb("interval", literal);
         assert!(refusal.contains(message), "{literal}: {refusal}");
     }
 }
@@ -735,7 +759,7 @@ fn a_type_modifier_postgresql_refuses_is_refused_as_no_type() {
 
 #[test]
 fn an_interval_type_with_a_precision_postgresql_lacks_is_refused() {
-    let refusal = interval_refusal("interval year(2)", "1 year");
+    let refusal = interval_refusal_parserdb("interval year(2)", "1 year");
     assert!(refusal.contains("interval YEAR(2)"), "{refusal}");
 }
 
@@ -776,7 +800,7 @@ fn a_bound_parameter_in_a_checked_column_passes_through() {
 
 #[test]
 fn money_type_refusal_does_not_say_unknown() {
-    let err = Pg2Sqlite::default()
+    let err = BothCatalogs::default()
         .sql("CREATE TABLE t (col money);")
         .expect("parse")
         .translate(&default_opts())

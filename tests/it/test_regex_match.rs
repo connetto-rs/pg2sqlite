@@ -1,6 +1,8 @@
 //! Constant PostgreSQL regex translation and refusals.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, RegexFunctions};
+use pg2sqlite::prelude::{Pg2SqliteOptions, RegexFunctions};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_regex_functions(RegexFunctions::new("pg_regex_match"))
@@ -8,7 +10,7 @@ fn options() -> Pg2SqliteOptions {
 
 #[test]
 fn regex_missing_functions_names_configuration() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql("SELECT 'abc' ~ '^a';")
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())
@@ -24,7 +26,7 @@ fn regex_missing_functions_names_configuration() {
 fn regex_unsupported_patterns_name_matcher_error() {
     for pattern in [r"\d", "(?=a)"] {
         let expected = RegexFunctions::is_match("a", pattern).expect_err("unsupported pattern");
-        let error = Pg2Sqlite::default()
+        let error = BothCatalogs::default()
             .sql(&format!("SELECT 'abc' ~ '{pattern}';"))
             .expect("parse")
             .translate(&options())
@@ -36,7 +38,7 @@ fn regex_unsupported_patterns_name_matcher_error() {
 
 #[test]
 fn regex_column_pattern_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql("CREATE TABLE patterns (pattern TEXT); SELECT 'abc' ~ pattern FROM patterns;")
         .expect("parse")
         .translate(&options())

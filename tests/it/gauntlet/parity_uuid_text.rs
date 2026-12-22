@@ -11,10 +11,10 @@ use diesel::{
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation, postgres_error};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation, postgres_error};
 use rosetta_uuid::Uuid;
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 const SCHEMA: &str = "CREATE TABLE ids (id INTEGER PRIMARY KEY, u UUID, v UUID);";
 
@@ -50,7 +50,7 @@ fn options() -> Pg2SqliteOptions {
 /// Translates `source` and applies every statement, answering the error of the
 /// first one SQLite refuses.
 fn apply_translated(connection: &mut SqliteConnection, source: &str) -> QueryResult<()> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(source)
         .expect("parse the source")
         .translate_to_sql(&options())
@@ -77,7 +77,7 @@ fn probe_query(expression: &str, id: u8) -> String {
 
 fn sqlite_answer(sqlite: &mut SqliteConnection, expression: &str, id: u8) -> Option<String> {
     let source = format!("{SCHEMA}{};", probe_query(expression, id));
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&source)
         .expect("parse probe")
         .translate_to_sql(&options())

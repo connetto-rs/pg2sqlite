@@ -12,6 +12,8 @@
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT, n INT, r REAL, bin BYTEA, \
                    ts TIMESTAMP, payload JSONB);";
 
@@ -37,7 +39,7 @@ fn reverse(sqlite: &str) -> Result<String, pg2sqlite::errors::Error> {
 }
 
 fn forward(postgres: &str) -> Result<String, pg2sqlite::errors::Error> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{DDL}{postgres};"))?
         .translate_to_sql(&options())?
         .into_vec();

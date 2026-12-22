@@ -32,6 +32,13 @@ fn refusal(pg: &str, options: &Pg2SqliteOptions) -> String {
     }
 }
 
+fn refusal_parserdb(pg: &str, options: &Pg2SqliteOptions) -> String {
+    match crate::helpers::translate_pg_parserdb(pg, options) {
+        Ok(emitted) => panic!("translation should have refused, emitted: {emitted:?}"),
+        Err(error) => error.to_string(),
+    }
+}
+
 /// Runs the single emitted user statement and answers its first column as text.
 fn run_one(pg: &str, options: &Pg2SqliteOptions) -> String {
     let emitted = translate(pg, options).expect("translation succeeds");
@@ -131,7 +138,7 @@ fn a_quoted_type_name_quoting_leaves_alone_still_maps() {
 
 #[test]
 fn a_quoted_type_name_carrying_a_capital_is_not_the_extension_type() {
-    let message = refusal(
+    let message = refusal_parserdb(
         r#"CREATE TABLE t (id INT PRIMARY KEY, v "Vector"(3));"#,
         &Pg2SqliteOptions::default(),
     );

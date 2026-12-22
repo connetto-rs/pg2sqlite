@@ -23,6 +23,8 @@
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);";
 
 fn schema() -> ParserDB {
@@ -46,7 +48,7 @@ fn reverse(sqlite: &str) -> String {
 /// whose LIKE matches PostgreSQL.
 #[test]
 fn a_script_without_a_like_still_carries_the_pragma() {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

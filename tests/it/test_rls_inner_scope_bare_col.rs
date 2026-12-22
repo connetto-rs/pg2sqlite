@@ -7,9 +7,9 @@
 //! the view filters by the predicate and updates can reach the trigger.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 mod schema {
 
@@ -28,7 +28,7 @@ use schema::members;
 fn apply_with_seed(sql: &str, seed: impl FnOnce(&mut SqliteConnection)) -> SqliteConnection {
     let opts = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
     // Emitted DDL cannot be expressed with the typed DSL.
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(sql)
         .expect("parse")
         .translate(&opts)

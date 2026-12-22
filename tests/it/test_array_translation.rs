@@ -2,10 +2,10 @@
 //!
 //! Diesel executes the emitted SQL against in-memory SQLite.
 
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 /// Options with JSON-backed arrays enabled.
 fn json_arrays() -> Pg2SqliteOptions {
@@ -17,7 +17,10 @@ fn translate_all(
     pg: &str,
     options: &Pg2SqliteOptions,
 ) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Pg2Sqlite::default().sql(pg)?.translate_to_sql(options).map(pg2sqlite::script::Script::into_vec)
+    BothCatalogs::default()
+        .sql(pg)?
+        .translate_to_sql(options)
+        .map(pg2sqlite::script::Script::into_vec)
 }
 
 /// Translate under JSON arrays and join the statements, for shape assertions.

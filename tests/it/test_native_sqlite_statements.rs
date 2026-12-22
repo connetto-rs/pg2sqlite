@@ -22,16 +22,16 @@
 //! plan item R13.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 const BASE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER);";
 
 /// Translates `pg` and returns the statements after the fixture's
 /// `CREATE TABLE`, which also drops the dialect pragmas the script leads with.
 fn emitted(pg: &str) -> Vec<String> {
-    let all: Vec<String> = Pg2Sqlite::default()
+    let all: Vec<String> = BothCatalogs::default()
         .sql(pg)
         .expect("the fixture must parse")
         .translate(&Pg2SqliteOptions::default())
@@ -69,7 +69,7 @@ mod schema {
 fn create_virtual_table_reaches_the_output_and_is_usable() -> Result<(), Box<dyn std::error::Error>>
 {
     let sql = "CREATE VIRTUAL TABLE docs USING fts5(title);";
-    let mut conn = apply(sql)?;
+    let mut conn = helpers::apply_default_parserdb(sql)?;
 
     diesel::insert_into(schema::docs::table)
         .values(schema::docs::title.eq("the quick brown fox"))
@@ -107,7 +107,7 @@ fn explain_translates_its_inner_statement() -> Result<(), Box<dyn std::error::Er
 /// `EXPLAIN QUERY PLAN` does not, so a write would be lost.
 #[test]
 fn explain_analyze_is_rejected() {
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(&format!("{BASE} EXPLAIN ANALYZE INSERT INTO t (id, n) VALUES (1, 1);"))
         .expect("the fixture must parse")
         .translate(&Pg2SqliteOptions::default())

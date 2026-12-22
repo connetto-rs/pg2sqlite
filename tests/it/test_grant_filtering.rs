@@ -67,12 +67,15 @@ use std::cell::Cell;
 use diesel::prelude::*;
 use helpers::establish_connection;
 use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation},
+    prelude::{Pg2SqliteOptions, UuidRepresentation},
     warnings::TranslationWarning,
 };
 use rosetta_uuid::Uuid;
 
-use crate::{helpers, helpers::deployment::deployment};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, deployment::deployment},
+};
 
 diesel::define_sql_function! {
     /// Reports whether generated write guards are exempt.
@@ -294,7 +297,7 @@ fn a_read_only_grant_permits_reads_and_denies_writes() {
 /// `before`, created earlier.
 #[test]
 fn default_table_privileges_reach_only_tables_created_afterwards() {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(
             "CREATE ROLE app_user;\n\
              CREATE TABLE before (id INTEGER PRIMARY KEY);\n\

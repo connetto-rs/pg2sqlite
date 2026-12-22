@@ -28,10 +28,10 @@ fn a_ddl_column_no_relation_holds_is_refused_as_postgresql_refuses_it() {
     undefined("CREATE VIEW w AS SELECT nosuch FROM t;");
     undefined("CREATE VIEW w AS SELECT NoSuch FROM t;");
     undefined("CREATE TABLE c AS SELECT nosuch FROM t;");
-    undefined("CREATE TABLE g (a INT, b INT GENERATED ALWAYS AS (nosuch + 1) STORED);");
-    undefined("CREATE INDEX ON t (nosuch);");
+    undefined("CREATE TABLE g(a INT, b INT GENERATED ALWAYS AS (nosuch + 1) STORED);");
+    undefined("CREATE INDEX ON t(nosuch);");
     undefined("CREATE POLICY p ON t USING (nosuch = 1);");
-    undefined("CREATE TABLE k (a INT CHECK (nosuch > 0));");
+    undefined("CREATE TABLE k(a INT CHECK (nosuch > 0));");
 }
 
 #[test]
@@ -40,9 +40,9 @@ fn a_relation_no_schema_holds_is_refused_as_postgresql_refuses_it() {
         assert_refused(statement, pg::UNDEFINED_TABLE, r#"relation "nosuch" does not exist"#);
     };
     undefined("ALTER TABLE nosuch ADD COLUMN x INT;");
-    undefined("CREATE TABLE d (a INT REFERENCES nosuch (id));");
+    undefined("CREATE TABLE d(a INT REFERENCES nosuch(id));");
     assert_refused(
-        "CREATE TABLE t (id INT);",
+        "CREATE TABLE t(id INT);",
         pg::DUPLICATE_TABLE,
         r#"relation "t" already exists"#,
     );

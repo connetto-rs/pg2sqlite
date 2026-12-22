@@ -6,7 +6,9 @@
 //! - The translated SQL actually executes in SQLite (integration)
 
 use diesel::{RunQueryDsl, connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 enum Expectation {
     Keyword(&'static str),
@@ -64,7 +66,7 @@ fn set_operations_preserve_duplicates_and_set_membership() {
     }
 
     for (name, source, seeds, expectation) in SET_OPERATION_CASES {
-        let translated = Pg2Sqlite::default()
+        let translated = BothCatalogs::default()
             .sql(source)
             .unwrap_or_else(|error| panic!("{name} {error}"))
             .translate(&Pg2SqliteOptions::default())
@@ -145,7 +147,7 @@ fn an_untyped_literal_arm_takes_the_type_of_the_arms_beside_it() {
         "SELECT s.x::text AS label FROM (SELECT 'any' UNION SELECT tag FROM tags) AS s (x)",
         "WITH s (x) AS (SELECT tag FROM tags UNION ALL SELECT 'any') SELECT s.x::text AS label FROM s",
     ] {
-        let script = Pg2Sqlite::default()
+        let script = BothCatalogs::default()
             .sql(&format!("CREATE TABLE tags (tag TEXT NOT NULL); CREATE VIEW labels AS {view};"))
             .expect("parse")
             .translate_to_sql(&Pg2SqliteOptions::default())
@@ -175,7 +177,7 @@ fn an_untyped_literal_arm_takes_the_type_of_the_arms_beside_it() {
 /// always accepted by SQLite. The translator must refuse EXCEPT ALL.
 #[test]
 fn except_all_must_refuse_translation() {
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql("SELECT 1 EXCEPT ALL SELECT 1")
         .unwrap()
         .translate(&Pg2SqliteOptions::default())

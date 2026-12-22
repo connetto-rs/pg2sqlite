@@ -9,10 +9,10 @@
 //! transactions and leave the same rows.
 
 use diesel::{QueryResult, connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{Outcome, apply, fresh_database};
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 /// connetto-schema `f276257`'s tables reduced to the columns the check reads,
 /// with its body and triggers verbatim but for the identifier type.
@@ -53,7 +53,7 @@ struct Replica {
 }
 
 fn replica() -> Replica {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(SOURCE)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

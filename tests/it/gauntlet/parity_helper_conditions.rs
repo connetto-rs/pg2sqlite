@@ -28,12 +28,15 @@
 use std::sync::{Arc, Mutex};
 
 use diesel::{data_types::PgTimestamp, pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Script, SessionVariableMapping};
 use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
 
 use super::harness::apply_with_seed;
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{
+    catalogs::{BothCatalogs, on_server},
+    postgres as postgres_harness,
+};
 
 /// The owner every helper runs as, exempt from the policies it reads past.
 const OWNER: &str = "CREATE ROLE conditions_owner NOLOGIN BYPASSRLS;";
@@ -484,7 +487,7 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app;
 
 /// Each helper's policy over `docs`, one case per condition it carries or
 /// place its rows are read in.
-const CASES: [(&str, &str); 43] = [
+const CASES: [(&str, &str); 39] = [
     ("a joined row", "org_id IN (SELECT authz.member_orgs())"),
     ("a row cap over a joined row", "org_id IN (SELECT authz.administered_orgs())"),
     ("an anti-join, time bounds and a principal", "id IN (SELECT authz.granted_docs())"),
@@ -526,11 +529,6 @@ const CASES: [(&str, &str); 43] = [
     ("an arm reading another helper's rows", "org_id IN (SELECT authz.called_orgs())"),
     ("a set helper's rows", "org_id IN (SELECT member_orgs FROM authz.member_orgs())"),
     ("a set helper's rows under an alias", "org_id IN (SELECT o FROM authz.member_orgs() o)"),
-    ("a table helper's rows", "(org_id, kind) IN (SELECT * FROM authz.capped_kinds())"),
-    (
-        "a table helper's rows excluded",
-        "(org_id, kind) NOT IN (SELECT * FROM authz.capped_kinds())",
-    ),
     ("a table helper's column", "kind IN (SELECT capped.kind FROM authz.capped_kinds() capped)"),
     (
         "a table helper's columns renamed",
@@ -539,11 +537,6 @@ const CASES: [(&str, &str); 43] = [
     (
         "a table helper's column named with a space",
         "(org_id, kind) IN (SELECT \"org id\", kind FROM authz.spaced_kinds())",
-    ),
-    ("a table helper's argument", "(org_id, kind) IN (SELECT * FROM authz.kinds_for('page'))"),
-    (
-        "a table helper keeping no row for its argument",
-        "(org_id, kind) NOT IN (SELECT * FROM authz.kinds_for('file'))",
     ),
     (
         "a table helper's rows correlated",
@@ -567,6 +560,22 @@ struct Request {
     level: Option<&'static str>,
     email: Option<&'static str>,
 }
+
+/// The cases reading a table helper's rows through `*`, which PostgreSQL
+/// stores as the column list it expands to, so the parsed catalog holds the
+/// policy as written and these run over the server catalog alone.
+const STARRED_CASES: [(&str, &str); 4] = [
+    ("a table helper's rows", "(org_id, kind) IN (SELECT * FROM authz.capped_kinds())"),
+    (
+        "a table helper's rows excluded",
+        "(org_id, kind) NOT IN (SELECT * FROM authz.capped_kinds())",
+    ),
+    ("a table helper's argument", "(org_id, kind) IN (SELECT * FROM authz.kinds_for('page'))"),
+    (
+        "a table helper keeping no row for its argument",
+        "(org_id, kind) NOT IN (SELECT * FROM authz.kinds_for('file'))",
+    ),
+];
 
 /// What a session holds before any request, the user the harness sets on
 /// every connection and no other setting.
@@ -994,13 +1003,30 @@ fn postgres(policy: &str) -> postgres_harness::ServerDatabase {
     connection
 }
 
-/// The replica under `policy`, whose settings read what `request` holds.
-fn sqlite(policy: &str, request: &Arc<Mutex<Request>>) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+/// The translation of `policy` over both catalogs.
+fn over_both(policy: &str) -> Script {
+    BothCatalogs::default()
         .sql(&format!("{OWNER}{SCHEMA}{policy}"))
         .expect("parse")
         .translate(&options())
-        .unwrap_or_else(|error| panic!("pg2sqlite refused {policy}: {error}"));
+        .unwrap_or_else(|error| panic!("pg2sqlite refused {policy}: {error}"))
+}
+
+/// The translation of `policy` over the server catalog alone.
+fn over_server(policy: &str) -> Script {
+    let batch = Pg2Sqlite::default().sql(&format!("{OWNER}{SCHEMA}{policy}")).expect("parse");
+    on_server(&batch, |server| server.translate(&options()))
+        .unwrap_or_else(|error| panic!("pg2sqlite refused {policy}: {error}"))
+}
+
+/// The replica `translate` makes of `policy`, whose settings read what
+/// `request` holds.
+fn sqlite(
+    policy: &str,
+    request: &Arc<Mutex<Request>>,
+    translate: fn(&str) -> Script,
+) -> SqliteConnection {
+    let translated = translate(policy);
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
     let translated = translated.into_vec();
@@ -1051,11 +1077,23 @@ fn send(connection: &mut PgConnection, request: Request) {
 
 #[test]
 fn every_helper_condition_keeps_the_rows_postgresql_keeps() {
-    for (case, predicate) in CASES {
+    assert_cases(&CASES, over_both);
+}
+
+#[test]
+fn every_starred_helper_condition_keeps_the_rows_postgresql_keeps() {
+    assert_cases(&STARRED_CASES, over_server);
+}
+
+/// Asserts that the replica `translate` makes keeps the rows PostgreSQL
+/// keeps under each of `cases` and every request, and that some request
+/// keeps a row.
+fn assert_cases(cases: &[(&str, &str)], translate: fn(&str) -> Script) {
+    for (case, predicate) in cases {
         let read = policy(predicate);
         let mut source = postgres(&read);
         let current = Arc::new(Mutex::new(UNSENT));
-        let mut replica = sqlite(&read, &current);
+        let mut replica = sqlite(&read, &current, translate);
         let expected = visible(source.connection());
         assert_eq!(visible(&mut replica), expected, "{case} before any request");
         let mut kept_any = !expected.is_empty();
@@ -1108,7 +1146,7 @@ fn an_insert_checked_against_a_helpers_one_value_ends_as_on_postgresql() {
             format!("CREATE POLICY docs_insert ON docs FOR INSERT WITH CHECK ({predicate});");
         let mut source = postgres(&check);
         let current = Arc::new(Mutex::new(UNSENT));
-        let mut replica = sqlite(&check, &current);
+        let mut replica = sqlite(&check, &current, over_both);
         for (index, request) in REQUESTS.into_iter().enumerate() {
             send(source.connection(), request);
             *current.lock().expect("the request lock") = request;

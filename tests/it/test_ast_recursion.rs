@@ -12,7 +12,7 @@ use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection}
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use translate_helpers::translate_default as translate_all;
 
-use crate::helpers::translate as translate_helpers;
+use crate::helpers::{catalogs::BothCatalogs, translate as translate_helpers};
 
 const SCHEMA: &str = "
 CREATE TABLE t (
@@ -72,7 +72,7 @@ FOR EACH ROW EXECUTE FUNCTION fn_group_by();
 
 fn exec_translated(pg_sql: &str) {
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(pg_sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())

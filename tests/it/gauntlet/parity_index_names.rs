@@ -2,10 +2,13 @@
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use super::harness::execute_ddl;
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 const SOURCE: &str = r#"
 CREATE TABLE t (s TEXT, "Mixed Col" TEXT, n INTEGER);
@@ -115,7 +118,7 @@ fn unnamed_indexes_take_postgresql_names() {
     postgres_harness::apply(postgres.connection(), SOURCE)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the source: {error}"));
 
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(SOURCE)
         .unwrap()
         .translate(&options())

@@ -6,7 +6,7 @@
 use diesel::{Connection, RunQueryDsl, SqliteConnection};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{is_user_statement, translate_pg, user_statement_of};
+use crate::helpers::{is_user_statement, user_statement_of};
 
 /// Translates `pg` with `options`, applies every emitted statement other than
 /// the first of `kind`, and returns the connection alongside that statement.
@@ -19,7 +19,8 @@ use crate::helpers::{is_user_statement, translate_pg, user_statement_of};
 /// Panics when translation fails, when no statement of `kind` is emitted, or
 /// when an applied statement is rejected.
 fn setup_and_probe(pg: &str, options: &Pg2SqliteOptions, kind: &str) -> (SqliteConnection, String) {
-    let statements = translate_pg(pg, options).expect("translation should succeed");
+    let statements =
+        crate::helpers::translate_pg_parserdb(pg, options).expect("translation should succeed");
     let probe = user_statement_of(&statements, kind).clone();
     let mut connection = SqliteConnection::establish(":memory:").expect("open");
     for statement in statements.iter().filter(|statement| !is_user_statement(statement, kind)) {

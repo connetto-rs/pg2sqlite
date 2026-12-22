@@ -85,7 +85,7 @@ fn spatial_reads_and_writes_use_an_rtree_only_for_indexed_tables() {
                 statement.replace("{table}", "indexed_grid"),
                 statement.replace("{table}", "unindexed_grid")
             );
-            let translated = helpers::translate_pg(&full_sql, &options).expect(kind);
+            let translated = helpers::translate_pg_parserdb(&full_sql, &options).expect(kind);
             let statements: Vec<&str> = translated
                 .iter()
                 .map(String::as_str)

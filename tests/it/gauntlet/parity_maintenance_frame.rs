@@ -4,10 +4,10 @@
 //! `UPDATE`, the row before the write as `OLD`.
 
 use diesel::{QueryResult, connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{Outcome, apply, fresh_database};
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 mod schema {
     diesel::table! {
@@ -58,7 +58,7 @@ fn engines(batch: &str) -> (postgres_harness::ServerDatabase, SqliteConnection, 
     apply(postgres.connection(), batch)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(batch)
         .expect("parse")
         .translate_to_sql(&options)

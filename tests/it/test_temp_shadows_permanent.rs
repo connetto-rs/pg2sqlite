@@ -1,6 +1,6 @@
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::run_translated::run_translated_default;
+use crate::helpers::{catalogs::BothCatalogs, run_translated::run_translated_default};
 
 #[test]
 fn temporary_trigger_cannot_write_a_shadowed_permanent_table() {
@@ -108,7 +108,7 @@ fn temp_shadows_statement_targets_preserve_their_database() {
 
 #[test]
 fn foreign_keys_keep_the_parent_their_name_reached_when_declared() {
-    let emitted = Pg2Sqlite::default()
+    let emitted = BothCatalogs::default()
         .sql(
             "CREATE TABLE p (id INT PRIMARY KEY);
              ALTER TABLE p ENABLE ROW LEVEL SECURITY;
@@ -197,4 +197,21 @@ fn temp_shadows_dropping_column_trigger_preserves_other_owner() {
         SELECT value FROM audit ORDER BY value;",
     );
     assert_eq!(rows, ["3", "4", "6"].map(|value| Some(value.to_string())));
+}
+
+/// A view reading a temporary table is temporary even when written without
+/// `TEMP`, so it shadows the permanent view of its name. PostgreSQL 18
+/// answers 2 through the bare name and 1 through `public`.
+#[test]
+fn a_view_reading_a_temporary_table_shadows_the_permanent_view() {
+    let rows = run_translated_default(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);
+         CREATE VIEW v AS SELECT id FROM t;
+         CREATE TEMP TABLE tt (id INTEGER PRIMARY KEY);
+         CREATE VIEW v AS SELECT id FROM tt;
+         INSERT INTO t VALUES (1);
+         INSERT INTO tt VALUES (2);
+         SELECT id FROM v UNION ALL SELECT id FROM public.v;",
+    );
+    assert_eq!(rows, [Some("2".to_owned()), Some("1".to_owned())]);
 }

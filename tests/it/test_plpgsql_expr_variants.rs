@@ -3,7 +3,6 @@
 //! F1: Collate, Position, Ceil/Floor arms missing from catch-all
 //! F2: AtTimeZone only recurses timestamp, not time_zone
 
-use helpers::translate_sql;
 use pg2sqlite::prelude::UuidRepresentation;
 
 use crate::helpers;
@@ -33,7 +32,7 @@ fn plpgsql_at_time_zone_is_transformed() {
         $$ LANGUAGE plpgsql;
         CREATE TRIGGER tz_trigger BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tz_fn();
         "#;
-    let sql_str = translate_sql(sql, &options).unwrap();
+    let sql_str = helpers::translate_sql_parserdb(sql, &options).unwrap();
     let lower = sql_str.to_lowercase();
 
     assert!(
@@ -50,6 +49,6 @@ fn plpgsql_at_time_zone_is_transformed() {
     );
     // Execute the emitted DDL to prove real SQLite accepts the translated
     // schema.
-    let stmts = helpers::translate_pg(sql, &options).unwrap();
+    let stmts = helpers::translate_pg_parserdb(sql, &options).unwrap();
     helpers::apply_bare_statements(&stmts);
 }

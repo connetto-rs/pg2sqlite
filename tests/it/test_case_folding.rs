@@ -11,11 +11,13 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::{case_fold_functions, run_translated::run_translated_with};
+use crate::helpers::{
+    case_fold_functions, catalogs::BothCatalogs, run_translated::run_translated_with,
+};
 
 /// The last statement of a translation under `options`, which is the probe.
 fn probe(pg: &str, options: &Pg2SqliteOptions) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(options)

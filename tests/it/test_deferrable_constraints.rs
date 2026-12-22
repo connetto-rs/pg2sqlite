@@ -7,9 +7,9 @@
 //! `condeferrable=true`, while SQLite needs the keyword spelled out.
 
 use diesel::{Connection, RunQueryDsl, SqliteConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// Rows a deferred foreign key points at.
@@ -103,7 +103,7 @@ fn foreign_key_checks_follow_the_declared_timing() {
 /// Translates `pg` and returns the error, or the emitted SQL when it wrongly
 /// succeeds.
 fn reject(pg: &str) -> String {
-    match Pg2Sqlite::default()
+    match BothCatalogs::default()
         .sql(pg)
         .expect("script should parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

@@ -3,7 +3,9 @@
 //! Every assertion executes the emitted SQL against in-memory SQLite.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// The fixture every predicate test shares: one well-formed object, one
 /// well-formed array, one scalar, and one string that is not JSON at all.
@@ -15,7 +17,7 @@ INSERT INTO docs (id, payload) VALUES (4, 'not json');
 "#;
 
 fn translate(pg: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)?
         .translate_to_sql(&Pg2SqliteOptions::default())
         .map(pg2sqlite::script::Script::into_vec)

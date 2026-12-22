@@ -10,7 +10,7 @@ use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 
 use crate::helpers;
 fn translate_with_sqlitegis(sql: &str) -> Result<Vec<String>, Error> {
-    helpers::translate_pg(sql, &Pg2SqliteOptions::default().with_sqlitegis_enabled())
+    helpers::translate_pg_parserdb(sql, &Pg2SqliteOptions::default().with_sqlitegis_enabled())
 }
 
 fn user_select(stmts: &[String]) -> String {
@@ -61,8 +61,8 @@ fn spatial_filtering_preserves_queries_without_safe_index_narrowing() {
     for &(name, source, kind, absent, lowercase) in &[
         (
             "st_disjoint_does_not_rewrite",
-            "CREATE TABLE features (id INTEGER PRIMARY KEY, geom geometry); \
-              CREATE INDEX features_geom_idx ON features USING gist (geom); \
+            "CREATE TABLE features(id INTEGER PRIMARY KEY, geom geometry); \
+              CREATE INDEX features_geom_idx ON features USING gist(geom); \
               SELECT id FROM features \
                WHERE ST_Disjoint(geom, ST_MakeEnvelope(0, 0, 10, 10));",
             "SELECT",
@@ -71,7 +71,7 @@ fn spatial_filtering_preserves_queries_without_safe_index_narrowing() {
         ),
         (
             "intersects_on_unindexed_column_does_not_rewrite",
-            "CREATE TABLE features (id INTEGER PRIMARY KEY, g geometry); \
+            "CREATE TABLE features(id INTEGER PRIMARY KEY, g geometry); \
               SELECT id FROM features \
                WHERE ST_Intersects(g, ST_MakeEnvelope(0, 0, 10, 10));",
             "SELECT",
@@ -80,8 +80,8 @@ fn spatial_filtering_preserves_queries_without_safe_index_narrowing() {
         ),
         (
             "or_in_where_disables_rewrite",
-            "CREATE TABLE features (id INTEGER PRIMARY KEY, geom geometry, kind text); \
-              CREATE INDEX features_geom_idx ON features USING gist (geom); \
+            "CREATE TABLE features(id INTEGER PRIMARY KEY, geom geometry, kind text); \
+              CREATE INDEX features_geom_idx ON features USING gist(geom); \
               SELECT id FROM features \
                WHERE ST_Intersects(geom, ST_MakeEnvelope(0, 0, 10, 10)) OR kind = 'pinned';",
             "SELECT",
@@ -90,8 +90,8 @@ fn spatial_filtering_preserves_queries_without_safe_index_narrowing() {
         ),
         (
             "non_simple_first_arg_disables_rewrite",
-            "CREATE TABLE features (id INTEGER PRIMARY KEY, geom geometry); \
-              CREATE INDEX features_geom_idx ON features USING gist (geom); \
+            "CREATE TABLE features(id INTEGER PRIMARY KEY, geom geometry); \
+              CREATE INDEX features_geom_idx ON features USING gist(geom); \
               SELECT id FROM features \
                WHERE ST_Intersects(ST_Buffer(geom, 1.0), ST_MakeEnvelope(0, 0, 10, 10));",
             "SELECT",
@@ -100,8 +100,8 @@ fn spatial_filtering_preserves_queries_without_safe_index_narrowing() {
         ),
         (
             "update_without_where_does_not_rewrite",
-            "CREATE TABLE features (id INTEGER PRIMARY KEY, geom geometry, name text); \
-              CREATE INDEX features_geom_idx ON features USING gist (geom); \
+            "CREATE TABLE features(id INTEGER PRIMARY KEY, geom geometry, name text); \
+              CREATE INDEX features_geom_idx ON features USING gist(geom); \
               UPDATE features SET name = 'all';",
             "UPDATE",
             "_rtree",
@@ -130,9 +130,9 @@ fn spatial_filtering_preserves_queries_without_safe_index_narrowing() {
 #[test]
 fn join_in_from_disables_rewrite() {
     // Multi-table FROM list. v1 conservatively skips these.
-    let pg = "CREATE TABLE features (id INTEGER PRIMARY KEY, geom geometry); \
-              CREATE INDEX features_geom_idx ON features USING gist (geom); \
-              CREATE TABLE tags (feature_id INTEGER, label text); \
+    let pg = "CREATE TABLE features(id INTEGER PRIMARY KEY, geom geometry); \
+              CREATE INDEX features_geom_idx ON features USING gist(geom); \
+              CREATE TABLE tags(feature_id INTEGER, label text); \
               SELECT f.id FROM features f JOIN tags t ON t.feature_id = f.id \
                WHERE ST_Intersects(f.geom, ST_MakeEnvelope(0, 0, 10, 10));";
     let stmts = translate_with_sqlitegis(pg).expect("translate");
@@ -146,8 +146,8 @@ fn join_in_from_disables_rewrite() {
 
 #[test]
 fn update_indexed_column_rewrites_via_rtree() {
-    let pg = "CREATE TABLE features (id INTEGER PRIMARY KEY, geom geometry, name text); \
-              CREATE INDEX features_geom_idx ON features USING gist (geom); \
+    let pg = "CREATE TABLE features(id INTEGER PRIMARY KEY, geom geometry, name text); \
+              CREATE INDEX features_geom_idx ON features USING gist(geom); \
               UPDATE features SET name = 'hit' \
                WHERE ST_Intersects(geom, ST_MakeEnvelope(0, 0, 10, 10));";
     let stmts = translate_with_sqlitegis(pg).expect("translate");

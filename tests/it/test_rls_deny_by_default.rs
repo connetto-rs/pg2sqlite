@@ -23,9 +23,12 @@
 //! emitted script applies.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
-use crate::helpers::deployment::{caller, deployment};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{caller, deployment},
+};
 
 diesel::define_sql_function! {
     /// Resolves the session user the RLS policies compare rows against.
@@ -107,7 +110,7 @@ fn apply(schema: &str, opts: &Pg2SqliteOptions) -> SqliteConnection {
 }
 
 fn translate(schema: &str, opts: &Pg2SqliteOptions) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(opts)

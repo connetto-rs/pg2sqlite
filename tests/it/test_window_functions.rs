@@ -10,9 +10,8 @@
 #![allow(dead_code)]
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use translate_helpers::translate_default_err as translate_err;
 
-use crate::{helpers, helpers::translate as translate_helpers};
+use crate::helpers;
 
 /// Applies every non-query statement on a bare in-memory SQLite connection.
 ///
@@ -512,7 +511,7 @@ fn window_rankings_preserve_partitions_gaps_and_buckets() {
 fn window_null_treatment_is_refused() {
     for function in ["lag(a)", "lead(a)", "first_value(a)", "last_value(a)", "nth_value(a, 2)"] {
         for clause in ["IGNORE NULLS", "RESPECT NULLS"] {
-            let err = translate_err(&format!(
+            let err = crate::helpers::translate::translate_default_err_parserdb(&format!(
                 "CREATE TABLE t (a INTEGER, b INTEGER); \
                  SELECT {function} {clause} OVER (ORDER BY b) FROM t;"
             ));

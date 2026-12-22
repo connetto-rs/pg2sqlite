@@ -26,8 +26,10 @@ fn delete_using_converts_to_exists() {
 /// run raw as the output under test.
 mod delete_alias {
     use diesel::{connection::SimpleConnection, prelude::*, sql_types::Integer};
-    use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+    use pg2sqlite::prelude::Pg2SqliteOptions;
     use sqlparser::ast::Statement;
+
+    use crate::helpers::catalogs::BothCatalogs;
 
     diesel::table! {
         t (id) {
@@ -47,7 +49,7 @@ mod delete_alias {
     const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL);";
 
     fn prepared(source: &str) -> (SqliteConnection, String) {
-        let statements = Pg2Sqlite::default()
+        let statements = BothCatalogs::default()
             .sql(&format!("{SCHEMA}\n{source}"))
             .unwrap()
             .translate(&Pg2SqliteOptions::default())

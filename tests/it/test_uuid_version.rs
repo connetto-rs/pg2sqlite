@@ -17,9 +17,9 @@
 //! assumed.
 
 use helpers::translate_pg;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 fn without_v7() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob)
@@ -46,9 +46,7 @@ fn the_two_generator_names_are_configured_separately() {
 #[test]
 fn the_declared_v7_function_reverses_to_uuidv7() {
     let options = without_v7().with_uuid_v7_function_name("uuid7");
-    let translator = Pg2Sqlite::default().sql("CREATE TABLE t (id INT);").expect("parse");
-    let schema = translator.build_schema().expect("build the schema");
-    let reversed =
-        translator.reverse_sql("SELECT uuid7();", &schema, &options).expect("reverse translate");
+    let translator = BothCatalogs::default().sql("CREATE TABLE t (id INT);").expect("parse");
+    let reversed = translator.reverse_sql("SELECT uuid7();", &options).expect("reverse translate");
     assert!(reversed.last().expect("a statement").to_string().contains("uuidv7()"));
 }

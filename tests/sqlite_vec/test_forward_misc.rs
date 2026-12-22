@@ -6,10 +6,13 @@
 //! - Forward function translation edge cases (function.rs)
 
 use diesel::connection::SimpleConnection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use translate_helpers::translate_default as translate;
 
-use crate::{helpers, helpers::translate as translate_helpers};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, translate as translate_helpers},
+};
 
 #[test]
 fn hamming_distance_operator() {
@@ -21,9 +24,9 @@ fn hamming_distance_operator() {
         );
         SELECT * FROM items ORDER BY bits <~> '[1,0,1]'::vector;
     ";
-    let output = translate(sql);
+    let output = translate_helpers::translate_default_parserdb(sql);
     assert!(output.contains("vec_distance_hamming"), "Expected vec_distance_hamming: {output}");
-    execute_emitted(sql);
+    execute_emitted_parserdb(sql);
 }
 
 #[test]
@@ -106,7 +109,7 @@ fn before_trigger_on_rls_table() {
         .with_acting_role("authenticated")
         .with_rls_audit_table_name("rls_audit".to_string())
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
-    let output = Pg2Sqlite::default()
+    let output = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&options)
@@ -127,8 +130,25 @@ fn execute_emitted(sql: &str) {
     execute_emitted_with_options(sql, &Pg2SqliteOptions::default());
 }
 
+fn execute_emitted_parserdb(sql: &str) {
+    execute_emitted_with_options_parserdb(sql, &Pg2SqliteOptions::default());
+}
+
 fn execute_emitted_with_options(sql: &str, options: &Pg2SqliteOptions) {
     let script = helpers::translate_script(sql, options).expect("translation should succeed");
+    helpers::register_sqlite_vec();
+    let mut connection = helpers::establish_connection();
+    script.register_functions(&mut connection).expect("register helper functions");
+    for statement in script.iter() {
+        connection
+            .batch_execute(&format!("{statement};"))
+            .unwrap_or_else(|error| panic!("emitted statement failed: {error}\n{statement}"));
+    }
+}
+
+fn execute_emitted_with_options_parserdb(sql: &str, options: &Pg2SqliteOptions) {
+    let script =
+        helpers::translate_script_parserdb(sql, options).expect("translation should succeed");
     helpers::register_sqlite_vec();
     let mut connection = helpers::establish_connection();
     script.register_functions(&mut connection).expect("register helper functions");

@@ -90,3 +90,50 @@ fn rls_policy_function_argument_order_by_checks_correlated_columns()
     );
     Ok(())
 }
+
+/// PostgreSQL 18 stores the policy's reads of a `VALUES` list's columns as
+/// `g.n`, so the qualifier drops as it does for a table's columns and the
+/// view reads as written.
+#[test]
+fn rls_policy_over_a_values_list_reads_its_columns_as_written()
+-> Result<(), Box<dyn std::error::Error>> {
+    let output = translate(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY); \
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY psel ON items FOR SELECT USING \
+         (EXISTS (SELECT 1 FROM (VALUES (1), (2)) AS g(n) WHERE n = id AND n > '0'::int));",
+    )?;
+    assert!(output.contains("WHERE n = id AND n > 0"), "{output}");
+    Ok(())
+}
+
+/// A `WITH` query declared inside another one's scope hides the outer one of
+/// its name, so the inner `SELECT` reads the inner query's column as written.
+#[test]
+fn rls_policy_over_a_shadowing_with_query_reads_the_innermost_one() {
+    let output = translate(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY); \
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY psel ON items FOR SELECT USING \
+         (id IN (WITH a AS (SELECT 1 AS x) SELECT y FROM \
+         (WITH a AS (SELECT 1 AS y) SELECT y FROM a WHERE y > '0'::int) AS s));",
+    )
+    .expect("the policy translates");
+    assert!(output.contains("SELECT y FROM a WHERE y > 0"), "{output}");
+}
+
+/// PostgreSQL 18 stores the policy's reads of a `WITH` query's columns as
+/// `a.x`, so the qualifier drops as it does for a table's columns and the
+/// view reads as written.
+#[test]
+fn rls_policy_over_a_with_query_reads_its_columns_as_written()
+-> Result<(), Box<dyn std::error::Error>> {
+    let output = translate(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY); \
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY psel ON items FOR SELECT USING \
+         (id IN (WITH a AS (SELECT 1 AS x) SELECT x FROM a WHERE x > '0'::int));",
+    )?;
+    assert!(output.contains("SELECT x FROM a WHERE x > 0"), "{output}");
+    Ok(())
+}

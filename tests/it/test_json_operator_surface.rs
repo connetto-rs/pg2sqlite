@@ -11,7 +11,7 @@
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 const DOCUMENT: &str = "CREATE TABLE jd (d jsonb);
      INSERT INTO jd VALUES ('{\"a\":1,\"s\":\"x\"}');";
@@ -19,6 +19,13 @@ const DOCUMENT: &str = "CREATE TABLE jd (d jsonb);
 /// The rows of `SELECT <expression> FROM jd` over that document.
 fn answer(expression: &str) -> Vec<Option<String>> {
     run_translated_with(
+        &format!("{DOCUMENT} SELECT {expression} FROM jd;"),
+        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+    )
+}
+
+fn answer_parserdb(expression: &str) -> Vec<Option<String>> {
+    crate::helpers::run_translated::run_translated_with_parserdb(
         &format!("{DOCUMENT} SELECT {expression} FROM jd;"),
         &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
     )
@@ -32,8 +39,24 @@ fn script(pg: &str) -> Vec<Option<String>> {
     )
 }
 
+fn script_parserdb(pg: &str) -> Vec<Option<String>> {
+    crate::helpers::run_translated::run_translated_with_parserdb(
+        pg,
+        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+    )
+}
+
 /// The refusal `pg` earns.
 fn refusal(pg: &str) -> String {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("fixture parses")
+        .translate(&crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .expect_err("expected a refusal")
+        .to_string()
+}
+
+fn refusal_parserdb(pg: &str) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("fixture parses")
@@ -89,15 +112,18 @@ fn the_length_of_a_non_array_is_not_a_number() {
     // PostgreSQL: ERROR: cannot get array length of a non-array. SQLite
     // cannot raise inside an expression, so the answer is NULL rather than
     // the 0 it used to give.
-    assert_eq!(answer("jsonb_array_length(d)"), vec![None]);
-    assert_eq!(script("SELECT jsonb_array_length('[1,2,3]'::jsonb);"), vec![Some("3".to_string())]);
+    assert_eq!(answer_parserdb("jsonb_array_length(d)"), vec![None]);
+    assert_eq!(
+        script_parserdb("SELECT jsonb_array_length('[1,2,3]'::jsonb);"),
+        vec![Some("3".to_string())]
+    );
 }
 
 #[test]
 fn an_untyped_argument_to_to_jsonb_is_refused() {
     // PostgreSQL: could not determine polymorphic type because input has
     // type unknown.
-    let message = refusal("SELECT to_jsonb('x');");
+    let message = refusal_parserdb("SELECT to_jsonb('x');");
     assert!(message.to_lowercase().contains("type"), "{message}");
 }
 

@@ -15,7 +15,7 @@
 use diesel::Connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::raw_query::FromCell;
+use crate::helpers::{catalogs::BothCatalogs, raw_query::FromCell};
 
 #[diesel::declare_sql_function]
 extern "SQL" {
@@ -30,6 +30,17 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translate(pg: &str) -> String {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&options())
+        .expect("translate")
+        .into_vec()
+        .pop()
+        .expect("a probe statement")
+}
+
+fn translate_parserdb(pg: &str) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -75,7 +86,7 @@ fn cubing_the_answer_returns_the_operand() {
 
 #[test]
 fn cbrt_still_needs_the_math_functions_option() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql("SELECT cbrt(-8);")
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -88,10 +99,14 @@ fn cbrt_still_needs_the_math_functions_option() {
 /// recover the `cbrt` spelling.
 #[test]
 fn the_emitted_shape_reverses_to_valid_postgresql() {
-    let translator = Pg2Sqlite::default().sql("CREATE TABLE t (x REAL);").expect("parse");
+    let translator = Pg2Sqlite::default().sql("CREATE TABLE t(x REAL);").expect("parse");
     let schema = translator.build_schema().expect("build the schema");
     let restored = translator
-        .reverse_sql(&format!("{};", translate("SELECT cbrt(x) FROM t;")), &schema, &options())
+        .reverse_sql(
+            &format!("{};", translate_parserdb("SELECT cbrt(x) FROM t;")),
+            &schema,
+            &options(),
+        )
         .expect("reverse translate")
         .pop()
         .expect("a statement")

@@ -5,9 +5,9 @@ use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Placement, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Placement, UuidRepresentation};
 
-use crate::helpers::establish_connection;
+use crate::helpers::{catalogs::BothCatalogs, establish_connection};
 
 diesel::table! {
     inputs (id) {
@@ -87,7 +87,8 @@ struct Replica {
 
 impl Replica {
     fn new(source: &str, options: &Pg2SqliteOptions, attached: bool) -> Self {
-        let script = Pg2Sqlite::default().sql(source).unwrap().translate_to_sql(options).unwrap();
+        let script =
+            BothCatalogs::default().sql(source).unwrap().translate_to_sql(options).unwrap();
         let mut connection = establish_connection();
         if attached {
             connection.batch_execute("ATTACH ':memory:' AS shared").unwrap();
@@ -228,8 +229,12 @@ fn attached_generated_body_storage_stays_in_main_and_out_of_the_manifest() {
     let options = options()
         .with_server_derived_write_function("derived_policy")
         .with_attached_tables("shared", ["outputs"]);
-    let manifest =
-        Pg2Sqlite::default().sql(&source).unwrap().translation_manifest(&options).unwrap().tables;
+    let manifest = BothCatalogs::default()
+        .sql(&source)
+        .unwrap()
+        .translation_manifest(&options)
+        .unwrap()
+        .tables;
     let mut logical_names: Vec<&str> =
         manifest.iter().map(|entry| entry.logical.as_str()).collect();
     logical_names.sort_unstable();
@@ -323,7 +328,7 @@ fn helper_unnamed_parameter_is_refused() {
         capture_source("PERFORM unnamed_argument(1);")
     );
     let error =
-        Pg2Sqlite::default().sql(&source).unwrap().translate_to_sql(&options()).unwrap_err();
+        BothCatalogs::default().sql(&source).unwrap().translate_to_sql(&options()).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("unnamed_argument"), "{message}");
     assert!(message.contains("declares a parameter only $n reaches"), "{message}");

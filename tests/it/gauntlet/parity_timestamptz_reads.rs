@@ -432,6 +432,21 @@ fn the_reads_name_the_zone_they_cannot_resolve() {
     }
 }
 
+fn refusal_parserdb(expression: &str, options: &Pg2SqliteOptions) -> String {
+    use super::timestamptz_harness::{GRANT, ROLES, TABLE, select};
+
+    crate::helpers::translate_pg_parserdb(
+        &format!(
+            "{}{ROLES}{TABLE}{GRANT}{};",
+            crate::helpers::catalogs::CLUSTER_ROLES,
+            select(expression)
+        ),
+        options,
+    )
+    .expect_err("pg2sqlite refuses the expression")
+    .to_string()
+}
+
 /// `to_char` refuses the operands and formats PostgreSQL refuses.
 #[test]
 fn to_char_refuses_what_postgresql_refuses() {
@@ -439,11 +454,11 @@ fn to_char_refuses_what_postgresql_refuses() {
         ("to_char(time '12:00', 'HH24 OF')", "interval value"),
         ("to_char(timetz '12:00+00', 'OF')", "time with time zone"),
     ] {
-        let error = refusal(expression, &zoned("UTC"));
+        let error = refusal_parserdb(expression, &zoned("UTC"));
         assert!(error.contains(needle), "{expression}: {error}");
     }
     for opts in [zoned("UTC"), options("Europe/Rome")] {
-        let error = refusal("to_char(at, 'HH24 OF \"x')", &opts);
+        let error = refusal_parserdb("to_char(at, 'HH24 OF \"x')", &opts);
         assert!(error.contains("unterminated quote"), "{error}");
     }
 }

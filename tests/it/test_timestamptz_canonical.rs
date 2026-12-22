@@ -5,10 +5,10 @@
 //! live change of one row have to be byte-identical, so every write the
 //! translation emits into a `timestamptz` column produces that one form.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::{run_translated_utc, run_translated_with};
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 fn rows(pg: &str) -> Vec<Option<String>> {
     run_translated_with(pg, &Pg2SqliteOptions::default())
@@ -82,8 +82,8 @@ fn a_value_crossing_between_zoned_and_zoneless_columns_takes_the_target_form() {
 
 #[test]
 fn the_canonical_form_reverses_to_now_or_a_timestamptz_cast() {
-    let translator = Pg2Sqlite::default().sql("CREATE TABLE t (at timestamptz);").expect("parse");
-    let schema = translator.build_schema().expect("schema");
+    let translator =
+        BothCatalogs::default().sql("CREATE TABLE t (at timestamptz);").expect("parse");
     for (sqlite, postgres) in [
         ("SELECT strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now')", "SELECT NOW()"),
         (
@@ -92,7 +92,7 @@ fn the_canonical_form_reverses_to_now_or_a_timestamptz_cast() {
         ),
     ] {
         let reversed =
-            translator.reverse_sql(sqlite, &schema, &Pg2SqliteOptions::default()).expect("reverse");
+            translator.reverse_sql(sqlite, &Pg2SqliteOptions::default()).expect("reverse");
         assert_eq!(
             reversed.iter().map(ToString::to_string).collect::<Vec<_>>(),
             [postgres],
@@ -103,7 +103,6 @@ fn the_canonical_form_reverses_to_now_or_a_timestamptz_cast() {
     translator
         .reverse_sql(
             "SELECT strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now', '+1 day')",
-            &schema,
             &Pg2SqliteOptions::default(),
         )
         .expect_err("the modifier has no PostgreSQL form here");

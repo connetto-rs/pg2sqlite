@@ -5,11 +5,12 @@
 //! and a function whose call does not translate, refuse the translation.
 
 use diesel::{connection::SimpleConnection, prelude::*, sql_types};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const NOTES: &str = "
-CREATE ROLE postgres;
 CREATE ROLE app;
 CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
 GRANT SELECT, INSERT ON notes TO app;
@@ -28,15 +29,26 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translated(source: &str, options: &Pg2SqliteOptions) -> pg2sqlite::script::Script<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .expect("parse")
         .translate_to_sql(options)
         .unwrap_or_else(|error| panic!("the schema should translate: {error}"))
 }
 
+fn translated_parserdb(
+    source: &str,
+    options: &Pg2SqliteOptions,
+) -> pg2sqlite::script::Script<String> {
+    crate::helpers::translate_script_parserdb(
+        &format!("{}{source}", crate::helpers::catalogs::CLUSTER_ROLES),
+        options,
+    )
+    .unwrap_or_else(|error| panic!("the schema should translate: {error}"))
+}
+
 fn refusal(source: &str) -> String {
-    match Pg2Sqlite::default().sql(source).expect("parse").translate_to_sql(&options()) {
+    match BothCatalogs::default().sql(source).expect("parse").translate_to_sql(&options()) {
         Ok(script) => panic!("translated where a refusal was due: {:#?}", script.functions),
         Err(error) => error.to_string(),
     }
@@ -174,7 +186,7 @@ fn a_function_off_the_search_path_is_not_registered() {
 /// the replica registers nothing of its own under that name.
 #[test]
 fn a_function_the_destination_registers_is_left_to_it() {
-    let script = translated(
+    let script = translated_parserdb(
         &format!(
             "{NOTES}CREATE FUNCTION public.non_empty(label TEXT) RETURNS BOOLEAN LANGUAGE c STRICT \
              AS '$libdir/labels', 'non_empty';

@@ -58,7 +58,7 @@ fn replay_preserves_savepoint_bindings_and_discards_uncommitted_catalog_changes(
         ),
         (
             "released_catalog_changes_remain_owned_by_the_transaction",
-            "CREATE TEMP TABLE t(id INT);
+            "BEGIN; CREATE TEMP TABLE t(id INT); COMMIT;
          BEGIN;
          SAVEPOINT seed;
          ALTER TABLE t ADD COLUMN extra INT NOT NULL;

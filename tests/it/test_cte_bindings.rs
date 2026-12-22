@@ -1,10 +1,12 @@
 //! PostgreSQL common-table-expression bindings survive SQLite translation.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 fn query_rows(source: &str) -> Vec<i64> {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(source)
         .expect("parse source")
         .translate(&Pg2SqliteOptions::default())

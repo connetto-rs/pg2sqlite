@@ -5,11 +5,10 @@
 //! PostgreSQL. Numbering follows SQLite's own bind-index rule so a single bind
 //! vector drives both the SQLite original and the PostgreSQL translation.
 
-use pg2sqlite::{
-    errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-};
+use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const SCHEMA: &str = "CREATE TABLE t (a INT, b INT, c INT, d INT);";
 
@@ -18,10 +17,9 @@ fn reverse(sqlite_sql: &str) -> String {
 }
 
 fn reverse_result(sqlite_sql: &str) -> Result<String, Error> {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(SCHEMA).unwrap();
     let options = Pg2SqliteOptions::default();
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, &options)?;
+    let stmts = translator.reverse_sql(sqlite_sql, &options)?;
     Ok(stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
 }
 

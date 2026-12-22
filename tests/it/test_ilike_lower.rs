@@ -6,9 +6,9 @@
 //! case-sensitive and ILIKE semantics are lost.  The correct translation is
 //! `lower(expr) LIKE lower(pattern)`, which is pragma-independent.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// Default options for a server whose `LC_CTYPE` is `C`, since these tests
 /// fold ASCII text.
@@ -38,7 +38,7 @@ fn an_escaped_wildcard_survives_the_lowering() {
 /// pattern instead of escaping in it, so it is refused rather than folded.
 #[test]
 fn an_escape_whose_lowering_grows_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql("SELECT 'a' ILIKE 'a' ESCAPE 'İ';")
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())

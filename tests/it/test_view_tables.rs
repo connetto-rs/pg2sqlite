@@ -7,12 +7,10 @@
 //! answers are PostgreSQL 18's for the same script and statements.
 
 use diesel::{prelude::*, sql_types::Text};
-use pg2sqlite::prelude::{
-    ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, WrapperKind, postgres_error,
-};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions, WrapperKind, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers::{self, deployment::deployment};
+use crate::helpers::{self, catalogs::BothCatalogs, deployment::deployment};
 
 diesel::define_sql_function! {
     /// Whether the server is delivering rows past the generated guards.
@@ -139,7 +137,7 @@ fn refusal(result: QueryResult<usize>) -> sqlstate::SqlState {
 
 /// The refusal translating `views` over the schema for `app` answers.
 fn refused(views: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&script(views))
         .expect("parse")
         .translate_to_sql(&acting())
@@ -295,7 +293,7 @@ fn an_instead_of_trigger_on_a_view_held_as_a_table_is_refused() {
 
 #[test]
 fn the_manifest_names_the_view_held_as_a_table() {
-    let manifest = Pg2Sqlite::default()
+    let manifest = BothCatalogs::default()
         .sql(&script(&format!(
             "{MOVES}
              GRANT SELECT ON owners TO app;
@@ -367,7 +365,11 @@ fn a_view_whose_rows_the_table_cannot_key_is_refused() {
         ),
         (
             "CREATE VIEW counted AS SELECT s.id FROM (SELECT id FROM resources) AS s",
-            "which declares no primary key",
+            "reads derived table s, which declares no primary key",
+        ),
+        (
+            "CREATE VIEW counted AS SELECT id FROM (SELECT id FROM resources)",
+            "reads derived table unnamed_subquery, which declares no primary key",
         ),
         (
             "CREATE TABLE notes (body TEXT);
@@ -384,6 +386,21 @@ fn a_view_whose_rows_the_table_cannot_key_is_refused() {
         ));
         assert!(error.contains(reason), "{views}: {error}");
     }
+}
+
+/// A view joining a function's rows reads a relation with no key, named as
+/// written.
+#[test]
+fn a_view_joining_a_function_factor_is_refused_naming_it() {
+    let error = refused(
+        "CREATE VIEW counted AS SELECT r.id, u.n FROM resources r, unnest(ARRAY[1, 2]) AS u(n);
+         ALTER VIEW counted OWNER TO mover;
+         GRANT SELECT ON counted TO app;",
+    );
+    assert!(
+        error.contains("reads UNNEST(ARRAY[1, 2]) AS u (n), which declares no primary key"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -5,13 +5,16 @@ use diesel::{RunQueryDsl, SqliteConnection, prelude::*};
 use pg2sqlite::{
     errors::{Error, RefusalCategory, TranslationDirection},
     options::Pg2SqliteOptions,
-    prelude::{Pg2Sqlite, Translator},
+    prelude::Translator,
 };
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{Expr, Ident, OrderByExpr, OrderByOptions, Value, ValueWithSpan, WithFill};
 use translate_helpers::translate_default as translate;
 
-use crate::{helpers, helpers::translate as translate_helpers};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, translate as translate_helpers},
+};
 
 const SCHEMA: &str = "
     CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
@@ -109,7 +112,7 @@ fn distinct_on_returns_error() {
         CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
         SELECT DISTINCT ON (id) * FROM users;
     ";
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())
@@ -157,7 +160,7 @@ fn join_using_alias_is_refused_forward() {
         "SELECT name FROM users WHERE id IN \
          (SELECT j.id FROM posts JOIN comments USING (id) AS j);",
     ] {
-        let error = Pg2Sqlite::default()
+        let error = BothCatalogs::default()
             .sql(&format!("{SCHEMA}\n{tail}"))
             .unwrap()
             .translate(&Pg2SqliteOptions::default())
@@ -175,12 +178,10 @@ fn join_using_alias_is_refused_forward() {
 /// SQLite and is refused rather than passed on to PostgreSQL.
 #[test]
 fn join_using_alias_is_refused_reverse() {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(SCHEMA).unwrap();
     let error = translator
         .reverse_sql(
             "SELECT j.id FROM users JOIN posts USING (id) AS j",
-            &schema,
             &Pg2SqliteOptions::default(),
         )
         .expect_err("SQLite has no join alias");
@@ -268,7 +269,7 @@ fn test_wildcard_semantic() -> Result<(), Box<dyn std::error::Error>> {
 fn exec_translated(pg_sql: &str) {
     use diesel::connection::SimpleConnection;
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(pg_sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())

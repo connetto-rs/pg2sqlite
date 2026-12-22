@@ -15,13 +15,12 @@
 //! `ON CONFLICT` past the view, so the translation refuses the draws there.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::{
-    errors::Error,
-    manifest::WrapperKind,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-};
+use pg2sqlite::{errors::Error, manifest::WrapperKind, prelude::Pg2SqliteOptions};
 
-use crate::helpers::{deployment::deployment, establish_connection, postgres as postgres_harness};
+use crate::helpers::{
+    catalogs::BothCatalogs, deployment::deployment, establish_connection,
+    postgres as postgres_harness,
+};
 
 mod schema {
     diesel::table! {
@@ -61,7 +60,6 @@ CREATE POLICY t_every_row ON t USING (true) WITH CHECK (true);
 /// The roles the cases act as, declared for the translation, which reads them
 /// from the schema. PostgreSQL has them cluster-wide already.
 const ROLES: &str = "
-CREATE ROLE postgres SUPERUSER;
 CREATE ROLE alice;
 CREATE ROLE privilege_group;
 CREATE ROLE privilege_member;
@@ -269,7 +267,7 @@ impl Replica {
             .with_deployment(deployment([acting], []))
             .with_acting_role(acting);
         let options = if strict { options.with_strict_rls_validation() } else { options };
-        let translator = Pg2Sqlite::default().sql(&source).expect("parse");
+        let translator = BothCatalogs::default().sql(&source).expect("parse");
         let wrapper = translator
             .translation_manifest(&options)
             .expect("manifest")
@@ -329,7 +327,7 @@ impl Replica {
 
     fn run(&mut self, statement: Statement) -> Answer {
         let Statement::Translated(sql) = statement else { return self.runner.run(statement) };
-        let translated = match Pg2Sqlite::default()
+        let translated = match BothCatalogs::default()
             .sql(&format!("{}{sql};", self.source))
             .expect("parse")
             .translate(&self.options)

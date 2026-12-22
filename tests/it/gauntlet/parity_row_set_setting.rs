@@ -20,7 +20,7 @@ use pg2sqlite::prelude::Pg2Sqlite;
 use rosetta_uuid::Uuid;
 
 use super::harness::{apply_with_seed, link_set_options};
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::on_server, postgres as postgres_harness};
 
 const OWNER: &str = "CREATE ROLE row_set_owner NOLOGIN BYPASSRLS;";
 
@@ -265,10 +265,9 @@ fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
 /// The replica, whose setting reads what `links` holds, `None` for a session
 /// that never set it.
 fn sqlite(predicate: &str, links: &Arc<Mutex<Option<&'static str>>>) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
-        .sql(&format!("{OWNER}{SCHEMA}{}", policy(predicate)))
-        .expect("parse")
-        .translate(&link_set_options())
+    let batch =
+        Pg2Sqlite::default().sql(&format!("{OWNER}{SCHEMA}{}", policy(predicate))).expect("parse");
+    let translated = on_server(&batch, |server| server.translate(&link_set_options()))
         .unwrap_or_else(|error| panic!("pg2sqlite refused {predicate}: {error}"));
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");

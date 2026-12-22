@@ -15,7 +15,7 @@
 use diesel::prelude::*;
 use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 mod schema {
     diesel::table! {
         oc (id) {
@@ -45,6 +45,15 @@ const FIXTURE: &str =
      INSERT INTO src (id, n) VALUES (1, 7), (2, 8);";
 
 fn translate(dml: &str) -> Vec<String> {
+    BothCatalogs::default()
+        .sql(&format!("{FIXTURE}\n{dml}"))
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("translate")
+        .into_vec()
+}
+
+fn translate_parserdb(dml: &str) -> Vec<String> {
     Pg2Sqlite::default()
         .sql(&format!("{FIXTURE}\n{dml}"))
         .expect("parse")
@@ -56,7 +65,7 @@ fn translate(dml: &str) -> Vec<String> {
 /// The first execution failure, for the cases where PostgreSQL raises one.
 fn apply_err(dml: &str) -> diesel::result::Error {
     let mut connection = SqliteConnection::establish(":memory:").expect("connect");
-    for statement in translate(dml) {
+    for statement in translate_parserdb(dml) {
         if let Err(error) = diesel::sql_query(&statement).execute(&mut connection) {
             return error;
         }
@@ -155,7 +164,7 @@ fn an_index_predicate_picks_the_partial_index_for_an_update() {
 }
 
 fn arbiter_refused(dml: &str) {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{FIXTURE}\n{PARTIAL}\n{dml}"))
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default());

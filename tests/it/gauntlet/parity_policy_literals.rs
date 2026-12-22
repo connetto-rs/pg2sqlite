@@ -79,7 +79,7 @@ fn sqlite(zone: &str) -> Vec<i32> {
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment)
         .with_acting_role("app");
-    let statements = pg2sqlite::prelude::Pg2Sqlite::default()
+    let statements = crate::helpers::catalogs::BothCatalogs::default()
         .sql(&format!("CREATE ROLE app;{SCHEMA}"))
         .and_then(|translator| translator.translate(&options))
         .unwrap_or_else(|error| panic!("pg2sqlite refused the schema in {zone}: {error}"))

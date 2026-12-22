@@ -4,9 +4,9 @@ use std::sync::{
 };
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::{deployment::deployment, establish_connection};
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, establish_connection};
 
 diesel::table! {
     inputs (id) {
@@ -96,7 +96,7 @@ fn replica(
         CREATE TRIGGER capture_values AFTER INSERT ON inputs
         FOR EACH ROW EXECUTE FUNCTION capture_values();"
     );
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&source)
         .unwrap()
         .translate_to_sql(&options(representation))
@@ -268,7 +268,7 @@ const STANDALONE_FUNCTION: &str = "
 #[test]
 fn standalone_generated_scalar_function_is_refused() {
     let source = format!("{STANDALONE_FUNCTION} SELECT generated_pair();");
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(&source)
         .unwrap()
         .translate(&options(UuidRepresentation::Text))
@@ -280,12 +280,11 @@ fn standalone_generated_scalar_function_is_refused() {
 
 #[test]
 fn deployed_standalone_generated_table_function_is_refused() {
-    let source =
-        format!("CREATE ROLE postgres; {STANDALONE_FUNCTION} SELECT * FROM generated_pair();");
+    let source = format!("{STANDALONE_FUNCTION} SELECT * FROM generated_pair();");
     let configured = options(UuidRepresentation::Text)
         .with_deployment(deployment(["postgres"], []))
         .with_acting_role("postgres");
-    let error = Pg2Sqlite::default().sql(&source).unwrap().translate(&configured).unwrap_err();
+    let error = BothCatalogs::default().sql(&source).unwrap().translate(&configured).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("generated_pair"), "{message}");
     assert!(message.contains("cannot be translated as the set it returns"), "{message}");
@@ -306,7 +305,7 @@ fn local_generated_variable_assigned_to_new_remains_refused() {
         FOR EACH ROW EXECUTE FUNCTION assign_generated_id();
     ";
     assert!(
-        Pg2Sqlite::default()
+        BothCatalogs::default()
             .sql(source)
             .unwrap()
             .translate(&options(UuidRepresentation::Blob))
@@ -408,7 +407,7 @@ fn assert_stale_generated_guard_refused(body: &str) {
         FOR EACH ROW EXECUTE FUNCTION stale_guard();
     "
     );
-    let parsed = Pg2Sqlite::default().sql(&source).unwrap();
+    let parsed = BothCatalogs::default().sql(&source).unwrap();
     let error = parsed
         .translate_to_sql(&options(UuidRepresentation::Blob))
         .expect_err("a generated capture under a rewritten guard must be refused");

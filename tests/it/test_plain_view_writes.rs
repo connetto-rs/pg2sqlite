@@ -5,7 +5,7 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::{run_translated::run_translated_default, translate::assert_refused};
+use crate::helpers::run_translated::run_translated_default;
 
 /// A table and a view renaming, computing and filtering its columns.
 const SCHEMA: &str = "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'anon', score INTEGER);
@@ -84,7 +84,10 @@ fn a_later_instead_of_trigger_takes_an_earlier_triggers_write() {
 /// PostgreSQL refuses a write to a column the view does not have.
 #[test]
 fn a_write_into_a_missing_view_column_is_refused() {
-    assert_refused(&format!("{SCHEMA} UPDATE v SET nope = 1;"), "nope");
+    crate::helpers::translate::assert_refused_parserdb(
+        &format!("{SCHEMA} UPDATE v SET nope = 1;"),
+        "nope",
+    );
 }
 
 /// An `INSTEAD OF INSERT` trigger leaves a `DELETE` on the view to the view's

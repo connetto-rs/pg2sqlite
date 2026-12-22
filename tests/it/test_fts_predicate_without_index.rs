@@ -22,7 +22,9 @@
 //! been declared.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 fn opts() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
@@ -45,7 +47,7 @@ CREATE INDEX docs_body_fts ON docs USING GIN (to_tsvector('english', body));
 SELECT id FROM docs WHERE to_tsvector('english', title) @@ to_tsquery('test');
 ";
     let err =
-        Pg2Sqlite::default().sql(schema).expect("parse").translate(&opts()).expect_err(
+        BothCatalogs::default().sql(schema).expect("parse").translate(&opts()).expect_err(
             "FTS rewrite against a column with no GIN index must error at translate time",
         );
     let msg = err.to_string();
@@ -66,7 +68,7 @@ INSERT INTO b (id, title) VALUES (1, 'needle');
 SELECT b.id FROM a CROSS JOIN b
 WHERE to_tsvector('english', b.title) @@ to_tsquery('needle');
 ";
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(&opts())

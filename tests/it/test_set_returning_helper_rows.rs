@@ -5,13 +5,12 @@
 //! than PostgreSQL does is refused.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 const RUNS: &str = "
-CREATE ROLE postgres;
 CREATE ROLE app;
 CREATE TABLE runs (id INTEGER PRIMARY KEY, note TEXT, measured INTEGER NOT NULL, target INTEGER NOT NULL);
 CREATE TABLE links (id INTEGER PRIMARY KEY, run_id INTEGER);
@@ -44,6 +43,16 @@ fn deviations(attributes: &str, body: &str) -> String {
 /// The refusal translating `helper` and then `caller` over [`RUNS`].
 fn refusal(helper: &str, caller: &str) -> String {
     match helpers::translate_pg(&format!("{RUNS}{helper}{caller}"), &options()) {
+        Ok(script) => panic!("translated where a refusal was due:\n{}", script.join("\n")),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn refusal_parserdb(helper: &str, caller: &str) -> String {
+    match helpers::translate_pg_parserdb(
+        &format!("{}{RUNS}{helper}{caller}", helpers::catalogs::CLUSTER_ROLES),
+        &options(),
+    ) {
         Ok(script) => panic!("translated where a refusal was due:\n{}", script.join("\n")),
         Err(error) => error.to_string(),
     }
@@ -144,7 +153,7 @@ fn a_star_the_joined_arguments_would_change_is_refused() {
          WHERE runs.id = checked_run_id",
         "SELECT * FROM (SELECT run.note FROM runs run) WHERE note = checked_run_id::text",
     ] {
-        let error = refusal(&deviations("STABLE", body), DEVIATING);
+        let error = refusal_parserdb(&deviations("STABLE", body), DEVIATING);
         assert!(error.contains("USING or NATURAL join"), "{body}\n{error}");
     }
 }
@@ -158,7 +167,7 @@ fn rows_whose_columns_the_declaration_does_not_name_are_refused() {
             "CREATE FUNCTION run_rows(wanted INTEGER) RETURNS {returned} LANGUAGE sql STABLE \
              AS $$ SELECT * FROM runs run WHERE run.id = wanted $$;"
         );
-        let error = refusal(
+        let error = refusal_parserdb(
             &helper,
             "CREATE VIEW linked AS SELECT link.id FROM links link
                WHERE EXISTS (SELECT 1 FROM run_rows(link.run_id));",
@@ -203,7 +212,7 @@ fn a_star_body_keeps_its_columns_and_a_strict_helper_skips_null() {
           FROM links link;
         GRANT SELECT ON linked_runs TO app;"
     );
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(&source)
         .expect("parse")
         .translate_to_sql(&options())
@@ -267,4 +276,19 @@ fn an_insert_reading_its_target_through_nested_helpers_keeps_the_original_count(
         .load(&mut connection)
         .expect("read inserted counts");
     assert_eq!(rows, [2, 3]);
+}
+
+/// A helper whose body is `RETURN <expression>` reads as the one row
+/// PostgreSQL answers for it, `SELECT <expression>`.
+#[test]
+fn a_return_body_reads_as_its_one_row() {
+    assert_eq!(
+        helpers::run_translated::run_translated_with(
+            "CREATE FUNCTION doubled(x INTEGER) RETURNS SETOF INTEGER LANGUAGE sql STABLE
+               RETURN x * 2;
+             SELECT * FROM doubled(3);",
+            &Pg2SqliteOptions::default(),
+        ),
+        [Some("6".to_owned())]
+    );
 }

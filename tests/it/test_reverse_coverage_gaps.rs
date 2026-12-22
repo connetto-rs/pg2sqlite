@@ -8,14 +8,15 @@
 //! `TableObject::TableName`, so line 300 is dead.  Lines 488 and 495 are
 //! covered by test_reverse_dml.rs.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn reverse(pg_ddl: &str, sqlite_sql: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let stmts = translator
-        .reverse_sql(sqlite_sql, &schema, &Pg2SqliteOptions::default())
+        .reverse_sql(sqlite_sql, &Pg2SqliteOptions::default())
         .unwrap_or_else(|e| panic!("expected success, got: {e}"));
     let pg = stmts.first().expect("one statement").to_string();
     Parser::parse_sql(&PostgreSqlDialect {}, &pg)

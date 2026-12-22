@@ -8,11 +8,11 @@
 use diesel::prelude::*;
 use pg2sqlite::{
     errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error},
+    prelude::{Pg2SqliteOptions, postgres_error},
 };
 use sqlstate::pg;
 
-use crate::helpers::{self, deployment::deployment};
+use crate::helpers::{self, catalogs::BothCatalogs, deployment::deployment};
 
 diesel::define_sql_function! {
     /// Whether the server is delivering rows past the generated guards.
@@ -185,7 +185,7 @@ fn lock_refusal(statement: &str, role: &str) -> String {
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment([role], []))
         .with_acting_role(role);
-    match Pg2Sqlite::default()
+    match BothCatalogs::default()
         .sql(&format!("{SCRIPT} {statement}"))
         .expect("parse")
         .translate_to_sql(&options)

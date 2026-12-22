@@ -30,9 +30,11 @@ fn double_colon_numeric_cast_needs_a_resolvable_scale() {
 /// translator has to refuse the cast instead.
 #[test]
 fn cast_with_a_format_clause_is_rejected() {
-    let err =
-        translate_pg("SELECT CAST(a AS TEXT FORMAT 'YYYY') FROM t", &Pg2SqliteOptions::default())
-            .expect_err("a cast format clause should be rejected");
+    let err = helpers::translate_pg_parserdb(
+        "SELECT CAST(a AS TEXT FORMAT 'YYYY') FROM t",
+        &Pg2SqliteOptions::default(),
+    )
+    .expect_err("a cast format clause should be rejected");
     let msg = err.to_string();
     assert!(msg.contains("cast format"), "error should name the clause, got: {msg}");
 }

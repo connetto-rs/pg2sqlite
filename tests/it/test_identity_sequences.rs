@@ -16,6 +16,8 @@ use pg2sqlite::{
     warnings::TranslationWarning,
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 /// Applies the translated `ddl`, runs each of `writes`, and returns the `id`
 /// values in ascending order.
 ///
@@ -25,7 +27,7 @@ use pg2sqlite::{
 /// execute. A write that SQLite rejects is recorded rather than fatal, since
 /// which writes are refused is what several tests are about.
 fn ids_after(ddl: &str, writes: &[&str]) -> Vec<i64> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(ddl)
         .expect("fixture parses")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -56,6 +58,15 @@ fn ids_after(ddl: &str, writes: &[&str]) -> Vec<i64> {
 /// Panics when the input parses and translates, which is the defect these
 /// tests pin.
 fn refusal(sql: &str) -> String {
+    BothCatalogs::default()
+        .sql(sql)
+        .expect("fixture parses")
+        .translate(&Pg2SqliteOptions::default())
+        .expect_err("expected a refusal")
+        .to_string()
+}
+
+fn refusal_parserdb(sql: &str) -> String {
     Pg2Sqlite::default()
         .sql(sql)
         .expect("fixture parses")
@@ -89,9 +100,9 @@ fn a_deleted_key_is_not_handed_out_again() {
 /// time, so the statement is refused where it is translated.
 #[test]
 fn generated_always_refuses_an_explicit_value() {
-    let message = refusal(
-        "CREATE TABLE t (id INT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, n INT NOT NULL);
-         INSERT INTO t (id, n) VALUES (10, 1);",
+    let message = refusal_parserdb(
+        "CREATE TABLE t(id INT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, n INT NOT NULL);
+         INSERT INTO t(id, n) VALUES (10, 1);",
     );
     assert!(message.contains("id"), "{message}");
     assert!(message.to_lowercase().contains("identity"), "{message}");
@@ -101,7 +112,7 @@ fn generated_always_refuses_an_explicit_value() {
 /// SQLite takes `CONSTRAINT <name> PRIMARY KEY` there too.
 #[test]
 fn a_named_table_level_primary_key_keeps_its_name() {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql("CREATE TABLE t (id SERIAL, n INT, CONSTRAINT t_pkey PRIMARY KEY (id));")
         .expect("fixture parses")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -124,7 +135,7 @@ fn a_named_table_level_primary_key_keeps_its_name() {
 /// already advanced.
 #[test]
 fn a_generated_key_reports_what_a_rowid_cannot_promise() {
-    let warnings = Pg2Sqlite::default()
+    let warnings = BothCatalogs::default()
         .sql(SERIAL)
         .expect("fixture parses")
         .translate_with_report(&Pg2SqliteOptions::default())

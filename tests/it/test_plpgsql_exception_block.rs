@@ -5,12 +5,12 @@
 //! statement that happens to follow the keyword, which is what the SQL parser
 //! reports when the block reaches it unrecognised.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::support;
+use crate::{helpers::catalogs::BothCatalogs, support};
 
 fn refuse(body: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&support::plpgsql::plpgsql_trigger_sql(body))
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())

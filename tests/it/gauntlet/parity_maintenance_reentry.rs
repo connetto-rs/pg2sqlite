@@ -7,10 +7,13 @@
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 mod schema {
     diesel::table! {
@@ -138,7 +141,7 @@ fn engines(batch: &str) -> (postgres_harness::ServerDatabase, SqliteConnection) 
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
     postgres_harness::apply(postgres.connection(), batch)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
-    let translated = Pg2Sqlite::default().sql(batch).expect("parse").translate_to_sql(&options);
+    let translated = BothCatalogs::default().sql(batch).expect("parse").translate_to_sql(&options);
     execute_ddl(&mut sqlite, &translated.expect("translate").into_vec());
     (postgres, sqlite)
 }
@@ -194,7 +197,7 @@ fn maintenance_without_an_accessible_row_identity_is_refused() {
                      FOR EACH ROW EXECUTE FUNCTION maintain();";
     let mut postgres = postgres_harness::fresh_database();
     postgres_harness::apply(postgres.connection(), batch).expect("PostgreSQL accepts the table");
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(batch)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

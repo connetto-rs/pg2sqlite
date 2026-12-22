@@ -16,10 +16,12 @@
 //! because there is nothing to attach the ordinality to: a set-returning
 //! function in `FROM` has no SQLite form either.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 fn translate(pg: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)?
         .translate_to_sql(&Pg2SqliteOptions::default())
         .map(pg2sqlite::script::Script::into_vec)

@@ -8,7 +8,7 @@
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::{run_translated_utc, run_translated_with};
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 /// 'floor' month-end clamp still works alongside 'subsec'.
 /// PostgreSQL: timestamp '2024-01-31 10:30:45.123456' + interval '1 month'
@@ -302,7 +302,7 @@ fn text_column_is_read_by_a_temporal_cast() {
 #[test]
 fn text_cast_reports_the_date_function_reading() {
     use pg2sqlite::warnings::TranslationWarning;
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&format!("{KIND_CAST_DDL}\nSELECT x::date FROM k;"))
         .expect("parse")
         .translate_with_report(&Pg2SqliteOptions::default())
@@ -359,11 +359,23 @@ fn date_plus_integer_cast_keeps_the_date_kind() {
 #[test]
 fn timetz_to_time_cast_over_a_subquery_is_refused() {
     let ddl = "CREATE TABLE k (tt TIMETZ);";
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(&format!("{ddl}\nSELECT ((SELECT tt FROM k LIMIT 1)::timetz)::time;"))
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
         .expect_err("expected a translation refusal")
         .to_string();
     assert!(error.contains("a TIMETZ to TIME cast has no SQLite form"), "{error}");
+}
+
+/// A literal compared with a computed date or time reads as that type, as
+/// PostgreSQL reads `'2024-1-5'` and `'9:00'`, so a spelling without leading
+/// zeros compares by value rather than as text.
+#[test]
+fn a_literal_compared_with_a_computed_date_or_time_reads_as_its_type() {
+    let script = "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, at TIME);
+                  INSERT INTO t VALUES (1, '2024-01-10', '10:00'), (2, '2024-01-04', '08:00');
+                  SELECT COUNT(*) FROM t
+                   WHERE COALESCE(d, d) >= '2024-1-5' AND COALESCE(at, at) >= '9:00';";
+    assert_eq!(run_translated_with(script, &Pg2SqliteOptions::default()), [Some("1".to_owned())]);
 }

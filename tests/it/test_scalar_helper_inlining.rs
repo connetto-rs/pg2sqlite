@@ -47,6 +47,13 @@ fn refusal(extra: &str, predicate: &str) -> String {
     }
 }
 
+fn refusal_parserdb(extra: &str, predicate: &str) -> String {
+    match helpers::translate_pg_parserdb(&script(extra, predicate), &options()) {
+        Ok(translated) => panic!("translated:\n{}", translated.join("\n")),
+        Err(error) => error.to_string(),
+    }
+}
+
 /// The policy view's statement in the translation of `predicate`.
 fn policy_view(extra: &str, predicate: &str) -> String {
     let translated = helpers::translate_pg(&script(extra, predicate), &options())
@@ -121,6 +128,11 @@ fn assert_refused(extra: &str, predicate: &str, function: &str, reason: &str) {
     assert!(error.contains(function) && error.contains(reason), "{predicate}: {error}");
 }
 
+fn assert_refused_parserdb(extra: &str, predicate: &str, function: &str, reason: &str) {
+    let error = refusal_parserdb(extra, predicate);
+    assert!(error.contains(function) && error.contains(reason), "{predicate}: {error}");
+}
+
 #[test]
 fn a_name_the_search_path_finds_in_several_schemas_is_refused() {
     assert_refused(
@@ -171,7 +183,7 @@ fn a_distinct_argument_list_is_refused() {
 
 #[test]
 fn a_body_that_does_not_parse_is_refused() {
-    assert_refused(
+    assert_refused_parserdb(
         "CREATE FUNCTION authz.broken() RETURNS UUID LANGUAGE sql STABLE AS $$ SELECT ( $$;",
         "owner_id = authz.broken()",
         "authz.broken()",

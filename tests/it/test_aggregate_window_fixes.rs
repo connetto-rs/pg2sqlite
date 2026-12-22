@@ -1,13 +1,12 @@
 //! Tests for the five AggregateWindow scout findings.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use translate_helpers::translate_default_err as translate_err;
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::translate as translate_helpers;
+use crate::helpers::{catalogs::BothCatalogs, translate as translate_helpers};
 
 fn translate_to_stmts(pg: &str) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -64,7 +63,7 @@ fn window_frames_preserve_numeric_offsets_row_bounds_and_endpoints() {
 
 #[test]
 fn distinct_on_refuses_when_order_by_does_not_match() {
-    let err = translate_err(
+    let err = translate_helpers::translate_default_err_parserdb(
         "CREATE TABLE categories (id INTEGER PRIMARY KEY, grp TEXT, label TEXT NOT NULL);
          SELECT DISTINCT ON (grp) grp AS g, label AS lbl FROM categories ORDER BY label;",
     );

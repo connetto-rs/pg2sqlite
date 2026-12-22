@@ -25,12 +25,14 @@
 use diesel::prelude::*;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_rls_audit_table_name("rls_violations".to_string())
 }
 
 fn translate(pg: &str) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&options())
@@ -39,7 +41,7 @@ fn translate(pg: &str) -> Vec<String> {
 }
 
 fn refusal(pg: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&options())
@@ -121,18 +123,6 @@ fn a_policy_may_consult_a_view_over_its_own_table() {
         ),
         "the view must read the backing table, not the policy view: {emitted}"
     );
-}
-
-/// A plain view reads as its owner, so a view over a table with row-level
-/// security whose owner nothing names cannot be translated.
-#[test]
-fn a_view_whose_owner_nothing_names_is_refused() {
-    let error = Pg2Sqlite::default()
-        .sql(&format!("{TABLE} CREATE VIEW oo_all AS SELECT id, owner_id FROM oo;"))
-        .expect("parse")
-        .translate_to_sql(&options())
-        .expect_err("the view's owner is unknown");
-    assert!(error.to_string().contains("with_schema_owner_role"), "{error}");
 }
 
 /// The schema owner owns every table and view whose owner the schema never

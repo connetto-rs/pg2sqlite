@@ -73,7 +73,7 @@ fn date_trunc_unsupported_granularity_produces_helpful_error() {
 #[test]
 fn date_trunc_with_an_over_clause_is_refused() {
     let options = Pg2SqliteOptions::default();
-    let err = translate_sql(
+    let err = crate::helpers::translate_sql_parserdb(
         "SELECT date_trunc('day', created_at) OVER (PARTITION BY user_id) FROM events",
         &options,
     )
@@ -88,8 +88,11 @@ fn date_trunc_with_an_over_clause_is_refused() {
 /// the rewrite refuses instead of guessing one.
 #[test]
 fn date_trunc_with_a_non_literal_field_is_refused() {
-    let err = translate_sql("SELECT date_trunc(field, ts) FROM t", &Pg2SqliteOptions::default())
-        .expect_err("a non-literal field has no strftime format");
+    let err = crate::helpers::translate_sql_parserdb(
+        "SELECT date_trunc(field, ts) FROM t",
+        &Pg2SqliteOptions::default(),
+    )
+    .expect_err("a non-literal field has no strftime format");
     assert!(
         err.contains(
             "date_trunc: the field argument must be a string literal \

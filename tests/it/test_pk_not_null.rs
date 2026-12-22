@@ -1,6 +1,8 @@
 //! Test checks for enforcing NOT NULL on primary keys.
 
-use pg2sqlite::{pg2sqlite::Pg2Sqlite, prelude::*};
+use pg2sqlite::prelude::*;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 #[test]
 fn test_pk_composite() {
@@ -11,7 +13,7 @@ fn test_pk_composite() {
         PRIMARY KEY (id1, id2)
     );
     ";
-    let translator = Pg2Sqlite::default().sql(sql).unwrap();
+    let translator = BothCatalogs::default().sql(sql).unwrap();
     let translated = translator.translate(&Pg2SqliteOptions::default()).unwrap().into_vec();
     assert_eq!(translated.len(), 2, "the script leads with the dialect pragma");
     assert_eq!(

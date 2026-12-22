@@ -10,7 +10,7 @@
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 const ROWS: &str = "CREATE TABLE t (a int, b int);
      INSERT INTO t VALUES (1, 10), (2, 20), (1, 30);";
@@ -22,6 +22,15 @@ fn answer(pg: &str) -> Vec<Option<String>> {
 
 /// The refusal `pg` earns.
 fn refusal(pg: &str) -> String {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("fixture parses")
+        .translate(&Pg2SqliteOptions::default())
+        .expect_err("expected a refusal")
+        .to_string()
+}
+
+fn refusal_parserdb(pg: &str) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("fixture parses")
@@ -47,7 +56,7 @@ fn distinct_ordered_by_an_unselected_column_is_refused() {
     // PostgreSQL: ERROR: for SELECT DISTINCT, ORDER BY expressions must
     // appear in select list. The replica answered rows in an order SQLite
     // does not define, having picked one of the two b values per distinct a.
-    let message = refusal(&format!("{ROWS} SELECT DISTINCT a FROM t ORDER BY b;"));
+    let message = refusal_parserdb(&format!("{ROWS} SELECT DISTINCT a FROM t ORDER BY b;"));
     assert!(message.contains("DISTINCT"), "{message}");
     assert!(message.to_lowercase().contains("select list"), "{message}");
 }

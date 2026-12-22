@@ -7,6 +7,8 @@ use diesel::{
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn schema(ddl: &str) -> ParserDB {
     Pg2Sqlite::default()
         .sql(ddl)
@@ -16,7 +18,7 @@ fn schema(ddl: &str) -> ParserDB {
 }
 
 fn sqlite_with(ddl: &str) -> SqliteConnection {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(ddl)
         .expect("schema should parse")
         .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(

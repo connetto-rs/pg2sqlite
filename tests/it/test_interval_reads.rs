@@ -62,6 +62,10 @@ fn refused(pg: &str, needle: &str) {
     assert_refused(&format!("{SCHEMA}\n{pg}"), needle);
 }
 
+fn refused_parserdb(pg: &str, needle: &str) {
+    crate::helpers::translate::assert_refused_parserdb(&format!("{SCHEMA}\n{pg}"), needle);
+}
+
 #[test]
 fn interval_predicates_compare_durations_and_preserve_null_semantics() {
     let cases: &[(&str, &[&str])] = &[
@@ -228,49 +232,49 @@ fn a_cast_to_interval_over_a_bound_parameter_keys_the_parameter() {
 #[test]
 fn the_stored_text_is_unchanged_on_value_free_reads() {
     assert_eq!(
-        run_translated_with(
+        crate::helpers::run_translated::run_translated_with_parserdb(
             &format!("{SCHEMA}\nSELECT iv FROM t WHERE id = 1;"),
             &Pg2SqliteOptions::default()
         ),
         vec![Some("1 day".to_string())]
     );
     assert_eq!(
-        run_translated_with(
+        crate::helpers::run_translated::run_translated_with_parserdb(
             &format!("{SCHEMA}\nSELECT iv::text FROM t WHERE id = 2;"),
             &Pg2SqliteOptions::default()
         ),
         vec![Some("1 mon".to_string())]
     );
     assert_eq!(
-        run_translated_with(
+        crate::helpers::run_translated::run_translated_with_parserdb(
             &format!("{SCHEMA}\nSELECT iv || '!' FROM t WHERE id = 3;"),
             &Pg2SqliteOptions::default()
         ),
         vec![Some("10 days!".to_string())]
     );
     assert_eq!(
-        run_translated_with(
+        crate::helpers::run_translated::run_translated_with_parserdb(
             &format!("{SCHEMA}\nSELECT length(iv) FROM t WHERE id = 1;"),
             &Pg2SqliteOptions::default()
         ),
         vec![Some("5".to_string())]
     );
     assert_eq!(
-        run_translated_with(
+        crate::helpers::run_translated::run_translated_with_parserdb(
             &format!("{SCHEMA}\nSELECT coalesce(iv, '0') FROM n WHERE id = 2;"),
             &Pg2SqliteOptions::default()
         ),
         vec![Some("0".to_string())]
     );
     assert_eq!(
-        run_translated_with(
+        crate::helpers::run_translated::run_translated_with_parserdb(
             &format!("{SCHEMA}\nSELECT CASE WHEN id = 1 THEN iv ELSE 'x' END FROM t WHERE id = 1;"),
             &Pg2SqliteOptions::default(),
         ),
         vec![Some("1 day".to_string())]
     );
     assert_eq!(
-        run_translated_with(
+        crate::helpers::run_translated::run_translated_with_parserdb(
             &format!("{SCHEMA}\nSELECT +iv FROM n WHERE id = 1;"),
             &Pg2SqliteOptions::default()
         ),
@@ -281,20 +285,23 @@ fn the_stored_text_is_unchanged_on_value_free_reads() {
 #[test]
 fn interval_aggregates_answer_and_field_reads_are_refused() {
     let run = |query: &str| {
-        run_translated_with(&format!("{SCHEMA}\n{query}"), &Pg2SqliteOptions::default())
+        crate::helpers::run_translated::run_translated_with_parserdb(
+            &format!("{SCHEMA}\n{query}"),
+            &Pg2SqliteOptions::default(),
+        )
     };
     assert_eq!(run("SELECT sum(iv)::text FROM t;"), vec![Some("1 mon 11 days".to_string())]);
     assert_eq!(run("SELECT avg(iv)::text FROM t;"), vec![Some("13 days 16:00:00".to_string())]);
-    refused("SELECT extract(day FROM iv) FROM t;", "extract over an interval");
-    refused("SELECT date_part('day', iv) FROM t;", "date_part over an interval");
-    refused("SELECT to_char(iv, 'DD') FROM t;", "to_char over an interval");
-    refused("SELECT abs(iv) FROM t;", "function abs(interval) does not exist");
+    refused_parserdb("SELECT extract(day FROM iv) FROM t;", "extract over an interval");
+    refused_parserdb("SELECT date_part('day', iv) FROM t;", "date_part over an interval");
+    refused_parserdb("SELECT to_char(iv, 'DD') FROM t;", "to_char over an interval");
+    refused_parserdb("SELECT abs(iv) FROM t;", "function abs(interval) does not exist");
 }
 
 #[test]
 fn a_number_or_text_beside_an_interval_is_refused_with_postgresqls_message() {
-    refused("SELECT id FROM t WHERE iv = 5;", "operator does not exist");
-    refused(
+    refused_parserdb("SELECT id FROM t WHERE iv = 5;", "operator does not exist");
+    refused_parserdb(
         "SELECT id FROM s WHERE s.s = (SELECT iv FROM t WHERE id = 1);",
         "operator does not exist",
     );
@@ -312,7 +319,7 @@ fn a_number_or_text_beside_an_interval_is_refused_with_postgresqls_message() {
 
 #[test]
 fn a_literal_postgresql_refuses_is_refused_with_its_message() {
-    refused(
+    refused_parserdb(
         "SELECT id FROM n WHERE iv = 'bad interval';",
         "invalid input syntax for type interval",
     );
@@ -790,13 +797,13 @@ fn interval_ordering_and_grouping_resolve_aliases_and_ordinals() {
 
 #[test]
 fn a_name_that_names_two_unequal_outputs_is_refused_like_postgresql() {
-    refused(
+    refused_parserdb(
         "CREATE TABLE t1 (i int);
          INSERT INTO t1 VALUES (1), (2), (3);
          SELECT i AS d, (4-i) AS d FROM t1 ORDER BY d",
         "ORDER BY \"d\" is ambiguous",
     );
-    refused(
+    refused_parserdb(
         "CREATE TABLE t1 (i int);
          INSERT INTO t1 VALUES (1), (2), (3);
          SELECT i AS D, (4-i) AS D, count(*) FROM t1 GROUP BY D",
@@ -866,7 +873,7 @@ fn a_partition_by_an_interval_column_settles_on_the_key() {
 
 #[test]
 fn a_union_over_a_table_branch_keeps_the_table_refusal() {
-    refused("SELECT id FROM t UNION TABLE one", "TABLE and MERGE");
+    refused_parserdb("SELECT id FROM t UNION TABLE one", "TABLE and MERGE");
 }
 
 #[test]
@@ -892,7 +899,7 @@ fn min_over_no_arguments_answers_the_sqlite_error() {
 
 #[test]
 fn min_over_an_interval_with_an_over_clause_is_refused() {
-    refused("SELECT id FROM t WHERE iv < min(iv) OVER ()", "OVER clause");
+    refused_parserdb("SELECT id FROM t WHERE iv < min(iv) OVER ()", "OVER clause");
 }
 
 #[test]
@@ -906,7 +913,7 @@ fn greatest_in_a_generated_column_is_refused() {
 
 #[test]
 fn a_check_with_a_subquery_beside_an_interval_column_is_refused() {
-    refused(
+    refused_parserdb(
         "CREATE TABLE ck_s (iv interval, CHECK (iv = (SELECT max(iv) FROM n)))",
         "cannot use subquery in check constraint",
     );
@@ -914,7 +921,7 @@ fn a_check_with_a_subquery_beside_an_interval_column_is_refused() {
 
 #[test]
 fn a_generated_column_with_an_aggregate_over_an_interval_is_refused() {
-    refused(
+    refused_parserdb(
         "CREATE TABLE ck_g (iv interval, g text GENERATED ALWAYS AS (min(iv)) STORED)",
         "aggregate functions are not allowed in column generation expressions",
     );
@@ -922,7 +929,7 @@ fn a_generated_column_with_an_aggregate_over_an_interval_is_refused() {
 
 #[test]
 fn an_interval_compared_to_a_column_of_a_relation_outside_the_scope_is_refused() {
-    refused(
+    refused_parserdb(
         "SELECT id FROM t WHERE iv = out_of_scope.iv",
         r#"missing FROM-clause entry for table "out_of_scope""#,
     );
@@ -944,7 +951,7 @@ fn a_check_on_a_plain_column_beside_an_interval_column_translates() {
 
 #[test]
 fn a_foreign_key_naming_a_missing_referenced_column_is_refused() {
-    refused(
+    refused_parserdb(
         "CREATE TABLE q5 (id int, iv interval, f int, FOREIGN KEY (f) REFERENCES t (nope))",
         "not found in table",
     );

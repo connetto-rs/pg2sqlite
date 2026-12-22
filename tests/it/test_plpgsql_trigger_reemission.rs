@@ -8,8 +8,10 @@ use diesel::{
     Connection, QueryDsl, RunQueryDsl, SqliteConnection, connection::SimpleConnection,
     result::Error as DieselError,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SqlState, postgres_error};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, postgres_error};
 use sqlstate::pg;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     audit (id) {
@@ -41,7 +43,7 @@ const INTO_LATER: &str = "INSERT INTO later (id) VALUES (NEW.id);";
 /// `source` translated as one batch and run on SQLite with its default flags.
 fn replica(source: &str) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").unwrap();
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(source)
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())

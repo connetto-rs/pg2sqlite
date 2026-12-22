@@ -24,10 +24,13 @@
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 /// PostgreSQL source for the table under test.
 ///
@@ -62,7 +65,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn sqlite_ddl() -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .translate_to_sql(&options())
@@ -73,7 +76,7 @@ fn sqlite_ddl() -> Vec<String> {
 /// Translates a PostgreSQL DML statement in the context of SCHEMA and returns
 /// only the DML portion of the output.
 fn sqlite_dml(pg_dml: &str) -> Vec<String> {
-    let all = Pg2Sqlite::default()
+    let all = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .sql(pg_dml)

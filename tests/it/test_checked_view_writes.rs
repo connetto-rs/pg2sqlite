@@ -210,7 +210,7 @@ fn an_unchecked_view_moves_the_row_out_of_itself() {
 /// the check option, so the translation refuses the clause.
 #[test]
 fn a_translated_move_returning_rows_is_refused() {
-    let error = pg2sqlite::prelude::Pg2Sqlite::default()
+    let error = crate::helpers::catalogs::BothCatalogs::default()
         .sql(&format!(
             "{} UPDATE resource_moves SET parent_id = 2 WHERE id = 1 RETURNING id;",
             script(CHECKED, MOVES)
@@ -292,7 +292,7 @@ fn item(connection: &mut SqliteConnection, id: i32) -> Option<(Option<i32>, Opti
 /// view's condition too.
 #[test]
 fn local_over_an_unchecked_filtering_view_is_refused() {
-    let error = pg2sqlite::prelude::Pg2Sqlite::default()
+    let error = crate::helpers::catalogs::BothCatalogs::default()
         .sql(
             "CREATE ROLE app;
              CREATE TABLE items (id INT PRIMARY KEY, parent_id INT);

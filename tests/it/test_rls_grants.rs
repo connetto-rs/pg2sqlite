@@ -368,7 +368,7 @@ fn options() -> Pg2SqliteOptions {
 /// The session user must be set before any RLS-protected operation.
 #[test]
 fn test_insert_without_session_user_fails() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
+    let mut conn = helpers::apply_translated_ddl_parserdb(SQL, &options());
 
     // Create a user but DON'T set the session user
     let alice = User::new("Alice").insert(&mut conn)?;
@@ -390,7 +390,7 @@ fn test_insert_without_session_user_fails() -> Result<(), Box<dyn std::error::Er
 
 #[test]
 fn test_group_as_owner() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
+    let mut conn = helpers::apply_translated_ddl_parserdb(SQL, &options());
 
     let alice = User::new("Alice").insert(&mut conn)?;
     let bob = User::new("Bob").insert(&mut conn)?;
@@ -422,7 +422,7 @@ fn test_group_as_owner() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn test_cascade_delete_ownable() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
+    let mut conn = helpers::apply_translated_ddl_parserdb(SQL, &options());
 
     let alice = User::new("Alice").insert(&mut conn)?;
     let bob = User::new("Bob").insert(&mut conn)?;
@@ -458,7 +458,7 @@ fn test_cascade_delete_ownable() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn test_unique_grant_per_grantee() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
+    let mut conn = helpers::apply_translated_ddl_parserdb(SQL, &options());
 
     let alice = User::new("Alice").insert(&mut conn)?;
     let bob = User::new("Bob").insert(&mut conn)?;

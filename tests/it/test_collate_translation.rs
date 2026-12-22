@@ -1,9 +1,9 @@
 //! Tests for COLLATE clause translation and validation.
 
 use diesel::{RunQueryDsl, SqliteConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// Users table for testing collation.
@@ -32,7 +32,7 @@ struct User {
 fn pg_collation_name_causes_error() {
     let sql = "CREATE TABLE coll_test (id INTEGER PRIMARY KEY, name TEXT);
                SELECT * FROM coll_test ORDER BY name COLLATE \"en_US\";";
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())
@@ -48,7 +48,7 @@ fn pg_collation_name_causes_error() {
 #[test]
 fn test_collate_semantic() -> Result<(), Box<dyn std::error::Error>> {
     let sql = "
-        CREATE TABLE users (
+        CREATE TABLE users(
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL
         );
@@ -56,7 +56,7 @@ fn test_collate_semantic() -> Result<(), Box<dyn std::error::Error>> {
     ";
 
     let (translated, select_stmt) =
-        helpers::translate::translate_default_statements_and_first_query(sql);
+        helpers::translate::translate_default_statements_and_first_query_parserdb(sql);
 
     // Execute DDL
     let mut connection = helpers::apply_ddl(&translated);
@@ -121,7 +121,7 @@ fn c_and_posix_collations_sort_in_byte_order() {
             "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
              SELECT name FROM users ORDER BY name COLLATE \"{collation}\";"
         );
-        let translated = Pg2Sqlite::default()
+        let translated = BothCatalogs::default()
             .sql(&sql)
             .expect("script should parse")
             .translate(&Pg2SqliteOptions::default())

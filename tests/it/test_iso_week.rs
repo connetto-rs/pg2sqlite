@@ -28,7 +28,7 @@ fn evaluate(expression: &str) -> Vec<Option<String>> {
         .map(|(index, date)| format!("({}, '{date}')", index + 1))
         .collect::<Vec<_>>()
         .join(", ");
-    run_translated_helper::run_translated_utc(&format!(
+    run_translated_helper::run_translated_utc_parserdb(&format!(
         "CREATE TABLE t (id INT PRIMARY KEY, d TEXT);
              INSERT INTO t VALUES {rows};
              SELECT {expression} FROM t ORDER BY id;"

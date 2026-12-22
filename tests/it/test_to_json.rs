@@ -13,8 +13,10 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn translate_err(pg: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(
@@ -28,7 +30,14 @@ fn translate_err(pg: &str) -> String {
 /// PostgreSQL does not have must not translate to something that runs.
 #[test]
 fn to_json_with_the_wrong_arity_is_rejected() {
-    let error = translate_err("SELECT to_json('a', 'b');");
+    let error = Pg2Sqlite::default()
+        .sql("SELECT to_json('a', 'b');")
+        .expect("parse")
+        .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(
+            Pg2SqliteOptions::default(),
+        ))
+        .expect_err("expected a translation error")
+        .to_string();
     assert!(!error.is_empty(), "expected a rejection");
 }
 

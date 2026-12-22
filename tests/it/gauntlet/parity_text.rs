@@ -6,12 +6,11 @@
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::Pg2Sqlite;
 use postgres_harness::Outcome;
 
 use crate::{
     helpers,
-    helpers::{deployment::utc_script, postgres as postgres_harness},
+    helpers::{catalogs::BothCatalogs, deployment::utc_script, postgres as postgres_harness},
 };
 
 // DDL in PostgreSQL dialect; the SQLite side translates it.
@@ -62,7 +61,7 @@ fn pg_conn() -> postgres_harness::ServerDatabase {
 fn sqlite_conn() -> SqliteConnection {
     // The translator output is a runtime string; raw sql_query is the correct
     // form for applying translated DDL.
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&utc_script(TABLE_DDL))
         .expect("parse table DDL")
         .translate(&helpers::deployment::utc_request())
@@ -121,7 +120,7 @@ fn sqlite_rows(conn: &mut SqliteConnection, sql: &str) -> Outcome {
 /// TABLE_DDL is prepended so the translator can resolve column references.
 /// The last translated statement is the SELECT.
 fn translate_select(pg_select: &str) -> String {
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(&utc_script(TABLE_DDL))
         .expect("parse DDL context")
         .sql(pg_select)

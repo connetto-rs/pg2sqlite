@@ -6,17 +6,17 @@ use diesel::{
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::{Error, Pg2SqliteOptions};
 use sql_traits::structs::Deployment;
 use sql_values::postgres::{InputContext, PgTimestampTz};
 use sqlparser::ast::Statement;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{postgres as postgres_harness, zone_functions};
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness, zone_functions};
 
 /// The roles the deployment names, declared for the translation, which reads
 /// them from the schema.
-pub(super) const ROLES: &str = "CREATE ROLE postgres; CREATE ROLE app;";
+pub(super) const ROLES: &str = "CREATE ROLE app;";
 
 /// What the acting role reads and writes, which the replica keeps for it.
 pub(super) const GRANT: &str = "GRANT SELECT, UPDATE ON events TO app;";
@@ -89,7 +89,7 @@ impl Events {
     /// The replica's schema under `roles` and `options`, holding the one row,
     /// on a connection with the zone functions registered.
     pub(super) fn replica(&self, roles: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
-        let statements = Pg2Sqlite::default()
+        let statements = BothCatalogs::default()
             .sql(&format!("{roles}{TABLE}{GRANT}"))
             .and_then(|source| source.translate(options))
             .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"))
@@ -295,7 +295,7 @@ pub(super) fn translate_with(
     expression: &str,
     options: &Pg2SqliteOptions,
 ) -> Result<Vec<Statement>, Error> {
-    Ok(Pg2Sqlite::default()
+    Ok(BothCatalogs::default()
         .sql(&format!("{roles}{TABLE}{GRANT}{};", select(expression)))?
         .translate(options)?
         .into_vec())

@@ -12,7 +12,7 @@ use pg2sqlite::{
     warnings::TranslationWarning,
 };
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 fn opts() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
@@ -20,7 +20,7 @@ fn opts() -> Pg2SqliteOptions {
 
 /// Translates `sql` with the given options and returns the string vec.
 fn translate(sql: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(sql)?
         .translate_to_sql(&opts())
         .map(pg2sqlite::script::Script::into_vec)
@@ -126,7 +126,11 @@ fn foreign_create_table_modifiers_are_refused() {
         ("CREATE EXTERNAL TABLE t (id INT PRIMARY KEY);", "EXTERNAL"),
         ("CREATE GLOBAL TABLE t (id INT PRIMARY KEY);", "GLOBAL"),
     ] {
-        let error = translate(sql).expect_err(modifier).to_string();
+        let error = Pg2Sqlite::default()
+            .sql(sql)
+            .and_then(|batch| batch.translate_to_sql(&opts()))
+            .expect_err(modifier)
+            .to_string();
         assert!(error.contains(modifier), "the refusal must name the modifier {modifier}: {error}");
     }
 }
@@ -136,11 +140,9 @@ fn foreign_create_table_modifiers_are_refused() {
 #[test]
 fn on_commit_that_changes_behaviour_is_refused() {
     for disposition in ["DELETE ROWS", "DROP"] {
-        let error = translate(&format!(
-            "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY) ON COMMIT {disposition};"
-        ))
-        .expect_err(disposition)
-        .to_string();
+        let source =
+            format!("CREATE TEMPORARY TABLE t (id INT PRIMARY KEY) ON COMMIT {disposition};");
+        let error = translate(&source).expect_err(disposition).to_string();
         assert!(
             error.contains("ON COMMIT"),
             "the refusal must name the clause for {disposition}: {error}"

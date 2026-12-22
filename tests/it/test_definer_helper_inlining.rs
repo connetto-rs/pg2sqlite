@@ -7,7 +7,7 @@
 use diesel::prelude::*;
 use pg2sqlite::{
     errors::Error,
-    prelude::{Pg2SqliteOptions, SessionVariableMapping},
+    prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping},
     script::Script,
 };
 use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
@@ -303,9 +303,14 @@ fn a_helper_that_helper_set_refuses_is_refused_with_its_error() {
     let named = refusal(&read_policy("id IN (SELECT docs_with(min_role => 'write'))"), &options())
         .to_string();
     assert!(named.contains("not a comparable literal"), "{named}");
-    // The schema refuses an ordered call to a function that aggregates nothing.
-    let ordered = refusal(&read_policy("id IN (SELECT docs_with('write' ORDER BY 1))"), &options())
-        .to_string();
+    // The schema refuses an ordered call to a function that aggregates
+    // nothing, and so does PostgreSQL, which never stores the batch.
+    let ordered = helpers::translate_pg_parserdb(
+        &read_policy("id IN (SELECT docs_with('write' ORDER BY 1))"),
+        &options(),
+    )
+    .expect_err("an ordered call to a plain function is refused")
+    .to_string();
     assert!(ordered.contains("not an aggregate function"), "{ordered}");
 }
 
@@ -455,7 +460,7 @@ fn keyed_by(helper: &str) -> (Script<String>, String) {
     assert_eq!(
         helpers::unhashed(&condition),
         format!(
-            "(resource_id IN (SELECT share.resource_id FROM (SELECT resource_id, role FROM \
+            "(resource_id IN (SELECT resource_id FROM (SELECT resource_id, role FROM \
              {helper}_#()) AS share))"
         )
     );
@@ -481,7 +486,7 @@ fn a_table_helper_uniting_labelled_arms_is_read_by_key_and_by_row() {
     let trigger = statement(&script, "share_grants_rls_insert_check");
     assert!(
         helpers::unhashed(trigger).contains(
-            "(NEW.resource_id, NEW.role) IN (SELECT share.resource_id, share.role FROM (SELECT \
+            "(NEW.resource_id, NEW.role) IN (SELECT resource_id, role FROM (SELECT \
              resource_id, role FROM sharable_grants_#()) AS share)"
         ),
         "{trigger}"
@@ -613,9 +618,13 @@ fn typed_read_policy(predicate: &str) -> String {
     format!("{TYPED_DOCS}CREATE POLICY docs_read ON docs FOR SELECT USING ({predicate});")
 }
 
-/// The statements `sql` translates to under [`options`].
+/// The statements `sql` translates to under [`options`] over the server's
+/// catalog, which stores a policy's `SELECT *` as the columns it reads.
 fn statements(sql: &str) -> Vec<String> {
-    helpers::translate_pg(sql, &options()).unwrap_or_else(|error| panic!("refused: {error}"))
+    let batch = Pg2Sqlite::default().sql(sql).expect("parse");
+    helpers::catalogs::on_server(&batch, |server| server.translate_to_sql(&options()))
+        .unwrap_or_else(|error| panic!("refused: {error}"))
+        .into_vec()
 }
 
 /// A string literal or `NULL` cast to the type the helper declares for its

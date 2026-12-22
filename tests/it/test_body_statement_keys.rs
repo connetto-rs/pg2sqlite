@@ -1,8 +1,10 @@
 //! Foreign keys are checked at each PL/pgSQL statement boundary.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use pg2sqlite::prelude::{Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 fn translated(schema: &str, body: &str, options: &Pg2SqliteOptions) -> Vec<String> {
     let source = format!(
@@ -14,7 +16,7 @@ fn translated(schema: &str, body: &str, options: &Pg2SqliteOptions) -> Vec<Strin
          CREATE TRIGGER run_request AFTER INSERT ON requests
          FOR EACH ROW EXECUTE FUNCTION run_request();"
     );
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&source)
         .expect("parse schema")
         .translate_to_sql(options)
@@ -318,7 +320,7 @@ fn a_key_added_later_re_emits_no_trigger_on_an_unrelated_table() {
         )
     };
     let creations = |migration: &str| {
-        Pg2Sqlite::default()
+        BothCatalogs::default()
             .sql(&source(migration))
             .expect("parse schema")
             .translate_to_sql(&Pg2SqliteOptions::default())
@@ -390,7 +392,8 @@ fn body_frames_preserve_generated_values_shared_by_statements() {
     let options = Pg2SqliteOptions::default()
         .with_uuid_representation(pg2sqlite::prelude::UuidRepresentation::Blob)
         .with_uuid_v7_function_name("uuidv7");
-    let statements = Pg2Sqlite::default().sql(source).unwrap().translate_to_sql(&options).unwrap();
+    let statements =
+        BothCatalogs::default().sql(source).unwrap().translate_to_sql(&options).unwrap();
     let mut connection = crate::helpers::establish_connection();
     for statement in statements.into_vec() {
         connection.batch_execute(&statement).unwrap();

@@ -6,10 +6,10 @@
 //! - CTE (WITH clause) body expressions
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use translate_helpers::translate_default_first_query as translate_ok;
 
-use crate::helpers::translate as translate_helpers;
+use crate::helpers::{catalogs::BothCatalogs, translate as translate_helpers};
 
 const SCHEMA: &str = "CREATE TABLE events (id INT PRIMARY KEY, val FLOAT, created_at TIMESTAMP);";
 
@@ -53,7 +53,7 @@ fn window_aggregate_arg_date_trunc_is_translated() {
 
 fn execute_all_emitted(sql: &str) {
     let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())

@@ -4,9 +4,9 @@
 //! `tests/it/gauntlet/parity_statement_audit_triggers.rs` compares the audit
 //! rows of the accepted shapes with PostgreSQL.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// The batch whose statement trigger on `items`, firing after `event` with
 /// `referencing`, runs `body`.
@@ -30,7 +30,7 @@ fn refusal(event: &str, referencing: &str, body: &str) -> String {
 }
 
 fn refusal_of(source: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())

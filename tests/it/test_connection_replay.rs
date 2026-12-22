@@ -48,7 +48,7 @@ fn native_temp_table_and_seed_replay_on_reopen() {
 
 #[test]
 fn replay_commits_a_group_before_a_later_statement_fails() {
-    let script = script(
+    let script = crate::helpers::replay::script_parserdb(
         "CREATE TEMP TABLE t(id INT PRIMARY KEY);
          BEGIN;
          INSERT INTO t VALUES(1);

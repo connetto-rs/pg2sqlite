@@ -5,8 +5,10 @@
 //! what the owner may write while their grants stay as they were.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     /// What `audit_entry()` records of each entry.
@@ -83,7 +85,7 @@ fn apply(connection: &mut SqliteConnection, statements: Vec<String>) {
 
 /// A replica of `source`, translated as one batch.
 fn replica(source: &str) -> SqliteConnection {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(source)
         .expect("the schema parses")
         .translate_to_sql(&options())

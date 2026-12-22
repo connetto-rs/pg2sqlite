@@ -7,9 +7,9 @@
 //! (UPDATE/DELETE).
 
 use diesel::{RunQueryDsl, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 fn execute_trigger_ddl_with_opts(sql: &str, options: &Pg2SqliteOptions) {
     helpers::execute_all(sql, options);
@@ -69,7 +69,7 @@ fn raise_info_single_space_is_dropped() -> Result<(), Box<dyn std::error::Error>
     // Translation must succeed — RAISE INFO is not valid SQLite and must be
     // dropped.
     let translated =
-        Pg2Sqlite::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
+        BothCatalogs::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
 
     let out = translated.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("\n");
     assert!(
@@ -232,7 +232,7 @@ fn a_volatile_cte_read_twice_is_refused() {
         CREATE TRIGGER tr AFTER UPDATE OF id ON t FOR EACH ROW EXECUTE FUNCTION f();
     ";
 
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(sql)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())
@@ -257,7 +257,7 @@ fn a_cte_naming_columns_over_a_values_body_is_refused() {
         CREATE TRIGGER tr AFTER UPDATE OF id ON t FOR EACH ROW EXECUTE FUNCTION f();
     ";
 
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(sql)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())

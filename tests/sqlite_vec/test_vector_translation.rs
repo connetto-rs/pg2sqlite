@@ -13,9 +13,9 @@
 
 #![allow(dead_code)]
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, support};
+use crate::{helpers, helpers::catalogs::BothCatalogs, support};
 
 #[test]
 fn test_multiple_vector_columns() -> Result<(), Box<dyn std::error::Error>> {
@@ -64,7 +64,7 @@ fn test_no_vector_columns_no_vec0() -> Result<(), Box<dyn std::error::Error>> {
     ";
 
     let options = Pg2SqliteOptions::default();
-    let translated = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     // Should have just the main table
     assert_eq!(
@@ -83,16 +83,15 @@ fn test_no_vector_columns_no_vec0() -> Result<(), Box<dyn std::error::Error>> {
 fn test_order_by_distance() -> Result<(), Box<dyn std::error::Error>> {
     let sql = "
         CREATE EXTENSION vector;
-        CREATE TABLE items (
+        CREATE TABLE items(
             id INTEGER PRIMARY KEY,
             embedding BLOB
         );
         SELECT * FROM items ORDER BY embedding <-> '[0.1,0.2,0.3]'::vector LIMIT 10;
     ";
 
-    let translated = helpers::translate_default_statements(sql)?;
+    let translated = helpers::translate_default_statements_parserdb(sql)?;
     let select_stmt = helpers::user_statement_of(&translated, "SELECT");
-
     assert!(select_stmt.contains("ORDER BY"), "Should contain ORDER BY, got: {select_stmt}");
     assert!(
         select_stmt.contains("vec_distance_L2"),

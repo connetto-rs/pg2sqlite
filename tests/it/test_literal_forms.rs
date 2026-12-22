@@ -7,10 +7,10 @@
 //! and failed at apply. Every expected value below is what PostgreSQL 17.3
 //! answers, measured in Docker.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 /// The value `literal` stores in a `text` column, read back.
 fn stored(literal: &str) -> Vec<Option<String>> {
@@ -26,7 +26,7 @@ fn stored(literal: &str) -> Vec<Option<String>> {
 
 /// The refusal `pg` earns.
 fn refusal(pg: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("fixture parses")
         .translate(&Pg2SqliteOptions::default())

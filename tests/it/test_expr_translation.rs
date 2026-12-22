@@ -6,9 +6,9 @@
 #![allow(dead_code)]
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// Test table for items with categories (used in IN list tests).
@@ -397,7 +397,7 @@ fn test_scalar_subquery_semantic() -> Result<(), Box<dyn std::error::Error>> {
 /// refusal carries the supported field list.
 #[test]
 fn extract_unsupported_field_message_lists_week_isodow_isoyear() {
-    let err = Pg2Sqlite::default()
+    let err = BothCatalogs::default()
         .sql("SELECT EXTRACT(QUARTER FROM TIMESTAMP '2024-01-01 12:00:00')")
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -411,7 +411,7 @@ fn extract_unsupported_field_message_lists_week_isodow_isoyear() {
 /// to_char with MS code must name "MS" in the refusal, not just "M". R2-LOW.
 #[test]
 fn to_char_ms_code_names_ms_in_refusal() {
-    let err = Pg2Sqlite::default()
+    let err = BothCatalogs::default()
         .sql("SELECT to_char(NOW(), 'HH24:MI:SS.MS')")
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

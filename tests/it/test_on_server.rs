@@ -231,6 +231,36 @@ fn named_helper_arguments_preserve_parameter_order_over_both_catalogs() {
     }
 }
 
+/// A check calling a helper with its arguments named out of order and a
+/// defaulted parameter left out keeps each argument on its parameter once the
+/// literal cast in it is dropped. PostgreSQL 18 refuses `xz!` and admits `a`.
+#[test]
+fn reordered_named_arguments_with_a_literal_cast_keep_their_parameters() {
+    use diesel::{Connection, sqlite::SqliteConnection};
+
+    let schema = "CREATE FUNCTION label(prefix TEXT, body TEXT, suffix TEXT DEFAULT '!')
+         RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$ SELECT prefix || body || suffix $$;
+         CREATE TABLE labels (id INT PRIMARY KEY,
+             value TEXT CHECK (value <> label(body => 'z', prefix => 'x'::text)));";
+    let inserts = ["INSERT INTO labels VALUES (1, 'xz!')", "INSERT INTO labels VALUES (2, 'a')"];
+    let expected = with_database(|connection| {
+        connection.batch_execute(schema).expect("the schema applies");
+        inserts.map(|insert| connection.batch_execute(insert).is_ok())
+    });
+    assert_eq!(expected, [false, true]);
+    for script in
+        [local(schema).translate_to_sql(&Pg2SqliteOptions::default()), on_server_to_sql(schema)]
+    {
+        let script = script.expect("the check translates");
+        let mut connection = SqliteConnection::establish(":memory:").expect("SQLite opens");
+        script.register_functions(&mut connection).expect("the functions register");
+        for statement in script.iter() {
+            connection.batch_execute(statement).expect("the translated schema applies");
+        }
+        assert_eq!(inserts.map(|insert| connection.batch_execute(insert).is_ok()), expected);
+    }
+}
+
 #[test]
 fn an_immutable_helper_default_fills_a_policy_table_over_both_catalogs() {
     let sql = "
@@ -877,10 +907,10 @@ mod check_identity {
             }
         }
         let expected = [
-            "stamped_stamped_started_at_check_insert",
-            "stamped_stamped_started_at_check_update",
             "stamped_stamped_started_at_check1_insert",
             "stamped_stamped_started_at_check1_update",
+            "stamped_stamped_started_at_check_insert",
+            "stamped_stamped_started_at_check_update",
         ];
         assert_eq!(trigger_names(&server), expected);
         assert_eq!(trigger_names(&parsed), expected);
@@ -2094,4 +2124,131 @@ mod search_path_placement {
              INSERT INTO app.t VALUES (1, 'short');",
         );
     }
+}
+
+/// A literal argument PostgreSQL stores cast to `text` is read bare beside an
+/// argument it converts through a cast function, the `DATE` it passes to
+/// `to_char(timestamp with time zone, text)`.
+#[test]
+fn a_literal_argument_beside_a_converted_one_translates_alike() {
+    let sql = "CREATE TABLE events (id INT PRIMARY KEY, created_on DATE,
+                 CHECK (to_char(created_on, 'YYYY') <> '1999'));";
+    let options = Pg2SqliteOptions::default();
+    assert_eq!(
+        on_server(sql, |server| server.translate_to_sql(&options)).expect("server translation"),
+        local(sql).translate_to_sql(&options).expect("local translation")
+    );
+}
+
+/// A comparison whose operand is `NOT IN`, `IN`, `LIKE` or `BETWEEN` keeps
+/// its grouping, which SQLite reads left to right at the comparison's
+/// precedence where PostgreSQL binds the operand first.
+#[test]
+fn a_comparison_with_a_membership_or_pattern_operand_keeps_its_grouping() {
+    use diesel::{Connection, sqlite::SqliteConnection};
+
+    let views = [
+        ("not_in_select", "ok = (code NOT IN (SELECT 1))"),
+        ("in_list", "ok = (code IN (1, 3))"),
+        ("pattern", "ok = (label LIKE 'a%')"),
+        ("ranged", "ok = (code BETWEEN 2 AND 3)"),
+        ("grouped_left", "(ok = (code = 2)) NOT IN (SELECT false)"),
+    ];
+    let schema = views.iter().fold(
+        "CREATE TABLE flags (id INT PRIMARY KEY, ok BOOLEAN NOT NULL, code INT NOT NULL,
+           label TEXT NOT NULL);"
+            .to_owned(),
+        |schema, (name, condition)| {
+            format!("{schema}\nCREATE VIEW {name} AS SELECT id FROM flags WHERE {condition};")
+        },
+    );
+    let rows =
+        "INSERT INTO flags VALUES (1, true, 2, 'ab'), (2, false, 2, 'ba'), (3, false, 1, 'ab'),
+                (4, true, 1, 'ba'), (5, true, 3, 'a'), (6, false, 3, 'b');";
+    let read = |name: &str| format!("SELECT id FROM {name} ORDER BY id");
+    let on_postgres: Vec<Vec<i32>> = with_database(|connection| {
+        connection.batch_execute(&schema).expect("PostgreSQL runs the schema");
+        connection.batch_execute(rows).expect("PostgreSQL inserts");
+        views
+            .iter()
+            .map(|(name, _)| {
+                #[derive(diesel::QueryableByName)]
+                struct Kept {
+                    #[diesel(sql_type = diesel::sql_types::Integer)]
+                    id: i32,
+                }
+                diesel::sql_query(read(name))
+                    .load::<Kept>(connection)
+                    .expect("PostgreSQL reads the view")
+                    .into_iter()
+                    .map(|kept| kept.id)
+                    .collect()
+            })
+            .collect()
+    });
+    let script = crate::helpers::catalogs::BothCatalogs::default()
+        .sql(&schema)
+        .expect("the schema parses")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("both catalogs translate");
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    script.register_functions(&mut connection).expect("register helper functions");
+    for statement in script.iter() {
+        connection.batch_execute(statement).expect("SQLite runs the script");
+    }
+    connection.batch_execute(rows).expect("SQLite inserts");
+    for ((name, condition), expected) in views.iter().zip(on_postgres) {
+        let kept: Vec<i32> = crate::helpers::raw_query::query(&mut connection, &read(name), [])
+            .expect("SQLite reads the view")
+            .iter()
+            .map(|row| row.get::<i32>(0))
+            .collect();
+        assert_eq!(kept, expected, "{condition}");
+    }
+}
+
+/// A `CHECK` comparing with an `IN` list, a `LIKE` or a `BETWEEN` operand
+/// accepts the rows PostgreSQL accepts, the operand bound first.
+#[test]
+fn a_check_comparing_with_a_membership_or_pattern_operand_keeps_its_grouping() {
+    use diesel::{Connection, sqlite::SqliteConnection};
+
+    let schema = "CREATE TABLE flags (id INT PRIMARY KEY, ok BOOLEAN NOT NULL, code INT NOT NULL,
+                    label TEXT NOT NULL,
+                    CHECK (ok = (code IN (1, 3)) OR id > 100),
+                    CHECK (ok = (label LIKE 'a%') OR id BETWEEN 100 AND 200),
+                    CHECK (ok = (code BETWEEN 2 AND 3) OR id > 200));";
+    let rows = [
+        "(1, true, 3, 'ab')",
+        "(2, false, 2, 'ba')",
+        "(3, true, 1, 'ab')",
+        "(101, true, 2, 'ab')",
+        "(102, false, 1, 'ba')",
+        "(201, true, 1, 'ab')",
+        "(202, false, 3, 'ba')",
+        "(301, true, 2, 'ba')",
+        "(302, false, 4, 'ab')",
+    ];
+    let on_postgres: Vec<bool> = with_database(|connection| {
+        connection.batch_execute(schema).expect("PostgreSQL runs the schema");
+        rows.iter()
+            .map(|row| connection.batch_execute(&format!("INSERT INTO flags VALUES {row}")).is_ok())
+            .collect()
+    });
+    assert!(on_postgres.contains(&true) && on_postgres.contains(&false), "{on_postgres:?}");
+    let script = crate::helpers::catalogs::BothCatalogs::default()
+        .sql(schema)
+        .expect("the schema parses")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("both catalogs translate");
+    let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+    script.register_functions(&mut connection).expect("register helper functions");
+    for statement in script.iter() {
+        connection.batch_execute(statement).expect("SQLite runs the script");
+    }
+    let on_sqlite: Vec<bool> = rows
+        .iter()
+        .map(|row| connection.batch_execute(&format!("INSERT INTO flags VALUES {row}")).is_ok())
+        .collect();
+    assert_eq!(on_sqlite, on_postgres);
 }

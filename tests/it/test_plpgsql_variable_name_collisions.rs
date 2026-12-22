@@ -5,7 +5,9 @@
 //! must be read where the body reads it and nowhere else.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     /// The table whose insert fires the trigger.
@@ -31,7 +33,7 @@ END;
 $$;
 CREATE TRIGGER mark_log BEFORE INSERT ON log FOR EACH ROW EXECUTE FUNCTION mark();"
     );
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&pg)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

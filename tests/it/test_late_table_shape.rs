@@ -7,9 +7,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use diesel::{Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Script};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Script};
 
-use crate::helpers::deployment::deployment;
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
 
 diesel::table! {
     sqlite_master (name) {
@@ -108,7 +108,7 @@ fn apply(connection: &mut SqliteConnection, script: &Script) {
 }
 
 fn translated(sql: &str) -> Script {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(sql)
         .expect("parse PostgreSQL")
         .translate(&options())

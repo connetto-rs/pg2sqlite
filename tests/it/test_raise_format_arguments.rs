@@ -3,7 +3,9 @@
 //! `NULL` printed as `<NULL>`, after the SQLSTATE `P0001`.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     readings (id) {
@@ -28,7 +30,7 @@ fn schema(raise: &str) -> String {
 }
 
 fn translate(raise: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Ok(Pg2Sqlite::default()
+    Ok(BothCatalogs::default()
         .sql(&schema(raise))?
         .translate_to_sql(&Pg2SqliteOptions::default())?
         .into_vec()

@@ -78,11 +78,11 @@ fn the_statistical_aggregates_no_longer_consult_the_math_option() {
     ] {
         let query = format!("SELECT {name}({arguments}) FROM t;");
         assert!(
-            translate_on(&query).is_err(),
+            crate::helpers::translate_pg_parserdb(&query, &opts_on()).is_err(),
             "{name} must stay refused when only the math option is on"
         );
         let declared = Pg2SqliteOptions::default().with_user_defined_functions([name]);
-        let stmts = translate_pg(&query, &declared)
+        let stmts = crate::helpers::translate_pg_parserdb(&query, &declared)
             .unwrap_or_else(|error| panic!("{name} must translate once declared: {error}"));
         let select = stmts.iter().find(|s| !s.starts_with("PRAGMA")).expect("user SELECT");
         assert_eq!(select, &format!("SELECT {name}({arguments}) FROM t"), "{name}");

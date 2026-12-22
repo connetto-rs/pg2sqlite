@@ -6,11 +6,14 @@
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
 use super::harness::execute_ddl;
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 mod schema {
     diesel::table! {
@@ -112,7 +115,7 @@ fn assert_parity(triggers: &str) {
             connection
         },
     };
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&fixture)
         .expect("parse fixture")
         .translate(&Pg2SqliteOptions::default())

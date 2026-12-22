@@ -9,11 +9,11 @@
 
 use diesel::prelude::*;
 use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation},
+    prelude::{Pg2SqliteOptions, UuidRepresentation},
     warnings::TranslationWarning,
 };
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// The table the acting role reads and writes.
@@ -73,9 +73,15 @@ fn refusal(pg: &str) -> String {
         .to_string()
 }
 
+fn refusal_parserdb(pg: &str) -> String {
+    helpers::translate_pg_parserdb(&script(pg), &options())
+        .expect_err("the statement should be refused")
+        .to_string()
+}
+
 #[test]
 fn every_write_to_a_table_left_off_the_replica_leaves_with_it() {
-    let mut connection = helpers::apply_with_options(
+    let mut connection = helpers::apply_with_options_parserdb(
         &script(
             "INSERT INTO grantees SELECT gen_random_uuid(), label FROM kinds;
              INSERT INTO grantees VALUES (gen_random_uuid(), 'a')
@@ -215,7 +221,7 @@ fn a_trigger_reaching_a_read_table_through_a_foreign_key_is_refused() {
 
 #[test]
 fn a_trigger_whose_writes_cannot_be_read_is_refused() {
-    let message = refusal(
+    let message = refusal_parserdb(
         "CREATE FUNCTION run_hook() RETURNS trigger AS $$
          BEGIN
              EXECUTE format('DELETE FROM %I', TG_TABLE_NAME || '_log');
@@ -299,7 +305,7 @@ fn a_foreign_key_into_a_table_left_off_the_replica_is_not_reported_as_left_to_th
     let options = options()
         .with_uuid_representation(UuidRepresentation::Text)
         .with_server_derived_write_function("derived");
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&script(&format!(
             "{ADDED_KEYS}
              CREATE TABLE memberships (
@@ -345,7 +351,7 @@ fn claim(security: &str) -> String {
 #[test]
 fn a_definer_claim_on_a_table_left_off_the_replica_is_left_to_the_server() {
     let pg = claim("SECURITY DEFINER");
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&pg)
         .expect("the fixture parses")
         .translate_with_report(&options())

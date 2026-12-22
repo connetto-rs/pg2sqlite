@@ -20,7 +20,7 @@ use pg2sqlite::{
 };
 use sql_traits::structs::{SessionSetting, SettingValue};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// One table and two rows owned by different callers, so a query that filters
 /// on the caller answers differently for each.
@@ -32,6 +32,15 @@ const PAIRED_FUNCTION: &str = "current_app_username";
 const SETTING: &str = "app.username";
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Result<Vec<String>, Error> {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("the document parses as PostgreSQL")
+        .translate(options)
+        .map(pg2sqlite::script::Script::into_vec)
+        .map(|statements| statements.iter().map(ToString::to_string).collect())
+}
+
+fn translate_parserdb(pg: &str, options: &Pg2SqliteOptions) -> Result<Vec<String>, Error> {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("the document parses as PostgreSQL")
@@ -46,7 +55,7 @@ fn a_cast_that_disagrees_with_the_declaration_refuses() {
         .with_session_variable(SessionVariableMapping::new(SETTING, PAIRED_FUNCTION))
         .with_deployment(deployment([], [caller(SETTING, "uuid")]));
 
-    let error = translate(
+    let error = translate_parserdb(
         &format!(
             "{PG_SCHEMA} SELECT id FROM docs WHERE owner = current_setting('{SETTING}')::text;"
         ),
@@ -82,8 +91,7 @@ fn an_always_set_setting_reverses_to_one_argument_current_setting() {
     const STRICT_SETTING: &str = "app.strict_user";
     const STRICT_FN: &str = "strict_user_fn";
 
-    let translator = Pg2Sqlite::default().sql(PG_SCHEMA).expect("parse");
-    let schema = translator.build_schema().expect("schema");
+    let translator = BothCatalogs::default().sql(PG_SCHEMA).expect("parse");
     let options = Pg2SqliteOptions::default()
         .with_session_variable(SessionVariableMapping::new(STRICT_SETTING, STRICT_FN))
         .with_deployment(deployment(
@@ -94,7 +102,7 @@ fn an_always_set_setting_reverses_to_one_argument_current_setting() {
 
     let sqlite_sql = format!("SELECT {STRICT_FN}() FROM docs;");
     let reversed = translator
-        .reverse_sql(&sqlite_sql, &schema, &options)
+        .reverse_sql(&sqlite_sql, &options)
         .expect("reverse translate")
         .into_iter()
         .map(|s| s.to_string())

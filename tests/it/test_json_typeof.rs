@@ -48,7 +48,7 @@ fn jsonb_typeof_answers_the_same() {
 /// match. `number` covers both of SQLite's numeric answers.
 #[test]
 fn comparing_against_a_postgres_type_name_matches() {
-    let rows = run_translated_with(
+    let rows = crate::helpers::run_translated::run_translated_with_parserdb(
         &format!("{TABLE} SELECT count(*) FROM t WHERE json_typeof(v) = 'number';"),
         &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
     );

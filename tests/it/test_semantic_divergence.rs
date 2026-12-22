@@ -11,12 +11,14 @@
 //! function, noted per test.
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT, n INT);";
 
 fn translate(pg: &str) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parses")
         .translate_to_sql(&crate::helpers::case_fold_functions::with_ascii_builtins(

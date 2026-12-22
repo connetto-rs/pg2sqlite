@@ -9,7 +9,7 @@ use diesel::{
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sqlparser::ast::Statement;
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 diesel::table! {
     nums (n) {
@@ -124,7 +124,7 @@ fn assert_distinct_order_parity(source: &str, queries: &[&str]) {
     let mut sqlite = establish_connection();
     postgres.connection().batch_execute(source).unwrap();
     let options = crate::helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default());
-    let statements = Pg2Sqlite::default().sql(source).unwrap().translate(&options).unwrap();
+    let statements = BothCatalogs::default().sql(source).unwrap().translate(&options).unwrap();
     super::harness::execute_ddl(&mut sqlite, &statements.into_vec());
     let schema = Pg2Sqlite::default().sql(source).unwrap().build_schema().unwrap();
     for query in queries {

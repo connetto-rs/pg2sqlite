@@ -12,6 +12,8 @@
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 /// DDL for date/time tests: a TIMESTAMP and a DATE column.
 const DT_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP, d DATE);";
 /// Seed row used by all date/time tests.
@@ -24,7 +26,7 @@ const STR_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT, n INT);";
 /// Translate a PostgreSQL SQL fragment through `Pg2Sqlite` under `options`.
 /// Panics on either a parse error or a translation error.
 fn translate_sql(pg: &str, options: &Pg2SqliteOptions) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parses")
         .translate_to_sql(options)

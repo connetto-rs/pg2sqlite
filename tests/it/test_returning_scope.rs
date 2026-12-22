@@ -21,6 +21,8 @@
 use diesel::prelude::*;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 mod schema {
     diesel::table! {
         t3 (id) {
@@ -46,6 +48,15 @@ struct Number {
 }
 
 fn translate(dml: &str) -> Vec<String> {
+    BothCatalogs::default()
+        .sql(&format!("{FIXTURE}\n{dml}"))
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("translate")
+        .into_vec()
+}
+
+fn translate_parserdb(dml: &str) -> Vec<String> {
     Pg2Sqlite::default()
         .sql(&format!("{FIXTURE}\n{dml}"))
         .expect("parse")
@@ -55,7 +66,7 @@ fn translate(dml: &str) -> Vec<String> {
 }
 
 fn translate_err(dml: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!("{FIXTURE}\n{dml}"))
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -90,6 +101,10 @@ fn returned_numbers(dml: &str) -> (SqliteConnection, Vec<i32>) {
 /// The last emitted statement, for the two rewrites whose shape is the point.
 fn emitted(dml: &str) -> String {
     translate(dml).pop().expect("at least one statement")
+}
+
+fn emitted_parserdb(dml: &str) -> String {
+    translate_parserdb(dml).pop().expect("at least one statement")
 }
 
 #[test]
@@ -147,6 +162,6 @@ fn the_target_alias_qualifier_is_dropped() {
 /// reports it, exactly as it does today.
 #[test]
 fn a_name_no_relation_declares_is_left_to_sqlite() {
-    let sql = emitted("DELETE FROM nope USING r3 WHERE TRUE RETURNING whatever;");
+    let sql = emitted_parserdb("DELETE FROM nope USING r3 WHERE TRUE RETURNING whatever;");
     assert!(sql.contains("RETURNING whatever"), "{sql}");
 }

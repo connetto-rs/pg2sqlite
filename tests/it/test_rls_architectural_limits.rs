@@ -21,9 +21,9 @@
 //! section.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{self, deployment::deployment};
+use crate::helpers::{self, catalogs::BothCatalogs, deployment::deployment};
 
 /// The translation runs as `alice`, whose name `current_user` answers, so
 /// Alice can SELECT both rows, but UPDATE and DELETE only her own.
@@ -115,7 +115,7 @@ fn strict_opts() -> Pg2SqliteOptions {
 }
 
 fn run_dml(conn: &mut SqliteConnection, pg_schema: &str, pg_dml: &str) -> QueryResult<usize> {
-    let schema_len = Pg2Sqlite::default()
+    let schema_len = BothCatalogs::default()
         .sql(pg_schema)
         .expect("parse")
         .translate(&strict_opts())
@@ -123,7 +123,7 @@ fn run_dml(conn: &mut SqliteConnection, pg_schema: &str, pg_dml: &str) -> QueryR
         .into_vec()
         .len();
     let combined = format!("{pg_schema}\n{pg_dml}");
-    let all = Pg2Sqlite::default()
+    let all = BothCatalogs::default()
         .sql(&combined)
         .expect("parse combined")
         .translate(&strict_opts())

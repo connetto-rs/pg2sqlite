@@ -166,7 +166,7 @@ fn unavailable_spatial_helper_calls_are_typed_refusals() {
         {
             let result = match direction {
                 TranslationDirection::PostgreSqlToSqlite => {
-                    helpers::translate_pg(source, &options).map(|_| ())
+                    helpers::translate_pg_parserdb(source, &options).map(|_| ())
                 }
                 TranslationDirection::SqliteToPostgreSql => {
                     translator.reverse_sql(source, &schema, &options).map(|_| ())

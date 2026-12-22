@@ -4,11 +4,11 @@ use std::path::PathBuf;
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{
-    prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, Script},
+    prelude::{Error, Pg2SqliteOptions, Script},
     script::FreshFiles,
 };
 
-use crate::helpers::replay::run;
+use crate::helpers::{catalogs::BothCatalogs, replay::run};
 
 mod schema {
     diesel::table! {
@@ -60,7 +60,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translate(pg: &str) -> Result<Script<String>, Error> {
-    Pg2Sqlite::default().sql(pg)?.translate_to_sql(&options())
+    BothCatalogs::default().sql(pg)?.translate_to_sql(&options())
 }
 
 /// A main and an attached database file, removed when dropped.

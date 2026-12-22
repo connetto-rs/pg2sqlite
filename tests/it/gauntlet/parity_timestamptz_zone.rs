@@ -17,7 +17,7 @@ use sql_traits::structs::Deployment;
 use super::timestamptz_harness::{
     Events, GRANT, ROLES, TABLE, instant, options, select, sqlite_query, zoned,
 };
-use crate::helpers::zone_functions;
+use crate::helpers::{catalogs::CLUSTER_ROLES, zone_functions};
 
 /// `at` is 2026-10-25 12:00 in Rome, on the day its clocks go back.
 const AT: &str = "2026-10-25 11:00:00+00";
@@ -108,7 +108,7 @@ fn an_interval_without_months_or_days_needs_no_zone() {
 /// outranks both where the deployment applies acting-role settings.
 #[test]
 fn the_role_settings_choose_the_zone() {
-    let roles = "CREATE ROLE postgres; CREATE ROLE app; \
+    let roles = "CREATE ROLE app; \
                  ALTER ROLE postgres SET timezone = '+05:30'; \
                  ALTER ROLE app SET timezone = 'Europe/Rome';";
     let deployment = || {
@@ -145,7 +145,7 @@ fn the_role_settings_choose_the_zone() {
 fn a_zone_function_reverses_to_at_time_zone() {
     let options = options("Europe/Rome");
     let schema = Pg2Sqlite::default()
-        .sql(&format!("{ROLES}{TABLE}{GRANT}"))
+        .sql(&format!("{CLUSTER_ROLES}{ROLES}{TABLE}{GRANT}"))
         .and_then(|source| source.build_schema())
         .expect("build the schema");
     let mut replica = EVENTS.replica(ROLES, &options);
@@ -175,7 +175,7 @@ fn a_zone_function_reverses_to_at_time_zone() {
 fn a_zone_function_call_without_a_literal_zone_is_refused_in_reverse() {
     let options = options("Europe/Rome");
     let schema = Pg2Sqlite::default()
-        .sql(&format!("{ROLES}{TABLE}{GRANT}"))
+        .sql(&format!("{CLUSTER_ROLES}{ROLES}{TABLE}{GRANT}"))
         .and_then(|source| source.build_schema())
         .expect("build the schema");
     let error = Pg2Sqlite::default()

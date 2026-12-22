@@ -25,7 +25,9 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers::{run_translated as run_translated_helper, translate::assert_refused};
+use crate::helpers::{
+    catalogs::BothCatalogs, run_translated as run_translated_helper, translate::assert_refused,
+};
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, naive TIMESTAMP, aware TIMESTAMPTZ);
      INSERT INTO t VALUES (1, '2023-01-15 12:00:00', '2023-01-15 12:00:00+00');";
@@ -53,10 +55,9 @@ fn evaluate(expression: &str) -> Option<String> {
 
 /// Reverse translates `sqlite` against `schema` and returns the refusal.
 fn refuse_reverse_with(schema: &str, sqlite: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(schema).expect("parse schema");
-    let db = translator.build_schema().expect("schema");
+    let translator = BothCatalogs::default().sql(schema).expect("parse schema");
     translator
-        .reverse_sql(sqlite, &db, &Pg2SqliteOptions::default())
+        .reverse_sql(sqlite, &Pg2SqliteOptions::default())
         .expect_err("an operand of unknown type has no determinable zone")
         .to_string()
 }
@@ -76,7 +77,7 @@ fn translate_ok(pg: &str) -> String {
 /// Forward translates `SELECT <expression> FROM t` and reverses the emitted
 /// SELECT back to PostgreSQL.
 fn reverse_of(expression: &str) -> sqlparser::ast::Statement {
-    let emitted = Pg2Sqlite::default()
+    let emitted = BothCatalogs::default()
         .sql(&format!("{TABLE} SELECT {expression} FROM t;"))
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -85,10 +86,9 @@ fn reverse_of(expression: &str) -> sqlparser::ast::Statement {
         .pop()
         .expect("the SELECT");
 
-    let translator = Pg2Sqlite::default().sql(TABLE).expect("parse schema");
-    let schema = translator.build_schema().expect("schema");
+    let translator = BothCatalogs::default().sql(TABLE).expect("parse schema");
     translator
-        .reverse_sql(&emitted, &schema, &Pg2SqliteOptions::default())
+        .reverse_sql(&emitted, &Pg2SqliteOptions::default())
         .expect("reverse")
         .into_iter()
         .next()
@@ -195,7 +195,7 @@ fn an_appended_modifier_keeps_the_local_text_shape_unrestored() {
 #[test]
 fn the_forward_direction_still_accepts_a_text_operand_for_a_zone_with_no_sign() {
     let sqlite = translate_ok(
-        "CREATE TABLE d (id INT PRIMARY KEY, txt TEXT);
+        "CREATE TABLE d(id INT PRIMARY KEY, txt TEXT);
          SELECT txt AT TIME ZONE 'UTC' FROM d;",
     );
     assert_eq!(

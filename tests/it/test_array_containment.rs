@@ -15,9 +15,9 @@
 
 use diesel::{QueryableByName, RunQueryDsl, sql_query, sql_types};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 fn opts() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_array_representation(ArrayRepresentation::Json)
@@ -26,7 +26,7 @@ fn opts() -> Pg2SqliteOptions {
 /// Translate a single PG statement with the array representation enabled,
 /// skipping the leading dialect pragma.
 fn tr(pg: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&opts())
@@ -68,7 +68,7 @@ fn array_containment_ignores_duplicates_and_contains_empty_arrays() {
 fn jsonb_at_arrow_refusal_names_jsonb() {
     // Use default opts (no array representation) so both operands look like
     // jsonb.
-    let err = Pg2Sqlite::default()
+    let err = BothCatalogs::default()
         .sql("SELECT '{\"a\":1}'::jsonb @> '{}'::jsonb")
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

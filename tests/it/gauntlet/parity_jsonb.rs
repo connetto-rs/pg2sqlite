@@ -12,9 +12,10 @@ use diesel::{
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     establish_connection, jsonb_functions,
     postgres::{self as postgres_harness, Outcome},
 };
@@ -68,28 +69,38 @@ fn postgres(schema: &str, steps: &[Step], queries: &[&str]) -> (Vec<Outcome>, Ve
 /// The statements `source` adds to `schema`, translated under `options`, or
 /// the refusal.
 fn translated(
+    parserdb_only: bool,
     schema: &str,
     source: &str,
     options: &Pg2SqliteOptions,
 ) -> Result<Vec<String>, String> {
-    let before = Pg2Sqlite::default()
-        .sql(schema)
-        .and_then(|parsed| parsed.translate_to_sql(options))
+    let translate = |sql: &str| {
+        let batch = BothCatalogs::default().sql(sql)?;
+        if parserdb_only {
+            batch.batch().translate_to_sql(options)
+        } else {
+            batch.translate_to_sql(options)
+        }
+    };
+    let before = translate(schema)
         .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"))
         .into_vec()
         .len();
-    Pg2Sqlite::default()
-        .sql(&format!("{schema}{source}"))
-        .and_then(|parsed| parsed.translate_to_sql(options))
+    translate(&format!("{schema}{source}"))
         .map(|script| script.into_vec().split_off(before))
         .map_err(|error| error.to_string())
 }
 
 /// What the replica does with the same `steps` and `queries`.
-fn sqlite(schema: &str, steps: &[Step], queries: &[&str]) -> (Vec<Outcome>, Vec<Vec<String>>) {
+fn sqlite(
+    parserdb_only: bool,
+    schema: &str,
+    steps: &[Step],
+    queries: &[&str],
+) -> (Vec<Outcome>, Vec<Vec<String>>) {
     let options = options();
     let mut connection: SqliteConnection = establish_connection();
-    for statement in translated("", schema, &options)
+    for statement in translated(parserdb_only, "", schema, &options)
         .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"))
     {
         // The schema is translator output, a runtime string.
@@ -103,7 +114,8 @@ fn sqlite(schema: &str, steps: &[Step], queries: &[&str]) -> (Vec<Outcome>, Vec<
             let (source, value): (&str, Option<&str>) = match step {
                 Step::Sql(statement) => (*statement, None),
             };
-            let Ok(statements) = translated(schema, &format!("{source};"), &options) else {
+            let Ok(statements) = translated(parserdb_only, schema, &format!("{source};"), &options)
+            else {
                 return Outcome::Refused;
             };
             let applied = statements.iter().try_for_each(|statement| {
@@ -122,7 +134,7 @@ fn sqlite(schema: &str, steps: &[Step], queries: &[&str]) -> (Vec<Outcome>, Vec<
     let rows = queries
         .iter()
         .map(|query| {
-            let mut statements = translated(schema, &format!("{query};"), &options)
+            let mut statements = translated(parserdb_only, schema, &format!("{query};"), &options)
                 .unwrap_or_else(|error| panic!("pg2sqlite refused {query}: {error}"));
             let statement = statements.pop().expect("the translated query");
             // The translated query is a runtime string.
@@ -141,9 +153,14 @@ fn read(rows: QueryResult<Vec<Row>>, query: &str) -> Vec<String> {
 
 /// Runs `steps` and `queries` on both engines, asserts they agree, and
 /// answers PostgreSQL's rows.
-fn assert_parity(schema: &str, steps: &[Step], queries: &[&str]) -> Vec<Vec<String>> {
+fn assert_parity(
+    parserdb_only: bool,
+    schema: &str,
+    steps: &[Step],
+    queries: &[&str],
+) -> Vec<Vec<String>> {
     let (source_outcomes, source_rows) = postgres(schema, steps, queries);
-    let (replica_outcomes, replica_rows) = sqlite(schema, steps, queries);
+    let (replica_outcomes, replica_rows) = sqlite(parserdb_only, schema, steps, queries);
     assert_eq!(replica_outcomes, source_outcomes, "the writes' outcomes differ");
     for ((query, replica), source) in queries.iter().zip(&replica_rows).zip(&source_rows) {
         assert_eq!(replica, source, "{query}");
@@ -154,6 +171,7 @@ fn assert_parity(schema: &str, steps: &[Step], queries: &[&str]) -> Vec<Vec<Stri
 #[test]
 fn literals_are_stored_as_postgresql_prints_them() {
     let rows = assert_parity(
+        true,
         TABLE,
         &[
             Step::Sql(r#"INSERT INTO docs (id, body) VALUES (1, '{"b":2,"a":1,"a":3}')"#),
@@ -186,6 +204,7 @@ const VALUES: &[Step] = &[Step::Sql(
 #[test]
 fn comparisons_follow_jsonb_equality_and_order() {
     assert_parity(
+        false,
         TABLE,
         VALUES,
         &[
@@ -213,7 +232,7 @@ fn the_function_runs_where_the_schema_is_untrusted() {
     diesel::sql_query("PRAGMA trusted_schema = OFF")
         .execute(&mut connection)
         .expect("distrust the schema");
-    for statement in translated("", COMPUTED_DEFAULTS, &options()).expect("translate") {
+    for statement in translated(false, "", COMPUTED_DEFAULTS, &options()).expect("translate") {
         // The schema is translator output, a runtime string.
         diesel::sql_query(&statement)
             .execute(&mut connection)
@@ -230,6 +249,7 @@ fn the_function_runs_where_the_schema_is_untrusted() {
 #[test]
 fn text_extraction_answers_postgresql_text_for_every_value_kind() {
     let rows = assert_parity(
+        false,
         TABLE,
         &[Step::Sql(
             r#"INSERT INTO docs (id, body) VALUES
@@ -268,7 +288,7 @@ fn text_extraction_answers_postgresql_text_for_every_value_kind() {
 /// instructions.
 #[test]
 fn a_jsonb_column_without_named_functions_is_refused() {
-    let error = translated("", TABLE, &Pg2SqliteOptions::default())
+    let error = translated(false, "", TABLE, &Pg2SqliteOptions::default())
         .expect_err("JSONB requires registered host support");
     assert!(error.contains("jsonb"), "{error}");
     assert!(error.contains("with_jsonb_functions"), "{error}");
@@ -278,12 +298,10 @@ fn a_jsonb_column_without_named_functions_is_refused() {
 /// Reversed canonicalisation returns PostgreSQL's canonical document text.
 #[test]
 fn the_canonicalising_function_reverses_to_postgresql_text() {
-    let translator = Pg2Sqlite::default().sql(TABLE).expect("parse schema");
-    let schema = translator.build_schema().expect("build schema");
+    let translator = BothCatalogs::default().sql(TABLE).expect("parse schema");
     let reversed = translator
         .reverse_sql(
             r#"SELECT CAST(pg_jsonb('{"b":2,"a":1.00,"a":3}') AS TEXT) AS value"#,
-            &schema,
             &options(),
         )
         .expect("reverse canonical function");
@@ -296,13 +314,11 @@ fn the_canonicalising_function_reverses_to_postgresql_text() {
 /// translated `->>` read comes back answering the same rows.
 #[test]
 fn the_text_function_reverses_to_postgresql_text() {
-    let translator = Pg2Sqlite::default().sql(TABLE).expect("parse schema");
-    let schema = translator.build_schema().expect("build schema");
+    let translator = BothCatalogs::default().sql(TABLE).expect("parse schema");
     let reversed = translator
         .reverse_sql(
             r#"SELECT pg_jsonb_text(body -> 'k') AS value FROM docs
                UNION ALL SELECT pg_jsonb_text('"a\nb"') UNION ALL SELECT pg_jsonb_text('true')"#,
-            &schema,
             &options(),
         )
         .expect("reverse the text function");
@@ -431,7 +447,7 @@ fn json_paths_preserve_keys_and_write_failures() {
     ];
     for (case_name, schema, steps, queries) in cases {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assert_parity(schema, steps, queries);
+            assert_parity(false, schema, steps, queries);
         }))
         .unwrap_or_else(|_| panic!("{case_name}"));
     }

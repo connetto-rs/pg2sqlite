@@ -11,11 +11,13 @@
 //! which measurement shows it can.
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// The refusal `pg` earns.
 fn refusal(pg: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("fixture parses")
         .translate(&Pg2SqliteOptions::default())
@@ -44,7 +46,7 @@ fn deferred_uniqueness_says_what_each_database_does() {
 fn a_deferred_foreign_key_still_translates() {
     // The refusal is for the constraints SQLite cannot defer; a foreign key
     // it can, and that has to keep working.
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(
             "CREATE TABLE p (id int primary key);
              CREATE TABLE c (id int primary key, pid int REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);",

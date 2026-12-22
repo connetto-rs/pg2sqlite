@@ -2,9 +2,9 @@
 
 use diesel::prelude::*;
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 // Schema definitions for test tables
 diesel::table! {
@@ -122,7 +122,7 @@ fn test_trigger_shared_uuid_works_in_sqlite() {
         .with_uuid_v7_function_name("uuidv7");
 
     let translated =
-        Pg2Sqlite::default().sql(pg_sql).unwrap().translate(&options).unwrap().into_vec();
+        BothCatalogs::default().sql(pg_sql).unwrap().translate(&options).unwrap().into_vec();
 
     // Snapshot the translated SQL for consistency checking
     let translated_sql = translated.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");

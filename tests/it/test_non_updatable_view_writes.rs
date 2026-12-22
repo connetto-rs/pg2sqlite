@@ -6,6 +6,8 @@ use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const SCHEMA: &str = "CREATE TABLE base (id INTEGER PRIMARY KEY, score INTEGER NOT NULL);
     CREATE VIEW v AS SELECT DISTINCT id, score FROM base;
     INSERT INTO base VALUES (1, 5);";
@@ -13,7 +15,7 @@ const SCHEMA: &str = "CREATE TABLE base (id INTEGER PRIMARY KEY, score INTEGER N
 /// A replica holding `schema`, translated and applied.
 fn replica(schema: &str) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").expect("SQLite opens");
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(schema)
         .expect("the schema parses")
         .translate(&Pg2SqliteOptions::default())

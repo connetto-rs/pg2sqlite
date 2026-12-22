@@ -3,11 +3,10 @@
 //! name to the row source, the innermost relation holding it.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::Pg2Sqlite;
 use rosetta_uuid::Uuid;
 
 use super::harness::{apply_with_seed, link_set_options};
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 const SCHEMA: &str = "
 CREATE TABLE shares (id INT PRIMARY KEY, link_namespace_id UUID NOT NULL, link_id UUID NOT NULL);
@@ -69,7 +68,7 @@ fn postgres() -> postgres_harness::ServerDatabase {
 
 /// The replica, its setting reading [`LINKS`].
 fn sqlite() -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate(&link_set_options())

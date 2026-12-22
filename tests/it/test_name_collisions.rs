@@ -12,12 +12,12 @@
 //! asserted here to translate was measured as valid SQLite before it was
 //! written down, and the collisions were measured as the failures they are.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 fn translate_err(sql: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(sql)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -100,7 +100,7 @@ fn vec0_collision_names_vec0_artifact_not_rls() {
     // items_embedding_vec is the vec0 virtual table the translator generates
     // for items.embedding vector(3). A user-declared table with the same name
     // collides in SQLite's flat object namespace.
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(
             "CREATE EXTENSION vector;
              CREATE TABLE items (id INT PRIMARY KEY, embedding vector(3));

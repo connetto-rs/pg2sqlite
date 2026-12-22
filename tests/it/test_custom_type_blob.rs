@@ -7,14 +7,14 @@
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use translate_helpers::translate_default as translate;
+use translate_helpers::translate_default_parserdb as translate_parserdb;
 
 use crate::helpers::translate as translate_helpers;
 
 #[test]
 fn cas_type_maps_to_blob_not_binary() {
     let sql = "CREATE TABLE compounds (id INT PRIMARY KEY, formula cas);";
-    let out = translate(sql);
+    let out = translate_parserdb(sql);
     assert!(out.contains("BLOB"), "cas should map to BLOB: {out}");
     assert!(!out.contains("BINARY"), "cas must not produce BINARY (invalid in STRICT): {out}");
     // Execute the emitted DDL to prove real SQLite accepts the translated

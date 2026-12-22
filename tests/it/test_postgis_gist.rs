@@ -9,7 +9,7 @@ use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 
 use crate::helpers;
 fn translate(sql: &str, opts: &Pg2SqliteOptions) -> Result<Vec<String>, Error> {
-    helpers::translate_pg(sql, opts)
+    helpers::translate_pg_parserdb(sql, opts)
 }
 
 fn translate_with_sqlitegis(sql: &str) -> Result<Vec<String>, Error> {

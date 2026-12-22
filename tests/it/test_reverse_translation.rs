@@ -6,9 +6,11 @@ use sqlparser::{
     parser::Parser,
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 /// Helper to create a translator with schema from PostgreSQL DDL.
-fn setup_translator(pg_ddl: &str) -> Pg2Sqlite {
-    Pg2Sqlite::default().sql(pg_ddl).expect("Failed to parse PostgreSQL DDL")
+fn setup_translator(pg_ddl: &str) -> BothCatalogs {
+    BothCatalogs::default().sql(pg_ddl).expect("Failed to parse PostgreSQL DDL")
 }
 
 /// Helper to parse SQLite SQL.
@@ -25,12 +27,11 @@ mod errors {
     fn test_table_not_found_in_schema() {
         let pg_ddl = "CREATE TABLE users (id UUID PRIMARY KEY, name TEXT);";
         let translator = setup_translator(pg_ddl);
-        let schema = translator.build_schema().unwrap();
         let options = Pg2SqliteOptions::default();
 
         // Try to INSERT OR REPLACE into a table that doesn't exist in schema
         let sqlite_sql = "INSERT OR REPLACE INTO nonexistent (id, name) VALUES ('abc', 'Alice')";
-        let result = translator.reverse_sql(sqlite_sql, &schema, &options);
+        let result = translator.reverse_sql(sqlite_sql, &options);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -46,13 +47,12 @@ mod errors {
     fn test_missing_partial_primary_key_in_composite_upsert() {
         let pg_ddl = "CREATE TABLE user_roles (user_id UUID, role_id UUID, granted_at TIMESTAMP, PRIMARY KEY (user_id, role_id));";
         let translator = setup_translator(pg_ddl);
-        let schema = translator.build_schema().unwrap();
         let options = Pg2SqliteOptions::default();
 
         // INSERT OR REPLACE with only one of the composite PK columns
         let sqlite_sql =
             "INSERT OR REPLACE INTO user_roles (user_id, granted_at) VALUES ('u1', '2024-01-01')";
-        let result = translator.reverse_sql(sqlite_sql, &schema, &options);
+        let result = translator.reverse_sql(sqlite_sql, &options);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -70,11 +70,10 @@ mod errors {
     fn test_insert_or_replace_with_three_part_table_name_errors() {
         let pg_ddl = "CREATE TABLE users (id UUID PRIMARY KEY, name TEXT, email TEXT);";
         let translator = setup_translator(pg_ddl);
-        let schema = translator.build_schema().unwrap();
         let options = Pg2SqliteOptions::default();
 
         let sqlite_sql = "INSERT OR REPLACE INTO catalog.public.users (id, name, email) VALUES ('abc', 'Alice', 'a@b.com')";
-        let result = translator.reverse_sql(sqlite_sql, &schema, &options);
+        let result = translator.reverse_sql(sqlite_sql, &options);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -91,12 +90,11 @@ mod errors {
     fn test_unsupported_reverse_statement_create_table() {
         let pg_ddl = "CREATE TABLE users (id UUID PRIMARY KEY, name TEXT);";
         let translator = setup_translator(pg_ddl);
-        let schema = translator.build_schema().unwrap();
         let options = Pg2SqliteOptions::default();
 
         // Try to reverse translate a DDL statement
         let sqlite_stmts = parse_sqlite("CREATE TABLE foo (id INTEGER PRIMARY KEY)");
-        let result = translator.reverse_translate(&sqlite_stmts[0], &schema, &options);
+        let result = translator.reverse_translate(&sqlite_stmts[0], &options);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -115,8 +113,9 @@ mod vector_functions {
 
     #[test]
     fn reverse_vector_calls_restore_operators_and_casts() {
-        let translator =
-            setup_translator("CREATE TABLE embeddings (id UUID PRIMARY KEY, vec VECTOR(3));");
+        let translator = Pg2Sqlite::default()
+            .sql("CREATE TABLE embeddings (id UUID PRIMARY KEY, vec VECTOR(3));")
+            .expect("Failed to parse PostgreSQL DDL");
         let schema = translator.build_schema().unwrap();
         let options = Pg2SqliteOptions::default();
         for (name, input, expected, forbidden) in &[

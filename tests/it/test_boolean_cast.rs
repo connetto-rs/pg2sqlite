@@ -12,7 +12,7 @@
 //! else raises `invalid input syntax for type boolean`.
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use run_translated_helper::{run_translated_bound_with, run_translated_with};
+use run_translated_helper::run_translated_with;
 
 use crate::helpers::run_translated as run_translated_helper;
 
@@ -23,9 +23,9 @@ const FALSE_SPELLINGS: [&str; 11] =
 /// Evaluates the expression over a one row table, so the cast operand is a
 /// column and cannot be folded at translation time.
 fn evaluate_over_column(value: &str, expression: &str) -> Vec<Option<String>> {
-    run_translated_with(
+    crate::helpers::run_translated::run_translated_with_parserdb(
         &format!(
-            "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
+            "CREATE TABLE t(id INT PRIMARY KEY, s TEXT);
              INSERT INTO t VALUES (1, '{value}');
              SELECT {expression} FROM t;"
         ),
@@ -44,7 +44,7 @@ fn boolean_casts_accept_postgres_spellings_and_ascii_whitespace() {
     ] {
         for spelling in *spellings {
             let rows = if *bound {
-                run_translated_bound_with(
+                crate::helpers::run_translated::run_translated_bound_with_parserdb(
                     "SELECT CAST($1 AS BOOLEAN);",
                     &Pg2SqliteOptions::default(),
                     &[*spelling],

@@ -5,10 +5,10 @@
 //! each write is accepted and what the tables hold after.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{Outcome, apply, fresh_database};
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 mod schema {
     diesel::table! {
@@ -117,7 +117,7 @@ last_admin_runner!(LastAdminPostgres, postgres_harness::ServerDatabase, connecti
 last_admin_runner!(LastAdminSqlite, SqliteConnection);
 
 fn translated(source: &str, options: &Pg2SqliteOptions) -> pg2sqlite::script::Script<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .and_then(|parsed| parsed.translate_to_sql(options))
         .unwrap_or_else(|error| panic!("the schema should translate: {error}"))

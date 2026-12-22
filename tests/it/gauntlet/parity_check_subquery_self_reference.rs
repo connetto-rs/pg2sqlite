@@ -4,10 +4,9 @@
 //! between the reference and the check exposes it.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::Pg2Sqlite;
 
 use super::harness::{apply_with_seed, link_set_options};
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 const SCHEMA: &str = "
 CREATE TABLE members (id INT PRIMARY KEY);
@@ -78,7 +77,7 @@ fn postgres() -> postgres_harness::ServerDatabase {
 
 /// The seeded replica.
 fn sqlite() -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate(&link_set_options())

@@ -10,6 +10,8 @@ use std::io::Write;
 use pg2sqlite::{options::Pg2SqliteOptions, pg2sqlite::Pg2Sqlite};
 use tempfile::{NamedTempFile, TempDir};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 /// Each statement keeps the exact text it was written as and its byte offset
 /// in the text of the `sql` call that parsed it, past multi-byte characters
 /// and across the lines of a dollar-quoted body.
@@ -50,7 +52,7 @@ fn test_file() {
     write!(file, "CREATE TABLE test_file (id INT);").unwrap();
     let path = file.path();
 
-    let translator = Pg2Sqlite::default().file(path).unwrap();
+    let translator = BothCatalogs::default().file(path).unwrap();
     let result = translator.translate(&Pg2SqliteOptions::default()).unwrap().into_vec();
     assert_eq!(result.len(), 2, "the script leads with the dialect pragma");
     assert!(result[0].to_string().contains("case_sensitive_like"));
@@ -128,7 +130,7 @@ fn test_index_skipped_for_role_without_access() {
     let options = Pg2SqliteOptions::default()
         .with_deployment(crate::helpers::deployment::deployment(["app_user"], []))
         .with_acting_role("app_user");
-    let stmts = Pg2Sqlite::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
+    let stmts = BothCatalogs::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
     assert!(
         stmts.iter().all(|s| !s.to_string().contains("CREATE INDEX private_docs_title_idx")),
         "Index should be filtered for role without SELECT"
@@ -142,8 +144,10 @@ fn test_index_skipped_for_role_without_access() {
 #[test]
 fn translate_to_sql_returns_strings() -> Result<(), Box<dyn std::error::Error>> {
     let sql = "CREATE TABLE convenience_test (id INTEGER PRIMARY KEY, val TEXT);";
-    let sql_strings =
-        Pg2Sqlite::default().sql(sql)?.translate_to_sql(&Pg2SqliteOptions::default())?.into_vec();
+    let sql_strings = BothCatalogs::default()
+        .sql(sql)?
+        .translate_to_sql(&Pg2SqliteOptions::default())?
+        .into_vec();
     assert!(!sql_strings.is_empty(), "translate_to_sql must return at least one statement");
     assert!(
         sql_strings[0].contains("case_sensitive_like"),

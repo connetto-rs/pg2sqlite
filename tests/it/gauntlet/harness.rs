@@ -8,9 +8,11 @@ use alloc::sync::Arc;
 use std::sync::Mutex;
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Script, SessionVariableMapping, UuidRepresentation};
 use sql_traits::structs::{Deployment, RowField, SessionSetting, SettingValue};
 use sqlparser::ast::{DataType, Statement};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// The caller a replica's `app_user_id` reads, `''` standing for none.
 pub type Caller = Arc<Mutex<&'static str>>;
@@ -106,11 +108,20 @@ pub fn caller_replica(
     caller: &Caller,
     seed: impl FnOnce(&mut SqliteConnection),
 ) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(document)
         .expect("parse")
         .translate(&caller_options())
         .unwrap_or_else(|error| panic!("pg2sqlite refused the document: {error}"));
+    caller_replica_from_script(translated, caller, seed)
+}
+
+/// The replica of `translated`, whose `app.user_id` reads `caller`.
+pub fn caller_replica_from_script(
+    translated: Script,
+    caller: &Caller,
+    seed: impl FnOnce(&mut SqliteConnection),
+) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
     let read = Arc::clone(caller);

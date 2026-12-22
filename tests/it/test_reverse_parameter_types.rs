@@ -2,7 +2,9 @@
 //! the PostgreSQL type it takes and how the value bound on the SQLite side
 //! maps onto it.
 
-use pg2sqlite::prelude::{ColumnStorage, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{ColumnStorage, Pg2SqliteOptions, UuidRepresentation};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const SCHEMA: &str = "CREATE TABLE teams (id UUID PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE members (
@@ -19,10 +21,9 @@ fn reverse_with(
     sqlite_sql: &str,
     representation: UuidRepresentation,
 ) -> (String, Vec<(u32, String, ColumnStorage)>) {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(SCHEMA).unwrap();
     let options = Pg2SqliteOptions::default().with_uuid_representation(representation);
-    let mut reversed = translator.reverse_sql(sqlite_sql, &schema, &options).unwrap();
+    let mut reversed = translator.reverse_sql(sqlite_sql, &options).unwrap();
     assert_eq!(reversed.len(), 1, "{sqlite_sql}");
     let reversed = reversed.remove(0);
     let parameters = reversed

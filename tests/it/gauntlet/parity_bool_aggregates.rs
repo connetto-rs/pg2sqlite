@@ -9,7 +9,7 @@ use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 use super::harness::execute_ddl;
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 mod schema {
     diesel::table! {
@@ -124,7 +124,7 @@ fn engines() -> (postgres_harness::ServerDatabase, SqliteConnection) {
     postgres_harness::apply(postgres.connection(), SCHEMA).expect("PostgreSQL takes the schema");
     seed!(postgres.connection());
 
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .translate(&Pg2SqliteOptions::default())
@@ -139,7 +139,7 @@ fn engines() -> (postgres_harness::ServerDatabase, SqliteConnection) {
 
 /// The SQLite script for `probe`, with [`SCHEMA`] in scope.
 fn translated_probe(probe: &str) -> pg2sqlite::script::Script {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .sql(probe)

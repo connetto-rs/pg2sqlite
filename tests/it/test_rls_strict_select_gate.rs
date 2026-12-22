@@ -5,9 +5,9 @@
 //! a role that is not the table's owner.
 
 use diesel::{prelude::*, result::Error as DieselError, sql_types::Integer};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{deployment::deployment, establish_connection};
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, establish_connection};
 
 mod schema {
     diesel::table! {
@@ -54,7 +54,7 @@ fn options() -> Pg2SqliteOptions {
 /// The statements `statement` translates to after the schema's.
 fn translated(statement: &str) -> (Vec<String>, Vec<String>) {
     let translate = |sql: &str| {
-        Pg2Sqlite::default()
+        BothCatalogs::default()
             .sql(sql)
             .expect("parse")
             .translate_to_sql(&options())

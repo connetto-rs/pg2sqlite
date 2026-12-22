@@ -23,6 +23,7 @@ use postgres_harness::{apply, fresh_database};
 use sql_traits::structs::ParserDB;
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
     postgres as postgres_harness,
 };
@@ -734,7 +735,7 @@ const STORED_ROWS: &str = "\
 fn stored_pair(
     options: &Pg2SqliteOptions,
 ) -> (SqliteConnection, postgres_harness::ServerDatabase, ParserDB) {
-    let replica = Pg2Sqlite::default()
+    let replica = BothCatalogs::default()
         .sql(&format!("{STORED_DDL}{STORED_ROWS}"))
         .expect("the fixture parses")
         .translate_to_sql(options)

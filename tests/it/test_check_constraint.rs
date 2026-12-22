@@ -8,9 +8,9 @@
 //! - Nested function calls inside CHECK are handled correctly
 
 use diesel::RunQueryDsl;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// The constraint must survive translation AND still be enforced at runtime, so
 /// this executes the DDL rather than only inspecting it.
@@ -19,7 +19,7 @@ fn test_check_constraint_is_translated() -> Result<(), Box<dyn std::error::Error
     let sql = "CREATE TABLE items (id SERIAL PRIMARY KEY, quantity INT CHECK (quantity > 0));";
 
     let translated =
-        Pg2Sqlite::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
+        BothCatalogs::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
     let translated_sql = translated.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("\n");
 
     // The translated DDL must contain the CHECK clause
@@ -49,7 +49,7 @@ fn test_nested_function_check_constraint_causes_error() {
     let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, col TEXT, CHECK (col IS NULL OR pg_column_size(col) > 0));";
     let options = Pg2SqliteOptions::default();
 
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&options)
@@ -64,20 +64,25 @@ fn test_nested_function_check_constraint_causes_error() {
 }
 
 #[test]
-fn check_removal_omits_supported_and_unsupported_user_checks() {
-    for (script, omitted) in &[
+fn check_removal_omits_only_unsupported_user_checks() {
+    for (script, expression, retained) in &[
         (
             "CREATE TABLE t (id INTEGER PRIMARY KEY, col TEXT, CHECK (col IS NULL OR pg_column_size(col) > 0));",
             "pg_column_size",
+            false,
         ),
-        ("CREATE TABLE t (id INTEGER PRIMARY KEY, price INTEGER CHECK (price > 0));", "price > 0"),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, price INTEGER CHECK (price > 0));",
+            "price > 0",
+            true,
+        ),
     ] {
         let options = Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
         let translated =
-            Pg2Sqlite::default().sql(script).unwrap().translate(&options).unwrap().into_vec();
+            BothCatalogs::default().sql(script).unwrap().translate(&options).unwrap().into_vec();
         let statements: Vec<String> = translated.iter().map(ToString::to_string).collect();
         let output = statements.join("\n");
-        assert!(!output.contains(*omitted), "{script} {output}");
+        assert_eq!(output.contains(*expression), *retained, "{script} {output}");
         helpers::apply_bare_statements(&statements);
     }
 }
@@ -88,7 +93,8 @@ fn test_supported_column_level_check_is_kept_with_option() {
     let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, price INTEGER CHECK (price > 0));";
     let options = Pg2SqliteOptions::default().with_remove_unsupported_check_constraints();
 
-    let translated = Pg2Sqlite::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
+    let translated =
+        BothCatalogs::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
     let stmts: Vec<String> = translated.iter().map(ToString::to_string).collect();
     let sql_output = stmts.join("\n");
 

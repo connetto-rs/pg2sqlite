@@ -11,9 +11,12 @@
 //!   functions
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::raw_query};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, raw_query},
+};
 
 #[test]
 fn quantified_subqueries_preserve_existential_and_universal_selection() {
@@ -36,7 +39,7 @@ fn quantified_subqueries_preserve_existential_and_universal_selection() {
 /// and returns the ids the translated SELECT keeps.
 fn quantifier_survivors(sql: &str) -> Vec<i64> {
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(sql)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())

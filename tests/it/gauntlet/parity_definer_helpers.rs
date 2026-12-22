@@ -13,12 +13,11 @@
 use std::sync::{Arc, Mutex};
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::Pg2Sqlite;
 use postgres_harness::Outcome;
 
 use super::harness::apply_with_seed;
 use crate::{
-    helpers::postgres as postgres_harness,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
     test_definer_helper_inlining::{R100, options},
 };
 
@@ -614,7 +613,7 @@ fn pg_runner() -> PgRunner {
 }
 
 fn sqlite_runner() -> SqliteRunner {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(R100)
         .expect("parse")
         .translate(&options())

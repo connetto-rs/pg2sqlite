@@ -124,7 +124,9 @@ fn test_user_sees_union_of_all_matching() -> Result<(), Box<dyn std::error::Erro
 
 mod select_plus_for_all {
     use diesel::prelude::*;
-    use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+    use pg2sqlite::prelude::Pg2SqliteOptions;
+
+    use crate::helpers::catalogs::BothCatalogs;
 
     diesel::table! {
         /// The RLS backing table the translator emits for `mix1`.
@@ -166,7 +168,7 @@ CREATE POLICY mix1_all ON mix1 FOR ALL USING (owner = 'alice');
     #[test]
     fn a_select_policy_and_a_for_all_policy_or_on_the_read_path() {
         let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_violations");
-        let statements = Pg2Sqlite::default()
+        let statements = BothCatalogs::default()
             .sql(SCHEMA)
             .expect("parse")
             .translate(&options)

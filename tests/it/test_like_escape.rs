@@ -8,11 +8,11 @@
 //! Every forward case executes the emitted SQL, because the divergence this
 //! guards is a row count, not a keyword.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 /// Two rows, one holding the literal the pattern escapes and one holding a
 /// string only the live wildcard reaches.
@@ -73,10 +73,8 @@ fn a_function_valued_escape_is_translated() {
 // ---------------------------------------------------------------------------
 
 fn reverse(sqlite_sql: &str) -> String {
-    let translator = Pg2Sqlite::default().sql("CREATE TABLE t (a TEXT, b TEXT);").unwrap();
-    let schema = translator.build_schema().unwrap();
-    let statements =
-        translator.reverse_sql(sqlite_sql, &schema, &Pg2SqliteOptions::default()).unwrap();
+    let translator = BothCatalogs::default().sql("CREATE TABLE t (a TEXT, b TEXT);").unwrap();
+    let statements = translator.reverse_sql(sqlite_sql, &Pg2SqliteOptions::default()).unwrap();
     let sql = statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
     Parser::parse_sql(&PostgreSqlDialect {}, &sql)
         .unwrap_or_else(|error| panic!("reverse output is not PostgreSQL: {error}\n{sql}"));
@@ -101,7 +99,7 @@ fn a_lowered_like_with_the_default_escape_restores_ilike() {
 #[test]
 fn a_plain_like_round_trips_to_the_same_reading() {
     let options = Pg2SqliteOptions::default();
-    let first = Pg2Sqlite::default()
+    let first = BothCatalogs::default()
         .sql("CREATE TABLE t (a TEXT, b TEXT); SELECT a LIKE b FROM t;")
         .unwrap()
         .translate_to_sql(&options)
@@ -110,10 +108,9 @@ fn a_plain_like_round_trips_to_the_same_reading() {
     let query = first.iter().find(|s| s.starts_with("SELECT")).expect("a translated query").clone();
     assert!(query.contains(r"ESCAPE '\'"), "the forward emission carries the escape: {query}");
 
-    let translator = Pg2Sqlite::default().sql("CREATE TABLE t (a TEXT, b TEXT);").unwrap();
-    let schema = translator.build_schema().unwrap();
-    let back = translator.reverse_sql(&query, &schema, &options).unwrap()[0].to_string();
-    let again = Pg2Sqlite::default()
+    let translator = BothCatalogs::default().sql("CREATE TABLE t (a TEXT, b TEXT);").unwrap();
+    let back = translator.reverse_sql(&query, &options).unwrap()[0].to_string();
+    let again = BothCatalogs::default()
         .sql(&format!("CREATE TABLE t (a TEXT, b TEXT); {back};"))
         .unwrap()
         .translate_to_sql(&options)

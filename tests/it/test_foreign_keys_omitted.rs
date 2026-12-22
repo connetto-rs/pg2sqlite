@@ -4,11 +4,11 @@
 
 use diesel::prelude::*;
 use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions, TranslationReport},
+    prelude::{Pg2SqliteOptions, TranslationReport},
     warnings::TranslationWarning,
 };
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// The referenced table.
@@ -48,7 +48,7 @@ fn omitted() -> Pg2SqliteOptions {
 }
 
 fn report(pg: &str, options: &Pg2SqliteOptions) -> TranslationReport {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_with_report(options)

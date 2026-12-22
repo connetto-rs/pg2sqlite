@@ -15,7 +15,7 @@ fn pg_temp_qualified_missing_relation_does_not_use_a_permanent_table() {
         "DELETE FROM pg_temp.scratch;",
     ] {
         let translated = Pg2Sqlite::default()
-            .sql(&format!("CREATE TABLE scratch (id INTEGER); {statement}"))
+            .sql(&format!("CREATE TABLE scratch(id INTEGER); {statement}"))
             .expect("parse")
             .translate_to_sql(&Pg2SqliteOptions::default());
         match translated {

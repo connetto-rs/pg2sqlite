@@ -12,7 +12,10 @@ use diesel::{
 };
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::{helpers, helpers::deployment::deployment};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, deployment::deployment},
+};
 
 const EXEMPTION_FUNCTION: &str = "write_is_exempt";
 
@@ -243,7 +246,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translated(pg: &str, options: &Pg2SqliteOptions) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse PostgreSQL")
         .translate_to_sql(options)
@@ -521,11 +524,26 @@ fn role_options() -> Pg2SqliteOptions {
 /// The script `sql` translates to under a deployment acting as `app`, loaded
 /// with the exemption on, and the switch that turns it off.
 fn load_exempt(sql: &str) -> (SqliteConnection, Arc<AtomicBool>) {
+    let script = BothCatalogs::default()
+        .sql(sql)
+        .expect("parse PostgreSQL")
+        .translate(&role_options())
+        .expect("translate SQLite");
+    load_exempt_script(&script)
+}
+
+fn load_exempt_parserdb(sql: &str) -> (SqliteConnection, Arc<AtomicBool>) {
     let script = Pg2Sqlite::default()
         .sql(sql)
         .expect("parse PostgreSQL")
         .translate(&role_options())
         .expect("translate SQLite");
+    load_exempt_script(&script)
+}
+
+fn load_exempt_script(
+    script: &pg2sqlite::script::Script<sqlparser::ast::Statement>,
+) -> (SqliteConnection, Arc<AtomicBool>) {
     let mut connection =
         <SqliteConnection as diesel::Connection>::establish(":memory:").expect("connect");
     let exempt = Arc::new(AtomicBool::new(true));
@@ -548,7 +566,7 @@ fn load_exempt(sql: &str) -> (SqliteConnection, Arc<AtomicBool>) {
 /// the trigger cannot name the backing row.
 #[test]
 fn exempt_writes_through_a_view_hiding_the_key_are_refused() {
-    let (mut connection, _exempt) = load_exempt(HIDDEN_KEY_SCHEMA);
+    let (mut connection, _exempt) = load_exempt_parserdb(HIDDEN_KEY_SCHEMA);
     let unfound = "cannot update or delete a row of notes";
 
     let error = diesel::update(schema::notes::table)
@@ -615,7 +633,7 @@ fn exempt_reads_see_every_row_through_the_view() {
         .values(schema::sealed_notes::id.eq("s1"))
         .execute(&mut connection)
         .expect("exempt insert into a sealed table");
-    let locking_read = Pg2Sqlite::default()
+    let locking_read = BothCatalogs::default()
         .sql(&format!("{HIDDEN_ROWS_SCHEMA}SELECT id FROM owned_notes FOR UPDATE;"))
         .expect("parse PostgreSQL")
         .translate(&role_options())

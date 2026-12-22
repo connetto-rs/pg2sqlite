@@ -14,10 +14,26 @@ use pg2sqlite::{
     prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation},
 };
 
-use crate::{helpers, helpers::raw_query};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, raw_query},
+};
 
 /// The storage of each column of `table`, in declaration order.
 fn storage_of(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, ColumnStorage)> {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translation_manifest(options)
+        .expect("manifest")
+        .tables
+        .into_iter()
+        .flat_map(|entry| entry.columns)
+        .map(|column| (column.name, column.storage))
+        .collect()
+}
+
+fn storage_of_parserdb(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, ColumnStorage)> {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -44,7 +60,7 @@ fn check_column_storage(name: &str, sql: &str, options: &Pg2SqliteOptions, expec
         return;
     }
     let statements =
-        Pg2Sqlite::default().sql(sql).expect(name).translate_to_sql(options).expect(name);
+        BothCatalogs::default().sql(sql).expect(name).translate_to_sql(options).expect(name);
     let mut connection = match expected {
         Expectation::Vector(..) => helpers::vec_connection(),
         _ => SqliteConnection::establish(":memory:").expect(name),
@@ -155,7 +171,7 @@ fn a_vector_column_needs_the_schema_to_install_pgvector() {
 
     let installed = format!("CREATE EXTENSION vector; {table}");
     assert_eq!(
-        storage_of(&installed, &options).into_iter().find(|(name, _)| name == "v"),
+        storage_of_parserdb(&installed, &options).into_iter().find(|(name, _)| name == "v"),
         Some((
             "v".to_owned(),
             ColumnStorage::Vector { dimensions: Some(3), element: VectorElement::Float32 }

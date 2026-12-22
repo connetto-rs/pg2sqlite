@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{
-    ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
+    ArrayRepresentation, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
 use rosetta_uuid::Uuid;
 use sql_traits::structs::SetPacking;
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment, scalar, set},
     postgres as postgres_harness,
 };
@@ -249,7 +250,7 @@ fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
 
 fn sqlite(predicate: &str, request: &Arc<Mutex<Request>>) -> SqliteConnection {
     use schema::replica::notes_rls;
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{ROLES}{SCHEMA}{}{TRIGGERS}", policy(predicate)))
         .expect("parse")
         .translate(&options())

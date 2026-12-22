@@ -12,12 +12,12 @@ use alloc::sync::Arc;
 use std::sync::Mutex;
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
 use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
 
 use super::harness::apply_with_seed;
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 const OWNER: &str = "CREATE ROLE request_conditions_owner NOLOGIN BYPASSRLS;";
 
@@ -181,7 +181,7 @@ fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
 /// The replica, whose `app.bot_list` reads what `request` holds, `None` for
 /// a session that never set it.
 fn sqlite(predicate: &str, request: &Arc<Mutex<Option<&'static str>>>) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{OWNER}{SCHEMA}{}", policy(predicate)))
         .expect("parse")
         .translate(&options())

@@ -5,9 +5,9 @@
 
 use diesel::{connection::SimpleConnection, prelude::*};
 use helpers::translate_sql;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 fn translate_ok(sql: &str) -> String {
     translate_sql(sql, &Pg2SqliteOptions::default()).expect("should translate")
@@ -73,7 +73,7 @@ fn array_type_errors_without_a_representation() {
 /// CREATE time.
 #[test]
 fn float_with_a_precision_maps_to_real() {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(
             "CREATE TABLE widths (
                  id INT PRIMARY KEY,
@@ -119,7 +119,7 @@ fn float_with_a_precision_maps_to_real() {
 }
 fn execute_pg(pg_sql: &str) {
     let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(pg_sql)
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())

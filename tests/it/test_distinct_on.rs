@@ -1,9 +1,9 @@
 //! Tests for DISTINCT ON rewrite to ROW_NUMBER window function.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 #[test]
 fn distinct_on_wildcard_stays_unsupported() {
@@ -16,7 +16,7 @@ fn distinct_on_wildcard_stays_unsupported() {
         SELECT DISTINCT ON (user_id) * FROM events ORDER BY user_id, ts DESC;
     ";
 
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())

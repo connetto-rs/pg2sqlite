@@ -52,3 +52,23 @@ fn a_read_policy_calling_a_helper_over_a_hidden_table_is_refused() {
     let pg = script("", "FOR SELECT TO app USING (owner IN (SELECT visible_ids()))");
     assert_eq!(refusal(&pg), REFUSAL);
 }
+
+/// A definer helper answering one value from a table the acting role holds
+/// no privilege on is refused in place of the call, naming the table.
+#[test]
+fn a_read_policy_calling_a_value_helper_over_a_hidden_table_is_refused() {
+    let pg = script(
+        "CREATE FUNCTION secret_count() RETURNS BIGINT LANGUAGE sql STABLE SECURITY DEFINER
+           SET search_path = pg_catalog, pg_temp AS $$ SELECT count(*) FROM public.secret $$;
+         ALTER FUNCTION secret_count() OWNER TO owner_role;",
+        "FOR SELECT TO app USING (owner < secret_count())",
+    );
+    assert_eq!(
+        refusal(&pg),
+        "Unsupported SQLite feature: secret_count() cannot be translated in place of the call: it \
+         reads secret, on which app holds no privilege, so the translation leaves it out of the \
+         replica. Grant app SELECT on it, under a policy hiding its rows if they are not the \
+         role's to read. If the destination registers the function, write the call unqualified \
+         and declare the bare name with with_user_defined_functions([\"secret_count\"])."
+    );
+}

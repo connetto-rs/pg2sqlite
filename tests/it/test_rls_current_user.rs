@@ -9,10 +9,13 @@
 use std::cell::Cell;
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
-use crate::{helpers, helpers::deployment::deployment};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, deployment::deployment},
+};
 
 diesel::define_sql_function! {
     /// Reports whether the current backing write is exempt from RLS checks.
@@ -71,7 +74,7 @@ fn options(role: &str) -> Pg2SqliteOptions {
 }
 
 fn translate_and_setup(role: &str) -> diesel::SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(FIXTURE_SQL)
         .expect("parse fixture")
         .translate(&options(role))

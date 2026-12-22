@@ -7,10 +7,11 @@
 //! its measured answers to negating the first and adding or subtracting the
 //! second, `NULL` where PostgreSQL raises.
 
-use pg2sqlite::prelude::Pg2Sqlite;
-use run_translated_helper::{run_translated_bound_with, run_translated_utc};
+use pg2sqlite::prelude::{Error, Pg2Sqlite, Script};
+use run_translated_helper::run_translated_utc;
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{utc_request, utc_script},
     run_translated as run_translated_helper,
 };
@@ -8773,11 +8774,20 @@ fn sum_schema() -> String {
 /// Asserts that translating `pg` under the UTC request is refused, and that
 /// the refusal names `needle`.
 fn refused(pg: &str, needle: &str) {
-    let error = Pg2Sqlite::default()
-        .sql(&utc_script(&format!("{SCHEMA}\n{pg}")))
-        .expect("parse")
-        .translate_to_sql(&utc_request())
-        .expect_err("should be refused at translation time");
+    let batch =
+        BothCatalogs::default().sql(&utc_script(&format!("{SCHEMA}\n{pg}"))).expect("parse");
+    assert_names(batch.translate_to_sql(&utc_request()), needle);
+}
+
+/// [`refused`] over `ParserDB` alone, for batches PostgreSQL refuses.
+fn refused_parserdb(pg: &str, needle: &str) {
+    let batch =
+        BothCatalogs::default().sql(&utc_script(&format!("{SCHEMA}\n{pg}"))).expect("parse");
+    assert_names(batch.batch().translate_to_sql(&utc_request()), needle);
+}
+
+fn assert_names(result: Result<Script<String>, Error>, needle: &str) {
+    let error = result.expect_err("should be refused at translation time");
     assert!(error.to_string().contains(needle), "refusal {error} should name {needle}");
 }
 
@@ -8785,7 +8795,7 @@ fn refused(pg: &str, needle: &str) {
 fn interval_addition_and_subtraction_preserve_fields_and_return_null_on_overflow() {
     let schema = pair_schema();
     for (operator, expected_column) in &[("+", 3), ("-", 4)] {
-        let actual = run_translated_utc(&format!(
+        let actual = crate::helpers::run_translated::run_translated_utc_parserdb(&format!(
             "{schema}\nSELECT (a {operator} b)::text FROM piv ORDER BY id;"
         ));
         let expected: Vec<Option<String>> = PAIRS
@@ -8825,7 +8835,11 @@ fn interval_sums_preserve_fields_and_check_the_final_total() {
             Some("178956970 years 6 mons"),
         ),
     ] {
-        assert_eq!(run_translated_utc(script), vec![expected.map(str::to_owned)], "{script}");
+        assert_eq!(
+            crate::helpers::run_translated::run_translated_utc_parserdb(script),
+            vec![expected.map(str::to_owned)],
+            "{script}"
+        );
     }
 }
 
@@ -8944,7 +8958,7 @@ fn scaling_an_interval_literal_by_a_literal_matches_postgresql() {
                 let pg = format!("SELECT ({expression})::text;");
                 if let Some(answer) = scaled_answer(interval_index, factor_index, op) {
                     assert_eq!(
-                        run_translated_utc(&pg),
+                        crate::helpers::run_translated::run_translated_utc_parserdb(&pg),
                         vec![Some(answer)],
                         "{expression} should match PostgreSQL"
                     );
@@ -8983,7 +8997,7 @@ fn assert_column_factor_matches(column_type: &str, factors: &[usize]) {
         tuples.join(", ")
     );
     for (op, expression) in scaled_expressions("sc.iv", "fa.n").iter().enumerate() {
-        let got = run_translated_utc(&format!(
+        let got = crate::helpers::run_translated::run_translated_utc_parserdb(&format!(
             "{schema}\nSELECT ({expression})::text FROM sc, fa ORDER BY sc.id, fa.id;"
         ));
         let want: Vec<Option<String>> = (0..SCALED_INTERVALS.len())
@@ -9012,7 +9026,7 @@ fn scaling_an_interval_column_by_a_numeric_column_matches_postgresql() {
 fn scaling_by_a_bound_parameter_matches_postgresql() {
     let factor =
         FACTORS.iter().position(|factor| *factor == "1.5").expect("1.5 is a corpus factor");
-    let got = run_translated_bound_with(
+    let got = crate::helpers::run_translated::run_translated_bound_with_parserdb(
         &utc_script(&format!("{}\nSELECT (iv * $1)::text FROM sc ORDER BY id;", scaled_schema())),
         &utc_request(),
         &["1.5"],
@@ -9122,34 +9136,40 @@ fn averaging_matches_postgresql() {
 
 #[test]
 fn scaling_refuses_what_postgresql_refuses() {
-    refused(
+    refused_parserdb(
         "SELECT (interval '1 day' * interval '1 day')::text;",
         "operator does not exist: interval * interval",
     );
-    refused("SELECT (2 / iv)::text FROM t;", "operator does not exist: integer / interval");
-    refused("SELECT (iv / iv2)::text FROM t;", "operator does not exist: interval / interval");
-    refused(
+    refused_parserdb(
+        "SELECT (2 / iv)::text FROM t;",
+        "operator does not exist: integer / interval",
+    );
+    refused_parserdb(
+        "SELECT (iv / iv2)::text FROM t;",
+        "operator does not exist: interval / interval",
+    );
+    refused_parserdb(
         "CREATE TABLE x (iv interval, s text);\nSELECT (iv * s)::text FROM x;",
         "operator does not exist: interval * text",
     );
-    refused(
+    refused_parserdb(
         "SELECT (interval '1 day' * 1e400)::text;",
         "is out of range for type double precision",
     );
-    refused("SELECT (interval '1 day' / 0)::text;", "division by zero");
-    refused("SELECT (interval '1 day' / 0.0)::text;", "division by zero");
-    refused("SELECT (interval '2147483647 days' * 2)::text;", "interval out of range");
+    refused_parserdb("SELECT (interval '1 day' / 0)::text;", "division by zero");
+    refused_parserdb("SELECT (interval '1 day' / 0.0)::text;", "division by zero");
+    refused_parserdb("SELECT (interval '2147483647 days' * 2)::text;", "interval out of range");
 }
 
 #[test]
 fn a_factor_without_an_exact_reading_is_refused() {
-    refused(
+    refused_parserdb(
         "CREATE TABLE x (iv interval, dp double precision);\nSELECT (iv * dp)::text FROM x;",
         "cannot be translated exactly",
     );
-    refused("SELECT (iv * (id + 1))::text FROM t;", "cannot be translated exactly");
-    refused("SELECT ((id + 1) * iv)::text FROM t;", "cannot be translated exactly");
-    refused(
+    refused_parserdb("SELECT (iv * (id + 1))::text FROM t;", "cannot be translated exactly");
+    refused_parserdb("SELECT ((id + 1) * iv)::text FROM t;", "cannot be translated exactly");
+    refused_parserdb(
         "SELECT (interval '1 day' * CAST(NULL AS text))::text;",
         "operator does not exist: interval * text",
     );
@@ -9157,14 +9177,20 @@ fn a_factor_without_an_exact_reading_is_refused() {
 
 #[test]
 fn averaging_refuses_the_clauses_it_cannot_carry() {
-    refused("SELECT avg(DISTINCT iv)::text FROM t;", "avg(DISTINCT) over an interval");
-    refused("SELECT (avg(iv) OVER ())::text FROM t;", "avg over an interval with an OVER clause");
-    refused(
+    refused_parserdb("SELECT avg(DISTINCT iv)::text FROM t;", "avg(DISTINCT) over an interval");
+    refused_parserdb(
+        "SELECT (avg(iv) OVER ())::text FROM t;",
+        "avg over an interval with an OVER clause",
+    );
+    refused_parserdb(
         "SELECT (avg(iv) FILTER (WHERE id > 1))::text FROM t;",
         "avg over an interval with a FILTER",
     );
-    refused("SELECT avg(iv, iv2)::text FROM t;", "function avg(interval, interval) does not exist");
-    refused(
+    refused_parserdb(
+        "SELECT avg(iv, iv2)::text FROM t;",
+        "function avg(interval, interval) does not exist",
+    );
+    refused_parserdb(
         "SELECT avg(CASE WHEN random() > 0.5 THEN iv ELSE iv2 END)::text FROM t;",
         "an interval average has no SQLite form",
     );
@@ -9172,8 +9198,8 @@ fn averaging_refuses_the_clauses_it_cannot_carry() {
 
 #[test]
 fn scaling_in_a_generated_column_or_index_is_refused() {
-    refused("CREATE INDEX ON t (iv * 2);", "scalar subquery");
-    refused(
+    refused_parserdb("CREATE INDEX ON t (iv * 2);", "scalar subquery");
+    refused_parserdb(
         "CREATE TABLE gen_m (iv interval, g interval GENERATED ALWAYS AS (iv * 2) STORED);",
         "is not legal in that position",
     );
@@ -9225,7 +9251,7 @@ fn shifting_by_an_interval_column_matches_postgresql() {
     {
         let schema = shift_schema(kind, targets);
         for (op, expression) in shift_expressions("tg", "iv").iter().enumerate() {
-            let got = run_translated_utc(&format!(
+            let got = crate::helpers::run_translated::run_translated_utc_parserdb(&format!(
                 "{schema}\nSELECT ({expression})::text FROM sh ORDER BY id;"
             ));
             let want: Vec<Option<String>> = answers
@@ -9315,19 +9341,23 @@ fn a_volatile_time_shifted_past_the_64_bit_bound_is_refused() {
     let within =
         utc_script(&format!("{SCHEMA}\nSELECT ({volatile} + interval '1 hour')::text FROM t;"));
     assert!(
-        Pg2Sqlite::default().sql(&within).expect("parse").translate_to_sql(&utc_request()).is_ok(),
+        BothCatalogs::default()
+            .sql(&within)
+            .expect("parse")
+            .translate_to_sql(&utc_request())
+            .is_ok(),
         "a shift that stays in 64 bits reads the time of day once"
     );
 }
 
 #[test]
 fn an_interval_minus_a_timestamp_is_refused_with_postgresqls_message() {
-    refused(
+    refused_parserdb(
         "SELECT (iv - ts)::text FROM t;",
         "operator does not exist: interval - timestamp with time zone",
     );
     // PostgreSQL casts the time to an interval and answers an interval.
-    refused(
+    refused_parserdb(
         "CREATE TABLE tm (iv interval, t time);\nSELECT (iv - t)::text FROM tm;",
         "PostgreSQL casts the time to an interval",
     );
@@ -9341,7 +9371,7 @@ fn a_sum_over_a_non_interval_keeps_its_ordinary_translation() {
 
 #[test]
 fn interval_sum_in_a_generated_column_is_refused() {
-    refused(
+    refused_parserdb(
         "CREATE TABLE gen_s (g text GENERATED ALWAYS AS (sum(interval '1 day')) STORED)",
         "aggregate functions are not allowed in column generation expressions",
     );
@@ -9349,7 +9379,7 @@ fn interval_sum_in_a_generated_column_is_refused() {
 
 #[test]
 fn a_bound_parameter_beside_an_interval_matches_postgresql() {
-    let got = run_translated_bound_with(
+    let got = crate::helpers::run_translated::run_translated_bound_with_parserdb(
         &utc_script(&format!("{SCHEMA}\nSELECT (iv + $1)::text FROM n ORDER BY id;")),
         &utc_request(),
         &["2 days"],
@@ -9364,7 +9394,7 @@ fn a_bound_parameter_beside_an_interval_matches_postgresql() {
             Some("1 day 02:00:00".to_string()),
         ]
     );
-    let got = run_translated_bound_with(
+    let got = crate::helpers::run_translated::run_translated_bound_with_parserdb(
         &utc_script(&format!("{SCHEMA}\nSELECT (iv - $1)::text FROM n ORDER BY id;")),
         &utc_request(),
         &["1 day"],
@@ -9386,7 +9416,7 @@ fn a_bound_parameter_that_postgresql_answers_infinity_answers_null() {
     // PostgreSQL answers the addition with infinity, which the replica has no
     // representation for, and answers NULL.
     for text in ["infinity", "-infinity"] {
-        let got = run_translated_bound_with(
+        let got = crate::helpers::run_translated::run_translated_bound_with_parserdb(
             &utc_script(&format!("{SCHEMA}\nSELECT (iv + $1)::text FROM n ORDER BY id;")),
             &utc_request(),
             &[text],

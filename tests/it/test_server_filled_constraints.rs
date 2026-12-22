@@ -12,12 +12,10 @@ use diesel::{
     QueryResult, RunQueryDsl, SqliteConnection, prelude::*, result::Error as DieselError,
     sql_types::Bool,
 };
-use pg2sqlite::prelude::{
-    Pg2Sqlite, Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error,
-};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     children (id) {
@@ -118,7 +116,7 @@ fn insert(connection: &mut SqliteConnection, note: Option<&str>) -> QueryResult<
 /// The reports of the constraints on `table` left to the server, by
 /// construct, name and reason, from translating `schema` with `options`.
 fn left(schema: &str, table: &str, options: &Pg2SqliteOptions) -> Vec<(String, String, String)> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate_with_report(options)
@@ -178,9 +176,9 @@ fn the_report_names_each_constraint_left_with_the_trigger_filling_its_column() {
     assert_eq!(
         left(SCHEMA, "children", &options()),
         reports(&[
-            ("CHECK", "children_parent_kind_check", &kind),
-            ("CHECK", "children_open", &archived),
             ("CHECK", "children_moved", &moved),
+            ("CHECK", "children_open", &archived),
+            ("CHECK", "children_parent_kind_check", &kind),
             ("NOT NULL", "parent_kind", &kind),
         ])
     );
@@ -251,8 +249,8 @@ fn a_server_trigger_firing_on_update_of_columns_leaves_its_constraints_on_every_
     assert_eq!(
         left(COPIED_ON_MOVE, "children", &options()),
         reports(&[
-            ("CHECK", "children_parent_kind_check", &kind),
             ("CHECK", "children_open", &archived),
+            ("CHECK", "children_parent_kind_check", &kind),
             ("NOT NULL", "parent_kind", &kind),
         ])
     );

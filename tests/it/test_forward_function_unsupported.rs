@@ -13,6 +13,11 @@ fn expect_unsupported(sql: &str) {
     assert!(result.is_err(), "Expected unsupported error for: {sql}, got: {result:?}");
 }
 
+fn expect_unsupported_parserdb(sql: &str) {
+    let result = helpers::translate_sql_parserdb(sql, &Pg2SqliteOptions::default());
+    assert!(result.is_err(), "Expected unsupported error for: {sql}, got: {result:?}");
+}
+
 #[test]
 fn regexp_split_to_array_unsupported() {
     expect_unsupported("SELECT regexp_split_to_array('hello world', '\\s+')");
@@ -52,7 +57,7 @@ fn justify_days_unsupported() {
 
 #[test]
 fn json_populate_record_unsupported() {
-    expect_unsupported("SELECT json_populate_record(null::record, '{\"a\": 1}')");
+    expect_unsupported_parserdb("SELECT json_populate_record(null::record, '{\"a\": 1}')");
 }
 
 #[test]
@@ -87,5 +92,5 @@ fn current_schemas_unsupported() {
 
 #[test]
 fn pg_table_size_unsupported() {
-    expect_unsupported("SELECT pg_table_size('my_table')");
+    expect_unsupported_parserdb("SELECT pg_table_size('my_table')");
 }

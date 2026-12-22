@@ -10,6 +10,7 @@ use pg2sqlite::prelude::Pg2Sqlite;
 
 use crate::helpers::{
     self,
+    catalogs::BothCatalogs,
     deployment::{utc_request, utc_script},
 };
 
@@ -18,7 +19,7 @@ fn translate(sql: &str) -> String {
 }
 
 fn try_translate(sql: &str) -> Result<String, pg2sqlite::errors::Error> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&utc_script(sql))
         .and_then(|t| t.translate(&utc_request()).map(pg2sqlite::script::Script::into_vec))
         .map(|stmts| stmts.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n"))
@@ -91,7 +92,9 @@ fn parenthesized_interval_is_unwrapped() {
 fn non_literal_interval_value_stays_unsupported() {
     // `INTERVAL (col || 'days')` is a non-literal body; the helper returns
     // None and the standalone-INTERVAL error path takes over.
-    let res = try_translate("SELECT NOW() + INTERVAL (col) DAY FROM t;");
+    let res = Pg2Sqlite::default()
+        .sql(&utc_script("SELECT NOW() + INTERVAL (col) DAY FROM t;"))
+        .and_then(|batch| batch.translate(&utc_request()));
     assert!(res.is_err(), "non-literal interval body should fall through, got: {res:?}");
 }
 

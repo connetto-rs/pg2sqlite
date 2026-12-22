@@ -4,10 +4,12 @@
 //! than PostgreSQL evaluates it, and the copies would answer from draws
 //! PostgreSQL never made.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 fn translate_err(pg: &str, options: &Pg2SqliteOptions) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(options)

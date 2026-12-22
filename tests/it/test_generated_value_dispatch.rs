@@ -1,4 +1,6 @@
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const TABLES: &str = "
 CREATE TABLE inputs (id INTEGER PRIMARY KEY);
@@ -29,7 +31,7 @@ fn generated_dispatcher_refuses_user_table_writes() {
         CREATE TRIGGER loop_body BEFORE INSERT ON inputs
         FOR EACH ROW EXECUTE FUNCTION loop_body();"
     );
-    let message = Pg2Sqlite::default()
+    let message = BothCatalogs::default()
         .sql(&source)
         .unwrap()
         .translate(&options())
@@ -61,7 +63,7 @@ fn generated_dispatcher_refuses_unnamed_query_inputs() {
             CREATE TRIGGER loop_body BEFORE INSERT ON inputs
             FOR EACH ROW EXECUTE FUNCTION loop_body();"
         );
-        let message = Pg2Sqlite::default()
+        let message = BothCatalogs::default()
             .sql(&source)
             .unwrap()
             .translate(&options())

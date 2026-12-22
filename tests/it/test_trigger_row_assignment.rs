@@ -11,7 +11,9 @@
 //! `'abc' ILIKE 'A%'` is true, and `'2023-01-15 12:00:00'::timestamp AT TIME
 //! ZONE 'UTC'` read back as a timestamp is unchanged.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// Translates `pg`, asserts the refusal names `target` as the thing being
 /// assigned to, and returns the message so a caller can pin which of the two
@@ -23,7 +25,7 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 /// the target too, so an assertion that only looked for the target would pass
 /// on the old behaviour.
 fn assert_refuses(pg: &str, target: &str) -> String {
-    let message = Pg2Sqlite::default()
+    let message = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())

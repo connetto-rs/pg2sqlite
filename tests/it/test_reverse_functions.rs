@@ -7,7 +7,17 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn reverse(pg_ddl: &str, sqlite_sql: &str) -> String {
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
+    let options = Pg2SqliteOptions::default();
+    let stmts = translator.reverse_sql(sqlite_sql, &options).unwrap();
+    assert!(!stmts.is_empty(), "the reverse translation should answer at least one statement");
+    stmts[0].to_string()
+}
+
+fn reverse_parserdb(pg_ddl: &str, sqlite_sql: &str) -> String {
     let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
     let schema = translator.build_schema().unwrap();
     let options = Pg2SqliteOptions::default();
@@ -17,11 +27,10 @@ fn reverse(pg_ddl: &str, sqlite_sql: &str) -> String {
 }
 
 fn reverse_err(pg_ddl: &str, sqlite_sql: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let options = Pg2SqliteOptions::default();
     translator
-        .reverse_sql(sqlite_sql, &schema, &options)
+        .reverse_sql(sqlite_sql, &options)
         .expect_err("this SQLite has no PostgreSQL spelling")
         .to_string()
 }
@@ -50,7 +59,7 @@ fn reverse_vector_distances_restore_postgresql_operators() {
         ("SELECT id FROM embeddings ORDER BY vec_distance_L2(vec, '[1,2,3]');", "<->", None),
         ("SELECT id FROM embeddings ORDER BY vec_distance_cosine(vec, '[1,2,3]');", "<=>", None),
     ] {
-        let output = reverse(VECTORS, statement);
+        let output = reverse_parserdb(VECTORS, statement);
         assert!(output.contains(expected), "{statement} expected {expected}, got {output}");
         if let Some(absent) = absent {
             assert!(!output.contains(absent), "{statement} {output}");
@@ -62,7 +71,8 @@ fn reverse_vector_distances_restore_postgresql_operators() {
 
 #[test]
 fn reverse_vec_add_and_vec_sub_to_operators() {
-    let pg = reverse(VECTORS, "SELECT vec_add(vec, vec), vec_sub(vec, vec) FROM embeddings;");
+    let pg =
+        reverse_parserdb(VECTORS, "SELECT vec_add(vec, vec), vec_sub(vec, vec) FROM embeddings;");
     assert_eq!(pg, "SELECT vec + vec, vec - vec FROM embeddings");
 }
 
@@ -77,7 +87,7 @@ fn reverse_vector_constructors_restore_precision_casts() {
             "vec_f16",
         ),
     ] {
-        let output = reverse(schema, statement);
+        let output = reverse_parserdb(schema, statement);
         assert!(output.contains(expected), "{statement} expected {expected}, got {output}");
         assert!(!output.contains(absent), "{statement} {output}");
         sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &output)

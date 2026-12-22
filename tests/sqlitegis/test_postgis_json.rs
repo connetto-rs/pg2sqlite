@@ -8,10 +8,7 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::{
-    establish_connection, jsonb_functions, run_translated::run_translated_on,
-    sqlitegis::register_sqlitegis,
-};
+use crate::helpers::{establish_connection, jsonb_functions, sqlitegis::register_sqlitegis};
 
 const POINT: &str = "0101000020E6100000000000000000F03F0000000000000040";
 
@@ -23,7 +20,7 @@ fn options() -> Pg2SqliteOptions {
 fn run(pg: &str) -> Vec<Option<String>> {
     register_sqlitegis();
     let mut connection = establish_connection();
-    run_translated_on(&mut connection, pg, &options(), &[])
+    crate::helpers::run_translated::run_translated_on_parserdb(&mut connection, pg, &options(), &[])
 }
 
 fn refusal(pg: &str, options: &Pg2SqliteOptions) -> String {

@@ -2,7 +2,9 @@
 //! preservation, to_timestamp(), and timestamp variant functions.
 
 use diesel::{RunQueryDsl, SqliteConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// `random()` is rewritten onto SQLite's integer `random()` normalised into
 /// PostgreSQL's `[0, 1)` domain. The properties asserted are the determinate
@@ -14,7 +16,7 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 fn random_covers_the_unit_interval() -> Result<(), Box<dyn std::error::Error>> {
     let sql = "SELECT random() AS val";
     let options = Pg2SqliteOptions::default();
-    let translated = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     let mut conn = SqliteConnection::establish(":memory:")?;
 

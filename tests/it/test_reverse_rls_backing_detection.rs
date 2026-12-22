@@ -17,10 +17,9 @@
 //! tables carry row level security, and therefore which physical names the
 //! forward direction produced.
 
-use pg2sqlite::{
-    errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-};
+use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// A secured table, so the schema knows `docs` is served by a view over
 /// `docs_rls`.
@@ -35,9 +34,8 @@ CREATE POLICY docs_owner ON docs USING (owner = current_user);
 const PLAIN_WITH_SUFFIXED_NAME: &str = "CREATE TABLE audit_rls (id INT PRIMARY KEY, note TEXT);";
 
 fn reverse(sqlite: &str, ddl: &str, options: &Pg2SqliteOptions) -> Result<String, Error> {
-    let translator = Pg2Sqlite::default().sql(ddl)?;
-    let schema = translator.build_schema()?;
-    let statements = translator.reverse_sql(sqlite, &schema, options)?;
+    let translator = BothCatalogs::default().sql(ddl)?;
+    let statements = translator.reverse_sql(sqlite, options)?;
     Ok(statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
 }
 
@@ -71,7 +69,7 @@ fn a_declared_table_named_like_a_backing_table_reverses() {
 
 #[test]
 fn a_declared_table_named_like_a_backing_table_is_emitted_under_that_name() {
-    let emitted = Pg2Sqlite::default()
+    let emitted = BothCatalogs::default()
         .sql(PLAIN_WITH_SUFFIXED_NAME)
         .expect("schema parses")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -115,7 +113,7 @@ fn a_cte_alias_matching_a_backing_table_exactly_still_shadows_it() {
 
 #[test]
 fn an_empty_suffix_is_refused_when_translating_forward() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql("CREATE TABLE t (id INT PRIMARY KEY);")
         .expect("schema parses")
         .translate_to_sql(&Pg2SqliteOptions::default().with_rls_table_suffix(""))

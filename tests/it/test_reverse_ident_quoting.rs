@@ -3,10 +3,10 @@
 //! `"ident"`, but PostgreSQL accepts only `"ident"`, so reverse output that
 //! keeps backtick or bracket quoting is not the PostgreSQL it claims to be.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 const SCHEMA: &str = "CREATE TABLE t (c INT, d INT); CREATE TABLE t2 (c INT);";
 
 fn reverse(sqlite_sql: &str) -> String {
@@ -66,10 +66,9 @@ fn reverse_output_reparses_as_postgres() {
 }
 
 fn try_reverse(sqlite_sql: &str) -> Result<String, pg2sqlite::errors::Error> {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(SCHEMA).unwrap();
     translator
-        .reverse_sql(sqlite_sql, &schema, &Pg2SqliteOptions::default())
+        .reverse_sql(sqlite_sql, &Pg2SqliteOptions::default())
         .map(|stmts| stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
 }
 

@@ -10,10 +10,10 @@
 //! every case runs the crate's own emitted SQL, because what this guards is a
 //! date, not a keyword.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 /// The instant `expression` evaluates to, through the emitted SQLite.
 fn shift(expression: &str) -> String {
@@ -24,7 +24,7 @@ fn shift(expression: &str) -> String {
 }
 
 fn refusal(expression: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!("SELECT {expression};"))
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())

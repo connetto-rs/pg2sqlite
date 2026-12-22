@@ -9,13 +9,12 @@
 //! PostgreSQL does are spelled out step by step, with both answers.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::{
-    manifest::WrapperKind,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
-};
+use pg2sqlite::{manifest::WrapperKind, prelude::Pg2SqliteOptions, warnings::TranslationWarning};
 
-use crate::helpers::{deployment::deployment, establish_connection, postgres as postgres_harness};
+use crate::helpers::{
+    catalogs::BothCatalogs, deployment::deployment, establish_connection,
+    postgres as postgres_harness,
+};
 
 mod schema {
     diesel::table! {
@@ -47,7 +46,6 @@ CREATE POLICY t_every_row ON t USING (true) WITH CHECK (true);
 /// The roles the cases act as, declared for the translation, which reads them
 /// from the schema. PostgreSQL has them cluster-wide already.
 const ROLES: &str = "
-CREATE ROLE postgres SUPERUSER;
 CREATE ROLE alice;
 CREATE ROLE privilege_group;
 CREATE ROLE privilege_member;
@@ -271,7 +269,7 @@ impl Replica {
             .with_rls_audit_table_name("rls_audit")
             .with_deployment(deployment([acting], []))
             .with_acting_role(acting);
-        let translator = Pg2Sqlite::default().sql(&source).expect("parse");
+        let translator = BothCatalogs::default().sql(&source).expect("parse");
         let wrapper = translator
             .translation_manifest(&options)
             .expect("manifest")

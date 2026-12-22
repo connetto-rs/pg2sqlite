@@ -11,9 +11,9 @@ use diesel::{
     sql_types::{Integer, Nullable},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, support::transaction::transaction};
+use crate::{helpers, helpers::catalogs::BothCatalogs, support::transaction::transaction};
 
 diesel::table! {
     /// The referenced table.
@@ -112,7 +112,7 @@ fn deliver(connection: &mut SqliteConnection, sql: &str) {
 /// `pg` translated and applied to a fresh connection, with the statements a
 /// `COMMIT` has to run first.
 fn replica(pg: &str) -> (SqliteConnection, Vec<String>) {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&options())

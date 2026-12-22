@@ -3,9 +3,9 @@
 
 use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection};
 use helpers::Count;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Translator};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Translator};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// Helper to create an empty schema for direct translation tests.
 fn empty_schema() -> Result<sql_traits::structs::ParserDB, sql_traits::errors::Error> {
@@ -98,7 +98,7 @@ fn test_drop_trigger_translation() -> Result<(), Box<dyn std::error::Error>> {
     ";
 
     let options = Pg2SqliteOptions::default();
-    let translated = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     // Find the DROP TRIGGER statement
     let drop_stmt = translated.iter().find(|s| s.to_string().contains("DROP TRIGGER"));

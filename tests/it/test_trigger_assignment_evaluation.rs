@@ -8,15 +8,15 @@
 //! assigned.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::{
-    errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
+use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
+
+use crate::{
+    helpers::{catalogs::BothCatalogs, raw_query},
+    params,
 };
 
-use crate::{helpers::raw_query, params};
-
 fn translated(body: &str, options: &Pg2SqliteOptions) -> Result<Vec<String>, Error> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!(
             "CREATE TABLE t (id INT PRIMARY KEY, val INT);
              CREATE FUNCTION require_positive(target INT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$

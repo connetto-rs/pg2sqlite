@@ -8,7 +8,7 @@ use pg2sqlite::{
     warnings::TranslationWarning,
 };
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// The seeded table.
@@ -41,7 +41,7 @@ fn omitted() -> Pg2SqliteOptions {
 }
 
 fn report(pg: &str) -> TranslationReport {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_with_report(&omitted())
@@ -80,7 +80,13 @@ fn every_top_level_write_leaves_and_names_its_table() {
            WHEN NOT MATCHED THEN INSERT VALUES (source.id, 'merged');";
 
     assert_eq!(
-        writes_left_to_server(&report(pg)),
+        writes_left_to_server(
+            &Pg2Sqlite::default()
+                .sql(pg)
+                .expect("parse")
+                .translate_with_report(&omitted())
+                .expect("translate"),
+        ),
         [
             ("INSERT", "kinds"),
             ("UPDATE", "kinds"),
@@ -91,7 +97,7 @@ fn every_top_level_write_leaves_and_names_its_table() {
             ("MERGE", "kinds"),
         ]
     );
-    let mut connection = helpers::apply_with_options(pg, &omitted()).expect("apply");
+    let mut connection = helpers::apply_with_options_parserdb(pg, &omitted()).expect("apply");
     let held: i64 = kinds::table.count().get_result(&mut connection).expect("kinds");
     assert_eq!(held, 0);
     diesel::insert_into(kinds::table)

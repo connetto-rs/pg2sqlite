@@ -8,14 +8,16 @@
 //! Measurement: a volatile DEFAULT on a column NO policy reads appears only in
 //! the forwarding INSERT VALUES (one position, no duplication, no refusal).
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 fn opts() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit")
 }
 
 fn translate_to_sql(schema: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate_to_sql(&opts())

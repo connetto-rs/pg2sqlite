@@ -7,10 +7,11 @@
 //! the acting role's name) are applied independently and correctly within the
 //! same policy.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
 use crate::helpers::{
     apply_statements,
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
 };
 
@@ -37,7 +38,8 @@ fn test_both_session_readings_are_applied() {
     );
     let options = make_options();
 
-    let translated = Pg2Sqlite::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
+    let translated =
+        BothCatalogs::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
     let sql_output = translated.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
 
     // current_setting('app.user_id') → current_app_user()
@@ -79,7 +81,7 @@ fn test_missing_session_variable_for_current_setting_fails() {
         .with_deployment(deployment(["authenticated"], [caller("app.user_id", "uuid")]))
         .with_acting_role("authenticated");
 
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&options)

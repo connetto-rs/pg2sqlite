@@ -15,7 +15,9 @@
 //!     substring test and left unbound.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 #[derive(QueryableByName, Debug, PartialEq, Eq)]
 struct Pair {
@@ -31,7 +33,7 @@ fn run(pg: &str, probe: &str) -> Vec<Pair> {
 }
 
 fn run_with_options(pg: &str, probe: &str, options: &Pg2SqliteOptions) -> Vec<Pair> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(options)

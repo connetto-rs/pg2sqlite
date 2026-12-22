@@ -18,12 +18,12 @@
 use std::cell::RefCell;
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, RegexFunctions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2SqliteOptions, RegexFunctions, SessionVariableMapping};
 use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{jsonb_functions, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, jsonb_functions, postgres as postgres_harness};
 
 const SCHEMA: &str = "
 CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, team INTEGER NOT NULL);
@@ -190,7 +190,7 @@ const PG_OWNER: &str = "DO $$ BEGIN CREATE ROLE deployment_helper_owner NOLOGIN 
 
 /// The roles the harness creates for the cluster, declared for the
 /// translation, which reads them from the schema.
-const ROLES: &str = "CREATE ROLE postgres; CREATE ROLE alice; CREATE ROLE bob; \
+const ROLES: &str = "CREATE ROLE alice; CREATE ROLE bob; \
                      CREATE ROLE deployment_helper_owner NOLOGIN BYPASSRLS;";
 
 /// Document, owner and team.
@@ -390,7 +390,7 @@ fn options(acting: &str) -> Pg2SqliteOptions {
 }
 
 fn sqlite(predicate: &str, acting: &str) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{ROLES}{SCHEMA}{}", policy(predicate)))
         .expect("parse")
         .translate(&options(acting))

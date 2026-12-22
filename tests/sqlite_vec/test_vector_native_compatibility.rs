@@ -7,7 +7,7 @@ use pg2sqlite::{
 };
 use sql_traits::structs::ParserDB;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// Executes every emitted statement, loading rows of `T` from any query
 /// statement.
@@ -93,7 +93,7 @@ fn float32_bytes(values: &[f32]) -> Vec<u8> {
 /// Stores `expression` into a `vector(dimensions)` column over a row holding
 /// `[1,2,3]` and `[4,6,3]` and a row whose first vector is NULL, then reads it.
 fn vector_results(expression: &str, dimensions: u32) -> Vec<VectorResult> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!(
             "CREATE EXTENSION vector;
              CREATE TABLE pairs(id INT PRIMARY KEY, v vector(3), w vector(3), r vector({dimensions}));
@@ -163,7 +163,7 @@ fn a_distance_to_a_null_vector_is_null() {
     for (operator, expected) in
         [("<->", 5.0), ("<=>", 1.0 - 25.0 / (14.0_f64.sqrt() * 61.0_f64.sqrt()))]
     {
-        let statements = Pg2Sqlite::default()
+        let statements = BothCatalogs::default()
             .sql(&format!(
                 "CREATE EXTENSION vector;
                  CREATE TABLE pairs(id INT PRIMARY KEY, v vector(3), w vector(3));

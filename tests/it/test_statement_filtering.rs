@@ -10,9 +10,9 @@
 //! - DROP of unsupported object type -> empty
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// Helper: translate SQL and return the output or error string.
 fn translate(sql: &str) -> Result<String, String> {
@@ -61,7 +61,7 @@ fn mixed_statements_filters_correctly() {
         ALTER TABLE t ADD COLUMN email TEXT;
         DROP INDEX idx_name;
     ";
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())

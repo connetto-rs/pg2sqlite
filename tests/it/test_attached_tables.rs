@@ -9,6 +9,7 @@ use pg2sqlite::prelude::{
 };
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
     replay::run,
 };
@@ -89,7 +90,7 @@ fn placed_options() -> Pg2SqliteOptions {
 }
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Result<Script<String>, Error> {
-    Pg2Sqlite::default().sql(pg)?.translate_to_sql(options)
+    BothCatalogs::default().sql(pg)?.translate_to_sql(options)
 }
 
 /// Two main database files sharing one attached file, removed when dropped.
@@ -228,7 +229,7 @@ fn a_second_connection_running_the_connection_program_sees_its_own_caller_rows()
 
 #[test]
 fn the_manifest_says_where_each_object_lives() {
-    let manifest = Pg2Sqlite::default()
+    let manifest = BothCatalogs::default()
         .sql(PAPERS)
         .expect("parse")
         .translation_manifest(&placed_options())

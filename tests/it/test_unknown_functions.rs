@@ -10,11 +10,20 @@ use diesel::RunQueryDsl;
 use diesel_dynamic_schema::dynamic_value::{DynamicRow, NamedField};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::run_translated::TextCell;
+use crate::helpers::{catalogs::BothCatalogs, run_translated::TextCell};
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT, payload JSONB);";
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Result<Vec<String>, String> {
+    BothCatalogs::default()
+        .sql(pg)
+        .map_err(|error| error.to_string())?
+        .translate_to_sql(options)
+        .map(pg2sqlite::script::Script::into_vec)
+        .map_err(|error| error.to_string())
+}
+
+fn translate_parserdb(pg: &str, options: &Pg2SqliteOptions) -> Result<Vec<String>, String> {
     Pg2Sqlite::default()
         .sql(pg)
         .map_err(|error| error.to_string())?
@@ -27,7 +36,7 @@ fn translate(pg: &str, options: &Pg2SqliteOptions) -> Result<Vec<String>, String
 /// the emitted statement, which is what proves the passthrough was justified.
 fn assert_sqlite_resolves(call: &str) {
     let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
-    let emitted = translate(&format!("{TABLE} SELECT {call} FROM t;"), &options)
+    let emitted = translate_parserdb(&format!("{TABLE} SELECT {call} FROM t;"), &options)
         .unwrap_or_else(|error| panic!("{call} should translate: {error}"));
 
     let mut connection = crate::helpers::establish_connection();
@@ -106,15 +115,16 @@ fn sqlite_builtins_still_translate() {
 fn a_declared_user_defined_function_translates() {
     let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
         .with_user_defined_functions(["my_udf", "another_udf"]);
-    let emitted = translate(&format!("{TABLE} SELECT my_udf(n) FROM t;"), &options)
+    let emitted = translate_parserdb(&format!("{TABLE} SELECT my_udf(n) FROM t;"), &options)
         .expect("a declared function should translate");
     assert!(
         emitted.iter().any(|statement| statement.contains("my_udf")),
         "the declared name should reach the output: {emitted:?}"
     );
 
-    let undeclared = translate(&format!("{TABLE} SELECT not_declared(n) FROM t;"), &options)
-        .expect_err("declaring one name must not admit every name");
+    let undeclared =
+        translate_parserdb(&format!("{TABLE} SELECT not_declared(n) FROM t;"), &options)
+            .expect_err("declaring one name must not admit every name");
     assert!(
         undeclared.contains("not_declared"),
         "the error should name the function: {undeclared}"

@@ -11,14 +11,13 @@
 //! should remove nothing, and unparenthesised it removes row 1.
 
 use pg2sqlite::prelude::Pg2SqliteOptions;
-use run_translated_helper::run_translated_with;
 
 use crate::helpers::run_translated as run_translated_helper;
 
 /// A trigger whose body wraps `body` in an `IF`, which is what appends the
 /// guard to the statement's WHERE clause.
 fn after(body: &str, projection: &str) -> Vec<Option<String>> {
-    run_translated_with(
+    run_translated_helper::run_translated_with_parserdb(
         &format!(
             "CREATE TABLE t (id INT PRIMARY KEY, owner TEXT);
              CREATE TABLE audit (id INT PRIMARY KEY);

@@ -24,6 +24,8 @@ use pg2sqlite::{
     warnings::TranslationReport,
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 /// What the translator did with a statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -391,12 +393,16 @@ const CASES: &[Case] = &[
 ];
 
 fn report(sql: &str) -> Result<TranslationReport, pg2sqlite::errors::Error> {
+    BothCatalogs::default().sql(sql)?.translate_with_report(&Pg2SqliteOptions::default())
+}
+
+fn report_parserdb(sql: &str) -> Result<TranslationReport, pg2sqlite::errors::Error> {
     Pg2Sqlite::default().sql(sql)?.translate_with_report(&Pg2SqliteOptions::default())
 }
 
 fn outcome_of(case: &Case) -> Outcome {
-    let baseline = report(case.setup).expect("the case setup must translate on its own");
-    let Ok(full) = report(&format!("{} {};", case.setup, case.sql)) else {
+    let baseline = report_parserdb(case.setup).expect("the case setup must translate on its own");
+    let Ok(full) = report_parserdb(&format!("{} {};", case.setup, case.sql)) else {
         return Outcome::Rejected;
     };
 

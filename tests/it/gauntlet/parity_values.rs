@@ -23,10 +23,11 @@
 //! where PG emits "1" and SQLite emits "1.0" for the same 1.0 value.
 
 use diesel::{dsl, pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions, UuidRepresentation};
 use stat_agg::{STATISTICAL_AGGREGATES, register_statistical_aggregates};
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{utc_request, utc_script},
     establish_connection, postgres as postgres_harness, statistical_aggregates as stat_agg,
 };
@@ -106,7 +107,7 @@ fn setup_pg() -> postgres_harness::ServerDatabase {
 // representation across both backends.
 fn setup_sq_diesel() -> SqliteConnection {
     let source = utc_script(&format!("{SCHEMA}{SEEDS}"));
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(&source)
         .expect("parse schema and seeds")
         .translate_to_sql(&values_options())
@@ -152,7 +153,7 @@ fn pg_sql(conn: &mut PgConnection, sql: &str) -> Vec<Option<String>> {
 /// statement, which carries the query under test.
 fn translate_last(pg_query: &str) -> String {
     let full = utc_script(&format!("{SCHEMA}\n{pg_query}"));
-    let mut statements = Pg2Sqlite::default()
+    let mut statements = BothCatalogs::default()
         .sql(&full)
         .expect("parse query")
         .translate_to_sql(&values_options())

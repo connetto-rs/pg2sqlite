@@ -18,14 +18,16 @@
 //! quietly.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const BASE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER);";
 
 /// Translates `pg` and returns the error message, failing if translation
 /// succeeds.
 fn rejection(pg: &str) -> String {
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(pg)
         .expect("the fixture must parse")
         .translate(&Pg2SqliteOptions::default())
@@ -65,7 +67,7 @@ fn execute_function_in_a_trigger_still_translates() -> Result<(), Box<dyn std::e
     ";
 
     let statements =
-        Pg2Sqlite::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
+        BothCatalogs::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
     assert!(
         statements.iter().any(|s| s.to_string().contains("CREATE TRIGGER")),
         "the trigger must still be emitted: {statements:?}"

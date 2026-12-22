@@ -8,7 +8,7 @@ use pg2sqlite::{
 };
 use sqlstate::pg;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// The referenced table.
@@ -33,6 +33,14 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translated(pg: &str) -> Result<Vec<String>, Error> {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&options())
+        .map(|script| script.into_vec())
+}
+
+fn translated_parserdb(pg: &str) -> Result<Vec<String>, Error> {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -41,7 +49,7 @@ fn translated(pg: &str) -> Result<Vec<String>, Error> {
 }
 
 fn refusal(pg: &str) -> (sqlstate::SqlState, String) {
-    match translated(pg).expect_err("PostgreSQL refuses the TRUNCATE") {
+    match translated_parserdb(pg).expect_err("PostgreSQL refuses the TRUNCATE") {
         Error::Postgres { sqlstate, message } => (sqlstate, message),
         other => panic!("not a PostgreSQL refusal: {other}"),
     }

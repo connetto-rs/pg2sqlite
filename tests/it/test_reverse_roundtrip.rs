@@ -12,25 +12,23 @@ use diesel::{ExpressionMethods, RunQueryDsl, SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, val TEXT, num INT);";
 
 fn reverse(pg_ddl: &str, sqlite_sql: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let options = Pg2SqliteOptions::default();
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, &options).unwrap();
+    let stmts = translator.reverse_sql(sqlite_sql, &options).unwrap();
     assert!(!stmts.is_empty(), "the document should reverse into at least one statement");
     stmts[0].to_string()
 }
 
 #[test]
 fn reverse_custom_uuid_function_name() {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(SCHEMA).unwrap();
     let options = Pg2SqliteOptions::default().with_uuid_function_name("uuidv7");
-    let stmts = translator.reverse_sql("SELECT uuidv7() FROM t;", &schema, &options).unwrap();
+    let stmts = translator.reverse_sql("SELECT uuidv7() FROM t;", &options).unwrap();
     let pg = stmts[0].to_string();
     assert!(pg.contains("gen_random_uuid"), "Expected gen_random_uuid: {pg}");
     assert_parses_as_pg(&pg);
@@ -43,8 +41,7 @@ fn functional_to_timestamp_with_data() -> Result<(), Box<dyn std::error::Error>>
         SELECT to_timestamp(epoch_val) FROM t;
     ";
     let options = Pg2SqliteOptions::default();
-    let translator = Pg2Sqlite::default().sql(pg_sql)?;
-    let schema = translator.build_schema()?;
+    let translator = BothCatalogs::default().sql(pg_sql)?;
     let (forward_stmts, sqlite_sql) =
         helpers::translate::translate_default_statements_and_first_query(pg_sql);
     let mut conn = helpers::apply_ddl(&forward_stmts);
@@ -70,7 +67,7 @@ fn functional_to_timestamp_with_data() -> Result<(), Box<dyn std::error::Error>>
     );
 
     // Now reverse the SQLite SQL and verify it parses as valid PostgreSQL
-    let pg_stmts = translator.reverse_sql(&format!("{sqlite_sql};"), &schema, &options)?;
+    let pg_stmts = translator.reverse_sql(&format!("{sqlite_sql};"), &options)?;
     let pg_sql = pg_stmts[0].to_string();
     Parser::parse_sql(&PostgreSqlDialect {}, &pg_sql)
         .unwrap_or_else(|e| panic!("Reverse output is not valid PostgreSQL: {e}\nSQL: {pg_sql}"));
@@ -89,7 +86,7 @@ fn functional_date_trunc_with_data() -> Result<(), Box<dyn std::error::Error>> {
     let translator = Pg2Sqlite::default().sql(pg_sql)?;
     let schema = translator.build_schema()?;
     let (forward_stmts, sqlite_sql) =
-        helpers::translate::translate_default_statements_and_first_query(pg_sql);
+        helpers::translate::translate_default_statements_and_first_query_parserdb(pg_sql);
     let mut conn = helpers::apply_ddl(&forward_stmts);
 
     diesel::sql_query(
@@ -260,12 +257,11 @@ fn restored_distinct_on_uses_the_restored_relation_scope() {
                     ORDER BY id, aware AT TIME ZONE '+05:00';";
     let options = Pg2SqliteOptions::default();
     let source = format!("{ddl} {pg_query}");
-    let translator = Pg2Sqlite::default().sql(&source).expect("source should parse");
-    let schema = translator.build_schema().expect("schema should build");
+    let translator = BothCatalogs::default().sql(&source).expect("source should parse");
     let sqlite_sql = helpers::translate::translate_default_first_query(&source);
 
     let reversed = translator
-        .reverse_sql(&format!("{sqlite_sql};"), &schema, &options)
+        .reverse_sql(&format!("{sqlite_sql};"), &options)
         .expect("query should reverse")[0]
         .to_string();
     let round_tripped_sql =

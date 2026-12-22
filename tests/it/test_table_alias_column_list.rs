@@ -13,7 +13,7 @@
 use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::translate::assert_refused;
+use crate::helpers::catalogs::BothCatalogs;
 
 const FIXTURE: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
      INSERT INTO t VALUES (1, 'one');";
@@ -21,7 +21,7 @@ const FIXTURE: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
 /// Translates `query` against the fixture, applies everything but the probe,
 /// and returns the column names the prepared probe exposes.
 fn probe_column_names(query: &str) -> Vec<String> {
-    let mut statements = Pg2Sqlite::default()
+    let mut statements = BothCatalogs::default()
         .sql(&format!("{FIXTURE} {query};"))
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -65,7 +65,10 @@ fn a_longer_alias_list_is_refused() {
 /// PostgreSQL refuses it on a table.
 #[test]
 fn a_data_type_in_the_alias_list_is_refused() {
-    assert_refused(&format!("{FIXTURE} SELECT * FROM t AS x (a INT);"), "data type");
+    crate::helpers::translate::assert_refused_parserdb(
+        &format!("{FIXTURE} SELECT * FROM t AS x (a INT);"),
+        "data type",
+    );
 }
 
 /// A shorter list renames the leading outputs and the rest keep the names
@@ -83,7 +86,7 @@ fn a_shorter_alias_list_keeps_the_trailing_output_names() {
 /// is not modeled cannot be kept.
 #[test]
 fn an_unmodeled_trailing_output_name_is_refused() {
-    assert_refused(
+    crate::helpers::translate::assert_refused(
         &format!("{FIXTURE} SELECT * FROM (SELECT 1, s IS NORMALIZED FROM t) AS x (a);"),
         "output 2",
     );

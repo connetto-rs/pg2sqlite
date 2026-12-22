@@ -9,7 +9,9 @@
 //! therefore unnecessary, and it silently turned `SET col = NULL` into a no-op.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 mod schema {
     diesel::table! {
@@ -73,7 +75,7 @@ const PG: &str = "
 /// uses the typed DSL against the schemas above.
 fn setup() -> Result<SqliteConnection, Box<dyn std::error::Error>> {
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let translated = Pg2Sqlite::default().sql(PG)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(PG)?.translate(&options)?.into_vec();
 
     let mut conn = SqliteConnection::establish(":memory:")?;
     for statement in &translated {

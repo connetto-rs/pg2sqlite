@@ -107,7 +107,7 @@ const POSITIVE: &str = "CREATE ROLE anon;
 
 #[test]
 fn a_function_whose_writes_cannot_be_read_fires_every_trigger() {
-    let statements = helpers::translate_pg(
+    let statements = helpers::translate_pg_parserdb(
         &format!(
             "{POSITIVE}
              CREATE FUNCTION non_empty(label TEXT) RETURNS BOOLEAN LANGUAGE c STRICT

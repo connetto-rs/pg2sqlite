@@ -16,7 +16,7 @@ CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END
 
 /// The trigger on `t` firing `f` before each updated row where `condition`
 /// holds, or the error translating it answers.
-fn translate(condition: &str) -> Result<Vec<String>, pg2sqlite::prelude::Error> {
+fn translate_parserdb(condition: &str) -> Result<Vec<String>, pg2sqlite::prelude::Error> {
     let source = format!(
         "{SCHEMA} CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN ({condition}) \
          EXECUTE FUNCTION f();"
@@ -27,8 +27,8 @@ fn translate(condition: &str) -> Result<Vec<String>, pg2sqlite::prelude::Error> 
         .map(|script| script.into_vec().iter().map(ToString::to_string).collect())
 }
 
-fn assert_refused(condition: &str, sqlstate: SqlState, message: &str) {
-    let error = translate(condition)
+fn assert_refused_parserdb(condition: &str, sqlstate: SqlState, message: &str) {
+    let error = translate_parserdb(condition)
         .map(|script| panic!("`{condition}` translated where PostgreSQL refuses it: {script:?}"))
         .unwrap_err();
     let refused = error.postgres_error().unwrap_or_else(|| panic!("`{condition}`: {error}"));
@@ -37,7 +37,8 @@ fn assert_refused(condition: &str, sqlstate: SqlState, message: &str) {
 
 #[test]
 fn a_column_the_table_does_not_declare_does_not_exist() {
-    let undefined = |condition, message| assert_refused(condition, pg::UNDEFINED_COLUMN, message);
+    let undefined =
+        |condition, message| assert_refused_parserdb(condition, pg::UNDEFINED_COLUMN, message);
     undefined(r#"NEW."nosuch" IS NULL"#, "column new.nosuch does not exist");
     undefined("New.NoSuch IS NULL", "column new.nosuch does not exist");
     undefined(r#"NEW."NoSuch" IS NULL"#, "column new.NoSuch does not exist");

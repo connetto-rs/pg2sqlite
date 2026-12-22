@@ -27,6 +27,13 @@ fn translate(sql: &str) -> Result<String, String> {
     )
 }
 
+fn translate_parserdb(sql: &str) -> Result<String, String> {
+    helpers::translate_sql_parserdb(
+        sql,
+        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+    )
+}
+
 /// Executes all statements emitted by translating `sql` against a real
 /// in-memory SQLite. Use after a substring assert to prove the output is
 /// accepted by SQLite, not just parseable.
@@ -39,9 +46,9 @@ fn execute_all(sql: &str) {
 
 #[test]
 fn concat_zero_args_produces_error() {
-    let sql = "CREATE TABLE t (id INT PRIMARY KEY);
+    let sql = "CREATE TABLE t(id INT PRIMARY KEY);
                SELECT concat() FROM t;";
-    let result = translate(sql);
+    let result = translate_parserdb(sql);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(

@@ -6,6 +6,8 @@ use std::sync::{
 use diesel::{connection::SimpleConnection, prelude::*, sql_types::BigInt};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 diesel::table! { inputs (id) { id -> Integer, first_value -> Nullable<Text>, second_value -> Nullable<Text>, } }
 diesel::table! { observed (id) { id -> Integer, first_value -> Nullable<Text>, second_value -> Nullable<Text>, } }
 
@@ -35,7 +37,8 @@ fn replica(
     } else {
         source
     };
-    let translated = Pg2Sqlite::default().sql(&source).unwrap().translate_to_sql(&options).unwrap();
+    let translated =
+        BothCatalogs::default().sql(&source).unwrap().translate_to_sql(&options).unwrap();
     let emitted = translated.iter().map(ToString::to_string).collect::<Vec<_>>().join(";\n");
     let mut connection = SqliteConnection::establish(":memory:").unwrap();
     translated.register_functions(&mut connection).unwrap();

@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{
-    prelude::{Error, FreshFiles, Pg2Sqlite, Pg2SqliteOptions, Placement, Script},
+    prelude::{Error, FreshFiles, Pg2SqliteOptions, Placement, Script},
     warnings::TranslationWarning,
 };
 
-use crate::helpers::replay::run;
+use crate::helpers::{catalogs::BothCatalogs, replay::run};
 
 diesel::define_sql_function! {
     /// Opens a derived write for `1`, closes one for `-1`, and answers the
@@ -157,7 +157,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Result<Script<String>, Error> {
-    Pg2Sqlite::default().sql(pg)?.translate_to_sql(options)
+    BothCatalogs::default().sql(pg)?.translate_to_sql(options)
 }
 
 /// Two identities' main files sharing one attached file, removed when
@@ -479,7 +479,7 @@ fn an_overlaid_table_refuses_an_insert_its_policies_refuse() {
 
 #[test]
 fn the_manifest_names_the_shared_rows_and_the_overlay() {
-    let manifest = Pg2Sqlite::default()
+    let manifest = BothCatalogs::default()
         .sql(NOTES)
         .expect("parse")
         .translation_manifest(&options())
@@ -548,7 +548,7 @@ fn an_overlaid_table_without_a_primary_key_is_refused() {
 
 #[test]
 fn a_foreign_key_joining_an_overlaid_table_is_left_to_the_server() {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&format!(
             "{NOTES}CREATE TABLE note_tags (note_id INTEGER NOT NULL REFERENCES notes (id), tag TEXT);"
         ))

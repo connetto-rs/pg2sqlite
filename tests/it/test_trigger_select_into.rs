@@ -7,10 +7,10 @@
 
 use diesel::prelude::*;
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, UuidRepresentation};
+use pg2sqlite::prelude::UuidRepresentation;
 use rosetta_uuid::Uuid;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 // Schema definitions for test 2: Organizations and Teams with audit logging
 diesel::table! {
@@ -231,7 +231,7 @@ FOR EACH ROW EXECUTE FUNCTION audit_team_membership();
     let options = crate::helpers::deployment::utc_request()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_uuid_v7_function_name("uuidv7");
-    let translated_migrations = Pg2Sqlite::default()
+    let translated_migrations = BothCatalogs::default()
         .sql(&crate::helpers::deployment::utc_script(sql))?
         .translate(&options)?
         .into_vec();

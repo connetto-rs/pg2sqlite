@@ -4,6 +4,8 @@
 use diesel::{QueryableByName, prelude::*, sql_query, sql_types::BigInt};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 #[derive(QueryableByName)]
 struct Row {
     #[diesel(sql_type = BigInt)]
@@ -11,7 +13,7 @@ struct Row {
 }
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(options)
@@ -41,11 +43,20 @@ fn chained_xor_grows_linearly_and_answers() {
 
 #[test]
 fn queries_refuse_a_repeated_volatile_operand() {
-    let message = refusal("SELECT random() # 7 AS r;");
+    let message = refusal_parserdb("SELECT random() # 7 AS r;");
     assert!(message.contains("reads"), "{message}");
 }
 
 fn refusal(pg: &str) -> String {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect_err("translation should be refused")
+        .to_string()
+}
+
+fn refusal_parserdb(pg: &str) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")

@@ -12,9 +12,12 @@
 //! WITH CHECK evaluates to NULL must be refused.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
 
-use crate::helpers::deployment::{caller, deployment};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{caller, deployment},
+};
 
 #[declare_sql_function]
 extern "SQL" {
@@ -71,7 +74,7 @@ fn opts() -> Pg2SqliteOptions {
 }
 
 fn apply() -> SqliteConnection {
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(PG)
         .expect("parse")
         .translate(&opts())

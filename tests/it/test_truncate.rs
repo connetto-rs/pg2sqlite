@@ -26,12 +26,9 @@
 //! empty only part of the table.
 
 use diesel::{prelude::*, sql_query};
-use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
-};
+use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationWarning};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 mod schema {
     diesel::table! {
@@ -58,7 +55,7 @@ fn truncate_restart_identity_restarts_the_identifiers() -> Result<(), Box<dyn st
         .values(vec![(docs::title.eq("first")), (docs::title.eq("second"))])
         .execute(&mut conn)?;
 
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{BASE} TRUNCATE docs RESTART IDENTITY;"))?
         .translate(&Pg2SqliteOptions::default())?
         .into_vec();
@@ -92,7 +89,7 @@ fn truncate_cascade_is_rejected() {
 /// so this warns rather than failing.
 #[test]
 fn truncate_continue_identity_warns() -> Result<(), Box<dyn std::error::Error>> {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&format!("{BASE} TRUNCATE docs CONTINUE IDENTITY;"))?
         .translate_with_report(&Pg2SqliteOptions::default())?;
 

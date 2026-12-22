@@ -210,7 +210,7 @@ fn returning_absent_row_to_json() {
 #[test]
 fn returning_absent_star_without_schema() {
     for returned in ["old.*", "(SELECT old.*)"] {
-        assert_refused(
+        crate::helpers::translate::assert_refused_parserdb(
             &format!("INSERT INTO base VALUES (7) RETURNING {returned};"),
             "requires the target table definition",
         );

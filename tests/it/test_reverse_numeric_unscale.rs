@@ -12,6 +12,8 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 // Diesel schema for the translated table.
 // `amount` is BigInt because NUMERIC(10,2) becomes INTEGER (minor units) in
 // SQLite.
@@ -47,7 +49,7 @@ fn schema() -> ParserDB {
 /// Translates `PG_DDL + pg_dml` forward and returns the last emitted statement
 /// as a SQL string (the DML after the schema DDL).
 fn forward_dml(pg_dml: &str) -> String {
-    let tr = Pg2Sqlite::default().sql(&format!("{PG_DDL}\n{pg_dml}")).expect("parse");
+    let tr = BothCatalogs::default().sql(&format!("{PG_DDL}\n{pg_dml}")).expect("parse");
     tr.translate(&Pg2SqliteOptions::default())
         .expect("translate")
         .into_vec()

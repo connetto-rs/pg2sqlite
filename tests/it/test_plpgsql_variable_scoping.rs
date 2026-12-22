@@ -9,7 +9,9 @@
 //! reach later reads as a conditional value rather than as itself.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// Translates a trigger function over `body`, fires it for a row with
 /// `t.val = val`, and returns the `log` rows as `note|n` with `NULL` spelled
@@ -36,7 +38,7 @@ CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
 "
     );
 
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&pg)
         .expect("fixture parses")
         .translate_to_sql(&Pg2SqliteOptions::default())

@@ -18,6 +18,7 @@ use sql_traits::structs::SetPacking;
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    catalogs::on_server,
     deployment::{delimited, deployment, set},
     postgres as postgres_harness,
 };
@@ -239,10 +240,9 @@ fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
 
 /// The replica, whose settings read what `request` holds.
 fn sqlite(predicate: &str, request: &Arc<Mutex<Request>>) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
-        .sql(&format!("{OWNER}{SCHEMA}{}", policy(predicate)))
-        .expect("parse")
-        .translate(&options())
+    let batch =
+        Pg2Sqlite::default().sql(&format!("{OWNER}{SCHEMA}{}", policy(predicate))).expect("parse");
+    let translated = on_server(&batch, |server| server.translate(&options()))
         .unwrap_or_else(|error| panic!("pg2sqlite refused {predicate}: {error}"));
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");

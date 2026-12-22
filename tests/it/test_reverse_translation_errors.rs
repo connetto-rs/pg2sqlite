@@ -10,18 +10,18 @@
 //! - Multiple statements via reverse_sql() -> all translated
 //! - Parser error in reverse_sql -> ParserError variant
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 #[test]
 fn cte_alias_with_custom_rls_suffix_is_allowed() {
     let translator =
-        Pg2Sqlite::default().sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
-    let schema = translator.build_schema().unwrap();
+        BothCatalogs::default().sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
     let options = Pg2SqliteOptions::default().with_rls_table_suffix("_backing");
 
     let result = translator.reverse_sql(
         "WITH users_backing AS (SELECT id, name FROM users) SELECT * FROM users_backing;",
-        &schema,
         &options,
     );
 
@@ -34,11 +34,10 @@ fn cte_alias_with_custom_rls_suffix_is_allowed() {
 #[test]
 fn rls_table_with_custom_suffix_produces_error() {
     let translator =
-        Pg2Sqlite::default().sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
-    let schema = translator.build_schema().unwrap();
+        BothCatalogs::default().sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
     let options = Pg2SqliteOptions::default().with_rls_table_suffix("_backing");
 
-    let result = translator.reverse_sql("SELECT * FROM users_backing;", &schema, &options);
+    let result = translator.reverse_sql("SELECT * FROM users_backing;", &options);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -50,12 +49,11 @@ fn rls_table_with_custom_suffix_produces_error() {
 #[test]
 fn reverse_sql_translates_multiple_statements() {
     let translator =
-        Pg2Sqlite::default().sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
-    let schema = translator.build_schema().unwrap();
+        BothCatalogs::default().sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
     let options = Pg2SqliteOptions::default();
 
     let result = translator
-        .reverse_sql("SELECT * FROM users; SELECT id FROM users WHERE id = 1;", &schema, &options)
+        .reverse_sql("SELECT * FROM users; SELECT id FROM users WHERE id = 1;", &options)
         .unwrap();
     assert_eq!(result.len(), 2, "Expected 2 translated statements, got: {}", result.len());
 }
@@ -63,11 +61,10 @@ fn reverse_sql_translates_multiple_statements() {
 #[test]
 fn reverse_sql_with_invalid_sql_produces_parser_error() {
     let translator =
-        Pg2Sqlite::default().sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
-    let schema = translator.build_schema().unwrap();
+        BothCatalogs::default().sql("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
     let options = Pg2SqliteOptions::default();
 
-    let result = translator.reverse_sql("NOT VALID SQL !!!", &schema, &options);
+    let result = translator.reverse_sql("NOT VALID SQL !!!", &options);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(err.contains("Parser error"), "Expected parser error, got: {err}");

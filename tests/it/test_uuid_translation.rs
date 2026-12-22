@@ -1,7 +1,9 @@
 //! Test translation of UUID related defaults.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::{pg2sqlite::Pg2Sqlite, prelude::*};
+use pg2sqlite::prelude::*;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     /// Test table for UUID translation.
@@ -42,7 +44,7 @@ fn uuid_default_uses_registered_uuid_function() {
     uuid_utils::register_impl(&mut conn, uuid_impl).expect("Failed to register uuid()");
 
     let sql = "CREATE TABLE users (id UUID PRIMARY KEY DEFAULT gen_random_uuid())";
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(sql)
         .expect("Failed to parse SQL")
         .translate(&Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob))
@@ -71,7 +73,7 @@ fn uuid_default_uses_registered_uuid_function() {
 #[test]
 fn uuid_without_repr_still_errors() {
     let sql = "CREATE TABLE t (id UUID PRIMARY KEY);";
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())

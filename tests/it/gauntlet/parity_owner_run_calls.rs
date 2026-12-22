@@ -7,12 +7,11 @@
 //! raises `42501`.
 
 use diesel::{prelude::*, result::Error as DieselError, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{
-    Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, SqlState, postgres_error,
-};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, SqlState, postgres_error};
 use sqlstate::pg;
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
     postgres as postgres_harness,
 };
@@ -183,7 +182,7 @@ fn replica() -> SqliteConnection {
         .with_session_variable(SessionVariableMapping::new("app.user_id", "owner_run_user"))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("owner_run_exempt");
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("CREATE ROLE app;{WRITER}{SCHEMA}"))
         .expect("parse")
         .translate_to_sql(&options)

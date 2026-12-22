@@ -9,7 +9,10 @@
 use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 
-use crate::helpers::deployment::{caller, deployment};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{caller, deployment},
+};
 
 #[declare_sql_function]
 extern "SQL" {
@@ -70,7 +73,7 @@ fn opts_with_role() -> Pg2SqliteOptions {
 }
 
 fn apply_schema(sql: &str, opts: &Pg2SqliteOptions) -> SqliteConnection {
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(sql)
         .expect("parse")
         .translate(opts)
@@ -161,7 +164,7 @@ fn a_policy_role_that_cannot_be_settled_is_refused() {
 #[test]
 fn undeclared_session_role_is_refused() {
     let sql = format!("CREATE ROLE admin; {PG}");
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(&sql)
         .expect("parse")
         .translate(&opts_with_role())

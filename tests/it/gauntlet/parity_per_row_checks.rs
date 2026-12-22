@@ -8,10 +8,10 @@
 //! which child the refusal names and what the tables hold after.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{Outcome, apply, fresh_database};
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 mod schema {
     diesel::table! {
@@ -132,7 +132,7 @@ runner!(Postgres, postgres_harness::ServerDatabase, postgres_harness::ServerData
 runner!(Sqlite, SqliteConnection, std::convert::identity);
 
 fn replica(source: &str) -> SqliteConnection {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(source)
         .and_then(|parsed| parsed.translate_to_sql(&Pg2SqliteOptions::default()))
         .unwrap_or_else(|error| panic!("the schema should translate: {error}"))

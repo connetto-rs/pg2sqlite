@@ -2,7 +2,9 @@
 //! construction.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 #[test]
 fn fts5_generated_trigger_sql_handles_quoted_identifiers() {
@@ -17,7 +19,7 @@ fn fts5_generated_trigger_sql_handles_quoted_identifiers() {
             USING GIN (to_tsvector('english', title || ' ' || "body-text"));
     "#;
 
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())

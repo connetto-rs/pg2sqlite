@@ -4,9 +4,9 @@ use std::sync::{
 };
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::establish_connection;
+use crate::helpers::{catalogs::BothCatalogs, establish_connection};
 
 diesel::table! {
     inputs (id) {
@@ -73,7 +73,7 @@ fn generated_value(sequence: usize) -> Vec<u8> {
 }
 
 fn replica(postgres: &str) -> (SqliteConnection, Arc<AtomicUsize>) {
-    let translated = Pg2Sqlite::default().sql(postgres).unwrap().translate(&options()).unwrap();
+    let translated = BothCatalogs::default().sql(postgres).unwrap().translate(&options()).unwrap();
     let mut connection = establish_connection();
     let calls = Arc::new(AtomicUsize::new(0));
     let function_calls = Arc::clone(&calls);
@@ -231,7 +231,7 @@ BEGIN
 END $$;
 CREATE TRIGGER maintain_row_text BEFORE INSERT ON inputs
 FOR EACH ROW EXECUTE FUNCTION maintain_row_text();";
-    let parsed = Pg2Sqlite::default().sql(postgres).unwrap();
+    let parsed = BothCatalogs::default().sql(postgres).unwrap();
     let Err(error) = parsed.translate(&options()) else {
         panic!("whole-row maintenance capture must refuse translation");
     };

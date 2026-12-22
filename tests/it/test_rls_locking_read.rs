@@ -4,12 +4,9 @@
 //! PostgreSQL 18's for the same schema, rows and statement.
 
 use diesel::{prelude::*, sql_types::Integer};
-use pg2sqlite::{
-    errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-};
+use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 
-use crate::helpers::{deployment::deployment, establish_connection};
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, establish_connection};
 
 mod schema {
     diesel::table! {
@@ -62,7 +59,7 @@ fn replica(
     statement: &str,
     options: &Pg2SqliteOptions,
 ) -> (SqliteConnection, String) {
-    let mut emitted = Pg2Sqlite::default()
+    let mut emitted = BothCatalogs::default()
         .sql(&format!("{schema}{statement}"))
         .expect("parse")
         .translate_to_sql(options)
@@ -192,7 +189,7 @@ fn a_lock_needs_the_update_privilege() {
     let script = |grant: &str| {
         format!("CREATE ROLE reader; {SCHEMA} {grant} SELECT id FROM docs FOR SHARE;")
     };
-    let refused = Pg2Sqlite::default()
+    let refused = BothCatalogs::default()
         .sql(&script("GRANT SELECT ON docs TO reader;"))
         .expect("parse")
         .translate_to_sql(&options)
@@ -201,7 +198,7 @@ fn a_lock_needs_the_update_privilege() {
         matches!(&refused, Error::Postgres { message, .. } if message == "permission denied for table docs"),
         "{refused}"
     );
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&script("GRANT SELECT, UPDATE ON docs TO reader;"))
         .expect("parse")
         .translate_to_sql(&options)

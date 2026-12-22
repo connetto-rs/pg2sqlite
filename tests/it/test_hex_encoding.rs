@@ -19,6 +19,8 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT, bin BYTEA, enc TEXT);";
 
 fn schema() -> ParserDB {
@@ -31,7 +33,7 @@ fn schema() -> ParserDB {
 
 /// The statement a row's translation adds on top of the translated fixture.
 fn forward(postgres: &str) -> Result<String, pg2sqlite::errors::Error> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{DDL}{postgres};"))?
         .translate_to_sql(&Pg2SqliteOptions::default())?
         .into_vec();

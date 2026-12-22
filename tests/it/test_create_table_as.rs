@@ -2,7 +2,9 @@
 //! translated SQL run raw as the output under test.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 mod schema {
 
@@ -18,7 +20,7 @@ use schema::archive;
 /// A fresh in-memory SQLite holding the translation of `sql`.
 fn replica(sql: &str) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").unwrap();
-    for statement in Pg2Sqlite::default()
+    for statement in BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())

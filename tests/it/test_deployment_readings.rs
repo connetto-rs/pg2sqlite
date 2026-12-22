@@ -10,7 +10,10 @@ use sql_traits::structs::{
 };
 use sqlparser::ast::DataType;
 
-use crate::helpers::deployment::{caller, delimited, set};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{caller, delimited, set},
+};
 
 const ROLES: &str = "CREATE ROLE web; CREATE ROLE alice; CREATE ROLE bob;";
 const TABLE: &str = "CREATE TABLE t (id UUID, owner TEXT, team INTEGER, price NUMERIC(10,2)); \
@@ -112,6 +115,14 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translate(query: &str, options: &Pg2SqliteOptions) -> Result<String, Error> {
+    let translated = BothCatalogs::default()
+        .sql(&format!("{ROLES}{TABLE}{query}"))
+        .expect("parse")
+        .translate(options)?;
+    Ok(translated.into_vec().last().expect("the query is emitted").to_string())
+}
+
+fn translate_parserdb(query: &str, options: &Pg2SqliteOptions) -> Result<String, Error> {
     let translated = Pg2Sqlite::default()
         .sql(&format!("{ROLES}{TABLE}{query}"))
         .expect("parse")
@@ -121,6 +132,10 @@ fn translate(query: &str, options: &Pg2SqliteOptions) -> Result<String, Error> {
 
 fn refusal(query: &str, options: &Pg2SqliteOptions) -> Error {
     translate(query, options).expect_err("the reading is refused")
+}
+
+fn refusal_parserdb(query: &str, options: &Pg2SqliteOptions) -> Error {
+    translate_parserdb(query, options).expect_err("the reading is refused")
 }
 
 #[test]
@@ -297,7 +312,7 @@ fn decided_conditions_preserve_errors_and_result_types() {
             Expected::Query("SELECT owner FROM t WHERE false"),
         ),
     ] {
-        let translated = translate(body, &options());
+        let translated = translate_parserdb(body, &options());
         match expected {
             Expected::Translates => {
                 translated.unwrap_or_else(|error| panic!("{name} {error}"));
@@ -328,13 +343,13 @@ fn eliminated_branches_preserve_function_and_relation_permissions() {
         (
             "relation",
             format!(
-                "CREATE TABLE hidden (x TEXT); {}",
+                "CREATE TABLE hidden(x TEXT); {}",
                 wrapped("SELECT caller_kind = 'alice' OR EXISTS (SELECT 1 FROM public.hidden)")
             ),
             "hidden",
         ),
     ] {
-        let error = translate(fixture, &options()).expect_err(name);
+        let error = translate_parserdb(fixture, &options()).expect_err(name);
         assert!(error.to_string().contains(expected), "{name} {error}");
     }
 }
@@ -364,7 +379,7 @@ fn scalar_subquery_folding_requires_exactly_one_row() {
         ("'a' = (SELECT 'a' LIMIT 0)", false),
         ("'a' = (SELECT 'a' OFFSET 1)", false),
     ] {
-        let translated = translate(&unless(condition), &options());
+        let translated = translate_parserdb(&unless(condition), &options());
         if *expected_success {
             translated.unwrap_or_else(|error| panic!("{condition} {error}"));
         } else {
@@ -462,28 +477,29 @@ fn a_set_unpacked_another_way_than_declared_is_refused() {
 #[test]
 fn a_set_unpacked_where_a_table_goes_reads_its_declared_rows() {
     let records = "jsonb_to_recordset(current_setting('app.links', true)::jsonb)";
-    let rows = translate(
-        &format!("SELECT r.id FROM {records} AS r (namespace_id uuid, id uuid);"),
+    let rows = translate_parserdb(
+        &format!("SELECT r.id FROM {records} AS r(namespace_id uuid, id uuid);"),
         &options(),
     )
     .expect("translates");
     assert!(rows.contains("json_each(") && rows.contains("app_links()"), "{rows}");
-    for alias in ["AS r", "AS r (namespace_id, id)"] {
-        let untyped = refusal(&format!("SELECT * FROM {records} {alias};"), &options());
+    for alias in ["AS r", "AS r(namespace_id, id)"] {
+        let untyped = refusal_parserdb(&format!("SELECT * FROM {records} {alias};"), &options());
         assert!(untyped.to_string().contains("column definition list"), "{alias}: {untyped}");
     }
     let split = "string_to_array(current_setting('app.teams', true), ',')";
     let elements =
-        translate(&format!("SELECT e FROM unnest({split}::integer[]) AS e;"), &options())
+        translate_parserdb(&format!("SELECT e FROM unnest({split}::integer[]) AS e;"), &options())
             .expect("translates");
     assert!(elements.contains("WITH RECURSIVE") && elements.contains("app_teams()"), "{elements}");
-    let mistyped = refusal(&format!("SELECT e FROM unnest({split}::text[]) AS e;"), &options());
+    let mistyped =
+        refusal_parserdb(&format!("SELECT e FROM unnest({split}::text[]) AS e;"), &options());
     assert!(
         matches!(&mistyped, Error::SessionVariableTypeDisagrees { declared, written, .. }
             if declared == "INTEGER" && written == "TEXT"),
         "{mistyped}"
     );
-    let computed = refusal(
+    let computed = refusal_parserdb(
         "SELECT e FROM unnest(string_to_array(current_setting('app.teams', true), ',' || '')::integer[]) AS e;",
         &options(),
     );
@@ -528,7 +544,7 @@ fn a_declared_type_without_a_text_rule_is_refused() {
 
 #[test]
 fn a_field_the_deployment_does_not_declare_is_refused() {
-    let error = refusal(
+    let error = refusal_parserdb(
         "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims')::jsonb ->> 'email';",
         &options(),
     );
@@ -541,7 +557,7 @@ fn a_field_the_deployment_does_not_declare_is_refused() {
 
 #[test]
 fn an_uncast_field_read_answers_the_field_text() {
-    let translated = translate(
+    let translated = translate_parserdb(
         "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims')::jsonb ->> 'sub';",
         &options(),
     )
@@ -561,7 +577,8 @@ fn an_uncast_read_of_a_type_without_a_text_rule_is_refused() {
         .with_deployment(deployment)
         .with_acting_role("alice")
         .with_session_variable(SessionVariableMapping::new("app.amount", "app_amount"));
-    let error = refusal("SELECT id FROM t WHERE owner = current_setting('app.amount');", &options);
+    let error =
+        refusal_parserdb("SELECT id FROM t WHERE owner = current_setting('app.amount');", &options);
     assert!(
         matches!(&error, Error::SessionVariableTypeUnreadable { declared, .. } if declared == "NUMERIC(10,2)"),
         "{error}"
@@ -570,7 +587,7 @@ fn an_uncast_read_of_a_type_without_a_text_rule_is_refused() {
 
 #[test]
 fn a_field_read_as_another_type_than_declared_is_refused() {
-    let other = refusal(
+    let other = refusal_parserdb(
         "SELECT id FROM t WHERE team = (current_setting('request.jwt.claims')::jsonb ->> 'sub')::int;",
         &options(),
     );
@@ -583,17 +600,17 @@ fn a_field_read_as_another_type_than_declared_is_refused() {
 
 #[test]
 fn a_json_setting_is_read_field_by_field() {
-    let whole = refusal(
+    let whole = refusal_parserdb(
         "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims');",
         &options(),
     );
     assert!(whole.to_string().contains("reads the whole document"), "{whole}");
-    let path = refusal(
+    let path = refusal_parserdb(
         "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims')::jsonb #>> '{app,role}';",
         &options(),
     );
     assert!(path.to_string().contains("#>>"), "names the operator: {path}");
-    let jsonb = refusal(
+    let jsonb = refusal_parserdb(
         "SELECT id FROM t WHERE owner = (current_setting('request.jwt.claims')::jsonb -> 'app' -> 'role')::text;",
         &options(),
     );
@@ -610,7 +627,7 @@ fn a_field_read_without_jsonb_functions_is_refused() {
             .with_deployment(deployment()),
     )
     .with_acting_role("alice");
-    let error = refusal(
+    let error = refusal_parserdb(
         "SELECT id FROM t WHERE owner = (current_setting('request.jwt.claims')::jsonb -> 'app' ->> 'role');",
         &options,
     );
@@ -622,11 +639,10 @@ fn a_field_read_without_jsonb_functions_is_refused() {
 /// unset and what it holds.
 #[test]
 fn the_reverse_reads_presence_and_type_from_the_deployment() {
-    let options = options();
-    let translator = Pg2Sqlite::default().sql(&format!("{ROLES}{TABLE}")).expect("parse");
-    let schema = translator.build_schema().expect("schema");
-    let reversed = translator
-        .reverse_sql("SELECT app_user_id(), request_jwt_claims();", &schema, &options)
+    let reversed = BothCatalogs::default()
+        .sql(&format!("{ROLES}{TABLE}"))
+        .expect("parse")
+        .reverse_sql("SELECT app_user_id(), request_jwt_claims();", &options())
         .expect("reverses")
         .iter()
         .map(ToString::to_string)
@@ -647,14 +663,15 @@ fn a_field_read_by_anything_but_keys_is_refused() {
         ("(current_setting('request.jwt.claims')::jsonb)[1] ->> 'role'", "[1]"),
         ("(current_setting('request.jwt.claims')::jsonb)[1:2] ->> 'role'", "[1:2]"),
     ] {
-        let error = refusal(&format!("SELECT id FROM t WHERE owner = {step};"), &options());
+        let error =
+            refusal_parserdb(&format!("SELECT id FROM t WHERE owner = {step};"), &options());
         assert!(error.to_string().contains(named), "{step}: {error}");
     }
 }
 
 #[test]
 fn a_key_with_no_sqlite_path_spelling_is_refused() {
-    let error = refusal(
+    let error = refusal_parserdb(
         "SELECT id FROM t WHERE owner = current_setting('request.jwt.claims')::jsonb ->> 'we\"ird';",
         &options(),
     );
@@ -666,8 +683,7 @@ fn a_key_with_no_sqlite_path_spelling_is_refused() {
 #[test]
 fn the_reverse_search_reads_a_set_of_text_only() {
     let options = options();
-    let translator = Pg2Sqlite::default().sql(&format!("{ROLES}{TABLE}")).expect("parse");
-    let schema = translator.build_schema().expect("schema");
+    let batch = BothCatalogs::default().sql(&format!("{ROLES}{TABLE}")).expect("parse");
     let search = |function: &str| {
         format!(
             "SELECT id FROM t WHERE CASE WHEN {function}() IS NOT NULL THEN {function}() <> '' \
@@ -675,15 +691,49 @@ fn the_reverse_search_reads_a_set_of_text_only() {
              > 0 END"
         )
     };
-    let typed = translator
-        .reverse_sql(&search("app_teams"), &schema, &options)
+    let typed = batch
+        .reverse_sql(&search("app_teams"), &options)
         .expect_err("a set of integers has no search");
     assert!(
         matches!(&typed, Error::SessionVariableCastMissing { declared, .. } if declared == "INTEGER"),
         "{typed}"
     );
-    let json = translator
-        .reverse_sql(&search("request_jwt_claims"), &schema, &options)
+    let json = batch
+        .reverse_sql(&search("request_jwt_claims"), &options)
         .expect_err("a document has no search");
     assert!(json.to_string().contains("reads the whole document"), "{json}");
+}
+
+/// A split, a JSON read and a set of rows over text that is no declared
+/// setting's read are refused. That covers a literal split, a setting
+/// compared by `NULLIF` with another string than `''`, the whole JSON
+/// document, and a literal document unpacked into rows.
+#[test]
+fn reads_of_no_declared_setting_are_refused() {
+    let json = options().with_array_representation(pg2sqlite::prelude::ArrayRepresentation::Json);
+    for split in ["'1,2'", "NULLIF(current_setting('app.teams', true), 'none')"] {
+        let query = format!("SELECT e FROM unnest(string_to_array({split}, ',')::integer[]) AS e;");
+        let error = refusal(&query, &json).to_string();
+        assert!(error.contains("string_to_array() is not available"), "{split}: {error}");
+    }
+    let document =
+        refusal("SELECT current_setting('request.jwt.claims', true)::jsonb IS NULL;", &options())
+            .to_string();
+    assert!(document.contains("reads the whole document"), "{document}");
+    let rows = refusal(
+        "SELECT id FROM t WHERE (id, id) IN (SELECT r.namespace_id, r.id \
+         FROM jsonb_to_recordset('[]'::jsonb) AS r(namespace_id uuid, id uuid));",
+        &options(),
+    )
+    .to_string();
+    assert!(rows.contains("no table-valued function"), "{rows}");
+    // PostgreSQL 18 refuses a named argument to `string_to_array`, whose
+    // parameters have no names.
+    let named = refusal_parserdb(
+        "SELECT e FROM unnest(string_to_array(string => current_setting('app.teams', true), \
+         delimiter => ',')::integer[]) AS e;",
+        &json,
+    )
+    .to_string();
+    assert!(named.contains("UNNEST"), "{named}");
 }

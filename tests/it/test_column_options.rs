@@ -5,16 +5,16 @@
 //! (ALWAYS), generated column (BY DEFAULT) error, and FK to RLS table.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use translate_helpers::translate_default as translate;
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{utc_request, utc_script},
     translate as translate_helpers,
 };
 
 fn translate_with_options(sql: &str, options: &Pg2SqliteOptions) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(options)
@@ -28,7 +28,7 @@ fn translate_with_options(sql: &str, options: &Pg2SqliteOptions) -> String {
 
 #[test]
 fn default_uuid_generate_v4_function() {
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(
             r#"CREATE EXTENSION "uuid-ossp"; CREATE TABLE t (id TEXT DEFAULT uuid_generate_v4());"#,
         )
@@ -90,14 +90,18 @@ fn every_default_shape_produces_runnable_ddl() {
 
 #[test]
 fn character_set_option_silently_dropped() {
-    let output = translate("CREATE TABLE t (id INT PRIMARY KEY, col TEXT CHARACTER SET utf8mb4);");
+    let output = translate_helpers::translate_default_parserdb(
+        "CREATE TABLE t (id INT PRIMARY KEY, col TEXT CHARACTER SET utf8mb4);",
+    );
     assert!(!output.contains("CHARACTER SET"), "CHARACTER SET should be dropped, got: {output}");
     assert_stmt_parses_as_sqlite(&output);
 }
 
 #[test]
 fn comment_option_silently_dropped() {
-    let output = translate("CREATE TABLE t (id INT PRIMARY KEY, col INT COMMENT 'desc');");
+    let output = translate_helpers::translate_default_parserdb(
+        "CREATE TABLE t (id INT PRIMARY KEY, col INT COMMENT 'desc');",
+    );
     assert!(!output.contains("COMMENT"), "COMMENT should be dropped, got: {output}");
     assert_stmt_parses_as_sqlite(&output);
 }

@@ -6,10 +6,13 @@
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 mod schema {
 
@@ -104,7 +107,7 @@ fn assert_agree(source: &str, steps: &[Step]) {
     postgres_harness::apply(postgres.connection(), source)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
     let mut sqlite = establish_connection();
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(source)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

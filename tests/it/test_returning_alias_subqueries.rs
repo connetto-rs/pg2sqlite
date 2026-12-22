@@ -1,8 +1,9 @@
 //! Target aliases in `RETURNING` subqueries preserve the changed row.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::deployment,
     run_translated::{run_translated_default, run_translated_with},
 };
@@ -66,7 +67,7 @@ fn returning_alias_subqueries_refuse_captured_table_names() {
             "(SELECT x.name FROM other AS \"BASE\")",
             "(SELECT (SELECT x.name) FROM base)",
         ] {
-            let error = Pg2Sqlite::default()
+            let error = BothCatalogs::default()
                 .sql(&format!(
                     "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT);
                      CREATE TABLE other (name TEXT);

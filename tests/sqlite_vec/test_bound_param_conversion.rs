@@ -1,7 +1,10 @@
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::raw_query::{self, Cell, Param};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    raw_query::{self, Cell, Param},
+};
 
 const UUID_STR: &str = "550e8400-e29b-41d4-a716-446655440000";
 
@@ -33,6 +36,17 @@ fn vec_setup(opt: &Pg2SqliteOptions, schema: &str, seed: &str) -> SqliteConnecti
 /// Translates `query_sql` (the last statement after `schema_sql`) into a
 /// SQLite string and returns it.
 fn translate_query(schema_sql: &str, query_sql: &str, opt: &Pg2SqliteOptions) -> String {
+    let full = format!("{schema_sql}\n{query_sql}");
+    let stmts = BothCatalogs::default()
+        .sql(&full)
+        .expect("parse")
+        .translate_to_sql(opt)
+        .expect("translate")
+        .into_vec();
+    stmts.into_iter().last().expect("at least one translated statement")
+}
+
+fn translate_query_parserdb(schema_sql: &str, query_sql: &str, opt: &Pg2SqliteOptions) -> String {
     let full = format!("{schema_sql}\n{query_sql}");
     let stmts = Pg2Sqlite::default()
         .sql(&full)
@@ -72,6 +86,20 @@ fn run_with(
 
 /// Applies translated SQL to a bare in-memory connection.
 fn apply_sql(sql: &str, opt: &Pg2SqliteOptions) -> SqliteConnection {
+    let stmts = BothCatalogs::default()
+        .sql(sql)
+        .expect("parse")
+        .translate_to_sql(opt)
+        .expect("translate")
+        .into_vec();
+    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    for s in &stmts {
+        connection.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("setup: {e}\n{s}"));
+    }
+    connection
+}
+
+fn apply_sql_parserdb(sql: &str, opt: &Pg2SqliteOptions) -> SqliteConnection {
     let stmts = Pg2Sqlite::default()
         .sql(sql)
         .expect("parse")
@@ -90,8 +118,8 @@ const NUMERIC_SEED: &str = "INSERT INTO amounts VALUES (1, 19.99), (2, 1.50), (3
 
 #[test]
 fn numeric_param_null_propagates() {
-    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
-    let q = translate_query(
+    let mut connection = apply_sql_parserdb(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let q = translate_query_parserdb(
         NUMERIC_SCHEMA,
         "SELECT (price > $1) AS gt FROM amounts WHERE id = 1;",
         &opts(),
@@ -103,8 +131,8 @@ fn numeric_param_null_propagates() {
 
 #[test]
 fn numeric_param_in_scale_preserving_call() {
-    let mut connection = apply_sql(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
-    let q = translate_query(
+    let mut connection = apply_sql_parserdb(&format!("{NUMERIC_SCHEMA}{NUMERIC_SEED}"), &opts());
+    let q = translate_query_parserdb(
         NUMERIC_SCHEMA,
         "SELECT id FROM amounts WHERE coalesce(price, $1) > $2 ORDER BY id;",
         &opts(),
@@ -121,8 +149,8 @@ const UUID_BLOB_SEED: &str =
 fn uuid_blob_param_comparison_finds_row() {
     // The same comparison with a bound parameter instead of a literal.
     let mut connection =
-        apply_sql(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
-    let q = translate_query(
+        apply_sql_parserdb(&format!("{UUID_BLOB_SCHEMA}{UUID_BLOB_SEED}"), &uuid_blob_opts());
+    let q = translate_query_parserdb(
         UUID_BLOB_SCHEMA,
         "SELECT label FROM uids WHERE id = $1;",
         &uuid_blob_opts(),
@@ -139,8 +167,8 @@ const UUID_TEXT_SEED: &str =
 fn uuid_text_param_passthrough_finds_row() {
     // Under Text representation, the caller already binds the canonical form.
     let mut connection =
-        apply_sql(&format!("{UUID_TEXT_SCHEMA}{UUID_TEXT_SEED}"), &uuid_text_opts());
-    let q = translate_query(
+        apply_sql_parserdb(&format!("{UUID_TEXT_SCHEMA}{UUID_TEXT_SEED}"), &uuid_text_opts());
+    let q = translate_query_parserdb(
         UUID_TEXT_SCHEMA,
         "SELECT label FROM uids_t WHERE id = $1;",
         &uuid_text_opts(),
@@ -158,7 +186,7 @@ fn vector_param_comparison_finds_row() {
 
     let mut connection = vec_setup(&opt, schema, seed);
 
-    let q = translate_query(schema, "SELECT id FROM vecs WHERE emb = $1;", &opt);
+    let q = translate_query_parserdb(schema, "SELECT id FROM vecs WHERE emb = $1;", &opt);
     // $1 carries the PostgreSQL vector text; the translator wraps it with
     // vec_f32.
     let rows = run_with(&mut connection, &q, crate::params!["[1.0,2.0,3.0]"]);

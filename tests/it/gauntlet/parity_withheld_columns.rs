@@ -9,12 +9,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use diesel::{prelude::*, result::Error as DieselError, sql_types::Bool, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{
-    Pg2Sqlite, Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error,
-};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers::{deployment::deployment, establish_connection, postgres as postgres_harness};
+use crate::helpers::{
+    catalogs::BothCatalogs, deployment::deployment, establish_connection,
+    postgres as postgres_harness,
+};
 
 mod schema {
     diesel::table! {
@@ -196,7 +197,7 @@ fn translated(tables: &str) -> (SqliteConnection, Arc<AtomicBool>, Vec<Translati
         .with_acting_role("alice")
         .with_rls_exemption_function("write_exempt")
         .with_delivery_function("write_exempt");
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&format!("CREATE ROLE alice;{tables}"))
         .expect("parse")
         .translate_with_report(&options)

@@ -15,9 +15,9 @@
 //! wrong thing.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 const FIXTURE: &str = "CREATE TABLE t (id INT PRIMARY KEY);";
 
 fn translate(dml: &str) -> Result<Vec<String>, String> {
@@ -65,7 +65,7 @@ fn literal_trunc_scales_outside_the_numeric_range_are_refused() {
         ("SELECT trunc(12345.6, 400) FROM t;", "400", true),
     ] {
         let error = if math_available {
-            Pg2Sqlite::default()
+            BothCatalogs::default()
                 .sql(&format!("{FIXTURE}\n{query}"))
                 .unwrap_or_else(|error| panic!("{query} {error}"))
                 .translate_to_sql(&Pg2SqliteOptions::default().with_math_functions_available())

@@ -2,13 +2,10 @@
 //! which never runs the branch the condition rules out.
 
 use diesel::prelude::*;
-use pg2sqlite::{
-    errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-};
+use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 use sql_traits::structs::Deployment;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::define_sql_function! {
     /// Whether the server is delivering rows past the generated guards.
@@ -157,7 +154,7 @@ fn parents(connection: &mut SqliteConnection) -> Vec<Option<i32>> {
 
 /// The statements translating `script` for `role` emits.
 fn translated(script: &str, role: &str) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(script)
         .expect("parse")
         .translate_to_sql(&options(role))
@@ -169,7 +166,7 @@ fn translated(script: &str, role: &str) -> Vec<String> {
 
 /// The refusal translating `script` for `role` meets.
 fn refusal(script: &str, role: &str) -> String {
-    match Pg2Sqlite::default().sql(script).expect("parse").translate_to_sql(&options(role)) {
+    match BothCatalogs::default().sql(script).expect("parse").translate_to_sql(&options(role)) {
         Err(Error::TranslationRefusal(refusal)) => refusal.detail().to_owned(),
         other => panic!("expected a refusal, got {other:?}"),
     }

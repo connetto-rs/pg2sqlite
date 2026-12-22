@@ -17,9 +17,9 @@ use diesel::{
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 /// Three tables with the same columns, one for each place a whole-row value
 /// sits, and the table their triggers write. The view reads the JSON as text,
@@ -243,7 +243,7 @@ fn postgres_rows() -> Vec<AuditRow> {
 // The script is translator output, a runtime string with no typed form.
 fn sqlite_rows() -> Vec<AuditRow> {
     use schema::audit_text;
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{SCHEMA}{SEEDS}{}", writes()))
         .expect("parse the script")
         .translate_to_sql(&options())

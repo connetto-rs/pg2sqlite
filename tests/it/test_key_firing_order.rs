@@ -5,7 +5,9 @@
 //! measured on PostgreSQL 18.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     /// What the logging triggers saw.
@@ -46,8 +48,11 @@ fn replica(pg: &str) -> SqliteConnection {
 /// A replica of `pg`, translated under `options`, applying none of the rows
 /// the server delivers.
 fn replica_with(pg: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
-    let script =
-        Pg2Sqlite::default().sql(pg).expect("parse").translate_to_sql(options).expect("translate");
+    let script = BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(options)
+        .expect("translate");
     let mut connection = SqliteConnection::establish(":memory:").expect("open an in-memory SQLite");
     delivery_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
         .expect("register the delivery function");
@@ -112,7 +117,7 @@ fn a_cascade_runs_between_the_triggers_named_around_the_keys() {
 
 #[test]
 fn a_cycle_of_cascades_beside_a_trigger_is_refused() {
-    let refusal = Pg2Sqlite::default()
+    let refusal = BothCatalogs::default()
         .sql(
             "CREATE TABLE log (seen INT);
              CREATE TABLE nodes (id INT PRIMARY KEY, a INT UNIQUE, b INT UNIQUE,

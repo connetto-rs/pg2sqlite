@@ -4,9 +4,9 @@
 //! 1.50) unless a test declares its own.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::run_translated::run_translated_default;
+use crate::helpers::{catalogs::BothCatalogs, run_translated::run_translated_default};
 
 /// Setup SQL used by most tests in this file.
 const SETUP: &str = "
@@ -25,7 +25,7 @@ INSERT INTO t VALUES
 ";
 
 fn refuse(pg: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())
@@ -117,7 +117,7 @@ CREATE TRIGGER mark_log BEFORE INSERT ON log FOR EACH ROW EXECUTE FUNCTION mark(
 /// Applies what `pg` translates to, writes a `log` row, and answers the error
 /// the trigger raised, or `None` when it let the write through.
 fn insert_into_log(pg: &str) -> Option<String> {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

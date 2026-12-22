@@ -87,12 +87,11 @@ fn unsupported_trigger_states_are_refused() {
             "statement trigger has no SQLite equivalent",
         );
     }
-    assert_refused(
+    let source =
         "CREATE TABLE subject (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c INTEGER);
          CREATE FUNCTION recorder() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
          CREATE TRIGGER before_update BEFORE UPDATE ON subject
          FOR EACH ROW EXECUTE FUNCTION recorder();
-         ALTER TABLE subject DISABLE TRIGGER before_update;",
-        "does not exist",
-    );
+         ALTER TABLE subject DISABLE TRIGGER before_update;";
+    assert_refused(source, "DISABLE TRIGGER");
 }

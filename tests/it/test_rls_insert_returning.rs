@@ -11,7 +11,10 @@
 use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
-use crate::helpers::deployment::{caller, deployment};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{caller, deployment},
+};
 
 const RLS_SCHEMA: &str = "\
 CREATE TABLE documents (
@@ -44,7 +47,7 @@ fn opts() -> Pg2SqliteOptions {
 }
 
 fn translate(schema: &str, opts: &Pg2SqliteOptions) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(opts)
@@ -56,17 +59,29 @@ fn translate(schema: &str, opts: &Pg2SqliteOptions) -> String {
         .join("\n")
 }
 
+fn translate_parserdb(schema: &str, opts: &Pg2SqliteOptions) -> String {
+    crate::helpers::translate_pg_parserdb(
+        &format!("{}{schema}", crate::helpers::catalogs::CLUSTER_ROLES),
+        opts,
+    )
+    .expect("translate")
+    .iter()
+    .map(|statement| format!("{statement};"))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 fn translate_query_tail(pg_query: &str, schema: &str, opts: &Pg2SqliteOptions) -> String {
     // Same shape as `translator::translate_query` in the playground:
     // translate `schema + query` together and keep only the tail.
-    let schema_stmts = Pg2Sqlite::default()
+    let schema_stmts = BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(opts)
         .expect("translate")
         .into_vec();
     let combined = format!("{schema};\n{pg_query}");
-    let combined_stmts = Pg2Sqlite::default()
+    let combined_stmts = BothCatalogs::default()
         .sql(&combined)
         .expect("parse")
         .translate(opts)
@@ -94,12 +109,15 @@ fn open_with_session_user() -> diesel::sqlite::SqliteConnection {
 #[test]
 fn insert_returning_star_yields_full_row_from_backing_table() {
     let opts = opts();
+    let schema = RLS_SCHEMA
+        .replace("id INTEGER PRIMARY KEY", "id SERIAL PRIMARY KEY")
+        .replace("VALUES (1, 42, 'First')", "VALUES (0, 42, 'First')");
     let mut conn = open_with_session_user();
-    conn.batch_execute(&translate(RLS_SCHEMA, &opts)).expect("apply schema");
+    conn.batch_execute(&translate(&schema, &opts)).expect("apply schema");
 
     let sql = translate_query_tail(
         "INSERT INTO documents (owner_id, title) VALUES (42, 'star') RETURNING *",
-        RLS_SCHEMA,
+        &schema,
         &opts,
     );
     let row = crate::helpers::raw_query::query_row(
@@ -154,7 +172,9 @@ fn monitor_mode_refuses_returning_the_assigned_key() {
 
 mod m1_tests {
     use diesel::{prelude::*, sqlite::SqliteConnection};
-    use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+    use pg2sqlite::prelude::Pg2SqliteOptions;
+
+    use crate::helpers::catalogs::BothCatalogs;
 
     fn strict_opts() -> Pg2SqliteOptions {
         Pg2SqliteOptions::default()
@@ -163,7 +183,7 @@ mod m1_tests {
     }
 
     fn apply(schema: &str) -> SqliteConnection {
-        let stmts = Pg2Sqlite::default()
+        let stmts = BothCatalogs::default()
             .sql(schema)
             .expect("parse")
             .translate(&strict_opts())
@@ -250,11 +270,10 @@ fn grant_opts() -> Pg2SqliteOptions {
 
 fn translate_grant_query(pg_query: &str) -> Result<String, pg2sqlite::errors::Error> {
     let opts = grant_opts();
-    let schema_len = Pg2Sqlite::default().sql(GRANT_SCHEMA)?.translate(&opts)?.into_vec().len();
-    let statements = Pg2Sqlite::default()
-        .sql(&format!("{GRANT_SCHEMA}\n{pg_query}"))?
-        .translate(&opts)?
-        .into_vec();
+    let schema = format!("{}{GRANT_SCHEMA}", crate::helpers::catalogs::CLUSTER_ROLES);
+    let schema_len = Pg2Sqlite::default().sql(&schema)?.translate(&opts)?.into_vec().len();
+    let statements =
+        Pg2Sqlite::default().sql(&format!("{schema}\n{pg_query}"))?.translate(&opts)?.into_vec();
     Ok(statements.into_iter().skip(schema_len).map(|s| s.to_string()).collect())
 }
 
@@ -263,7 +282,7 @@ fn translate_grant_query(pg_query: &str) -> Result<String, pg2sqlite::errors::Er
 #[test]
 fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
     let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-    conn.batch_execute(&translate(GRANT_SCHEMA, &grant_opts())).expect("apply schema");
+    conn.batch_execute(&translate_parserdb(GRANT_SCHEMA, &grant_opts())).expect("apply schema");
 
     let star = translate_grant_query("INSERT INTO items (id, owner) VALUES (1, 'a') RETURNING *")
         .expect("an insert of insertable columns translates");

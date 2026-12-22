@@ -3,11 +3,14 @@
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
 use super::harness::execute_ddl;
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 const SOURCE: &str = "
 CREATE TABLE pairs (
@@ -189,7 +192,7 @@ fn nulls_not_distinct_engines_agree() {
     postgres_harness::apply(postgres.connection.connection(), SOURCE)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the source: {error}"));
 
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(SOURCE)
         .unwrap()
         .translate(&helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default()))

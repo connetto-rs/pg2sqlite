@@ -14,7 +14,10 @@
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 
-use crate::helpers::deployment::{delimited, deployment};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{delimited, deployment},
+};
 
 diesel::define_sql_function! {
     /// Answers the delimited session setting the policy reads.
@@ -59,7 +62,7 @@ INSERT INTO keys (id, k) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'a,b'), (5, NU
 /// level security test, so the guarded view is exercised under the settings a
 /// replica is opened with rather than under bare defaults.
 fn open(pg: &str, options: &Pg2SqliteOptions, subjects: Option<&'static str>) -> SqliteConnection {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(options)
@@ -90,6 +93,15 @@ fn admitted(predicate: &str) -> Vec<i32> {
 }
 
 fn refusal(pg: &str) -> String {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect_err("translation should be refused")
+        .to_string()
+}
+
+fn refusal_parserdb(pg: &str) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -278,13 +290,14 @@ fn a_multi_character_delimiter_is_refused() {
 /// refused rather than read twice.
 #[test]
 fn a_volatile_operand_is_refused_on_either_side() {
-    let left = refusal("SELECT c() = ANY(string_to_array('a,b', ',')) FROM (SELECT 1) AS s;");
+    let left =
+        refusal_parserdb("SELECT c() = ANY(string_to_array('a,b', ',')) FROM (SELECT 1) AS s;");
     assert!(
         left.contains("reads c() once") && left.contains("more than one place"),
         "the refusal is the duplicated-operand one: {left}"
     );
-    let text = refusal(
-        "CREATE TABLE v (k TEXT);\n\
+    let text = refusal_parserdb(
+        "CREATE TABLE v(k TEXT);\n\
          SELECT k FROM v WHERE k = ANY(string_to_array(clock_timestamp()::text, ','));",
     );
     assert!(

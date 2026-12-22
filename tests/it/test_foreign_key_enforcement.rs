@@ -17,6 +17,8 @@ use pg2sqlite::{
     warnings::TranslationWarning,
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const PARENT_AND_CHILD: &str = "CREATE TABLE p (id int primary key);
      CREATE TABLE c (id int primary key, pid int REFERENCES p(id));
      INSERT INTO p VALUES (1);
@@ -49,7 +51,7 @@ fn apply_on_a_default_connection(pg: &str) -> Option<String> {
 
 /// The warnings `pg` emits.
 fn warnings(pg: &str) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("fixture parses")
         .translate_with_report(&Pg2SqliteOptions::default())

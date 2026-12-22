@@ -5,7 +5,7 @@ use helpers::translate_default_statements as translate;
 use crate::helpers;
 
 fn translate_joined(sql: &str) -> Result<String, String> {
-    translate(sql).map(|v| v.join("\n"))
+    helpers::translate_default_statements_parserdb(sql).map(|v| v.join("\n"))
 }
 
 #[test]

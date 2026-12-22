@@ -22,10 +22,9 @@
 //! triggers are emitted.
 
 use diesel::prelude::*;
-use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
-};
+use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationWarning};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 mod schema {
     diesel::table! {
@@ -72,7 +71,7 @@ fn setup_with_options(
     pg: &str,
     options: &Pg2SqliteOptions,
 ) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
-    let translated = Pg2Sqlite::default().sql(pg)?.translate(options)?.into_vec();
+    let translated = BothCatalogs::default().sql(pg)?.translate(options)?.into_vec();
     let mut conn = SqliteConnection::establish(":memory:")?;
     // Phase 1: tables and views (no triggers yet).
     // Phase 2 (inside): seed via diesel typed insert before triggers exist.
@@ -129,7 +128,7 @@ fn rls_enabled_with_no_policies_denies_every_row() -> Result<(), Box<dyn std::er
 #[test]
 fn deny_all_table_warns_once_at_translation_time() -> Result<(), Box<dyn std::error::Error>> {
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(
             "
         CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);

@@ -12,6 +12,8 @@
 use diesel::Connection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 /// What SQLite answers for `expression`, rendered the way SQLite renders it,
 /// with `None` for SQL NULL.
 ///
@@ -29,6 +31,17 @@ fn sqlite_answers(expression: &str) -> Option<String> {
 }
 
 fn translate(pg: &str) -> String {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("translate")
+        .into_vec()
+        .pop()
+        .expect("a statement")
+}
+
+fn translate_parserdb(pg: &str) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -43,9 +56,13 @@ fn translate(pg: &str) -> String {
 /// differences rather than defects.
 #[test]
 fn none_of_the_three_is_rewritten() {
-    assert!(translate("SELECT 1 / 0;").contains("1 / 0"));
-    assert!(translate("SELECT CAST('12abc' AS INTEGER);").contains("CAST('12abc' AS INTEGER)"));
-    assert!(translate("SELECT 9223372036854775807 + 1;").contains("9223372036854775807 + 1"));
+    assert!(translate_parserdb("SELECT 1 / 0;").contains("1 / 0"));
+    assert!(
+        translate_parserdb("SELECT CAST('12abc' AS INTEGER);").contains("CAST('12abc' AS INTEGER)")
+    );
+    assert!(
+        translate_parserdb("SELECT 9223372036854775807 + 1;").contains("9223372036854775807 + 1")
+    );
 }
 
 // --- now() ------------------------------------------------------------------

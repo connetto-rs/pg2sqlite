@@ -60,7 +60,7 @@ fn overlay_stable_source_executes_correctly() {
 /// answers 20 for `[10,20,30] #> '{1}'`.
 #[test]
 fn json_path_stable_doc_with_numeric_hop_executes_correctly() {
-    let rows = run_translated_with(
+    let rows = run_translated::run_translated_with_parserdb(
         "CREATE TABLE t (id INT PRIMARY KEY, doc TEXT NOT NULL); \
          INSERT INTO t VALUES (1, '[10,20,30]'); \
          SELECT doc #> '{1}' FROM t;",
@@ -73,7 +73,7 @@ fn json_path_stable_doc_with_numeric_hop_executes_correctly() {
 /// (1) when both keys exist.
 #[test]
 fn question_and_stable_doc_multiple_keys_executes_correctly() {
-    let rows = run_translated_with(
+    let rows = run_translated::run_translated_with_parserdb(
         "CREATE TABLE t (id INT PRIMARY KEY, doc TEXT NOT NULL); \
          INSERT INTO t VALUES (1, '{\"k1\":\"v1\",\"k2\":\"v2\"}'); \
          SELECT (doc ?& ARRAY['k1','k2']) FROM t;",
@@ -86,7 +86,7 @@ fn question_and_stable_doc_multiple_keys_executes_correctly() {
 /// (1) when any key exists.
 #[test]
 fn question_pipe_stable_doc_multiple_keys_executes_correctly() {
-    let rows = run_translated_with(
+    let rows = run_translated::run_translated_with_parserdb(
         "CREATE TABLE t (id INT PRIMARY KEY, doc TEXT NOT NULL); \
          INSERT INTO t VALUES (1, '{\"k1\":\"v1\"}'); \
          SELECT (doc ?| ARRAY['k1','missing']) FROM t;",

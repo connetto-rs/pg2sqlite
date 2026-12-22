@@ -9,7 +9,7 @@
 use diesel::prelude::*;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 mod schema {
     diesel::table! {
@@ -71,7 +71,7 @@ fn the_stored_row_read_through_the_function_label_guards_an_update() {
 /// name would read instead, so no unlabelled body reads the same.
 #[test]
 fn a_record_an_inner_declaration_hides_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(&trigger_on_t(
             "UPDATE",
             "hid",

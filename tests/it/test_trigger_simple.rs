@@ -5,10 +5,10 @@
 
 use diesel::prelude::*;
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 // Schema definitions for test tables
 diesel::table! {
@@ -72,7 +72,7 @@ FOR EACH ROW EXECUTE FUNCTION log_new_order();
     let options = Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_uuid_v7_function_name("uuidv7");
-    let translated_migrations = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
+    let translated_migrations = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     // Snapshot the translated SQL for consistency checking
     let translated_sql =

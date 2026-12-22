@@ -11,7 +11,7 @@
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::run_translated::run_translated_utc;
+use crate::helpers::{catalogs::BothCatalogs, run_translated::run_translated_utc};
 
 const DDL: &str = "CREATE TABLE t (
     ts0 TIMESTAMP(0), t2 TIME(2), ts3 TIMESTAMP(3),
@@ -44,7 +44,7 @@ fn date_epoch_literal_is_stored_as_calendar_date() {
 
 #[test]
 fn timetz_offset_seconds_are_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql("SELECT TIMETZ '12:00:00+01:02:03';")
         .unwrap()
         .translate(&Pg2SqliteOptions::default())
@@ -267,7 +267,7 @@ fn a_precision_of_six_or_more_rounds_nothing() {
 /// PostgreSQL accepts the value and prints it rounded to the second, read once.
 #[test]
 fn a_volatile_value_into_a_precision_column_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(
             "CREATE TABLE t (v TIMESTAMP(0));\n\
               INSERT INTO t (v) VALUES (clock_timestamp());",

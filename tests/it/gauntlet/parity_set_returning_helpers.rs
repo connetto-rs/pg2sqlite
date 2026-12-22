@@ -7,11 +7,11 @@
 //! same deviations.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{apply, fresh_database};
 use sql_traits::structs::Deployment;
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 /// The views pass `m.id`, which the bodies' own `models m` must not capture.
 const LINES: &str = "
 CREATE TABLE models (id INTEGER PRIMARY KEY, parent_id INTEGER, depth INTEGER NOT NULL, part TEXT);
@@ -123,8 +123,8 @@ const CALLED_PAIR: &str = "SELECT one.part AS first_part, two.part AS second_par
 
 #[test]
 fn a_parameter_read_in_a_with_query_answers_each_call_as_postgresql_does() {
-    let script = Pg2Sqlite::default()
-        .sql(&format!("CREATE ROLE postgres; CREATE ROLE app; {LINES}"))
+    let script = BothCatalogs::default()
+        .sql(&format!("CREATE ROLE app; {LINES}"))
         .expect("parse")
         .translate_to_sql(
             &Pg2SqliteOptions::default()

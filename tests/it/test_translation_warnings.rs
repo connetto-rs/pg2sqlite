@@ -10,12 +10,14 @@ use pg2sqlite::{
     warnings::{DeclaredObject, DowngradeLocation, TranslationWarning},
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn warnings_for(pg: &str) -> Vec<TranslationWarning> {
     warnings_under(pg, &Pg2SqliteOptions::default())
 }
 
 fn warnings_under(pg: &str, options: &Pg2SqliteOptions) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_with_report(options)
@@ -34,7 +36,7 @@ fn assert_lossy_drop(warning: &TranslationWarning, expected_construct: &str) {
 
 #[test]
 fn translate_with_report_preserves_translated_statements() {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql("CREATE TABLE t (id INTEGER PRIMARY KEY);")
         .expect("parse")
         .translate_with_report(&Pg2SqliteOptions::default())
@@ -105,6 +107,23 @@ fn locations_under(pg: &str, options: &Pg2SqliteOptions) -> Vec<DowngradeLocatio
         .collect()
 }
 
+fn locations_under_parserdb(pg: &str, options: &Pg2SqliteOptions) -> Vec<DowngradeLocation> {
+    Pg2Sqlite::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_with_report(options)
+        .expect("translate")
+        .warnings
+        .into_iter()
+        .filter_map(|warning| {
+            match warning {
+                TranslationWarning::LossyDowngrade { location, .. } => Some(location),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// The location of a column's downgrade.
 fn column(table: &str, column: &str) -> DowngradeLocation {
     DowngradeLocation::Column { table: table.to_owned(), column: column.to_owned() }
@@ -128,11 +147,17 @@ fn expression(object: Option<DeclaredObject>, text: &str) -> DowngradeLocation {
 /// text rather than as times in UTC.
 #[test]
 fn a_time_with_time_zone_column_reports_the_zone_it_loses() {
-    for declared in ["TIMETZ", "TIME WITH TIME ZONE"] {
+    for (declared, from) in [
+        ("TIMETZ", "TIME WITH TIME ZONE"),
+        ("TIME WITH TIME ZONE", "TIME WITH TIME ZONE"),
+        ("pg_catalog.timetz", "TIME WITH TIME ZONE"),
+        ("TIMETZ(3)", "TIME(3) WITH TIME ZONE"),
+    ] {
         let downgrades =
             downgrades_for(&format!("CREATE TABLE events (id INT PRIMARY KEY, at {declared});"));
         assert_eq!(downgrades.len(), 1, "{declared} should report one downgrade: {downgrades:?}");
         assert_eq!(downgrades[0].0, column("events", "at"));
+        assert_eq!(downgrades[0].1, from, "{declared}");
         assert_eq!(downgrades[0].2, "TEXT");
     }
 }
@@ -241,7 +266,7 @@ fn assert_expression_locations(
     } else {
         Pg2SqliteOptions::default()
     };
-    let locations = locations_under(script, &options);
+    let locations = locations_under_parserdb(script, &options);
     match expected {
         ExpectedExpressionLocations::Exact(expected) => assert_eq!(locations, expected, "{name}"),
         ExpectedExpressionLocations::Owner(expected) => {
@@ -265,7 +290,7 @@ fn expression_downgrades_identify_the_owning_object() {
             false,
             Expected::Exact(vec![expression(
                 Some(DeclaredObject::View { name: "recent".to_owned() }),
-                "CAST(notes.title AS TIMESTAMP WITH TIME ZONE)",
+                "CAST(title AS TIMESTAMP WITH TIME ZONE)",
             )]),
         ),
         (

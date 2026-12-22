@@ -19,10 +19,12 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, payload JSONB, arr JSONB, enc TEXT);";
 
 fn forward(postgres: &str) -> Result<String, pg2sqlite::errors::Error> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{DDL}{postgres};"))?
         .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(
             Pg2SqliteOptions::default(),

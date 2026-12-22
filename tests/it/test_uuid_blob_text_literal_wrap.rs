@@ -20,6 +20,8 @@
 use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const UUID_HEX_STR: &str = "550e8400-e29b-41d4-a716-446655440000";
 const UUID_BYTES: [u8; 16] = [
     0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
@@ -32,7 +34,7 @@ fn blob_opts() -> Pg2SqliteOptions {
 }
 
 fn translate(schema: &str, opts: &Pg2SqliteOptions) -> String {
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(opts)
@@ -86,7 +88,7 @@ fn uuid_text_to_blob_function_name_override_is_honoured() {
         "default unhex+replace must not appear when a UDF is configured, got:\n{translated}"
     );
     // `EXPLAIN` validates the `INSERT` without executing it.
-    let stmts = Pg2Sqlite::default().sql(&schema).unwrap().translate(&opts).unwrap().into_vec();
+    let stmts = BothCatalogs::default().sql(&schema).unwrap().translate(&opts).unwrap().into_vec();
     let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     for stmt in &stmts {
         let s = stmt.to_string();

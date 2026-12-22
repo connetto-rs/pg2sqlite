@@ -10,16 +10,16 @@
 //! is driven in the gauntlet at
 //! `tests/it/gauntlet/parity_table_not_null.rs`.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 fn opts() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
 }
 
 fn translate(sql: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(sql)?
         .translate_to_sql(&opts())
         .map(pg2sqlite::script::Script::into_vec)

@@ -2,13 +2,16 @@
 //! in `src/impls/translator_impls/create_index.rs`.
 
 use helpers::translate_default_statements as translate_result;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
 use translate_helpers::translate_default as translate;
 
 use crate::{
     helpers,
-    helpers::{run_translated as run_translated_helper, translate as translate_helpers},
+    helpers::{
+        catalogs::BothCatalogs, run_translated as run_translated_helper,
+        translate as translate_helpers,
+    },
 };
 
 /// Executes all statements emitted by translating `sql` against real in-memory
@@ -239,9 +242,10 @@ fn unnamed_unique_index_nulls_not_distinct_follows_its_postgresql_name() {
 /// emitted without one.
 #[test]
 fn unnamed_index_without_a_predictable_name_is_refused() {
-    let error =
-        translate_result(&format!("{KEYED_TABLE} CREATE INDEX ON t (((s || 'x')::nvarchar));"))
-            .expect_err("an index SQLite would reject must be refused");
+    let error = helpers::translate_default_statements_parserdb(&format!(
+        "{KEYED_TABLE} CREATE INDEX ON t (((s || 'x')::nvarchar));"
+    ))
+    .expect_err("an index SQLite would reject must be refused");
     assert!(error.contains("Name the index"), "expected the error to ask for a name: {error}");
 }
 
@@ -249,7 +253,7 @@ fn unnamed_index_without_a_predictable_name_is_refused() {
 /// the one PostgreSQL would have built.
 #[test]
 fn dropping_an_index_nulls_qualifier_warns() {
-    let warnings = Pg2Sqlite::default()
+    let warnings = BothCatalogs::default()
         .sql(
             "CREATE TABLE t (id INT PRIMARY KEY, n INT);
               CREATE INDEX i ON t (n DESC NULLS LAST);",
@@ -275,7 +279,7 @@ fn dropping_an_index_nulls_qualifier_warns() {
 /// the warning from firing on every index.
 #[test]
 fn an_ordinary_index_does_not_warn() {
-    let warnings = Pg2Sqlite::default()
+    let warnings = BothCatalogs::default()
         .sql(
             "CREATE TABLE t (id INT PRIMARY KEY, n INT);
               CREATE INDEX i ON t (n DESC);",

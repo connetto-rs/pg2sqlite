@@ -9,7 +9,7 @@
 use diesel::{prelude::*, sql_types::Text};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::applied_script;
+use crate::helpers::{applied_script, catalogs::BothCatalogs};
 
 const TABLES_AND_FUNCTION: &str = "
 CREATE TABLE t (id INT PRIMARY KEY, c INT);
@@ -32,8 +32,11 @@ struct Audit {
 /// schema `first` builds, and running both on SQLite.
 fn audited_after_split(first: &str, second: &str) -> Vec<String> {
     let options = Pg2SqliteOptions::default();
-    let first_script =
-        Pg2Sqlite::default().sql(first).expect("parse").translate_to_sql(&options).expect("first");
+    let first_script = BothCatalogs::default()
+        .sql(first)
+        .expect("parse")
+        .translate_to_sql(&options)
+        .expect("first");
     let schema = Pg2Sqlite::default().sql(first).expect("parse").build_schema().expect("schema");
     let second_script = Pg2Sqlite::default()
         .sql(second)

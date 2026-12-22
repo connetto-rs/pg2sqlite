@@ -2,9 +2,9 @@
 //! R107 statement-supplied override.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 // Schema definitions for test tables
 diesel::table! {
@@ -94,7 +94,7 @@ FOR EACH ROW EXECUTE FUNCTION update_brands_edited_at();"
         )
     };
 
-    let baseline = Pg2Sqlite::default()
+    let baseline = BothCatalogs::default()
         .sql(&spell("brands", "brands"))?
         .translate_to_sql(&Pg2SqliteOptions::default())?
         .into_vec();
@@ -104,7 +104,7 @@ FOR EACH ROW EXECUTE FUNCTION update_brands_edited_at();"
         ("public.brands", "brands"),
         ("public.brands", "public.brands"),
     ] {
-        let translated = Pg2Sqlite::default()
+        let translated = BothCatalogs::default()
             .sql(&spell(decl, on))?
             .translate_to_sql(&Pg2SqliteOptions::default())?
             .into_vec();
@@ -169,7 +169,7 @@ FOR EACH ROW EXECUTE FUNCTION update_brands_edited_at();
 ";
 
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let translated = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     let trigger_sql = translated
         .iter()

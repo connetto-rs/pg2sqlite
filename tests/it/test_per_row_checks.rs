@@ -2,7 +2,9 @@
 //! IN query LOOP` or `PERFORM f(...) FROM ...`, refused where the work depends
 //! on the order the rows come in.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// The check and the write a loop body calls.
 const HELPERS: &str = "
@@ -19,7 +21,7 @@ END $$;
 /// The refusal translating a trigger on `t` that runs `body` after
 /// declaring `declarations` gives.
 fn refusal(declarations: &str, body: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER);
              CREATE TABLE t_log (val INTEGER);

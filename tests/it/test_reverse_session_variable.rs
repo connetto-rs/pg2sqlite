@@ -19,7 +19,10 @@ use pg2sqlite::{
 use sql_traits::structs::ParserDB;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers::deployment::{caller, delimited, deployment, rows, scalar};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{caller, delimited, deployment, rows, scalar},
+};
 
 const DDL: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE project_members(project_id INTEGER REFERENCES projects(id), user_id TEXT, PRIMARY KEY(project_id, user_id));
@@ -144,7 +147,7 @@ fn the_membership_test_round_trips() {
     let postgres_source =
         format!("{DDL} SELECT project_id FROM project_members WHERE {SET_MEMBERSHIP};");
 
-    let forward = Pg2Sqlite::default()
+    let forward = BothCatalogs::default()
         .sql(&postgres_source)
         .expect("the document parses")
         .translate(&options)

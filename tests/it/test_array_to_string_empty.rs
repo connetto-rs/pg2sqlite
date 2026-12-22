@@ -14,9 +14,9 @@
 //! Every expected value below was read off PostgreSQL 17.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions};
 
-use crate::helpers::raw_query::FromCell;
+use crate::helpers::{catalogs::BothCatalogs, raw_query::FromCell};
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, tags TEXT[]);";
 
@@ -25,7 +25,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translate(pg: &str) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!("{TABLE}\n{pg}"))
         .expect("parse")
         .translate_to_sql(&options())

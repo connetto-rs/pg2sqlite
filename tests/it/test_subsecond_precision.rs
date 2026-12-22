@@ -13,13 +13,16 @@
 //!
 //! Every expected value below was read off PostgreSQL 17 before the change.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::raw_query::FromCell};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, raw_query::FromCell},
+};
 const TABLE: &str = "CREATE TABLE t (ts TIMESTAMP, n DOUBLE PRECISION);";
 
 fn translate(pg: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!("{TABLE}\n{pg}"))
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -35,10 +38,9 @@ fn evaluate<T: FromCell>(pg: &str) -> T {
 
 /// Reverse translates one SQLite statement back to PostgreSQL.
 fn reverse(sqlite: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(TABLE).expect("parse the schema");
-    let schema = translator.build_schema().expect("build the schema");
+    let translator = BothCatalogs::default().sql(TABLE).expect("parse the schema");
     translator
-        .reverse_sql(sqlite, &schema, &Pg2SqliteOptions::default())
+        .reverse_sql(sqlite, &Pg2SqliteOptions::default())
         .expect("reverse translate")
         .pop()
         .expect("a statement")

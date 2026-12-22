@@ -4,12 +4,15 @@
 //! between backend RLS policies and client-side views.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
 use crate::{
     helpers,
-    helpers::deployment::{caller, deployment},
+    helpers::{
+        catalogs::BothCatalogs,
+        deployment::{caller, deployment},
+    },
 };
 
 /// PostgreSQL schema with basic RLS setup for testing.
@@ -94,7 +97,7 @@ fn the_audit_table_is_created_strict() {
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
         .with_rls_audit_table_name("rls_audit".to_string());
 
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(RLS_SCHEMA)
         .expect("parse")
         .translate(&options)

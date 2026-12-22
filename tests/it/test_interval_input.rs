@@ -5,7 +5,6 @@
 //! infinite interval, which it has no representation for.
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use run_translated_helper::run_translated_with;
 
 use crate::helpers::run_translated as run_translated_helper;
 
@@ -706,7 +705,10 @@ fn check(script: &str, answer: &Answer) {
             if let Some(error) = refusal(script) {
                 panic!("{script}: refused with {error}, PostgreSQL answers {text}");
             }
-            let rows = run_translated_with(script, &Pg2SqliteOptions::default());
+            let rows = run_translated_helper::run_translated_with_parserdb(
+                script,
+                &Pg2SqliteOptions::default(),
+            );
             assert_eq!(rows, vec![Some((*text).to_string())], "{script}");
         }
         Refused(message) => {

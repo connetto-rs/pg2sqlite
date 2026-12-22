@@ -4,7 +4,7 @@
 use diesel::{QueryDsl, RunQueryDsl, SqliteConnection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::support::transaction::transaction;
+use crate::{helpers::catalogs::BothCatalogs, support::transaction::transaction};
 
 const SCHEMA: &str = "
 CREATE TABLE resources (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
@@ -40,7 +40,7 @@ diesel::define_sql_function! {
 /// The schema with `source` appended, translated and applied to a fresh
 /// connection, with the statements a `COMMIT` has to run first.
 fn replica(source: &str, options: &Pg2SqliteOptions) -> (SqliteConnection, Vec<String>) {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(&[SCHEMA, source].concat())
         .expect("parse")
         .translate_to_sql(options)

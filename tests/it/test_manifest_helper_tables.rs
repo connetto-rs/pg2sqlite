@@ -4,12 +4,12 @@
 //! changeset or exporting rows leaves them out by name.
 
 use pg2sqlite::{
-    prelude::{
-        HelperKind, HelperTable, Pg2Sqlite, Pg2SqliteOptions, Placement, TranslationManifest,
-    },
+    prelude::{HelperKind, HelperTable, Pg2SqliteOptions, Placement, TranslationManifest},
     traits::UuidRepresentation,
 };
 use sql_traits::structs::Deployment;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const STAMPED: &str = "
 CREATE TABLE effects (id INT PRIMARY KEY, label TEXT NOT NULL, stamp TEXT NOT NULL);
@@ -54,7 +54,7 @@ FOR EACH ROW EXECUTE FUNCTION check_candidates();
 ";
 
 fn manifest(source: &str, options: &Pg2SqliteOptions) -> TranslationManifest {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .expect("the source parses")
         .translation_manifest(options)
@@ -191,7 +191,7 @@ fn one_translation_answers_the_report_and_the_manifest() {
         (searched_attached.as_str(), &attached),
         (crate::test_own_tables_sqlippy::SOURCE, &own_tables_options()),
     ] {
-        let translator = Pg2Sqlite::default().sql(source).expect("the source parses");
+        let translator = BothCatalogs::default().sql(source).expect("the source parses");
         let (report, manifest) =
             translator.translate_with_manifest(options).expect("the source translates");
         assert_eq!(

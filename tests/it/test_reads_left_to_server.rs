@@ -8,10 +8,11 @@ use pg2sqlite::{
 };
 use sql_traits::structs::Deployment;
 
+use crate::helpers::catalogs::{BothCatalogs, on_server};
+
 /// Removing a user clears invitation acceptance, which the membership policy
 /// reads through a helper.
 const INVITATIONS: &str = "
-CREATE ROLE postgres SUPERUSER;
 CREATE ROLE app NOLOGIN;
 CREATE TABLE users (id INT PRIMARY KEY);
 CREATE TABLE invitations (id INT PRIMARY KEY, organization_id INT NOT NULL,
@@ -144,12 +145,7 @@ CREATE TRIGGER invitations_frozen AFTER UPDATE ON invitations
   FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION refuse_change();
 "
     );
-    let warnings = Pg2Sqlite::default()
-        .sql(&pg)
-        .expect("fixture parses")
-        .translate_with_report(&options())
-        .expect("fixture translates")
-        .warnings;
+    let warnings = stored_warnings(&pg, &options());
     assert_eq!(through(&warnings, "invitations_frozen"), Vec::<String>::new());
     let triggers: Vec<(String, String, String, String)> =
         readers_in(warnings).into_iter().filter(|(construct, ..)| construct == "TRIGGER").collect();
@@ -184,7 +180,7 @@ CREATE TABLE team_members (team_id INT NOT NULL, organization_id INT NOT NULL,
 ";
     let named = |options: &Pg2SqliteOptions| {
         readers_in(
-            Pg2Sqlite::default()
+            BothCatalogs::default()
                 .sql(pg)
                 .expect("fixture parses")
                 .translate_with_report(options)
@@ -232,12 +228,7 @@ GRANT SELECT ON invitations TO app;",
         .with_deployment(deployment)
         .with_acting_role("app")
         .with_rls_audit_table_name("rls_audit");
-    let warnings = Pg2Sqlite::default()
-        .sql(&pg)
-        .expect("fixture parses")
-        .translate_with_report(&marking)
-        .expect("fixture translates")
-        .warnings;
+    let warnings = stored_warnings(&pg, &marking);
     assert_eq!(
         readers_in(warnings),
         owned(&[
@@ -263,10 +254,19 @@ GRANT SELECT ON invitations TO app;",
     );
 }
 
+/// The warnings of translating `pg` over the server's catalog, which stores
+/// the `SELECT *` of the membership policy as the columns it reads.
+fn stored_warnings(pg: &str, options: &Pg2SqliteOptions) -> Vec<TranslationWarning> {
+    let batch = Pg2Sqlite::default().sql(pg).expect("fixture parses");
+    on_server(&batch, |server| server.translate_with_report(options))
+        .expect("fixture translates")
+        .warnings
+}
+
 /// The warnings of a batch declaring `helpers`, a trigger whose function
 /// runs `statements`, and the key clearing `invitations.accepted_by_id`.
 fn helper_read_warnings(helpers: &str, statements: &str) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!(
             "CREATE TABLE users (id INT PRIMARY KEY);
 CREATE TABLE invitations (id INT PRIMARY KEY,

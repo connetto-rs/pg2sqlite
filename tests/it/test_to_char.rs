@@ -5,9 +5,9 @@ use helpers::{
     assert_translated_statements_run as assert_all_stmts_parse_as_sqlite,
     translate_default_joined as translate,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP);";
 
@@ -22,7 +22,7 @@ fn to_char_formats_calendar_clock_and_iso_week_fields() {
         let output = translate(&sql).unwrap_or_else(|error| panic!("{template} {error}"));
         assert!(output.contains(expected), "{template} {output}");
         if let Some(expected_value) = execution {
-            let select_statement = Pg2Sqlite::default()
+            let select_statement = BothCatalogs::default()
                 .sql(&format!("SELECT to_char(TIMESTAMP '2024-12-30 00:00:00', '{template}');"))
                 .unwrap_or_else(|error| panic!("{template} {error}"))
                 .translate(&Pg2SqliteOptions::default())
@@ -76,9 +76,10 @@ fn to_char_dynamic_format_causes_error() {
 /// `may not be used as a window function`. The translator now refuses.
 #[test]
 fn to_char_with_an_over_clause_is_refused() {
-    let sql = "CREATE TABLE events (id INT PRIMARY KEY, ts TIMESTAMP, user_id INT); \
+    let sql = "CREATE TABLE events(id INT PRIMARY KEY, ts TIMESTAMP, user_id INT); \
                SELECT to_char(ts, 'YYYY-MM-DD') OVER (PARTITION BY user_id) FROM events;";
-    let err = translate(sql).expect_err("OVER on to_char() is not PostgreSQL");
+    let err = helpers::translate_default_joined_parserdb(sql)
+        .expect_err("OVER on to_char() is not PostgreSQL");
     assert!(
         err.contains("to_char") && err.contains("OVER"),
         "the refusal should name the function and OVER: {err}"
@@ -88,7 +89,7 @@ fn to_char_with_an_over_clause_is_refused() {
 #[test]
 fn to_char_wrong_arg_count_causes_error() {
     let sql = "SELECT to_char(NOW());";
-    let result = translate(sql);
+    let result = helpers::translate_default_joined_parserdb(sql);
     assert!(result.is_err(), "to_char with 1 argument should produce an error");
     let err = result.unwrap_err();
     assert!(

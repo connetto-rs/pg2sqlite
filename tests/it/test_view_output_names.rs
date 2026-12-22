@@ -5,7 +5,9 @@
 //! alone. Each scenario was measured on PostgreSQL 18.
 
 use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 #[derive(diesel::QueryableByName)]
 struct Count {
@@ -20,7 +22,7 @@ const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, c INT, 
 /// batch, asserting `query` counts `expected` rows.
 fn assert_counts(view: &str, changes: &str, query: &str, expected: i64) {
     let source = format!("{TABLE}\n{view}\n{changes}");
-    let emitted = Pg2Sqlite::default()
+    let emitted = BothCatalogs::default()
         .sql(&source)
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())

@@ -6,13 +6,13 @@
 //! unquoted semicolon, not at a newline.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::support;
+use crate::{helpers::catalogs::BothCatalogs, support};
 
 /// Run `body` as a BEFORE INSERT trigger and return what it logged.
 fn logged(body: &str) -> Result<Option<String>, String> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&support::plpgsql::plpgsql_trigger_sql(body))
         .map_err(|error| error.to_string())?
         .translate_to_sql(&Pg2SqliteOptions::default())

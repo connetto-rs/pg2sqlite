@@ -18,7 +18,7 @@
 use diesel::prelude::*;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 mod schema {
     diesel::table! {
@@ -42,6 +42,15 @@ fn composite(match_clause: &str) -> String {
 }
 
 fn translate(pg: &str) -> Vec<String> {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("translate")
+        .into_vec()
+}
+
+fn translate_parserdb(pg: &str) -> Vec<String> {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -63,7 +72,7 @@ fn translate_err(pg: &str) -> String {
 fn apply_err(pg: &str) -> diesel::result::Error {
     let mut connection = SqliteConnection::establish(":memory:").expect("connect");
     diesel::sql_query("PRAGMA foreign_keys = ON").execute(&mut connection).expect("pragma");
-    for statement in translate(pg) {
+    for statement in translate_parserdb(pg) {
         if let Err(error) = diesel::sql_query(&statement).execute(&mut connection) {
             return error;
         }
@@ -93,11 +102,13 @@ fn match_full_accepts_null_or_matching_keys_and_refuses_other_keys() {
     ] {
         let outcome = std::panic::catch_unwind(|| {
             let input =
-                format!("{} INSERT INTO child (x, y) VALUES ({values});", composite("MATCH FULL"));
+                format!("{} INSERT INTO child(x, y) VALUES ({values});", composite("MATCH FULL"));
             match expected {
                 Ok(expected) => {
-                    let mut connection =
-                        helpers::apply_translated_ddl(&input, &Pg2SqliteOptions::default());
+                    let mut connection = helpers::apply_translated_ddl_parserdb(
+                        &input,
+                        &Pg2SqliteOptions::default(),
+                    );
                     assert_eq!(&stored(&mut connection), expected, "{name}");
                 }
                 Err(expected) => {

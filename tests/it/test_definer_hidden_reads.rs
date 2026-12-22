@@ -9,10 +9,10 @@
 //! add refusals, which on fewer rows the replica misses and the server makes.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, TranslationWarning};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, TranslationWarning};
 use sql_traits::structs::Deployment;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// The members of each organization, as the acting role reads them.
@@ -97,7 +97,7 @@ fn options() -> Pg2SqliteOptions {
 /// plain member of organization 1, whose admin the server holds alone. Each
 /// write runs with the statements a `COMMIT` runs first.
 fn replica(pg: &str) -> (SqliteConnection, Vec<String>) {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&options())
@@ -130,7 +130,7 @@ fn leave(connection: &mut SqliteConnection, before_commit: &[String]) -> QueryRe
 }
 
 fn left_to_server(pg: &str) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_with_report(&options())
@@ -329,7 +329,7 @@ fn team_options() -> Pg2SqliteOptions {
 /// The triggers `pg` leaves to the server under `options`, each with its
 /// reason.
 fn triggers_left(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, String)> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_with_report(options)
@@ -356,7 +356,7 @@ fn a_definer_read_the_firing_rows_key_confines_to_the_team_stays_and_refuses_on_
     let locking = pg.replace("run.status = 'open')", "run.status = 'open' FOR UPDATE)");
     assert_eq!(triggers_left(&locking, &team_options()), [], "{locking}");
 
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(&pg)
         .expect("parse")
         .translate_to_sql(&team_options())
@@ -464,7 +464,7 @@ fn nodes(declare: &str, body: &str) -> String {
 /// `pg` applied to a fresh connection holding the nodes owner 1 holds, node
 /// 1 at the root, node 2 under it, node 3 under node 2, and node 4 alone.
 fn node_replica(pg: &str) -> SqliteConnection {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&options())

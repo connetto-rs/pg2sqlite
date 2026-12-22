@@ -10,10 +10,11 @@
 //! since SQLite permits only one.
 
 use diesel::{QueryableByName, prelude::*, sql_types::Text};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::helpers::{
     self,
+    catalogs::BothCatalogs,
     deployment::{utc_request, utc_script},
 };
 
@@ -146,7 +147,7 @@ fn unsupported_single_operation_is_rejected() {
 /// the message names the table.
 #[test]
 fn if_exists_over_an_undeclared_table_is_refused() -> Result<(), Box<dyn std::error::Error>> {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(&format!("{BASE} ALTER TABLE IF EXISTS absent_table ADD COLUMN s TEXT;"))?
         .translate(&Pg2SqliteOptions::default())
         .expect_err("a guard over a table the schema does not declare has no faithful translation")

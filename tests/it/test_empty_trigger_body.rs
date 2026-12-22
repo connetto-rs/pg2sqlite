@@ -4,10 +4,10 @@
 //! emptied body is `near "END": syntax error` rather than a trigger that does
 //! nothing.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 /// A function whose only statement is `RETURN NEW` carries nothing SQLite can
 /// run, since a SQLite trigger has no return value.
@@ -28,7 +28,7 @@ fn a_trigger_whose_body_reduces_to_nothing_still_executes() {
 /// replacement of it drops the right object.
 #[test]
 fn the_trigger_object_still_exists() {
-    let rows = run_translated_with(
+    let rows = run_translated_helper::run_translated_with_parserdb(
         &format!(
             "{EMPTY_BODY_SCRIPT} SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name;"
         ),
@@ -41,7 +41,7 @@ fn the_trigger_object_still_exists() {
 /// intentional no-op from statements the plpgsql translator dropped.
 #[test]
 fn an_emptied_trigger_body_warns() {
-    let warnings = Pg2Sqlite::default()
+    let warnings = BothCatalogs::default()
         .sql(EMPTY_BODY_SCRIPT)
         .expect("parse")
         .translate_with_report(&Pg2SqliteOptions::default())

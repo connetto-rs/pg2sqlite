@@ -11,8 +11,10 @@ use diesel::{
     Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection, result::Error as DieselError,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use pg2sqlite::prelude::{Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     docs (id) {
@@ -31,7 +33,7 @@ diesel::table! {
 
 /// The replica of `schema` on SQLite with its default flags.
 fn replica(schema: &str) -> SqliteConnection {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(schema)
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())

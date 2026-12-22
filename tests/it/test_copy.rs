@@ -7,7 +7,7 @@
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::define_sql_function! {
     /// Reports whether generated write guards are exempt, true for a restore.
@@ -42,6 +42,14 @@ mod schema {
 const BASE: &str = "CREATE TABLE t (a INTEGER, b TEXT);";
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Result<Vec<String>, Error> {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("the fixture must parse")
+        .translate_to_sql(options)
+        .map(pg2sqlite::script::Script::into_vec)
+}
+
+fn translate_parserdb(pg: &str, options: &Pg2SqliteOptions) -> Result<Vec<String>, Error> {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("the fixture must parse")
@@ -62,9 +70,14 @@ fn refused(pg: &str) {
     assert!(matches!(translated, Err(Error::TranslationRefusal(_))), "{translated:?}");
 }
 
+fn refused_parserdb(pg: &str) {
+    let translated = translate_parserdb(pg, &Pg2SqliteOptions::default());
+    assert!(matches!(translated, Err(Error::TranslationRefusal(_))), "{translated:?}");
+}
+
 #[test]
 fn text_escapes_decode_and_the_null_string_matches_before_them() {
-    let mut connection = helpers::apply_default(&format!(
+    let mut connection = helpers::apply_default_parserdb(&format!(
         "{BASE} COPY t (a, b) FROM stdin;\n\
          1\ttab\\there\n\
          2\t\\101\\x42\\\\\\N\n\
@@ -86,7 +99,7 @@ fn text_escapes_decode_and_the_null_string_matches_before_them() {
 
 #[test]
 fn a_custom_delimiter_and_null_string_apply() {
-    let mut connection = helpers::apply_default(&format!(
+    let mut connection = helpers::apply_default_parserdb(&format!(
         "{BASE} COPY t (a, b) FROM stdin WITH (DELIMITER '|', NULL 'nil');\n1|nil\n2|x\n\\.\n"
     ))
     .expect("apply");
@@ -95,7 +108,7 @@ fn a_custom_delimiter_and_null_string_apply() {
 
 #[test]
 fn csv_quotes_carry_delimiters_newlines_and_doubled_quotes() {
-    let mut connection = helpers::apply_default(&format!(
+    let mut connection = helpers::apply_default_parserdb(&format!(
         "{BASE} COPY t (a, b) FROM stdin WITH (FORMAT csv, HEADER);\n\
          a,b\n\
          1,\"one, two\"\n\
@@ -120,7 +133,7 @@ fn csv_quotes_carry_delimiters_newlines_and_doubled_quotes() {
 
 #[test]
 fn force_null_and_force_not_null_flip_the_null_match() {
-    let mut connection = helpers::apply_default(&format!(
+    let mut connection = helpers::apply_default_parserdb(&format!(
         "{BASE} COPY t (a, b) FROM stdin WITH (FORMAT csv, FORCE_NOT_NULL (b));\n1,\n\\.\n\
          COPY t (a, b) FROM stdin WITH (FORMAT csv, FORCE_NULL (b));\n2,\"\"\n\\.\n"
     ))
@@ -130,7 +143,7 @@ fn force_null_and_force_not_null_flip_the_null_match() {
 
 #[test]
 fn a_copy_without_columns_fills_every_column_but_the_generated_ones() {
-    let mut connection = helpers::apply_default(
+    let mut connection = helpers::apply_default_parserdb(
         "CREATE TABLE g (id INT PRIMARY KEY, flag BOOLEAN NOT NULL, \
          twice INT GENERATED ALWAYS AS (id * 2) STORED);\n\
          COPY g FROM stdin;\n3\tt\n4\tf\n\\.\n",
@@ -156,7 +169,7 @@ fn a_secured_table_receives_its_rows_in_the_backing_table() {
     let options = Pg2SqliteOptions::default()
         .with_rls_audit_table_name("_rls_audit")
         .with_rls_exemption_function("write_is_exempt");
-    for statement in translate(pg, &options).expect("translate") {
+    for statement in translate_parserdb(pg, &options).expect("translate") {
         connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
     let stored: Vec<(i32, String)> = schema::notes_rls::table
@@ -168,8 +181,8 @@ fn a_secured_table_receives_its_rows_in_the_backing_table() {
 
 #[test]
 fn a_row_with_the_wrong_field_count_is_refused() {
-    refused(&format!("{BASE} COPY t (a, b) FROM stdin;\n1\tx\textra\n\\.\n"));
-    refused(&format!("{BASE} COPY t (a, b) FROM stdin;\n1\n\\.\n"));
+    refused_parserdb(&format!("{BASE} COPY t (a, b) FROM stdin;\n1\tx\textra\n\\.\n"));
+    refused_parserdb(&format!("{BASE} COPY t (a, b) FROM stdin;\n1\n\\.\n"));
 }
 
 #[test]
@@ -191,10 +204,10 @@ fn options_postgresql_refuses_or_the_translator_cannot_decode_are_refused() {
         "(DELIMITER '\\')",
         "(DELIMITER '|', NULL 'a|b')",
     ] {
-        refused(&format!("{BASE} COPY t (a, b) FROM stdin WITH {options};\n\\.\n"));
+        refused_parserdb(&format!("{BASE} COPY t (a, b) FROM stdin WITH {options};\n\\.\n"));
     }
     for legacy in ["BINARY", "CSV FORCE QUOTE a"] {
-        refused(&format!("{BASE} COPY t (a, b) FROM stdin {legacy};\n\\.\n"));
+        refused_parserdb(&format!("{BASE} COPY t (a, b) FROM stdin {legacy};\n\\.\n"));
     }
 }
 
@@ -202,7 +215,7 @@ fn options_postgresql_refuses_or_the_translator_cannot_decode_are_refused() {
 /// statement.
 #[test]
 fn copy_from_a_file_is_rejected() {
-    refused(&format!("{BASE} COPY t (a, b) FROM '/tmp/rows.csv';"));
+    refused_parserdb(&format!("{BASE} COPY t (a, b) FROM '/tmp/rows.csv';"));
 }
 
 /// `COPY ... TO` exports rows. Dropping it silently produces no export at all.

@@ -15,7 +15,7 @@ use diesel::{
 use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 /// Two enums whose text order differs from their declaration order, a
 /// composite key reaching an enum column, a CHECK and a generated column
@@ -398,7 +398,7 @@ fn added_values_take_their_declared_place() {
 /// `CASCADE` drops.
 #[test]
 fn dropping_a_type_a_column_uses_is_refused() {
-    let cascade = Pg2Sqlite::default()
+    let cascade = BothCatalogs::default()
         .sql(
             "CREATE TYPE level AS ENUM ('low', 'high');
              CREATE TABLE readings (id INTEGER PRIMARY KEY, level level NOT NULL);

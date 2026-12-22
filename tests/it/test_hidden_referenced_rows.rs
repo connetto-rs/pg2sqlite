@@ -7,13 +7,11 @@
 //! rows it holds.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
-};
+use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationWarning};
 
 use crate::{
     helpers,
+    helpers::catalogs::BothCatalogs,
     support::{refusal::refusal, transaction::transaction},
 };
 
@@ -87,8 +85,11 @@ fn deliver(connection: &mut SqliteConnection, sql: &str) {
 /// `pg` translated with `options` and applied to a fresh connection holding
 /// the visible user 1, with the statements a `COMMIT` has to run first.
 fn replica_with(pg: &str, options: &Pg2SqliteOptions) -> (SqliteConnection, Vec<String>) {
-    let script =
-        Pg2Sqlite::default().sql(pg).expect("parse").translate_to_sql(options).expect("translate");
+    let script = BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(options)
+        .expect("translate");
     let before_commit = script.before_commit.clone();
     let mut connection = SqliteConnection::establish(":memory:").expect("open an in-memory SQLite");
     key_write_exempt_utils::register_nondeterministic_impl(&mut connection, || false)
@@ -182,7 +183,7 @@ fn a_key_sharing_an_update_of_trigger_refuses_an_unguardable_insert() {
          GRANT SELECT, INSERT, UPDATE, DELETE ON sessions TO app;
          SELECT 1;",
     );
-    let error = Pg2Sqlite::default().sql(&source).unwrap().translate(&options()).unwrap_err();
+    let error = BothCatalogs::default().sql(&source).unwrap().translate(&options()).unwrap_err();
     assert!(error.to_string().contains("INSERT with non-SELECT source"), "{error}");
 }
 
@@ -191,7 +192,7 @@ fn a_restrict_key_is_refused_without_the_server_major() {
     for key in
         ["REFERENCES users (id) ON DELETE RESTRICT", "REFERENCES users (id) ON UPDATE RESTRICT"]
     {
-        let refusal = Pg2Sqlite::default()
+        let refusal = BothCatalogs::default()
             .sql(&script(key))
             .expect("parse")
             .translate_to_sql(&options())
@@ -220,7 +221,7 @@ fn a_deferred_key_checks_the_referencing_rows_at_commit() {
 
 #[test]
 fn the_report_names_the_key_and_the_hiding_policy() {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&script("REFERENCES users (id)"))
         .expect("parse")
         .translate_with_report(&options())

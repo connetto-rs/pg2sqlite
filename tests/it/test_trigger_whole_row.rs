@@ -3,9 +3,11 @@
 //! `tests/it/gauntlet/parity_whole_row.rs` compares the values with
 //! PostgreSQL. These pin what SQLite stores and what is refused.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::{jsonb_functions, run_translated::run_translated_with};
+use crate::helpers::{
+    catalogs::BothCatalogs, jsonb_functions, run_translated::run_translated_with,
+};
 
 fn options() -> Pg2SqliteOptions {
     jsonb_functions::with_functions(
@@ -29,7 +31,7 @@ fn script(event: &str, condition: &str, body: &str, tail: &str) -> String {
 }
 
 fn refusal(event: &str, condition: &str, body: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&script(event, condition, body, ""))
         .expect("parse")
         .translate(&options())

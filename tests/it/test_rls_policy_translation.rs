@@ -59,6 +59,45 @@ fn an_ilike_policy_translates_and_filters() {
 }
 
 #[test]
+fn stored_pattern_operators_filter_like_their_keyword_forms() {
+    for (operator, expected) in
+        [("~~", vec![3]), ("!~~", vec![1, 2]), ("~~*", vec![1, 3]), ("!~~*", vec![2])]
+    {
+        let statements = helpers::translate_pg(
+            &format!(
+                "CREATE TABLE docs (id INT PRIMARY KEY, s TEXT);
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p ON docs FOR SELECT USING (s {operator} 'a%');"
+            ),
+            &options(),
+        )
+        .expect("translate");
+        let mut connection = helpers::apply_bare_statements(&statements);
+        seed(
+            &mut connection,
+            "INSERT INTO docs_rls (id, s) VALUES (1, 'Apple'), (2, 'banana'), (3, 'avocado');",
+        );
+        assert_eq!(visible_ids(&mut connection, "docs"), expected, "{operator}");
+    }
+}
+
+#[test]
+fn an_instant_compared_with_a_bare_literal_reads_it_as_its_typed_literal() {
+    let policy = |literal: &str| {
+        helpers::translate_pg(
+            &format!(
+                "CREATE TABLE docs (id INT PRIMARY KEY);
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p ON docs FOR SELECT USING (now() > {literal});"
+            ),
+            &options(),
+        )
+        .expect("translate")
+    };
+    assert_eq!(policy("'2000-01-01 00:00:00+00'"), policy("TIMESTAMPTZ '2000-01-01 00:00:00+00'"));
+}
+
+#[test]
 fn a_with_check_policy_translates_into_the_write_guard() {
     let mut conn = helpers::apply_bare_statements(
         &helpers::translate_pg(

@@ -9,16 +9,17 @@
 //! the column now holds 10 and 20, and 0.30 reads as 30. R46g publishes the
 //! scale through the manifest so a consumer can adapt.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     run_translated as run_translated_helper,
     translate::{assert_refused, translate_default},
 };
 
 fn refuse(pg: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())
@@ -190,7 +191,7 @@ fn arguments_of_a_scale_preserving_call_are_brought_to_one_scale() {
 /// used to slip past it and emit `price / 200`, which truncates to zero.
 #[test]
 fn dividing_a_numeric_by_a_literal_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(
             "CREATE TABLE t (id INT PRIMARY KEY, price NUMERIC(10,2));
               SELECT price / 2 FROM t;",
@@ -207,7 +208,7 @@ fn dividing_a_numeric_by_a_literal_is_refused() {
 /// author probably meant a different scale.
 #[test]
 fn a_literal_finer_than_the_column_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(
             "CREATE TABLE t (id INT PRIMARY KEY, price NUMERIC(10,2));
               INSERT INTO t VALUES (1, 19.999);",
@@ -254,7 +255,7 @@ fn multiplication_lands_at_the_sum_of_the_scales() {
 /// units cannot reproduce without evaluating arithmetic at translate time.
 #[test]
 fn a_computed_default_on_a_scaled_column_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql("CREATE TABLE t (id INT PRIMARY KEY, price NUMERIC(10,2) DEFAULT (1.0 + 0.5));")
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())

@@ -18,16 +18,20 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 
 use diesel::{QueryResult, connection::SimpleConnection, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use zerocopy::IntoBytes;
 
-use crate::{helpers, helpers::raw_query};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, raw_query},
+};
 
 /// Translates `sql` with default options, applies every emitted statement to
 /// a fresh in-memory database, and returns it.
 fn translated_database(sql: &str) -> QueryResult<SqliteConnection> {
     let options = Pg2SqliteOptions::default();
-    let translated = Pg2Sqlite::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
+    let translated =
+        BothCatalogs::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
     let mut connection = helpers::vec_connection();
     for stmt in &translated {
         connection.batch_execute(&stmt.to_string())?;

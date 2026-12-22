@@ -10,9 +10,9 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use diesel::{
     connection::SimpleConnection, pg::PgConnection, prelude::*, sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 diesel::table! {
     procedures (id) {
@@ -89,7 +89,7 @@ fn replica(
     seed: &str,
     recursive_triggers: &str,
 ) -> (SqliteConnection, Arc<AtomicI32>) {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(

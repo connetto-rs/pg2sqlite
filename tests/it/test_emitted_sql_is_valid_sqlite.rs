@@ -26,10 +26,11 @@ use diesel::{
 };
 use diesel_dynamic_schema::dynamic_value::{DynamicRow, NamedField};
 use emitted_corpus::{CORPUS_GROUPS, FIXTURE, row_statements, sweep_options};
-use pg2sqlite::prelude::Pg2Sqlite;
 use statistical_aggregates::register_statistical_aggregates;
 
-use crate::helpers::{emitted_corpus, run_translated::TextCell, statistical_aggregates};
+use crate::helpers::{
+    catalogs::BothCatalogs, emitted_corpus, run_translated::TextCell, statistical_aggregates,
+};
 
 /// A SQLite complaint that means the translator emitted something wrong, as
 /// opposed to the corpus referencing a name it never declared.
@@ -89,8 +90,8 @@ fn sqlite_accepts(setup: &[String], stmts: &[String]) -> Result<(), String> {
 
 /// Translate each case against the fixture and report the ones SQLite rejects.
 fn sweep(label: &str, cases: &[&str]) -> Vec<String> {
-    let opts = sweep_options();
-    let setup: Vec<String> = Pg2Sqlite::default()
+    let opts = sweep_options().with_schema_owner_role("postgres");
+    let setup: Vec<String> = BothCatalogs::default()
         .sql(FIXTURE)
         .expect("fixture parses")
         .translate_to_sql(&opts)
@@ -101,7 +102,15 @@ fn sweep(label: &str, cases: &[&str]) -> Vec<String> {
     for case in cases {
         let full = format!("{FIXTURE}\n{case}");
         let outcome = std::panic::catch_unwind(|| {
-            Pg2Sqlite::default()
+            // PostgreSQL raises 42883 for the undeclared extension function.
+            if *case == "SELECT uuidv7(), gen_random_uuid(), uuidv4(), uuid_generate_v4();" {
+                return crate::helpers::translate_script_parserdb(
+                    &format!("{}{full}", crate::helpers::catalogs::CLUSTER_ROLES),
+                    &opts,
+                )
+                .map(pg2sqlite::script::Script::into_vec);
+            }
+            BothCatalogs::default()
                 .sql(&full)
                 .and_then(|p| p.translate_to_sql(&opts).map(pg2sqlite::script::Script::into_vec))
         });

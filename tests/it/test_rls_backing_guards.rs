@@ -26,11 +26,11 @@ use std::cell::Cell;
 
 use diesel::{connection::SimpleConnection, prelude::*};
 use helpers::apply_translated_ddl as apply;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::{
     helpers,
-    helpers::{deployment::deployment, raw_query},
+    helpers::{catalogs::BothCatalogs, deployment::deployment, raw_query},
 };
 
 diesel::define_sql_function! {
@@ -222,7 +222,7 @@ fn insert_shared_item(
 }
 
 fn rendered_translation(pg: &str, opts: &Pg2SqliteOptions) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate(opts)
@@ -242,7 +242,7 @@ fn apply_rendered(conn: &mut SqliteConnection, statements: &[String]) {
 /// Translates `pg_dml` in the context of `schema` and returns the tail
 /// statements (those beyond the schema-only translation) as rendered strings.
 fn translate_dml_tail(pg_dml: &str, schema: &str, opts: &Pg2SqliteOptions) -> Vec<String> {
-    let schema_len = Pg2Sqlite::default()
+    let schema_len = BothCatalogs::default()
         .sql(schema)
         .expect("parse schema")
         .translate(opts)
@@ -250,7 +250,7 @@ fn translate_dml_tail(pg_dml: &str, schema: &str, opts: &Pg2SqliteOptions) -> Ve
         .into_vec()
         .len();
     let combined = format!("{schema}\n{pg_dml}");
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&combined)
         .expect("parse combined")
         .translate(opts)

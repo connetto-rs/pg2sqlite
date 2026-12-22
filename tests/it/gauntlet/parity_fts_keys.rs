@@ -6,10 +6,10 @@
 //! that moves a row to another key.
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Script, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Script, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 const SCHEMA: &str = "
 CREATE TABLE notes (
@@ -190,7 +190,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn script(source: &str) -> Script<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .expect("parse the source")
         .translate_to_sql(&options())

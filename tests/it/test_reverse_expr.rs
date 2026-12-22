@@ -10,11 +10,12 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, ReverseTranslator};
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{AccessExpr, Expr, Ident, ObjectName, ObjectNamePart, Subscript};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn reverse(pg_ddl: &str, sqlite_sql: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let options = Pg2SqliteOptions::default();
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, &options).unwrap();
+    let stmts = translator.reverse_sql(sqlite_sql, &options).unwrap();
     assert!(!stmts.is_empty(), "Expected at least one statement");
     stmts[0].to_string()
 }

@@ -5,7 +5,9 @@
 //! executed as text because that text is the artifact under test.
 
 use diesel::{prelude::*, sql_types::Integer};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const FIXTURE: &str = "CREATE TABLE t (id int PRIMARY KEY, set int, values int);
      INSERT INTO t (id, set, values) VALUES (1, 2, 3);
@@ -13,7 +15,7 @@ const FIXTURE: &str = "CREATE TABLE t (id int PRIMARY KEY, set int, values int);
 
 /// The rows the last emitted statement returns after every earlier one ran.
 fn rows<T: QueryableByName<diesel::sqlite::Sqlite> + 'static>(pg: &str) -> Vec<T> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())

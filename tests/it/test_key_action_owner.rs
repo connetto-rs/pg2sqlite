@@ -9,9 +9,9 @@
 use diesel::{
     connection::SimpleConnection, prelude::*, sql_types::BigInt, sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use pg2sqlite::prelude::{Pg2SqliteOptions, postgres_error};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::define_sql_function! {
     /// Whether the connection writes past the generated guards.
@@ -62,7 +62,7 @@ fn apply(connection: &mut SqliteConnection, statements: Vec<String>) {
 /// `pg` translated and applied to a fresh connection, holding `delivered` as
 /// the server delivers it.
 fn replica(pg: &str, delivered: &str) -> SqliteConnection {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(&options())

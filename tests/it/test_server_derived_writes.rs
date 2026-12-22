@@ -19,7 +19,10 @@ use pg2sqlite::{
     warnings::TranslationWarning,
 };
 
-use crate::{helpers::establish_connection, support::transaction::transaction};
+use crate::{
+    helpers::{catalogs::BothCatalogs, establish_connection},
+    support::transaction::transaction,
+};
 
 diesel::table! {
     /// The teams a member sits in, removed with the membership.
@@ -142,7 +145,7 @@ impl Replica {
 
     /// A replica of `pg` translated under `options` on `connection`.
     fn on(mut connection: SqliteConnection, pg: &str, options: &Pg2SqliteOptions) -> Self {
-        let mut script = Pg2Sqlite::default()
+        let mut script = BothCatalogs::default()
             .sql(pg)
             .expect("fixture parses")
             .translate_to_sql(options)
@@ -201,7 +204,7 @@ impl Replica {
 /// The construct, name and table of every object the replica leaves to the
 /// server, in report order.
 fn left_to_server_with(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, String, String)> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("fixture parses")
         .translate_with_report(options)
@@ -310,21 +313,21 @@ fn replica_refuses(pg: &str) -> bool {
 #[test]
 fn a_trigger_sqlite_cannot_run_is_refused() {
     let in_other_language = "
-CREATE TABLE notes (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE notes(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE FUNCTION scripted() RETURNS TRIGGER LANGUAGE plv8 AS $$ return NEW; $$;
 CREATE TRIGGER notes_scripted BEFORE INSERT ON notes
   FOR EACH ROW EXECUTE FUNCTION scripted();
 ";
     assert!(replica_refuses(in_other_language));
     let unparsable_plpgsql = "
-CREATE TABLE notes (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE notes(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE FUNCTION broken() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN INSERT INTO; END $$;
 CREATE TRIGGER notes_broken BEFORE INSERT ON notes
   FOR EACH ROW EXECUTE FUNCTION broken();
 ";
     assert!(replica_refuses(unparsable_plpgsql));
     let unparsable_sql = "
-CREATE TABLE notes (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE notes(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE FUNCTION broken_helper() RETURNS VOID LANGUAGE sql AS $$ INSERT INTO $$;
 CREATE FUNCTION calls_broken() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
@@ -337,7 +340,7 @@ CREATE TRIGGER notes_broken AFTER INSERT ON notes
 ";
     assert!(replica_refuses(unparsable_sql));
     let built_at_run_time = "
-CREATE TABLE notes (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE notes(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE FUNCTION built() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   EXECUTE 'DELETE FROM notes WHERE id = ' || NEW.id;
@@ -349,7 +352,7 @@ CREATE TRIGGER notes_built AFTER INSERT ON notes
 ";
     assert!(replica_refuses(built_at_run_time));
     let missing_function = "
-CREATE TABLE notes (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE notes(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE TRIGGER notes_missing AFTER INSERT ON notes
   FOR EACH ROW EXECUTE FUNCTION missing_function();
 ";

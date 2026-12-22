@@ -13,12 +13,9 @@
 //! tests apply whole transactions rather than single statements.
 
 use diesel::prelude::*;
-use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationReport,
-};
+use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationReport};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 mod schema {
     diesel::table! {
@@ -29,7 +26,7 @@ mod schema {
 }
 
 fn report(pg: &str) -> TranslationReport {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_with_report(&Pg2SqliteOptions::default())

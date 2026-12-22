@@ -16,9 +16,9 @@ use diesel::{
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 const SCHEMA: &str = "
 CREATE TABLE json_vals (
@@ -109,7 +109,7 @@ fn setup_pg() -> postgres_harness::ServerDatabase {
 // form, and the seeds carry bytea, uuid and array literals no shared
 // insertable covers on both backends.
 fn setup_sqlite() -> SqliteConnection {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{SCHEMA}{SEEDS}"))
         .expect("parse schema and seeds")
         .translate_to_sql(&options())
@@ -142,7 +142,7 @@ fn sqlite_answer(
     filter: &str,
 ) -> Result<Option<String>, String> {
     let probe = format!("{SCHEMA}SELECT {expression} AS val FROM json_vals {filter};");
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&probe)
         .expect("parse probe")
         .translate_to_sql(&options())

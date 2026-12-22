@@ -24,12 +24,13 @@ use diesel::{
     sqlite::SqliteConnection,
 };
 use pg2sqlite::prelude::{
-    ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
+    ArrayRepresentation, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
 use rosetta_uuid::Uuid;
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{deployment, scalar},
     postgres as postgres_harness,
 };
@@ -376,7 +377,7 @@ fn postgres(policy: &str) -> postgres_harness::ServerDatabase {
 }
 
 fn sqlite(policy: &str) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{OWNER}{SCHEMA}{policy}"))
         .expect("parse")
         .translate(&options())

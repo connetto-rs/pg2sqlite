@@ -3,7 +3,10 @@
 use diesel::connection::SimpleConnection;
 use translate_helpers::translate_default as translate;
 
-use crate::{helpers, helpers::translate as translate_helpers};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, translate as translate_helpers},
+};
 fn find_insert(out: &str) -> String {
     out.lines()
         .filter(|l| l.trim_start().to_ascii_uppercase().starts_with("INSERT INTO ITEMS"))
@@ -128,6 +131,21 @@ fn tuple_update_on_vector_column_wraps_text_literal_with_vec_f32() {
 /// Translates `pg` and executes every emitted statement against an in-memory
 /// SQLite connection with the sqlite-vec extension loaded.
 fn apply_vector_sql(pg: &str) {
+    use pg2sqlite::prelude::Pg2SqliteOptions;
+    let stmts = BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate(&Pg2SqliteOptions::default())
+        .expect("translate")
+        .into_vec();
+    let mut conn = helpers::vec_connection();
+    for s in &stmts {
+        conn.batch_execute(&format!("{s};"))
+            .unwrap_or_else(|e| panic!("translated statement must execute: {e}\n{s}"));
+    }
+}
+
+fn apply_vector_sql_parserdb(pg: &str) {
     use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
     let stmts = Pg2Sqlite::default()
         .sql(pg)
@@ -162,7 +180,7 @@ fn query_produced_vectors_convert_set_arms_and_scalar_subqueries() {
             CREATE TABLE items (id INTEGER PRIMARY KEY, embedding vector(3)); {statement}"
         );
         std::panic::catch_unwind(|| {
-            let output = translate(&sql);
+            let output = translate_helpers::translate_default_parserdb(&sql);
             if let Some(expected_count) = expected_count {
                 let insert = find_insert(&output);
                 assert_eq!(insert.matches("vec_f32(").count(), expected_count, "{name} {insert}");
@@ -170,7 +188,7 @@ fn query_produced_vectors_convert_set_arms_and_scalar_subqueries() {
                 let update = find_update(&output);
                 assert!(update.contains("vec_f32("), "{name} {update}");
             }
-            apply_vector_sql(&sql);
+            apply_vector_sql_parserdb(&sql);
         })
         .expect(name);
     }

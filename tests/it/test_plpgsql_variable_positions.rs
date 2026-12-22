@@ -9,7 +9,9 @@
 //! reads the rows it produced.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// Translates a trigger function with `body`, applies the emitted script,
 /// fires the trigger, and returns `log.total` in ascending order.
@@ -46,7 +48,7 @@ CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
 "
     );
 
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&pg)
         .expect("fixture parses")
         .translate_to_sql(&Pg2SqliteOptions::default())

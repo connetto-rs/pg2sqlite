@@ -6,25 +6,25 @@
 //! - 4c: Transaction statement passthrough (COMMIT, ROLLBACK, BEGIN, SAVEPOINT,
 //!   RELEASE SAVEPOINT)
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, val TEXT, num INT);";
 
 fn reverse(pg_ddl: &str, sqlite_sql: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let options = Pg2SqliteOptions::default();
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, &options).unwrap();
+    let stmts = translator.reverse_sql(sqlite_sql, &options).unwrap();
     assert_ne!(stmts.len(), 0, "reverse output must not be empty");
     stmts[0].to_string()
 }
 
 fn reverse_ok(pg_ddl: &str, sqlite_sql: &str) -> Vec<String> {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let options = Pg2SqliteOptions::default();
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, &options).unwrap();
+    let stmts = translator.reverse_sql(sqlite_sql, &options).unwrap();
     stmts.iter().map(ToString::to_string).collect()
 }
 
@@ -62,10 +62,9 @@ fn reverse_savepoint() {
 /// Reverse-translate `sqlite_sql` against the given PostgreSQL DDL and return
 /// the result, Ok or Err, without unwrapping.
 fn reverse_result(pg_ddl: &str, sqlite_sql: &str) -> Result<String, pg2sqlite::errors::Error> {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let options = Pg2SqliteOptions::default();
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, &options)?;
+    let stmts = translator.reverse_sql(sqlite_sql, &options)?;
     Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
 }
 

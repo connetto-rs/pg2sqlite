@@ -10,11 +10,11 @@
 
 use diesel::{RunQueryDsl, SqliteConnection};
 use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
+    prelude::Pg2SqliteOptions,
     warnings::{DowngradeLocation, TranslationWarning},
 };
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 #[derive(diesel::QueryableByName)]
 struct ColumnInfo {
@@ -99,7 +99,7 @@ fn an_undeclared_length_bounds_nothing() {
 
 /// The warnings a translation of `pg` records.
 fn warnings(pg: &str) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("script should parse")
         .translate_with_report(&Pg2SqliteOptions::default())

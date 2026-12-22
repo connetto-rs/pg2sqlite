@@ -21,12 +21,9 @@
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use helpers::translate_pg as translate;
-use pg2sqlite::{
-    errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-};
+use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// Applies every emitted statement but the last, then answers the last one's
 /// first column.
@@ -45,9 +42,8 @@ fn run(pg: &str) -> String {
 }
 
 fn reverse(sqlite: &str, ddl: &str) -> Result<String, Error> {
-    let translator = Pg2Sqlite::default().sql(ddl)?;
-    let schema = translator.build_schema()?;
-    let statements = translator.reverse_sql(sqlite, &schema, &Pg2SqliteOptions::default())?;
+    let translator = BothCatalogs::default().sql(ddl)?;
+    let statements = translator.reverse_sql(sqlite, &Pg2SqliteOptions::default())?;
     Ok(statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
 }
 

@@ -12,9 +12,9 @@
 //! Every expected number below was read off PostgreSQL 17 in Docker before the
 //! change went in.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::statistical_aggregates::STATISTICAL_AGGREGATES;
+use crate::helpers::{catalogs::BothCatalogs, statistical_aggregates::STATISTICAL_AGGREGATES};
 
 /// Options declaring all nine, which is what a caller who registered them
 /// writes.
@@ -23,7 +23,7 @@ fn declared() -> Pg2SqliteOptions {
 }
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_to_sql(options)

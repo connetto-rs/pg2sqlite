@@ -9,7 +9,7 @@
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 #[test]
 fn literal_interval_shifts_outside_supported_ranges_are_refused() {
@@ -18,14 +18,14 @@ fn literal_interval_shifts_outside_supported_ranges_are_refused() {
         ("TIMESTAMP '0001-01-01' - INTERVAL '10000 years'", "out of range"),
         ("TIMESTAMP '9999-12-31' + INTERVAL '1 day'", "year 10000"),
     ] {
-        let error = refusal(expression);
+        let error = refusal_parserdb(expression);
         assert!(error.contains(message), "{expression} {error}");
     }
 }
 
 #[test]
 fn invalid_interval_shift_operand_is_refused() {
-    let error = refusal("'not a timestamp' + INTERVAL '1 day'");
+    let error = refusal_parserdb("'not a timestamp' + INTERVAL '1 day'");
     assert!(error.contains("invalid"), "{error}");
 }
 
@@ -53,6 +53,16 @@ fn eval(select_list: &str, id: u8) -> Option<String> {
 
 /// The refusal message for a select list the translator must not emit.
 fn refusal(select_list: &str) -> String {
+    let pg = format!("{DDL}\nSELECT {select_list} FROM dt;");
+    BothCatalogs::default()
+        .sql(&pg)
+        .expect("parses")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect_err(&format!("expected a refusal for: {select_list}"))
+        .to_string()
+}
+
+fn refusal_parserdb(select_list: &str) -> String {
     let pg = format!("{DDL}\nSELECT {select_list} FROM dt;");
     Pg2Sqlite::default()
         .sql(&pg)
@@ -101,7 +111,7 @@ fn timestamp_difference_is_refused() {
 /// `date + NULL` as `operator is not unique` too.
 #[test]
 fn date_plus_an_unresolvable_operand_is_refused() {
-    let message = refusal("d1 + NULL");
+    let message = refusal_parserdb("d1 + NULL");
     assert!(
         message.contains("whole number of days"),
         "the message should say what is missing: {message}"
@@ -159,11 +169,9 @@ fn temporal_arithmetic_round_trips_to_postgresql_operators() {
 /// than reversing to `d1 + 7`.
 #[test]
 fn a_look_alike_of_the_year_one_guard_is_not_reversed_as_one() {
-    let translator = Pg2Sqlite::default().sql(DDL).expect("parses");
-    let schema = translator.build_schema().expect("schema builds");
+    let translator = BothCatalogs::default().sql(DDL).expect("parses");
     let reversed = translator.reverse_sql(
         "SELECT nullif(max(date(julianday(d1) + 7), '0002'), '0001') FROM dt;",
-        &schema,
         &Pg2SqliteOptions::default(),
     );
     let error = reversed.expect_err("max(a, b) has no NULL-preserving PostgreSQL form");
@@ -218,7 +226,7 @@ fn a_bare_string_read_as_a_timestamp_or_time_difference_is_refused() {
 /// so only the parsed catalog holds the statement.
 #[test]
 fn a_bare_string_read_as_an_invalid_date_is_refused() {
-    let message = refusal("d1 - '1 day'");
+    let message = refusal_parserdb("d1 - '1 day'");
     assert!(message.contains("1 day"), "{message}");
 }
 
@@ -236,6 +244,6 @@ fn a_bare_string_read_as_an_integer_keeps_ordinary_arithmetic() {
 /// `date/time field value out of range: "2026-13-01"`.
 #[test]
 fn a_month_out_of_range_beside_a_computed_date_is_refused() {
-    let message = refusal("(d1 + 1) = '2026-13-01'");
+    let message = refusal_parserdb("(d1 + 1) = '2026-13-01'");
     assert!(message.contains("out of range"), "{message}");
 }

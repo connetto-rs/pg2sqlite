@@ -15,7 +15,7 @@ use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, RefusalCategory, Sq
 use sql_traits::structs::ParserDB;
 use sqlstate::pg;
 
-use crate::helpers::deployment::deployment;
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
 
 diesel::table! {
     docs_rls (id) {
@@ -54,7 +54,7 @@ fn schema() -> ParserDB {
 /// The replica of [`SCHEMA`] as `app` sees it, on SQLite with its default
 /// flags, holding [`ROWS`].
 fn replica() -> SqliteConnection {
-    let script = Pg2Sqlite::default().sql(SCHEMA).unwrap().translate_to_sql(&as_app()).unwrap();
+    let script = BothCatalogs::default().sql(SCHEMA).unwrap().translate_to_sql(&as_app()).unwrap();
     let mut connection = SqliteConnection::establish(":memory:").unwrap();
     connection.batch_execute(&script.into_vec().join(";\n")).unwrap();
     diesel::insert_into(docs_rls::table)
@@ -146,6 +146,11 @@ fn a_column_no_relation_holds_does_not_exist() {
     );
     assert_refused(
         r#"SELECT "id" FROM docs, notes"#,
+        pg::AMBIGUOUS_COLUMN,
+        r#"column reference "id" is ambiguous"#,
+    );
+    assert_refused(
+        r#"SELECT 1 FROM docs, notes WHERE "id" = '1'::text"#,
         pg::AMBIGUOUS_COLUMN,
         r#"column reference "id" is ambiguous"#,
     );

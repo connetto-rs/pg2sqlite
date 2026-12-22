@@ -27,7 +27,7 @@
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::{run_translated as run_translated_helper, translate::assert_refused};
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 const FIXTURE: &str = "CREATE TABLE t (id INT PRIMARY KEY, payload JSONB);
      INSERT INTO t VALUES (1, '[10,20]');";
@@ -43,6 +43,15 @@ fn rows(query: &str) -> Vec<Option<String>> {
 }
 
 fn refuse(query: &str) -> String {
+    BothCatalogs::default()
+        .sql(&format!("{FIXTURE} {query};"))
+        .expect("parse")
+        .translate(&crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .expect_err("this function has no SQLite table-valued form")
+        .to_string()
+}
+
+fn refuse_parserdb(query: &str) -> String {
     Pg2Sqlite::default()
         .sql(&format!("{FIXTURE} {query};"))
         .expect("parse")
@@ -81,7 +90,7 @@ fn a_view_reads_the_columns_of_a_declared_function() {
              WHERE x.flag",
         ),
     ] {
-        let translated = Pg2Sqlite::default()
+        let translated = BothCatalogs::default()
             .sql(&format!("{functions}{view};"))
             .expect("parse")
             .translate_to_sql(&options)
@@ -206,7 +215,7 @@ fn a_column_the_function_does_not_have_stays_missing() {
         ("SELECT e.value FROM json_object_keys('{\"a\":1}') AS e", "e.value"),
         ("SELECT e.json_object_keys FROM json_object_keys('{\"a\":1}') AS e", "e.json_object_keys"),
     ] {
-        assert_eq!(refuse(query), format!("column {column} does not exist"), "{query}");
+        assert_eq!(refuse_parserdb(query), format!("column {column} does not exist"), "{query}");
     }
 }
 
@@ -229,5 +238,8 @@ fn a_bare_alias_of_a_two_column_function_is_refused_naming_it() {
 /// the count it saw rather than assuming there were too many.
 #[test]
 fn a_call_with_the_wrong_arity_is_refused() {
-    assert_refused(&format!("{FIXTURE} SELECT * FROM json_each();"), "0 arguments");
+    crate::helpers::translate::assert_refused_parserdb(
+        &format!("{FIXTURE} SELECT * FROM json_each();"),
+        "0 arguments",
+    );
 }

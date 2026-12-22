@@ -13,10 +13,12 @@ use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 #[test]
 fn sql_with_invalid_sql_produces_parser_error() {
     let input = "THIS IS NOT VALID SQL !!!";
-    let error = Pg2Sqlite::default().sql(input).expect_err("invalid SQL must fail");
+    let error = BothCatalogs::default().sql(input).expect_err("invalid SQL must fail");
     let Error::SqlParse(parse_error) = error else {
         panic!("expected owned parse error");
     };
@@ -27,7 +29,7 @@ fn sql_with_invalid_sql_produces_parser_error() {
 #[cfg(feature = "std")]
 #[test]
 fn file_with_nonexistent_path_produces_io_error() {
-    let result = Pg2Sqlite::default().file("/nonexistent/path/to/file.sql");
+    let result = BothCatalogs::default().file("/nonexistent/path/to/file.sql");
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(err.contains("IO error"), "Expected IO error, got: {err}");
@@ -35,14 +37,14 @@ fn file_with_nonexistent_path_produces_io_error() {
 
 #[test]
 fn translate_with_empty_statements_returns_empty() {
-    let translator = Pg2Sqlite::default();
+    let translator = BothCatalogs::default();
     let result = translator.translate(&Pg2SqliteOptions::default()).unwrap().into_vec();
     assert!(result.is_empty(), "Empty translator should produce empty result");
 }
 
 #[test]
 fn refusals_expose_direction_and_stable_category() {
-    let forward = Pg2Sqlite::default()
+    let forward = BothCatalogs::default()
         .sql("SELECT sqrt(2.0)")
         .unwrap()
         .translate(&Pg2SqliteOptions::default())
@@ -53,10 +55,9 @@ fn refusals_expose_direction_and_stable_category() {
     assert_eq!(forward.direction(), TranslationDirection::PostgreSqlToSqlite);
     assert_eq!(forward.category(), RefusalCategory::UnrepresentableSemantics);
 
-    let translator = Pg2Sqlite::default().sql("CREATE TABLE t (id INT PRIMARY KEY);").unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql("CREATE TABLE t (id INT PRIMARY KEY);").unwrap();
     let reverse = translator
-        .reverse_sql("SELECT rowid FROM t", &schema, &Pg2SqliteOptions::default())
+        .reverse_sql("SELECT rowid FROM t", &Pg2SqliteOptions::default())
         .expect_err("SQLite rowid has no PostgreSQL equivalent");
     let Error::TranslationRefusal(reverse) = reverse else {
         panic!("expected a reverse refusal");

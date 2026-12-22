@@ -12,7 +12,10 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 
 use crate::{
     helpers,
-    helpers::deployment::{caller, deployment, scalar},
+    helpers::{
+        catalogs::BothCatalogs,
+        deployment::{caller, deployment, scalar},
+    },
 };
 
 fn make_options() -> Pg2SqliteOptions {
@@ -25,7 +28,7 @@ fn make_options() -> Pg2SqliteOptions {
 
 fn translate(sql: &str) -> String {
     let options = make_options();
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&options)
@@ -38,7 +41,7 @@ fn translate(sql: &str) -> String {
 }
 
 fn translate_with_options(sql: &str, options: &Pg2SqliteOptions) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(options)
@@ -134,7 +137,7 @@ fn missing_one_of_multiple_current_setting_mappings_errors() {
         .with_rls_audit_table_name("rls_audit".to_string())
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
 
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&options)
@@ -334,7 +337,7 @@ fn missing_audit_table_name_error() {
         .with_acting_role("authenticated".to_string())
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
     // No audit table name configured
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&options)
@@ -387,7 +390,7 @@ fn update_check_with_subquery() {
 #[test]
 fn current_user_without_acting_role_error() {
     let sql = r#"
-        CREATE TABLE user_docs (
+        CREATE TABLE user_docs(
             id INT PRIMARY KEY,
             owner TEXT NOT NULL
         );

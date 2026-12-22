@@ -6,10 +6,11 @@
 use std::cell::RefCell;
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
     postgres as postgres_harness,
 };
@@ -152,7 +153,7 @@ fn sqlite(policies: &str) -> SqliteConnection {
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment([], [caller("app.owner", "text")]))
         .with_session_variable(SessionVariableMapping::new("app.owner", "app_owner"));
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{SCHEMA}{policies}"))
         .expect("parse")
         .translate(&options)

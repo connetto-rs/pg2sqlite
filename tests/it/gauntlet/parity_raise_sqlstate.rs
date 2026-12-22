@@ -3,10 +3,13 @@
 
 use diesel::{prelude::*, result::Error as DieselError, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SqlState, postgres_error};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, postgres_error};
 
 use super::harness::execute_ddl;
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 diesel::table! {
     guarded (id) {
@@ -55,7 +58,7 @@ fn on_postgres(raise: &str) -> (SqlState, String) {
 
 /// The SQLSTATE and message the replica's refusal reads back as.
 fn on_replica(raise: &str) -> (SqlState, String) {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&fixture(raise))
         .expect("parse fixture")
         .translate(&Pg2SqliteOptions::default())

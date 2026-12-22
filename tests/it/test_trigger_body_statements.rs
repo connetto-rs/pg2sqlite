@@ -7,6 +7,8 @@ use pg2sqlite::{
     warnings::TranslationWarning,
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const TABLE: &str = "CREATE TABLE r (id UUID PRIMARY KEY, parent UUID);";
 
 /// The trigger statement the translation emits.
@@ -24,9 +26,33 @@ fn translate_body(
     translate_body_over(TABLE, declare, body)
 }
 
+fn translate_body_parserdb(
+    declare: &str,
+    body: &str,
+) -> Result<(Vec<String>, Vec<TranslationWarning>), Error> {
+    translate_body_over_parserdb(TABLE, declare, body)
+}
+
 /// Translates a trigger on `r` running `body`, with `schema` declaring `r` and
 /// whatever else the body reads.
 fn translate_body_over(
+    schema: &str,
+    declare: &str,
+    body: &str,
+) -> Result<(Vec<String>, Vec<TranslationWarning>), Error> {
+    let report = BothCatalogs::default()
+        .sql(&format!(
+            "{schema}
+            CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ {declare} BEGIN {body} RETURN NULL; END $$;
+            CREATE TRIGGER t AFTER INSERT ON r FOR EACH ROW EXECUTE FUNCTION f();"
+        ))?
+        .translate_with_report(
+            &Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob),
+        )?;
+    Ok((report.script.iter().map(ToString::to_string).collect(), report.warnings))
+}
+
+fn translate_body_over_parserdb(
     schema: &str,
     declare: &str,
     body: &str,
@@ -152,7 +178,7 @@ fn forms_postgres_rejects_in_a_trigger_body_are_refused() {
         ("RETURN QUERY SELECT * FROM r;", "RETURN QUERY"),
         ("RETURN QUERY EXECUTE 'SELECT * FROM r';", "RETURN QUERY"),
     ] {
-        let error = translate_body("", body).expect_err(body);
+        let error = translate_body_parserdb("", body).expect_err(body);
         assert!(error.to_string().contains(named), "{body}: {error}");
     }
 }

@@ -26,11 +26,11 @@ use diesel::{
     sql_types::{Nullable, Text},
 };
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::{
     helpers,
-    helpers::{deployment::utc_script, postgres as postgres_harness},
+    helpers::{catalogs::BothCatalogs, deployment::utc_script, postgres as postgres_harness},
 };
 
 // ── Known divergences ────────────────────────────────────────────────────────
@@ -203,7 +203,7 @@ fn pg_setup() -> postgres_harness::ServerDatabase {
 /// SQLite text values that match what PostgreSQL coerces from the same
 /// literals.
 fn sqlite_setup() -> SqliteConnection {
-    let ddl_stmts = Pg2Sqlite::default()
+    let ddl_stmts = BothCatalogs::default()
         .sql(&utc_script(SCHEMA_PG))
         .expect("parse moments DDL")
         .translate(&options())
@@ -269,7 +269,7 @@ fn sqlite_eval(conn: &mut SqliteConnection, pg_expr: &str, ids: &[i32]) -> Vec<O
          SELECT CAST({pg_expr} AS TEXT) AS val \
          FROM moments WHERE id IN ({id_list}) ORDER BY id;"
     ));
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(&pg_sql)
         .expect("parse for sqlite_eval")
         .translate(&options())

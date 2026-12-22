@@ -9,9 +9,12 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use diesel::{QueryResult, SqliteConnection, connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers::deployment::deployment, support::transaction::transaction};
+use crate::{
+    helpers::{catalogs::BothCatalogs, deployment::deployment},
+    support::transaction::transaction,
+};
 
 diesel::define_sql_function! {
     /// Whether row-level security binds the statement.
@@ -69,7 +72,7 @@ impl Replica {
         if let Some(role) = acting {
             options = options.with_deployment(deployment([role], [])).with_acting_role(role);
         }
-        let script = Pg2Sqlite::default()
+        let script = BothCatalogs::default()
             .sql(schema)
             .expect("parse")
             .translate_to_sql(&options)

@@ -15,10 +15,13 @@
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 /// Four tables: two FK parents, a child carrying all the constraints, and a
 /// table carrying the table-level NOT NULL clause in its three spellings.
@@ -520,7 +523,7 @@ fn pg_runner() -> PgRunner {
 }
 
 fn sqlite_runner() -> SqliteRunner {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(SOURCE)
         .expect("parse source")
         .translate(&options())
