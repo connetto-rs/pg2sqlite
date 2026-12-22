@@ -29,6 +29,34 @@ pub(crate) fn last_ident(name: &ObjectName) -> Option<&Ident> {
     name.0.last().and_then(ObjectNamePart::as_ident)
 }
 
+/// Reads a written function or relation reference as the name to resolve,
+/// keeping each part spelled as the statement wrote it so that quoting
+/// decides whether the part folds and an unqualified name goes through the
+/// search path.
+///
+/// Returns [`None`] for a reference no catalog lookup can answer, a part
+/// built while the statement runs or a name reaching past a schema into
+/// another catalog.
+pub(crate) fn lookup_target(name: &ObjectName) -> Option<TargetName<'_>> {
+    /// The value of `part` and whether it is quoted, when it is an identifier.
+    fn written(part: &ObjectNamePart) -> Option<(&str, bool)> {
+        part.as_ident().map(|ident| (ident.value.as_str(), ident.quote_style.is_some()))
+    }
+
+    match name.0.as_slice() {
+        [function] => {
+            let (value, quoted) = written(function)?;
+            Some(TargetName::new(value, quoted))
+        }
+        [schema, function] => {
+            let (schema_value, schema_quoted) = written(schema)?;
+            let (value, quoted) = written(function)?;
+            Some(TargetName::new(value, quoted).with_schema(schema_value, schema_quoted))
+        }
+        _ => None,
+    }
+}
+
 /// The diagnostic spelling of a stored relation, bare only when its name
 /// reaches it.
 pub(crate) fn diagnostic_relation_name<DB: DatabaseLike>(
@@ -41,6 +69,14 @@ pub(crate) fn diagnostic_relation_name<DB: DatabaseLike>(
         }
         WrittenRelation::View { view, .. } => view.target_name(),
     };
+    diagnostic_relation_target(schema, &target)
+}
+
+/// The diagnostic spelling of a relation target under the search path.
+pub(crate) fn diagnostic_relation_target<DB: DatabaseLike>(
+    schema: &DB,
+    target: &TargetName<'_>,
+) -> Result<ObjectName, Error> {
     let bare = TargetName::new(target.name(), target.name_is_quoted());
     let visible =
         schema.resolve_target_relation(bare, IdentifierCase::AsWritten)?.is_some_and(|relation| {
@@ -52,9 +88,9 @@ pub(crate) fn diagnostic_relation_name<DB: DatabaseLike>(
                 Relation::MaterializedView(view) => view.target_name(),
                 Relation::Sequence(sequence) => sequence.target_name(),
             };
-            same_stored_target(&target, &reached)
+            same_stored_target(target, &reached)
         });
-    Ok(diagnostic_target_name(&target, visible))
+    Ok(diagnostic_target_name(target, visible))
 }
 
 /// The diagnostic spelling of a function, qualified when its bare name is
@@ -417,7 +453,7 @@ pub(crate) fn resolve_translation_table<'a, DB: sql_traits::traits::DatabaseLike
     name: &ObjectName,
 ) -> Result<Option<&'a <DB as DatabaseLike>::Table>, Error> {
     validate_schema_qualified_object_name_for_sqlite(schema, name)?;
-    let Some(target) = crate::traits::schema::lookup_target(name) else { return Ok(None) };
+    let Some(target) = lookup_target(name) else { return Ok(None) };
     Ok(schema.resolve_target_table(target, IdentifierCase::AsWritten)?)
 }
 
@@ -438,7 +474,7 @@ pub(crate) fn resolve_stored_table<'a, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
 ) -> Result<Option<&'a DB::Table>, Error> {
     validate_schema_qualified_object_name_for_sqlite(schema, name)?;
-    let Some(target) = crate::traits::schema::lookup_target(name) else { return Ok(None) };
+    let Some(target) = lookup_target(name) else { return Ok(None) };
     Ok(schema.table_by_target(target, schema.identifier_case())?)
 }
 

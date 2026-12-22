@@ -4,8 +4,8 @@ use alloc::{borrow::Cow, collections::BTreeSet};
 
 use sql_traits::{
     structs::{
-        ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope, Deployment,
-        IdentifierCase,
+        ColumnBinding, ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope,
+        Deployment, IdentifierCase,
     },
     traits::{DatabaseLike, TriggerLike},
 };
@@ -1132,6 +1132,24 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             let reference = whole_row.as_ref().unwrap_or(reference);
             levels.next().map(|scope| Self::resolve_at(scope, reference, pseudo_row_reference))
         })
+    }
+
+    /// The binding of the column `reference` reads in the innermost scope
+    /// exposing it, with how many scopes out of the innermost that scope
+    /// stands, `None` where no scope binds it alone.
+    pub(crate) fn column_binding(&self, reference: &Expr) -> Option<(usize, ColumnBinding<'_>)> {
+        let whole_row = self.whole_row(reference).and_then(WholeRow::column_reference);
+        let reference = whole_row.as_ref().unwrap_or(reference);
+        for (level, scope) in self.levels().enumerate() {
+            let binding = match scope {
+                TranslationScope::Query { scope, .. } => scope.resolve_column_binding(reference),
+                TranslationScope::Definition(scope) => scope.resolve_column_binding(reference),
+            };
+            if let Some((_, binding)) = binding.ok()? {
+                return Some((level, binding));
+            }
+        }
+        None
     }
 
     /// The scopes of this context and the ones it was derived from, innermost

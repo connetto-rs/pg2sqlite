@@ -230,7 +230,7 @@ impl<'d, 'o, DB: sql_traits::traits::DatabaseLike> Decider<'d, 'o, DB> {
 }
 
 /// The boolean `evaluation` always is, never `NULL` and never raising.
-fn constant_boolean(evaluation: &Evaluation) -> Option<bool> {
+fn constant_boolean<T: Clone + Ord + core::fmt::Debug>(evaluation: &Evaluation<T>) -> Option<bool> {
     match evaluation.constant()? {
         PgValue::Boolean(value) => Some(*value),
         _ => None,
