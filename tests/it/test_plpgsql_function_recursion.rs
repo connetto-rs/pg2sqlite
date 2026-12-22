@@ -8,7 +8,9 @@ use crate::helpers;
 
 #[test]
 fn plpgsql_trigger_translates_union_all_body() {
-    let options = Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob);
+    let options = Pg2SqliteOptions::default()
+        .with_uuid_representation(UuidRepresentation::Blob)
+        .with_uuid_function_name("uuid");
     let raw = r#"
         CREATE TABLE log (id UUID, msg TEXT);
         CREATE OR REPLACE FUNCTION union_test()

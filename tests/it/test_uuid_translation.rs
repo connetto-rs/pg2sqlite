@@ -47,7 +47,11 @@ fn uuid_default_uses_registered_uuid_function() {
     let translated = BothCatalogs::default()
         .sql(sql)
         .expect("Failed to parse SQL")
-        .translate(&Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob))
+        .translate(
+            &Pg2SqliteOptions::default()
+                .with_uuid_representation(UuidRepresentation::Blob)
+                .with_uuid_function_name("uuid"),
+        )
         .expect("Failed to translate SQL")
         .into_vec();
 

@@ -7,8 +7,8 @@
 //! identifiers and index locality are buying.
 //!
 //! Both used to collapse onto the single `with_uuid_function_name` value, so
-//! the translation was wrong in whichever direction that name pointed: left at
-//! its `uuid` default a `uuidv7()` came back random, and set to a version 7
+//! the translation was wrong in whichever direction that name pointed: naming a
+//! version 4 function a `uuidv7()` came back random, and set to a version 7
 //! function a `gen_random_uuid()` came back carrying its own creation time.
 //!
 //! The destination's spelling is its own: SQLite's bundled `uuid.c` registers

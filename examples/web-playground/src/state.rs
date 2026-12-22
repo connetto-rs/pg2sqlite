@@ -77,7 +77,8 @@ impl Default for SessionVarEntry {
 pub struct WebOptions {
     pub uuid_representation: Option<UuidRepresentation>,
     pub array_representation: Option<ArrayRepresentation>,
-    /// Empty means "leave at the crate default", which is `uuid`.
+    /// Empty means "leave at the crate default", which builds the value from
+    /// SQLite's own functions.
     pub uuid_function_name: String,
     /// Empty means "the destination has no version 7 generator", which is the
     /// crate default and makes `uuidv7()` a refusal.

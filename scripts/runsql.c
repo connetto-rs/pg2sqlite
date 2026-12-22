@@ -50,11 +50,10 @@ static int register_statistical_aggregates(sqlite3 *db) {
     return SQLITE_OK;
 }
 
-/* The two UUID generators, registered as stubs returning distinct sixteen-byte
- * blobs.
+/* The version 7 UUID generator, registered as a stub returning distinct
+ * sixteen-byte blobs.
  *
- * SQLite ships neither: `uuid()` comes from the loadable `uuid.c` extension
- * and a version 7 generator from sqlean. The values need only satisfy the
+ * SQLite ships none, and sqlean provides one. The values need only satisfy the
  * length CHECK the translator puts on a UUID column and differ between calls,
  * so a primary key does not collide for a reason unrelated to the version
  * being checked.
@@ -72,13 +71,8 @@ static void stub_uuid(sqlite3_context *context, int argc, sqlite3_value **argv) 
     sqlite3_result_blob(context, value, sizeof(value), SQLITE_TRANSIENT);
 }
 
-static int register_uuid_generators(sqlite3 *db) {
-    static const char *const names[] = {"uuid", "uuid7"};
-    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
-        int rc = sqlite3_create_function(db, names[i], 0, SQLITE_UTF8, NULL, stub_uuid, NULL, NULL);
-        if (rc != SQLITE_OK) return rc;
-    }
-    return SQLITE_OK;
+static int register_uuid_generator(sqlite3 *db) {
+    return sqlite3_create_function(db, "uuid7", 0, SQLITE_UTF8, NULL, stub_uuid, NULL, NULL);
 }
 
 int main(int argc, char **argv) {
@@ -124,7 +118,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (register_statistical_aggregates(db) != SQLITE_OK ||
-            register_uuid_generators(db) != SQLITE_OK) {
+            register_uuid_generator(db) != SQLITE_OK) {
             printf("FAIL cannot register the stub functions :: %s\n", label);
             failed++;
             sqlite3_close(db);

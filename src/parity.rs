@@ -674,19 +674,17 @@ fn register_functions(
     let exemption = options.get_rls_exemption_function();
     register_flag(connection, delivery, session, |session| &session.delivering)?;
     register_flag(connection, exemption, session, |session| &session.exempt)?;
-    let minted = Arc::clone(session);
-    if options.get_uuid_representation() == Some(UuidRepresentation::Blob) {
-        connection.register_noarg_sql_function::<Binary, _, _>(
-            options.get_uuid_function_name(),
-            volatile,
-            move || minted.mint_uuid().to_vec(),
-        )?;
-    } else {
-        connection.register_noarg_sql_function::<Text, _, _>(
-            options.get_uuid_function_name(),
-            volatile,
-            move || hyphenated(&minted.mint_uuid()),
-        )?;
+    if let Some(name) = options.get_uuid_function_name() {
+        let minted = Arc::clone(session);
+        if options.get_uuid_representation() == Some(UuidRepresentation::Blob) {
+            connection.register_noarg_sql_function::<Binary, _, _>(name, volatile, move || {
+                minted.mint_uuid().to_vec()
+            })?;
+        } else {
+            connection.register_noarg_sql_function::<Text, _, _>(name, volatile, move || {
+                hyphenated(&minted.mint_uuid())
+            })?;
+        }
     }
     if let Some(functions) = options.get_jsonb_functions() {
         functions.register(connection)?;
@@ -1267,5 +1265,28 @@ mod tests {
             view_writes(distinct, "id", &probe).as_deref(),
             Ok([Answer::Rejected(sqlstate)]) if sqlstate == "55000"
         ));
+    }
+
+    /// A replica storing UUIDs as text mints them as text.
+    #[test]
+    fn a_text_replica_mints_hyphenated_uuids() {
+        mod text {
+            #[diesel::declare_sql_function]
+            extern "SQL" {
+                fn uuidv4() -> diesel::sql_types::Text;
+            }
+        }
+        let case = case("grant_without_update");
+        let owner = case_options(&case)
+            .expect("the case has a deployment")
+            .with_uuid_representation(UuidRepresentation::Text);
+        let role = &case.config.callers[0].role;
+        let Ok(Prepared::Ready(mut replica)) = Replica::create(&case, &owner, role) else {
+            panic!("ownership fixture must translate");
+        };
+        let minted = diesel::select(text::uuidv4())
+            .get_result::<String>(&mut replica.connection)
+            .expect("uuidv4 mints");
+        assert_eq!(minted, "00000000-0000-4000-8000-000000000001");
     }
 }

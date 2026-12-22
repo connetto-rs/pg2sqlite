@@ -162,7 +162,7 @@ pub const STRATEGIES: &[Strategy] = &[
         group: Group::Types,
         glyph: Glyph::Fingerprint,
         title: "UUIDs",
-        reason: "Under the `Blob` setting a `uuid` is 16 bytes in a `BLOB` column, checked for length, and `gen_random_uuid()` calls a `uuid()` function the replica registers. The `Text` setting stores lowercase hyphenated text instead.",
+        reason: "Under the `Blob` setting a `uuid` is 16 bytes in a `BLOB` column, checked for length, and `gen_random_uuid()` builds a version 4 value from `randomblob` and `hex`, or calls the function the settings name. The `Text` setting stores lowercase hyphenated text instead.",
         difference: None,
         registration: None,
         sql: "CREATE TABLE accounts (

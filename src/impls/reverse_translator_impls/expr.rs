@@ -24,7 +24,7 @@ use crate::{
         function_helpers::{simple_function_expr, single_quoted_literal, string_literal},
         idioms::{
             DelimitedMembership, ascii_code_point_argument, delimited_membership_operands,
-            forward_lower_argument, is_uniform_random_float,
+            forward_lower_argument, is_random_uuid, is_uniform_random_float,
         },
         replay::is_replayable,
         reverse_translator_impls::ident_quoting::is_postgres_pseudo_expression,
@@ -702,6 +702,9 @@ fn restore_lowered_idiom<DB: sql_traits::traits::DatabaseLike>(
 ) -> Option<Result<Expr, Error>> {
     if is_uniform_random_float(expr) {
         return Some(Ok(simple_function_expr("random", vec![], None)));
+    }
+    if is_random_uuid(expr) {
+        return Some(Ok(simple_function_expr("gen_random_uuid", vec![], None)));
     }
     if let Some(argument) = ascii_code_point_argument(expr) {
         return Some(

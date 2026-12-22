@@ -60,7 +60,9 @@ pub(crate) fn is_volatile_call<DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
 ) -> bool {
     VOLATILE.binary_search(&name).is_ok()
-        || name.eq_ignore_ascii_case(options.get_uuid_function_name())
+        || options
+            .get_uuid_function_name()
+            .is_some_and(|name_v4| name.eq_ignore_ascii_case(name_v4))
         || options
             .get_uuid_v7_function_name()
             .is_some_and(|name_v7| name.eq_ignore_ascii_case(name_v7))

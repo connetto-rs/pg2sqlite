@@ -70,6 +70,9 @@ enum FunctionTranslation {
     Unsupported(String),
     /// Transform random() to ABS(random()) / 9223372036854775807.0
     ToRandomFloat,
+    /// Transform gen_random_uuid() to a version 4 UUID built by SQLite's own
+    /// functions.
+    ToRandomUuid,
     /// Transform left(s, n) to substr(s, 1, n)
     ToSubstrLeft,
     /// Transform right(s, n) to substr(s, -n)
@@ -701,7 +704,9 @@ fn translate_catalog_function<DB: sql_traits::traits::DatabaseLike>(
     "bool_and" | "every" => FunctionTranslation::BooleanAggregate { conjunction: true },
     "bool_or" => FunctionTranslation::BooleanAggregate { conjunction: false },
     "gen_random_uuid" | "uuid_generate_v4" | "uuidv4" => {
-        FunctionTranslation::Rename(options.get_uuid_function_name().to_string())
+        options.get_uuid_function_name().map_or(FunctionTranslation::ToRandomUuid, |name| {
+            FunctionTranslation::Rename(name.to_string())
+        })
     }
     "uuidv7" => uuid_v7_translation(options),
     "now" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp" => {
@@ -1330,7 +1335,7 @@ fn classify_unrecognised_function<DB: sql_traits::traits::DatabaseLike>(
 /// mapping tells this crate to emit, so the destination must register it.
 fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
     let matches = |declared: &str| declared.to_ascii_lowercase() == name;
-    matches(options.get_uuid_function_name())
+    options.get_uuid_function_name().is_some_and(matches)
         || options.get_uuid_v7_function_name().is_some_and(matches)
         || options.get_uuid_text_to_blob_function_name().is_some_and(matches)
         || options
@@ -2138,6 +2143,9 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 )
             }
             FunctionTranslation::ToRandomFloat => Ok(crate::impls::idioms::uniform_random_float()),
+            FunctionTranslation::ToRandomUuid => {
+                Ok(crate::impls::idioms::random_uuid(options.get_uuid_representation()))
+            }
             FunctionTranslation::ToSubstrLeft => {
                 let exprs = extract_exactly(&func.args, 2, "left")?;
                 let s = exprs[0].translate_with_warnings(schema, options, emit)?;

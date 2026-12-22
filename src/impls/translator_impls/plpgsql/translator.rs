@@ -2612,8 +2612,11 @@ impl PlPgSqlTranslator {
                     |ident| ident.value.to_ascii_lowercase(),
                 );
                 let renamed = match func_name.as_str() {
+                    // With no function named the generator keeps its
+                    // PostgreSQL name, which the translation of the whole
+                    // statement expands.
                     "gen_random_uuid" | "uuid_generate_v4" | "uuidv4" => {
-                        Some(options.get_uuid_function_name())
+                        options.get_uuid_function_name().or(Some("gen_random_uuid"))
                     }
                     // An undeclared `uuidv7` never reaches here: the body was
                     // refused whole before any of it was rewritten.
@@ -3526,10 +3529,11 @@ fn reads_relation<N: Walk>(node: &N, name: &str) -> bool {
 /// The names are the SQLite ones, since the bodies reaching this are already
 /// translated: `random` and `randomblob` are the two built-ins SQLite
 /// re-evaluates per call, and the UUID function is whatever extension the
-/// caller named. A date or time call is not among them, since SQLite fixes
-/// the clock for the whole statement.
+/// caller named. With none named, `gen_random_uuid` is still to be expanded. A
+/// date or time call is not among them, since SQLite fixes the clock for the
+/// whole statement.
 struct VolatileCalls<'a> {
-    uuid: &'a str,
+    uuid: Option<&'a str>,
 }
 
 impl<'a> VolatileCalls<'a> {
@@ -3548,7 +3552,7 @@ impl<'a> VolatileCalls<'a> {
     fn names(&self, name: &str) -> bool {
         name.eq_ignore_ascii_case("random")
             || name.eq_ignore_ascii_case("randomblob")
-            || name.eq_ignore_ascii_case(self.uuid)
+            || name.eq_ignore_ascii_case(self.uuid.unwrap_or("gen_random_uuid"))
     }
 }
 
@@ -3582,11 +3586,8 @@ fn may_raise<N: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &N,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
-    let generators = [
-        Some("random"),
-        Some(options.get_uuid_function_name()),
-        options.get_uuid_v7_function_name(),
-    ];
+    let generators =
+        [Some("random"), options.get_uuid_function_name(), options.get_uuid_v7_function_name()];
     walk(node, &mut RaisingSearch { generators }).is_break()
 }
 
