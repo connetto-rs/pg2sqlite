@@ -18,7 +18,10 @@ use sql_traits::{
     utils::walk::walk_expressions,
 };
 use sqlparser::{
-    ast::{BinaryOperator, DataType, Expr, Function, InTarget, Query, Select, SetExpr},
+    ast::{
+        BinaryOperator, CastKind, DataType, Expr, Function, InTarget, Interval, Query, Select,
+        SetExpr, Value, ValueWithSpan,
+    },
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
@@ -259,6 +262,74 @@ pub(crate) fn expression_evaluation<DB: sql_traits::traits::DatabaseLike>(
         &mut ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
         &Guarantees::new(),
     )
+}
+
+/// The operands of `left op right` with each bare string literal PostgreSQL's
+/// operator resolution reads as an interval, a date, a timestamp or a time
+/// typed as it reads it, an interval as an `INTERVAL` literal and the others
+/// as a cast. `None` when no operand is such a literal or the operator does
+/// not resolve in the statement's scope.
+///
+/// # Errors
+///
+/// Returns a reference's scope refusal.
+pub(crate) fn typed_literal_operands<DB: sql_traits::traits::DatabaseLike>(
+    (left, op, right): (&Expr, &BinaryOperator, &Expr),
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<(Expr, Expr)>, Error> {
+    let literal = |operand: &Expr| {
+        matches!(operand, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_), .. }))
+    };
+    if !literal(left) && !literal(right) {
+        return Ok(None);
+    }
+    let expression = Expr::BinaryOp {
+        left: Box::new(left.clone()),
+        op: op.clone(),
+        right: Box::new(right.clone()),
+    };
+    let mut context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
+    let Some(resolution) = context.operator_coercions(&expression)? else { return Ok(None) };
+    let typed = |operand: &Expr, coercion: Option<&Coercion<CastHandle<'_, DB>, CatalogType>>| {
+        match coercion.and_then(|coercion| coercion.steps.first())? {
+            CoercionStep::LiteralInput {
+                type_name:
+                    Type::Builtin(
+                        read_as @ (BuiltinType::Date
+                        | BuiltinType::Timestamp(_)
+                        | BuiltinType::TimestampTz(_)
+                        | BuiltinType::Time(_)),
+                    ),
+            } => {
+                Some(Expr::Cast {
+                    kind: CastKind::DoubleColon,
+                    expr: Box::new(operand.clone()),
+                    data_type: parse_type_name(&read_as.to_string())?,
+                    format: None,
+                })
+            }
+            CoercionStep::LiteralInput { type_name: Type::Builtin(BuiltinType::Interval(_)) } => {
+                Some(Expr::Interval(Interval {
+                    value: Box::new(operand.clone()),
+                    leading_field: None,
+                    leading_precision: None,
+                    last_field: None,
+                    fractional_seconds_precision: None,
+                }))
+            }
+            _ => None,
+        }
+    };
+    let typed_left = literal(left).then(|| typed(left, resolution.left.as_ref())).flatten();
+    let typed_right = literal(right).then(|| typed(right, resolution.right.as_ref())).flatten();
+    if typed_left.is_none() && typed_right.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((
+        typed_left.unwrap_or_else(|| left.clone()),
+        typed_right.unwrap_or_else(|| right.clone()),
+    )))
 }
 
 /// Normalizes literal casts in the expression's own scope.

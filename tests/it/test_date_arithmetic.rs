@@ -183,3 +183,59 @@ fn date_part_with_a_non_literal_field_is_refused() {
         "the refusal should name the function and the expected form: {error}"
     );
 }
+
+/// PostgreSQL reads a bare string beside a date, a timestamp or a time as
+/// the operand its operator resolution picks. PostgreSQL 18 answers 2, 6,
+/// 2026-08-01 11:30:00 and 13:30:00, and NULL for the NULL row.
+#[test]
+fn a_bare_string_operand_reads_as_the_type_the_operator_resolves() {
+    for (expression, expected) in [
+        ("d1 - '2026-07-30'", "2"),
+        ("'2026-08-07' - d1", "6"),
+        ("ts1 + '01:30'", "2026-08-01 11:30:00"),
+        ("tm1 + '01:30'", "13:30:00"),
+    ] {
+        assert_eq!(eval(expression, 1).as_deref(), Some(expected), "{expression}");
+        assert_eq!(eval(expression, 2), None, "{expression}");
+    }
+}
+
+/// PostgreSQL 18 reads each bare string as the left operand's type and
+/// answers an interval, which SQLite has no type for.
+#[test]
+fn a_bare_string_read_as_a_timestamp_or_time_difference_is_refused() {
+    for expression in [
+        "ts1 - '2026-08-01 09:00'",
+        "tm1 - '11:00'",
+        "TIMESTAMPTZ '2026-08-01 10:00+00' - '2026-08-01 09:00+00'",
+    ] {
+        let message = refusal(expression);
+        assert!(message.contains("yields an interval"), "{expression} {message}");
+    }
+}
+
+/// PostgreSQL 18 reads `'1 day'` beside `date -` as a date and refuses it,
+/// so only the parsed catalog holds the statement.
+#[test]
+fn a_bare_string_read_as_an_invalid_date_is_refused() {
+    let message = refusal("d1 - '1 day'");
+    assert!(message.contains("1 day"), "{message}");
+}
+
+/// A bare string PostgreSQL reads as an integer keeps ordinary arithmetic.
+/// PostgreSQL 18 answers 8 and -3, and NULL for the NULL row.
+#[test]
+fn a_bare_string_read_as_an_integer_keeps_ordinary_arithmetic() {
+    for (expression, expected) in [("n + '1'", "8"), ("n - '10'", "-3")] {
+        assert_eq!(eval(expression, 1).as_deref(), Some(expected), "{expression}");
+        assert_eq!(eval(expression, 2), None, "{expression}");
+    }
+}
+
+/// PostgreSQL 18 refuses the literal beside a computed date with
+/// `date/time field value out of range: "2026-13-01"`.
+#[test]
+fn a_month_out_of_range_beside_a_computed_date_is_refused() {
+    let message = refusal("(d1 + 1) = '2026-13-01'");
+    assert!(message.contains("out of range"), "{message}");
+}

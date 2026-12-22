@@ -3510,6 +3510,56 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             &resolved, left, right, schema, options, emit,
         );
     }
+    if matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    ) {
+        let literal_and_operand = if single_quoted_literal(right).is_some() {
+            Some((right, left, false))
+        } else if single_quoted_literal(left).is_some() {
+            Some((left, right, true))
+        } else {
+            None
+        };
+        if let Some((literal, operand, literal_first)) = literal_and_operand
+            && !matches!(operand, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            && let Some(kind) =
+                crate::impls::temporal_arithmetic::temporal_kind_of(operand, schema, options)
+        {
+            use crate::impls::{
+                temporal_arithmetic::TemporalKind, temporal_literals::TemporalLiteralKind,
+            };
+            let kind = match kind {
+                TemporalKind::Date => TemporalLiteralKind::Date,
+                TemporalKind::Timestamp | TemporalKind::TimestampTz => {
+                    TemporalLiteralKind::Timestamp {
+                        zoned: kind == TemporalKind::TimestampTz,
+                        precision: None,
+                    }
+                }
+                TemporalKind::Time { zoned } => {
+                    TemporalLiteralKind::Time { zoned, precision: None }
+                }
+            };
+            let literal = crate::impls::shared_helpers::normalize_temporal_literal_expr(
+                kind,
+                literal.translate_with_warnings(schema, options, emit)?,
+                Some(crate::impls::shared_helpers::ZoneSite { schema, options }),
+            )?;
+            let operand = operand.translate_with_warnings(schema, options, emit)?;
+            let (left, right) = if literal_first { (literal, operand) } else { (operand, literal) };
+            return Ok(Expr::BinaryOp {
+                left: Box::new(left),
+                op: op.clone(),
+                right: Box::new(right),
+            });
+        }
+    }
     // Interval arithmetic answers before the NUMERIC rules, which would read
     // a scaled factor beside an interval as minor units of a NUMERIC result.
     if matches!(
@@ -4330,6 +4380,11 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     // 3. Unrecognised interval notation (HH:MM:SS, ISO P-forms): emit a message
     //    naming the verbose form instead of blaming INTERVAL wholesale.
     if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
+        if let Some((left, right)) =
+            crate::impls::scope_context::typed_literal_operands((left, op, right), schema, options)?
+        {
+            return translate_binary_op(&left, op, &right, schema, options, emit);
+        }
         let negating = matches!(op, BinaryOperator::Minus);
 
         // Case 1: INTERVAL on the left commutes (addition only). Two
