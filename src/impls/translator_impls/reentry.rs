@@ -162,23 +162,46 @@ fn marker_name(table: &ObjectName, suffix: &str) -> ObjectName {
 
 /// Deletes the records of the row a `BEFORE UPDATE` trigger skips that no
 /// frame claimed, from `records`.
-pub(crate) fn clear_unclaimed(records: &ObjectName) -> Statement {
+pub(crate) fn clear_unclaimed(records: &ObjectName, identity: &str) -> Statement {
     ast_builder::delete(
         records.clone(),
         Some(Expr::BinaryOp {
-            left: Box::new(marks_row("NEW")),
+            left: Box::new(marks_row("NEW", identity)),
             op: BinaryOperator::And,
             right: Box::new(is_null(Expr::Identifier(Ident::new(FRAME)))),
         }),
     )
 }
 
-/// `row_id = NEW.rowid`, selecting the marker of the row being written.
-pub(crate) fn marks_row(row: &str) -> Expr {
+/// The unshadowed SQLite row identity of a table.
+pub(crate) fn row_identity<DB: sql_traits::traits::DatabaseLike>(
+    table: &ObjectName,
+    schema: &DB,
+) -> Result<&'static str, crate::errors::Error> {
+    use sql_traits::traits::{ColumnLike, TableLike};
+    let table = crate::impls::object_name::resolve_translation_table(schema, table)?
+        .expect("row maintenance belongs to a declared table");
+    let mut aliases = [Some("rowid"), Some("_rowid_"), Some("oid")];
+    for column in table.columns(schema)? {
+        for alias in &mut aliases {
+            if alias.is_some_and(|alias| column.column_name().eq_ignore_ascii_case(alias)) {
+                *alias = None;
+            }
+        }
+    }
+    aliases.into_iter().flatten().next().ok_or_else(|| {
+        crate::errors::Error::forward_refusal(
+            "Trigger maintenance requires an unshadowed SQLite row identity.".to_string(),
+        )
+    })
+}
+
+/// Selects the marker of the row being written.
+pub(crate) fn marks_row(row: &str, identity: &str) -> Expr {
     Expr::BinaryOp {
         left: Box::new(Expr::Identifier(Ident::new(ROW))),
         op: BinaryOperator::Eq,
-        right: Box::new(Expr::CompoundIdentifier(vec![Ident::new(row), Ident::new("rowid")])),
+        right: Box::new(Expr::CompoundIdentifier(vec![Ident::new(row), Ident::new(identity)])),
     }
 }
 
@@ -196,17 +219,22 @@ fn no_marker(marker: &ObjectName, selection: Expr) -> Expr {
 
 /// The condition holding unless `marker` holds the `rowid` of `row`, `NEW` or
 /// `OLD`, so unless the row is a maintenance body's own write.
-pub(crate) fn unmarked(marker: &ObjectName, row: &str) -> Expr {
-    no_marker(marker, marks_row(row))
+pub(crate) fn unmarked(marker: &ObjectName, row: &str, identity: &str) -> Expr {
+    no_marker(marker, marks_row(row, identity))
 }
 
 /// The condition holding unless `marker` holds the `rowid` of `row` for the
 /// body running after `event`, so unless the row is that body's own write.
-pub(crate) fn unmarked_after(marker: &ObjectName, row: &str, event: MaintainedEvent) -> Expr {
+pub(crate) fn unmarked_after(
+    marker: &ObjectName,
+    row: &str,
+    event: MaintainedEvent,
+    identity: &str,
+) -> Expr {
     no_marker(
         marker,
         Expr::BinaryOp {
-            left: Box::new(marks_row(row)),
+            left: Box::new(marks_row(row, identity)),
             op: BinaryOperator::And,
             right: Box::new(Expr::BinaryOp {
                 left: Box::new(Expr::Identifier(Ident::new(EVENT))),
@@ -217,9 +245,8 @@ pub(crate) fn unmarked_after(marker: &ObjectName, row: &str, event: MaintainedEv
     )
 }
 
-/// Records `NEW.rowid` in `marker` before the maintenance body running after
-/// `event` makes its `UPDATE`.
-pub(crate) fn mark(marker: &ObjectName, event: MaintainedEvent) -> Statement {
+/// Records the row identity before the maintenance body's `UPDATE`.
+pub(crate) fn mark(marker: &ObjectName, event: MaintainedEvent, identity: &str) -> Statement {
     ast_builder::insert(
         marker.clone(),
         [ROW, EVENT]
@@ -227,7 +254,7 @@ pub(crate) fn mark(marker: &ObjectName, event: MaintainedEvent) -> Statement {
             .map(|column| ObjectName(vec![ObjectNamePart::Identifier(Ident::new(column))]))
             .collect(),
         ast_builder::values(vec![vec![
-            Expr::CompoundIdentifier(vec![Ident::new("NEW"), Ident::new("rowid")]),
+            Expr::CompoundIdentifier(vec![Ident::new("NEW"), Ident::new(identity)]),
             string_literal(event.keyword()),
         ]]),
     )
@@ -235,8 +262,8 @@ pub(crate) fn mark(marker: &ObjectName, event: MaintainedEvent) -> Statement {
 
 /// Clears the marker [`mark`] recorded, after the maintenance body's
 /// `UPDATE`.
-pub(crate) fn unmark(marker: &ObjectName) -> Statement {
-    ast_builder::delete(marker.clone(), Some(marks_row("NEW")))
+pub(crate) fn unmark(marker: &ObjectName, identity: &str) -> Statement {
+    ast_builder::delete(marker.clone(), Some(marks_row("NEW", identity)))
 }
 
 /// The marker table of `table`'s view's forwarding insert.

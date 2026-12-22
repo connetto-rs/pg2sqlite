@@ -3118,9 +3118,10 @@ fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         (using.unwrap_or(PolicyPredicate::AllowAll), visible, check, read_back)
     };
     let marker = super::reentry::marker_table(&stored_table_name(table));
+    let identity = super::reentry::row_identity(&stored_table_name(table), schema)?;
     let unmarked_after = |event| {
         maintains(table, schema, options, event)
-            .then(|| super::reentry::unmarked_after(&marker, "OLD", event))
+            .then(|| super::reentry::unmarked_after(&marker, "OLD", event, identity))
     };
     // The existing row answers to the policies of the caller's statement.
     let existing = [Some(using), visible].into_iter().flatten();

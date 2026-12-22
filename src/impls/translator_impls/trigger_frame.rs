@@ -87,8 +87,8 @@ fn columns(names: &[&str]) -> Vec<ObjectName> {
         .collect()
 }
 
-fn new_rowid() -> Expr {
-    Expr::CompoundIdentifier(vec![Ident::new("NEW"), Ident::new("rowid")])
+fn new_rowid(identity: &str) -> Expr {
+    Expr::CompoundIdentifier(vec![Ident::new("NEW"), Ident::new(identity)])
 }
 
 fn equals(left: Expr, right: Expr) -> Expr {
@@ -112,22 +112,22 @@ fn subquery(projection: Expr, records: &ObjectName, selection: Expr) -> Expr {
 }
 
 /// The `id` of the innermost frame open on the row.
-fn frame_id(records: &ObjectName) -> Expr {
+fn frame_id(records: &ObjectName, identity: &str) -> Expr {
     subquery(
         crate::impls::function_helpers::simple_function_expr("max", vec![identifier("id")], None),
         records,
-        and(marks_row("NEW"), equals(identifier(MEMBER), Member::Frame.code())),
+        and(marks_row("NEW", identity), equals(identifier(MEMBER), Member::Frame.code())),
     )
 }
 
 /// Whether the current frame holds a record of `member`.
-fn recorded(records: &ObjectName, member: Member) -> Expr {
+fn recorded(records: &ObjectName, member: Member, identity: &str) -> Expr {
     Expr::Exists {
         subquery: Box::new(crate::impls::query_builder::single_expr_query(
             Expr::Value(sqlparser::ast::Value::Number("1".to_string(), false).into()),
             from_relation(plain_table_factor(records.clone())),
             Some(and(
-                equals(identifier(FRAME), frame_id(records)),
+                equals(identifier(FRAME), frame_id(records, identity)),
                 equals(identifier(MEMBER), member.code()),
             )),
         )),
@@ -141,11 +141,12 @@ fn record(
     member: Member,
     framed: bool,
     condition: Option<Expr>,
+    identity: &str,
 ) -> Statement {
-    let mut values = vec![new_rowid(), member.code()];
+    let mut values = vec![new_rowid(identity), member.code()];
     let mut targets = vec![ROW, MEMBER];
     if framed {
-        values.push(frame_id(records));
+        values.push(frame_id(records, identity));
         targets.push(FRAME);
     }
     ast_builder::insert(
@@ -164,7 +165,13 @@ fn record(
 
 /// Records the value `column`, assigned at `position`, holds after the
 /// maintainers' writes.
-fn snapshot(records: &ObjectName, table: &ObjectName, column: &str, position: usize) -> Statement {
+fn snapshot(
+    records: &ObjectName,
+    table: &ObjectName,
+    column: &str,
+    position: usize,
+    identity: &str,
+) -> Statement {
     ast_builder::insert(
         records.clone(),
         columns(&[ROW, MEMBER, VALUE, FRAME]),
@@ -172,20 +179,25 @@ fn snapshot(records: &ObjectName, table: &ObjectName, column: &str, position: us
             None,
             SetExpr::Select(Box::new(make_simple_select(
                 ast_builder::select_items(vec![
-                    new_rowid(),
+                    new_rowid(identity),
                     Member::Written(position).code(),
                     Expr::Identifier(Ident::with_quote('"', column)),
-                    frame_id(records),
+                    frame_id(records, identity),
                 ]),
                 from_relation(plain_table_factor(table.clone())),
-                Some(equals(identifier("rowid"), new_rowid())),
+                Some(equals(identifier(identity), new_rowid(identity))),
             ))),
         ),
     )
 }
 
 /// Reads each `NEW.<column>` of `assigned` as the maintainers wrote it.
-fn read_written<V: WalkMut>(node: &mut V, records: &ObjectName, assigned: &[String]) {
+fn read_written<V: WalkMut>(
+    node: &mut V,
+    records: &ObjectName,
+    assigned: &[String],
+    identity: &str,
+) {
     let _ = walk_expressions_mut(node, |expr| {
         if let Expr::CompoundIdentifier(parts) = expr
             && let [row, column] = parts.as_slice()
@@ -197,7 +209,7 @@ fn read_written<V: WalkMut>(node: &mut V, records: &ObjectName, assigned: &[Stri
                 identifier(VALUE),
                 records,
                 and(
-                    equals(identifier(FRAME), frame_id(records)),
+                    equals(identifier(FRAME), frame_id(records, identity)),
                     equals(identifier(MEMBER), Member::Written(position).code()),
                 ),
             );
@@ -277,6 +289,7 @@ impl Frame {
         context: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Vec<Statement>, Error> {
         let Self { table, mut maintainers, assigned, mut members, delivery } = self;
+        let identity = super::reentry::row_identity(&table, schema)?;
         if let Some(delivery) = &delivery {
             for member in maintainers.iter_mut().chain(&mut members) {
                 member.part.condition =
@@ -305,21 +318,21 @@ impl Frame {
                 TriggerPeriod::Before,
                 TriggerEvent::Update(named_columns.to_vec()),
                 true,
-                merge_conditions(delivery.clone(), Some(unmarked(&marker, "OLD"))),
-                vec![record(&records, Member::Named(position), false, None)],
+                merge_conditions(delivery.clone(), Some(unmarked(&marker, "OLD", identity))),
+                vec![record(&records, Member::Named(position), false, None, identity)],
             ));
         }
 
-        let mut statements = vec![record(&records, Member::Frame, false, None)];
+        let mut statements = vec![record(&records, Member::Frame, false, None, identity)];
         if !twins.is_empty() {
             statements.push(ast_builder::update(
                 records.clone(),
                 vec![Assignment {
                     target: AssignmentTarget::ColumnName(columns(&[FRAME]).remove(0)),
-                    value: frame_id(&records),
+                    value: frame_id(&records, identity),
                 }],
                 Some(and(
-                    and(marks_row("NEW"), is_null(identifier(FRAME))),
+                    and(marks_row("NEW", identity), is_null(identifier(FRAME))),
                     Expr::BinaryOp {
                         left: Box::new(identifier(MEMBER)),
                         op: BinaryOperator::NotEq,
@@ -331,7 +344,7 @@ impl Frame {
         // PostgreSQL runs each BEFORE trigger on the row the previous one
         // returned.
         for (position, member) in maintainers.into_iter().enumerate() {
-            let (decision, run) = decide(&records, position, &member);
+            let (decision, run) = decide(&records, position, &member, identity);
             statements.extend(decision);
             statements.extend(run_guarded(body(member.part), run.as_ref())?);
         }
@@ -339,22 +352,22 @@ impl Frame {
             assigned
                 .iter()
                 .enumerate()
-                .map(|(position, column)| snapshot(&records, &target, column, position)),
+                .map(|(position, column)| snapshot(&records, &target, column, position, identity)),
         );
         let mut key_events = super::hidden_referenced_rows::body_statement_keys::record(
             &target, &event, schema, context,
         )?;
-        read_written(&mut key_events, &records, &assigned);
+        read_written(&mut key_events, &records, &assigned, identity);
         statements.extend(key_events);
         for member in &mut members {
-            read_written(&mut member.part.condition, &records, &assigned);
-            read_written(&mut member.part.statements, &records, &assigned);
+            read_written(&mut member.part.condition, &records, &assigned, identity);
+            read_written(&mut member.part.statements, &records, &assigned, identity);
         }
         // PostgreSQL decides every AFTER trigger at the write, before any runs.
         let decided: Vec<_> = members
             .iter()
             .enumerate()
-            .map(|(index, member)| decide(&records, first_member + index, member))
+            .map(|(index, member)| decide(&records, first_member + index, member, identity))
             .collect();
         let mut runs = Vec::with_capacity(decided.len());
         for (decision, run) in decided {
@@ -367,7 +380,7 @@ impl Frame {
         for column in [FRAME, "id"] {
             statements.push(ast_builder::delete(
                 records.clone(),
-                Some(equals(identifier(column), frame_id(&records))),
+                Some(equals(identifier(column), frame_id(&records, identity))),
             ));
         }
 
@@ -379,7 +392,7 @@ impl Frame {
             TriggerPeriod::After,
             event,
             true,
-            merge_conditions(delivery, skip_maintained.then(|| unmarked(&marker, "OLD"))),
+            merge_conditions(delivery, skip_maintained.then(|| unmarked(&marker, "OLD", identity))),
             statements,
         ));
         Ok(twins)
@@ -392,9 +405,10 @@ fn decide(
     records: &ObjectName,
     position: usize,
     member: &FrameMember,
+    identity: &str,
 ) -> (Option<Statement>, Option<Expr>) {
     let claimed = (!named_columns(&member.part).is_empty())
-        .then(|| recorded(records, Member::Named(position)));
+        .then(|| recorded(records, Member::Named(position), identity));
     let condition = match (member.part.condition.clone(), claimed) {
         (Some(condition), Some(claimed)) => Some(and(condition, claimed)),
         (condition, claimed) => condition.or(claimed),
@@ -403,7 +417,10 @@ fn decide(
         None => (None, None),
         Some(condition) => {
             let run = Member::Run(position);
-            (Some(record(records, run, true, Some(condition))), Some(recorded(records, run)))
+            (
+                Some(record(records, run, true, Some(condition), identity)),
+                Some(recorded(records, run, identity)),
+            )
         }
     }
 }

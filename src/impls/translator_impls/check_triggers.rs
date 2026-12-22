@@ -116,6 +116,7 @@ pub(crate) struct TriggerConstraints {
     relation: String,
     /// The table's marker table, holding the rows its filling triggers write.
     marker: ObjectName,
+    identity: &'static str,
     constraints: Vec<TriggerConstraint>,
 }
 
@@ -171,7 +172,13 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     })?;
     constraints.extend(stored_checks);
     let marker = marker_table(&create_table.name);
-    Ok((table, TriggerConstraints { relation, marker, constraints }))
+    let identity =
+        if constraints.iter().any(|constraint| matches!(constraint.judged, Judged::Stored)) {
+            super::reentry::row_identity(&create_table.name, schema)?
+        } else {
+            "rowid"
+        };
+    Ok((table, TriggerConstraints { relation, marker, identity, constraints }))
 }
 
 /// What `split` answers for `table`, the table still borrowed when `split`
@@ -213,7 +220,7 @@ pub(crate) fn and(left: Expr, right: Expr) -> Expr {
 /// `table` holds at the written row's `rowid`. A column is named through the
 /// table where `broken` reads another relation, whose columns a bare name
 /// could reach.
-fn breaks_stored(table: &ObjectName, mut broken: Expr) -> Expr {
+fn breaks_stored(table: &ObjectName, mut broken: Expr, identity: &str) -> Expr {
     let nests = sql_traits::utils::walk::walk_expressions(&broken, |node| {
         if matches!(
             node,
@@ -245,9 +252,9 @@ fn breaks_stored(table: &ObjectName, mut broken: Expr) -> Expr {
         ControlFlow::Continue(())
     });
     let at_row = Expr::BinaryOp {
-        left: Box::new(Expr::Identifier(Ident::new("rowid"))),
+        left: Box::new(Expr::Identifier(Ident::new(identity))),
         op: BinaryOperator::Eq,
-        right: Box::new(Expr::CompoundIdentifier(vec![Ident::new("NEW"), Ident::new("rowid")])),
+        right: Box::new(Expr::CompoundIdentifier(vec![Ident::new("NEW"), Ident::new(identity)])),
     };
     Expr::Exists {
         subquery: Box::new(single_expr_query(
@@ -275,7 +282,7 @@ impl TriggerConstraints {
         table: &ObjectName,
         options: &TranslationContext<'_, DB>,
     ) -> Vec<Statement> {
-        let Self { relation, marker, constraints } = self;
+        let Self { relation, marker, identity, constraints } = self;
         constraints
             .into_iter()
             .flat_map(|constraint| {
@@ -286,7 +293,10 @@ impl TriggerConstraints {
                     Judged::Stored => {
                         (
                             TriggerPeriod::After,
-                            and(unmarked(&marker, "NEW"), breaks_stored(table, broken)),
+                            and(
+                                unmarked(&marker, "NEW", identity),
+                                breaks_stored(table, broken, identity),
+                            ),
                         )
                     }
                 };

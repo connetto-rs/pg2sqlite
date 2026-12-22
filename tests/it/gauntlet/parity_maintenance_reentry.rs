@@ -175,6 +175,44 @@ fn update_trigger(key: &str, body: &str) -> String {
     )
 }
 
+#[test]
+fn a_shadowed_rowid_preserves_maintenance_identity() {
+    for columns in ["rowid TEXT DEFAULT 'shadow'", "rowid TEXT, _rowid_ TEXT"] {
+        assert_agree(
+            &format!(
+                "CREATE TABLE items (id INT PRIMARY KEY, {columns}, tag TEXT, note TEXT);
+                 CREATE FUNCTION maintain() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN NEW.tag := NEW.tag || '!'; RETURN NEW; END $$;
+                 CREATE TRIGGER items_maintain BEFORE INSERT OR UPDATE ON items
+                     FOR EACH ROW EXECUTE FUNCTION maintain();"
+            ),
+            &[
+                Step::Insert { id: 1, tag: "a", note: None },
+                Step::Read,
+                set_tag(1, "b"),
+                Step::Read,
+            ],
+        );
+    }
+}
+
+#[test]
+fn maintenance_without_an_accessible_row_identity_is_refused() {
+    let batch = "CREATE TABLE items (rowid TEXT, _rowid_ TEXT, oid TEXT, tag TEXT);
+                 CREATE FUNCTION maintain() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN NEW.tag := NEW.tag || '!'; RETURN NEW; END $$;
+                 CREATE TRIGGER items_maintain BEFORE INSERT ON items
+                     FOR EACH ROW EXECUTE FUNCTION maintain();";
+    let mut postgres = postgres_harness::fresh_database();
+    postgres_harness::apply(&mut postgres, batch).expect("PostgreSQL accepts the table");
+    let error = Pg2Sqlite::default()
+        .sql(batch)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect_err("maintenance requires a row identity");
+    assert!(error.to_string().contains("unshadowed SQLite row identity"), "{error}");
+}
+
 /// On the trigger's own write `OLD` is the caller's row, so a value read from
 /// `OLD` differs there from the one the trigger stored.
 #[test]
