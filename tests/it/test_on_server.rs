@@ -172,6 +172,39 @@ fn stored_catalog_names_print_alike_over_both_catalogs() {
     );
 }
 
+#[test]
+fn named_helper_arguments_preserve_parameter_order_over_both_catalogs() {
+    for call in ["combine(last => 2, first => 7)", "combine(last := 2, first := 7)"] {
+        let sql = format!(
+            "CREATE FUNCTION combine(first INTEGER, last INTEGER) RETURNS INTEGER
+             LANGUAGE sql IMMUTABLE AS $$ SELECT first * 10 + last $$;
+             SELECT {call};"
+        );
+        let expected = with_database(|connection| {
+            connection.batch_execute(&sql).expect("the batch runs");
+            diesel::select(diesel::dsl::sql::<diesel::sql_types::Integer>(call))
+                .get_result::<i32>(connection)
+                .expect("the helper runs")
+        });
+        let options = Pg2SqliteOptions::default();
+        for script in [
+            local(&sql).translate_to_sql(&options),
+            on_server(&sql, |server| server.translate_to_sql(&options)),
+        ] {
+            let script = script.expect("the named call translates");
+            let (position, query) = script
+                .iter()
+                .enumerate()
+                .find(|(_, statement)| statement.starts_with("SELECT "))
+                .expect("the translated query");
+            let mut connection = crate::helpers::applied_script(&script, Some(position));
+            let row = crate::helpers::raw_query::query_row(&mut connection, query, [])
+                .expect("the helper runs");
+            assert_eq!(row.get::<i32>(0), expected);
+        }
+    }
+}
+
 mod overloaded_calls {
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, connection::SimpleConnection};
 

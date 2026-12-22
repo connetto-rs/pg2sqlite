@@ -598,8 +598,7 @@ fn a_call_with_a_clause_only_an_aggregate_takes_is_refused() {
 }
 
 #[test]
-fn arguments_other_than_positional_are_refused() {
-    assert_refused(OWNS, "authz.owns(v => owner_id)", "authz.owns()", "only positional arguments");
+fn a_distinct_argument_list_is_refused() {
     let error = trigger_refusal(OWNS, "authz.owns(DISTINCT NEW.owner_id)");
     assert!(
         error.contains("authz.owns()") && error.contains("only positional arguments"),
