@@ -2825,8 +2825,8 @@ impl<'f, DB: DatabaseLike> Arguments<'f, DB> {
     ///
     /// # Errors
     ///
-    /// Refuses named arguments, a parameter other than `IN`, and an argument
-    /// count the declaration does not take.
+    /// Refuses a parameter other than `IN` and an argument count the
+    /// declaration does not take.
     pub(crate) fn of(
         call: &Function,
         helper: &'f DB::Function,
@@ -2854,15 +2854,24 @@ impl<'f, DB: DatabaseLike> Arguments<'f, DB> {
         helper: &'f DB::Function,
         schema: &'f DB,
     ) -> Result<Self, Error> {
-        let written: Vec<&Expr> = list
+        let written: Vec<(Option<&Ident>, &Expr)> = list
             .iter()
             .map(|argument| {
                 match argument {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expression)) => Ok(expression),
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expression)) => {
+                        Ok((None, expression))
+                    }
+                    FunctionArg::Named { name, arg: FunctionArgExpr::Expr(expression), .. }
+                    | FunctionArg::ExprNamed {
+                        name: Expr::Identifier(name),
+                        arg: FunctionArgExpr::Expr(expression),
+                        ..
+                    } => Ok((Some(name), expression)),
                     other => Err(positional_only(name, other)),
                 }
             })
             .collect::<Result<_, _>>()?;
+        let positional = written.iter().take_while(|(named, _)| named.is_none()).count();
         if let Some((mode, (parameter, data_type))) = helper
             .argument_modes()
             .zip(helper.argument_names(schema).zip(helper.argument_types(schema)))
@@ -2888,8 +2897,24 @@ impl<'f, DB: DatabaseLike> Arguments<'f, DB> {
             .zip(helper.argument_defaults())
             .enumerate()
             .map(|(position, ((parameter, data_type), default))| {
-                let written = match written.get(position) {
-                    Some(argument) => (*argument).clone(),
+                let passed = if position < positional {
+                    written.get(position)
+                } else {
+                    parameter.as_ref().and_then(|parameter| {
+                        written[positional..].iter().find(|(named, _)| {
+                            named.is_some_and(|named| {
+                                identifiers_match(
+                                    &named.value,
+                                    named.quote_style.is_some(),
+                                    parameter.name(),
+                                    parameter.name_is_quoted(),
+                                )
+                            })
+                        })
+                    })
+                };
+                let written = match passed {
+                    Some((_, argument)) => (*argument).clone(),
                     None => {
                         default.cloned().ok_or_else(|| {
                             refusal(name, "is passed fewer arguments than it declares")
