@@ -186,13 +186,9 @@ fn create_schema_filtered() {
     assert_eq!(count, 0, "CREATE SCHEMA should be filtered");
 }
 
-/// `SET search_path` decides which table a bare name means, so dropping it
-/// could change which table a later statement reads. Inverted from
-/// `set_statement_filtered`, which pinned the silent drop.
 #[test]
-fn set_search_path_is_rejected() {
-    let error = translate("SET search_path TO myschema;").expect_err("SET must be reported");
-    assert!(error.contains("search_path"), "expected the error to name the setting, got {error}");
+fn set_search_path_is_consumed() {
+    assert_eq!(translate_count("SET search_path TO myschema;").unwrap(), 0);
 }
 
 /// A setting that only governs how long a statement may run cannot change its

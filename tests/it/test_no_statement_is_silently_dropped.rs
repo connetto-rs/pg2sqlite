@@ -159,6 +159,7 @@ const CASES: &[Case] = &[
         "DROP POLICY p ON t",
     ),
     consumed(TABLE, SCHEMA),
+    consumed(TABLE, "SET search_path TO s"),
     consumed(TABLE_AND_ROLE, "ALTER TABLE t OWNER TO r"),
     consumed(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); CREATE VIEW v AS SELECT id FROM t; \
@@ -320,7 +321,6 @@ const CASES: &[Case] = &[
     rejected("DROP PROCEDURE p"),
     rejected("DO $$ BEGIN PERFORM 1; END $$"),
     // Rejected: session state.
-    rejected("SET search_path TO s"),
     rejected("SET TIME ZONE 'UTC'"),
     rejected("SET row_security = off"),
     rejected("SET session_replication_role = replica"),
@@ -459,6 +459,7 @@ fn only_the_documented_statements_are_silent() {
             // Makes a qualified name resolvable. SQLite has no schema to
             // create, so the qualifier is stripped instead.
             "CREATE SCHEMA s;",
+            "SET search_path TO s",
             // Read by row-level security, which exempts a table's owner and
             // reads a plain view's tables as the view's owner.
             "ALTER TABLE t OWNER TO r",

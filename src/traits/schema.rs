@@ -142,9 +142,7 @@ mod tests {
         }
     }
 
-    /// The resolver, unlike the translator that refuses `SET search_path`,
-    /// answers an unqualified reference from whichever schema the recorded
-    /// path names.
+    /// Resolves an unqualified reference through the recorded search path.
     #[test]
     fn function_body_follows_the_search_path_for_an_unqualified_name() {
         let sql = r#"

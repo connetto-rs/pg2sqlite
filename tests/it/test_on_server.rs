@@ -81,6 +81,49 @@ fn refusal(sql: &str) -> pg2sqlite::postgres::ServerRefusal {
 }
 
 #[test]
+fn batch_search_path_resolves_each_statement_over_both_catalogs() {
+    let sql = "
+        CREATE SCHEMA first;
+        CREATE SCHEMA second;
+        CREATE TABLE first.first_items (value INTEGER);
+        CREATE TABLE second.second_items (value INTEGER);
+        SET search_path TO first;
+        INSERT INTO first_items VALUES (11);
+        SET search_path TO second;
+        INSERT INTO second_items VALUES (22);
+        SELECT (SELECT value FROM first.first_items), (SELECT value FROM second.second_items);";
+    let expected = with_database(|connection| {
+        connection.batch_execute(sql).expect("the batch runs");
+        diesel::select((
+            diesel::dsl::sql::<diesel::sql_types::Integer>("(SELECT value FROM first.first_items)"),
+            diesel::dsl::sql::<diesel::sql_types::Integer>(
+                "(SELECT value FROM second.second_items)",
+            ),
+        ))
+        .get_result::<(i32, i32)>(connection)
+        .expect("the values read")
+    });
+    let options = Pg2SqliteOptions::default();
+    for script in [
+        local(sql).translate_to_sql(&options),
+        on_server_in_schemas(sql, &["public", "first", "second"], |server| {
+            server.translate_to_sql(&options)
+        }),
+    ] {
+        let script = script.expect("the batch translates");
+        let (position, query) = script
+            .iter()
+            .enumerate()
+            .find(|(_, statement)| statement.starts_with("SELECT "))
+            .expect("the translated query");
+        let mut connection = crate::helpers::applied_script(&script, Some(position));
+        let row = crate::helpers::raw_query::query_row(&mut connection, query, [])
+            .expect("the values read");
+        assert_eq!((row.get::<i32>(0), row.get::<i32>(1)), expected);
+    }
+}
+
+#[test]
 fn literal_text_casts_preserve_default_and_comparison_values() {
     with_database(|connection| {
         connection

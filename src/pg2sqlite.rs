@@ -1728,7 +1728,13 @@ impl Pg2Sqlite {
         let mut events = Vec::new();
         for (index, written) in statements.enumerate() {
             let statement = written.statement();
-            if Self::changes_columns(statement) || Self::adds_foreign_key(statement) {
+            if Self::changes_columns(statement)
+                || Self::adds_foreign_key(statement)
+                || matches!(
+                    statement,
+                    Statement::Set(_) | Statement::Commit { .. } | Statement::Rollback { .. }
+                )
+            {
                 let before = shared_snapshot(&mut input, current)?;
                 bindings.push(ColumnChange { index, before });
             }
