@@ -5,7 +5,10 @@ use core::ops::ControlFlow;
 use sql_traits::{
     errors::LookupError,
     structs::{IdentifierCase, TargetName, WrittenRelation},
-    traits::{DatabaseLike, FunctionLike, IndexLike, Relation, SequenceLike, TableLike, ViewLike},
+    traits::{
+        DatabaseLike, FunctionLike, IndexLike, Relation, SchemaLike, SequenceLike, TableLike,
+        UserDefinedTypeKind, UserDefinedTypeLike, ViewLike,
+    },
     utils::{
         identifier_resolution::{identifiers_match, is_temporary_schema},
         walk::{WalkMut, walk_expressions, walk_expressions_mut},
@@ -439,18 +442,89 @@ pub(crate) fn resolve_stored_table<'a, DB: sql_traits::traits::DatabaseLike>(
     Ok(schema.table_by_target(target, schema.identifier_case())?)
 }
 
+/// The stored name a table declaration takes.
+fn declared_target(create_table: &CreateTable) -> TargetName<'_> {
+    let target = TargetName::new(create_table.table_name(), create_table.table_name_is_quoted());
+    match create_table.table_schema() {
+        Some(schema_name) => target.with_schema(schema_name, create_table.table_schema_is_quoted()),
+        None if create_table.is_temporary() => target.with_schema("pg_temp", false),
+        None => target,
+    }
+}
+
+/// The name a table declaration creates while `schema` holds the search path,
+/// an unqualified one landing in the first schema of the path that exists.
+fn creation_target<'a, DB: DatabaseLike>(
+    schema: &'a DB,
+    create_table: &'a CreateTable,
+) -> TargetName<'a> {
+    let target = declared_target(create_table);
+    if target.schema().is_some() {
+        return target;
+    }
+    let creation = schema.search_path().find(|&(entry, quoted)| {
+        is_temporary_schema(entry, quoted)
+            || schema.schemas().any(|declared| {
+                identifiers_match(declared.name(), declared.name_is_quoted(), entry, quoted)
+            })
+    });
+    let Some((entry, quoted)) = creation else { return target };
+    target.with_schema(entry, quoted)
+}
+
 /// Resolves a table declaration to the catalogue node for its stored owner.
 pub(crate) fn resolve_declared_table<'a, DB: sql_traits::traits::DatabaseLike>(
     schema: &'a DB,
     create_table: &CreateTable,
 ) -> Result<Option<&'a DB::Table>, LookupError> {
-    let target = TargetName::new(create_table.table_name(), create_table.table_name_is_quoted());
-    let target = match create_table.table_schema() {
-        Some(schema_name) => target.with_schema(schema_name, create_table.table_schema_is_quoted()),
-        None if create_table.is_temporary() => target.with_schema("pg_temp", false),
-        None => target,
+    schema.table_by_target(declared_target(create_table), IdentifierCase::AsWritten)
+}
+
+/// Whether a table, foreign table, view, sequence, index, key index or
+/// composite type of `schema` already takes the name a table declaration
+/// creates under the search path of `schema`.
+pub(crate) fn declared_name_is_taken<DB: DatabaseLike>(
+    schema: &DB,
+    create_table: &CreateTable,
+) -> bool {
+    const ONE_RELATION: &str = "a catalog holds one relation per schema and name";
+    const HELD: &str = "the catalog holds the tables it lists";
+    let target = creation_target(schema, create_table);
+    let case = IdentifierCase::AsWritten;
+    let named = |name: &str, quoted: bool, schema_name: Option<&str>, schema_quoted: bool| {
+        same_stored_target(&target, &{
+            let candidate = TargetName::new(name, quoted);
+            match schema_name {
+                Some(schema_name) => candidate.with_schema(schema_name, schema_quoted),
+                None => candidate,
+            }
+        })
     };
-    schema.table_by_target(target, IdentifierCase::AsWritten)
+    schema.table_by_target(target.clone(), case).expect(ONE_RELATION).is_some()
+        || schema.foreign_table_by_target(target.clone(), case).expect(ONE_RELATION).is_some()
+        || schema.view_by_target(target.clone(), case).expect(ONE_RELATION).is_some()
+        || schema.sequence_by_target(target.clone(), case).expect(ONE_RELATION).is_some()
+        || schema.indexes().any(|index| {
+            index.name().is_some_and(|name| {
+                named(name, index.name_is_quoted(), index.schema(), index.schema_is_quoted())
+            })
+        })
+        || schema.tables().any(|table| {
+            table.unique_indices(schema).expect(HELD).any(|key| {
+                key.backing_index_name(schema).expect(HELD).is_some_and(|name| {
+                    named(&name, key.name_is_quoted(), key.schema(), key.schema_is_quoted())
+                })
+            })
+        })
+        || schema.user_defined_types().any(|user_type| {
+            user_type.kind() == UserDefinedTypeKind::Composite
+                && named(
+                    user_type.name(),
+                    user_type.name_is_quoted(),
+                    user_type.schema(),
+                    user_type.schema_is_quoted(),
+                )
+        })
 }
 
 /// Quotes an SQL identifier with double quotes, escaping interior quotes.

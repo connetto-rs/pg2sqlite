@@ -635,6 +635,9 @@ fn byte_offset(text: &str, line_starts: &[usize], location: Location) -> usize {
         .map_or(text.len(), |(offset, _)| line_start + offset)
 }
 
+const REASON_TABLE_EXISTS: &str = "a relation of that name already exists, where PostgreSQL answers `relation already exists, skipping` and \
+     does nothing, so emitting nothing reproduces the server.";
+
 /// The schemas the batch builds.
 #[derive(Clone)]
 struct Snapshots<DB: crate::catalog::Catalog> {
@@ -1631,7 +1634,7 @@ impl Pg2Sqlite {
             crate::impls::refused_changes::reject_schema_changes(statements)?;
         }
         Self::reject_alter_view_as(statements)?;
-        let dispositions = crate::impls::transaction_blocks::analyse(statements)?;
+        let mut dispositions = crate::impls::transaction_blocks::analyse(statements)?;
 
         let mut options = options.clone();
         let had_rls_tables = match initial_schema {
@@ -1648,7 +1651,7 @@ impl Pg2Sqlite {
         let mut sources = Cow::Borrowed(statements.as_slice());
         let (input, mut snapshots) = Self::prepare_snapshots(
             self.source_statements(),
-            &mut sources,
+            (&mut sources, &mut dispositions),
             follows_triggers,
             input,
         )?;
@@ -1714,10 +1717,11 @@ impl Pg2Sqlite {
     /// The snapshots the translation of `statements` reads, each applied to
     /// `input`, and the ingestor after them. `current` holds the snapshot of
     /// `input` taken since it last changed, which every snapshot of the same
-    /// state shares.
+    /// state shares. A `CREATE TABLE IF NOT EXISTS` naming a table `input`
+    /// already holds becomes a no-op in `dispositions`.
     fn prepare_snapshots<'s, I: Ingestion>(
         statements: impl Iterator<Item = SourceStatement<'s>>,
-        sources: &mut Cow<'_, [Statement]>,
+        (sources, dispositions): (&mut Cow<'_, [Statement]>, &mut [Disposition]),
         follows_triggers: bool,
         mut input: I,
     ) -> Result<(I, Snapshots<I::Catalog>), crate::errors::Error> {
@@ -1728,6 +1732,18 @@ impl Pg2Sqlite {
         let mut events = Vec::new();
         for (index, written) in statements.enumerate() {
             let statement = written.statement();
+            if let Statement::CreateTable(create_table) = statement
+                && create_table.if_not_exists
+                && crate::impls::object_name::declared_name_is_taken(
+                    &*shared_snapshot(&mut input, current)?,
+                    create_table,
+                )
+            {
+                dispositions[index] = Disposition::DropNoOp {
+                    construct: "CREATE TABLE IF NOT EXISTS",
+                    reason: REASON_TABLE_EXISTS,
+                };
+            }
             if Self::changes_columns(statement)
                 || Self::adds_foreign_key(statement)
                 || matches!(
