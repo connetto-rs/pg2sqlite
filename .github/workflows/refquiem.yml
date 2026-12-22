@@ -25,10 +25,10 @@ jobs:
 
       # One scan of the root workspace, since every refquiem review replaces the
       # previous one on the pull request.
-      - uses: LucaCappelletti94/cargo-refquiem@4650b680f9c35f4f3341168427c5294513ff8c16 # v0.4.3
+      - uses: LucaCappelletti94/cargo-refquiem@2682e95e90b3e1039b97416874f739b0dacd7a1e # v0.4.4
         id: refquiem
         with:
-          version: 0.4.3
+          version: 0.4.4
           pr-number: ${{ github.event.pull_request.number }}
           mode: prepare
           payload: ${{ runner.temp }}/refquiem-payload
