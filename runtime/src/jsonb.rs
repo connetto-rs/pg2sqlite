@@ -138,31 +138,16 @@ impl JsonbFunctions {
 
 #[cfg(feature = "diesel")]
 mod registration {
-    use alloc::{boxed::Box, string::String};
+    use alloc::string::String;
 
     use diesel::{
         QueryResult,
-        serialize::{IsNull, Output, ToSql},
         sql_types::{Nullable, Text},
-        sqlite::{Sqlite, SqliteConnection, SqliteFunctionBehavior},
+        sqlite::{SqliteConnection, SqliteFunctionBehavior},
     };
-    use sql_values::postgres::JsonbError;
 
     use super::JsonbFunctions;
-
-    /// What a registered function answers for one argument.
-    #[derive(Debug)]
-    struct Answer(Result<Option<String>, JsonbError>);
-
-    impl ToSql<Nullable<Text>, Sqlite> for Answer {
-        fn to_sql<'b>(&'b self, out: &mut Output<'b, '_, Sqlite>) -> diesel::serialize::Result {
-            match &self.0 {
-                Ok(Some(text)) => <String as ToSql<Text, Sqlite>>::to_sql(text, out),
-                Ok(None) => Ok(IsNull::Yes),
-                Err(error) => Err(Box::new(*error)),
-            }
-        }
-    }
+    use crate::answer::Answer;
 
     impl JsonbFunctions {
         /// Registers [`canonical`](Self::canonical) and [`text`](Self::text)

@@ -43,33 +43,17 @@ impl RegexFunctions {
 
 #[cfg(feature = "diesel")]
 mod registration {
-    use alloc::{boxed::Box, string::String};
+    use alloc::string::String;
 
     use diesel::{
         QueryResult,
-        serialize::{IsNull, Output, ToSql},
         sql_types::{Bool, Nullable, Text},
-        sqlite::{Sqlite, SqliteConnection, SqliteFunctionBehavior},
+        sqlite::{SqliteConnection, SqliteFunctionBehavior},
     };
     use sql_values::postgres::{PgRegex, RegexError};
 
     use super::RegexFunctions;
-
-    #[derive(Debug)]
-    struct Answer(Result<Option<bool>, RegexError>);
-
-    impl ToSql<Nullable<Bool>, Sqlite> for Answer {
-        fn to_sql<'borrow>(
-            &'borrow self,
-            output: &mut Output<'borrow, '_, Sqlite>,
-        ) -> diesel::serialize::Result {
-            match &self.0 {
-                Ok(Some(matched)) => <bool as ToSql<Bool, Sqlite>>::to_sql(matched, output),
-                Ok(None) => Ok(IsNull::Yes),
-                Err(error) => Err(Box::new(*error)),
-            }
-        }
-    }
+    use crate::answer::Answer;
 
     impl RegexFunctions {
         /// Registers a deterministic, innocuous matcher that preserves `NULL`

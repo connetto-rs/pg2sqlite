@@ -76,32 +76,16 @@ impl CharacterFunctions {
 
 #[cfg(feature = "diesel")]
 mod registration {
-    use alloc::{borrow::Cow, boxed::Box, string::String};
+    use alloc::{borrow::Cow, string::String};
 
     use diesel::{
         QueryResult,
-        serialize::{IsNull, Output, ToSql},
         sql_types::{BigInt, Nullable, Text},
-        sqlite::{Sqlite, SqliteConnection, SqliteFunctionBehavior},
+        sqlite::{SqliteConnection, SqliteFunctionBehavior},
     };
 
     use super::{CharacterError, CharacterFunctions};
-
-    #[derive(Debug)]
-    struct Answer(Result<Option<String>, CharacterError>);
-
-    impl ToSql<Nullable<Text>, Sqlite> for Answer {
-        fn to_sql<'borrow>(
-            &'borrow self,
-            output: &mut Output<'borrow, '_, Sqlite>,
-        ) -> diesel::serialize::Result {
-            match &self.0 {
-                Ok(Some(text)) => <String as ToSql<Text, Sqlite>>::to_sql(text, output),
-                Ok(None) => Ok(IsNull::Yes),
-                Err(error) => Err(Box::new(*error)),
-            }
-        }
-    }
+    use crate::answer::Answer;
 
     impl CharacterFunctions {
         /// Registers deterministic character assignment coercion on the

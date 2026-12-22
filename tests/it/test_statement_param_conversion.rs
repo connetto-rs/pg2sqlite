@@ -173,9 +173,8 @@ fn insert_select_numeric_param_is_scaled() {
 
 /// `UPDATE ... SET` with a `NUMERIC` parameter must scale the bound decimal.
 ///
-/// The update path goes through `ColumnRewrites::finish_assignment`; the
-/// same extension that fixes INSERT covers it once `finish_value` handles
-/// `Placeholder`.
+/// The update path scales each assigned value through
+/// `ColumnRewrites::finish_value`, as INSERT does.
 #[test]
 fn update_set_numeric_param_is_scaled() {
     let pg = format!(
@@ -200,9 +199,8 @@ fn update_set_numeric_param_is_scaled() {
 
 /// `ON CONFLICT ... DO UPDATE SET` with a `NUMERIC` parameter must scale it.
 ///
-/// The upsert path goes through `translate_on_conflict_do_update` →
-/// `ColumnRewrites::finish_assignment`; covered by the same `finish_value`
-/// extension.
+/// The upsert path goes through `translate_on_conflict_do_update`, which
+/// scales each assigned value through `ColumnRewrites::finish_value`.
 #[test]
 fn upsert_do_update_numeric_param_is_scaled() {
     let pg = format!(

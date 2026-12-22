@@ -7,6 +7,8 @@ extern crate alloc;
 #[cfg(any(feature = "arbitrary", feature = "diesel"))]
 extern crate std;
 
+#[cfg(feature = "diesel")]
+mod answer;
 mod case_fold;
 mod character;
 mod helper_function;
