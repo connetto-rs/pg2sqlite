@@ -22,7 +22,9 @@ use super::{
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
-use crate::{errors::Error, traits::schema::trigger_function, warnings::TranslationWarning};
+use crate::{
+    errors::Error, impls::trigger_function::trigger_function, warnings::TranslationWarning,
+};
 
 /// Translates a statement as the batch stands on one side of an event.
 pub(crate) type Translate<'t> =

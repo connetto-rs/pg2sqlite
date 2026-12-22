@@ -42,10 +42,10 @@ use crate::{
             hidden_referenced_rows::runs_actions, off_replica::OffReplica, overlay,
             rls::hiding_policies, trigger_slots::TableKey, withheld::Withheld,
         },
+        trigger_function::trigger_function,
         unlabelled_body::{signature, unlabelled_body},
     },
     options::{LeftOut, TableTrigger, TranslationContext},
-    traits::schema::trigger_function,
     warnings::{TranslationWarning, WarningSink},
 };
 
@@ -72,7 +72,10 @@ impl Event {
 /// Whether PostgreSQL provides `function` itself, which writes no row of the
 /// schema's tables.
 fn is_builtin<F: FunctionLike>(function: &F) -> bool {
-    function.target_name().schema().is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
+    function.target_name().schema().is_some_and(|schema| {
+        schema.eq_ignore_ascii_case("pg_catalog")
+            || schema.eq_ignore_ascii_case("information_schema")
+    })
 }
 
 /// A function body, parsed.

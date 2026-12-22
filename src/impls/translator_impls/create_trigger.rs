@@ -32,8 +32,38 @@ use crate::{
         query_builder::{plain_table_with_joins, single_expr_query},
         shared_helpers::ColumnRewrites,
     },
-    traits::{schema::Schema, translator::TranslatorWithContext},
+    traits::translator::TranslatorWithContext,
 };
+
+/// Refuses the first `ALTER TABLE` of `statements` that disables a trigger
+/// or makes it fire only on a replica or always, since a SQLite trigger
+/// always fires and has no such state.
+///
+/// # Errors
+///
+/// Returns the refusal naming the table and the operation.
+pub(crate) fn reject_firing_changes(statements: &[Statement]) -> Result<(), crate::errors::Error> {
+    for statement in statements {
+        let Statement::AlterTable(alter_table) = statement else {
+            continue;
+        };
+        if let Some(operation) = alter_table.operations.iter().find(|operation| {
+            matches!(
+                operation,
+                sqlparser::ast::AlterTableOperation::DisableTrigger { .. }
+                    | sqlparser::ast::AlterTableOperation::EnableReplicaTrigger { .. }
+                    | sqlparser::ast::AlterTableOperation::EnableAlwaysTrigger { .. }
+            )
+        }) {
+            return Err(crate::errors::Error::forward_refusal(format!(
+                "ALTER TABLE {} {operation} changes when the trigger fires, and a SQLite trigger \
+                 always fires on every event it names. Drop the trigger, or keep it enabled.",
+                alter_table.name
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// The schema a trigger's function is read from, the one its `CREATE
 /// TRIGGER` was written against, since PostgreSQL runs the function and
@@ -345,7 +375,9 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     let stored = if let Some(body) = part.per_row_body {
         body.clone()
     } else {
-        let Some(stored) = body_schema.trigger_function_body(function_name)? else {
+        let Some(stored) =
+            crate::impls::trigger_function::trigger_function_body(body_schema, function_name)?
+        else {
             return Ok(None);
         };
         stored
@@ -360,7 +392,7 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     };
     // A definer body runs as its owner, read from the batch's schema like
     // row-level security.
-    let function = crate::traits::schema::trigger_function(schema, function_name)?;
+    let function = crate::impls::trigger_function::trigger_function(schema, function_name)?;
     let owner = function
         .map(|function| super::definer::definer_owner(function, schema))
         .transpose()?
@@ -764,7 +796,10 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
         let mut per_row_body = None;
         if per_row && let Some(exec_body) = &self.exec_body {
             let function = &exec_body.func_desc.name;
-            if let Some(block) = body_schema(schema, options).trigger_function_body(function)? {
+            if let Some(block) = crate::impls::trigger_function::trigger_function_body(
+                body_schema(schema, options),
+                function,
+            )? {
                 let lowered = super::transition_rows::per_row(
                     block,
                     function,

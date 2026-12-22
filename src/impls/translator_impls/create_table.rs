@@ -1,13 +1,16 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `CreateTable` type.
 
-use alloc::collections::BTreeSet;
+use alloc::{borrow::Cow, collections::BTreeSet};
 
-use sql_traits::{traits::TableLike, utils::identifier_resolution::identifiers_match};
+use sql_traits::{
+    traits::{CheckConstraintLike, TableLike},
+    utils::identifier_resolution::identifiers_match,
+};
 use sqlparser::ast::{
-    ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, HiveDistributionStyle,
-    NotNullConstraint, ObjectName, OnCommit, PrimaryKeyConstraint, SqliteTableOption,
-    TableConstraint, WithData,
+    CheckConstraint, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, Expr,
+    HiveDistributionStyle, NotNullConstraint, ObjectName, OnCommit, PrimaryKeyConstraint,
+    SqliteTableOption, Statement, TableConstraint, WithData,
 };
 
 #[cfg(not(feature = "std"))]
@@ -21,8 +24,10 @@ use crate::{
             column::{folded_primary_key, translate_column_def},
             column_option::warn_no_inherit_dropped,
             hidden_referenced_rows::sqlite_actions,
+            trigger_slots::folded_ident,
         },
     },
+    traits::translator::TranslatorWithContext,
     warnings::TranslationWarning,
 };
 
@@ -99,6 +104,102 @@ impl TableKind<'_> {
     }
 }
 
+/// `table` with its checks moved after its other constraints in name order,
+/// since PostgreSQL reports the first broken check by name and SQLite the
+/// first as written. A check `written` names no PostgreSQL name for keeps
+/// the table as written.
+///
+/// # Errors
+///
+/// Propagates a failed schema lookup.
+fn checks_in_name_order<'t, DB: sql_traits::traits::DatabaseLike>(
+    table: &'t CreateTable,
+    written: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Cow<'t, CreateTable>, crate::errors::Error> {
+    let column_checks = table.columns.iter().flat_map(|column| {
+        column.options.iter().filter_map(|option| {
+            match &option.option {
+                ColumnOption::Check(check) => {
+                    Some((check.name.as_ref().or(option.name.as_ref()), check))
+                }
+                _ => None,
+            }
+        })
+    });
+    let table_checks = table.constraints.iter().filter_map(|constraint| {
+        match constraint {
+            TableConstraint::Check(check) => Some((check.name.as_ref(), check)),
+            _ => None,
+        }
+    });
+    let written_checks: Vec<_> = column_checks.chain(table_checks).collect();
+    if written_checks.len() < 2 {
+        return Ok(Cow::Borrowed(table));
+    }
+    let stored = crate::impls::object_name::resolve_declared_table(written, written, table)?;
+    let catalog_options = options.with_catalog_expression();
+    let check_options = catalog_options.without_subqueries();
+    let translated = |expression: &Expr| {
+        sqlparser_expr_eval::minimal_parentheses(expression.clone())
+            .translate_with_warnings(written, &check_options, &mut |_| {})
+            .ok()
+            .map(|condition| condition.to_string())
+    };
+    let stored_checks = stored.map(|stored| stored.check_constraints(written)).transpose()?;
+    let mut held = Vec::new();
+    for check in stored_checks.into_iter().flatten() {
+        let name = check.constraint_name(written)?;
+        held.push(name.map(|name| (name.into_owned(), translated(check.expression(written)))));
+    }
+    let mut names: Vec<Option<String>> = vec![None; written_checks.len()];
+    // Explicit names first, so an unnamed check cannot take a named one's
+    // entry.
+    for (slot, (written_name, _)) in names.iter_mut().zip(&written_checks) {
+        if let Some(written_name) = written_name {
+            let folded = folded_ident(written_name);
+            let position = held
+                .iter()
+                .position(|entry| entry.as_ref().is_some_and(|(name, _)| *name == folded));
+            *slot = position.and_then(|position| held[position].take()).map(|(name, _)| name);
+        }
+    }
+    for (slot, (written_name, check)) in names.iter_mut().zip(&written_checks) {
+        if written_name.is_none() {
+            let condition = translated(&check.expr);
+            let position = held.iter().position(|entry| {
+                entry.as_ref().is_some_and(|(_, held)| held.is_some() && *held == condition)
+            });
+            *slot = position.and_then(|position| held[position].take()).map(|(name, _)| name);
+        }
+    }
+    let Some(mut ordered_checks) = names
+        .into_iter()
+        .zip(written_checks)
+        .map(|(name, (written_name, check))| {
+            name.map(|name| {
+                (name, CheckConstraint { name: written_name.cloned(), ..check.clone() })
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(Cow::Borrowed(table));
+    };
+    if ordered_checks.is_sorted_by(|first, second| first.0 <= second.0) {
+        return Ok(Cow::Borrowed(table));
+    }
+    ordered_checks.sort_by(|first, second| first.0.cmp(&second.0));
+    let mut ordered = table.clone();
+    for column in &mut ordered.columns {
+        column.options.retain(|option| !matches!(option.option, ColumnOption::Check(_)));
+    }
+    ordered.constraints.retain(|constraint| !matches!(constraint, TableConstraint::Check(_)));
+    ordered
+        .constraints
+        .extend(ordered_checks.into_iter().map(|(_, check)| TableConstraint::Check(check)));
+    Ok(Cow::Owned(ordered))
+}
+
 /// Refuses tables whose columns are all generated expressions.
 pub(crate) fn reject_all_generated_columns(
     table: &CreateTable,
@@ -138,6 +239,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
         );
         let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
         let options = scoped.as_ref().unwrap_or(options);
+        let ordered = checks_in_name_order(self, written, options)?;
         // LIKE t is the most dangerous unsupported clause: SQLite would parse
         // it as a column named LIKE of type t and silently create a
         // table with the wrong schema. Reject before emitting anything.
@@ -191,7 +293,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
         // table, and a SQLite temporary table keeps its rows across
         // transactions anyway, so clearing it changes nothing. The other two
         // dispositions empty or drop the table at commit, which SQLite cannot
-        // express, and are refused above.
+        // express, and are refused before the batch is applied.
         if matches!(self.on_commit, Some(OnCommit::PreserveRows)) {
             emit(TranslationWarning::LossyDrop {
                 construct: "ON COMMIT PRESERVE ROWS".to_string(),
@@ -295,12 +397,12 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
             self.temporary,
         )?);
         // The table definition itself, translated.
-        created_table.columns = self
+        created_table.columns = ordered
             .columns
             .iter()
             .map(|c| translate_column_def(c, &self.name, &table_primary_key, schema, options, emit))
             .collect::<Result<Vec<_>, _>>()?;
-        for constraint in &self.constraints {
+        for constraint in &ordered.constraints {
             match constraint {
                 TableConstraint::NotNull(_) => {}
                 TableConstraint::PrimaryKey(_) if folded_key => {}
@@ -437,9 +539,8 @@ fn apply_table_not_null(
 /// rejects them, so a file carrying one is not the input this crate accepts.
 /// Most cannot parse under the PostgreSQL dialect today, and all are named
 /// anyway so a parser change cannot reopen the hole quietly. The rest are
-/// valid PostgreSQL whose loss would change results: ON COMMIT DELETE ROWS
-/// and ON COMMIT DROP alter what a transaction leaves behind, and WITH NO
-/// DATA creates the table empty, none of which SQLite can express.
+/// valid PostgreSQL whose loss would change results: WITH NO DATA creates
+/// the table empty, which SQLite cannot express.
 ///
 /// GLOBAL and LOCAL before TEMPORARY, ON COMMIT PRESERVE ROWS, WITH storage
 /// parameters, WITH DATA, and UNLOGGED never reach a refusal: each restates a
@@ -584,28 +685,6 @@ fn reject_foreign_create_table_modifiers(
         )));
     }
 
-    match create_table.on_commit {
-        Some(OnCommit::DeleteRows) => {
-            return Err(crate::errors::Error::forward_refusal(format!(
-                "CREATE TABLE {} ... ON COMMIT DELETE ROWS empties the table at every commit, \
-                 and a SQLite temporary table always keeps its rows, so dropping the clause \
-                 would change what a transaction leaves behind. Remove it and empty the table \
-                 explicitly where needed.",
-                create_table.name
-            )));
-        }
-        Some(OnCommit::Drop) => {
-            return Err(crate::errors::Error::forward_refusal(format!(
-                "CREATE TABLE {} ... ON COMMIT DROP removes the table at commit, which SQLite \
-                 cannot express, so dropping the clause would leave a table behind that \
-                 PostgreSQL would have removed. Remove it and drop the table explicitly where \
-                 needed.",
-                create_table.name
-            )));
-        }
-        Some(OnCommit::PreserveRows) | None => {}
-    }
-
     if matches!(create_table.with_data, Some(WithData { data: false, .. })) {
         return Err(crate::errors::Error::forward_refusal(format!(
             "CREATE TABLE {} AS ... WITH NO DATA creates the table empty, and SQLite's CREATE \
@@ -615,5 +694,44 @@ fn reject_foreign_create_table_modifiers(
         )));
     }
 
+    Ok(())
+}
+
+/// Refuses the first `CREATE TABLE` of `statements` whose `ON COMMIT DELETE
+/// ROWS` or `ON COMMIT DROP` changes what a transaction leaves behind, which
+/// SQLite cannot express.
+///
+/// # Errors
+///
+/// Returns the refusal naming the table and its clause.
+pub(crate) fn reject_commit_dispositions(
+    statements: &[Statement],
+) -> Result<(), crate::errors::Error> {
+    for statement in statements {
+        let Statement::CreateTable(create_table) = statement else {
+            continue;
+        };
+        match create_table.on_commit {
+            Some(OnCommit::DeleteRows) => {
+                return Err(crate::errors::Error::forward_refusal(format!(
+                    "CREATE TABLE {} ... ON COMMIT DELETE ROWS empties the table at every \
+                     commit, and a SQLite temporary table always keeps its rows, so dropping \
+                     the clause would change what a transaction leaves behind. Remove it and \
+                     empty the table explicitly where needed.",
+                    create_table.name
+                )));
+            }
+            Some(OnCommit::Drop) => {
+                return Err(crate::errors::Error::forward_refusal(format!(
+                    "CREATE TABLE {} ... ON COMMIT DROP removes the table at commit, which \
+                     SQLite cannot express, so dropping the clause would leave a table behind \
+                     that PostgreSQL would have removed. Remove it and drop the table \
+                     explicitly where needed.",
+                    create_table.name
+                )));
+            }
+            Some(OnCommit::PreserveRows) | None => {}
+        }
+    }
     Ok(())
 }

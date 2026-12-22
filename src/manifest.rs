@@ -265,11 +265,7 @@ mod tests {
     /// Backing-table name of the sole `CREATE TABLE` carrying the RLS suffix in
     /// the generator's real output. Used as the drift-guard oracle.
     fn generated_rls_backing_name(case: &str, sql: &str, options: &Pg2SqliteOptions) -> String {
-        let statements = Pg2Sqlite::default()
-            .sql(sql)
-            .unwrap_or_else(|error| panic!("{case} {error}"))
-            .translate(options)
-            .unwrap_or_else(|error| panic!("{case} {error}"));
+        let statements = Pg2Sqlite::default().sql(sql).expect(case).translate(options).expect(case);
         let suffix = options.get_rls_table_suffix();
         let names: Vec<String> = statements
             .iter()
@@ -344,9 +340,9 @@ mod tests {
         for (case, sql, options, expected, ordered, backing_name) in &cases {
             let entries = Pg2Sqlite::default()
                 .sql(sql)
-                .unwrap_or_else(|error| panic!("{case} {error}"))
+                .expect(case)
                 .translation_manifest(options)
-                .unwrap_or_else(|error| panic!("{case} {error}"))
+                .expect(case)
                 .tables;
             if *ordered {
                 assert_eq!(entries.len(), 2, "{case}");
@@ -357,10 +353,7 @@ mod tests {
                     assert_eq!(entry.logical, *logical, "{case}");
                     entry
                 } else {
-                    entries
-                        .iter()
-                        .find(|entry| entry.logical == *logical)
-                        .unwrap_or_else(|| panic!("{case} missing {logical}"))
+                    entries.iter().find(|entry| entry.logical == *logical).expect(logical)
                 };
                 assert_eq!(entry.physical, *physical, "{case} {logical}");
                 assert_eq!(entry.wrapper, *wrapper, "{case} {logical}");

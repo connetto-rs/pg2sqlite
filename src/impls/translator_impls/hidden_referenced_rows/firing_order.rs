@@ -30,9 +30,9 @@ use crate::{
             plpgsql::{ReadBodies, body_reach},
             trigger_slots::TableKey,
         },
+        trigger_function::trigger_function,
     },
     options::{TableTrigger, TranslationContext},
-    traits::schema::trigger_function,
 };
 
 const KEY_TRIGGER_PREFIX: &str = "RI_ConstraintTrigger_a_";

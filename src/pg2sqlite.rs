@@ -1630,6 +1630,8 @@ impl Pg2Sqlite {
         crate::impls::translator_impls::rls::ensure_usable_rls_table_suffix(options)?;
         crate::impls::session_variable::check_mappings(options)?;
         crate::impls::refused_changes::reject_drops_and_renames(statements)?;
+        crate::impls::translator_impls::create_table::reject_commit_dispositions(statements)?;
+        crate::impls::translator_impls::create_trigger::reject_firing_changes(statements)?;
         if initial_schema.is_some() {
             crate::impls::refused_changes::reject_schema_changes(statements)?;
         }

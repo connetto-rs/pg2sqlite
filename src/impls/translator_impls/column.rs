@@ -735,28 +735,38 @@ fn report_column_downgrades<DB: sql_traits::traits::DatabaseLike>(
     // and compares as text. The stored-text CHECK holds a timestamptz to one
     // fixed-width UTC spelling per instant, whose text order is instant order.
     let zone_loss = match kind {
-        TypeKind::Timestamp { zoned: true, .. } if options.is_stored_text_checks_omitted() => {
-            Some(
+        TypeKind::Timestamp { zoned: true, precision }
+            if options.is_stored_text_checks_omitted() =>
+        {
+            Some((
+                sqlparser::ast::DataType::Timestamp(
+                    precision,
+                    sqlparser::ast::TimezoneInfo::WithTimeZone,
+                ),
                 "SQLite has no zone-aware temporal type, so the value is stored as text and \
                  compares as text. The translation writes a timestamptz as UTC text with a \
                  +00:00 offset, but with the stored-text checks omitted a bound parameter or a \
                  row applied directly is stored as given, and two spellings of one moment \
                  (+02:00 vs +00:00) compare unequal.",
-            )
+            ))
         }
-        TypeKind::Time { zoned: true, .. } => {
-            Some(
+        TypeKind::Time { zoned: true, precision } => {
+            Some((
+                sqlparser::ast::DataType::Time(
+                    precision,
+                    sqlparser::ast::TimezoneInfo::WithTimeZone,
+                ),
                 "SQLite has no zone-aware temporal type, so a time with time zone is stored as \
                  text with the offset it was written with and compares as text, and \
                  10:00:00+02:00 sorts after 09:00:00+00:00 although it is the earlier time in UTC.",
-            )
+            ))
         }
         _ => None,
     };
-    if let Some(reason) = zone_loss {
+    if let Some((source, reason)) = zone_loss {
         emit(crate::warnings::TranslationWarning::LossyDowngrade {
             construct: "WITH TIME ZONE".to_string(),
-            from: column.data_type.to_string(),
+            from: source.to_string(),
             to: "TEXT".to_string(),
             location: location(),
             reason: reason.to_string(),

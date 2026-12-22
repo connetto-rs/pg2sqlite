@@ -437,6 +437,7 @@ fn translate_on_insert<DB: sql_traits::traits::DatabaseLike>(
         &insert.table,
         target,
         schema,
+        options,
     )?;
     let mut conflict_target =
         rewrite_conflict_interval_columns(conflict_target, target, schema, options)?;
@@ -519,13 +520,14 @@ fn resolve_conflict_target<DB: sql_traits::traits::DatabaseLike>(
     table: &TableObject,
     target: &mut ResolvedInsertTarget<'_, DB>,
     schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<sqlparser::ast::ConflictTarget>, crate::errors::Error> {
     match conflict_target {
         Some(sqlparser::ast::ConflictTarget::OnConstraint(constraint)) => {
             resolve_on_constraint(constraint, table, target, schema)
         }
         Some(sqlparser::ast::ConflictTarget::Columns { columns, predicate: Some(predicate) }) => {
-            resolve_arbiter_predicate(columns, predicate, table, target, schema)
+            resolve_arbiter_predicate(columns, predicate, table, target, schema, options)
         }
         other => Ok(other.cloned()),
     }
@@ -637,10 +639,27 @@ fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
     table: &TableObject,
     target: &mut ResolvedInsertTarget<'_, DB>,
     schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<sqlparser::ast::ConflictTarget>, crate::errors::Error> {
     let unresolvable = || unresolvable_arbiter(columns, predicate, table);
     let resolved_table = target.required(unresolvable)?;
-    let written = conjuncts(predicate);
+    let scope = sql_traits::structs::ColumnScope::for_table(
+        resolved_table,
+        schema,
+        sql_traits::structs::IdentifierCase::AsWritten,
+    );
+    let scoped = options.with_pseudo_row_scope(&scope);
+    let normalize = |expression: &sqlparser::ast::Expr| {
+        crate::impls::scope_context::bare_literals(
+            expression.clone(),
+            Some(&sqlparser::ast::DataType::Boolean),
+            schema,
+            &scoped,
+        )
+        .map(sqlparser_expr_eval::minimal_parentheses)
+    };
+    let normalized = normalize(predicate)?;
+    let written = conjuncts(&normalized);
     let mut arbiter = None;
     for index in resolved_table.indices(schema)? {
         let Some(index_predicate) = index.predicate() else { continue };
@@ -653,18 +672,20 @@ fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
             matches!(indexed.expression(), sqlparser::ast::Expr::Identifier(name)
                 if columns.iter().any(|column| column.value.eq_ignore_ascii_case(&name.value)))
         }) && count == columns.len();
-        if same_columns
-            && conjuncts(index_predicate).iter().all(|term| written.contains(term))
-            && arbiter.replace(index_predicate).is_some()
-        {
-            return Err(unresolvable());
+        if same_columns {
+            let index_predicate = normalize(index_predicate)?;
+            if conjuncts(&index_predicate).iter().all(|term| written.contains(term))
+                && arbiter.replace(index_predicate).is_some()
+            {
+                return Err(unresolvable());
+            }
         }
     }
     match arbiter {
         Some(index_predicate) => {
             Ok(Some(sqlparser::ast::ConflictTarget::Columns {
                 columns: columns.to_vec(),
-                predicate: Some(index_predicate.clone()),
+                predicate: Some(index_predicate),
             }))
         }
         _ => Err(unresolvable()),

@@ -408,7 +408,7 @@ const REASON_FOREIGN_DATA: &str = "SQLite reads only its own database file, so i
 
 /// Reason a function definition is dropped. A trigger function is not lost: its
 /// body is inlined into every trigger that calls it, which is what
-/// `create_trigger.rs` reads it through `Schema::trigger_function_body` for.
+/// `create_trigger.rs` reads it through `trigger_function_body` for.
 /// Any other function has to be registered by the host, the same way this crate
 /// expects `current_setting` to be registered for row level security.
 const REASON_FUNCTION: &str = "SQLite has no statement that defines a function. A trigger function's body is inlined into \
@@ -599,10 +599,10 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
         &emitted_table.name,
     );
     refuse_overlaid_stored_judgement(create_table, &enforced, schema, options)?;
-    let enforcing_triggers = enforced.into_triggers(&emitted_table.name, options);
-    let referenced_sides = declared(&create_table.name, None, schema, options, emit)?;
     let overlaid = resolve_declared_table_in(schema, options, create_table)?
         .is_some_and(|table| overlay::is_overlaid(table, options));
+    let enforcing_triggers = enforced.into_triggers(&emitted_table.name, overlaid, options);
+    let referenced_sides = declared(&create_table.name, None, schema, options, emit)?;
 
     let mut statements = vec![Statement::CreateTable(emitted_table)];
     // SQLite fires TEMP triggers oldest first, other triggers newest first.

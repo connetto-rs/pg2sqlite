@@ -30,8 +30,9 @@ use sqlparser::ast::{CreateIndex, Statement};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
-    history::placement::primary_write_target, impls::object_name::last_ident_value_or_display,
-    script::Script, traits::schema::lookup_target,
+    history::placement::primary_write_target,
+    impls::object_name::{last_ident_value_or_display, lookup_target},
+    script::Script,
 };
 
 /// A warning emitted during translation.
