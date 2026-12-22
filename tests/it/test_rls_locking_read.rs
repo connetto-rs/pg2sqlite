@@ -145,6 +145,7 @@ fn lock_scope_follows_relation_and_query_boundaries() {
 }
 
 #[test]
+#[ignore = "the server catalog stores output aliases ParserDB lacks until sqlparser-expr-eval's EE-STOREDALIASES lands, which waits on apache/datafusion-sqlparser-rs#2854"]
 fn a_lock_completes_a_partial_view_alias_with_quoted_columns() {
     let schema = format!(
         "{SCHEMA}

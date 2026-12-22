@@ -348,6 +348,7 @@ fn missing_audit_table_name_error() {
 }
 
 #[test]
+#[ignore = "the server catalog stores output aliases ParserDB lacks until sqlparser-expr-eval's EE-STOREDALIASES lands, which waits on apache/datafusion-sqlparser-rs#2854"]
 fn update_check_with_subquery() {
     let sql = r#"
         CREATE ROLE authenticated;

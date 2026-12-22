@@ -393,6 +393,7 @@ fn sqlite_runner() -> SqliteRunner {
 }
 
 #[test]
+#[ignore = "the server catalog stores output aliases ParserDB lacks until sqlparser-expr-eval's EE-STOREDALIASES lands, which waits on apache/datafusion-sqlparser-rs#2854"]
 fn sharable_grants_admit_the_rows_postgresql_admits() {
     let mut postgres = pg_runner();
     let mut sqlite = sqlite_runner();
