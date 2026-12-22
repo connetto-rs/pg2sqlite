@@ -3,7 +3,7 @@
 
 use sqlparser::ast::{
     ColumnOption, ColumnOptionDef, ConstraintReferenceMatchKind, Expr, ForeignKeyConstraint,
-    FunctionArguments, GeneratedAs, UnaryOperator, Value, ValueWithSpan,
+    FunctionArguments, GeneratedAs, NullsDistinctOption, UnaryOperator, Value, ValueWithSpan,
 };
 
 use crate::impls::{
@@ -65,10 +65,13 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                         ),
                     );
                 }
-                Ok(Some(ColumnOptionDef {
-                    name: self.name.clone(),
-                    option: unique_constraint.clone().into(),
-                }))
+                // `NULLS DISTINCT` is SQLite's only behaviour and has no
+                // spelling there.
+                let mut unique = unique_constraint.clone();
+                if unique.nulls_distinct == NullsDistinctOption::Distinct {
+                    unique.nulls_distinct = NullsDistinctOption::None;
+                }
+                Ok(Some(ColumnOptionDef { name: self.name.clone(), option: unique.into() }))
             }
             ColumnOption::Default(expr) => {
                 Ok(Some(ColumnOptionDef {

@@ -478,6 +478,8 @@ fn translate_create_table<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
+    let lifted = crate::impls::translator_impls::nulls_not_distinct::lift_column_keys(create_table);
+    let create_table = &*lifted;
     for column in &create_table.columns {
         let data_type = crate::impls::type_kind::written_type(&column.data_type, schema);
         if let Some(unstored) = crate::impls::translator_impls::vector::UnstoredVector::declared(

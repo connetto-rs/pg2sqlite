@@ -5,13 +5,16 @@
 //! collision is an ordinary unique violation. The plain key stays for foreign
 //! keys and `ON CONFLICT` targets.
 
+use alloc::borrow::Cow;
+
 use sql_traits::{
     traits::{ColumnCollation, ColumnLike, IndexLike, TableLike},
     utils::identifier_resolution::identifiers_match,
 };
 use sqlparser::ast::{
-    CreateIndex, CreateTable, Expr, IndexColumn, NullsDistinctOption, ObjectName, ObjectNamePart,
-    ObjectType, OrderByExpr, OrderByOptions, Statement, TableConstraint,
+    ColumnDef, ColumnOption, ColumnOptionDef, CreateIndex, CreateTable, Expr, IndexColumn,
+    NullsDistinctOption, ObjectName, ObjectNamePart, ObjectType, OrderByExpr, OrderByOptions,
+    Statement, TableConstraint, UniqueConstraint,
 };
 
 #[cfg(not(feature = "std"))]
@@ -32,6 +35,44 @@ use crate::{
 
 /// Appended to the key's name, which a later `DROP INDEX` follows.
 const COMPANION_SUFFIX: &str = "_nnd";
+
+/// `create_table` with each column's `UNIQUE NULLS NOT DISTINCT` stated as the
+/// table constraint on that column, which [`table_companions`] reads.
+pub(crate) fn lift_column_keys(create_table: &CreateTable) -> Cow<'_, CreateTable> {
+    if !create_table
+        .columns
+        .iter()
+        .flat_map(|column| &column.options)
+        .any(|option| not_distinct_key(option).is_some())
+    {
+        return Cow::Borrowed(create_table);
+    }
+    let mut lifted = create_table.clone();
+    let CreateTable { columns, constraints, .. } = &mut lifted;
+    for ColumnDef { name, options, .. } in columns {
+        options.retain(|option| {
+            let Some(unique) = not_distinct_key(option) else { return true };
+            let mut unique = unique.clone();
+            unique.name.clone_from(&option.name);
+            unique.columns = vec![index_column(Expr::Identifier(name.clone()))];
+            constraints.push(TableConstraint::Unique(unique));
+            false
+        });
+    }
+    Cow::Owned(lifted)
+}
+
+/// The `UNIQUE NULLS NOT DISTINCT` key a column option declares.
+fn not_distinct_key(option: &ColumnOptionDef) -> Option<&UniqueConstraint> {
+    match &option.option {
+        ColumnOption::Unique(unique)
+            if unique.nulls_distinct == NullsDistinctOption::NotDistinct =>
+        {
+            Some(unique)
+        }
+        _ => None,
+    }
+}
 
 /// Companions of `create_table`'s `UNIQUE NULLS NOT DISTINCT` constraints.
 pub(crate) fn table_companions<DB: sql_traits::traits::DatabaseLike>(
