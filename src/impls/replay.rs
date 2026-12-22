@@ -9,14 +9,18 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::utils::walk::walk;
-use sqlparser::ast::{Expr, Function, InTarget, Query, SetExpr, TableFactor, Visitor};
+use sql_traits::{traits::FunctionLike, utils::walk::walk};
+use sqlparser::ast::{
+    Expr, Function, FunctionBehavior, InTarget, Query, SetExpr, TableFactor, Visitor,
+};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::{session_variable, sqlite_functions::classify},
+    impls::{
+        session_variable, sqlite_functions::classify, translator_impls::sql_helper::declared_helper,
+    },
     options::TranslationContext,
 };
 
@@ -145,6 +149,11 @@ impl<DB: sql_traits::traits::DatabaseLike> ReplayCheck<'_, '_, DB> {
         }
         if is_volatile_call(&name, self.options) {
             return false;
+        }
+        if let Some(schema) = self.options.written_schema()
+            && let Ok(Some(helper)) = declared_helper(function, schema, self.options)
+        {
+            return helper.volatility() == FunctionBehavior::Immutable;
         }
         classify(&name).is_known()
     }
