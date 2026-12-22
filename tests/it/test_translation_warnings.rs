@@ -429,7 +429,7 @@ fn a_cast_downgrade_in_a_view_names_the_view() {
         ),
         [expression(
             Some(DeclaredObject::View { name: "recent".to_owned() }),
-            "CAST(notes.title AS TIMESTAMPTZ)"
+            "CAST(notes.title AS TIMESTAMP WITH TIME ZONE)"
         )]
     );
 }
