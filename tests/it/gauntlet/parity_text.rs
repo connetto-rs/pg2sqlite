@@ -148,6 +148,27 @@ fn single_argument_coalesce_agrees() {
     }
 }
 
+#[test]
+fn boolean_subquery_text_cast_agrees() {
+    let mut postgres = pg_conn();
+    let mut sqlite = sqlite_conn();
+    for expression in [
+        "(SELECT TRUE)",
+        "(SELECT FALSE)",
+        "(SELECT NULL::boolean)",
+        "(SELECT TRUE WHERE FALSE)",
+        "COALESCE((SELECT FALSE), TRUE)",
+        "(SELECT 1)",
+    ] {
+        let sql = format!("SELECT ({expression})::text AS val");
+        assert_eq!(
+            sqlite_rows(&mut sqlite, &translate_select(&sql)),
+            pg_rows(&mut postgres, &sql),
+            "{expression}"
+        );
+    }
+}
+
 /// Prints a finding when the two engines diverge on a construct.
 fn finding(label: &str, pg: &Outcome, sqlite: &Outcome) {
     println!("FINDING {label}: pg={pg:?} sqlite={sqlite:?}");
