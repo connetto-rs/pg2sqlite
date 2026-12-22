@@ -248,6 +248,39 @@ fn named_helper_arguments_preserve_parameter_order_over_both_catalogs() {
     }
 }
 
+#[test]
+fn an_immutable_helper_default_fills_a_policy_table_over_both_catalogs() {
+    let sql = "
+        CREATE FUNCTION pinned() RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$ SELECT 'member' $$;
+        CREATE TABLE notes (id INTEGER PRIMARY KEY, label TEXT NOT NULL DEFAULT pinned());
+        ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY notes_all ON notes USING (true) WITH CHECK (label = pinned());
+        INSERT INTO notes (id) VALUES (1);
+        SELECT label FROM notes;";
+    let expected = with_database(|connection| {
+        connection.batch_execute(sql).expect("the batch runs");
+        diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>("(SELECT label FROM notes)"))
+            .get_result::<String>(connection)
+            .expect("the default reads")
+    });
+    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
+    for script in [
+        local(sql).translate_to_sql(&options),
+        on_server(sql, |server| server.translate_to_sql(&options)),
+    ] {
+        let script = script.expect("the default translates");
+        let (position, query) = script
+            .iter()
+            .enumerate()
+            .find(|(_, statement)| statement.starts_with("SELECT "))
+            .expect("the translated query");
+        let mut connection = crate::helpers::applied_script(&script, Some(position));
+        let row = crate::helpers::raw_query::query_row(&mut connection, query, [])
+            .expect("the default reads");
+        assert_eq!(row.get::<String>(0), expected);
+    }
+}
+
 mod overloaded_calls {
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, connection::SimpleConnection};
 
