@@ -1178,9 +1178,9 @@ impl PlPgSqlTranslator {
                     options,
                     emit,
                 )?;
-                if let Some(records) = &scope.facts.skip_clears {
+                if let Some((records, identity)) = &scope.facts.skip_clears {
                     let mut clear =
-                        crate::impls::translator_impls::reentry::clear_unclaimed(records);
+                        crate::impls::translator_impls::reentry::clear_unclaimed(records, identity);
                     if let Some(condition) = scope.current_condition() {
                         Self::inject_condition_into_statement(&mut clear, &condition)?;
                     }

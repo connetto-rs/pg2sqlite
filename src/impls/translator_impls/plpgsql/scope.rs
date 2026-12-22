@@ -31,7 +31,7 @@ pub(crate) struct TriggerFacts {
     pub(crate) period: Option<TriggerPeriod>,
     /// The record table a `RETURN NULL` clears the row's unclaimed records
     /// from.
-    pub(crate) skip_clears: Option<sqlparser::ast::ObjectName>,
+    pub(crate) skip_clears: Option<(sqlparser::ast::ObjectName, &'static str)>,
 }
 
 impl TriggerFacts {

@@ -138,6 +138,27 @@ fn an_after_trigger_sees_the_stamped_row_once() {
     );
 }
 
+#[test]
+fn a_shadowed_rowid_preserves_trigger_frames() {
+    let batch = schema(
+        &["after"],
+        &format!(
+            "CREATE TRIGGER items_stamp BEFORE UPDATE OF tag ON items
+                 FOR EACH ROW EXECUTE FUNCTION stamp();
+             {AUDIT_AFTER}"
+        ),
+    )
+    .replace("id INT PRIMARY KEY", "id INT PRIMARY KEY, rowid TEXT DEFAULT 'shadow'");
+    assert_agree(
+        &batch,
+        &[
+            "INSERT INTO items (id, tag) VALUES (1, 'a'), (2, 'b');",
+            "UPDATE items SET tag = tag || '2';",
+            "UPDATE items SET note = 'unchanged';",
+        ],
+    );
+}
+
 /// Every row of a multi-row update fires the `AFTER` trigger once.
 #[test]
 fn each_row_of_an_update_fires_once() {

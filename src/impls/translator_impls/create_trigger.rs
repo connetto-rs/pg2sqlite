@@ -110,6 +110,7 @@ fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
         trigger, &rewrites, schema, options, emit,
     )?;
     let writes_any = !assignments.is_empty();
+    let identity = super::reentry::row_identity(&trigger.table_name, schema)?;
 
     let update_stmt = Statement::Update(Update {
         update_token: ast_builder::keyword_token("UPDATE", Keyword::UPDATE),
@@ -117,9 +118,12 @@ fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
         assignments,
         from: None,
         selection: Some(Expr::BinaryOp {
-            left: Box::new(Expr::Identifier(Ident::new("rowid"))),
+            left: Box::new(Expr::Identifier(Ident::new(identity))),
             op: BinaryOperator::Eq,
-            right: Box::new(Expr::CompoundIdentifier(vec![Ident::new("NEW"), Ident::new("rowid")])),
+            right: Box::new(Expr::CompoundIdentifier(vec![
+                Ident::new("NEW"),
+                Ident::new(identity),
+            ])),
         }),
         returning: None,
         output: None,
@@ -148,9 +152,13 @@ fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     // write.
     let writes = writes_any.then(|| {
         [
-            super::reentry::mark(marker, super::reentry::MaintainedEvent::of(&trigger.events)),
+            super::reentry::mark(
+                marker,
+                super::reentry::MaintainedEvent::of(&trigger.events),
+                identity,
+            ),
             update_stmt,
-            super::reentry::unmark(marker),
+            super::reentry::unmark(marker, identity),
         ]
     });
     Ok(sqlparser::ast::BeginEndStatements {
@@ -310,7 +318,7 @@ struct TriggerPart<'a> {
     derived_write_function: Option<&'a str>,
     /// The record table a `RETURN NULL` clears the row's unclaimed records
     /// from.
-    skip_clears: Option<ObjectName>,
+    skip_clears: Option<(ObjectName, &'static str)>,
     /// The body of a statement trigger reading transition tables, read as the
     /// body of a row trigger, which stands in for the function's own.
     per_row_body: Option<&'a sqlparser_plpgsql::embedded::Block>,
@@ -911,6 +919,13 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             .map(|cond| cond.translate_with_warnings(schema, options, emit))
             .transpose()?;
         let marker = super::reentry::marker_table(&source_table_name);
+        let identity = if is_maintenance_trigger
+            || (plain && events.iter().any(|event| matches!(event, TriggerEvent::Update(_))))
+        {
+            super::reentry::row_identity(&source_table_name, schema)?
+        } else {
+            "rowid"
+        };
         // A constraint trigger keeps its WHEN on the trigger, which a deferred
         // check queues by.
         let shares_slot =
@@ -919,7 +934,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             (translated_cond, None)
         } else {
             let reentry_guard = (is_maintenance_trigger && maintenance_update_event)
-                .then(|| super::reentry::unmarked(&marker, "NEW"));
+                .then(|| super::reentry::unmarked(&marker, "NEW", identity));
             (None, merge_conditions(translated_cond, reentry_guard))
         };
         let delivery = matches!(period, Some(TriggerPeriod::Before | TriggerPeriod::After))
@@ -949,7 +964,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             // PostgreSQL fires no trigger for what a BEFORE trigger assigns to
             // NEW.
             let maintained_write =
-                (plain && updates).then(|| super::reentry::unmarked(&marker, "OLD"));
+                (plain && updates).then(|| super::reentry::unmarked(&marker, "OLD", identity));
             let (guard, condition) = if plain && shares_slot {
                 (merge_conditions(in_body_guard.clone(), maintained_write), None)
             } else {
@@ -987,7 +1002,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
                     skip_clears: (plain
                         && updates
                         && matches!(period, Some(TriggerPeriod::Before)))
-                    .then(|| super::reentry::record_table(&source_table_name)),
+                    .then(|| (super::reentry::record_table(&source_table_name), identity)),
                     per_row_body: per_row_body.as_ref(),
                 },
                 (&normalized_source_table_name, source_table),
