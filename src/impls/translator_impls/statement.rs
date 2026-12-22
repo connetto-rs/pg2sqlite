@@ -1660,12 +1660,11 @@ fn translate_vacuum(
 /// that needs its VALUE checked, in [`translate_set`].
 ///
 /// Refused, by way of illustration of what those categories otherwise hold:
-/// `search_path` decides which table a bare name means, `row_security` decides
-/// whether policies apply, `session_replication_role` stops triggers and
-/// therefore foreign key checks from firing, `TimeZone` and `DateStyle` decide
-/// how a value reads, `array_nulls` decides whether `NULL` in an array literal
-/// is a null or the string, and `transform_null_equals` rewrites `x = NULL`
-/// into `x IS NULL`.
+/// `row_security` decides whether policies apply, `session_replication_role`
+/// stops triggers and therefore foreign key checks from firing, `TimeZone` and
+/// `DateStyle` decide how a value reads, `array_nulls` decides whether `NULL`
+/// in an array literal is a null or the string, and `transform_null_equals`
+/// rewrites `x = NULL` into `x IS NULL`.
 ///
 /// Sorted for [`is_result_neutral_setting`], which binary searches it, and
 /// asserted sorted by a test. A parameter a later PostgreSQL adds is absent
@@ -1923,6 +1922,9 @@ fn translate_set(
         && let Some(setting) = last_ident(variable)
     {
         let name = setting.value.as_str();
+        if name.eq_ignore_ascii_case("search_path") {
+            return Ok(Vec::new());
+        }
         if name.eq_ignore_ascii_case("standard_conforming_strings") && !is_enabled(values) {
             return Err(reject_unsupported_statement(
                 statement,
