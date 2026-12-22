@@ -2748,10 +2748,20 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             }
             FunctionTranslation::Extremum { greatest } => {
                 let exprs = function_argument_exprs(&func.args);
+                let character =
+                    crate::impls::expression_type::call_type_name(self, schema, options)?
+                        .is_some_and(|name| crate::impls::character::is_character_type_name(&name));
                 let arguments = exprs
                     .iter()
-                    .map(|expr| numeric_argument(expr, emit))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|expr| {
+                        let translated = numeric_argument(expr, emit)?;
+                        Ok(if character {
+                            crate::impls::character::collated(translated)
+                        } else {
+                            translated
+                        })
+                    })
+                    .collect::<Result<Vec<_>, crate::errors::Error>>()?;
                 let label = if greatest { "greatest" } else { "least" };
                 if arguments.len() >= 2 {
                     for arg in &arguments {

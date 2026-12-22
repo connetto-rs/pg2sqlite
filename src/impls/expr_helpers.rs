@@ -1142,11 +1142,16 @@ pub(crate) fn concat(left: Expr, right: Expr) -> Expr {
 
 /// The NULL-ignoring extremum over `arguments`, one `coalesce` rotation per
 /// argument, so a slot is NULL only when every argument is.
+///
+/// Among equal arguments PostgreSQL answers the first, SQLite's `MAX` the
+/// first and its `MIN` the last, so `MIN` reads the slots in reverse.
 #[must_use]
 pub(crate) fn null_ignoring_extremum(arguments: &[Expr], greatest: bool) -> Expr {
+    let count = arguments.len();
     crate::impls::function_helpers::simple_function_expr(
         if greatest { "MAX" } else { "MIN" },
-        (0..arguments.len())
+        (0..count)
+            .map(|slot| if greatest { slot } else { count - 1 - slot })
             .map(|start| {
                 let rotated =
                     arguments.iter().cycle().skip(start).take(arguments.len()).cloned().collect();

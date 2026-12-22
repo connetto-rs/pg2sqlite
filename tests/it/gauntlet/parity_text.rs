@@ -148,6 +148,32 @@ fn single_argument_coalesce_agrees() {
     }
 }
 
+#[test]
+fn character_extrema_ties_agree() {
+    let mut postgres = pg_conn();
+    let mut sqlite = sqlite_conn();
+    for (function, cast) in
+        [("least", ""), ("greatest", ""), ("least", "::text"), ("greatest", "::text")]
+    {
+        for arguments in [
+            "'a'::char(3), 'a '::text",
+            "'a '::text, 'a'::char(3)",
+            "'a'::char(3), 'a '::char(2)",
+            "'a '::char(2), 'a'::char(3)",
+            "NULL::char(3), 'a '::text",
+            "'b'::char(2), 'a '::text, 'a'::char(3)",
+            "'a'::char(3), 'a '::varchar(3)",
+        ] {
+            let sql = format!("SELECT {function}({arguments}){cast} AS val");
+            assert_eq!(
+                sqlite_rows(&mut sqlite, &translate_select(&sql)),
+                pg_rows(&mut postgres, &sql),
+                "{sql}"
+            );
+        }
+    }
+}
+
 /// Prints a finding when the two engines diverge on a construct.
 fn finding(label: &str, pg: &Outcome, sqlite: &Outcome) {
     println!("FINDING {label}: pg={pg:?} sqlite={sqlite:?}");
