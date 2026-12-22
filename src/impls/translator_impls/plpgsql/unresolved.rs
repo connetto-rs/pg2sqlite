@@ -57,10 +57,11 @@ use crate::{
             sql_helper::{declared_helper, in_pg_catalog, resolved_call, written_in_sql},
             trigger_slots::folded,
         },
+        trigger_function::trigger_function_body,
         unlabelled_body::signature,
     },
     options::TranslationContext,
-    traits::{schema::Schema, translator::TranslatorWithContext},
+    traits::translator::TranslatorWithContext,
     warnings::WarningSink,
 };
 
@@ -145,7 +146,7 @@ pub(crate) fn names_unresolved<DB: sql_traits::traits::DatabaseLike>(
     table: &ObjectName,
     schema: &DB,
 ) -> Result<bool, Error> {
-    let Some(block) = schema.trigger_function_body(function)? else { return Ok(false) };
+    let Some(block) = trigger_function_body(schema, function)? else { return Ok(false) };
     Ok(!unresolved(&block, &trigger_signature(function), rows(table, schema), schema).is_empty())
 }
 
@@ -334,7 +335,7 @@ pub(crate) fn unresolved_aborts<DB: sql_traits::traits::DatabaseLike>(
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let body_schema = body_schema(schema, options);
-    let Some(mut block) = body_schema.trigger_function_body(function)? else { return Ok(vec![]) };
+    let Some(mut block) = trigger_function_body(body_schema, function)? else { return Ok(vec![]) };
     let signature = trigger_signature(function);
     let found = unresolved(&block, &signature, rows(table, body_schema), body_schema);
     if found.is_empty() {

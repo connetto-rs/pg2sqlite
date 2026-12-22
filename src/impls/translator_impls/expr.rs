@@ -1852,9 +1852,15 @@ fn translate_delimited_membership<DB: sql_traits::traits::DatabaseLike>(
     else {
         return Ok(None);
     };
-    let split = match session_variable::setting_text(text) {
+    let delimiter = crate::impls::scope_context::bare_literals(
+        delimiter.clone(),
+        Some(&sqlparser::ast::DataType::Text),
+        schema,
+        options,
+    )?;
+    let split = match session_variable::setting_text(text, schema, options)? {
         Some((name, empty_is_null)) => {
-            let written = single_quoted_literal(delimiter).ok_or_else(|| {
+            let written = single_quoted_literal(&delimiter).ok_or_else(|| {
                 crate::errors::Error::forward_refusal(
                     "A membership test over a session setting's string_to_array() splits on the \
                      delimiter the deployment declares, so it has to be written as a string \
@@ -1867,7 +1873,7 @@ fn translate_delimited_membership<DB: sql_traits::traits::DatabaseLike>(
         // A typed array over any other text is left to the refusal the cast
         // answers, since only a declared set says what its elements hold.
         None if element_cast.is_some() => return Ok(None),
-        None => Split::Text(membership_delimiter(delimiter)?),
+        None => Split::Text(membership_delimiter(&delimiter)?),
     };
     let derived = collation::comparison_collation(&[left, text], schema, options)?;
     if matches!(derived.rules.collation, Collation::Unknown | Collation::Absent) {
@@ -1944,25 +1950,33 @@ pub(crate) fn delimited_setting_rows<DB: sql_traits::traits::DatabaseLike>(
     column: Ident,
     schema: &DB,
     options: &crate::options::Pg2SqliteOptions,
-) -> Option<Result<Query, crate::errors::Error>> {
-    let (arguments, element_cast) = string_to_array_call(array)?;
-    let [text, delimiter] = arguments else { return None };
-    let (name, _) = session_variable::setting_text(unnamed_argument(text)?)?;
-    let Some(written) = single_quoted_literal(unnamed_argument(delimiter)?) else {
-        return Some(Err(crate::errors::Error::forward_refusal(
+) -> Result<Option<Query>, crate::errors::Error> {
+    let Some((arguments, element_cast)) = string_to_array_call(array) else { return Ok(None) };
+    let [
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(text)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(delimiter)),
+    ] = arguments
+    else {
+        return Ok(None);
+    };
+    let Some((name, _)) = session_variable::setting_text(text, schema, options)? else {
+        return Ok(None);
+    };
+    let delimiter = crate::impls::scope_context::bare_literals(
+        delimiter.clone(),
+        Some(&sqlparser::ast::DataType::Text),
+        schema,
+        &crate::options::TranslationContext::new(options),
+    )?;
+    let Some(written) = single_quoted_literal(&delimiter) else {
+        return Err(crate::errors::Error::forward_refusal(
             "unnest(string_to_array(...)) over a session setting splits on the delimiter the \
              deployment declares, so it has to be written as a string literal."
                 .to_string(),
-        )));
+        ));
     };
-    Some(session_variable::delimited_set_rows(
-        &name,
-        written,
-        element_cast,
-        column,
-        schema,
-        options,
-    ))
+    session_variable::delimited_set_rows(&name, written, element_cast, column, schema, options)
+        .map(Some)
 }
 
 /// What a membership test over `string_to_array` splits.

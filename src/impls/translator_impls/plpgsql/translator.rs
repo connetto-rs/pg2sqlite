@@ -1587,15 +1587,13 @@ impl PlPgSqlTranslator {
             utils::identifier_resolution::stored_ident_name,
         };
 
-        use crate::{
-            impls::{
-                derived_writes::written_trigger_function,
-                translator_impls::create_trigger::{
-                    body_schema, maintained_value, maintenance_facts, without_undeclared,
-                },
-                unlabelled_body::{folded_namespace, signature, unlabelled_value},
+        use crate::impls::{
+            derived_writes::written_trigger_function,
+            translator_impls::create_trigger::{
+                body_schema, maintained_value, maintenance_facts, without_undeclared,
             },
-            traits::schema::Schema,
+            trigger_function::trigger_function_body,
+            unlabelled_body::{folded_namespace, signature, unlabelled_value},
         };
         let source_schema = body_schema(schema, options);
         let function = written_trigger_function(trigger, source_schema)?;
@@ -1617,7 +1615,7 @@ impl PlPgSqlTranslator {
             .map(|field| (field.row().name(), stored_ident_name(field.field()).into_owned()))
             .collect();
         let name = trigger.exec_body.as_ref().map(|execution| &execution.func_desc.name);
-        let block = name.map(|name| source_schema.trigger_function_body(name)).transpose()?;
+        let block = name.map(|name| trigger_function_body(source_schema, name)).transpose()?;
         let body = function.zip(block.flatten());
         let namespace = body
             .as_ref()

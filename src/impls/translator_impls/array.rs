@@ -975,9 +975,9 @@ pub(crate) fn translate_unnest_factor<DB: sql_traits::traits::DatabaseLike>(
             Ident::new(element_name),
             schema,
             options,
-        )
+        )?
     {
-        return Ok(derived_relation(elements?, table_name));
+        return Ok(derived_relation(elements, table_name));
     }
     if !is_json_array_representation(options) {
         return Err(representation_required("UNNEST in a FROM clause"));
@@ -1292,10 +1292,10 @@ pub(crate) fn translate_set_returning_factor<DB: sql_traits::traits::DatabaseLik
 
     if lowered == "jsonb_to_recordset"
         && let Some(rows) =
-            crate::impls::session_variable::json_rows_relation(args, alias, schema, options)
+            crate::impls::session_variable::json_rows_relation(args, alias, schema, options)?
     {
         let name = alias.map_or(lowered.as_str(), |alias| alias.name.value.as_str());
-        return Ok(derived_relation(rows?, name));
+        return Ok(derived_relation(rows, name));
     }
     let Some((shape, requote)) = json_set_shape(&lowered) else {
         if options.declares_user_defined_function(&lowered) {
@@ -1397,10 +1397,9 @@ fn expanded_document<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
-    let Some(set) = crate::impls::session_variable::json_set(document, options) else {
+    let Some(set) = crate::impls::session_variable::json_set(document, schema, options)? else {
         return document.translate_with_warnings(schema, options, emit);
     };
-    let set = set?;
     if !matches!(shape, JsonSetShape::Value) {
         return Err(Error::forward_refusal(format!(
             "{name}() reads {}, which the deployment declares as a set, and a set is expanded \
