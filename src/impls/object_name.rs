@@ -442,25 +442,18 @@ pub(crate) fn resolve_stored_table<'a, DB: sql_traits::traits::DatabaseLike>(
     Ok(schema.table_by_target(target, schema.identifier_case())?)
 }
 
-/// The stored name a table declaration takes.
-fn declared_target(create_table: &CreateTable) -> TargetName<'_> {
-    let target = TargetName::new(create_table.table_name(), create_table.table_name_is_quoted());
-    match create_table.table_schema() {
-        Some(schema_name) => target.with_schema(schema_name, create_table.table_schema_is_quoted()),
-        None if create_table.is_temporary() => target.with_schema("pg_temp", false),
-        None => target,
-    }
-}
-
 /// The name a table declaration creates while `schema` holds the search path,
 /// an unqualified one landing in the first schema of the path that exists.
 fn creation_target<'a, DB: DatabaseLike>(
     schema: &'a DB,
     create_table: &'a CreateTable,
 ) -> TargetName<'a> {
-    let target = declared_target(create_table);
-    if target.schema().is_some() {
-        return target;
+    let target = TargetName::new(create_table.table_name(), create_table.table_name_is_quoted());
+    if let Some(schema_name) = create_table.table_schema() {
+        return target.with_schema(schema_name, create_table.table_schema_is_quoted());
+    }
+    if create_table.is_temporary() {
+        return target.with_schema("pg_temp", false);
     }
     let creation = schema.search_path().find(|&(entry, quoted)| {
         is_temporary_schema(entry, quoted)
@@ -472,12 +465,26 @@ fn creation_target<'a, DB: DatabaseLike>(
     target.with_schema(entry, quoted)
 }
 
-/// Resolves a table declaration to the catalogue node for its stored owner.
+/// Resolves a table declaration to the catalogue node of `schema` for its
+/// stored owner, placing an unqualified name with the search path `written`
+/// holds, the catalog the declaration was written against.
 pub(crate) fn resolve_declared_table<'a, DB: sql_traits::traits::DatabaseLike>(
     schema: &'a DB,
+    written: &DB,
     create_table: &CreateTable,
 ) -> Result<Option<&'a DB::Table>, LookupError> {
-    schema.table_by_target(declared_target(create_table), IdentifierCase::AsWritten)
+    schema.table_by_target(creation_target(written, create_table), IdentifierCase::AsWritten)
+}
+
+/// [`resolve_declared_table`] over `schema`, placing an unqualified name with
+/// the search path of the catalog `options` says the statement was written
+/// against.
+pub(crate) fn resolve_declared_table_in<'a, DB: DatabaseLike>(
+    schema: &'a DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    create_table: &CreateTable,
+) -> Result<Option<&'a DB::Table>, LookupError> {
+    resolve_declared_table(schema, options.written_schema().unwrap_or(schema), create_table)
 }
 
 /// Whether a table, foreign table, view, sequence, index, key index or

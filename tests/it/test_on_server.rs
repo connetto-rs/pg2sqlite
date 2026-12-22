@@ -2036,12 +2036,72 @@ mod if_not_exists_under_search_path {
     }
 
     #[test]
+    fn an_index_outside_the_path_schema_lets_it_be_created() {
+        assert_matches_postgres(
+            "CREATE TABLE notes (id INT, body TEXT); CREATE INDEX t ON notes (body);",
+        );
+    }
+
+    #[test]
     fn a_key_index_in_the_path_schema_skips_it() {
         assert_matches_postgres("CREATE TABLE app.notes (id INT CONSTRAINT t PRIMARY KEY);");
     }
 
     #[test]
+    fn a_key_index_outside_the_path_schema_lets_it_be_created() {
+        assert_matches_postgres("CREATE TABLE notes (id INT CONSTRAINT t PRIMARY KEY);");
+    }
+
+    #[test]
     fn a_composite_type_in_the_path_schema_skips_it() {
         assert_matches_postgres("CREATE TYPE app.t AS (id INT);");
+    }
+
+    #[test]
+    fn a_composite_type_outside_the_path_schema_lets_it_be_created() {
+        assert_matches_postgres("CREATE TYPE t AS (id INT);");
+    }
+}
+
+mod search_path_placement {
+    use super::{Pg2SqliteOptions, SimpleConnection, local, on_server_in_schemas, with_database};
+
+    /// Asserts that a batch PostgreSQL runs, creating objects under
+    /// `SET search_path = app` and reaching them qualified with `app`,
+    /// translates over both catalogs into a script SQLite applies.
+    fn assert_translates_like_postgres(body: &str) {
+        let batch = format!("CREATE SCHEMA app; {body}");
+        with_database(|connection| {
+            connection.batch_execute(&batch).expect("PostgreSQL runs the batch");
+        });
+        let options = Pg2SqliteOptions::default();
+        for (catalog, script) in [
+            ("the parsed catalog", local(&batch).translate_to_sql(&options)),
+            (
+                "the server catalog",
+                on_server_in_schemas(&batch, &["public", "app"], |server| {
+                    server.translate_to_sql(&options)
+                }),
+            ),
+        ] {
+            let script = script.unwrap_or_else(|error| panic!("{catalog} refuses: {error:?}"));
+            crate::helpers::applied_script(&script, None);
+        }
+    }
+
+    #[test]
+    fn a_table_lands_in_the_path_schema() {
+        assert_translates_like_postgres(
+            "SET search_path = app; CREATE TABLE t (id INT); INSERT INTO app.t VALUES (1);",
+        );
+    }
+
+    #[test]
+    fn a_table_keeps_the_path_in_force_where_it_was_declared() {
+        assert_translates_like_postgres(
+            "SET search_path = app; CREATE TABLE t (id INT PRIMARY KEY, body TEXT CHECK \
+             (length(body) < 10), UNIQUE NULLS NOT DISTINCT (body)); SET search_path = public; \
+             INSERT INTO app.t VALUES (1, 'short');",
+        );
     }
 }

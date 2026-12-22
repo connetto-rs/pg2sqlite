@@ -866,7 +866,7 @@ fn pass_through_view<DB: crate::catalog::Catalog>(
     // No statement drops or renames a table, so every schema after its
     // creation holds it.
     let written = snapshots.binding(at);
-    let table = crate::impls::object_name::resolve_declared_table(written, create_table)?
+    let table = crate::impls::object_name::resolve_declared_table(written, written, create_table)?
         .expect("the batch's schema holds every table it creates");
     // The final view's triggers forward the same defaults and already reported
     // what translating them warns about.
