@@ -42,7 +42,6 @@ fn is_translator_fault(msg: &str) -> bool {
 extern "SQL" {
     fn sqrt(value: Double) -> Double;
     fn pow(base: Double, exponent: Double) -> Double;
-    fn uuid() -> Binary;
     fn uuid7() -> Binary;
 }
 
@@ -58,7 +57,6 @@ fn sqlite_accepts(setup: &[String], stmts: &[String]) -> Result<(), String> {
     let mut connection = crate::helpers::establish_connection();
     sqrt_utils::register_impl(&mut connection, f64::sqrt).map_err(|error| error.to_string())?;
     pow_utils::register_impl(&mut connection, f64::powf).map_err(|error| error.to_string())?;
-    uuid_utils::register_impl(&mut connection, next_uuid).map_err(|error| error.to_string())?;
     uuid7_utils::register_impl(&mut connection, next_uuid).map_err(|error| error.to_string())?;
     register_statistical_aggregates(&mut connection).map_err(|error| error.to_string())?;
     for statement in setup {

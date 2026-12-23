@@ -10,15 +10,19 @@ use sqlparser::ast::{
     helpers::attached_token::AttachedToken,
 };
 
-use crate::impls::{
-    expr_helpers::{case_when, concat, is_not_null, is_null, not_predicate},
-    function_helpers::{
-        integer_literal, number_literal, simple_function_expr, single_quoted_literal,
-        string_literal,
-    },
-};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
+use crate::{
+    impls::{
+        expr_helpers::{case_when, concat, is_not_null, is_null, not_predicate},
+        function_helpers::{
+            integer_literal, number_literal, simple_function_expr, single_quoted_literal,
+            string_literal,
+        },
+        object_name::last_ident,
+    },
+    traits::UuidRepresentation,
+};
 
 // ── ILIKE case folding ──────────────────────────────────────────────────────
 
@@ -117,6 +121,79 @@ pub(crate) fn is_uniform_random_float(expr: &Expr) -> bool {
     let name = func.name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_ascii_lowercase());
     name.as_deref() == Some("random")
         && matches!(&func.args, FunctionArguments::List(l) if l.args.is_empty())
+}
+
+// ── gen_random_uuid() with no UUID function named ───────────────────────────
+
+/// A version 4 UUID in the form `representation` stores, lowercase
+/// hyphenated text when none is set.
+///
+/// `random() & 3` picks the digit holding the variant bits, never negative as
+/// `random() % 4` can be.
+#[must_use]
+pub(crate) fn random_uuid(representation: Option<UuidRepresentation>) -> Expr {
+    let bytes = |count| {
+        let blob = simple_function_expr("randomblob", vec![integer_literal(count)], None);
+        simple_function_expr("hex", vec![blob], None)
+    };
+    // `substr` as the parser reads it back.
+    let part = |text: Expr, from: Expr, length: Option<Expr>| {
+        Expr::Substring {
+            expr: Box::new(text),
+            substring_from: Some(Box::new(from)),
+            substring_for: length.map(Box::new),
+            special: true,
+            shorthand: true,
+        }
+    };
+    // The digits of `count` bytes but the first, whose place a fixed one takes.
+    let after_first = |count| part(bytes(count), integer_literal(2), None);
+    let choice = Expr::BinaryOp {
+        left: Box::new(simple_function_expr("random", vec![], None)),
+        op: BinaryOperator::BitwiseAnd,
+        right: Box::new(integer_literal(3)),
+    };
+    let position = Expr::BinaryOp {
+        left: Box::new(integer_literal(1)),
+        op: BinaryOperator::Plus,
+        right: Box::new(Expr::Nested(Box::new(choice))),
+    };
+    let variant = part(string_literal("89AB"), position, Some(integer_literal(1)));
+    let (name, digits) = if representation == Some(UuidRepresentation::Blob) {
+        ("unhex", vec![bytes(6), string_literal("4"), after_first(2), variant, after_first(8)])
+    } else {
+        (
+            "lower",
+            vec![
+                bytes(4),
+                string_literal("-"),
+                bytes(2),
+                string_literal("-4"),
+                after_first(2),
+                string_literal("-"),
+                variant,
+                after_first(2),
+                string_literal("-"),
+                bytes(6),
+            ],
+        )
+    };
+    simple_function_expr(name, digits.into_iter().reduce(concat).into_iter().collect(), None)
+}
+
+/// True when `expr` is exactly what [`random_uuid`] builds for either
+/// representation.
+#[must_use]
+pub(crate) fn is_random_uuid(expr: &Expr) -> bool {
+    let Expr::Function(function) = expr else {
+        return false;
+    };
+    let representation = match last_ident(&function.name).map(|name| name.value.as_str()) {
+        Some("unhex") => UuidRepresentation::Blob,
+        Some("lower") => UuidRepresentation::Text,
+        _ => return false,
+    };
+    random_uuid(Some(representation)) == *expr
 }
 
 // ── LOCALTIMESTAMP and LOCALTIME ────────────────────────────────────────────

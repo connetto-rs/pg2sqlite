@@ -386,6 +386,7 @@ mod test_uuid_blob_column_default;
 mod test_uuid_blob_text_literal_wrap;
 mod test_uuid_translation;
 mod test_uuid_version;
+mod test_uuid_version_4;
 mod test_value_fidelity_coverage;
 mod test_varchar_cast;
 mod test_vector_dimensionless;

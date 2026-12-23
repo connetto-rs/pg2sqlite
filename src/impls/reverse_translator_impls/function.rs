@@ -549,8 +549,8 @@ pub fn reverse_function<DB: sql_traits::traits::DatabaseLike>(
         name if options.get_uuid_v7_function_name() == Some(name) => {
             FunctionReversal::Rename("uuidv7".to_string())
         }
-        // uuid() / custom UUID function -> gen_random_uuid()
-        name if name == options.get_uuid_function_name() => {
+        // The named UUID function -> gen_random_uuid()
+        name if options.get_uuid_function_name() == Some(name) => {
             FunctionReversal::Rename("gen_random_uuid".to_string())
         }
         // The registered jsonb canonicaliser -> CAST(x AS JSONB), which

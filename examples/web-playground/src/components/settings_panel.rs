@@ -66,7 +66,7 @@ pub fn SettingsPanel(open: Signal<bool>) -> Element {
                 title: "UUID function",
                 icon: SettingIcon::Fingerprint,
                 placeholder: "uuid",
-                help: "The SQLite function a UUID default calls. Empty keeps the crate default.",
+                help: "The SQLite function gen_random_uuid() calls. Empty builds the value from SQLite's own functions.",
                 value: options.read().uuid_function_name.clone(),
                 on_input: move |value| options.write().uuid_function_name = value,
             }
