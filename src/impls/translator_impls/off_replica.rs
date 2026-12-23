@@ -121,7 +121,7 @@ pub(crate) fn drop_leaves_with_table<DB: sql_traits::traits::DatabaseLike>(
     Ok(OffReplica::of(table, schema, options)?.is_some())
 }
 
-/// A table the acting role holds no privilege on, with the role.
+/// A table no role the translation serves reads, with the acting role.
 pub(crate) struct OffReplica<'s, DB: sql_traits::traits::DatabaseLike> {
     table: &'s Table<DB>,
     role: &'s Role<DB>,
@@ -176,14 +176,15 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
         Self::unread(table, role, schema, options)
     }
 
-    /// `table` when `role` holds no privilege on it.
+    /// `table` when no role the translation serves reads it, `role` being the
+    /// acting one.
     fn unread(
         table: &'s Table<DB>,
         role: &'s Role<DB>,
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        let hidden = !RoleTable::in_batch(table, Some(role), schema, options)?.reads_any();
+        let hidden = !RoleTable::acting(table, schema, options)?.reads_any();
         Ok(hidden.then_some(Self { table, role }))
     }
 
@@ -311,7 +312,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
             return Ok(());
         }
         reached.push(Reached { table, any_write: true, from: Some(from) });
-        if RoleTable::in_batch(table, Some(self.role), schema, options)?.reads_any() {
+        if RoleTable::acting(table, schema, options)?.reads_any() {
             let steps = path(reached, reached.len() - 1).join(", then ");
             return Err(self.refusal(
                 write,

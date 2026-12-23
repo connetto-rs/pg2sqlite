@@ -69,7 +69,9 @@ use crate::{
         shared_helpers::{
             join_constraint_mut, join_constraint_ref, minor_unit_scale, relations_scope_query,
         },
-        translator_impls::{column::declared_default, reentry::MaintainedEvent},
+        translator_impls::{
+            column::declared_default, data_type::translate_data_type, reentry::MaintainedEvent,
+        },
     },
     options::{Pg2SqliteOptions, TranslationContext},
     traits::translator::TranslatorWithContext,
@@ -166,7 +168,7 @@ pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
             };
             let name = column.column_name().to_owned();
             Ok(TriggerColumn {
-                projected: grants.is_none_or(|grants| grants.reads(&name)),
+                projected: grants.is_none_or(|grants| grants.shows(&name)),
                 name,
                 default: declared,
                 guard_default,
@@ -2251,6 +2253,33 @@ fn generate_rls_view_statement_with_context<DB: sql_traits::traits::DatabaseLike
     Ok(backing_view(&RlsTriggerContext::new(table, options), grants, selection))
 }
 
+/// The relations standing for `table`, which no acting role reads, a backing
+/// table holding its columns and nothing else the source declares, and the
+/// view over it. Neither ever holds a row, so nothing left out would be
+/// observed, and a definition SQLite has no form for refuses no batch.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+pub(crate) fn unread_table<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    grants: &RoleTable,
+) -> Result<Vec<Statement>, Error> {
+    let ctx = RlsTriggerContext::new(table, options);
+    let mut backing = ast_builder::blank_create_table(generated_object_name(&ctx.inner_table_name));
+    backing.columns = table
+        .columns(schema)?
+        .map(|column| {
+            let data_type = translate_data_type(column.data_type(schema), schema, options)
+                .unwrap_or(DataType::Unspecified);
+            ColumnDef { name: quoted_ident(column.column_name()), data_type, options: Vec::new() }
+        })
+        .collect();
+    Ok(vec![Statement::CreateTable(backing), backing_view(&ctx, grants, None)])
+}
+
 /// The view named after the table, reading the columns `grants` lets it read
 /// from the backing table, filtered by `selection`.
 fn backing_view(
@@ -2265,7 +2294,7 @@ fn backing_view(
     )
 }
 
-/// The columns `grants` lets the role read from the backing table, filtered
+/// The columns of the backing table the view shows under `grants`, filtered
 /// by `selection`.
 fn backing_rows(
     ctx: &RlsTriggerContext<'_>,
@@ -2275,7 +2304,7 @@ fn backing_rows(
     rows_of(generated_object_name(&ctx.inner_table_name), grants, selection)
 }
 
-/// The columns `grants` lets the role read from `relation`, filtered by
+/// The columns of `relation` the view shows under `grants`, filtered by
 /// `selection`.
 fn rows_of(
     relation: ObjectName,
@@ -2283,7 +2312,7 @@ fn rows_of(
     selection: Option<Expr>,
 ) -> sqlparser::ast::Query {
     let projection = grants
-        .readable()
+        .shown()
         .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(quoted_ident(column))))
         .collect();
     make_query(
@@ -3372,7 +3401,7 @@ fn strict_denial(
     ))
 }
 
-/// The first key column the role cannot read, which leaves an `INSTEAD OF`
+/// The first key column the view does not show, which leaves an `INSTEAD OF`
 /// trigger on the view no way to name the backing row. A table without a
 /// primary key is keyed by every column.
 ///
@@ -3387,7 +3416,7 @@ fn unreadable_key_column<DB: sql_traits::traits::DatabaseLike>(
     let primary_key = collect_pk_column_names(table, schema)?;
     let key =
         if primary_key.is_empty() { collect_column_names(table, schema)? } else { primary_key };
-    Ok(key.into_iter().find(|column| !grants.reads(column)))
+    Ok(key.into_iter().find(|column| !grants.shows(column)))
 }
 
 fn view_trigger(
@@ -3445,7 +3474,7 @@ fn generate_update_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         )
     };
     let mut triggers = vec![main];
-    for (index, (roles, unwritable)) in grants.readable_not_updatable().into_iter().enumerate() {
+    for (index, (roles, unwritable)) in grants.shown_not_updatable().into_iter().enumerate() {
         triggers.push(view_trigger(
             &numbered(format!("{table_name}_update_grant_trigger"), index),
             table_name,

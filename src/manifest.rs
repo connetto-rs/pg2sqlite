@@ -205,7 +205,11 @@ pub enum VectorElement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslationManifest {
     /// One entry per source table the acting role may read, then one per
-    /// view held as a table.
+    /// view held as a table. A
+    /// [runtime role
+    /// function](crate::options::Pg2SqliteOptions::with_runtime_role_function)
+    /// lists every source table, the ones no acting role may read staying
+    /// empty.
     pub tables: Vec<TableManifestEntry>,
     /// One entry per source view the replica holds as a view.
     pub views: Vec<ViewManifestEntry>,

@@ -517,6 +517,49 @@ fn a_strict_insert_past_the_view_is_held_to_each_grant() {
 }
 
 #[test]
+fn a_strict_insert_past_the_view_reads_what_each_role_may() {
+    let strict = options().with_strict_rls_validation();
+    let sql = "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY every ON tags USING (true);
+         GRANT SELECT, INSERT, UPDATE ON tags TO alice;
+         GRANT SELECT (id), INSERT, UPDATE ON tags TO bob;";
+    let mut connection = replica_with(sql, &strict);
+    for statement in [
+        "INSERT INTO tags (id, label) VALUES (1, 'a') RETURNING label",
+        "INSERT INTO tags (id, label) VALUES (1, 'b') RETURNING *",
+        "INSERT INTO tags (id, label) VALUES (1, 'c') \
+         ON CONFLICT (id) DO UPDATE SET label = excluded.label",
+        "INSERT INTO tags (id, label) VALUES (1, 'd') \
+         ON CONFLICT (id) DO UPDATE SET label = 'e' WHERE tags.label = 'c'",
+    ] {
+        act_as(Some("bob"));
+        let error =
+            translated(&mut connection, sql, statement, &strict).expect_err("bob reads no label");
+        assert!(error.contains("permission denied for table tags"), "{statement}: {error}");
+    }
+    act_as(Some("bob"));
+    for statement in [
+        "INSERT INTO tags (id, label) VALUES (1, 'a') RETURNING id",
+        "INSERT INTO tags (id, label) VALUES (1, 'z') ON CONFLICT DO NOTHING",
+        "INSERT INTO tags (id, label) VALUES (1, 'z') ON CONFLICT (id) DO UPDATE SET label = 'b'",
+    ] {
+        translated(&mut connection, sql, statement, &strict)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    act_as(Some("alice"));
+    translated(
+        &mut connection,
+        sql,
+        "INSERT INTO tags (id, label) VALUES (1, 'c') \
+         ON CONFLICT (id) DO UPDATE SET label = excluded.label RETURNING label",
+        &strict,
+    )
+    .expect("alice reads the label");
+    assert_eq!(stored(&mut connection), "1c");
+}
+
+#[test]
 fn a_view_is_written_by_the_roles_granted_it() {
     let mut connection = replica(
         "CREATE ROLE keeper;

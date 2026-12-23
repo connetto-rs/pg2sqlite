@@ -126,6 +126,47 @@ pub(crate) fn role_test(roles: &RoleSet, options: &Pg2SqliteOptions) -> Option<E
     Some(Expr::Subquery(Box::new(single_expr_query(test, Vec::new(), None))))
 }
 
+/// [`role_choice`] between a truth value and `otherwise`.
+pub(crate) fn role_case(
+    roles: &RoleSet,
+    answer: bool,
+    otherwise: Expr,
+    options: &Pg2SqliteOptions,
+) -> Expr {
+    role_choice(roles, &Expr::Value(Value::Boolean(answer).into()), otherwise, options)
+}
+
+/// `answer` on a connection acting as a role of `roles`, `otherwise` on any
+/// other, one whose function answers no acting role included. `otherwise`
+/// alone without a runtime role function.
+pub(crate) fn role_choice(
+    roles: &RoleSet,
+    answer: &Expr,
+    otherwise: Expr,
+    options: &Pg2SqliteOptions,
+) -> Expr {
+    let (Some(function), Some(deployment)) =
+        (options.get_runtime_role_function(), options.get_deployment())
+    else {
+        return otherwise;
+    };
+    if roles.is_none() {
+        return otherwise;
+    }
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: Some(Box::new(simple_function_expr(function, vec![], None))),
+        conditions: deployment
+            .acting_roles()
+            .zip(&roles.0)
+            .filter(|(_, listed)| **listed)
+            .map(|(role, _)| CaseWhen { condition: string_literal(role), result: answer.clone() })
+            .collect(),
+        else_result: Some(Box::new(otherwise)),
+    }
+}
+
 /// `predicate` failing a statement run on a connection for which the runtime
 /// role function answers no acting role, whatever rows it passes. `None` for
 /// both the predicate and the answer pass every row.

@@ -17,8 +17,8 @@ use crate::impls::{
         COLUMN_LOOKUP_CASE, declared_column_ident, last_ident, last_ident_value_or_display,
         normalize_schema_qualified_object_name_for_sqlite, quoted_ident, resolve_translation_table,
     },
-    privileges::RoleTable,
-    role_set::{Refusals, refusing_limit},
+    privileges::{RoleTable, columns_read},
+    role_set::{Refusals, RoleSet, refusing_limit},
     shared_helpers::{
         ColumnReferences, ColumnRewrites, carries_default_keyword, declares_always_identity,
         extract_columns_from_expr, is_default_keyword, is_generated_expression_column,
@@ -182,7 +182,8 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             .transpose()?
             .map(Box::new);
         let mut insert = Insert { source, ..prepared };
-        let (mut target, refused) = rewrite_rls_view_insert(&mut insert, schema, options, emit)?;
+        let (mut target, refused) =
+            rewrite_rls_view_insert(self, &mut insert, schema, options, emit)?;
         let returning_target = match (&insert.table, &insert.table_alias) {
             (TableObject::TableName(name), Some(alias)) => Some((&alias.alias, name)),
             _ => None,
@@ -1189,8 +1190,10 @@ pub(crate) fn for_each_insert_position<Column>(
 /// `ON CONFLICT DO NOTHING` to the view skipping conflicts, under strict
 /// validation, whose backing guards keep the policies, and refuses it
 /// otherwise. Returns the refusals the insert sent to the backing table has to
-/// make for some of the roles the translation serves.
+/// make for some of the roles the translation serves. `source` is the insert
+/// as written.
 fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
+    source: &Insert,
     insert: &mut Insert,
     schema: &'schema DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -1266,9 +1269,38 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
     // The backing guards keep the policies, and the view's grant checks run
     // here.
     let backing = backing_table_name(table_name, options);
-    let refused = gate_backing_redirect(insert, table, schema, options)?;
+    let mut refused = gate_backing_redirect(insert, table, schema, options)?;
+    if options.get_runtime_role_function().is_some() {
+        refused.extend(unread_columns(source, table, schema, options)?);
+    }
     insert.table = TableObject::TableName(backing);
     Ok((target, refused))
+}
+
+/// The refusal of the roles that may not read a column of `table` that
+/// `insert` reads, which the authorizer meets on the view alone.
+///
+/// # Errors
+///
+/// Refuses an insert no role may run, with PostgreSQL's message, and
+/// propagates a lookup failure.
+fn unread_columns<DB: sql_traits::traits::DatabaseLike>(
+    insert: &Insert,
+    table: &ParserTable<DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<(RoleSet, String)>, crate::errors::Error> {
+    let grants = RoleTable::acting(table, schema, options)?;
+    let refused = columns_read(insert, table, schema)?
+        .iter()
+        .map(|column| grants.select_refused_on(column))
+        .reduce(|refused, column| refused.union(&column));
+    let Some(refused) = refused.filter(|refused| !refused.is_none()) else { return Ok(None) };
+    let message = permission_denied(table.table_name());
+    if refused.is_every() {
+        return Err(crate::errors::Error::forward_refusal(message));
+    }
+    Ok(Some((refused, message)))
 }
 
 /// Has `insert`, a translated one, fail for the roles `refused` names, before
@@ -1329,25 +1361,25 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
     if refused.is_every() {
         return Err(denied());
     }
-    let readable: Vec<String> = grants.readable().map(str::to_owned).collect();
-    let narrowed = readable.len() < table.columns(schema)?.count();
-    let shown = |names: &[String]| -> Vec<SelectItem> {
+    let shown: Vec<String> = grants.shown().map(str::to_owned).collect();
+    let narrowed = shown.len() < table.columns(schema)?.count();
+    let items_of = |names: &[String]| -> Vec<SelectItem> {
         names
             .iter()
             .map(|name| SelectItem::UnnamedExpr(Expr::Identifier(quoted_ident(name))))
             .collect()
     };
 
-    // The view lists only the readable columns, so a bare insert fills them in
-    // order, as many as its rows hold.
+    // A bare insert fills the columns the view shows in order, as many as its
+    // rows hold.
     let targets: Vec<String> = if insert.columns.is_empty() {
         let width = insert.source.as_deref().map_or(Some(0), |source| row_width(&source.body));
-        readable.iter().take(width.unwrap_or(readable.len())).cloned().collect()
+        shown.iter().take(width.unwrap_or(shown.len())).cloned().collect()
     } else {
         insert.columns.iter().map(last_ident_value_or_display).collect()
     };
     for name in &targets {
-        if !grants.reads(name) {
+        if !grants.shows(name) {
             return Err(hidden(name));
         }
         refused = refused.union(&grants.insert_refused_on(name));
@@ -1370,7 +1402,7 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
             };
             for target in targets {
                 let name = last_ident_value_or_display(target);
-                if !grants.reads(&name) {
+                if !grants.shows(&name) {
                     return Err(hidden(&name));
                 }
                 refused = refused.union(&grants.update_refused_on(&name));
@@ -1391,13 +1423,13 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
         for item in items.drain(..) {
             match &item {
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if narrowed => {
-                    narrowed_items.extend(shown(&readable));
+                    narrowed_items.extend(items_of(&shown));
                 }
                 SelectItem::UnnamedExpr(expr)
                 | SelectItem::ExprWithAlias { expr, .. }
                 | SelectItem::ExprWithAliases { expr, .. } => {
                     if let ColumnReferences::Complete(columns) = extract_columns_from_expr(expr)
-                        && let Some(column) = columns.iter().find(|column| !grants.reads(column))
+                        && let Some(column) = columns.iter().find(|column| !grants.shows(column))
                     {
                         return Err(crate::errors::Error::forward_refusal(format!(
                             "no such column: {column}"

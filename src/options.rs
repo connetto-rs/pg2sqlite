@@ -21,6 +21,7 @@ use crate::{
             helper_answers::HelperSets,
             trigger_row::{TriggerRow, TriggerRows},
             trigger_slots::{TableKey, table_key},
+            withheld::Withheld,
         },
     },
     traits::{
@@ -432,6 +433,9 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     schema_is_complete: bool,
     subqueries_allowed: bool,
     literal_casts_normalized: Option<bool>,
+    /// The columns of the table being created that some acting role may not
+    /// read, whose checks bind the others.
+    withheld: Option<&'a Withheld>,
     /// The schema as the statement being translated was written, which names
     /// a wildcard's columns before a later column change.
     written_schema: Option<&'a DB>,
@@ -538,6 +542,9 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     schema_is_complete: bool,
     subqueries_allowed: bool,
     literal_casts_normalized: Option<bool>,
+    /// The columns of the table being created that some acting role may not
+    /// read, whose checks bind the others.
+    withheld: Option<&'a Withheld>,
     written_schema: Option<&'a DB>,
     body_key_schema: Option<&'a DB>,
     running_as: Option<crate::impls::translator_impls::definer::ActionOwner<'a, DB>>,
@@ -564,6 +571,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             schema_is_complete: context.schema_is_complete,
             subqueries_allowed: context.subqueries_allowed,
             literal_casts_normalized: context.literal_casts_normalized,
+            withheld: context.withheld,
             written_schema: context.written_schema,
             body_key_schema: context.body_key_schema,
             running_as: context.running_as,
@@ -598,6 +606,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             schema_is_complete: self.schema_is_complete,
             subqueries_allowed: self.subqueries_allowed,
             literal_casts_normalized: self.literal_casts_normalized,
+            withheld: self.withheld,
             written_schema: self.written_schema,
             body_key_schema: self.body_key_schema,
             running_as: self.running_as,
@@ -631,6 +640,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             schema_is_complete: false,
             subqueries_allowed: true,
             literal_casts_normalized: None,
+            withheld: None,
             written_schema: None,
             body_key_schema: None,
             running_as: None,
@@ -820,6 +830,22 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.declaration.and_then(Declaration::object)
     }
 
+    /// The same context translating a table, or a column added to one, whose
+    /// checks over the columns `withheld` lists bind the roles reading them.
+    pub(crate) fn with_withheld<'s>(
+        &'s self,
+        withheld: &'s Withheld,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.withheld = Some(withheld);
+        fields.into_context(self.scope, self.outer)
+    }
+
+    /// The columns [`Self::with_withheld`] set.
+    pub(crate) const fn withheld(&self) -> Option<&Withheld> {
+        self.withheld
+    }
+
     /// The same context noting the PL/pgSQL variables in scope.
     pub(crate) fn with_variables<'s>(
         &'s self,
@@ -994,6 +1020,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             schema_is_complete: self.schema_is_complete,
             subqueries_allowed: self.subqueries_allowed,
             literal_casts_normalized: None,
+            withheld: None,
             written_schema: None,
             body_key_schema: self.body_key_schema,
             running_as: self.running_as,
@@ -1681,6 +1708,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             schema_is_complete: false,
             subqueries_allowed: true,
             literal_casts_normalized: None,
+            withheld: None,
             written_schema: None,
             body_key_schema: None,
             running_as: None,
@@ -2021,10 +2049,19 @@ impl Pg2SqliteOptions {
     ///
     /// Where the policies binding the acting roles or their write privileges
     /// on a table differ, the policy or the refusal asks the function which
-    /// role it holds. The translation is refused where the acting roles need
-    /// different SQL, as when they may read different columns of a table, and
-    /// with [`with_acting_role`](Self::with_acting_role), which names one
-    /// role. A query or a write translated on its own through
+    /// role it holds. A table some acting role may not read in full takes one
+    /// layout holding every column. A constraint over a column binds the
+    /// roles reading it, and the record of refused statements the authorizer
+    /// reads names the columns each role may not read, which without the
+    /// authorizer read as stored, `NULL` in a delivered row.
+    ///
+    /// The translation is refused where the acting roles need different SQL,
+    /// as when a view reads with its owner's rights a table only some of them
+    /// may read, where a foreign key or a unique key judges what only some of
+    /// them may read, where a role reads a generated column without the
+    /// columns it is computed from, and with
+    /// [`with_acting_role`](Self::with_acting_role), which names one role. A
+    /// query or a write translated on its own through
     /// [`Translator`](crate::traits::Translator) is refused, since what it
     /// may touch depends on the acting role.
     pub fn with_runtime_role_function(mut self, name: impl Into<String>) -> Self {

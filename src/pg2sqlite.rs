@@ -2085,9 +2085,15 @@ impl Pg2Sqlite {
         let context = prepared.context(options);
         context.batch_cache().borrow_mut().adopt(core::mem::take(shared));
         context.batch_cache().borrow_mut().keep_for([&*prepared.schema]);
-        let agreed = role_passes::check_tables(&*prepared.schema, &context);
+        let checked = crate::impls::translator_impls::withheld::check_generated_columns(
+            &*prepared.schema,
+            &context,
+        )
+        .and_then(|()| {
+            crate::impls::translator_impls::withheld::check_keys(&*prepared.schema, &context)
+        });
         *shared = context.batch_cache().borrow_mut().take_role_independent();
-        agreed?;
+        checked?;
         Self::for_each_role(
             &prepared,
             shared,
@@ -2724,7 +2730,9 @@ impl Pg2Sqlite {
                 }
                 None => None,
             };
-            if grants.as_ref().is_some_and(|grants| !grants.reads_any()) {
+            if options.get_runtime_role_function().is_none()
+                && grants.as_ref().is_some_and(|grants| !grants.reads_any())
+            {
                 continue;
             }
 

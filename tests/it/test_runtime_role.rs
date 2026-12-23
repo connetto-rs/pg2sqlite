@@ -304,7 +304,9 @@ fn the_manifest_is_the_one_each_role_gets() {
 fn the_manifest_lists_what_each_role_holds() {
     let source = "CREATE TABLE coded (id INT PRIMARY KEY, code TEXT, slug TEXT);
          GRANT SELECT, INSERT, UPDATE, DELETE ON coded TO alice;
-         GRANT SELECT, INSERT (id, slug) ON coded TO bob;
+         GRANT SELECT (id, slug), INSERT, UPDATE, DELETE ON coded TO bob;
+         CREATE TABLE sealed (id INT PRIMARY KEY);
+         GRANT INSERT ON sealed TO alice;
          CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          GRANT SELECT ON tags TO alice, bob;
          CREATE VIEW shown AS SELECT id, label FROM tags;
@@ -331,8 +333,14 @@ fn the_manifest_lists_what_each_role_holds() {
         coded.permissions,
         [
             held("alice", [every, every, every], true),
-            held("bob", [every, &["id", "slug"], &[]], false)
+            held("bob", [&["id", "slug"], every, every], true)
         ]
+    );
+    let sealed = table("sealed");
+    assert_eq!(sealed.physical, "sealed_rls");
+    assert_eq!(
+        sealed.permissions,
+        [held("alice", [&[], &["id"], &[]], false), held("bob", [&[], &[], &[]], false)]
     );
     let [shown] = manifest.views.as_slice() else { panic!("one view: {:?}", manifest.views) };
     assert_eq!((shown.name.as_str(), shown.placement), ("shown", Placement::Main));
@@ -346,14 +354,210 @@ fn the_manifest_lists_what_each_role_holds() {
 }
 
 #[test]
-fn roles_holding_different_grants_are_refused() {
-    let error = refusal(
+fn a_generated_column_needs_its_inputs_read() {
+    let priced = |key: &str, columns: &str| {
+        format!(
+            "CREATE TABLE priced (id INT PRIMARY KEY, price INT, note TEXT,
+                                  doubled INT GENERATED ALWAYS AS (price * 2) STORED {key});
+             GRANT SELECT ON priced TO alice;
+             GRANT SELECT ({columns}) ON priced TO bob;"
+        )
+    };
+    let indexed =
+        format!("{} CREATE UNIQUE INDEX priced_doubled ON priced (doubled);", priced("", "id"));
+    for sql in [priced("", "id, doubled"), priced("UNIQUE", "id"), indexed] {
+        let refused = refusal(&sql, &options());
+        assert!(refused.contains("generated column doubled of priced"), "{refused}");
+        assert!(refused.contains("GRANT SELECT (price) ON priced TO bob"), "{refused}");
+    }
+    replica(&priced("", "id"));
+    let mut connection = replica(&priced("UNIQUE", "id, price, doubled"));
+    act_as(Some("bob"));
+    deliver(&mut connection, "INSERT INTO priced_rls (id, price) VALUES (1, 4)");
+    assert_eq!(count(&mut connection, "SELECT doubled FROM priced"), 8);
+}
+
+#[test]
+fn roles_holding_different_grants_read_their_own_columns() {
+    let mut connection = replica(
         "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          GRANT SELECT ON tags TO alice;
          GRANT SELECT (id) ON tags TO bob;",
+    );
+    act_as(Some("alice"));
+    deliver(&mut connection, "INSERT INTO tags_rls (id, label) VALUES (1, 'a')");
+    assert_eq!(count(&mut connection, "SELECT count(label) FROM tags"), 1);
+    act_as(Some("bob"));
+    assert_eq!(count(&mut connection, "SELECT count(id) FROM tags"), 1);
+    let refused = |role: &str, column: &str| {
+        format!(
+            "SELECT count(*) FROM pg2sqlite_statement_refusals WHERE role = '{role}' AND relation \
+             = 'tags' AND command = 'SELECT' AND column_name = '{column}'"
+        )
+    };
+    assert_eq!(count(&mut connection, &refused("bob", "label")), 1);
+    assert_eq!(count(&mut connection, &refused("bob", "id")), 0);
+    assert_eq!(count(&mut connection, &refused("alice", "label")), 0);
+}
+
+const LABELLED: &str = "
+CREATE TABLE tags (id INT PRIMARY KEY, label TEXT NOT NULL CHECK (length(label) > 2));
+GRANT SELECT, INSERT, UPDATE ON tags TO alice;
+GRANT SELECT (id), INSERT, UPDATE ON tags TO bob;";
+
+/// The error `sql` fails with, run as `role`.
+fn failure(connection: &mut SqliteConnection, role: Option<&str>, sql: &str) -> String {
+    act_as(role);
+    match execute(connection, sql, []) {
+        Ok(_) => panic!("{role:?} ran {sql}"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn a_constraint_over_a_hidden_column_binds_the_roles_reading_it() {
+    let mut connection =
+        replica_with(LABELLED, &options().with_delivery_function("write_is_exempt"));
+    act_as(Some("bob"));
+    deliver(&mut connection, "INSERT INTO tags_rls (id) VALUES (1)");
+    act_as(Some("alice"));
+    deliver(&mut connection, "INSERT INTO tags_rls (id, label) VALUES (2, 'long')");
+    for role in [Some("alice"), None] {
+        let missing = failure(&mut connection, role, "INSERT INTO tags_rls (id) VALUES (3)");
+        assert!(missing.contains("null value in column \"label\""), "{role:?}: {missing}");
+        let short =
+            failure(&mut connection, role, "INSERT INTO tags_rls (id, label) VALUES (3, 'a')");
+        assert!(short.contains("CHECK constraint failed"), "{role:?}: {short}");
+    }
+    let cleared =
+        failure(&mut connection, Some("alice"), "UPDATE tags SET label = NULL WHERE id = 2");
+    assert!(cleared.contains("null value in column \"label\""), "{cleared}");
+}
+
+#[test]
+fn a_role_writing_a_column_it_cannot_read_is_held_to_its_constraints() {
+    let mut connection =
+        replica_with(LABELLED, &options().with_delivery_function("write_is_exempt"));
+    let missing = failure(&mut connection, Some("bob"), "INSERT INTO tags (id) VALUES (1)");
+    assert!(missing.contains("null value in column \"label\""), "{missing}");
+    let short =
+        failure(&mut connection, Some("bob"), "INSERT INTO tags (id, label) VALUES (1, 'a')");
+    assert!(short.contains("violates check constraint"), "{short}");
+    execute(&mut connection, "INSERT INTO tags (id, label) VALUES (1, 'long')", [])
+        .expect("bob writes the label");
+    act_as(Some("alice"));
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM tags WHERE label = 'long'"), 1);
+}
+
+#[test]
+fn a_check_over_columns_hidden_from_different_roles_binds_neither() {
+    let mut connection = replica_with(
+        "CREATE TABLE halves (id INT PRIMARY KEY, a TEXT, b TEXT,
+                              CONSTRAINT apart CHECK (coalesce(a, '') <> coalesce(b, '')));
+         GRANT SELECT (id, a), INSERT ON halves TO alice;
+         GRANT SELECT (id, b), INSERT ON halves TO bob;",
+        &options().with_delivery_function("write_is_exempt"),
+    );
+    for (base, role, column) in [(10, "alice", "a"), (20, "bob", "b")] {
+        act_as(Some(role));
+        deliver(
+            &mut connection,
+            &format!("INSERT INTO halves_rls (id, {column}) VALUES ({base}, 'x'), ({base}1, '')"),
+        );
+    }
+    let alike =
+        failure(&mut connection, None, "INSERT INTO halves_rls (id, a, b) VALUES (31, 'x', 'x')");
+    assert!(alike.contains("apart"), "{alike}");
+}
+
+#[test]
+fn an_unsupported_check_of_a_hidden_column_is_dropped_when_asked() {
+    let sql = "CREATE TABLE sized (id INT PRIMARY KEY, body TEXT CHECK (pg_column_size(body) > 9));
+         GRANT SELECT, INSERT ON sized TO alice;
+         GRANT SELECT (id), INSERT ON sized TO bob;";
+    let refused = refusal(sql, &options());
+    assert!(refused.contains("pg_column_size"), "{refused}");
+    let mut connection = replica_with(sql, &options().with_remove_unsupported_check_constraints());
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO sized (id, body) VALUES (1, 'a')", [])
+        .expect("the server checks the size");
+}
+
+#[test]
+fn an_insert_returning_what_no_role_reads_is_refused() {
+    let refused = refusal(
+        "CREATE TABLE sealed (id INT PRIMARY KEY, code TEXT);
+         GRANT SELECT (id), INSERT ON sealed TO alice, bob;
+         INSERT INTO sealed (id, code) VALUES (1, 'a') RETURNING code;",
         &options(),
     );
-    assert!(error.contains("'alice' and 'bob' hold different grants on table 'tags'"), "{error}");
+    assert!(refused.contains("permission denied for table sealed"), "{refused}");
+}
+
+#[test]
+fn a_table_no_role_reads_is_created_empty() {
+    let mut connection = replica(
+        "CREATE TABLE kept (id INT PRIMARY KEY);
+         CREATE TABLE secrets (id INT PRIMARY KEY, word TEXT NOT NULL, rank SERIAL);
+         INSERT INTO secrets VALUES (1, 'w');
+         ALTER TABLE secrets ADD COLUMN hint TEXT;
+         CREATE INDEX secrets_word ON secrets (word);
+         GRANT SELECT ON kept TO alice, bob;",
+    );
+    act_as(Some("alice"));
+    assert_eq!(count(&mut connection, "SELECT count(hint) + count(*) FROM secrets"), 0);
+    let whole = "SELECT count(*) FROM pg2sqlite_statement_refusals WHERE relation = 'secrets' \
+                 AND command = 'SELECT' AND column_name IS NULL";
+    assert_eq!(count(&mut connection, whole), 2);
+}
+
+#[test]
+fn a_key_judging_what_one_role_reads_is_refused() {
+    let coded = |key: &str| {
+        format!(
+            "CREATE TABLE coded (id INT PRIMARY KEY, code TEXT, slug TEXT{key}
+             GRANT SELECT ON coded TO alice;
+             GRANT SELECT (id, slug) ON coded TO bob;"
+        )
+    };
+    let users = |grants: &str| {
+        format!(
+            "CREATE TABLE users (id INT PRIMARY KEY, handle TEXT UNIQUE);
+             CREATE TABLE posts (id INT PRIMARY KEY, author TEXT REFERENCES users (handle));
+             GRANT SELECT ON users TO alice;
+             GRANT SELECT ON posts TO alice, bob;
+             {grants}"
+        )
+    };
+    for (sql, key) in [
+        (coded(", UNIQUE NULLS NOT DISTINCT (code));"), "A unique key of coded"),
+        (
+            coded("); CREATE UNIQUE INDEX folded ON coded (coalesce(code, ''));"),
+            "A unique index of coded",
+        ),
+        (
+            coded("); CREATE UNIQUE INDEX open ON coded (slug) WHERE code IS NULL;"),
+            "A unique index of coded",
+        ),
+        (
+            coded("); CREATE UNIQUE INDEX one ON coded (code) NULLS NOT DISTINCT;"),
+            "A unique index of coded",
+        ),
+        (users("GRANT SELECT (id) ON users TO bob;"), "A foreign key of posts"),
+        (users(""), "A foreign key of posts"),
+    ] {
+        let refused = refusal(&sql, &options());
+        assert!(refused.contains(key), "{sql}: {refused}");
+        assert!(refused.contains("Grant them the same SELECT"), "{refused}");
+        let manifest = batch(&sql).translation_manifest(&options()).expect_err("the key differs");
+        assert_eq!(manifest.to_string(), refused);
+    }
+    batch(&coded(", UNIQUE (code));"))
+        .translate(&options())
+        .unwrap_or_else(|error| panic!("{error}"));
+    batch(&users("GRANT SELECT (id) ON users TO bob;"))
+        .translate(&options().with_foreign_keys_omitted())
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[test]
