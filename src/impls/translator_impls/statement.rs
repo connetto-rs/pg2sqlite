@@ -1904,6 +1904,21 @@ fn translate_set_transaction(
     ))
 }
 
+/// Whether the setting `name` is the search path.
+fn is_search_path(name: &str) -> bool {
+    name.eq_ignore_ascii_case("search_path")
+}
+
+/// Whether `statement` sets the search path.
+#[cfg(feature = "postgres")]
+pub(crate) fn sets_search_path(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Set(Set::SingleAssignment { variable, .. })
+            if last_ident(variable).is_some_and(|setting| is_search_path(&setting.value))
+    )
+}
+
 /// Drops a `SET` of a setting listed in [`RESULT_NEUTRAL_SETTINGS`], refuses
 /// every other form.
 ///
@@ -1927,7 +1942,7 @@ fn translate_set(
         && let Some(setting) = last_ident(variable)
     {
         let name = setting.value.as_str();
-        if name.eq_ignore_ascii_case("search_path") {
+        if is_search_path(name) {
             return Ok(Vec::new());
         }
         if name.eq_ignore_ascii_case("standard_conforming_strings") && !is_enabled(values) {

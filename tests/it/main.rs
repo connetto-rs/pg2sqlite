@@ -130,6 +130,7 @@ mod test_grouping_sets;
 mod test_groups;
 mod test_guarded_insert_values;
 mod test_guarded_raise;
+mod test_held_catalog;
 mod test_hex_encoding;
 mod test_hidden_referenced_rows;
 mod test_identity_sequences;
