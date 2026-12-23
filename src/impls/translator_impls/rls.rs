@@ -12,7 +12,7 @@
 //! SQLite no way to tell an omitted column from one written NULL, so a default
 //! answers for both.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, rc::Rc};
 use core::ops::ControlFlow;
 
 use pg2sqlite_runtime::write_guard::{
@@ -48,6 +48,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        batch_cache::{Hiding, address},
         column_access::{from_names, holds},
         expr_helpers::{concat, for_each_child_expr, is_not_null, is_null, map_expr_children},
         function_helpers::{
@@ -2017,7 +2018,8 @@ fn rls_read_predicate<DB: sql_traits::traits::DatabaseLike>(
 /// view [`rls_read_predicate`] builds reads them.
 ///
 /// The answer belongs to the table, so the policies are read in the context
-/// declaring it, whatever position the caller asks from.
+/// declaring it, whatever position the caller asks from. It is kept for the
+/// batch `options` translates when the batch holds the schemas it reads.
 ///
 /// # Errors
 ///
@@ -2026,11 +2028,31 @@ pub(crate) fn hiding_policies<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<Option<Vec<String>>, Error> {
+) -> Result<Hiding, Error> {
     if !table.has_row_level_security(schema)? {
         return Ok(None);
     }
-    let options = &options.declaring();
+    let written = address(options.written_schema().unwrap_or(schema));
+    let (replica, at) = (address(schema), address(table));
+    let cache = options.batch_cache();
+    if let Some(kept) = cache.borrow().hiding_policies.of(replica, written, at) {
+        return Ok(kept.clone());
+    }
+    let hiding = read_hiding_policies(table, schema, &options.declaring())?;
+    let mut cache = cache.borrow_mut();
+    if cache.holds(replica) && cache.holds(written) {
+        cache.hiding_policies.keep(replica, written, at, hiding.clone());
+    }
+    Ok(hiding)
+}
+
+/// [`hiding_policies`] of `table`, under row-level security, read in
+/// `options`, the context declaring it.
+fn read_hiding_policies<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Hiding, Error> {
     // The view reports what its predicate loses, so this second reading of
     // the same policies reports nothing.
     if matches!(rls_read_predicate(table, schema, options, &mut |_| {})?, PolicyPredicate::AllowAll)
@@ -2040,7 +2062,7 @@ pub(crate) fn hiding_policies<DB: sql_traits::traits::DatabaseLike>(
     let rows = row_security(table, schema, RowStatement::Select, options)?;
     // A table whose policies hide rows gates its `SELECT`, every policy once.
     let names =
-        rows.gate(GatedCommand::Select, RowVersion::Existing).map_or_else(Vec::new, |gate| {
+        rows.gate(GatedCommand::Select, RowVersion::Existing).map_or_else(Rc::default, |gate| {
             let terms = gate.permissive().iter().chain(gate.restrictive());
             terms.map(|term| term.policy().name().to_string()).collect()
         });
@@ -4083,4 +4105,53 @@ pub fn generate_rls_audit_table(audit_table_name: &str) -> Statement {
             generated_text_column("detail", one_of("detail", &details)),
         ],
     )
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use alloc::rc::Rc;
+
+    use sql_traits::{structs::ParserDB, traits::DatabaseLike};
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+    use super::hiding_policies;
+    use crate::{
+        impls::batch_cache::address,
+        options::{TranslationContext, acting_as},
+    };
+
+    /// An answer is kept by the address of its schema, which a schema freed
+    /// before the batch ends would hand to another.
+    #[test]
+    fn hiding_policies_are_kept_for_the_schemas_the_batch_holds_alone() {
+        let schema = ParserDB::from_statements(
+            Parser::parse_sql(
+                &PostgreSqlDialect {},
+                "CREATE ROLE app_user;
+                 CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+                 GRANT SELECT ON docs TO app_user;
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY shown ON docs FOR SELECT USING (title = 'shown');",
+            )
+            .expect("schema SQL should parse"),
+            "test".to_string(),
+        )
+        .expect("schema should build");
+        let options = TranslationContext::from_owned(acting_as("app_user"));
+        let table = schema.tables().next().expect("the schema declares docs");
+        let hiding = || hiding_policies(table, &schema, &options).expect("the policy translates");
+        let kept = || {
+            let (at, table) = (address(&schema), address(table));
+            options.batch_cache().borrow().hiding_policies.of(at, at, table).cloned()
+        };
+        let named = Some(Rc::from(["shown".to_string()]));
+
+        assert_eq!(hiding(), named);
+        assert_eq!(kept(), None);
+
+        options.batch_cache().borrow_mut().keep_for([&schema]);
+        assert_eq!(hiding(), named);
+        assert_eq!(kept(), Some(named.clone()));
+        assert_eq!(hiding(), named);
+    }
 }
