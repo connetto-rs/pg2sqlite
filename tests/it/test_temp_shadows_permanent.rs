@@ -42,6 +42,21 @@ fn dropping_shadowing_index_preserves_permanent_unique_index() {
 }
 
 #[test]
+fn dropping_a_qualified_index_preserves_the_temporary_one_shadowing_it() {
+    let rows = run_translated_default(
+        "CREATE TABLE scratch (id INTEGER, tag INTEGER);
+         CREATE TEMP TABLE scratch (id INTEGER, tag INTEGER);
+         CREATE UNIQUE INDEX scratch_id ON public.scratch(id);
+         CREATE UNIQUE INDEX scratch_id ON scratch(tag);
+         DROP INDEX public.scratch_id;
+         INSERT INTO public.scratch VALUES (1,10),(1,20),(2,10) ON CONFLICT DO NOTHING;
+         INSERT INTO scratch VALUES (1,10),(1,20),(2,10) ON CONFLICT DO NOTHING;
+         SELECT count(*) FROM public.scratch UNION ALL SELECT count(*) FROM scratch;",
+    );
+    assert_eq!(rows, vec![Some("3".to_string()), Some("2".to_string())]);
+}
+
+#[test]
 fn temp_shadows_statement_targets_preserve_their_database() {
     for temporary_first in [false, true] {
         let permanent = "CREATE TABLE public.scratch (id INTEGER PRIMARY KEY, tag INTEGER);";
