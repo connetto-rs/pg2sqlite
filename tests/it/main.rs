@@ -228,6 +228,7 @@ mod test_plpgsql_variable_scoping;
 mod test_plpgsql_variable_types;
 mod test_policy_bound_view_owner;
 mod test_policy_check_after_before_triggers;
+mod test_policy_literal_casts;
 mod test_policy_refusal;
 mod test_postgis_gist;
 mod test_postgis_predicate_rewrite;
