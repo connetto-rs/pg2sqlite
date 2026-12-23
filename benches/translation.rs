@@ -2,7 +2,12 @@
 
 use core::hint::black_box;
 
+#[path = "catalog/mod.rs"]
+mod catalog;
+
+use catalog::held_catalog;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use pg_diesel::PgDieselDatabase;
 use pg2sqlite::prelude::{
     Error, JsonbFunctions, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
@@ -67,31 +72,6 @@ const DELETE_SUBQUERY: &str = r#"
 DELETE FROM orders
 WHERE user_id IN (SELECT id FROM users WHERE active = false);
 "#;
-
-const STATEMENT_SCHEMA_SQL: &str = r#"
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT,
-    email TEXT,
-    active BOOLEAN,
-    updated_at TIMESTAMPTZ
-);
-CREATE TABLE orders (
-    id INTEGER PRIMARY KEY,
-    user_id INTEGER,
-    total NUMERIC(10, 2),
-    status TEXT
-);
-CREATE TABLE archived_users (
-    id INTEGER PRIMARY KEY,
-    name TEXT,
-    email TEXT
-);
-"#;
-
-fn statement_schema() -> sql_traits::structs::ParserDB {
-    Pg2Sqlite::default().sql(STATEMENT_SCHEMA_SQL).unwrap().build_schema().unwrap()
-}
 
 fn bench_schema_translation(c: &mut Criterion) {
     // The fixtures default a key to `uuidv7()` and declare `jsonb` columns.
@@ -237,8 +217,8 @@ fn bench_policy_helper_calls(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmarks parsing and translating each of `statements` against the
-/// statement schema, each id under `function` when given.
+/// Benchmarks parsing and translating each of `statements` over the held
+/// server catalog, each id under `function` when given.
 fn bench_statements(
     c: &mut Criterion,
     group_name: &str,
@@ -246,7 +226,7 @@ fn bench_statements(
     function: Option<&str>,
 ) {
     let options = Pg2SqliteOptions::default();
-    let schema = statement_schema();
+    let schema = held_catalog();
     let mut group = c.benchmark_group(group_name);
     for (name, sql) in statements {
         let id = match function {
@@ -400,7 +380,7 @@ fn rendered_query(statements: &[sqlparser::ast::Statement]) -> String {
 fn prepare_query_shape(
     name: &str,
     sql: &str,
-    schema: &sql_traits::structs::ParserDB,
+    schema: &PgDieselDatabase,
     options: &Pg2SqliteOptions,
 ) -> Result<QueryShape, Error> {
     let parsed = Pg2Sqlite::default().sql(sql)?;
@@ -432,7 +412,7 @@ fn shape_rows(shape: &QueryShape) -> Result<Vec<i32>, diesel::result::Error> {
 fn bench_query_pipeline(
     c: &mut Criterion,
     translator: &Pg2Sqlite,
-    schema: &sql_traits::structs::ParserDB,
+    schema: &PgDieselDatabase,
     options: &Pg2SqliteOptions,
     shape: &QueryShape,
 ) {
@@ -491,7 +471,7 @@ fn bench_query_shapes(c: &mut Criterion) {
 
     let options = Pg2SqliteOptions::default();
     let translator = Pg2Sqlite::default().sql(QUERY_SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let schema = held_catalog();
 
     for &(name, sql) in QUERY_CASES {
         let shape = prepare_query_shape(name, sql, &schema, &options).unwrap();
@@ -594,7 +574,7 @@ struct QueryNumber {
 
 fn bench_query_runtime(c: &mut Criterion) {
     let options = Pg2SqliteOptions::default();
-    let schema = Pg2Sqlite::default().sql(QUERY_SCHEMA).unwrap().build_schema().unwrap();
+    let schema = held_catalog();
 
     for &(name, sql) in QUERY_CASES {
         let shape = prepare_query_shape(name, sql, &schema, &options).unwrap();

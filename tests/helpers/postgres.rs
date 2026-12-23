@@ -15,7 +15,7 @@ use diesel::{
 };
 use pg_diesel::{
     PgDieselDatabase,
-    database::PgDieselDatabaseBuilder,
+    database::{PgCatalogRows, PgDieselDatabaseBuilder},
     test_support::{CLUSTERS_VARIABLE, ClusterSource, DIR_VARIABLE, Lease, Pool},
 };
 
@@ -152,18 +152,30 @@ impl ServerDatabase {
         I: IntoIterator<Item = S>,
         S: ToString + AsRef<str>,
     {
+        PgDieselDatabase::try_from(self.catalog_rows(schemas)).expect("the catalog assembles")
+    }
+
+    /// The rows [`catalog`](Self::catalog) assembles.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the catalog cannot be read.
+    pub fn catalog_rows<I, S>(&mut self, schemas: I) -> PgCatalogRows
+    where
+        I: IntoIterator<Item = S>,
+        S: ToString + AsRef<str>,
+    {
         let Self { connection, name, .. } = self;
         connection
             .build_transaction()
             .repeatable_read()
             .read_only()
             .run(|connection| {
-                PgDieselDatabase::try_from(
-                    PgDieselDatabaseBuilder::default()
-                        .connection(connection)
-                        .catalog(name)
-                        .schemas(schemas),
-                )
+                PgDieselDatabaseBuilder::default()
+                    .connection(connection)
+                    .catalog(name)
+                    .schemas(schemas)
+                    .fetch()
             })
             .expect("the catalog reads")
     }
