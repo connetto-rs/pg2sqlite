@@ -2132,8 +2132,9 @@ fn rls_read_predicate<DB: sql_traits::traits::DatabaseLike>(
 /// view [`rls_read_predicate`] builds reads them.
 ///
 /// The answer belongs to the table, so the policies are read in the context
-/// declaring it, whatever position the caller asks from. It is kept for the
-/// batch `options` translates when the batch holds the schemas it reads.
+/// declaring it and against `schema`, which holds them, whatever position the
+/// caller asks from. It is kept for the batch `options` translates when the
+/// batch holds `schema`.
 ///
 /// # Errors
 ///
@@ -2146,17 +2147,17 @@ pub(crate) fn hiding_policies<DB: sql_traits::traits::DatabaseLike>(
     if !table.has_row_level_security(schema)? {
         return Ok(None);
     }
-    let written = address(options.written_schema().unwrap_or(schema));
-    let replica = address(schema);
-    let at = (replica, written, address(table));
+    let holder = address(schema);
+    let at = (holder, address(table));
     let role = options.role_in_force();
     let cache = options.batch_cache();
     if let Some(kept) = cache.borrow().hiding_policies.of(at, role) {
         return Ok(kept.clone());
     }
-    let hiding = read_hiding_policies(table, schema, &options.declaring())?;
+    let declaring = options.declaring();
+    let hiding = read_hiding_policies(table, schema, &declaring.with_written_schema(schema))?;
     let mut cache = cache.borrow_mut();
-    if cache.holds(replica) && cache.holds(written) {
+    if cache.holds(holder) {
         cache.hiding_policies.keep(at, role, hiding.clone());
     }
     Ok(hiding)
@@ -4340,7 +4341,7 @@ mod tests {
 
     use sql_traits::{
         structs::{Deployment, ParserDB},
-        traits::DatabaseLike,
+        traits::{DatabaseLike, TableLike},
     };
     use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
@@ -4373,7 +4374,7 @@ mod tests {
         let kept = || {
             let (at, table) = (address(&schema), address(table));
             let cache = options.batch_cache().borrow();
-            cache.hiding_policies.of((at, at, table), Some("app_user")).cloned()
+            cache.hiding_policies.of((at, table), Some("app_user")).cloned()
         };
         let named = Some(Rc::from(["shown".to_string()]));
 
@@ -4384,6 +4385,42 @@ mod tests {
         assert_eq!(hiding(), named);
         assert_eq!(kept(), Some(named.clone()));
         assert_eq!(hiding(), named);
+    }
+
+    /// The answer belongs to the table and the schema holding it, so one
+    /// asked by a statement written against another schema is kept for all.
+    #[test]
+    fn hiding_policies_are_kept_whatever_schema_the_statement_was_written_against() {
+        let parsed = |sql: &str| {
+            ParserDB::from_statements(
+                Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("schema SQL should parse"),
+                "test".to_string(),
+            )
+            .expect("schema should build")
+        };
+        let docs = "CREATE ROLE app_user;
+             CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+             GRANT SELECT ON docs TO app_user;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
+        let earlier = parsed(&format!("{docs} CREATE TABLE shared(id INTEGER PRIMARY KEY);"));
+        let schema = parsed(&format!(
+            "{docs}
+             CREATE TABLE shared(doc_id INTEGER PRIMARY KEY);
+             GRANT SELECT ON shared TO app_user;
+             CREATE POLICY shown ON docs FOR SELECT
+                 USING (id IN (SELECT doc_id FROM shared));"
+        ));
+        let options = TranslationContext::from_owned(acting_as("app_user"));
+        let table = schema.tables().find(|table| table.table_name() == "docs").expect("docs");
+        options.batch_cache().borrow_mut().keep_for([&schema]);
+
+        let hiding = hiding_policies(table, &schema, &options.with_written_schema(&earlier))
+            .expect("the policy translates");
+
+        assert_eq!(hiding, Some(Rc::from(["shown".to_string()])));
+        let cache = options.batch_cache().borrow();
+        let kept = cache.hiding_policies.of((address(&schema), address(table)), Some("app_user"));
+        assert_eq!(kept, Some(&hiding));
     }
 
     /// One translation settles policies for several roles, and a policy

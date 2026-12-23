@@ -269,7 +269,7 @@ pub(crate) fn action_owned_tables<'s, DB: sql_traits::traits::DatabaseLike>(
     if !learned.is_empty() {
         let mut cache = options.batch_cache().borrow_mut();
         if cache.holds(address) {
-            cache.key_action_receivers.keep(address, triggers, learned);
+            cache.key_action_receivers.extend(address, triggers, learned);
         }
     }
     Ok(tables)

@@ -227,9 +227,8 @@ impl RowAnswers {
 /// ones first, or `None` when the role reads every row.
 pub(crate) type Hiding = Option<Rc<[String]>>;
 
-/// The addresses of the schema, the schema the statement was written against
-/// and the table hiding policies are kept for.
-type HidingKey = (usize, usize, usize);
+/// The addresses of the schema and the table hiding policies are kept for.
+type HidingKey = (usize, usize);
 
 /// The policies that may hide each table's rows, by the role in force they
 /// are settled for.
@@ -282,38 +281,38 @@ impl KeyIndexes {
     }
 }
 
-/// Whether each table receives foreign key actions past its guards, by the
-/// address of the schema and the batch's triggers it was worked out against,
-/// the triggers deciding whom an action's triggers run as.
+/// Results by the address of the schema and the batch's triggers they were
+/// worked out against.
 #[derive(Default, Clone)]
-pub(crate) struct KeyActionReceivers(Vec<(usize, Vec<TableTrigger>, BTreeMap<TableKey, bool>)>);
+pub(crate) struct KeptByTriggers<V>(Vec<(usize, Vec<TableTrigger>, V)>);
 
-impl KeyActionReceivers {
-    /// What is kept against `schema` and `triggers`.
-    pub(crate) fn of(
-        &self,
-        schema: usize,
-        triggers: &[TableTrigger],
-    ) -> Option<&BTreeMap<TableKey, bool>> {
+impl<V> KeptByTriggers<V> {
+    fn position(&self, schema: usize, triggers: &[TableTrigger]) -> Option<usize> {
         self.0
             .iter()
-            .find(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
-            .map(|(_, _, receivers)| receivers)
+            .position(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
     }
 
-    /// Keeps `learned` against `schema` and `triggers`.
-    pub(crate) fn keep(
+    /// What is kept against `schema` and `triggers`.
+    pub(crate) fn of(&self, schema: usize, triggers: &[TableTrigger]) -> Option<&V> {
+        self.position(schema, triggers).map(|position| &self.0[position].2)
+    }
+}
+
+/// Whether each table receives foreign key actions past its guards, the
+/// triggers deciding whom an action's triggers run as.
+pub(crate) type KeyActionReceivers = KeptByTriggers<BTreeMap<TableKey, bool>>;
+
+impl KeyActionReceivers {
+    /// Keeps `learned` against `schema` and `triggers`, beside what is kept.
+    pub(crate) fn extend(
         &mut self,
         schema: usize,
         triggers: &[TableTrigger],
         learned: BTreeMap<TableKey, bool>,
     ) {
-        match self
-            .0
-            .iter_mut()
-            .find(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
-        {
-            Some((_, _, receivers)) => receivers.extend(learned),
+        match self.position(schema, triggers) {
+            Some(position) => self.0[position].2.extend(learned),
             None => self.0.push((schema, triggers.to_vec(), learned)),
         }
     }
@@ -333,21 +332,11 @@ pub(crate) struct BodyWrites {
     pub(crate) definers: Vec<Written>,
 }
 
-/// What the bodies of each schema write, by the address of the schema and
-/// the batch's triggers.
-#[derive(Default, Clone)]
-pub(crate) struct KeptBodyWrites(Vec<(usize, Vec<TableTrigger>, Rc<BodyWrites>)>);
+/// What the bodies of each schema write.
+pub(crate) type KeptBodyWrites = KeptByTriggers<Rc<BodyWrites>>;
 
 impl KeptBodyWrites {
-    /// What is kept against `schema` and `triggers`.
-    pub(crate) fn of(&self, schema: usize, triggers: &[TableTrigger]) -> Option<&Rc<BodyWrites>> {
-        self.0
-            .iter()
-            .find(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
-            .map(|(_, _, writes)| writes)
-    }
-
-    /// Keeps `writes` against `schema` and `triggers`.
+    /// Keeps `writes` against `schema` and `triggers`, which keep none yet.
     pub(crate) fn keep(
         &mut self,
         schema: usize,
