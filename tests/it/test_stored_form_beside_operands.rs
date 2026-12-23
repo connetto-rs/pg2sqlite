@@ -121,6 +121,39 @@ const PARAMETERS: &[(&str, &[i32])] = &[
     ("$1 = ANY (ARRAY[owner])", &[1]),
 ];
 
+const MIXED_KINDS: &[(&str, &[i32])] = &[
+    ("CASE d WHEN tsn THEN true END", &[1, 2]),
+    ("CASE tsn WHEN d THEN true END", &[1, 2]),
+    ("CASE ts WHEN d THEN true END", &[1, 2]),
+    ("COALESCE(d, ts) = '2026-1-2'", &[1]),
+    ("COALESCE(d, tsn) = tsn", &[1, 2]),
+    ("CASE WHEN id = 1 THEN d ELSE ts END = ts", &[1, 2]),
+    ("GREATEST(d, tsn) = tsn", &[1, 2]),
+    ("LEAST(d, ts) = ts", &[1, 2]),
+    ("NULLIF(d, tsn) IS NULL", &[1, 2, 3]),
+    ("(id, d) = (1, tsn)", &[1]),
+    ("(id, d) IN ((1, tsn), (2, ts))", &[1, 2]),
+    ("(id, tsn) <> (1, d)", &[2, 3]),
+    ("d IN (tsn)", &[1, 2]),
+    ("d IN (tsn::timestamptz)", &[1, 2]),
+    ("tsn IN (d::timestamptz)", &[1, 2]),
+    ("d IS DISTINCT FROM tsn::timestamptz", &[]),
+    ("tsn IS NOT DISTINCT FROM d", &[1, 2, 3]),
+    ("d BETWEEN tsn AND ts", &[1, 2]),
+    ("d = ANY (ARRAY[tsn])", &[1, 2]),
+    ("d IN (SELECT tsn FROM seen)", &[1, 2]),
+    ("tsn IN (SELECT d FROM seen)", &[1, 2]),
+    ("(id, d) IN (SELECT id, ts FROM seen)", &[1, 2]),
+    ("(id, ts) IN (SELECT id, d FROM seen)", &[1, 2]),
+    ("tsn = ANY (SELECT d FROM seen)", &[1, 2]),
+    ("tsn = ANY (ARRAY(SELECT d FROM seen))", &[1, 2]),
+    ("(tsn, id) = (SELECT d, seen.id FROM seen WHERE seen.id = 1)", &[1]),
+    ("(d, id) = (SELECT tsn, seen.id FROM seen WHERE seen.id = 1)", &[1]),
+    ("COALESCE(d, tsn, '2026-1-2') = '2026-1-2'", &[1, 3]),
+    ("d IN (tsn, '2026-1-3')", &[1, 2]),
+    ("d = ANY (ARRAY[d, ts])", &[1, 2]),
+];
+
 /// The table the subqueries of the conditions read.
 fn lookup() -> String {
     format!(
@@ -209,9 +242,15 @@ fn a_query_compares_a_bound_uuid_in_the_stored_form() {
 }
 
 #[test]
-fn a_policy_compares_a_literal_in_the_stored_form() {
+fn a_query_compares_dates_and_timestamps_in_the_wider_type() {
+    let misread = misread_by_queries(MIXED_KINDS);
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
+fn a_policy_compares_operands_in_the_stored_form() {
     let mut batch = lookup();
-    for (table, (condition, _)) in LITERALS.iter().enumerate() {
+    for (table, (condition, _)) in LITERALS.iter().chain(MIXED_KINDS).enumerate() {
         write!(
             batch,
             "CREATE TABLE t{table} {COLUMNS};
@@ -237,7 +276,7 @@ fn a_policy_compares_a_literal_in_the_stored_form() {
         ("the server", apply_on_server(&batch, &options)),
     ];
     let mut misread = Vec::new();
-    for (table, (condition, expected)) in LITERALS.iter().enumerate() {
+    for (table, (condition, expected)) in LITERALS.iter().chain(MIXED_KINDS).enumerate() {
         let query = format!("SELECT id FROM t{table} ORDER BY id");
         let on_server =
             ids(diesel::sql_query(&query).load(server.connection()).expect("PostgreSQL reads"));

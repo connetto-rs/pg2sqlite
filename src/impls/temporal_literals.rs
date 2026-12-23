@@ -1,8 +1,8 @@
 //! Temporal literals in the replica's stored text format.
 
 use sql_values::postgres::{
-    DateTimeError, InputContext, PgDate, PgInterval, PgTime, PgTimeTz, PgTimeZone, PgTimestamp,
-    PgTimestampTz,
+    BuiltinType, DateTimeError, InputContext, PgDate, PgInterval, PgTime, PgTimeTz, PgTimeZone,
+    PgTimestamp, PgTimestampTz,
 };
 
 #[cfg(not(feature = "std"))]
@@ -25,6 +25,31 @@ impl TemporalLiteralKind {
             Self::Date => None,
             Self::Time { precision, .. } | Self::Timestamp { precision, .. } => precision,
         }
+    }
+
+    /// The kind PostgreSQL compares a value of `ty` as.
+    #[must_use]
+    pub(crate) const fn of_builtin(ty: BuiltinType) -> Option<Self> {
+        Some(match ty {
+            BuiltinType::Date => Self::Date,
+            BuiltinType::Time(_) => Self::Time { zoned: false, precision: None },
+            BuiltinType::TimeTz(_) => Self::Time { zoned: true, precision: None },
+            BuiltinType::Timestamp(_) => Self::Timestamp { zoned: false, precision: None },
+            BuiltinType::TimestampTz(_) => Self::Timestamp { zoned: true, precision: None },
+            _ => return None,
+        })
+    }
+
+    /// Whether PostgreSQL converts a value of this kind to `other` to compare
+    /// the two, a date to either timestamp and a `timestamp` to a
+    /// `timestamptz`.
+    #[must_use]
+    pub(crate) const fn widens_to(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Date, Self::Timestamp { .. })
+                | (Self::Timestamp { zoned: false, .. }, Self::Timestamp { zoned: true, .. })
+        )
     }
 
     /// The kind without its precision, as PostgreSQL compares it.

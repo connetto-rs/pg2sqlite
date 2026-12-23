@@ -11,8 +11,8 @@ use sqlparser::{
         AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, DataType,
         DateTimeField, Expr, Function, FunctionArg, FunctionArgExpr, Ident, InTarget, Interval,
         JsonKeyUniqueness, JsonPredicateType, LikeKind, ObjectName, ObjectNamePart, Query,
-        SelectItem, SetExpr, Subscript, TableAlias, TableFactor, UnaryOperator, Value,
-        ValueWithSpan, helpers::attached_token::AttachedToken,
+        SelectItem, SetExpr, Subscript, TableAlias, TableAliasColumnDef, TableFactor,
+        UnaryOperator, Value, ValueWithSpan, helpers::attached_token::AttachedToken,
     },
     tokenizer::Span,
 };
@@ -27,8 +27,8 @@ use crate::{
             local_timestamp_text, reads_offset,
         },
         expr_helpers::{
-            case_when, for_each_child_expr, is_not_null, is_null, nested, not_predicate,
-            null_safe_eq, null_safe_neq, rebuild,
+            case_when, for_each_child_expr, is_comparison, is_not_null, is_null, nested,
+            not_predicate, null_safe_eq, null_safe_neq, rebuild,
         },
         function_helpers::{
             array_constructor_subquery, integer_literal, integer_literal_value, number_literal,
@@ -39,7 +39,8 @@ use crate::{
         interval::{ClockShift, IntervalShift, interval_shift, interval_shift_scaled},
         object_name::{fts_table_name, postgres_catalog_function_name, quoted_ident},
         query_builder::{
-            from_relation, plain_table_factor, single_expr_query, table_function_factor,
+            from_relation, make_query, make_simple_select, plain_table_factor,
+            plain_table_with_joins, single_expr_query, table_function_factor,
         },
         replay::{is_replayable, reject_duplicated_operand},
         request_zone::RequestZone,
@@ -2148,6 +2149,10 @@ fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
                 Box::new(query.translate_with_warnings(schema, options, emit)?)
             }
         };
+        let query = match collected {
+            Some(collected) => widened_rows(left, collected, query, schema, options)?,
+            None => query,
+        };
         return Ok(Expr::In {
             expr: Box::new(translated_left),
             target: InTarget::Subquery(query),
@@ -2208,6 +2213,67 @@ fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
         quantifier,
         options,
     )
+}
+
+/// `rows`, the translation of `query`, with each date and timestamp it answers
+/// brought to the wider type of the field of `subject` it is compared with.
+///
+/// # Errors
+///
+/// As [`translate_temporal_kind_cast`](crate::impls::temporal_casts::translate_temporal_kind_cast).
+fn widened_rows<DB: sql_traits::traits::DatabaseLike>(
+    subject: &Expr,
+    query: &Query,
+    rows: Box<Query>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Box<Query>, crate::errors::Error> {
+    let Some(kinds) = crate::impls::scope_context::narrower_rows(subject, query, schema, options)
+    else {
+        return Ok(rows);
+    };
+    let operation = format!("{subject} compared with ({query})");
+    let columns: Vec<Ident> =
+        (0..kinds.len()).map(|index| Ident::new(format!("__pg2sqlite_item_{index}"))).collect();
+    let projection = columns
+        .iter()
+        .zip(kinds)
+        .map(|(column, kinds)| {
+            let column = Expr::Identifier(column.clone());
+            let widened = match kinds {
+                Some((source, target)) => {
+                    crate::impls::temporal_casts::translate_temporal_kind_cast(
+                        target, source, &column, &column, &operation, schema, options,
+                    )?
+                }
+                None => None,
+            };
+            Ok(SelectItem::UnnamedExpr(widened.unwrap_or(column)))
+        })
+        .collect::<Result<Vec<_>, crate::errors::Error>>()?;
+    let name = Ident::new("__pg2sqlite_rows");
+    let with = sqlparser::ast::With {
+        with_token: AttachedToken::empty(),
+        recursive: false,
+        cte_tables: vec![sqlparser::ast::Cte {
+            alias: TableAlias {
+                explicit: false,
+                name: name.clone(),
+                columns: columns
+                    .into_iter()
+                    .map(|name| TableAliasColumnDef { name, data_type: None })
+                    .collect(),
+                at: None,
+            },
+            query: rows,
+            from: None,
+            materialized: None,
+            closing_paren_token: AttachedToken::empty(),
+        }],
+    };
+    let from = vec![plain_table_with_joins(ObjectName::from(vec![name]))];
+    let body = SetExpr::Select(Box::new(make_simple_select(projection, from, None)));
+    Ok(Box::new(make_query(Some(with), body)))
 }
 
 /// The rows `x = ANY(...)` and `x <> ALL(...)` compare `x` against.
@@ -4363,6 +4429,24 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         }
     }
 
+    if is_comparison(op)
+        && matches!(unnest(left), Expr::Tuple(_))
+        && let Expr::Subquery(query) = unnest(right)
+    {
+        let translated_left = left.translate_with_warnings(schema, options, emit)?;
+        let translated_right = match unnest(right).translate_with_warnings(schema, options, emit)? {
+            Expr::Subquery(rows) => {
+                Expr::Subquery(widened_rows(left, query, rows, schema, options)?)
+            }
+            value => value,
+        };
+        return Ok(Expr::BinaryOp {
+            left: Box::new(translated_left),
+            op: op.clone(),
+            right: Box::new(translated_right),
+        });
+    }
+
     // A date or a timestamp compared with another kind takes the other's
     // text: a date the midnight of a timestamp, either the instant its wall
     // clock names in the request's zone beside a timestamptz.
@@ -5432,13 +5516,14 @@ impl TranslateUnfinished for Expr {
                     Some(set) => set,
                     None => subquery.translate_with_warnings(schema, options, emit)?,
                 };
+                let rows = widened_rows(operand, subquery, Box::new(rows), schema, options)?;
                 let typed = crate::impls::scope_context::typed_beside_rows(
                     operand, subquery, schema, options,
                 );
                 let operand = typed.as_ref().unwrap_or(operand);
                 Expr::In {
                     expr: Box::new(operand.translate_with_warnings(schema, options, emit)?),
-                    target: InTarget::Subquery(Box::new(rows)),
+                    target: InTarget::Subquery(rows),
                     negated: *negated,
                     global: *global,
                 }

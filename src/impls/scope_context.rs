@@ -51,6 +51,7 @@ use crate::{
             declared_in_scope, function_arg_expr, is_bound_parameter, referenced_column_name,
             scalar_query_declared, scope_declines_column, variable_declaration,
         },
+        temporal_literals::TemporalLiteralKind,
         translator_impls::{
             array::WholeRow,
             sql_helper::{declared_helper, never_raises},
@@ -335,13 +336,14 @@ pub(crate) fn typed_literal_operands<DB: sql_traits::traits::DatabaseLike>(
     )))
 }
 
-/// The literals and bound parameters PostgreSQL reads as the type of the
-/// operands beside them, where the replica stores that type as something other
-/// than the text written.
+/// The operands PostgreSQL reads as the type of the operands beside them, where
+/// the replica stores that type as something other than the text at hand: a
+/// literal, a bound parameter, and a date or timestamp beside a wider one.
 struct OperandTypes<'e, 's, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
     schema: &'s DB,
     options: &'o TranslationContext<'c, DB>,
-    /// Each such operand with the type PostgreSQL reads it as.
+    /// Each such operand with a type PostgreSQL converts it to, in the order
+    /// it does.
     typed: Vec<(&'e Expr, DataType)>,
 }
 
@@ -397,6 +399,40 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
         }
     }
 
+    /// The type `operand` is read as once the types settled so far are written
+    /// on it.
+    fn settled_type(&self, operand: &Expr) -> Option<BuiltinType> {
+        match self.typed.iter().rev().find(|(typed, _)| core::ptr::eq(*typed, operand)) {
+            Some((_, data_type)) => builtin_type(data_type),
+            None if self.is_untyped(operand) => None,
+            None => self.type_of(operand),
+        }
+    }
+
+    /// Types each date and timestamp of `operands` as the widest of them.
+    ///
+    /// The request's zone has one fixed offset, so the conversion keeps both
+    /// the equality and the order of the values it is applied to.
+    fn widened(&mut self, operands: impl Iterator<Item = &'e Expr>) {
+        let mut temporal: Vec<(&Expr, TemporalLiteralKind)> = Vec::new();
+        let mut widest: Option<(TemporalLiteralKind, BuiltinType)> = None;
+        for operand in operands {
+            let Some(ty) = self.settled_type(operand) else { continue };
+            let Some(kind) = TemporalLiteralKind::of_builtin(ty) else { return };
+            temporal.push((operand, kind));
+            if widest.is_none_or(|(widest, _)| widest.widens_to(kind)) {
+                widest = Some((kind, ty));
+            }
+        }
+        let Some((widest, ty)) = widest else { return };
+        temporal.retain(|(_, kind)| kind.widens_to(widest));
+        if temporal.is_empty() {
+            return;
+        }
+        let Some(data_type) = parse_type_name(&ty.pg_type().to_string()) else { return };
+        self.typed.extend(temporal.into_iter().map(|(operand, _)| (operand, data_type.clone())));
+    }
+
     /// Reads `subject` compared with each of `others` on its own, a row field
     /// by field.
     fn compared(&mut self, subject: &'e Expr, others: &[&'e Expr]) {
@@ -418,6 +454,13 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
             }
             return;
         }
+        self.settled(subject, others);
+        self.widened(core::iter::once(subject).chain(others.iter().copied()));
+    }
+
+    /// Types each untyped operand among `subject` and `others` as the operand
+    /// it is compared with.
+    fn settled(&mut self, subject: &'e Expr, others: &[&'e Expr]) {
         if !self.is_untyped(subject) {
             if others.iter().any(|other| self.is_untyped(other))
                 && let Some(ty) = self.type_of(subject)
@@ -445,18 +488,29 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
             _ => core::slice::from_ref(subject),
         };
         for (position, field) in fields.iter().enumerate() {
-            if self.is_untyped(field)
-                && let Ok(Some(name)) =
-                    query_output_type_name(query, position, self.schema, self.options)
-                && let Some(ty) = parse_type_name(&name).as_ref().and_then(builtin_type)
+            if self.is_untyped(field) {
+                if let Some(ty) = query_output_type(query, position, self.schema, self.options) {
+                    self.settle(core::iter::once(field), ty);
+                }
+            } else if let Some(kind) = self.type_of(field).and_then(TemporalLiteralKind::of_builtin)
+                && let Some(ty) = query_output_type(query, position, self.schema, self.options)
+                && TemporalLiteralKind::of_builtin(ty).is_some_and(|rows| kind.widens_to(rows))
+                && let Some(data_type) = parse_type_name(&ty.to_string())
             {
-                self.settle(core::iter::once(field), ty.pg_type());
+                self.typed.push((field, data_type));
             }
         }
     }
 
     /// Reads `operands` brought to the one type PostgreSQL joins them into.
     fn joined(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
+        self.settled_together(operands.clone());
+        self.widened(operands);
+    }
+
+    /// Types each untyped operand of `operands` as the one type the others
+    /// have in common.
+    fn settled_together(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
         if !operands.clone().any(|operand| self.is_untyped(operand)) {
             return;
         }
@@ -476,7 +530,12 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
     fn read(&mut self, node: &'e Expr) {
         match node {
             Expr::BinaryOp { left, op, right } if is_comparison(op) => {
-                self.compared(left, &[&**right]);
+                if matches!(unnest(left), Expr::Tuple(_)) {
+                    self.compared(left, &[&**right]);
+                } else {
+                    // The operator's own translation widens a date.
+                    self.settled(left, &[&**right]);
+                }
             }
             Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
                 self.compared(left, &[&**right]);
@@ -523,8 +582,14 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
 
     /// `operand` with the types read written on the operands in it.
     fn written(&self, operand: &Expr) -> Expr {
-        match self.typed.iter().find(|(typed, _)| core::ptr::eq(*typed, operand)) {
-            Some((_, data_type)) => typed_operand(operand, data_type),
+        let typed = self.typed.iter().filter(|(typed, _)| core::ptr::eq(*typed, operand)).fold(
+            None,
+            |typed: Option<Expr>, (_, data_type)| {
+                Some(typed_operand(typed.as_ref().unwrap_or(operand), data_type))
+            },
+        );
+        match typed {
+            Some(typed) => typed,
             None if matches!(operand, Expr::Tuple(_) | Expr::Nested(_) | Expr::Array(_)) => {
                 map_expr_children(operand, &|child| self.written(child))
             }
@@ -533,7 +598,46 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
     }
 }
 
-/// `operand`, a string literal or a parameter, typed as `data_type`.
+/// The built-in type of the column `query` answers at `position`, without its
+/// modifier.
+fn query_output_type<DB: sql_traits::traits::DatabaseLike>(
+    query: &Query,
+    position: usize,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<BuiltinType> {
+    let name = query_output_type_name(query, position, schema, options).ok().flatten()?;
+    Some(builtin_type(&parse_type_name(&name)?)?.pg_type())
+}
+
+/// For each field of `subject`, compared with the rows of `query`, the kind
+/// the rows hold and the wider one the field has, where PostgreSQL converts the
+/// rows to compare them. `None` when it converts none.
+pub(crate) fn narrower_rows<DB: sql_traits::traits::DatabaseLike>(
+    subject: &Expr,
+    query: &Query,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<Vec<Option<(TemporalLiteralKind, TemporalLiteralKind)>>> {
+    let operands = OperandTypes { schema, options, typed: Vec::new() };
+    let fields = match unnest(subject) {
+        Expr::Tuple(fields) => fields.as_slice(),
+        _ => core::slice::from_ref(subject),
+    };
+    let kinds: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .map(|(position, field)| {
+            let field = TemporalLiteralKind::of_builtin(operands.type_of(field)?)?;
+            let rows = query_output_type(query, position, schema, options)?;
+            let rows = TemporalLiteralKind::of_builtin(rows)?;
+            rows.widens_to(field).then_some((rows, field))
+        })
+        .collect();
+    kinds.iter().any(Option::is_some).then_some(kinds)
+}
+
+/// `operand` typed as `data_type`.
 fn typed_operand(operand: &Expr, data_type: &DataType) -> Expr {
     // PostgreSQL stores a boolean literal as the constant it reads.
     if matches!(data_type, DataType::Boolean)
@@ -550,10 +654,8 @@ fn typed_operand(operand: &Expr, data_type: &DataType) -> Expr {
     }
 }
 
-/// `node` with each bare string literal and bound parameter PostgreSQL reads
-/// as the type of the operands beside it typed as that type, where the replica
-/// stores the type as something other than the text. `None` when `node` holds
-/// none.
+/// `node` with each operand PostgreSQL reads as the type of the operands beside
+/// it typed as that type, see [`OperandTypes`]. `None` when `node` holds none.
 #[cfg_attr(feature = "std", recursive::recursive)]
 pub(crate) fn typed_beside_operands<DB: sql_traits::traits::DatabaseLike>(
     node: &Expr,
@@ -566,8 +668,8 @@ pub(crate) fn typed_beside_operands<DB: sql_traits::traits::DatabaseLike>(
         .then(|| map_expr_children(node, &|operand| operands.written(operand)))
 }
 
-/// `subject`, compared with the rows of `query`, with each bare string literal
-/// and bound parameter in it typed as [`typed_beside_operands`] types one.
+/// `subject`, compared with the rows of `query`, with each operand in it typed
+/// as [`typed_beside_operands`] types one.
 /// `None` when `subject` holds none.
 ///
 /// The scope of `query` is found by the node itself, so the comparison is not
