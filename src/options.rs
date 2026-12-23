@@ -900,6 +900,18 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.into_context(None, None)
     }
 
+    /// The same context settling role-dependent answers for `role`, or for the
+    /// role in force when it is `None`.
+    pub(crate) fn settled_for(&self, role: Option<&str>) -> TranslationContext<'_, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        if let Some(role) = role {
+            fields.options = Cow::Owned(self.options.as_ref().clone().in_pass_as(role));
+            // They answer for the role in force alone.
+            fields.helper_sets = None;
+        }
+        fields.into_context(self.scope, self.outer)
+    }
+
     /// The role the body being translated runs as, when it runs as other than
     /// the acting role.
     pub(crate) const fn running_as(
@@ -2007,10 +2019,12 @@ impl Pg2SqliteOptions {
     /// So is an index or a generated column calling the function, which
     /// SQLite computes alike for every connection.
     ///
-    /// The translation is refused where the acting roles need different SQL,
-    /// as when their grants on a table or the policies binding them differ,
-    /// and with [`with_acting_role`](Self::with_acting_role), which names one
-    /// role. A query or a write translated on its own through
+    /// Where the policies binding the acting roles to a table differ, each
+    /// policy asks the function which role it holds. The translation is
+    /// refused where the acting roles need different SQL, as when their grants
+    /// on a table differ, and with
+    /// [`with_acting_role`](Self::with_acting_role), which names one role. A
+    /// query or a write translated on its own through
     /// [`Translator`](crate::traits::Translator) is refused, since what it
     /// may touch depends on the acting role.
     pub fn with_runtime_role_function(mut self, name: impl Into<String>) -> Self {

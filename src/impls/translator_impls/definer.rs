@@ -139,7 +139,8 @@ impl<'s, DB: DatabaseLike> ActionOwner<'s, DB> {
 }
 
 /// The role the triggers a foreign key action fires on `table` run as,
-/// `None` when no acting role is named or the acting role owns `table`.
+/// `None` when no acting role is named or every acting role the translation
+/// serves owns `table`.
 ///
 /// # Errors
 ///
@@ -150,9 +151,12 @@ pub(crate) fn action_owner<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<ActionOwner<'s, DB>>, Error> {
-    let Some(acting) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+    let roles = session_variable::checked_roles(schema, options)?;
+    if roles.is_empty() {
+        return Ok(None);
+    }
     let Some(owner) = table.owner(schema)? else { return Ok(Some(ActionOwner::Undeclared)) };
-    if owner == acting.name() {
+    if roles.iter().all(|role| role.name() == owner) {
         return Ok(None);
     }
     match schema.role(owner) {

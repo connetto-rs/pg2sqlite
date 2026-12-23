@@ -618,6 +618,7 @@ fn helper_call<DB: sql_traits::traits::DatabaseLike>(
         schema_is_complete: context.schema_is_complete(),
         subqueries_allowed: context.allows_subqueries(),
         running_as: context.running_as().map(|role| role.name().to_owned()),
+        role: context.role_in_force().map(str::to_owned),
     }))
 }
 
@@ -637,6 +638,8 @@ struct HelperCall {
     subqueries_allowed: bool,
     /// The role the body holding the call runs as, if not the acting role.
     running_as: Option<String>,
+    /// The role its translation settles role-dependent answers for.
+    role: Option<String>,
 }
 
 /// A helper call's query and the warnings its translation raised.

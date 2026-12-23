@@ -42,7 +42,7 @@ fn served_roles() -> Deployment {
     Deployment::new("gateway", ["alice", "bob"], []).expect("a valid deployment")
 }
 
-fn options() -> Pg2SqliteOptions {
+pub(crate) fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(served_roles())
         .with_runtime_role_function("request_role")
@@ -51,7 +51,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 /// The batch declaring the roles and running `sql`.
-fn batch(sql: &str) -> BothCatalogs {
+pub(crate) fn batch(sql: &str) -> BothCatalogs {
     BothCatalogs::default().sql(ROLES).and_then(|batch| batch.sql(sql)).expect("parse")
 }
 
@@ -68,8 +68,13 @@ fn joined(script: &Script) -> String {
 }
 
 /// A replica of `sql`, whose connection answers its role from [`act_as`].
-fn replica(sql: &str) -> SqliteConnection {
-    let script = batch(sql).translate(&options()).unwrap_or_else(|error| panic!("{error}"));
+pub(crate) fn replica(sql: &str) -> SqliteConnection {
+    replica_with(sql, &options())
+}
+
+/// [`replica`] translated under `options`.
+pub(crate) fn replica_with(sql: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
+    let script = batch(sql).translate(options).unwrap_or_else(|error| panic!("{error}"));
     let mut connection = helpers::establish_connection();
     request_role_utils::register_nondeterministic_impl(&mut connection, || {
         ROLE.with_borrow(Clone::clone)
@@ -86,19 +91,19 @@ fn replica(sql: &str) -> SqliteConnection {
 }
 
 /// Makes the connections of this thread act as `role`.
-fn act_as(role: Option<&str>) {
+pub(crate) fn act_as(role: Option<&str>) {
     ROLE.set(role.map(str::to_owned));
 }
 
 /// Runs `sql` as a delivery the policies do not bind.
-fn deliver(connection: &mut SqliteConnection, sql: &str) {
+pub(crate) fn deliver(connection: &mut SqliteConnection, sql: &str) {
     EXEMPT.set(true);
     let written = execute(connection, sql, []);
     EXEMPT.set(false);
     written.unwrap_or_else(|error| panic!("{error}\n{sql}"));
 }
 
-fn count(connection: &mut SqliteConnection, sql: &str) -> i64 {
+pub(crate) fn count(connection: &mut SqliteConnection, sql: &str) -> i64 {
     query_value(connection, sql, []).unwrap_or_else(|error| panic!("{error}\n{sql}"))
 }
 
@@ -302,19 +307,20 @@ fn roles_holding_different_grants_are_refused() {
 }
 
 #[test]
-fn roles_bound_by_different_policies_are_refused() {
-    let error = refusal(
+fn roles_bound_by_different_policies_read_their_own_rows() {
+    let mut connection = replica(
         "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
          CREATE POLICY everything ON tags TO alice USING (true);
          CREATE POLICY labelled ON tags TO bob USING (label IS NOT NULL);
          GRANT SELECT ON tags TO alice, bob;",
-        &options(),
     );
-    assert!(
-        error.contains("'alice' and 'bob' are bound by different policies on table 'tags'"),
-        "{error}"
-    );
+    act_as(Some("alice"));
+    deliver(&mut connection, "INSERT INTO tags_rls (id, label) VALUES (1, 'a'), (2, NULL)");
+    for (role, rows) in [("alice", 2), ("bob", 1)] {
+        act_as(Some(role));
+        assert_eq!(count(&mut connection, "SELECT count(*) FROM tags"), rows, "{role}");
+    }
 }
 
 #[test]

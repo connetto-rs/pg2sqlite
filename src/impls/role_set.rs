@@ -1,0 +1,155 @@
+//! Which of the roles one translation serves something holds for, and the
+//! condition telling them apart on a connection.
+
+use sqlparser::ast::{
+    BinaryOperator, CaseWhen, Expr, Value, helpers::attached_token::AttachedToken,
+};
+
+#[cfg(not(feature = "std"))]
+use crate::no_std::prelude::*;
+use crate::{
+    impls::{
+        function_helpers::{simple_function_expr, string_literal},
+        query_builder::single_expr_query,
+        translator_impls::expr::raised_error,
+    },
+    options::Pg2SqliteOptions,
+};
+
+/// The roles something holds for, by their position among the ones the
+/// translation serves. A translation naming one role or none holds one
+/// position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoleSet(Vec<bool>);
+
+impl RoleSet {
+    /// The set holding none of `served` roles.
+    pub(crate) fn empty(served: usize) -> Self {
+        Self(vec![false; served])
+    }
+
+    /// The set holding each position `held` answers true for, in order.
+    pub(crate) fn of(held: impl IntoIterator<Item = bool>) -> Self {
+        Self(held.into_iter().collect())
+    }
+
+    /// Adds the role at `position`.
+    pub(crate) fn insert(&mut self, position: usize) {
+        self.0[position] = true;
+    }
+
+    /// Whether every role is held.
+    pub(crate) fn is_every(&self) -> bool {
+        self.0.iter().all(|held| *held)
+    }
+
+    /// Whether no role is held.
+    pub(crate) fn is_none(&self) -> bool {
+        !self.0.iter().any(|held| *held)
+    }
+
+    /// The position of each role held.
+    pub(crate) fn held(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().filter(|(_, held)| **held).map(|(position, _)| position)
+    }
+
+    /// The set holding no role, over the roles `self` ranges over.
+    pub(crate) fn none_of(&self) -> Self {
+        Self::empty(self.0.len())
+    }
+
+    /// The roles `self` does not hold.
+    pub(crate) fn complement(&self) -> Self {
+        Self::of(self.0.iter().map(|held| !held))
+    }
+
+    /// The roles `self` or `other` holds.
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        Self::of(self.0.iter().zip(&other.0).map(|(left, right)| *left || *right))
+    }
+
+    /// The roles `self` holds and `other` does not.
+    pub(crate) fn without(&self, other: &Self) -> Self {
+        Self::of(self.0.iter().zip(&other.0).map(|(left, right)| *left && !*right))
+    }
+}
+
+/// `items` gathered under the equal sets of roles they are paired with, in
+/// the order each set first comes.
+pub(crate) fn by_roles<T>(items: impl IntoIterator<Item = (RoleSet, T)>) -> Vec<(RoleSet, Vec<T>)> {
+    let mut gathered: Vec<(RoleSet, Vec<T>)> = Vec::new();
+    for (roles, item) in items {
+        match gathered.iter_mut().find(|(listed, _)| *listed == roles) {
+            Some((_, listed)) => listed.push(item),
+            None => gathered.push((roles, vec![item])),
+        }
+    }
+    gathered
+}
+
+/// The failure of a statement run on a connection for which `function`
+/// answers no acting role.
+pub(crate) fn no_acting_role(function: &str) -> String {
+    format!("{function}() answers no acting role of the deployment")
+}
+
+/// Whether the role of the connection is among `roles`, as a subquery SQLite
+/// evaluates once per statement. A connection whose function answers no
+/// acting role fails the statement. `None` without a runtime role function.
+pub(crate) fn role_test(roles: &RoleSet, options: &Pg2SqliteOptions) -> Option<Expr> {
+    let function = options.get_runtime_role_function()?;
+    let deployment = options.get_deployment()?;
+    let test = Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: Some(Box::new(simple_function_expr(function, vec![], None))),
+        conditions: deployment
+            .acting_roles()
+            .zip(&roles.0)
+            .map(|(role, held)| {
+                CaseWhen {
+                    condition: string_literal(role),
+                    result: Expr::Value(Value::Boolean(*held).into()),
+                }
+            })
+            .collect(),
+        else_result: Some(Box::new(raised_error(&no_acting_role(function)))),
+    };
+    Some(Expr::Subquery(Box::new(single_expr_query(test, Vec::new(), None))))
+}
+
+/// `predicate` failing a statement run on a connection for which the runtime
+/// role function answers no acting role, whatever rows it passes. `None` for
+/// both the predicate and the answer pass every row.
+pub(crate) fn for_known_role(predicate: Option<Expr>, options: &Pg2SqliteOptions) -> Option<Expr> {
+    let served = options.get_deployment().map_or(0, |deployment| deployment.acting_roles().count());
+    match (role_test(&RoleSet(vec![true; served]), options), predicate) {
+        (Some(test), Some(predicate)) => Some(both(test, predicate)),
+        (test, predicate) => test.or(predicate),
+    }
+}
+
+/// `test AND condition`.
+fn both(test: Expr, condition: Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(test),
+        op: BinaryOperator::And,
+        right: Box::new(match condition {
+            Expr::Nested(_) => condition,
+            condition => Expr::Nested(Box::new(condition)),
+        }),
+    }
+}
+
+/// `condition` for the roles in `roles` alone, `None` where nothing narrows
+/// it. The caller leaves out what holds for no role.
+pub(crate) fn for_roles(
+    roles: &RoleSet,
+    condition: Option<Expr>,
+    options: &Pg2SqliteOptions,
+) -> Option<Expr> {
+    match (role_test(roles, options), condition) {
+        (Some(test), Some(condition)) => Some(both(test, condition)),
+        (test, condition) => test.or(condition),
+    }
+}
