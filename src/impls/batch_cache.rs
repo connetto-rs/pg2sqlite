@@ -60,6 +60,8 @@ pub(crate) struct BatchCache {
     pub(crate) role_tables: RoleTables,
     /// What row-level security applies to each table for each role.
     pub(crate) row_answers: RowAnswers,
+    /// The policies that may hide each table's rows from the acting role.
+    pub(crate) hiding_policies: HidingPolicies,
     /// The triggers the acting role never fires, by the address of the
     /// schema.
     pub(crate) unfired_triggers: BTreeMap<usize, Rc<Unfired>>,
@@ -215,6 +217,29 @@ impl RowAnswers {
         answer: Rc<RowAnswer>,
     ) {
         self.0.entry(at).or_default().push((statement, answer));
+    }
+}
+
+/// The policies that may hide a table's rows from the acting role, permissive
+/// ones first, or `None` when the role reads every row.
+pub(crate) type Hiding = Option<Rc<[String]>>;
+
+/// The policies that may hide each table's rows from the acting role, by the
+/// addresses of the schema, the schema the statement was written against and
+/// the table.
+#[derive(Default, Clone)]
+pub(crate) struct HidingPolicies(BTreeMap<(usize, usize, usize), Hiding>);
+
+impl HidingPolicies {
+    /// What is kept for the table at `table` against `schema` and `written`.
+    pub(crate) fn of(&self, schema: usize, written: usize, table: usize) -> Option<&Hiding> {
+        self.0.get(&(schema, written, table))
+    }
+
+    /// Keeps `hiding` for the table at `table` against `schema` and
+    /// `written`.
+    pub(crate) fn keep(&mut self, schema: usize, written: usize, table: usize, hiding: Hiding) {
+        self.0.insert((schema, written, table), hiding);
     }
 }
 
