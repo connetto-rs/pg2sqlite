@@ -9,8 +9,8 @@
 //! triggers refuse the client's writes PostgreSQL refuses through the view.
 
 use sql_traits::{
-    structs::{ExpressionContext, IdentifierCase, OperandType, TargetName},
-    traits::{ColumnLike, DataTypeLike, DatabaseLike, TableLike, ViewLike},
+    structs::{ColumnPrivilege, ExpressionContext, IdentifierCase, OperandType, TargetName},
+    traits::{ColumnLike, DataTypeLike, DatabaseLike, RoleLike, TableLike, ViewLike},
 };
 use sqlparser::ast::{
     ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, GroupByExpr, Ident, IndexColumn,
@@ -42,7 +42,10 @@ use crate::{
         shared_helpers::column_storage,
         type_kind::{IntegerWidth, TypeKind},
     },
-    manifest::{ColumnManifestEntry, Placement, TableManifestEntry, WrapperKind},
+    manifest::{
+        ColumnManifestEntry, Placement, RolePermissions, TableManifestEntry, ViewManifestEntry,
+        WrapperKind,
+    },
     options::{Pg2SqliteOptions, TranslationContext},
     traits::translator::TranslatorWithContext,
     warnings::WarningSink,
@@ -176,9 +179,40 @@ fn reads_past<DB: sql_traits::traits::DatabaseLike>(
     Ok(false)
 }
 
+/// What each acting role `options` translate for holds on `view`.
+fn permissions<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Vec<RolePermissions>, Error> {
+    let names = output_names(view, schema)?;
+    session_variable::served_roles(schema, options)?
+        .into_iter()
+        .map(|role| {
+            let held = view.privileges(role, schema)?;
+            let columns = |privilege: &ColumnPrivilege<usize>| {
+                names
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| privilege.on_column(*position))
+                    .filter_map(|(_, name)| name.clone())
+                    .collect()
+            };
+            Ok(RolePermissions {
+                role: role.name().to_owned(),
+                select: columns(&held.select),
+                insert: columns(&held.insert),
+                update: columns(&held.update),
+                delete: held.delete,
+                truncate: held.truncate,
+            })
+        })
+        .collect()
+}
+
 /// The manifest entry of each view of `schema` the replica holds as a table
-/// for the acting role `options` names, `home` answering where an object
-/// lives.
+/// for the acting role `options` names, and of each it holds as a view, `home`
+/// answering where an object lives.
 ///
 /// # Errors
 ///
@@ -188,14 +222,24 @@ pub(crate) fn manifest_entries<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &Pg2SqliteOptions,
     home: impl Fn(&str) -> Placement,
-) -> Result<Vec<TableManifestEntry>, Error> {
+) -> Result<(Vec<TableManifestEntry>, Vec<ViewManifestEntry>), Error> {
     let context = TranslationContext::new(options);
     let mut entries = Vec::new();
+    let mut views = Vec::new();
     for view in schema.views() {
-        if ViewForm::of(view, schema, &context)? != ViewForm::Table {
-            continue;
-        }
         let logical = view.stored_view_name().into_owned();
+        match ViewForm::of(view, schema, &context)? {
+            ViewForm::Off => continue,
+            ViewForm::View => {
+                views.push(ViewManifestEntry {
+                    placement: home(&logical),
+                    name: logical,
+                    permissions: permissions(view, schema, options)?,
+                });
+                continue;
+            }
+            ViewForm::Table => {}
+        }
         let physical = last_ident_value_or_display(&sqlite_name(view, schema)?);
         let columns = ViewTable::of(view, schema)?
             .columns
@@ -220,9 +264,10 @@ pub(crate) fn manifest_entries<DB: sql_traits::traits::DatabaseLike>(
             shared_write: None,
             wrapper: WrapperKind::ViewTable,
             columns,
+            permissions: permissions(view, schema, options)?,
         });
     }
-    Ok(entries)
+    Ok((entries, views))
 }
 
 /// The SQLite name of the table holding `view`.

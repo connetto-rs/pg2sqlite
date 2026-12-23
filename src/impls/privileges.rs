@@ -15,7 +15,7 @@ pub(crate) mod statement_refusals;
 use alloc::rc::Rc;
 
 pub(crate) use needs::{Checked, unheld_table};
-use sql_traits::traits::{ColumnLike, DatabaseLike, SequenceLike, TableLike};
+use sql_traits::traits::{ColumnLike, DatabaseLike, RoleLike, SequenceLike, TableLike};
 use sqlparser::ast::{ForeignKeyConstraint, ObjectName};
 
 #[cfg(not(feature = "std"))]
@@ -31,6 +31,7 @@ use crate::{
         role_set::{RoleSet, by_roles},
         session_variable,
     },
+    manifest::RolePermissions,
     options::TranslationContext,
 };
 
@@ -253,6 +254,41 @@ impl RoleTable {
             held.push(Self::kept(table, role, schema, options)?);
         }
         Ok(Rc::new(Self::merged(&held)))
+    }
+
+    /// What each acting role `options` translate for holds on `table`, as the
+    /// manifest lists it.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an acting role the deployment or the schema does not declare,
+    /// and propagates a lookup failure.
+    pub(crate) fn permissions<DB: sql_traits::traits::DatabaseLike>(
+        table: &DB::Table,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Vec<RolePermissions>, Error> {
+        session_variable::served_roles(schema, options)?
+            .into_iter()
+            .map(|role| {
+                let held = Self::kept(table, role, schema, options)?;
+                let columns = |privilege: fn(&ColumnGrant) -> bool| {
+                    held.columns
+                        .iter()
+                        .filter(|column| privilege(column))
+                        .map(|column| column.name.clone())
+                        .collect()
+                };
+                Ok(RolePermissions {
+                    role: role.name().to_owned(),
+                    select: columns(|column| column.select),
+                    insert: columns(|column| column.insert.is_every()),
+                    update: columns(|column| column.update.is_every()),
+                    delete: held.delete.is_every(),
+                    truncate: held.truncate.is_every(),
+                })
+            })
+            .collect()
     }
 
     fn column(&self, name: &str) -> Option<&ColumnGrant> {
