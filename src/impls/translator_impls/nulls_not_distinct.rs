@@ -28,7 +28,9 @@ use crate::{
             COLUMN_LOOKUP_CASE, last_ident, last_ident_value_or_display, quoted_ident,
             resolve_declared_table_in, target_object_name,
         },
-        translator_impls::{expr::sqlite_collation, insert::postgres_constraint_name},
+        translator_impls::{
+            expr::sqlite_collation, insert::postgres_constraint_name, unbound_rows::Marker,
+        },
     },
     traits::translator::TranslatorWithContext,
 };
@@ -133,10 +135,15 @@ pub(crate) fn table_companions<DB: sql_traits::traits::DatabaseLike>(
             .iter()
             .map(|column| column.translate_with_warnings(schema, options, emit))
             .collect::<Result<Vec<_>, _>>()?;
+        let marker = options.withheld().and_then(|withheld| {
+            let written = unique.columns.iter().map(|column| &column.column.expr);
+            Marker::of_key(written, None, true, withheld, options)
+        });
         companions.extend(companion_index(
             name,
             emitted_table,
             &keys,
+            marker.as_ref(),
             table,
             schema,
             None,
@@ -146,11 +153,14 @@ pub(crate) fn table_companions<DB: sql_traits::traits::DatabaseLike>(
     Ok(companions)
 }
 
-/// The companion of translated `keys`, or `None` when no key can be NULL.
+/// The companion of translated `keys`, ending in `marker` when the key does
+/// not bind every acting role, or `None` when no key can be NULL.
+#[expect(clippy::too_many_arguments, reason = "each part of the index is the caller's to give")]
 pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     emitted_table: &ObjectName,
     keys: &[IndexColumn],
+    marker: Option<&Marker>,
     table: Option<&DB::Table>,
     schema: &DB,
     predicate: Option<Expr>,
@@ -200,6 +210,7 @@ pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     if !nullable {
         return Ok(None);
     }
+    columns.extend(marker.map(|marker| index_column(Expr::Identifier(marker.ident()))));
 
     Ok(Some(Statement::CreateIndex(CreateIndex {
         name: Some(single_name(&companion_name(name))),
@@ -265,7 +276,7 @@ fn single_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
 
-fn index_column(expr: Expr) -> IndexColumn {
+pub(super) fn index_column(expr: Expr) -> IndexColumn {
     IndexColumn {
         column: OrderByExpr { expr, options: OrderByOptions::default(), with_fill: None },
         operator_class: None,

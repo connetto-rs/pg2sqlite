@@ -34,9 +34,10 @@ use crate::{
         shared_helpers::{ColumnReferences, extract_columns_from_expr},
         translator_impls::{
             data_type::is_string_type,
-            nulls_not_distinct::companion_index,
+            nulls_not_distinct::{companion_index, index_column},
             postgis,
             rls::{generated_key_column, generated_table_column, resolve_trigger_table_name},
+            unbound_rows::Marker,
         },
         type_kind::TypeKind,
     },
@@ -738,6 +739,25 @@ fn translate_full_text_index<DB: sql_traits::traits::DatabaseLike>(
     Ok(statements)
 }
 
+/// The SQLite table storing the rows of the table `name` names, which SQLite
+/// calls `sqlite_name`.
+fn indexed_storage<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    sqlite_name: ObjectName,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<ObjectName, Error> {
+    Ok(match resolve_translation_table(schema, name)? {
+        Some(table) if super::overlay::is_overlaid(table, options) => {
+            append_suffix(&sqlite_name, &super::overlay::storage_suffix(table, schema, options)?)
+        }
+        _ if names_table_with_backing(schema, name, options)? => {
+            append_suffix(&sqlite_name, options.get_rls_table_suffix())
+        }
+        _ => sqlite_name,
+    })
+}
+
 impl crate::traits::translator::TranslatorWithContext for CreateIndex {
     type SQLiteEntry = Vec<Statement>;
 
@@ -780,18 +800,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
             )));
         };
         report_dropped_index_clauses(self, name, emit);
-        let backing_table = match resolve_translation_table(schema, &self.table_name)? {
-            Some(table) if super::overlay::is_overlaid(table, options) => {
-                append_suffix(
-                    &sqlite_table_name,
-                    &super::overlay::storage_suffix(table, schema, options)?,
-                )
-            }
-            _ if names_table_with_backing(schema, &self.table_name, options)? => {
-                append_suffix(&sqlite_table_name, options.get_rls_table_suffix())
-            }
-            _ => sqlite_table_name,
-        };
+        let backing_table = indexed_storage(&self.table_name, sqlite_table_name, schema, options)?;
         let definition_options = options.without_subqueries();
         let options = &definition_options;
         let mut columns = self
@@ -811,16 +820,22 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
 
         // A column the acting role cannot read arrives NULL in every row the
         // server delivers, so a companion making NULLs collide over one would
-        // refuse the second such row.
+        // refuse the second such row, unless a marker keeps that row apart.
         let withheld = super::withheld::Withheld::of_named(&self.table_name, schema, options)?;
+        let marker = |nulls_collide| {
+            let keys = self.columns.iter().map(|key| &key.column.expr);
+            Marker::of_key(keys, self.predicate.as_ref(), nulls_collide, &withheld, options)
+        };
         let companion = if self.unique
             && self.nulls_distinct == Some(false)
-            && !self.columns.iter().any(|key| withheld.read_by(&key.column.expr))
+            && (options.get_runtime_role_function().is_some()
+                || !self.columns.iter().any(|key| withheld.read_by(&key.column.expr)))
         {
             companion_index(
                 &last_ident_value_or_display(name),
                 &backing_table,
                 &columns,
+                marker(true).as_ref(),
                 indexed_source,
                 schema,
                 predicate.clone(),
@@ -829,6 +844,11 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
         } else {
             None
         };
+        if self.unique
+            && let Some(marker) = marker(false)
+        {
+            columns.push(index_column(Expr::Identifier(marker.ident())));
+        }
 
         // Regular index - translate normally, explicitly dropping PG-only
         // fields (only, using, concurrently, include, nulls_distinct, with,

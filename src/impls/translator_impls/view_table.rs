@@ -268,6 +268,7 @@ pub(crate) fn manifest_entries<DB: sql_traits::traits::DatabaseLike>(
             shared_write: None,
             wrapper: WrapperKind::ViewTable,
             columns,
+            markers: Vec::new(),
             permissions: permissions(view, schema, options)?,
         });
     }

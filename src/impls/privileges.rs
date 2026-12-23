@@ -257,20 +257,6 @@ impl RoleTable {
         if options.get_runtime_role_function().is_none() || roles.is_empty() {
             return Self::in_batch(table, roles.first().copied(), schema, options);
         }
-        Self::of_roles(table, roles, schema, options)
-    }
-
-    /// What `roles` hold together on `table`, in their order.
-    ///
-    /// # Errors
-    ///
-    /// Propagates a lookup failure.
-    pub(crate) fn of_roles<'db, DB: sql_traits::traits::DatabaseLike>(
-        table: &'db DB::Table,
-        roles: Vec<&'db <DB as DatabaseLike>::Role>,
-        schema: &'db DB,
-        options: &TranslationContext<'_, DB>,
-    ) -> Result<Rc<Self>, Error> {
         let mut held = Vec::with_capacity(roles.len());
         for role in roles {
             held.push(Self::kept(table, role, schema, options)?);

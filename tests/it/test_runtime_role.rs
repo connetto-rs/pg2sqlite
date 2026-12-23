@@ -15,7 +15,7 @@ use crate::{
     helpers::{
         self,
         catalogs::{BothCatalogs, on_server},
-        raw_query::{execute, query_value},
+        raw_query::{execute, query_row, query_value},
     },
     support::transaction::transaction,
 };
@@ -305,17 +305,17 @@ fn the_manifest_is_the_one_each_role_gets() {
 
 #[test]
 fn the_manifest_lists_what_each_role_holds() {
-    let source = "CREATE TABLE coded (id INT PRIMARY KEY, code TEXT, slug TEXT);
-         GRANT SELECT, INSERT, UPDATE, DELETE ON coded TO alice;
-         GRANT SELECT (id, slug), INSERT, UPDATE, DELETE ON coded TO bob;
+    let source = format!(
+        "{CODED}
          CREATE TABLE sealed (id INT PRIMARY KEY);
          GRANT INSERT ON sealed TO alice;
          CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          GRANT SELECT ON tags TO alice, bob;
          CREATE VIEW shown AS SELECT id, label FROM tags;
          GRANT SELECT, UPDATE (label) ON shown TO alice;
-         GRANT SELECT (id), DELETE ON shown TO bob;";
-    let manifest = batch(source).translation_manifest(&options()).expect("a manifest");
+         GRANT SELECT (id), DELETE ON shown TO bob;"
+    );
+    let manifest = batch(&source).translation_manifest(&options()).expect("a manifest");
     let held = |role: &str, [select, insert, update]: [&[&str]; 3], delete| {
         let names = |columns: &[&str]| columns.iter().map(ToString::to_string).collect();
         RolePermissions {
@@ -332,6 +332,7 @@ fn the_manifest_lists_what_each_role_holds() {
     };
     let every: &[&str] = &["id", "code", "slug"];
     let coded = table("coded");
+    assert_eq!(coded.markers, ["pg2sqlite_unbound:bob"]);
     assert_eq!(
         coded.permissions,
         [
@@ -340,7 +341,7 @@ fn the_manifest_lists_what_each_role_holds() {
         ]
     );
     let sealed = table("sealed");
-    assert_eq!(sealed.physical, "sealed_rls");
+    assert_eq!((sealed.physical.as_str(), sealed.markers.len()), ("sealed_rls", 0));
     assert_eq!(
         sealed.permissions,
         [held("alice", [&[], &["id"], &[]], false), held("bob", [&[], &[], &[]], false)]
@@ -551,39 +552,140 @@ fn a_table_no_role_reads_is_created_empty() {
     assert_eq!(count(&mut connection, whole), 2);
 }
 
+/// Tables whose unique keys judge `code`, which `alice` alone reads.
+const CODED: &str = "
+CREATE TABLE coded (id INT PRIMARY KEY, code TEXT, slug TEXT,
+                    UNIQUE NULLS NOT DISTINCT (code));
+CREATE UNIQUE INDEX coded_folded ON coded (coalesce(code, ''));
+CREATE UNIQUE INDEX coded_slug ON coded (slug) WHERE code IS NULL;
+GRANT SELECT, INSERT, UPDATE, DELETE ON coded TO alice;
+GRANT SELECT (id, slug), INSERT, UPDATE, DELETE ON coded TO bob;";
+
 #[test]
-fn a_unique_key_judging_what_one_role_reads_is_refused() {
-    let coded = |key: &str| {
-        format!(
-            "CREATE TABLE coded (id INT PRIMARY KEY, code TEXT, slug TEXT{key}
-             GRANT SELECT ON coded TO alice;
-             GRANT SELECT (id, slug) ON coded TO bob;"
-        )
-    };
-    for (sql, key) in [
-        (coded(", UNIQUE NULLS NOT DISTINCT (code));"), "A unique key of coded"),
-        (
-            coded("); CREATE UNIQUE INDEX folded ON coded (coalesce(code, ''));"),
-            "A unique index of coded",
-        ),
-        (
-            coded("); CREATE UNIQUE INDEX open ON coded (slug) WHERE code IS NULL;"),
-            "A unique index of coded",
-        ),
-        (
-            coded("); CREATE UNIQUE INDEX one ON coded (code) NULLS NOT DISTINCT;"),
-            "A unique index of coded",
-        ),
-    ] {
-        let refused = refusal(&sql, &options());
-        assert!(refused.contains(key), "{sql}: {refused}");
-        assert!(refused.contains("Grant them the same SELECT"), "{refused}");
-        let manifest = batch(&sql).translation_manifest(&options()).expect_err("the key differs");
-        assert_eq!(manifest.to_string(), refused);
+fn a_unique_key_binds_the_roles_reading_what_it_judges() {
+    let options = options().with_delivery_function("write_is_exempt").with_strict_rls_validation();
+    let indexed = CODED.replace(
+        ",\n                    UNIQUE NULLS NOT DISTINCT (code));",
+        ");\nCREATE UNIQUE INDEX coded_code ON coded (code) NULLS NOT DISTINCT;",
+    );
+    assert_ne!(indexed, CODED);
+    for source in [CODED.to_owned(), indexed] {
+        let mut connection = replica_with(&source, &options);
+        act_as(Some("bob"));
+        deliver(&mut connection, "INSERT INTO coded_rls (id, slug) VALUES (1, 'a'), (2, 'a')");
+        execute(&mut connection, "INSERT INTO coded (id, slug) VALUES (3, 'a')", [])
+            .expect("the server checks the code bob cannot read");
+        for (base, role) in [(10, Some("alice")), (20, None)] {
+            act_as(Some("alice"));
+            deliver(&mut connection, "DELETE FROM coded_rls WHERE id > 9");
+            act_as(role);
+            deliver(
+                &mut connection,
+                &format!("INSERT INTO coded_rls (id, code, slug) VALUES ({base}, NULL, 'a')"),
+            );
+            for values in ["NULL, 'b'", "'', 'b'", "NULL, 'a'"] {
+                let error = failure(
+                    &mut connection,
+                    role,
+                    &format!("INSERT INTO coded_rls (id, code, slug) VALUES (99, {values})"),
+                );
+                assert!(error.contains("UNIQUE constraint failed"), "{role:?} {values}: {error}");
+            }
+        }
     }
-    batch(&coded(", UNIQUE (code));"))
-        .translate(&options())
-        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn an_upsert_meets_the_key_of_the_roles_it_binds() {
+    let options = options().with_delivery_function("write_is_exempt").with_strict_rls_validation();
+    let source = CODED.replace("UNIQUE NULLS NOT DISTINCT (code)", "UNIQUE (code)").replace(
+        "CREATE UNIQUE INDEX coded_folded ON coded (coalesce(code, ''));",
+        "CREATE INDEX coded_folded ON coded (coalesce(code, ''));",
+    );
+    let mut connection = replica_with(&source, &options);
+    let translated = batch(&format!(
+        "{source}
+         INSERT INTO coded VALUES (5, NULL, 'a')
+             ON CONFLICT (slug) WHERE code IS NULL DO UPDATE SET slug = 'z' RETURNING *;"
+    ))
+    .translate(&options)
+    .unwrap_or_else(|error| panic!("{error}"));
+    let upsert = translated.iter().last().expect("the upsert").to_string();
+    assert!(upsert.ends_with("RETURNING id, code, slug"), "the marker is returned: {upsert}");
+    act_as(Some("bob"));
+    deliver(&mut connection, "INSERT INTO coded_rls (id, slug) VALUES (1, 'a')");
+    act_as(Some("alice"));
+    deliver(&mut connection, "INSERT INTO coded_rls (id, slug) VALUES (2, 'a')");
+    execute(&mut connection, &upsert, []).expect("the row alice wrote is updated");
+    assert_eq!(count(&mut connection, "SELECT id FROM coded_rls WHERE slug = 'z'"), 2);
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM coded_rls"), 2);
+}
+
+#[test]
+fn a_unique_key_over_columns_hidden_from_different_roles_binds_neither() {
+    let mut connection = replica_with(
+        "CREATE TABLE halves (id INT PRIMARY KEY, a TEXT, b TEXT);
+         CREATE UNIQUE INDEX halves_folded ON halves (coalesce(a, ''), coalesce(b, ''));
+         GRANT SELECT (id, a), INSERT ON halves TO alice;
+         GRANT SELECT (id, b), INSERT ON halves TO bob;",
+        &options().with_delivery_function("write_is_exempt"),
+    );
+    for (base, role, column) in [(10, "alice", "a"), (20, "bob", "b")] {
+        act_as(Some(role));
+        deliver(
+            &mut connection,
+            &format!("INSERT INTO halves_rls (id, {column}) VALUES ({base}, 'x'), ({base}1, 'x')"),
+        );
+    }
+    let alike = failure(
+        &mut connection,
+        None,
+        "INSERT INTO halves_rls (id, a, b) VALUES (31, 'm', 'n'), (32, 'm', 'n')",
+    );
+    assert!(alike.contains("UNIQUE"), "{alike}");
+}
+
+#[test]
+fn a_write_returns_the_declared_columns() {
+    for write in ["UPDATE coded SET slug = 'z' WHERE id = 1", "DELETE FROM coded WHERE id = 1"] {
+        let translated = batch(&format!("{CODED} {write} RETURNING *;"))
+            .translate(&options())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let write = translated.iter().last().expect("the write").to_string();
+        let mut connection = replica(CODED);
+        act_as(Some("alice"));
+        execute(&mut connection, "INSERT INTO coded (id, code, slug) VALUES (1, 'a', 'b')", [])
+            .expect("the row");
+        let row = query_row(&mut connection, &write, []).expect("the row written");
+        assert_eq!(row.column_names().collect::<Vec<_>>(), ["id", "code", "slug"], "{write}");
+    }
+}
+
+#[test]
+fn an_owner_reads_and_writes_the_declared_columns() {
+    let source = format!(
+        "{CODED}
+         CREATE TABLE kept (id INT, code TEXT, slug TEXT);
+         GRANT SELECT, INSERT ON kept TO alice, bob;
+         CREATE TABLE asked (id INT PRIMARY KEY);
+         GRANT SELECT, INSERT ON asked TO alice, bob;
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN
+             INSERT INTO coded VALUES (NEW.id, 'made', 'made');
+             INSERT INTO kept SELECT * FROM coded;
+             INSERT INTO kept SELECT c.* FROM coded AS c JOIN asked ON asked.id = c.id;
+             INSERT INTO kept SELECT c.* FROM (coded AS c JOIN asked ON asked.id = c.id);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER keep AFTER INSERT ON asked FOR EACH ROW EXECUTE FUNCTION keep();"
+    );
+    let mut connection = replica(&source);
+    act_as(Some("bob"));
+    execute(&mut connection, "INSERT INTO asked (id) VALUES (7)", []).expect("the owner's body");
+    assert_eq!(
+        count(&mut connection, "SELECT count(*) FROM kept WHERE id = 7 AND code = 'made'"),
+        3
+    );
 }
 
 #[test]

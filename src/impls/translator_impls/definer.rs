@@ -822,6 +822,7 @@ fn backed<DB: sql_traits::traits::DatabaseLike>(
                 && !super::body_storage::is_internal_write(statement, options)
         });
     for statement in &mut statements {
+        super::unbound_rows::name_declared_columns(statement, schema, options)?;
         let outcome = walk_relations_mut(statement, |name: &mut ObjectName| {
             if super::body_storage::is_internal(name, options) {
                 return ControlFlow::Continue(());
