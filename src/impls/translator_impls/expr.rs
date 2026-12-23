@@ -4643,8 +4643,10 @@ impl crate::traits::translator::TranslatorWithContext for Expr {
             }
             return self.translate_with_warnings(schema, &normalized, emit);
         }
-        let translated = self.translate_unfinished(schema, options, emit)?;
-        crate::impls::jsonb::finish(self, translated, schema, options)
+        let typed = crate::impls::scope_context::typed_beside_operands(self, schema, options);
+        let expression = typed.as_ref().unwrap_or(self);
+        let translated = expression.translate_unfinished(schema, options, emit)?;
+        crate::impls::jsonb::finish(expression, translated, schema, options)
     }
 }
 
