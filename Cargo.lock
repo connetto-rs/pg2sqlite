@@ -1833,7 +1833,7 @@ dependencies = [
 [[package]]
 name = "sqlippy"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/SQLippy?branch=main#1505ccc8718f10a03038ecaa0653ac9835be60c3"
+source = "git+https://github.com/connetto-rs/SQLippy?branch=main#f6ac3703faf3cbfe362589334ea615756bd9b4de"
 dependencies = [
  "heck",
  "inflection-rs",

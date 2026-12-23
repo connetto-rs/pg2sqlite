@@ -19,14 +19,15 @@
 //! The body is read as PostgreSQL runs it. Its unqualified calls resolve
 //! under the function's own `search_path`, its own calls to other helpers
 //! expand under the role it runs as, the owner for `SECURITY DEFINER`, and
-//! every call checks that role's `EXECUTE` on the function and `USAGE` on its
-//! schema. A `SECURITY DEFINER` body reading no relation whose calls reach a
-//! body reading relations is read as a body reading relations, so those calls
-//! translate as its owner. A condition the arguments and the session reads the
-//! replica answers decide is written as its value, and the branch it rules out
-//! is dropped, before the body's calls expand and before a `SECURITY DEFINER`
-//! body is read as a body reading relations. A call whose equivalence the
-//! inliner cannot establish is refused with the function's name and the reason.
+//! every call checks that role's `EXECUTE` on the function, and `USAGE` on its
+//! schema where PostgreSQL looks the name up as the call runs. A `SECURITY
+//! DEFINER` body reading no relation whose calls reach a body reading relations
+//! is read as a body reading relations, so those calls translate as its owner.
+//! A condition the arguments and the session reads the replica answers decide
+//! is written as its value, and the branch it rules out is dropped, before the
+//! body's calls expand and before a `SECURITY DEFINER` body is read as a body
+//! reading relations. A call whose equivalence the inliner cannot establish is
+//! refused with the function's name and the reason.
 
 use alloc::{borrow::Cow, rc::Rc};
 use core::{borrow::Borrow, convert::Infallible, ops::ControlFlow};
@@ -79,6 +80,7 @@ use crate::{
             plain_table_with_joins, single_expr_query, table_function_factor,
         },
         replay::is_replayable,
+        role_arms::{self, Arm},
         session_variable::{self, SessionRead},
         translator_impls::{
             decided::Decider,
@@ -201,6 +203,7 @@ pub(crate) fn in_pg_catalog<T: sql_traits::traits::FunctionLike>(function: &T) -
 
 /// What a call to a `LANGUAGE sql` function the schema declares is written
 /// as.
+#[derive(PartialEq)]
 pub(crate) enum Inlined {
     /// The PostgreSQL expression the call stands for, which the caller
     /// translates where the call stood.
@@ -224,26 +227,62 @@ pub(crate) enum Inlined {
 /// another language, which has no expression to write in place of the call
 /// and translates as the call it is.
 ///
+/// Where the roles one translation serves need different SQL, the answer is
+/// the [`Inlined::Sqlite`] choosing among them, which fails the statement for
+/// a role PostgreSQL denies.
+///
 /// # Errors
 ///
 /// Refuses a call to a declared function whose body the inliner cannot
 /// replace it with, naming the function and the reason.
-pub(crate) fn inlined_call<'s, DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn inlined_call<DB: sql_traits::traits::DatabaseLike>(
     call: &Function,
-    schema: &'s DB,
-    options: &TranslationContext<'s, DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Option<Inlined>, Error> {
     let helper = declared_helper(call, schema, options)?;
     let Some(helper) = helper.filter(|helper| written_in_sql(*helper)) else { return Ok(None) };
+    let arms = role_arms::per_role(None, options, emit, |options, emit| {
+        inlined_for_one(call, helper, schema, options, emit)
+    })?;
+    let arms = match role_arms::alike(arms) {
+        Ok(inlined) => return Ok(Some(inlined)),
+        Err(arms) => arms,
+    };
+    let arms = arms
+        .into_iter()
+        .map(|(roles, arm)| {
+            let arm = match arm {
+                Arm::Denied(message) => Arm::Denied(message),
+                Arm::Answer(Inlined::Sqlite(expression)) => Arm::Answer(expression),
+                Arm::Answer(Inlined::Postgres(expression)) => {
+                    let settled = options.settled_for(role_arms::first_role(&roles, options));
+                    Arm::Answer(expression.translate_with_warnings(schema, &settled, emit)?)
+                }
+            };
+            Ok((roles, arm))
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(Some(Inlined::Sqlite(role_arms::chosen(arms, options))))
+}
+
+/// [`inlined_call`] to `helper` for the role in force.
+fn inlined_for_one<'s, DB: sql_traits::traits::DatabaseLike>(
+    call: &Function,
+    helper: &'s DB::Function,
+    schema: &'s DB,
+    options: &TranslationContext<'s, DB>,
+    emit: WarningSink<'_>,
+) -> Result<Inlined, Error> {
     let caller = calling_role(schema, options)?;
     let mut inliner =
         Inliner { schema, options, expanding: Vec::new(), keep_sets: false, left_reading: false };
     match inliner.call(call, helper, caller)? {
-        Expansion::Expression(expression) => Ok(Some(Inlined::Postgres(expression))),
+        Expansion::Expression(expression) => Ok(Inlined::Postgres(expression)),
         Expansion::Rows(rows) => {
             rows.translate(true, schema, options, emit)
-                .map(|query| Some(Inlined::Sqlite(Expr::Subquery(Box::new(query)))))
+                .map(|query| Inlined::Sqlite(Expr::Subquery(Box::new(query))))
         }
     }
 }
@@ -399,6 +438,7 @@ pub(crate) fn decided_condition<'c, 's, DB: sql_traits::traits::DatabaseLike>(
         }
         ControlFlow::Continue(())
     });
+    let caller = (caller, Lookup::of_context(options));
     fold_stood_in(&mut condition, &values, &mut written, caller, schema, options)?;
     Ok(Cow::Owned(condition))
 }
@@ -430,15 +470,16 @@ fn expanded_expression<'s, DB: sql_traits::traits::DatabaseLike>(
 
 /// Writes each condition `body` decides as its value and drops the branches
 /// it rules out, checking that `role` may make every call those branches
-/// make, where the stand-in at index `n` reads `values[n]`, then writes each
-/// stand-in left back as `written[n]`. A condition is decided before its
-/// operands, so an operand written as its value never hides from its
-/// condition that PostgreSQL computes it at run time.
+/// make, each name in it found as `lookup` says, where the stand-in at index
+/// `n` reads `values[n]`, then writes each stand-in left back as `written[n]`.
+/// A condition is decided before its operands, so an operand written as its
+/// value never hides from its condition that PostgreSQL computes it at run
+/// time.
 fn fold_stood_in<V: Borrow<Expr>, DB: sql_traits::traits::DatabaseLike>(
     body: &mut Expr,
     values: &[V],
     written: &mut [Expr],
-    role: Option<ActionOwner<'_, DB>>,
+    (role, lookup): (Option<ActionOwner<'_, DB>>, Lookup),
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
@@ -446,7 +487,9 @@ fn fold_stood_in<V: Borrow<Expr>, DB: sql_traits::traits::DatabaseLike>(
     let decider = Decider { schema, options, bound: &bound };
     let mut check = |call: &Function| {
         match (declared_helper(call, schema, options)?, role) {
-            (Some(helper), Some(role)) => check_privileges(&call.name, helper, role, schema),
+            (Some(helper), Some(role)) => {
+                check_privileges(&call.name, helper, role, lookup, schema)
+            }
             _ => Ok(()),
         }
     };
@@ -539,7 +582,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             ));
         }
         if let Some(role) = caller {
-            check_privileges(name, helper, role, self.schema)?;
+            check_privileges(name, helper, role, self.lookup(), self.schema)?;
         }
         let returned = returned_type(name, helper, self.schema)?;
         check_volatility(name, helper)?;
@@ -567,14 +610,17 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
         )?;
         check_groups_no_rows(name, helper, &body, self.schema)?;
         self.check_immutable(helper, &body)?;
-        self.qualify_calls(name, helper, &mut body)?;
+        let runs_as = self.runs_as(name, helper, caller)?;
+        self.qualify_calls(name, helper, runs_as, &mut body)?;
         let parameters = Parameters::of_expression(&body, helper, self.schema, arguments.len())?;
         parameters.check_references(name, &body)?;
-        let runs_as = self.runs_as(name, helper, caller)?;
         // PostgreSQL checks `SELECT` on every relation a statement names
         // before running any branch of it.
         (!names_relation(&body))
-            .then(|| self.fold_decided(&mut body, &parameters, &arguments, runs_as))
+            .then(|| {
+                let role = (runs_as, Lookup::of_body(helper));
+                self.fold_decided(&mut body, &parameters, &arguments, role)
+            })
             .transpose()?;
         // The query a `SECURITY DEFINER` body runs, read as a body reading
         // relations where its expansion leaves such a call as written.
@@ -600,6 +646,13 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
         // `cast_to` left the body a `CAST(... AS ...)`, one operand of
         // whatever surrounds the call.
         Ok(Expansion::Expression(body))
+    }
+
+    /// How PostgreSQL finds a name the expression being expanded writes.
+    fn lookup(&self) -> Lookup {
+        self.expanding
+            .last()
+            .map_or_else(|| Lookup::of_context(self.options), |body| Lookup::of_body(*body))
     }
 
     /// The role a call to `helper`, named `name` and made as `caller`, runs
@@ -629,7 +682,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
         body: &mut Expr,
         parameters: &Parameters,
         arguments: &Arguments<'s, DB>,
-        role: Option<ActionOwner<'s, DB>>,
+        role: (Option<ActionOwner<'s, DB>>, Lookup),
     ) -> Result<(), Error> {
         let (positions, mut written) = arguments.stand_in(body, parameters, self.schema);
         let values: Vec<&Expr> =
@@ -668,10 +721,11 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
         query: &Query,
     ) -> Result<Option<Expr>, Error> {
         let Some((selected, written, alias)) = output_selection(query) else { return Ok(None) };
+        let runs_as = self.runs_as(name, helper, caller)?;
         let resolved = match written.0.as_slice() {
             [ObjectNamePart::Identifier(unqualified)] => {
                 let reached = helper.unqualified_names(self.schema)?;
-                qualified(name, &reached, unqualified)?
+                qualified(name, &reached, unqualified, looked_up_as(helper, runs_as), self.schema)?
             }
             _ => None,
         };
@@ -695,8 +749,14 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
         let Some(row_name) = alias.map(|alias| &alias.name).or_else(|| last_ident(written)) else {
             return Ok(None);
         };
-        if let Some(role) = self.runs_as(name, helper, caller)? {
-            check_privileges(validator_name, validator, role, self.schema)?;
+        if let Some(role) = runs_as {
+            check_privileges(
+                validator_name,
+                validator,
+                role,
+                Lookup::of_body(helper),
+                self.schema,
+            )?;
         }
         check_volatility(validator_name, validator)?;
         let returned = returned_values(validator, self.schema, deployment, self.options);
@@ -767,7 +827,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
     ) -> Result<RowsCall<'s, DB>, Error> {
         self.check_cycle(name, helper)?;
         if let Some(role) = caller {
-            check_privileges(name, helper, role, self.schema)?;
+            check_privileges(name, helper, role, self.lookup(), self.schema)?;
         }
         check_volatility(name, helper)?;
         let mut arguments = Arguments::of_list(name, arguments, helper, self.schema)?;
@@ -871,7 +931,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             self.schema,
         )?;
         self.check_immutable(helper, &statement)?;
-        self.qualify_calls(name, helper, &mut statement)?;
+        self.qualify_calls(name, helper, self.runs_as(name, helper, caller)?, &mut statement)?;
         // A helper function evaluates each argument once per call, as
         // PostgreSQL does, and a body written in place reads it where it reads
         // the parameter. SQLite evaluates a call reading no column of the
@@ -991,7 +1051,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
                     Some((ColumnDefinition::Base { table, column, .. }, _)),
                     Some(ActionOwner::Declared(reader)),
                 ) if !table.privileges(reader, self.schema)?.select.on_column(column) => {
-                    return Err(refusal(
+                    return Err(denial(
                         name,
                         &format!(
                             "reads {}.{} as {}, which lacks SELECT on it, so PostgreSQL raises \
@@ -1000,6 +1060,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
                             column.column_name(),
                             reader.name()
                         ),
+                        format!("permission denied for table {}", table.stored_table_name()),
                     ));
                 }
                 _ => None,
@@ -1065,20 +1126,24 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
     /// Qualifies each unqualified call `body` makes that the function's own
     /// `search_path` resolves to a declared function, so that expanding it
     /// reaches what PostgreSQL reaches. A call resolving to a builtin, or to
-    /// nothing the schema holds, stays as written.
+    /// nothing the schema holds, stays as written. PostgreSQL looks a name of
+    /// a body read as it runs up past the schemas `role`, which runs it, lacks
+    /// `USAGE` on.
     fn qualify_calls<N: WalkMut>(
         &self,
         name: &ObjectName,
         helper: &DB::Function,
+        role: Option<ActionOwner<'s, DB>>,
         body: &mut N,
     ) -> Result<(), Error> {
         let reached = helper.unqualified_names(self.schema)?;
+        let role = looked_up_as(helper, role);
         let flow = walk_expressions_mut(body, |expr| {
             let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
             let [ObjectNamePart::Identifier(written)] = call.name.0.as_slice() else {
                 return ControlFlow::Continue(());
             };
-            match qualified(name, &reached, written) {
+            match qualified(name, &reached, written, role, self.schema) {
                 Ok(Some(qualified)) => call.name = qualified,
                 Ok(None) => {}
                 Err(error) => return ControlFlow::Break(error),
@@ -1092,19 +1157,33 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
     }
 }
 
+/// The role whose `USAGE` decides what an unqualified name in the body of
+/// `helper`, run as `role`, reaches, `None` for a body bound when it was
+/// created.
+fn looked_up_as<'s, DB: sql_traits::traits::DatabaseLike>(
+    helper: &DB::Function,
+    role: Option<ActionOwner<'s, DB>>,
+) -> Option<&'s Role<DB>> {
+    role.and_then(ActionOwner::declared).filter(|_| Lookup::of_body(helper) == Lookup::AsRun)
+}
+
 /// The name `written`, an unqualified call in the body of the function
 /// called as `name`, qualified by the schema of the declared function the
 /// function's own `search_path` resolves it to, `reached` holding what that
-/// path resolves each unqualified name of the body to. `None` for a call
-/// resolving to a builtin, or to nothing the schema holds.
+/// path resolves each unqualified name of the body to. Where `role` is given,
+/// the path skips the schemas it lacks `USAGE` on. `None` for a call resolving
+/// to a builtin, or to nothing the schema holds.
 ///
 /// # Errors
 ///
-/// Refuses a name the path resolves to functions of several schemas.
+/// Refuses a name the path resolves to functions of several schemas, or to
+/// ones of schemas `role` lacks `USAGE` on alone.
 fn qualified<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     reached: &[UnqualifiedName<'_, DB>],
     written: &Ident,
+    role: Option<&Role<DB>>,
+    schema: &DB,
 ) -> Result<Option<ObjectName>, Error> {
     let case = IdentifierCase::AsWritten;
     let written_form = case.compared_form(&written.value, written.quote_style.is_some());
@@ -1122,8 +1201,22 @@ fn qualified<DB: sql_traits::traits::DatabaseLike>(
     if functions.iter().any(|function| in_pg_catalog(*function)) {
         return Ok(None);
     }
-    let mut schemas = functions.iter().map(|function| function.target_name());
-    let Some(first) = schemas.next() else { return Ok(None) };
+    if functions.is_empty() {
+        return Ok(None);
+    }
+    let mut schemas = functions.iter().map(|function| function.target_name()).filter(|target| {
+        role.zip(target.schema().and_then(|namespace| schema.schema(namespace)))
+            .is_none_or(|(role, namespace)| namespace.has_usage(role, schema))
+    });
+    let Some(first) = schemas.next() else {
+        return Err(refusal(
+            name,
+            &format!(
+                "calls {written}, which PostgreSQL finds in no schema {} holds USAGE on",
+                role.map_or("the caller", sql_traits::traits::RoleLike::name)
+            ),
+        ));
+    };
     let Some(namespace) = first.schema() else { return Ok(None) };
     if schemas.any(|other| other.schema() != Some(namespace)) {
         return Err(refusal(
@@ -1272,10 +1365,40 @@ impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for OutputSubstitution<'_,
     }
 }
 
+/// When PostgreSQL finds what a call names, which is when it checks `USAGE`
+/// on the schema holding it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// As the call runs, in a statement and in a body written as a string.
+    AsRun,
+    /// As the expression holding the call is declared, in a policy, a
+    /// default, a check, a view and a body bound when it is created. Its role
+    /// checks `EXECUTE` alone.
+    AsDeclared,
+}
+
+impl Lookup {
+    /// For a call the body of `function` writes.
+    fn of_body<F: FunctionLike>(function: &F) -> Self {
+        if function.body_is_bound() { Self::AsDeclared } else { Self::AsRun }
+    }
+
+    /// For a call the expression `options` translates writes.
+    pub(crate) fn of_context<DB: sql_traits::traits::DatabaseLike>(
+        options: &TranslationContext<'_, DB>,
+    ) -> Self {
+        match options.inlined_body() {
+            Some(body) => Self::of_body(body.function),
+            None if options.is_stored_expression() => Self::AsDeclared,
+            None => Self::AsRun,
+        }
+    }
+}
+
 /// Refuses a call the role the statement runs as may not make, since
-/// PostgreSQL checks `EXECUTE` on the function and `USAGE` on its schema
-/// before running it. A translation naming no acting role runs with every
-/// privilege.
+/// PostgreSQL checks `EXECUTE` on the function before running it, and `USAGE`
+/// on its schema where it looks the name up as `lookup` says. A translation
+/// naming no acting role runs with every privilege.
 ///
 /// # Errors
 ///
@@ -1283,46 +1406,56 @@ impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for OutputSubstitution<'_,
 pub(crate) fn check_call_privileges<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     helper: &DB::Function,
+    lookup: Lookup,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     match calling_role(schema, options)? {
-        Some(role) => check_privileges(name, helper, role, schema),
+        Some(role) => check_privileges(name, helper, role, lookup, schema),
         None => Ok(()),
     }
 }
 
 /// Refuses a call `role` may not make: PostgreSQL checks `EXECUTE` on the
-/// function and `USAGE` on its schema before running it.
+/// function before running it, and `USAGE` on its schema where it looks the
+/// name up as the call runs.
 fn check_privileges<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     helper: &DB::Function,
     role: ActionOwner<'_, DB>,
+    lookup: Lookup,
     schema: &DB,
 ) -> Result<(), Error> {
     let Some(role) = role.declared() else { return Ok(()) };
     let role_name = sql_traits::traits::RoleLike::name(role);
+    let case = IdentifierCase::AsWritten;
+    let target = helper.target_name();
+    if lookup == Lookup::AsRun
+        && let Some(namespace) = target.schema()
+        && let Some(stored) = schema.schema(namespace)
+        && !stored.has_usage(role, schema)
+    {
+        let reason = format!(
+            "is called by {role_name}, which lacks USAGE on its schema, so PostgreSQL raises \
+             where its translation in place of the call would not"
+        );
+        // An unqualified name is looked up past the schema.
+        return Err(if name.0.len() == 1 {
+            refusal(name, &reason)
+        } else {
+            let namespace = case.compared_form(namespace, target.schema_is_quoted());
+            denial(name, &reason, format!("permission denied for schema {namespace}"))
+        });
+    }
     if !helper.can_execute(role, schema)? {
-        return Err(refusal(
+        let function = case.compared_form(target.name(), target.name_is_quoted());
+        return Err(denial(
             name,
             &format!(
                 "is called by {role_name}, which lacks EXECUTE on it, so PostgreSQL raises where \
                  its translation in place of the call would not"
             ),
-        ));
-    }
-    let Some(namespace) = helper.target_name().schema().map(str::to_owned) else {
-        return Ok(());
-    };
-    if let Some(namespace) = schema.schema(&namespace)
-        && !namespace.has_usage(role, schema)
-    {
-        return Err(refusal(
-            name,
-            &format!(
-                "is called by {role_name}, which lacks USAGE on its schema, so PostgreSQL raises \
-                 where its translation in place of the call would not"
-            ),
+            format!("permission denied for function {function}"),
         ));
     }
     Ok(())
@@ -2220,13 +2353,14 @@ fn check_reads_relations<DB: sql_traits::traits::DatabaseLike>(
             false
         };
         if lacking {
-            return Err(refusal(
+            return Err(denial(
                 name,
                 &format!(
                     "reads {relation} as {}, which lacks SELECT on it, so PostgreSQL raises \
                      where its translation would answer",
                     reader.name()
                 ),
+                format!("permission denied for table {}", table.stored_table_name()),
             ));
         }
         if let Some(acting) = acting
@@ -2683,6 +2817,46 @@ fn plain_cast_type(expr: &Expr) -> Option<&DataType> {
         } => Some(data_type),
         _ => None,
     }
+}
+
+/// Whether what `expr` answers may depend on the role reading it: it reads
+/// the role, or calls a function the schema declares, which has privileges
+/// and a body of its own.
+pub(crate) fn reads_the_role<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+) -> bool {
+    struct RoleReads<'a, DB>(&'a DB);
+    impl<DB: sql_traits::traits::DatabaseLike> RoleReads<'_, DB> {
+        fn declares(&self, name: &ObjectName) -> ControlFlow<()> {
+            let declared = last_ident(name).is_some_and(|name| {
+                self.0.functions_named(&name.value).any(|function| !in_pg_catalog(function))
+            });
+            if declared { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }
+    }
+    impl<DB: sql_traits::traits::DatabaseLike> Visitor for RoleReads<'_, DB> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match (session_variable::session_read(expr), expr) {
+                (Some(SessionRead::ActingRole(_) | SessionRead::SelectedRole), _) => {
+                    ControlFlow::Break(())
+                }
+                (None, Expr::Function(call)) => self.declares(&call.name),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            match factor {
+                TableFactor::Table { name, args: Some(_), .. }
+                | TableFactor::Function { name, .. } => self.declares(name),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    walk(expr, &mut RoleReads(schema)).is_break()
 }
 
 /// What `body` reads of the session.
@@ -3206,12 +3380,23 @@ fn catalog_refusal<F: FunctionLike>(schema: &F::DB, function: &F, reason: &str) 
 /// A refusal of a call to the declared function `name`, which names the
 /// other way a destination can serve the call.
 pub(crate) fn refusal(name: &ObjectName, reason: &str) -> Error {
+    Error::forward_refusal(refused_call(name, reason))
+}
+
+/// [`refusal`] of a call PostgreSQL denies the role making it with
+/// `message`.
+fn denial(name: &ObjectName, reason: &str, message: String) -> Error {
+    Error::forward_denial(refused_call(name, reason), message)
+}
+
+/// What a refusal of a call to `name` for `reason` says.
+fn refused_call(name: &ObjectName, reason: &str) -> String {
     let bare = crate::impls::object_name::last_ident(name).map_or("...", |ident| &ident.value);
-    Error::forward_refusal(format!(
+    format!(
         "{name}() cannot be translated in place of the call: it {reason}. If the destination \
          registers the function, write the call unqualified and declare the bare name with \
          with_user_defined_functions([\"{bare}\"])."
-    ))
+    )
 }
 
 /// The refusal of `passed`, an argument list or argument other than a

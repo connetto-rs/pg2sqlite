@@ -80,8 +80,13 @@ pub(crate) fn replica(sql: &str) -> SqliteConnection {
 
 /// [`replica`] translated under `options`.
 pub(crate) fn replica_with(sql: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
-    let script = batch(sql).translate(options).unwrap_or_else(|error| panic!("{error}"));
+    hosting(&batch(sql).translate(options).unwrap_or_else(|error| panic!("{error}")))
+}
+
+/// A connection having run `script` with its functions registered.
+pub(crate) fn hosting(script: &Script) -> SqliteConnection {
     let mut connection = helpers::establish_connection();
+    script.register_functions(&mut connection).expect("register the client functions");
     request_role_utils::register_nondeterministic_impl(&mut connection, || {
         ROLE.with_borrow(Clone::clone)
     })

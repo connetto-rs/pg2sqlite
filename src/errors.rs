@@ -32,6 +32,9 @@ pub struct TranslationRefusal {
     direction: TranslationDirection,
     category: RefusalCategory,
     detail: String,
+    /// The message PostgreSQL refuses the acting role with, where that is why
+    /// the translation is refused.
+    denial: Option<String>,
 }
 
 impl TranslationRefusal {
@@ -40,7 +43,7 @@ impl TranslationRefusal {
         category: RefusalCategory,
         detail: impl Into<String>,
     ) -> Self {
-        Self { direction, category, detail: detail.into() }
+        Self { direction, category, detail: detail.into(), denial: None }
     }
 
     /// Returns the refused translation direction.
@@ -577,6 +580,27 @@ impl Error {
             detail,
         )
         .into()
+    }
+
+    /// A refusal of what PostgreSQL denies the role reading it with
+    /// `message`.
+    pub(crate) fn forward_denial(detail: impl Into<String>, message: String) -> Self {
+        let mut refusal = TranslationRefusal::new(
+            TranslationDirection::PostgreSqlToSqlite,
+            RefusalCategory::UnrepresentableSemantics,
+            detail,
+        );
+        refusal.denial = Some(message);
+        refusal.into()
+    }
+
+    /// The message PostgreSQL denies the role with, for an
+    /// [`Error::forward_denial`].
+    pub(crate) fn denial(&self) -> Option<&str> {
+        match self {
+            Self::TranslationRefusal(refusal) => refusal.denial.as_deref(),
+            _ => None,
+        }
     }
 
     pub(crate) fn reverse_refusal(detail: impl Into<String>) -> Self {
