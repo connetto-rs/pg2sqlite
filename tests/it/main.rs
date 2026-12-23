@@ -10,6 +10,9 @@ mod helpers;
 mod sample_sql;
 
 mod support;
+
+#[path = "../../benches/catalog/mod.rs"]
+mod bench_catalog;
 mod test_advisory_xact_lock;
 mod test_aggregate_ordered_set;
 mod test_aggregate_under_condition;
@@ -26,6 +29,7 @@ mod test_ast_recursion;
 mod test_at_time_zone;
 mod test_attached_derived_overlay;
 mod test_attached_tables;
+mod test_bench_catalog;
 mod test_bind_once_operands;
 mod test_body_statement_keys;
 mod test_boolean_cast;
