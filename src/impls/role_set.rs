@@ -11,7 +11,7 @@ use crate::{
     impls::{
         function_helpers::{integer_literal, simple_function_expr, string_literal},
         query_builder::single_expr_query,
-        translator_impls::{expr::raised_error, query::limit_parts},
+        translator_impls::{expr::raised_error, plpgsql::may_raise, query::limit_parts},
     },
     options::Pg2SqliteOptions,
 };
@@ -190,6 +190,39 @@ fn both(test: Expr, condition: Expr) -> Expr {
     }
 }
 
+/// `condition` on a connection acting as a role of `roles`, `otherwise` on
+/// any other, where evaluating `condition` may fail. SQLite evaluates the
+/// operands of `AND` and `OR` in the order it finds cheaper, and a `CASE`
+/// evaluates the arm it takes alone.
+fn evaluated_for(test: Expr, condition: Expr, otherwise: bool) -> Expr {
+    Expr::Nested(Box::new(Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: vec![CaseWhen { condition: test, result: condition }],
+        else_result: Some(Box::new(Expr::Value(Value::Boolean(otherwise).into()))),
+    }))
+}
+
+/// `condition` for the roles in `roles`, and true for every other one.
+/// `condition` alone without a runtime role function.
+pub(crate) fn unless_roles(roles: &RoleSet, condition: Expr, options: &Pg2SqliteOptions) -> Expr {
+    let raises = may_raise(&condition, options);
+    let test =
+        if raises { role_test(roles, options) } else { role_test(&roles.complement(), options) };
+    match test {
+        Some(test) if raises => evaluated_for(test, condition, true),
+        Some(test) => {
+            Expr::Nested(Box::new(Expr::BinaryOp {
+                left: Box::new(test),
+                op: BinaryOperator::Or,
+                right: Box::new(condition),
+            }))
+        }
+        None => condition,
+    }
+}
+
 /// `condition` for the roles in `roles` alone, `None` where nothing narrows
 /// it. The caller leaves out what holds for no role.
 pub(crate) fn for_roles(
@@ -201,6 +234,9 @@ pub(crate) fn for_roles(
         return condition;
     }
     match (role_test(roles, options), condition) {
+        (Some(test), Some(condition)) if may_raise(&condition, options) => {
+            Some(evaluated_for(test, condition, false))
+        }
         (Some(test), Some(condition)) => Some(both(test, condition)),
         (test, condition) => test.or(condition),
     }

@@ -17,7 +17,7 @@ pub(crate) use scope::{TriggerFacts, expand_relation, fold, relations_read};
 mod translator;
 mod unresolved;
 pub use translator::PlPgSqlTranslator;
-pub(crate) use translator::written_relations;
+pub(crate) use translator::{may_raise, written_relations};
 pub(crate) use unresolved::{
     BodyReach, ReadBodies, body_reach, names_unresolved, raising_denied_calls, raising_unresolved,
     unresolved_aborts,
