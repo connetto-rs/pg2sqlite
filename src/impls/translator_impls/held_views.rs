@@ -557,6 +557,6 @@ fn belongs_to_view(statement: &Statement, view: &str) -> bool {
 }
 
 /// The name SQLite files `name` under.
-fn key(name: &ObjectName) -> String {
+pub(super) fn key(name: &ObjectName) -> String {
     last_ident_value_or_display(name).to_ascii_lowercase()
 }

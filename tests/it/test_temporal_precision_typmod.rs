@@ -217,26 +217,27 @@ fn unique_rejects_a_fraction_that_rounds_to_the_stored_second() {
 
 // ── comparisons beside a precision column ──────────────────────────────────
 
-/// The literal beside the column is rounded too, so the stored second and
-/// its unrounded spelling compare equal, as they do in PostgreSQL.
+/// PostgreSQL compares a literal unrounded, whatever the precision of the
+/// column beside it.
 #[test]
-fn the_literal_beside_a_precision_column_is_rounded() {
+fn the_literal_beside_a_precision_column_is_not_rounded() {
     const INSERT: &str =
         "INSERT INTO t VALUES ('2024-01-02 03:04:06', '03:04:05.13', '2024-01-02 03:04:05.124',
         '2024-01-02 03:04:06.000000+00:00', NULL, '03:04:05.13+02:00', NULL, NULL, NULL, NULL, DEFAULT);";
-    for probe in [
-        "SELECT ts0 = '2024-01-02 03:04:05.5' FROM t;",
-        "SELECT t2 = '03:04:05.125' FROM t;",
-        "SELECT ts3 = '2024-01-02 03:04:05.1235' FROM t;",
-        "SELECT tstz0 = '2024-01-02 03:04:05.5' FROM t;",
-        "SELECT tt2 = '03:04:05.125+02:00' FROM t;",
+    for (probe, expected) in [
+        ("SELECT ts0 = '2024-01-02 03:04:05.5' FROM t;", "0"),
+        ("SELECT t2 = '03:04:05.125' FROM t;", "0"),
+        ("SELECT ts3 = '2024-01-02 03:04:05.1235' FROM t;", "0"),
+        ("SELECT tstz0 = '2024-01-02 03:04:05.5' FROM t;", "0"),
+        ("SELECT tt2 = '03:04:05.125+02:00' FROM t;", "0"),
+        ("SELECT ts0 IN ('2024-01-02 03:04:05.5') FROM t;", "0"),
+        ("SELECT t2 IN ('03:04:05.125', '03:04:05.126') FROM t;", "0"),
+        ("SELECT ts0 BETWEEN '2024-01-02 03:04:05.5' AND '2024-01-02 03:04:05.6' FROM t;", "0"),
+        ("SELECT tstz0 IS DISTINCT FROM '2024-01-02 03:04:05.5' FROM t;", "1"),
+        ("SELECT ts0 = '2024-01-02 03:04:06' FROM t;", "1"),
+        ("SELECT t2 IN ('03:04:05.13') FROM t;", "1"),
     ] {
-        let rows = run(&format!("{DDL}\n{INSERT}\n{probe}"));
-        assert_eq!(
-            rows,
-            vec!["1"],
-            "every comparison PostgreSQL answers true must hold the rounded text"
-        );
+        assert_eq!(run(&format!("{DDL}\n{INSERT}\n{probe}")), [expected], "{probe}");
     }
 }
 
