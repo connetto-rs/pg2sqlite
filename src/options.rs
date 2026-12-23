@@ -2057,9 +2057,8 @@ impl Pg2SqliteOptions {
     ///
     /// The translation is refused where the acting roles need different SQL,
     /// as when a view reads with its owner's rights a table only some of them
-    /// may read, where a unique key judges what only some of them may
-    /// read, where a role reads a generated column without the
-    /// columns it is computed from, and with
+    /// may read, where a role reads a generated column without the columns it
+    /// is computed from, and with
     /// [`with_acting_role`](Self::with_acting_role), which names one role. A
     /// query or a write translated on its own through
     /// [`Translator`](crate::traits::Translator) is refused, since what it

@@ -105,6 +105,14 @@ pub struct TableManifestEntry {
     /// How each column is physically represented, one entry per column in
     /// declaration order.
     pub columns: Vec<ColumnManifestEntry>,
+    /// The columns of [`physical`](Self::physical) the source does not
+    /// declare, empty unless a
+    /// [runtime role
+    /// function](crate::options::Pg2SqliteOptions::with_runtime_role_function)
+    /// serves roles a unique key of the table does not bind alike. SQLite
+    /// fills them, so an embedder writes none of them and leaves them out of
+    /// what it compares or uploads.
+    pub markers: Vec<String>,
     /// What each acting role the translation serves holds on the table, empty
     /// when it names none.
     pub permissions: Vec<RolePermissions>,

@@ -594,10 +594,16 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
         emit,
     )?;
     let translated_table = checked_table.translate_with_warnings(schema, options, emit)?;
-    let emitted_table = match rls_statements {
+    let mut emitted_table = match rls_statements {
         Some(_) => rename_table_for_rls(&translated_table, options, schema),
         None => translated_table,
     };
+    if options.withheld().is_some()
+        && let Some(table) = resolve_declared_table_in(schema, options, create_table)?
+    {
+        let markers = super::unbound_rows::markers(table, schema, options)?;
+        emitted_table.columns.extend(markers.iter().map(|marker| marker.column(options)));
+    }
     let companions = table_companions(create_table, &emitted_table.name, schema, options, emit)?;
     let interval_companions = crate::impls::interval::ddl::companion_statements(
         &interval_companions,

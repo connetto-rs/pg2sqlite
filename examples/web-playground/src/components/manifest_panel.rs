@@ -79,6 +79,12 @@ fn manifest_table(entry: &TableManifestEntry) -> Element {
                             td { "{storage_label(column.storage)}" }
                         }
                     }
+                    for marker in entry.markers.iter() {
+                        tr { key: "{marker}",
+                            td { code { "{marker}" } }
+                            td { "marks the rows a unique key leaves unbound" }
+                        }
+                    }
                 }
             }
             {role_permissions(&entry.permissions)}

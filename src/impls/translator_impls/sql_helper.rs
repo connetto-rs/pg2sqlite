@@ -2170,6 +2170,7 @@ fn read_backing_tables<DB: sql_traits::traits::DatabaseLike>(
             ));
         }
     }
+    super::unbound_rows::name_declared_columns(translated, schema, options)?;
     let flow = walk_relations_mut(translated, |relation| {
         let backing = match helper.security_mode() {
             FunctionSecurity::Definer => backing_name(helper, owner, relation, schema, options),

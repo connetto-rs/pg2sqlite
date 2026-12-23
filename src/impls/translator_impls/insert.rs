@@ -25,7 +25,11 @@ use crate::impls::{
         reject_generated_key_assignment, substituted_assignment_default,
         translate_conflict_predicate, translate_on_conflict_do_update, without_generated_defaults,
     },
-    translator_impls::rls,
+    translator_impls::{
+        rls,
+        unbound_rows::{Marker, markers},
+        withheld::Withheld,
+    },
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -249,7 +253,8 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
 }
 
 /// Lists the columns an `INSERT` without a column list fills when its rows
-/// hold fewer values than the table has columns. PostgreSQL fills the first
+/// hold fewer values than the table has columns, on the server or with the
+/// markers ([`markers`]) of its backing table. PostgreSQL fills the first
 /// ones in declared order and gives the rest their defaults, where SQLite
 /// refuses the statement. Both widths are read in the schema the statement was
 /// written against. A source whose width rests on a wildcard over a relation
@@ -281,7 +286,11 @@ fn name_implied_columns<DB: sql_traits::traits::DatabaseLike>(
             }
         }
     };
-    if width < table.columns(written)?.count() {
+    let marked = match ResolvedInsertTarget::new(&insert.table, schema).optional() {
+        Some(table) => !markers(table, schema, options)?.is_empty(),
+        None => false,
+    };
+    if marked || width < table.columns(written)?.count() {
         insert.columns = table
             .columns(written)?
             .take(width)
@@ -641,7 +650,8 @@ fn rewrite_conflict_interval_columns<DB: sql_traits::traits::DatabaseLike>(
 /// PostgreSQL picks every unique index on the columns whose predicate the
 /// target predicate implies, while SQLite compares the two expressions
 /// structurally. Implication is read as conjunct containment, so the emitted
-/// predicate is the index's own and SQLite picks the same index.
+/// predicate is the index's own and SQLite picks the same index. The target
+/// ends in the index's [`Marker`] when it has one.
 fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
     columns: &[sqlparser::ast::Ident],
     predicate: &sqlparser::ast::Expr,
@@ -692,8 +702,18 @@ fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
     }
     match arbiter {
         Some(index_predicate) => {
+            let withheld = Withheld::of_table(resolved_table, schema, options)?;
+            let marker = Marker::of_key(
+                core::iter::empty(),
+                Some(&index_predicate),
+                false,
+                &withheld,
+                options,
+            );
+            let columns =
+                columns.iter().cloned().chain(marker.map(|marker| marker.ident())).collect();
             Ok(Some(sqlparser::ast::ConflictTarget::Columns {
-                columns: columns.to_vec(),
+                columns,
                 predicate: Some(index_predicate),
             }))
         }
@@ -1362,7 +1382,8 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
         return Err(denied());
     }
     let shown: Vec<String> = grants.shown().map(str::to_owned).collect();
-    let narrowed = shown.len() < table.columns(schema)?.count();
+    let narrowed = shown.len() < table.columns(schema)?.count()
+        || !markers(table, schema, options)?.is_empty();
     let items_of = |names: &[String]| -> Vec<SelectItem> {
         names
             .iter()

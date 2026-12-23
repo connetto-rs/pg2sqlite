@@ -3,9 +3,9 @@
 //! A server holding to PostgreSQL's privileges sends a reader of part of a
 //! table only the columns it may read, so the replica holds every other
 //! column as NULL. The backing table therefore declares no `NOT NULL` on such
-//! a column, no `CHECK` reading one and no `NULLS NOT DISTINCT` key over one.
-//! Under a runtime role function the check stays and binds the roles reading
-//! the column.
+//! a column, no `CHECK` reading one and no `NULLS NOT DISTINCT` key over one,
+//! which under a runtime role function binds the roles reading the column as
+//! [`unbound_rows`](super::unbound_rows) describes.
 //! The `BEFORE INSERT` trigger this module builds holds the rows the replica
 //! writes itself to what the backing table no longer declares, judging the
 //! default a withheld column takes. A `BEFORE UPDATE` trigger judges an
@@ -129,65 +129,6 @@ pub(crate) fn check_generated_columns<DB: sql_traits::traits::DatabaseLike>(
                          translate_with_manifest_as(...)."
                     )));
                 }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Refuses a unique key encoding its `NULL`s, over an expression or with a
-/// predicate, which judges a column some acting roles alone may read, for a
-/// translation serving every one of them. The rows delivered to the others hold
-/// `NULL` there and collide.
-///
-/// # Errors
-///
-/// Names the table holding the key, and propagates a lookup failure.
-pub(crate) fn check_keys<DB: sql_traits::traits::DatabaseLike>(
-    schema: &DB,
-    options: &TranslationContext<'_, DB>,
-) -> Result<(), Error> {
-    if options.get_runtime_role_function().is_none() {
-        return Ok(());
-    }
-    let refuse = |key: &str, table: &DB::Table| {
-        Err(Error::forward_refusal(format!(
-            "A {key} of {} judges columns that some acting roles may read and others may not, and \
-             one translation serving every acting role holds one key for them all. Grant them the \
-             same SELECT, or translate for each role with translate_with_manifest_as(...).",
-            table.table_name()
-        )))
-    };
-    let roles = session_variable::served_roles(schema, options)?;
-    let held_on = |table: &DB::Table| RoleTable::of_roles(table, roles.clone(), schema, options);
-    let splits = |refused: &RoleSet| !refused.is_none() && !refused.is_every();
-    for table in schema.tables() {
-        let grants = held_on(table)?;
-        if !grants.reads_any() {
-            continue;
-        }
-        let withheld = Withheld::of(table, schema, &grants)?;
-        let judges = |key: &DB::Index, nulls_collide: bool| -> Result<bool, Error> {
-            let columns: Vec<_> = key.keys(schema)?.collect();
-            Ok(columns
-                .iter()
-                .map(|column| column.expression())
-                .filter(|key| nulls_collide || !matches!(key, Expr::Identifier(_)))
-                .chain(key.predicate())
-                .filter_map(|judged| withheld.refused_reading(judged))
-                .any(|refused| splits(&refused)))
-        };
-        for index in table.indices(schema)?.filter(|index| index.is_unique()) {
-            if judges(index, !index.nulls_distinct())? {
-                return refuse("unique index", table);
-            }
-        }
-        for key in table.unique_indices(schema)?.filter(|key| !key.nulls_distinct()) {
-            let columns: Vec<_> = key.keys(schema)?.collect();
-            let mut refused =
-                columns.iter().filter_map(|column| withheld.refused_reading(column.expression()));
-            if refused.any(|refused| splits(&refused)) {
-                return refuse("unique key", table);
             }
         }
     }
@@ -368,14 +309,16 @@ impl Withheld {
 
     /// `create_table` without the `NOT NULL`s of the withheld columns, the
     /// checks reading one and the `NULLS NOT DISTINCT` of a key over one,
-    /// which stays a plain key. Under a runtime role function the checks stay,
-    /// [`binding_readers`] narrowing them to the roles they bind.
+    /// which stays a plain key. Under a runtime role function the checks and
+    /// the key stay, [`binding_readers`] and
+    /// [`unbound_rows`](super::unbound_rows) narrowing them to the roles they
+    /// bind.
     pub(crate) fn release<'t>(
         &self,
         create_table: &'t CreateTable,
         options: &Pg2SqliteOptions,
     ) -> Cow<'t, CreateTable> {
-        let keeps_checks = options.get_runtime_role_function().is_some();
+        let keeps_constraints = options.get_runtime_role_function().is_some();
         let columns: Vec<Cow<'_, ColumnDef>> = create_table
             .columns
             .iter()
@@ -385,13 +328,14 @@ impl Withheld {
             match constraint {
                 TableConstraint::NotNull(not_null) => self.holds(&not_null.column),
                 TableConstraint::Check(check) => {
-                    !keeps_checks && check.enforced != Some(false) && self.read_by(&check.expr)
+                    !keeps_constraints && check.enforced != Some(false) && self.read_by(&check.expr)
                 }
                 _ => false,
             }
         };
         let relaxes = |unique: &UniqueConstraint| {
-            unique.nulls_distinct == NullsDistinctOption::NotDistinct
+            !keeps_constraints
+                && unique.nulls_distinct == NullsDistinctOption::NotDistinct
                 && unique.columns.iter().any(|key| self.read_by(&key.column.expr))
         };
         if columns.iter().all(|column| matches!(column, Cow::Borrowed(_)))
