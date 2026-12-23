@@ -132,7 +132,7 @@ jobs:
           mkdir -p target/llvm-cov-target
           cargo llvm-cov nextest --no-report --archive-file tests.tar.zst --workspace-remap . \
             --partition "slice:${SHARD}/4" --no-fail-fast
-          cargo llvm-cov report --nextest-archive-file tests.tar.zst --lcov --output-path lcov.info
+          cargo llvm-cov report --workspace --nextest-archive-file tests.tar.zst --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
