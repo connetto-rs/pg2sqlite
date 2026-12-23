@@ -4,7 +4,15 @@
 
 use std::io::Read as _;
 
-use pg_diesel::{PgDieselDatabase, database::PgCatalogRows};
+use pg_diesel::{
+    PgDieselDatabase,
+    database::{CATALOG_ROWS_FORMAT_VERSION, PgCatalogRows},
+};
+
+const _: () = assert!(
+    CATALOG_ROWS_FORMAT_VERSION == 8,
+    "write tables.postcard.lz4 again as tests/it/test_bench_catalog.rs says, then set its format here"
+);
 
 /// The committed catalog, assembled with no server.
 ///
