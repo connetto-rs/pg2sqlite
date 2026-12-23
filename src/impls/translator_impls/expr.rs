@@ -49,9 +49,9 @@ use crate::{
             declared_in_scope, declared_numeric_precision, declared_type_matches,
             extract_column_references_from_function, function_argument_exprs,
             inspect_declared_in_scope, is_bound_parameter, is_integral_expression,
-            is_scale_preserving_call, numeric_scale, query_output_find, referenced_column_name,
-            rescale_minor_units, scale_decimal_literal, scale_of, scale_parameter,
-            translate_expr_recursive,
+            is_scale_preserving_call, numeric_literal_value, numeric_scale, query_output_find,
+            referenced_column_name, rescale_minor_units, scale_decimal_literal, scale_of,
+            scale_parameter, translate_expr_recursive,
         },
         temporal_arithmetic::{
             TemporalKind, epoch_of_temporal_difference, from_year_one, temporal_kind_of,
@@ -1540,17 +1540,26 @@ fn translate_numeric_cast<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
+    if let Some(scaled) = scale_decimal_literal(expr, target_scale)? {
+        return Ok(scaled);
+    }
     let translated = expr.translate_with_warnings(schema, options, emit)?;
+    if is_bound_parameter(unnest(expr)) {
+        return Ok(scale_parameter(translated, target_scale));
+    }
 
     if let Some(source_scale) = scale_of(expr, schema, options) {
         return Ok(rescale_minor_units(translated, source_scale, target_scale));
     }
 
-    // An operand that is not already minor units, an integer column or a
-    // literal, is at scale 0 by definition, so it only needs multiplying up.
+    // An integer operand is at scale 0 by definition, so it only needs
+    // multiplying up, and a decimal of known places is a plain number.
     // Anything whose scale cannot be resolved would be shifted by a guess.
     if is_integral_expression(expr, schema, options)? {
         return Ok(rescale_minor_units(translated, 0, target_scale));
+    }
+    if numeric_scale(expr, schema, options)?.is_some() {
+        return Ok(scale_parameter(translated, target_scale));
     }
     Err(crate::errors::Error::forward_refusal(format!(
         "CAST({expr} AS NUMERIC) needs the operand's scale, since a NUMERIC column is emitted as \
@@ -2137,10 +2146,11 @@ fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
     {
         return Ok(membership);
     }
-    if let Some(membership) = membership_subquery(right, schema, options, emit)? {
-        let typed = collected.and_then(|query| {
-            crate::impls::scope_context::typed_beside_rows(left, query, schema, options)
-        });
+    if let Some(collected) = collected
+        && let Some(membership) = membership_subquery(right, schema, options, emit)?
+    {
+        let typed =
+            crate::impls::scope_context::typed_beside_rows(left, collected, schema, options);
         let translated_left =
             typed.as_ref().unwrap_or(left).translate_with_warnings(schema, options, emit)?;
         let query = match membership {
@@ -2149,10 +2159,7 @@ fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
                 Box::new(query.translate_with_warnings(schema, options, emit)?)
             }
         };
-        let query = match collected {
-            Some(collected) => widened_rows(left, collected, query, schema, options)?,
-            None => query,
-        };
+        let query = widened_rows(left, collected, query, schema, options)?;
         return Ok(Expr::In {
             expr: Box::new(translated_left),
             target: InTarget::Subquery(query),
@@ -2215,12 +2222,13 @@ fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
-/// `rows`, the translation of `query`, with each date and timestamp it answers
-/// brought to the wider type of the field of `subject` it is compared with.
+/// `rows`, the translation of `query`, with each date, timestamp and number it
+/// answers brought to the type of the field of `subject` it is compared with.
 ///
 /// # Errors
 ///
-/// As [`translate_temporal_kind_cast`](crate::impls::temporal_casts::translate_temporal_kind_cast).
+/// As [`converted_rows`](crate::impls::scope_context::converted_rows) and
+/// [`translate_temporal_kind_cast`](crate::impls::temporal_casts::translate_temporal_kind_cast).
 fn widened_rows<DB: sql_traits::traits::DatabaseLike>(
     subject: &Expr,
     query: &Query,
@@ -2228,27 +2236,37 @@ fn widened_rows<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Box<Query>, crate::errors::Error> {
-    let Some(kinds) = crate::impls::scope_context::narrower_rows(subject, query, schema, options)
+    use crate::impls::scope_context::RowConversion;
+
+    let Some(conversions) =
+        crate::impls::scope_context::converted_rows(subject, query, schema, options)?
     else {
         return Ok(rows);
     };
     let operation = format!("{subject} compared with ({query})");
-    let columns: Vec<Ident> =
-        (0..kinds.len()).map(|index| Ident::new(format!("__pg2sqlite_item_{index}"))).collect();
+    let columns: Vec<Ident> = (0..conversions.len())
+        .map(|index| Ident::new(format!("__pg2sqlite_item_{index}")))
+        .collect();
     let projection = columns
         .iter()
-        .zip(kinds)
-        .map(|(column, kinds)| {
+        .zip(conversions)
+        .map(|(column, conversion)| {
             let column = Expr::Identifier(column.clone());
-            let widened = match kinds {
-                Some((source, target)) => {
+            Ok(SelectItem::UnnamedExpr(match conversion {
+                Some(RowConversion::Temporal { held, wider }) => {
                     crate::impls::temporal_casts::translate_temporal_kind_cast(
-                        target, source, &column, &column, &operation, schema, options,
+                        wider, held, &column, &column, &operation, schema, options,
                     )?
+                    .unwrap_or(column)
                 }
-                None => None,
-            };
-            Ok(SelectItem::UnnamedExpr(widened.unwrap_or(column)))
+                Some(RowConversion::MinorUnits { held: Some(held), scale }) => {
+                    rescale_minor_units(column, held, scale)
+                }
+                Some(RowConversion::MinorUnits { held: None, scale }) => {
+                    scale_parameter(column, scale)
+                }
+                None => column,
+            }))
         })
         .collect::<Result<Vec<_>, crate::errors::Error>>()?;
     let name = Ident::new("__pg2sqlite_rows");
@@ -2509,21 +2527,20 @@ fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
-    let translated_left = left.translate_with_warnings(schema, options, emit)?;
     let (fold_op, empty_value, negate) = match quantifier {
         Quantifier::Any => (BinaryOperator::Or, false, false),
         Quantifier::All => (BinaryOperator::And, true, true),
     };
 
     if let Expr::Subquery(q) = right {
-        return build_exists_over_subquery(
-            &translated_left,
-            compare_op,
-            q.translate_with_warnings(schema, options, emit)?,
-            negate,
-            negate,
-        );
+        let rows = Box::new(q.translate_with_warnings(schema, options, emit)?);
+        let rows = widened_rows(left, q, rows, schema, options)?;
+        let typed = crate::impls::scope_context::typed_beside_rows(left, q, schema, options);
+        let translated_left =
+            typed.as_ref().unwrap_or(left).translate_with_warnings(schema, options, emit)?;
+        return build_exists_over_subquery(&translated_left, compare_op, *rows, negate, negate);
     }
+    let translated_left = left.translate_with_warnings(schema, options, emit)?;
     if let Some(elements) = quantifier_elements(right) {
         let predicates = elements
             .iter()
@@ -3649,6 +3666,34 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                 right: Box::new(right.translate_with_warnings(schema, options, emit)?),
             });
         }
+        if is_comparison(op)
+            && let (Some(held), None) | (None, Some(held)) = scales
+            && held > 0
+            && let Some(places) =
+                numeric_scale(if scales.0.is_none() { left } else { right }, schema, options)
+                    .ok()
+                    .flatten()
+        {
+            let scale = held.max(places);
+            if u64::from(scale) > MAX_NUMERIC_PRECISION {
+                return Err(crate::errors::Error::forward_refusal(format!(
+                    "`{left} {op} {right}` compares numbers at scale {scale}, and a SQLite INTEGER \
+                     holds at most {MAX_NUMERIC_PRECISION} digits. Round the finer side."
+                )));
+            }
+            let mut at_scale = |side: &Expr, held: Option<u32>| {
+                let translated = side.translate_with_warnings(schema, options, emit)?;
+                Ok::<_, crate::errors::Error>(Box::new(match held {
+                    Some(held) => rescale_minor_units(translated, held, scale),
+                    None => scale_parameter(translated, scale),
+                }))
+            };
+            return Ok(Expr::BinaryOp {
+                left: at_scale(left, scales.0)?,
+                op: op.clone(),
+                right: at_scale(right, scales.1)?,
+            });
+        }
         if let (Some(left_scale), Some(right_scale)) = scales
             && (left_scale > 0 || right_scale > 0)
             && let Some(combined) = translate_numeric_arithmetic(
@@ -4434,12 +4479,8 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         && let Expr::Subquery(query) = unnest(right)
     {
         let translated_left = left.translate_with_warnings(schema, options, emit)?;
-        let translated_right = match unnest(right).translate_with_warnings(schema, options, emit)? {
-            Expr::Subquery(rows) => {
-                Expr::Subquery(widened_rows(left, query, rows, schema, options)?)
-            }
-            value => value,
-        };
+        let rows = Box::new(query.translate_with_warnings(schema, options, emit)?);
+        let translated_right = Expr::Subquery(widened_rows(left, query, rows, schema, options)?);
         return Ok(Expr::BinaryOp {
             left: Box::new(translated_left),
             op: op.clone(),
@@ -5012,6 +5053,16 @@ impl TranslateUnfinished for Expr {
                     }
                     if type_kind == TypeKind::Boolean {
                         return translate_boolean_cast(expr, schema, options, emit);
+                    }
+                    // PostgreSQL's catalog writes a null and a quoted number
+                    // this way.
+                    if crate::impls::scope_context::is_null_literal(self) {
+                        return Ok(Expr::Value(Value::Null.with_empty_span()));
+                    }
+                    if numeric_literal_value(self)
+                        .is_some_and(|number| !number.is_nan() && !number.is_infinite())
+                    {
+                        return Ok(crate::impls::scope_context::typed_operand(expr, data_type));
                     }
                     if let Some(scaled) = scaled_numeric(
                         crate::impls::type_kind::written_type(data_type, schema).as_ref(),
