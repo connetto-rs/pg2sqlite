@@ -62,6 +62,7 @@ use crate::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         replay::{is_replayable, reject_duplicated_operand},
+        role_arms::{self, Arm, Arms},
         role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test, unless_roles},
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
         session_variable,
@@ -510,11 +511,35 @@ enum PolicyPredicate {
     Expr(Box<Expr>),
 }
 
+/// What `answer` gives each role `term` binds, asked under options settling
+/// for the role. A term reading nothing of the role is asked once, for the
+/// role in force where the policy binds it and a role it binds otherwise.
+///
+/// # Errors
+///
+/// Fails as [`per_role`](role_arms::per_role) does.
+fn term_arms<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+    mut answer: impl FnMut(
+        &crate::options::TranslationContext<'_, DB>,
+        crate::warnings::WarningSink<'_>,
+    ) -> Result<T, Error>,
+) -> Result<Arms<T>, Error> {
+    if options.get_runtime_role_function().is_none()
+        || !super::sql_helper::reads_the_role(term.expression(), schema)
+    {
+        let answer = answer(&options.settled_for(term.reader()), emit)?;
+        return Ok(vec![(term.bound().clone(), Arm::Answer(answer))]);
+    }
+    role_arms::per_role(Some(term.bound()), options, emit, answer)
+}
+
 /// The condition `term` holds a row of `table` to, with each condition in it
-/// the acting role decides written as its value, as
-/// [`decided_condition`](super::sql_helper::decided_condition) reads it. The
-/// role is the one in force where the policy binds it, and a role the policy
-/// binds otherwise.
+/// the role `options` settle for decides written as its value, as
+/// [`decided_condition`](super::sql_helper::decided_condition) reads it.
 ///
 /// # Errors
 ///
@@ -527,8 +552,7 @@ fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Cow<'db, Expr>, Error> {
     let scope =
         sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
-    let settled = options.settled_for(term.reader());
-    let declared = settled.with_declaration(crate::options::Declaration::Policy(term.policy()));
+    let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
     let scoped = declared.with_pseudo_row_scope(&scope);
     let expression = crate::impls::scope_context::bare_literals(
         term.expression().clone(),
@@ -587,15 +611,24 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         .map(|term| (false, term))
         .chain(gate.restrictive().iter().map(|term| (true, term)));
     for (is_restrictive, term) in terms {
-        let transformed = translated_term(term, bindings, options, table, schema, emit)?;
-        // A constant condition would leave the exemption beside it redundant.
-        match constant_truth(&transformed) {
-            Some(true) if !is_restrictive => open = open.union(term.bound()),
-            Some(false) if is_restrictive => closed = closed.union(term.bound()),
-            Some(_) => {}
-            None => {
-                let terms = if is_restrictive { &mut restrictive } else { &mut permissive };
-                terms.push((term.bound().clone(), Expr::Nested(Box::new(transformed))));
+        let arms = term_arms(term, schema, options, emit, |options, emit| {
+            translated_term(term, bindings, options, table, schema, emit)
+        })?;
+        for (bound, arm) in arms {
+            let transformed = match arm {
+                Arm::Answer(transformed) => transformed,
+                Arm::Denied(message) => super::expr::raised_error(&message),
+            };
+            // A constant condition would leave the exemption beside it
+            // redundant.
+            match constant_truth(&transformed) {
+                Some(true) if !is_restrictive => open = open.union(&bound),
+                Some(false) if is_restrictive => closed = closed.union(&bound),
+                Some(_) => {}
+                None => {
+                    let terms = if is_restrictive { &mut restrictive } else { &mut permissive };
+                    terms.push((bound, Expr::Nested(Box::new(transformed))));
+                }
             }
         }
     }
@@ -668,7 +701,8 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
     Ok((predicate, (!denied.is_none()).then_some(denied)))
 }
 
-/// `term` as SQLite reads it, over the values `bindings` names.
+/// `term` as SQLite reads it for the role `options` settle for, over the
+/// values `bindings` names.
 fn translated_term<DB: sql_traits::traits::DatabaseLike>(
     term: &GateTerm<'_, DB>,
     bindings: PolicyBindings<'_>,
@@ -712,8 +746,7 @@ fn translated_term<DB: sql_traits::traits::DatabaseLike>(
         schema,
         IdentifierCase::AsWritten,
     )?;
-    let settled = options.settled_for(term.reader());
-    let declared = settled.with_declaration(crate::options::Declaration::Policy(term.policy()));
+    let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
     let scoped = declared.with_pseudo_row_scope(&policy_scope);
     let mut transformed = transformed.translate_with_warnings(schema, &scoped, emit)?;
     if let Some(prefix) = prefix {
@@ -911,10 +944,15 @@ fn refuse_volatile_checked_defaults<DB: sql_traits::traits::DatabaseLike>(
         return Ok(());
     }
     for term in gate.permissive().iter().chain(gate.restrictive()) {
-        let guard = row_term(term, Some("NEW"), options, table, schema)?;
-        if let Some((column, default)) =
-            volatile.iter().find(|(column, _)| reads_prefixed_column(&guard, "NEW", &column.name))
-        {
+        let guards = term_arms(term, schema, options, &mut |_| {}, |options, _| {
+            row_term(term, Some("NEW"), options, table, schema)
+        })?;
+        let reads = |name: &str| {
+            guards.iter().any(|(_, arm)| {
+                matches!(arm, Arm::Answer(guard) if reads_prefixed_column(guard, "NEW", name))
+            })
+        };
+        if let Some((column, default)) = volatile.iter().find(|(column, _)| reads(&column.name)) {
             return Err(reject_duplicated_operand(
                 &format!(
                     "column \"{}\" DEFAULT in the RLS insert path of table \"{}\"",
@@ -922,6 +960,65 @@ fn refuse_volatile_checked_defaults<DB: sql_traits::traits::DatabaseLike>(
                     table.table_name()
                 ),
                 default,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a policy of `gates` whose predicate draws a value anew for a role
+/// it binds, since it reaches both the trigger guard and the forwarding
+/// `WHERE` or backing check, two independent draws.
+///
+/// # Errors
+///
+/// Refuses the first such policy, naming it, and propagates a failure to
+/// translate a policy.
+fn refuse_redrawn_policies<'g, 'db: 'g, DB: sql_traits::traits::DatabaseLike>(
+    gates: impl Iterator<Item = &'g PolicyGate<'db, DB>>,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+) -> Result<(), Error> {
+    let scope =
+        sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
+    for gate in gates {
+        for term in gate.permissive().iter().chain(gate.restrictive()) {
+            // The condition the role reads where it draws a value anew.
+            let arms = term_arms(term, schema, options, &mut |_| {}, |options, _| {
+                let expr = decided_term(term, table, schema, options)?;
+                let declared =
+                    options.with_declaration(crate::options::Declaration::Policy(term.policy()));
+                let inlined = super::sql_helper::inlined_calls(
+                    &expr,
+                    schema,
+                    &declared.with_pseudo_row_scope(&scope),
+                )?;
+                let replayable =
+                    is_replayable(&scrub_policy_stable_exprs(&inlined, options), options);
+                Ok((!replayable).then(|| expr.into_owned()))
+            })?;
+            let Some(expr) = arms.into_iter().find_map(|(_, arm)| {
+                match arm {
+                    Arm::Answer(expr) => expr,
+                    Arm::Denied(_) => None,
+                }
+            }) else {
+                continue;
+            };
+            let clause = match (term.clause(), gate.row()) {
+                (sql_traits::structs::PolicyClause::WithCheck, _) => "WITH CHECK",
+                (_, RowVersion::Existing) => "USING",
+                (_, _) if gate.command() == GatedCommand::Select => "USING (on the new row)",
+                (_, _) => "USING (as WITH CHECK)",
+            };
+            return Err(reject_duplicated_operand(
+                &format!(
+                    "policy \"{}\" {clause} predicate on table \"{}\"",
+                    term.policy().name(),
+                    table.table_name()
+                ),
+                &expr,
             ));
         }
     }
@@ -946,7 +1043,6 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
         GuardKind::Update => stored_substitutions(&columns, table, schema, options)?,
         GuardKind::Insert => Vec::new(),
     };
-    let table_name = table.table_name();
     let (using_gate, check_gate, read_back_gate) = match kind {
         GuardKind::Insert => {
             (
@@ -973,37 +1069,8 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
     if kind == GuardKind::Insert {
         refuse_volatile_checked_defaults(&columns, check_gate, options, table, schema)?;
     }
-    // A volatile policy predicate reaches both the trigger guard and the
-    // forwarding WHERE or backing check, two independent draws.
-    let scope =
-        sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
-    for gate in [using_gate, visible_gate, check_gate, read_back_gate].into_iter().flatten() {
-        for term in gate.permissive().iter().chain(gate.restrictive()) {
-            let expr = decided_term(term, table, schema, options)?;
-            let inlined = super::sql_helper::inlined_calls(
-                &expr,
-                schema,
-                &options.settled_for(term.reader()).with_pseudo_row_scope(&scope),
-            )?;
-            if is_replayable(&scrub_policy_stable_exprs(&inlined, options), options) {
-                continue;
-            }
-            let clause = match (term.clause(), gate.row()) {
-                (sql_traits::structs::PolicyClause::WithCheck, _) => "WITH CHECK",
-                (_, RowVersion::Existing) => "USING",
-                (_, _) if gate.command() == GatedCommand::Select => "USING (on the new row)",
-                (_, _) => "USING (as WITH CHECK)",
-            };
-            return Err(reject_duplicated_operand(
-                &format!(
-                    "policy \"{}\" {clause} predicate on table \"{}\"",
-                    term.policy().name(),
-                    table_name
-                ),
-                &expr,
-            ));
-        }
-    }
+    let gates = [using_gate, visible_gate, check_gate, read_back_gate];
+    refuse_redrawn_policies(gates.into_iter().flatten(), options, table, schema)?;
     let event = match kind {
         GuardKind::Insert => TriggerEvent::Insert,
         GuardKind::Update => TriggerEvent::Update(Vec::new()),
@@ -2213,23 +2280,27 @@ pub(crate) fn roles_missing_rows<DB: sql_traits::traits::DatabaseLike>(
     let Some(gate) = rows.gate(GatedCommand::Select, RowVersion::Existing) else {
         return Ok(None);
     };
-    let passes_every_row = |term: &GateTerm<'_, DB>| {
+    // The roles `term` binds, by whether it passes them every row.
+    let passing = |term: &GateTerm<'_, DB>| {
         let bindings =
             PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None };
-        translated_term(term, bindings, options, table, schema, &mut |_| {})
-            .map(|condition| constant_truth(&condition) == Some(true))
+        term_arms(term, schema, options, &mut |_| {}, |options, emit| {
+            translated_term(term, bindings, options, table, schema, emit)
+                .map(|condition| constant_truth(&condition) == Some(true))
+        })
+        .map(|arms| {
+            arms.into_iter()
+                .filter(|(_, arm)| matches!(arm, Arm::Answer(true)))
+                .fold(term.bound().none_of(), |passing, (roles, _)| passing.union(&roles))
+        })
     };
     let mut admitted = gate.held().complement();
     for term in gate.permissive() {
-        if passes_every_row(term)? {
-            admitted = admitted.union(term.bound());
-        }
+        admitted = admitted.union(&passing(term)?);
     }
     let mut missing = admitted.complement();
     for term in gate.restrictive() {
-        if !passes_every_row(term)? {
-            missing = missing.union(term.bound());
-        }
+        missing = missing.union(&term.bound().without(&passing(term)?));
     }
     Ok((!missing.is_none()).then_some(missing))
 }
@@ -2246,8 +2317,8 @@ pub(crate) struct EnforcedClause<'s> {
     pub(crate) stored: bool,
 }
 
-/// Each clause of a policy the replica enforces on `table` for the acting
-/// role, once.
+/// Each clause of a policy the replica enforces on `table` for a role it
+/// serves, once for the roles deciding its conditions alike.
 ///
 /// # Errors
 ///
@@ -2277,8 +2348,17 @@ pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
                 let clause = (policy, term.expression(), stored);
                 if !seen.contains(&clause) {
                     seen.push(clause);
-                    let condition = decided_term(term, table, schema, options)?;
-                    clauses.push(EnforcedClause { policy, condition, stored });
+                    let arms = term_arms(term, schema, options, &mut |_| {}, |options, _| {
+                        decided_term(term, table, schema, options)
+                    })?;
+                    clauses.extend(arms.into_iter().filter_map(|(_, arm)| {
+                        match arm {
+                            Arm::Answer(condition) => {
+                                Some(EnforcedClause { policy, condition, stored })
+                            }
+                            Arm::Denied(_) => None,
+                        }
+                    }));
                 }
             }
         }

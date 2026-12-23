@@ -61,12 +61,13 @@ use crate::{
             aliased_table_factor, from_relation, make_query, make_simple_select,
             plain_table_factor, single_expr_query, table_function_factor,
         },
-        session_variable,
+        role_arms, session_variable,
         shared_helpers::leaf_factors,
         translator_impls::{
+            definer::ActionOwner,
             expr::raised_error,
             helper_answers::CONDITIONS,
-            sql_helper::{self, declared_helper, hidden_read, inlined_rows},
+            sql_helper::{self, Lookup, declared_helper, hidden_read, inlined_rows},
         },
     },
     options::{InlinedBody, TranslationContext},
@@ -97,7 +98,10 @@ pub(crate) fn helper_membership<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Option<Query>, Error> {
     let Some((call, helper)) = set_call(subquery, schema, options)? else { return Ok(None) };
     let arguments = call_arguments(call, helper, &call_search_path(schema, options)?, schema);
-    helper_query(helper, &call.name, arguments, &[], schema, options, emit).map(Some)
+    let arms = role_arms::per_role(None, options, emit, |options, emit| {
+        helper_query(helper, &call.name, arguments.clone(), &[], schema, options, emit)
+    })?;
+    Ok(Some(role_arms::united(arms, options)))
 }
 
 /// The SQLite expression answering the scalar subquery `subquery`, when
@@ -130,15 +134,17 @@ pub(crate) fn helper_value<DB: sql_traits::traits::DatabaseLike>(
     }
     let value = Ident::new(VALUE);
     let arguments = call_arguments(call, helper, &call_search_path(schema, options)?, schema);
-    let set = helper_query(
-        helper,
-        name,
-        arguments,
-        core::slice::from_ref(&value),
-        schema,
-        options,
-        emit,
-    )?;
+    let arms = role_arms::per_role(None, options, emit, |options, emit| {
+        let names = core::slice::from_ref(&value);
+        helper_query(helper, name, arguments.clone(), names, schema, options, emit)
+            .map(|set| one_value(set, &value))
+    })?;
+    Ok(Some(role_arms::chosen(arms, options)))
+}
+
+/// The one value of the column `value` of `set`, `NULL` where it holds no
+/// row, failing the statement where it holds several.
+fn one_value(set: Query, value: &Ident) -> Expr {
     let rows =
         TableFactor::Derived { lateral: false, subquery: Box::new(set), alias: None, sample: None };
     let answer = Expr::Case {
@@ -155,11 +161,11 @@ pub(crate) fn helper_value<DB: sql_traits::traits::DatabaseLike>(
         }],
         else_result: Some(Box::new(simple_function_expr(
             "min",
-            vec![Expr::Identifier(value)],
+            vec![Expr::Identifier(value.clone())],
             None,
         ))),
     };
-    Ok(Some(Expr::Subquery(Box::new(single_expr_query(answer, from_relation(rows), None)))))
+    Expr::Subquery(Box::new(single_expr_query(answer, from_relation(rows), None)))
 }
 
 /// The call `subquery` makes and the set-returning function the schema
@@ -255,15 +261,16 @@ pub(crate) fn helper_rows<DB: sql_traits::traits::DatabaseLike>(
             column.clone_from(&renamed.name);
         }
     }
-    let rows = if let Some(rows) =
-        inlined_rows(name, arguments, helper, &columns, schema, options, emit)?
-    {
-        rows
-    } else {
+    let arms = role_arms::per_role(None, options, emit, |options, emit| {
+        if let Some(rows) = inlined_rows(name, arguments, helper, &columns, schema, options, emit)?
+        {
+            return Ok(rows);
+        }
         let search_path = call_search_path(schema, options)?;
         let arguments = self::arguments(helper, arguments, &search_path, schema);
-        helper_query(helper, name, arguments, &columns, schema, options, emit)?
-    };
+        helper_query(helper, name, arguments, &columns, schema, options, emit)
+    })?;
+    let rows = role_arms::united(arms, options);
     Ok(Some(TableFactor::Derived {
         lateral: false,
         subquery: Box::new(rows),
@@ -357,7 +364,8 @@ fn untranslatable(name: &ObjectName, error: &HelperSetError) -> Error {
 }
 
 /// The SQLite query returning the set `helper` returns for `arguments` under
-/// `names`, or the refusal of the reason they cannot be read. A call
+/// `names`, or the refusal of the reason they cannot be read, the role
+/// lacking `EXECUTE` on `helper` among them. A call
 /// repeating one [`HelperQueries`] kept answers the query that one
 /// translated to, raising its warnings again.
 ///
@@ -376,6 +384,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
     caller: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Query, Error> {
+    sql_helper::check_call_privileges(name, helper, Lookup::of_context(caller), schema, caller)?;
     // A set an `INSERT` source reads may be written in place, so it is never
     // kept or taken from what a call elsewhere translated to.
     let call = helper_call(helper, name, arguments.as_deref().ok(), names, schema, caller)
@@ -404,15 +413,25 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
                 })
         })
         .map_err(|error| untranslatable(name, &error))?;
+    // A set is answered for a `SECURITY DEFINER` helper alone, so the calls
+    // its body makes are its owner's.
+    let owned = match session_variable::acting_role(schema, options)? {
+        Some(_) => {
+            let owner = sql_helper::owner(name, helper, schema)?;
+            Some(options.with_running_as(ActionOwner::Declared(owner)))
+        }
+        None => None,
+    };
+    let body = owned.as_ref().unwrap_or(options);
     let mut warnings = Vec::new();
     let declared = returned_types(helper, schema);
     let lowered =
-        lower(&set, name, &declared, &[], schema, options, &mut |warning| warnings.push(warning))?;
+        lower(&set, name, &declared, &[], schema, body, &mut |warning| warnings.push(warning))?;
     let reads_the_written_table = options.inserting_into().is_some_and(|table| {
         crate::impls::helper_functions::reads(&options.helper_functions(), &lowered, table)
     });
     if reads_the_written_table {
-        let in_place = lower(&set, name, &declared, names, schema, options, &mut |_| {})?;
+        let in_place = lower(&set, name, &declared, names, schema, body, &mut |_| {})?;
         raise(warnings, emit);
         return Ok(in_place);
     }

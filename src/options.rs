@@ -472,6 +472,9 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// Where the statement being reversed collects the type each placeholder
     /// position fixes, by the placeholder's source location.
     parameter_sink: Option<&'a ParameterSink>,
+    /// Whether the translation answers for the role in force alone, where a
+    /// runtime role function serves several.
+    settled: bool,
 }
 
 /// The types placeholder positions fix, each by the placeholder's source
@@ -558,6 +561,7 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     inserting_into: Option<&'a str>,
     helper_sets: Option<&'a dyn HelperSets<DB>>,
     parameter_sink: Option<&'a ParameterSink>,
+    settled: bool,
 }
 
 impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
@@ -585,6 +589,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             inserting_into: context.inserting_into,
             helper_sets: context.helper_sets,
             parameter_sink: context.parameter_sink,
+            settled: context.settled,
         }
     }
 
@@ -620,6 +625,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             inserting_into: self.inserting_into,
             helper_sets: self.helper_sets,
             parameter_sink: self.parameter_sink,
+            settled: self.settled,
         }
     }
 }
@@ -654,6 +660,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             inserting_into: None,
             helper_sets: None,
             parameter_sink: None,
+            settled: false,
         }
     }
     pub(crate) fn with_complete_schema(options: &'a Pg2SqliteOptions) -> Self {
@@ -824,6 +831,27 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.into_context(self.scope, self.outer)
     }
 
+    /// Whether the expression being translated is stored with its names already
+    /// found, as a policy, a default, a check, an index and a view are, and is
+    /// no part of a trigger's body.
+    pub(crate) fn is_stored_expression(&self) -> bool {
+        use sqlparser::ast::Statement;
+        match self.declaration {
+            _ if self.trigger_rows.is_some() || !self.variables.is_empty() => false,
+            Some(Declaration::Policy(_)) => true,
+            Some(Declaration::Statement { statement, .. }) => {
+                matches!(
+                    statement,
+                    Statement::CreateTable(_)
+                        | Statement::AlterTable(_)
+                        | Statement::CreateView(_)
+                        | Statement::CreateIndex(_)
+                )
+            }
+            None => false,
+        }
+    }
+
     /// The object whose expressions are being translated or the table or
     /// view written, `None` for a query.
     pub(crate) fn declared_object(&self) -> Option<DeclaredObject> {
@@ -923,6 +951,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.locks_whole_query = false;
         fields.declaration = None;
         fields.inserting_into = None;
+        fields.settled = false;
         fields.into_context(None, None)
     }
 
@@ -931,11 +960,20 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn settled_for(&self, role: Option<&str>) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
         if let Some(role) = role {
-            fields.options = Cow::Owned(self.options.as_ref().clone().in_pass_as(role));
-            // They answer for the role in force alone.
-            fields.helper_sets = None;
+            fields.settled = true;
+            if self.role_in_force() != Some(role) {
+                fields.options = Cow::Owned(self.options.as_ref().clone().in_pass_as(role));
+                // They answer for the role in force alone.
+                fields.helper_sets = None;
+            }
         }
         fields.into_context(self.scope, self.outer)
+    }
+
+    /// Whether the translation answers for the role in force alone, as
+    /// [`Self::settled_for`] has it.
+    pub(crate) const fn is_settled(&self) -> bool {
+        self.settled
     }
 
     /// The role the body being translated runs as, when it runs as other than
@@ -1034,6 +1072,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             inserting_into: self.inserting_into,
             helper_sets: self.helper_sets,
             parameter_sink: None,
+            settled: self.settled,
         })
     }
 
@@ -1722,6 +1761,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             inserting_into: None,
             helper_sets: None,
             parameter_sink: None,
+            settled: false,
         }
     }
 }
@@ -2054,6 +2094,12 @@ impl Pg2SqliteOptions {
     /// roles reading it, and the record of refused statements the authorizer
     /// reads names the columns each role may not read, which without the
     /// authorizer read as stored, `NULL` in a delivered row.
+    ///
+    /// A call to a function the schema declares reads for each acting role what
+    /// PostgreSQL answers it, and fails the statement for a role lacking a
+    /// privilege the call takes. A function clients call is registered once
+    /// for all of them. Two functions the roles call by one bare name are
+    /// refused where their parameters or columns differ.
     ///
     /// The translation is refused where the acting roles need different SQL,
     /// as when a view reads with its owner's rights a table only some of them

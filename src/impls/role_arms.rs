@@ -1,0 +1,265 @@
+//! What each role one translation serves gets of an expression or a query, and
+//! the SQL choosing among them on a connection.
+
+use sqlparser::ast::{
+    CaseWhen, Expr, Ident, LimitClause, Query, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    TableAlias, TableFactor, WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
+};
+
+#[cfg(not(feature = "std"))]
+use crate::no_std::prelude::*;
+use crate::{
+    errors::Error,
+    impls::{
+        function_helpers::integer_literal,
+        query_builder::{from_relation, make_query, make_simple_select},
+        role_set::{RoleSet, no_acting_role, role_choice, role_test},
+        translator_impls::{expr::raised_error, query::limit_parts},
+    },
+    options::TranslationContext,
+    warnings::{TranslationWarning, WarningSink},
+};
+
+/// What some of the served roles get.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Arm<T> {
+    /// What they read.
+    Answer(T),
+    /// The message PostgreSQL refuses them with.
+    Denied(String),
+}
+
+/// What each set of roles gets, a role in one set at most. One of the sets
+/// at least gets an answer.
+pub(crate) type Arms<T> = Vec<(RoleSet, Arm<T>)>;
+
+/// What `answer` gives each acting role of `asked`, or each one served where
+/// that is `None`, the roles it gives the same gathered. Where `options`
+/// settle for one role already and `asked` is `None`, and without a runtime
+/// role function, `answer` is asked once.
+///
+/// # Errors
+///
+/// Fails as `answer` does for one role, naming the role where another gets an
+/// answer, and with PostgreSQL's refusal where it refuses every role.
+pub(crate) fn per_role<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
+    asked: Option<&RoleSet>,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+    mut answer: impl FnMut(&TranslationContext<'_, DB>, WarningSink<'_>) -> Result<T, Error>,
+) -> Result<Arms<T>, Error> {
+    let served = options.get_runtime_role_function().and_then(|_| options.get_deployment());
+    let Some(deployment) = served.filter(|_| asked.is_some() || !options.is_settled()) else {
+        let roles = asked.cloned().unwrap_or_else(|| RoleSet::single(true));
+        return Ok(vec![(roles, Arm::Answer(answer(options, emit)?))]);
+    };
+    let count = deployment.acting_roles().count();
+    let mut arms: Arms<T> = Vec::new();
+    let mut warnings: Vec<TranslationWarning> = Vec::new();
+    let mut denied = None;
+    let mut refused = None;
+    for (position, role) in deployment.acting_roles().enumerate() {
+        if asked.is_some_and(|asked| !asked.held().any(|held| held == position)) {
+            continue;
+        }
+        let settled = options.settled_for(Some(role));
+        let mut raised = Vec::new();
+        let arm = match answer(&settled, &mut |warning| raised.push(warning)) {
+            Ok(answer) => Arm::Answer(answer),
+            Err(error) => {
+                let Some(message) = error.denial().map(str::to_owned) else {
+                    refused.get_or_insert((role, error));
+                    continue;
+                };
+                denied.get_or_insert(error);
+                Arm::Denied(message)
+            }
+        };
+        for warning in raised {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        let at = arms.iter().position(|(_, listed)| *listed == arm).unwrap_or_else(|| {
+            arms.push((RoleSet::empty(count), arm));
+            arms.len() - 1
+        });
+        arms[at].0.insert(position);
+    }
+    if let Some((role, error)) = refused {
+        return Err(match error {
+            Error::TranslationRefusal(refusal) if !arms.is_empty() => {
+                Error::forward_refusal(format!(
+                    "The acting role '{role}' reaches what does not translate, where another \
+                     acting role does not: {}",
+                    refusal.detail()
+                ))
+            }
+            error => error,
+        });
+    }
+    if let Some(error) =
+        denied.filter(|_| !arms.iter().any(|(_, arm)| matches!(arm, Arm::Answer(_))))
+    {
+        return Err(error);
+    }
+    for warning in warnings {
+        emit(warning);
+    }
+    Ok(arms)
+}
+
+/// The first role of `roles`, which a translation serving them settles for.
+/// `None` without a runtime role function.
+pub(crate) fn first_role<'o, DB: sql_traits::traits::DatabaseLike>(
+    roles: &RoleSet,
+    options: &'o TranslationContext<'_, DB>,
+) -> Option<&'o str> {
+    options.get_runtime_role_function()?;
+    options.get_deployment()?.acting_roles().nth(roles.held().next()?)
+}
+
+/// The answer of `arms` where every role asked gets the same one, and `arms`
+/// again otherwise.
+pub(crate) fn alike<T>(mut arms: Arms<T>) -> Result<T, Arms<T>> {
+    match (arms.len(), arms.pop()) {
+        (1, Some((_, Arm::Answer(answer)))) => Ok(answer),
+        (_, last) => {
+            arms.extend(last);
+            Err(arms)
+        }
+    }
+}
+
+/// The expression answering each role what `arms` gives it, failing the
+/// statement for a role denied and a connection acting as no served role. A
+/// `CASE` evaluates the arm it takes alone.
+pub(crate) fn chosen<DB: sql_traits::traits::DatabaseLike>(
+    arms: Arms<Expr>,
+    options: &TranslationContext<'_, DB>,
+) -> Expr {
+    let arms = match alike(arms) {
+        Ok(answer) => return answer,
+        Err(arms) => arms,
+    };
+    // A `CASE` has no affinity, which a comparison reads off a `CAST`.
+    let cast = arms.iter().try_fold(None, |shared, (_, arm)| {
+        match arm {
+            Arm::Denied(_) => Some(shared),
+            Arm::Answer(Expr::Cast { kind, data_type, .. })
+                if shared.as_ref().is_none_or(|(_, listed)| listed == data_type) =>
+            {
+                Some(Some((kind.clone(), data_type.clone())))
+            }
+            Arm::Answer(_) => None,
+        }
+    });
+    let mut arms: Vec<(RoleSet, Expr)> = arms
+        .into_iter()
+        .map(|(roles, arm)| {
+            let expr = match arm {
+                Arm::Answer(answer) => answer,
+                Arm::Denied(message) => raised_error(&message),
+            };
+            (roles, expr)
+        })
+        .collect();
+    let choice = if options.allows_subqueries() {
+        // The first test fails a connection acting as no served role.
+        let last = arms.pop().map(|(_, expr)| Box::new(expr));
+        let conditions = arms
+            .into_iter()
+            .filter_map(|(roles, result)| {
+                Some(CaseWhen { condition: role_test(&roles, options)?, result })
+            })
+            .collect();
+        Expr::Case {
+            case_token: AttachedToken::empty(),
+            end_token: AttachedToken::empty(),
+            operand: None,
+            conditions,
+            else_result: last,
+        }
+    } else {
+        let function = options.get_runtime_role_function().unwrap_or_default();
+        arms.into_iter()
+            .fold(raised_error(&no_acting_role(function)), |otherwise, (roles, expr)| {
+                role_choice(&roles, &expr, otherwise, options)
+            })
+    };
+    match cast.flatten() {
+        Some((kind, data_type)) => {
+            Expr::Cast { kind, expr: Box::new(choice), data_type, format: None }
+        }
+        None => choice,
+    }
+}
+
+/// The query reading for each role the rows `arms` gives it, the queries of
+/// the others left unrun, failing the statement for a role denied. A `LIMIT`
+/// of none is met before SQLite calls a table-valued function of the query
+/// it cuts.
+pub(crate) fn united<DB: sql_traits::traits::DatabaseLike>(
+    arms: Arms<Query>,
+    options: &TranslationContext<'_, DB>,
+) -> Query {
+    let arms = match alike(arms) {
+        Ok(answer) => return answer,
+        Err(arms) => arms,
+    };
+    let mut refusals: Vec<CaseWhen> = Vec::new();
+    let mut read: Vec<(RoleSet, Query)> = Vec::new();
+    for (roles, arm) in arms {
+        match arm {
+            Arm::Answer(query) => read.push((roles, query)),
+            Arm::Denied(message) => {
+                refusals.extend(
+                    role_test(&roles, options)
+                        .map(|condition| CaseWhen { condition, result: raised_error(&message) }),
+                );
+            }
+        }
+    }
+    let mut selects = read.into_iter().map(|(roles, mut query)| {
+        let (limit, offset, limit_by) = limit_parts(query.limit_clause.take());
+        let mut conditions = core::mem::take(&mut refusals);
+        conditions.extend(role_test(&roles, options).map(|condition| {
+            // A negative `LIMIT` reads every row.
+            CaseWhen { condition, result: limit.unwrap_or_else(|| integer_literal(-1)) }
+        }));
+        query.limit_clause = Some(LimitClause::LimitOffset {
+            limit: Some(Expr::Case {
+                case_token: AttachedToken::empty(),
+                end_token: AttachedToken::empty(),
+                operand: None,
+                conditions,
+                else_result: Some(Box::new(integer_literal(0))),
+            }),
+            offset,
+            limit_by,
+        });
+        let rows = TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(query),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: Ident::new("pg2sqlite_arm"),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        };
+        let every = SelectItem::Wildcard(WildcardAdditionalOptions::default());
+        SetExpr::Select(Box::new(make_simple_select(vec![every], from_relation(rows), None)))
+    });
+    let first = selects.next().expect("one set of roles gets an answer");
+    let body = selects.fold(first, |left, right| {
+        SetExpr::SetOperation {
+            op: SetOperator::Union,
+            set_quantifier: SetQuantifier::All,
+            left: Box::new(left),
+            right: Box::new(right),
+        }
+    });
+    make_query(None, body)
+}
