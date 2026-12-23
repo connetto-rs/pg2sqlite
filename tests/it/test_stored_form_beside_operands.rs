@@ -214,6 +214,26 @@ const NUMBERS: &[(&str, &[i32])] = &[
     ("n IN (SELECT 1 UNION ALL SELECT 1.5)", &[1]),
 ];
 
+const QUANTIFIED: &[(&str, &[i32])] = &[
+    ("NULLIF(id, 3) < ALL (SELECT 2)", &[1]),
+    ("n < ALL (SELECT 2.0)", &[1]),
+    ("NOT (n < ALL (SELECT 2.0))", &[2]),
+    ("n < ALL (SELECT n FROM seen WHERE id >= 2)", &[]),
+    ("NOT (n < ALL (SELECT n FROM seen WHERE id >= 2))", &[2]),
+    ("(n < ALL (SELECT n FROM seen WHERE id >= 2)) IS NULL", &[1, 3]),
+    ("n < ALL (SELECT n FROM seen WHERE id > 3)", &[1, 2, 3]),
+    ("n = ALL (SELECT 1.5)", &[1]),
+    ("NOT (n < ANY (SELECT 2.0))", &[2]),
+    ("n > ANY (SELECT n FROM seen WHERE id <> 2)", &[2]),
+    ("NOT (n > ANY (SELECT n FROM seen WHERE id <> 2))", &[]),
+    ("(n > ANY (SELECT n FROM seen WHERE id <> 2)) IS NULL", &[1, 3]),
+    ("NOT (n < ANY (SELECT n FROM seen WHERE id > 3))", &[1, 2, 3]),
+    ("NOT (n <> ANY (SELECT 1.5))", &[1]),
+    ("id > ANY (ARRAY[1, 2])", &[2, 3]),
+    ("id < ALL (ARRAY[2, 3])", &[1]),
+    ("NOT (id < ALL (ARRAY[2, NULL]))", &[2, 3]),
+];
+
 /// The table the subqueries of the conditions read.
 fn lookup() -> String {
     format!(
@@ -319,6 +339,12 @@ fn a_query_compares_numbers_in_minor_units() {
 }
 
 #[test]
+fn a_quantified_comparison_over_a_subquery_answers_null() {
+    let misread = misread_by_queries(QUANTIFIED);
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
 fn numbers_of_no_common_scale_are_refused() {
     let batch = format!("{} CREATE TABLE t {COLUMNS};", lookup());
     let schema = Pg2Sqlite::default().sql(&batch).expect("parse").build_schema().expect("a schema");
@@ -386,7 +412,9 @@ fn a_query_compares_a_bound_number_in_minor_units() {
 #[test]
 fn a_policy_compares_operands_in_the_stored_form() {
     let mut batch = lookup();
-    for (table, (condition, _)) in LITERALS.iter().chain(MIXED_KINDS).chain(NUMBERS).enumerate() {
+    for (table, (condition, _)) in
+        LITERALS.iter().chain(MIXED_KINDS).chain(NUMBERS).chain(QUANTIFIED).enumerate()
+    {
         write!(
             batch,
             "CREATE TABLE t{table} {COLUMNS};
@@ -413,7 +441,7 @@ fn a_policy_compares_operands_in_the_stored_form() {
     ];
     let mut misread = Vec::new();
     for (table, (condition, expected)) in
-        LITERALS.iter().chain(MIXED_KINDS).chain(NUMBERS).enumerate()
+        LITERALS.iter().chain(MIXED_KINDS).chain(NUMBERS).chain(QUANTIFIED).enumerate()
     {
         let query = format!("SELECT id FROM t{table} ORDER BY id");
         let on_server =
