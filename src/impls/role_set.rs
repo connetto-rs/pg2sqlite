@@ -63,9 +63,19 @@ impl RoleSet {
         self.0.iter().enumerate().filter(|(_, held)| **held).map(|(position, _)| position)
     }
 
+    /// Whether some role is held by both `self` and `other`.
+    pub(crate) fn meets(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).any(|(left, right)| *left && *right)
+    }
+
     /// The set holding no role, over the roles `self` ranges over.
     pub(crate) fn none_of(&self) -> Self {
         Self::empty(self.0.len())
+    }
+
+    /// The set holding every role `self` ranges over.
+    pub(crate) fn every(&self) -> Self {
+        Self(vec![true; self.0.len()])
     }
 
     /// The roles `self` does not hold.

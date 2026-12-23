@@ -49,10 +49,13 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        batch_cache::HeldTrigger,
+        derived_writes::{left_to_server, written_trigger_function},
         object_name::{
             append_suffix, last_ident, quoted_ident, resolve_translation_table, stored_table_name,
             target_object_name, written_ident,
         },
+        role_arms::firing_besides,
         translator_impls::{
             create_trigger::{delivery_guard, merge_conditions, without_delivery_guard},
             hidden_referenced_rows::{is_key_trigger, key_member},
@@ -1430,8 +1433,17 @@ impl TriggerSlots {
             let part = if own == Some(&trigger_key(member)) {
                 take_part(own_parts, slot.event)
             } else {
-                let mut translated: Vec<CreateTrigger> = member
-                    .translate_with_warnings(schema, context, &mut |_| {})?
+                let left = left_to_server(
+                    HeldTrigger::Written(member),
+                    || written_trigger_function(member, schema),
+                    schema,
+                    context,
+                )?
+                .map(|left| left.roles);
+                let mut translated: Vec<CreateTrigger> =
+                    firing_besides(left.as_ref(), context, |context| {
+                        member.translate_with_warnings(schema, context, &mut |_| {})
+                    })?
                     .into_iter()
                     .map(|(_, part)| part)
                     .collect();

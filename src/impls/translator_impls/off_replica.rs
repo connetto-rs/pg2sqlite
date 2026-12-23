@@ -38,6 +38,7 @@ use crate::{
             last_ident, last_ident_value_or_display, resolve_key_parent, resolve_translation_table,
         },
         privileges::RoleTable,
+        role_set::RoleSet,
         session_variable,
     },
     options::TranslationContext,
@@ -78,6 +79,44 @@ pub(crate) fn row_write(statement: &Statement) -> Option<(&ObjectName, Write<'_>
         }
         _ => None,
     }
+}
+
+/// The roles the replica makes `statement` for, a write of a trigger body,
+/// where some of the roles running the body receive no row of its table and
+/// the server alone makes the write for them. `None` where the replica makes
+/// the write for all of them.
+///
+/// # Errors
+///
+/// Refuses a write as [`OffReplica::refuse_reaching_effects`] does, and fails
+/// as [`OffReplica::of`] does.
+pub(crate) fn writing_roles<DB: sql_traits::traits::DatabaseLike>(
+    statement: &Statement,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<RoleSet>, Error> {
+    if options.get_runtime_role_function().is_none() {
+        return Ok(None);
+    }
+    let Some((name, write)) = row_write(statement) else { return Ok(None) };
+    let Some(table) = resolve_translation_table(schema, name)? else { return Ok(None) };
+    let roles = session_variable::checked_roles(schema, options)?;
+    let mut receiving = RoleSet::empty(roles.len());
+    for (position, role) in roles.iter().enumerate() {
+        if RoleTable::in_batch(table, Some(*role), schema, options)?.reads_any() {
+            receiving.insert(position);
+        }
+    }
+    let running = options.firing_roles().cloned().unwrap_or_else(|| receiving.every());
+    let missing = running.without(&receiving);
+    if missing.is_none() || receiving.is_none() {
+        return Ok(None);
+    }
+    for position in missing.held() {
+        OffReplica { table, role: roles[position] }
+            .refuse_reaching_effects(&write, schema, options)?;
+    }
+    Ok(Some(receiving))
 }
 
 /// Whether the `DROP` of `name`, an object of `object_type`, leaves with a
@@ -312,7 +351,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
             return Ok(());
         }
         reached.push(Reached { table, any_write: true, from: Some(from) });
-        if RoleTable::acting(table, schema, options)?.reads_any() {
+        if RoleTable::in_batch(table, Some(self.role), schema, options)?.reads_any() {
             let steps = path(reached, reached.len() - 1).join(", then ");
             return Err(self.refusal(
                 write,

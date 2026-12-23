@@ -208,8 +208,10 @@ struct PolicyBindings<'a> {
     /// since they are already in the stored representation.
     stored: &'a [GuardSubstitution],
     /// The columns a trigger the replica leaves to the server fills before
-    /// PostgreSQL judges the row `prefix` names.
-    filled: Option<&'a super::key_derived::ServerFilled>,
+    /// PostgreSQL judges the row `prefix` names, as
+    /// [`ServerFilled::of_roles`](super::key_derived::ServerFilled::of_roles)
+    /// answers them.
+    filled: &'a [super::key_derived::ServerFilled],
 }
 
 /// Rewrites those references, so a guard judges the row as it will be stored.
@@ -611,9 +613,15 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         .map(|term| (false, term))
         .chain(gate.restrictive().iter().map(|term| (true, term)));
     for (is_restrictive, term) in terms {
-        let arms = term_arms(term, schema, options, emit, |options, emit| {
+        let translate = |options: &crate::options::TranslationContext<'_, DB>,
+                         emit: crate::warnings::WarningSink<'_>| {
             translated_term(term, bindings, options, table, schema, emit)
-        })?;
+        };
+        let arms = if bindings.filled.len() > 1 {
+            role_arms::per_role(Some(term.bound()), options, emit, translate)?
+        } else {
+            term_arms(term, schema, options, emit, translate)?
+        };
         for (bound, arm) in arms {
             let transformed = match arm {
                 Arm::Answer(transformed) => transformed,
@@ -750,6 +758,10 @@ fn translated_term<DB: sql_traits::traits::DatabaseLike>(
     let scoped = declared.with_pseudo_row_scope(&policy_scope);
     let mut transformed = transformed.translate_with_warnings(schema, &scoped, emit)?;
     if let Some(prefix) = prefix {
+        let filled = match filled {
+            [filled] => Some(filled),
+            by_role => options.position_in_force().and_then(|position| by_role.get(position)),
+        };
         if let Some(filled) = filled
             && let Some(warning) =
                 filled.rewrite(&mut transformed, prefix, ("POLICY", term.policy().name()))
@@ -1075,9 +1087,10 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
         GuardKind::Insert => TriggerEvent::Insert,
         GuardKind::Update => TriggerEvent::Update(Vec::new()),
     };
-    let filled = super::key_derived::ServerFilled::of(table, &event, schema, options)?;
+    let filled = super::key_derived::ServerFilled::of_roles(table, &event, schema, options)?;
     let mut combine = |gate: Option<&PolicyGate<'_, DB>>, prefix: &str, substitutions| {
-        let filled = (prefix == "NEW" && !filled.is_empty()).then_some(&filled);
+        let fills = prefix == "NEW" && filled.iter().any(|filled| !filled.is_empty());
+        let filled = if fills { filled.as_slice() } else { &[] };
         combine_with_denied(
             gate,
             PolicyBindings { prefix: Some(prefix), substitutions, stored: &stored, filled },
@@ -2194,7 +2207,7 @@ fn rls_read_predicate<DB: sql_traits::traits::DatabaseLike>(
     let rows = row_security(table, schema, RowStatement::Select, options)?;
     combine_policy_predicates(
         rows.gate(GatedCommand::Select, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None },
+        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] },
         options,
         table,
         schema,
@@ -2283,7 +2296,7 @@ pub(crate) fn roles_missing_rows<DB: sql_traits::traits::DatabaseLike>(
     // The roles `term` binds, by whether it passes them every row.
     let passing = |term: &GateTerm<'_, DB>| {
         let bindings =
-            PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None };
+            PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] };
         term_arms(term, schema, options, &mut |_| {}, |options, emit| {
             translated_term(term, bindings, options, table, schema, emit)
                 .map(|condition| constant_truth(&condition) == Some(true))
@@ -2480,7 +2493,7 @@ pub(crate) fn owner_read_rows<DB: sql_traits::traits::DatabaseLike>(
     }
     let predicate = combine_policy_predicates(
         rows.gate(GatedCommand::Select, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None },
+        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] },
         options,
         table,
         schema,
@@ -2542,7 +2555,7 @@ impl<DB: sql_traits::traits::DatabaseLike> OwnerWrite<'_, DB> {
         let mut combine = |command, row| {
             combine_policy_predicates(
                 rows.gate(command, row),
-                PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None },
+                PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] },
                 options,
                 self.table,
                 schema,
@@ -2732,7 +2745,7 @@ pub(crate) fn owner_lock_narrows<DB: sql_traits::traits::DatabaseLike>(
     }
     let update = combine_policy_predicates(
         rows.gate(GatedCommand::Update, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None },
+        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] },
         options,
         table,
         schema,
@@ -2760,8 +2773,7 @@ pub(crate) fn locking_read_rows<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Query>, Error> {
     let rows = row_security(table, schema, RowStatement::SelectLocking, options)?;
-    let bindings =
-        || PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None };
+    let bindings = || PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] };
     let gate = |command| rows.gate(command, RowVersion::Existing);
     let update = match combine_policy_predicates(
         gate(GatedCommand::Update),
@@ -3451,7 +3463,7 @@ fn generate_delete_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         write_trigger_prologue(table, schema, RowStatement::Delete { reads: true }, options)?;
     let using = combine_policy_predicates(
         rows.gate(GatedCommand::Delete, RowVersion::Existing),
-        PolicyBindings { prefix: Some("OLD"), substitutions: &[], stored: &[], filled: None },
+        PolicyBindings { prefix: Some("OLD"), substitutions: &[], stored: &[], filled: &[] },
         options,
         table,
         schema,
@@ -3740,7 +3752,7 @@ fn delete_body<DB: sql_traits::traits::DatabaseLike>(
     let stored = stored_substitutions(&on_view, table, schema, options)?;
     let (using, denied) = combine_with_denied(
         rows.gate(GatedCommand::Delete, RowVersion::Existing),
-        PolicyBindings { prefix: Some("OLD"), substitutions: &[], stored: &stored, filled: None },
+        PolicyBindings { prefix: Some("OLD"), substitutions: &[], stored: &stored, filled: &[] },
         options,
         table,
         schema,

@@ -159,35 +159,35 @@ fn register_left_out_triggers<DB: crate::catalog::Catalog>(
 ) {
     use sql_traits::traits::TriggerLike;
 
-    use crate::impls::derived_writes::{definer_hidden_read, written_trigger_function};
+    use crate::impls::derived_writes::{left_to_server, written_trigger_function};
 
     let mut left_out = Vec::new();
     if let Some(schema) = initial_schema {
         for trigger in schema.triggers() {
-            if let Ok(Some(_)) = definer_hidden_read(
+            if let Ok(Some(left)) = left_to_server(
                 crate::impls::batch_cache::HeldTrigger::Stored(trigger),
                 || Ok(trigger.function(schema)),
                 schema,
                 context,
             ) {
-                left_out.push(trigger.name().to_owned());
+                left_out.push((trigger.name().to_owned(), left.roles));
             }
         }
     }
     for statement in statements {
         if let Statement::CreateTrigger(trigger) = statement
-            && let Ok(Some(_)) = definer_hidden_read(
+            && let Ok(Some(left)) = left_to_server(
                 crate::impls::batch_cache::HeldTrigger::Written(trigger),
                 || written_trigger_function(trigger, &*snapshots.schema),
                 &*snapshots.schema,
                 context,
             )
         {
-            left_out.push(last_ident_value_or_display(&trigger.name));
+            left_out.push((last_ident_value_or_display(&trigger.name), left.roles));
         }
     }
-    for name in left_out {
-        context.add_left_out_trigger_name(&name);
+    for (name, roles) in left_out {
+        context.add_left_out_trigger(name, roles);
     }
 }
 

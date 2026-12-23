@@ -51,7 +51,7 @@ use crate::{
     impls::{
         ast_builder,
         derived_writes::{
-            added_key_check_left_to_server, definer_hidden_read, foreign_key_left_to_server,
+            added_key_check_left_to_server, foreign_key_left_to_server, left_to_server,
             trigger_left_to_server,
         },
         object_name::{
@@ -64,6 +64,7 @@ use crate::{
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
         query_builder::plain_table_with_joins,
         refused_changes::{drop_or_rename, drop_or_rename_refusal},
+        role_arms::firing_besides,
         role_set::for_roles,
         translator_impls::{
             check_triggers,
@@ -124,9 +125,10 @@ fn append_guarded_statements<DB: sql_traits::traits::DatabaseLike>(
 
 /// Translates `create_trigger`, or leaves it off the replica, to the server
 /// when a definer body it runs reads rows the acting role may not, which the
-/// replica lacks, or since the acting role never fires it. A replacing
-/// trigger left out still drops the trigger it replaces, which may have been
-/// kept.
+/// replica lacks, or since the acting role never fires it. One left to the
+/// server for some of the roles served fires for the others alone. A
+/// replacing trigger left out still drops the trigger it replaces, which may
+/// have been kept.
 fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
     create_trigger: &sqlparser::ast::CreateTrigger,
@@ -137,16 +139,18 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
     use crate::traits::translator::TranslatorWithContext;
 
     let written = || crate::impls::derived_writes::written_trigger_function(create_trigger, schema);
-    let left_to_server = definer_hidden_read(
+    let left = left_to_server(
         crate::impls::batch_cache::HeldTrigger::Written(create_trigger),
         written,
         schema,
         options,
     )?;
-    let left_out = left_to_server.is_some() || is_unfired(create_trigger, schema, options)?;
-    if let Some(reason) = left_to_server {
-        emit(trigger_left_to_server(create_trigger, reason));
-    }
+    let left_out = left.as_ref().is_some_and(|left| left.roles.is_every())
+        || is_unfired(create_trigger, schema, options)?;
+    let left = left.map(|left| {
+        emit(trigger_left_to_server(create_trigger, left.reason));
+        left.roles
+    });
     if left_out {
         if create_trigger.or_replace {
             let replaced = Statement::DropTrigger(sqlparser::ast::DropTrigger {
@@ -159,25 +163,27 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
         }
         return Ok(());
     }
-    if super::deferred_constraint::is_deferred(create_trigger) {
-        statements.extend(super::deferred_constraint::translate(
-            create_trigger,
-            schema,
-            options,
-            emit,
-        )?);
-        return Ok(());
-    }
-    statements.extend(super::view_triggers::superseded(create_trigger, schema, options)?);
-    for (maybe_drop_trigger, translated_trigger) in
-        create_trigger.translate_with_warnings(schema, options, emit)?
-    {
-        if let Some(drop_trigger) = maybe_drop_trigger {
-            statements.push(drop_trigger.into());
+    firing_besides(left.as_ref(), options, |options| {
+        if super::deferred_constraint::is_deferred(create_trigger) {
+            statements.extend(super::deferred_constraint::translate(
+                create_trigger,
+                schema,
+                options,
+                emit,
+            )?);
+            return Ok(());
         }
-        statements.push(translated_trigger.into());
-    }
-    Ok(())
+        statements.extend(super::view_triggers::superseded(create_trigger, schema, options)?);
+        for (maybe_drop_trigger, translated_trigger) in
+            create_trigger.translate_with_warnings(schema, options, emit)?
+        {
+            if let Some(drop_trigger) = maybe_drop_trigger {
+                statements.push(drop_trigger.into());
+            }
+            statements.push(translated_trigger.into());
+        }
+        Ok(())
+    })
 }
 
 /// Statements that move data into or out of the database. SQLite has no

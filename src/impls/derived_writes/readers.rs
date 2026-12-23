@@ -21,9 +21,8 @@ use super::{
     Event, action_writes_rows,
     chain::{self, Chain, Read, helpers, record_reads},
     columns::{Columns, columns_read, row_columns_read},
-    definer_hidden_read,
     firing::live_triggers,
-    foreign_key_left_to_server, key_name, trigger_chain, written_trigger_function,
+    foreign_key_left_to_server, key_name, left_to_server, trigger_chain, written_trigger_function,
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -31,6 +30,7 @@ use crate::{
     errors::Error,
     impls::{
         object_name::{last_ident, last_ident_value_or_display},
+        role_set::RoleSet,
         translator_impls::{
             hidden_referenced_rows::{checks_referencing_rows, runs_actions},
             off_replica::OffReplica,
@@ -62,6 +62,8 @@ struct Omitted {
     relation: String,
     /// The columns the writes change there.
     changes: Columns,
+    /// The roles whose writes it leaves, `None` for every role.
+    roles: Option<RoleSet>,
 }
 
 /// A construct the replica keeps, and what it reads.
@@ -71,6 +73,8 @@ struct Reader {
     /// The table it is declared on, as written.
     table: String,
     reads: Vec<Read>,
+    /// The roles it runs for, `None` for every role.
+    roles: Option<RoleSet>,
 }
 
 /// The triggers a schema leaves in place.
@@ -81,9 +85,9 @@ type Triggers<'a> = [&'a CreateTrigger];
 struct ReadTrigger<'a, DB: sql_traits::traits::DatabaseLike> {
     trigger: &'a CreateTrigger,
     run: Option<(&'a DB::Function, Rc<Chain>)>,
-    /// Whether the replica leaves the trigger to the server, since a
-    /// definer body it runs reads rows the acting role may not.
-    left_out: bool,
+    /// The roles the replica leaves the trigger to the server for, since a
+    /// definer body it runs reads rows they may not.
+    left_out: Option<RoleSet>,
 }
 
 /// Reads each trigger of `triggers` on a table the replica holds.
@@ -103,13 +107,13 @@ fn read_triggers<'a, DB: sql_traits::traits::DatabaseLike>(
         read.push(ReadTrigger {
             trigger,
             run: trigger_chain(function, schema, options)?,
-            left_out: definer_hidden_read(
+            left_out: left_to_server(
                 crate::impls::batch_cache::HeldTrigger::Written(trigger),
                 || Ok(function),
                 schema,
                 options,
             )?
-            .is_some(),
+            .map(|left| left.roles),
         });
     }
     Ok(read)
@@ -160,6 +164,11 @@ fn stale_reads<DB: sql_traits::traits::DatabaseLike>(
     let mut warnings = Vec::new();
     for write in &omitted {
         for reader in &readers {
+            if let (Some(left), Some(run)) = (&write.roles, &reader.roles)
+                && !left.meets(run)
+            {
+                continue;
+            }
             let mut through: Option<&[String]> = None;
             let mut columns = BTreeSet::new();
             let mut whole = false;
@@ -191,11 +200,25 @@ fn stale_reads<DB: sql_traits::traits::DatabaseLike>(
     Ok(warnings)
 }
 
-/// Adds to `omitted` that `writer` changes `changes` of `relation`.
-fn add(omitted: &mut Vec<Omitted>, writer: &Writer, relation: String, changes: Columns) {
+/// Adds to `omitted` that `writer` changes `changes` of `relation` for
+/// `roles`.
+fn add(
+    omitted: &mut Vec<Omitted>,
+    writer: &Writer,
+    relation: String,
+    changes: Columns,
+    roles: Option<&RoleSet>,
+) {
     match omitted.iter_mut().find(|known| known.writer == *writer && known.relation == relation) {
         Some(known) => known.changes.extend(changes),
-        None => omitted.push(Omitted { writer: writer.clone(), relation, changes }),
+        None => {
+            omitted.push(Omitted {
+                writer: writer.clone(),
+                relation,
+                changes,
+                roles: roles.cloned(),
+            });
+        }
     }
 }
 
@@ -252,18 +275,18 @@ fn omitted_writes<DB: sql_traits::traits::DatabaseLike>(
                 ),
                 table: table.table_name().to_owned(),
             };
-            add(&mut omitted, &writer, table.stored_table_name().into_owned(), changes);
+            add(&mut omitted, &writer, table.stored_table_name().into_owned(), changes, None);
         }
     }
     for ReadTrigger { trigger, run, left_out } in triggers {
-        let (true, Some((_, chain))) = (left_out, run) else { continue };
+        let (Some(roles), Some((_, chain))) = (left_out, run) else { continue };
         let writer = Writer {
             construct: "TRIGGER",
             name: last_ident_value_or_display(&trigger.name),
             table: last_ident_value_or_display(&trigger.table_name),
         };
         for relation in &chain.written {
-            add(&mut omitted, &writer, relation.clone(), Columns::Row);
+            add(&mut omitted, &writer, relation.clone(), Columns::Row, Some(roles));
         }
     }
     Ok(omitted)
@@ -283,8 +306,12 @@ fn readers<DB: sql_traits::traits::DatabaseLike>(
         }
     }
     for ReadTrigger { trigger, run, left_out } in triggers {
-        // A trigger left to the server never runs on the replica.
-        let (false, Some((function, chain))) = (left_out, run) else { continue };
+        // A trigger left to the server for every role never runs on the
+        // replica.
+        if left_out.as_ref().is_some_and(RoleSet::is_every) {
+            continue;
+        }
+        let Some((function, chain)) = run else { continue };
         let Some(record) = last_ident(&trigger.table_name).map(fold) else { continue };
         let events: Vec<Event> = trigger.events.iter().map(Event::of).collect();
         let body = (chain.old.clone(), chain.new.clone());
@@ -301,6 +328,7 @@ fn readers<DB: sql_traits::traits::DatabaseLike>(
             name: last_ident_value_or_display(&trigger.name),
             table: last_ident_value_or_display(&trigger.table_name),
             reads,
+            roles: left_out.map(|left| left.complement()),
         });
     }
     Ok(readers)
@@ -369,6 +397,7 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
             name: name.map(Cow::into_owned).unwrap_or_default(),
             table: declared.clone(),
             reads,
+            roles: None,
         }
     };
     let mut policies: Vec<Reader> = Vec::new();
@@ -378,14 +407,7 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
         let reads = expression_reads(&condition, stored.then_some(&*own), schema, options)?;
         match policies.iter_mut().find(|policy| policy.name == name) {
             Some(policy) => policy.reads.extend(reads),
-            None => {
-                policies.push(Reader {
-                    construct: "POLICY",
-                    name: name.to_owned(),
-                    table: declared.clone(),
-                    reads,
-                });
-            }
+            None => policies.push(reader("POLICY", Some(Cow::Borrowed(name)), reads)),
         }
     }
     readers.append(&mut policies);
@@ -461,6 +483,7 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
             ),
             table: declared.clone(),
             reads,
+            roles: None,
         });
     }
     Ok(())
