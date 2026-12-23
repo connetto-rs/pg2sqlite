@@ -50,18 +50,14 @@ jobs:
         with:
           tool: cargo-llvm-cov,nextest
 
-      # `Cargo.lock` is not committed, and the cache key hashes it.
-      - name: Resolve dependencies
-        run: cargo generate-lockfile
-
-      # Holds the dependencies only. The key covers the lockfile, the manifests,
-      # the compiler and the `CARGO*` and `RUST*` variables, and `shared-key`
-      # names what the build command adds to them.
+      # `shared-key` names the instrumentation and features, which the action's own key does not see.
+      # Only `main` saves, since an entry per pull request would evict the others.
       - name: Cache instrumented dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: llvm-cov-release-all-features
           workspaces: ". -> target/llvm-cov-target"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the instrumented tests
         run: cargo llvm-cov nextest-archive --release --all-features --workspace --archive-file tests.tar.zst
@@ -125,10 +121,8 @@ jobs:
         with:
           name: tests
 
-      # Nextest runs each test in its own process. `%4m` merges their profiles
-      # into a pool of four files per binary instead of one file per process.
-      # A run that also reports would clean the workspace first, which resolves
-      # every dependency, so the report is its own command.
+      # `%4m` pools the profiles, since nextest's process per test would write one file each.
+      # Reporting in the same command would clean the workspace and fetch every dependency.
       - name: Run tests under coverage
         env:
           PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
