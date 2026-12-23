@@ -164,7 +164,8 @@ pub enum Error {
     /// none.
     #[error(
         "{reading} is the acting role, and this translation names none. Name the deployment \
-         acting role the replica serves with `with_acting_role(...)`."
+         acting role the replica serves with `with_acting_role(...)`, or the function answering \
+         it on each connection with `with_runtime_role_function(...)`."
     )]
     ActingRoleRequired {
         /// What the statement reads, as it is written.

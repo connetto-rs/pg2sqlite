@@ -57,7 +57,7 @@ impl<'d, DB: sql_traits::traits::DatabaseLike> Answerers<'d, DB> {
         Some(Self {
             schemas: schemas.iter().map(|schema| (address(&**schema), &**schema)).collect(),
             deployment: options.get_deployment()?,
-            role: options.get_acting_role(),
+            role: options.role_in_force(),
             by_schema: RefCell::default(),
         })
     }

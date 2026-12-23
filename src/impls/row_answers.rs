@@ -1,0 +1,220 @@
+//! What row-level security applies to a table for each role, settled once per
+//! role and statement shape and kept for the batch.
+
+use alloc::rc::Rc;
+
+use sql_traits::{
+    structs::{ActingRole, GatedCommand, PolicyClause, RowGate, RowStatement, RowVersion},
+    traits::{DatabaseLike, PolicyLike, TableLike},
+};
+use sqlparser::ast::Expr;
+
+#[cfg(not(feature = "std"))]
+use crate::no_std::prelude::*;
+use crate::{
+    errors::Error,
+    impls::{batch_cache::address, translator_impls::rls::row_security_for},
+    options::TranslationContext,
+};
+
+/// What row-level security applies to one statement shape for one role, the
+/// policies named by their position on the table.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RowAnswer {
+    /// The role is exempt, so every row passes.
+    Exempt,
+    /// The gates a row passes.
+    Gated(Vec<GateAnswer>),
+}
+
+/// One gate of a [`RowAnswer`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GateAnswer {
+    command: GatedCommand,
+    row: RowVersion,
+    permissive: Vec<(usize, PolicyClause)>,
+    restrictive: Vec<(usize, PolicyClause)>,
+}
+
+/// What row-level security applies to one statement shape, for one role.
+pub(crate) enum Rows<'s, DB: DatabaseLike> {
+    /// The role is exempt, so every row passes.
+    Exempt,
+    /// The gates a row passes.
+    Gated(Vec<PolicyGate<'s, DB>>),
+}
+
+/// The policies one row version passes.
+pub(crate) struct PolicyGate<'s, DB: DatabaseLike> {
+    command: GatedCommand,
+    row: RowVersion,
+    permissive: Vec<GateTerm<'s, DB>>,
+    restrictive: Vec<GateTerm<'s, DB>>,
+}
+
+/// One policy's clause in a gate, `USING` where a check falls back to it.
+pub(crate) struct GateTerm<'s, DB: DatabaseLike> {
+    policy: &'s DB::Policy,
+    clause: PolicyClause,
+    expression: &'s Expr,
+}
+
+impl<'s, DB: DatabaseLike> Rows<'s, DB> {
+    /// The gate `command`'s policies put on `row`, or `None` where the role is
+    /// exempt or the statement puts no such gate.
+    pub(crate) fn gate(
+        &self,
+        command: GatedCommand,
+        row: RowVersion,
+    ) -> Option<&PolicyGate<'s, DB>> {
+        match self {
+            Self::Exempt => None,
+            Self::Gated(gates) => {
+                gates.iter().find(|gate| gate.command == command && gate.row == row)
+            }
+        }
+    }
+
+    /// Whether no policy at all gates `command`'s `row`, which PostgreSQL
+    /// reports as the command having no policy.
+    pub(crate) fn has_no_policy(&self, command: GatedCommand, row: RowVersion) -> bool {
+        self.gate(command, row)
+            .is_some_and(|gate| gate.permissive.is_empty() && gate.restrictive.is_empty())
+    }
+}
+
+impl<'s, DB: DatabaseLike> PolicyGate<'s, DB> {
+    pub(crate) fn command(&self) -> GatedCommand {
+        self.command
+    }
+
+    pub(crate) fn row(&self) -> RowVersion {
+        self.row
+    }
+
+    pub(crate) fn permissive(&self) -> &[GateTerm<'s, DB>] {
+        &self.permissive
+    }
+
+    pub(crate) fn restrictive(&self) -> &[GateTerm<'s, DB>] {
+        &self.restrictive
+    }
+}
+
+impl<'s, DB: DatabaseLike> GateTerm<'s, DB> {
+    pub(crate) fn policy(&self) -> &'s DB::Policy {
+        self.policy
+    }
+
+    pub(crate) fn clause(&self) -> PolicyClause {
+        self.clause
+    }
+
+    pub(crate) fn expression(&self) -> &'s Expr {
+        self.expression
+    }
+}
+
+/// What row-level security applies to `statement` on `table` for `role`, kept
+/// for the batch `options` translates when it holds `schema`.
+///
+/// # Errors
+///
+/// Refuses policies PostgreSQL cannot settle for `role` or finds recursive,
+/// and propagates a lookup failure.
+pub(crate) fn row_answer<'s, DB: DatabaseLike>(
+    table: &'s DB::Table,
+    schema: &'s DB,
+    statement: RowStatement,
+    role: ActingRole<'s, <DB as DatabaseLike>::Role>,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Rc<RowAnswer>, Error> {
+    let role_address = match role {
+        ActingRole::Declared(role) => Some(address(role)),
+        ActingRole::Public => None,
+    };
+    let at = (address(schema), address(table), role_address);
+    let cache = options.batch_cache();
+    if let Some(kept) = cache.borrow().row_answers.of(at, statement) {
+        return Ok(kept);
+    }
+    let answer = Rc::new(row_security_for(table, schema, statement, role)?);
+    let mut cache = cache.borrow_mut();
+    if cache.holds(at.0) {
+        cache.row_answers.keep(at, statement, Rc::clone(&answer));
+    }
+    Ok(answer)
+}
+
+/// [`row_answer`] with each policy it names.
+///
+/// # Errors
+///
+/// As [`row_answer`].
+pub(crate) fn settled_rows<'s, DB: DatabaseLike>(
+    table: &'s DB::Table,
+    schema: &'s DB,
+    statement: RowStatement,
+    role: ActingRole<'s, <DB as DatabaseLike>::Role>,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Rows<'s, DB>, Error> {
+    let answer = row_answer(table, schema, statement, role, options)?;
+    let RowAnswer::Gated(gates) = &*answer else { return Ok(Rows::Exempt) };
+    let policies: Vec<&'s DB::Policy> = table.policies(schema)?.collect();
+    let terms = |answers: &[(usize, PolicyClause)]| {
+        answers
+            .iter()
+            .map(|&(position, clause)| {
+                let policy = policies[position];
+                let expression = match clause {
+                    PolicyClause::Using => policy.using_clause(schema)?,
+                    PolicyClause::WithCheck => policy.check_clause(schema)?,
+                }
+                .expect("a gate names a clause the policy writes")
+                .expression();
+                Ok(GateTerm { policy, clause, expression })
+            })
+            .collect::<Result<Vec<_>, Error>>()
+    };
+    gates
+        .iter()
+        .map(|gate| {
+            Ok(PolicyGate {
+                command: gate.command,
+                row: gate.row,
+                permissive: terms(&gate.permissive)?,
+                restrictive: terms(&gate.restrictive)?,
+            })
+        })
+        .collect::<Result<_, Error>>()
+        .map(Rows::Gated)
+}
+
+impl RowAnswer {
+    /// `gates` with each policy named by its position in `policies`.
+    pub(crate) fn gated<P>(gates: &[RowGate<'_, P>], policies: &[&P]) -> Self {
+        Self::Gated(gates.iter().map(|gate| gate_answer(gate, policies)).collect())
+    }
+}
+
+/// `gate` with each policy named by its position in `policies`.
+fn gate_answer<P>(gate: &RowGate<'_, P>, policies: &[&P]) -> GateAnswer {
+    let positions = |terms: &[sql_traits::structs::GateTerm<'_, P>]| {
+        terms
+            .iter()
+            .map(|term| {
+                let position = policies
+                    .iter()
+                    .position(|policy| core::ptr::eq(*policy, term.policy()))
+                    .expect("a table's gate names the table's own policies");
+                (position, term.clause())
+            })
+            .collect()
+    };
+    GateAnswer {
+        command: gate.command(),
+        row: gate.row(),
+        permissive: positions(gate.permissive()),
+        restrictive: positions(gate.restrictive()),
+    }
+}

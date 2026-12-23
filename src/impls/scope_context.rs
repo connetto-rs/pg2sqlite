@@ -454,10 +454,19 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
         let read = session_variable::session_read(node)?;
         // A read the replica cannot answer stays, and its translation refuses
         // it.
-        let Ok(Expr::Value(answer)) =
-            session_variable::translate_session_read(&read, self.scope.schema, self.scope.options)
-        else {
+        let answer =
+            session_variable::translate_session_read(&read, self.scope.schema, self.scope.options);
+        let Ok(Expr::Value(answer)) = answer else {
             return match read {
+                // A runtime role function answers one role a connection.
+                SessionRead::ActingRole(_) if answer.is_ok() => {
+                    Some(
+                        Evaluation::unknown(Type::Builtin(BuiltinType::Name))
+                            .with_null(false)
+                            .with_raises(Raises::Never)
+                            .with_collation(TextRules::C),
+                    )
+                }
                 SessionRead::ServerSetting(name) if readable_by_every_role(&name) => {
                     Some(
                         Evaluation::unknown(Type::Builtin(BuiltinType::Text))

@@ -121,6 +121,12 @@ pub struct Pg2SqliteOptions {
     readonly_deny_trigger_suffix: String,
     /// The deployment acting role this translation runs as.
     acting_role: Option<String>,
+    /// The caller-registered function answering the role a connection acts
+    /// as. Set via `with_runtime_role_function`.
+    runtime_role_function: Option<String>,
+    /// The acting role the current pass of a translation serving every
+    /// acting role runs as.
+    pass_role: Option<String>,
     /// The role the schema's statements run as, owning what they create.
     schema_owner_role: Option<String>,
     /// The SQLite functions answering the deployment's session settings.
@@ -186,6 +192,9 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             rls_table_suffix: String::arbitrary(u)?,
             readonly_deny_trigger_suffix: String::arbitrary(u)?,
             acting_role: Option::<String>::arbitrary(u)?,
+            // Refused without a deployment.
+            runtime_role_function: None,
+            pass_role: None,
             schema_owner_role: Option::<String>::arbitrary(u)?,
             session_variables: Vec::<SessionVariableMapping>::arbitrary(u)?,
             deployment: None,
@@ -222,6 +231,8 @@ impl Default for Pg2SqliteOptions {
             rls_table_suffix: "_rls".to_string(),
             readonly_deny_trigger_suffix: "__readonly".to_string(),
             acting_role: None,
+            runtime_role_function: None,
+            pass_role: None,
             schema_owner_role: None,
             session_variables: Vec::new(),
             deployment: None,
@@ -1972,6 +1983,57 @@ impl Pg2SqliteOptions {
     /// Returns the acting role this translation runs as.
     pub fn get_acting_role(&self) -> Option<&str> {
         self.acting_role.as_deref()
+    }
+
+    #[must_use]
+    /// Names the SQLite function every connection registers to answer the
+    /// role it acts as, so that one translation serves every acting role of
+    /// the deployment passed with [`with_deployment`](Self::with_deployment).
+    ///
+    /// `current_user`, `current_role`, `user` and `current_setting('role')`
+    /// read the function. A statement reading one of them fails when the
+    /// function answers `NULL` or a role the deployment does not declare. In
+    /// a body running as its owner, such as a `SECURITY DEFINER` function,
+    /// the first three stay the owner's name. `current_setting('role')` is
+    /// refused when the login role is an acting role, since a request may act
+    /// as it without `SET ROLE`.
+    ///
+    /// The function takes no argument and answers text, the same on every
+    /// call of a connection. SQLite refuses it in a view or a trigger under
+    /// `PRAGMA trusted_schema = OFF` unless it is registered as innocuous.
+    ///
+    /// The translation is refused where the acting roles need different SQL,
+    /// as when their grants on a table or the policies binding them differ,
+    /// and with [`with_acting_role`](Self::with_acting_role), which names one
+    /// role. A query or a write translated on its own through
+    /// [`Translator`](crate::traits::Translator) is refused, since what it
+    /// may touch depends on the acting role.
+    pub fn with_runtime_role_function(mut self, name: impl Into<String>) -> Self {
+        self.runtime_role_function = Some(name.into());
+        self
+    }
+
+    #[must_use]
+    /// Returns the function answering the role a connection acts as.
+    pub fn get_runtime_role_function(&self) -> Option<&str> {
+        self.runtime_role_function.as_deref()
+    }
+
+    /// These options for the pass of a translation serving every acting role
+    /// that runs as `role`.
+    pub(crate) fn in_pass_as(mut self, role: &str) -> Self {
+        self.pass_role = Some(role.to_owned());
+        self
+    }
+
+    /// The role the translation settles role-dependent answers for, that of
+    /// the current pass under a runtime role function and the acting role
+    /// otherwise.
+    pub(crate) fn role_in_force(&self) -> Option<&str> {
+        match self.runtime_role_function {
+            Some(_) => self.pass_role.as_deref(),
+            None => self.acting_role.as_deref(),
+        }
     }
 
     #[must_use]

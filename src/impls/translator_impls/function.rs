@@ -1339,6 +1339,7 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
         || options.get_uuid_v7_function_name().is_some_and(matches)
         || options.get_uuid_text_to_blob_function_name().is_some_and(matches)
         || options.get_session_variables().iter().any(|m| matches(&m.sqlite_function))
+        || options.get_runtime_role_function().is_some_and(matches)
         || options
             .get_case_fold_functions()
             .is_some_and(|functions| matches(&functions.lower) || matches(&functions.upper))

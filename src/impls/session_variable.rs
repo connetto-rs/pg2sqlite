@@ -2,8 +2,9 @@
 //! the replica itself.
 //!
 //! The role keywords become the names the deployment and `with_acting_role`
-//! give, and so does `current_setting('role')`, the role a request selected
-//! with `SET ROLE`. A custom setting becomes the call a mapping pairs it with,
+//! give, or a reading of the function `with_runtime_role_function` names, and
+//! so does `current_setting('role')`, the role a request selected with `SET
+//! ROLE`. A custom setting becomes the call a mapping pairs it with,
 //! read only the way the deployment declares it, and refused in either
 //! direction otherwise. One of PostgreSQL's own settings becomes the literal
 //! the replica answers it with, or is refused when the replica has no faithful
@@ -20,10 +21,10 @@ use sql_traits::{
     utils::walk::walk_mut,
 };
 use sqlparser::ast::{
-    AccessExpr, BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, InTarget, ObjectName, Query, Select,
-    SelectItem, SetExpr, Subscript, TableAlias, TableFactor, TableWithJoins, Value, ValueWithSpan,
-    WildcardAdditionalOptions,
+    AccessExpr, BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, InTarget, ObjectName, Query,
+    Select, SelectItem, SetExpr, Subscript, TableAlias, TableFactor, TableWithJoins, Value,
+    ValueWithSpan, WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -38,6 +39,7 @@ use crate::{
         query_builder::{
             from_relation, make_query, make_simple_select, single_expr_query, table_function_factor,
         },
+        translator_impls::expr::raised_error,
         type_kind::{TypeKind, written_type},
     },
     options::Pg2SqliteOptions,
@@ -144,7 +146,19 @@ fn deployment<'o>(
 fn acting_role_in_deployment(
     options: &Pg2SqliteOptions,
 ) -> Result<Option<(&str, &Deployment)>, Error> {
-    let Some(role) = options.get_acting_role() else { return Ok(None) };
+    let Some(role) = options.role_in_force() else {
+        return match options.get_runtime_role_function() {
+            Some(function) => {
+                Err(Error::forward_refusal(format!(
+                    "This statement depends on the acting role, which {function}() answers for \
+                     each connection, and a statement translated on its own is not checked for \
+                     every acting role of the deployment. Translate it in a batch, with \
+                     translate_with_schema(...) against the schema it runs on."
+                )))
+            }
+            None => Ok(None),
+        };
+    };
     let deployment = deployment(options, &format_args!("with_acting_role('{role}')"))?;
     if deployment.acting_roles().any(|declared| declared == role) {
         Ok(Some((role, deployment)))
@@ -154,6 +168,27 @@ fn acting_role_in_deployment(
             declared: deployment.acting_roles().collect::<Vec<_>>().join(", "),
         })
     }
+}
+
+/// Refuses a runtime role function named without a deployment declaring the
+/// roles it answers, or beside one acting role.
+pub(crate) fn check_runtime_role(options: &Pg2SqliteOptions) -> Result<(), Error> {
+    let Some(function) = options.get_runtime_role_function() else { return Ok(()) };
+    deployment(options, &format_args!("with_runtime_role_function('{function}')"))?;
+    match options.get_acting_role() {
+        Some(role) => Err(runtime_role_beside(function, role)),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of naming the acting role `role` beside the runtime role
+/// function `function`.
+pub(crate) fn runtime_role_beside(function: &str, role: &str) -> Error {
+    Error::forward_refusal(format!(
+        "with_runtime_role_function('{function}') translates for every acting role of the \
+         deployment, and the translation names the one role '{role}'. Name either the function \
+         or the role."
+    ))
 }
 
 /// Refuses a deployment naming a role `schema` does not declare, the login
@@ -169,6 +204,20 @@ fn resolve_roles<DB: sql_traits::traits::DatabaseLike>(
         Some(role) => Err(Error::DeploymentRoleNotDeclared { role: role.to_string() }),
         None => Ok(()),
     }
+}
+
+/// The deployment's acting roles, in declaration order.
+///
+/// # Errors
+///
+/// Refuses options naming no deployment and a role `schema` does not declare.
+pub(crate) fn declared_roles<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Vec<&'s <DB as DatabaseLike>::Role>, Error> {
+    let deployment = deployment(options, &"with_runtime_role_function(...)")?;
+    resolve_roles(deployment, schema)?;
+    Ok(deployment.acting_roles().filter_map(|role| schema.role(role)).collect())
 }
 
 /// The acting role this translation runs as, declared in `schema`.
@@ -246,6 +295,34 @@ fn role_literal<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Expr, Error> {
     resolve_roles(deployment, schema)?;
     Ok(string_literal(name))
+}
+
+/// What the replica answers for the acting role `role`. Under a runtime role
+/// function that is the role the function answers, and a function answering no
+/// acting role of `deployment` fails the statement, since a `NULL` would let
+/// a row through a predicate such as `owner IS DISTINCT FROM current_user`.
+fn acting_role_answer<DB: sql_traits::traits::DatabaseLike>(
+    role: &str,
+    deployment: &Deployment,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Expr, Error> {
+    let Some(function) = options.get_runtime_role_function() else {
+        return role_literal(role, deployment, schema);
+    };
+    resolve_roles(deployment, schema)?;
+    Ok(Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: Some(Box::new(simple_function_expr(function, vec![], None))),
+        conditions: deployment
+            .acting_roles()
+            .map(|role| CaseWhen { condition: string_literal(role), result: string_literal(role) })
+            .collect(),
+        else_result: Some(Box::new(raised_error(&format!(
+            "{function}() answers no acting role of the deployment"
+        )))),
+    })
 }
 
 /// What the replica answers for PostgreSQL's own setting `name`, when it has a
@@ -508,8 +585,10 @@ pub(crate) fn translate_session_read<DB: sql_traits::traits::DatabaseLike>(
         SessionRead::ActingRole(spelling) => {
             let (role, deployment) = acting_role_in_deployment(options)?
                 .ok_or_else(|| Error::ActingRoleRequired { reading: (*spelling).to_string() })?;
-            let role = options.running_as().map_or(role, |owner| owner.name());
-            return role_literal(role, deployment, schema);
+            return match options.running_as() {
+                Some(owner) => role_literal(owner.name(), deployment, schema),
+                None => acting_role_answer(role, deployment, schema, options),
+            };
         }
         SessionRead::LoginRole => {
             let deployment = deployment(options, &"session_user")?;
@@ -517,7 +596,7 @@ pub(crate) fn translate_session_read<DB: sql_traits::traits::DatabaseLike>(
         }
         SessionRead::SelectedRole => {
             let (role, deployment) = selected_role(options, "")?;
-            return role_literal(role, deployment, schema);
+            return acting_role_answer(role, deployment, schema, options);
         }
         SessionRead::Setting(name) => name,
         SessionRead::ServerSetting(name) => return server_setting(name, "").map(string_literal),

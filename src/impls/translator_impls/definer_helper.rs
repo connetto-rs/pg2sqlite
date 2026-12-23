@@ -391,7 +391,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
              setting. Pass it with with_deployment(...)."
         )));
     };
-    let role = options.get_acting_role();
+    let role = options.role_in_force();
     let set = arguments
         .and_then(|arguments| {
             options
