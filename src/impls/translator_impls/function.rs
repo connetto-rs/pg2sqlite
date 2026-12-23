@@ -2518,6 +2518,29 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             FunctionTranslation::NumericNullIf => {
                 reject_over_on_scalar(&func)?;
                 let arguments = extract_exactly(&func.args, 2, "nullif")?;
+                // Two temporal types are compared in the wider one, and the
+                // answer stays in the first operand's own.
+                if let [Some(first), Some(second)] =
+                    [arguments[0], arguments[1]].map(|side| temporal_kind_of(side, schema, options))
+                    && first != second
+                {
+                    if !is_replayable(arguments[0], options) {
+                        return Err(reject_duplicated_operand("nullif", arguments[0]));
+                    }
+                    let equal = super::expr::translate_binary_op(
+                        arguments[0],
+                        &BinaryOperator::Eq,
+                        arguments[1],
+                        schema,
+                        options,
+                        emit,
+                    )?;
+                    return Ok(case_when(
+                        equal,
+                        Expr::Value(Value::Null.with_empty_span()),
+                        Some(arguments[0].translate_with_warnings(schema, options, emit)?),
+                    ));
+                }
                 let storage = arguments
                     .iter()
                     .filter_map(|argument| scale_of(argument, schema, options))
