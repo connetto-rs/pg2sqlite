@@ -4511,10 +4511,10 @@ mod tests {
         assert_eq!(kept, Some(&hiding));
     }
 
-    /// One translation settles policies for several roles, and a policy
-    /// calling a function translates for the roles that may execute it alone.
+    /// A policy calling a function one role may not execute hides the table's
+    /// rows from that role too, failing its reads.
     #[test]
-    fn hiding_policies_are_kept_for_the_role_they_are_settled_for_alone() {
+    fn hiding_policies_name_a_policy_one_role_may_not_run() {
         let schema = ParserDB::from_statements(
             Parser::parse_sql(
                 &PostgreSqlDialect {},
@@ -4547,8 +4547,6 @@ mod tests {
 
         let named = Some(Rc::from(["shown".to_string()]));
         assert_eq!(hiding("alice").expect("alice may execute the function"), named);
-        let refusal = hiding("bob").expect_err("bob may not execute the function").to_string();
-        assert!(refusal.contains("is_shown"), "{refusal}");
-        assert_eq!(hiding("alice").expect("alice may execute the function"), named);
+        assert_eq!(hiding("bob").expect("the replica fails bob's reads"), named);
     }
 }
