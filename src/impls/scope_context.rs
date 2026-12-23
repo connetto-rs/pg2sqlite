@@ -442,13 +442,10 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
             .filter_map(|operand| Some(self.type_of(operand)?.to_string()))
             .collect();
         let names: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
-        if let Some(ty) = self
-            .schema
-            .common_type_name(&names)
-            .and_then(|name| builtin_type(&parse_type_name(&name)?))
-        {
-            self.settle(operands, ty.pg_type());
-        }
+        let common = self.schema.common_type_name(&names);
+        let common = common.and_then(|name| builtin_type(&parse_type_name(&name)?));
+        let Some(ty) = common else { return };
+        self.settle(operands, ty.pg_type());
     }
 
     /// Reads the operands `node` compares or joins.

@@ -9,7 +9,7 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
 
 use crate::helpers::{
     apply_translated_ddl, apply_translated_ddl_parserdb, catalogs::translate_on_server, deployment,
-    establish_connection, postgres::ServerDatabase,
+    establish_connection, postgres::ServerDatabase, run_translated::run_translated_utc,
 };
 
 const OWNER: &str = "f7d8be13-2a72-5104-bd02-7a5964737a91";
@@ -220,4 +220,19 @@ fn a_policy_compares_a_literal_in_the_stored_form() {
         }
     }
     assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
+fn a_date_beside_an_instant_keeps_the_time_of_day() {
+    for (condition, expected) in [
+        ("today IN (now())", "0"),
+        ("today BETWEEN now() AND now()", "0"),
+        ("today IS DISTINCT FROM now()", "1"),
+    ] {
+        let rows = run_translated_utc(&format!(
+            "CREATE TABLE days (today DATE); INSERT INTO days VALUES (CURRENT_DATE);
+             SELECT {condition} FROM days;"
+        ));
+        assert_eq!(rows, [Some(expected.to_owned())], "{condition}");
+    }
 }
