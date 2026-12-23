@@ -37,7 +37,7 @@ use crate::{
             nulls_not_distinct::{companion_index, index_column},
             postgis,
             rls::{generated_key_column, generated_table_column, resolve_trigger_table_name},
-            unbound_rows::Marker,
+            unbound_rows::UnboundPart,
         },
         type_kind::TypeKind,
     },
@@ -819,23 +819,23 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
         unqualify_own_columns(&mut predicate, &self.table_name);
 
         // A column the acting role cannot read arrives NULL in every row the
-        // server delivers, so a companion making NULLs collide over one would
-        // refuse the second such row, unless a marker keeps that row apart.
+        // server delivers, so a key where those NULLs collide would refuse the
+        // second such row, unless its last part keeps that row apart.
         let withheld = super::withheld::Withheld::of_named(&self.table_name, schema, options)?;
-        let marker = |nulls_collide| {
+        let unbound = |nulls_collide| {
             let keys = self.columns.iter().map(|key| &key.column.expr);
-            Marker::of_key(keys, self.predicate.as_ref(), nulls_collide, &withheld, options)
+            UnboundPart::of_key(keys, self.predicate.as_ref(), nulls_collide, &withheld, options)
         };
+        let companion_end = unbound(true);
         let companion = if self.unique
             && self.nulls_distinct == Some(false)
-            && (options.get_runtime_role_function().is_some()
-                || !self.columns.iter().any(|key| withheld.read_by(&key.column.expr)))
+            && !matches!(companion_end, Some(UnboundPart::Null))
         {
             companion_index(
                 &last_ident_value_or_display(name),
                 &backing_table,
                 &columns,
-                marker(true).as_ref(),
+                companion_end.as_ref(),
                 indexed_source,
                 schema,
                 predicate.clone(),
@@ -845,9 +845,9 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
             None
         };
         if self.unique
-            && let Some(marker) = marker(false)
+            && let Some(end) = unbound(false)
         {
-            columns.push(index_column(Expr::Identifier(marker.ident())));
+            columns.push(index_column(end.expression()));
         }
 
         // Regular index - translate normally, explicitly dropping PG-only
