@@ -346,6 +346,7 @@ mod test_statement_filtering;
 mod test_statement_param_conversion;
 mod test_statistical_aggregates;
 mod test_storage_wrappers;
+mod test_stored_form_beside_operands;
 mod test_string_agg;
 mod test_string_functions;
 mod test_subsecond_precision;

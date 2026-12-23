@@ -1130,8 +1130,8 @@ fn translate_distinct_comparison<DB: sql_traits::traits::DatabaseLike>(
     } else {
         let tl = left.translate_with_warnings(schema, options, emit)?;
         let tr = right.translate_with_warnings(schema, options, emit)?;
-        let tl = convert_beside_column_expr(right, tl, left, schema, options)?;
-        let tr = convert_beside_column_expr(left, tr, right, schema, options)?;
+        let tl = convert_beside_column_expr(right, tl, schema, options)?;
+        let tr = convert_beside_column_expr(left, tr, schema, options)?;
         (tl, tr)
     };
     Ok(if is_not_distinct { null_safe_eq(l, r) } else { null_safe_neq(l, r) })
@@ -2796,26 +2796,25 @@ fn scalar_times_interval(expr: &Expr) -> Option<(&Expr, &Interval)> {
     None
 }
 
-/// Whether a literal beside a column of this type has to be examined before
-/// the comparison is emitted.
+/// Converts `value`, compared with `column_expr` and already translated, to
+/// the storage type of that column.
 ///
-/// A float column's literal may be a non-finite special SQLite cannot hold,
-/// and a bit column's literal is either PostgreSQL's `B'...'`/`X'...'`
-/// spelling or a digit string that has to be valid. Both are decided by
-/// [`convert_value_for_column_type`](crate::impls::shared_helpers::convert_value_for_column_type).
-/// Converts `value` to the storage type of `column_expr` (already translated).
+/// PostgreSQL compares under the column's type without its precision, so a
+/// date or time is brought to the stored form unrounded.
 fn convert_beside_column_expr<DB: sql_traits::traits::DatabaseLike>(
     column_expr: &Expr,
     value: Expr,
-    source_value: &Expr,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, crate::errors::Error> {
-    use crate::impls::shared_helpers::convert_value_for_column_type;
-    // Resolve the column's declared PostgreSQL type from scope, then delegate.
-    // Errors mean the reference cannot be resolved (no refusal: not our
-    // position).
-    let data_type = declared_in_scope(
+    use crate::impls::{
+        datetime_helpers::is_canonical_timestamptz_call,
+        shared_helpers::{ZoneSite, convert_temporal_value, convert_value_for_column_type},
+        temporal_literals::{TemporalLiteralKind, temporal_literal_kind},
+        type_kind::written_type,
+    };
+    // A reference the scope does not resolve is refused where it is translated.
+    let Some(data_type) = declared_in_scope(
         column_expr,
         schema,
         options,
@@ -2823,44 +2822,22 @@ fn convert_beside_column_expr<DB: sql_traits::traits::DatabaseLike>(
         |_, _, _| Ok(None),
     )
     .ok()
-    .flatten();
-    match data_type {
-        // A comparison widens the zoneless column to an instant rather than
-        // narrowing the instant.
-        Some(dt)
-            if crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(
-                crate::impls::type_kind::written_type(&dt, schema).as_ref(),
-                schema,
-            ))
-            .is_some_and(|kind| {
-                !matches!(
-                    kind,
-                    crate::impls::temporal_literals::TemporalLiteralKind::Timestamp {
-                        zoned: true,
-                        ..
-                    },
-                )
-            }) && crate::impls::datetime_helpers::is_canonical_timestamptz_call(&value) =>
-        {
-            Ok(value)
-        }
-        Some(dt) => {
-            crate::impls::shared_helpers::temporal_precision_replay_refusal(
-                source_value,
-                crate::impls::type_kind::written_type(&dt, schema).as_ref(),
-                schema,
-                options,
-            )?;
-            convert_value_for_column_type(
-                crate::impls::type_kind::written_type(&dt, schema).as_ref(),
-                value,
-                schema,
-                options,
-                Some(crate::impls::shared_helpers::ZoneSite { schema, options }),
-            )
-        }
-        None => Ok(value),
+    .flatten() else {
+        return Ok(value);
+    };
+    let data_type = written_type(&data_type, schema);
+    let site = Some(ZoneSite { schema, options });
+    let Some(kind) = temporal_literal_kind(&TypeKind::of(data_type.as_ref(), schema)) else {
+        return convert_value_for_column_type(data_type.as_ref(), value, schema, options, site);
+    };
+    // A comparison widens the zoneless column to an instant rather than
+    // narrowing the instant.
+    if !matches!(kind, TemporalLiteralKind::Timestamp { zoned: true, .. })
+        && is_canonical_timestamptz_call(&value)
+    {
+        return Ok(value);
     }
+    convert_temporal_value(kind.unrounded(), value, None, None, None, None, site)
 }
 
 /// Brings two sides of a comparison onto one scale when at least one holds
@@ -3481,56 +3458,6 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             &resolved, left, right, schema, options, emit,
         );
     }
-    if matches!(
-        op,
-        BinaryOperator::Eq
-            | BinaryOperator::NotEq
-            | BinaryOperator::Lt
-            | BinaryOperator::LtEq
-            | BinaryOperator::Gt
-            | BinaryOperator::GtEq
-    ) {
-        let literal_and_operand = if single_quoted_literal(right).is_some() {
-            Some((right, left, false))
-        } else if single_quoted_literal(left).is_some() {
-            Some((left, right, true))
-        } else {
-            None
-        };
-        if let Some((literal, operand, literal_first)) = literal_and_operand
-            && !matches!(operand, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-            && let Some(kind) =
-                crate::impls::temporal_arithmetic::temporal_kind_of(operand, schema, options)
-        {
-            use crate::impls::{
-                temporal_arithmetic::TemporalKind, temporal_literals::TemporalLiteralKind,
-            };
-            let kind = match kind {
-                TemporalKind::Date => TemporalLiteralKind::Date,
-                TemporalKind::Timestamp | TemporalKind::TimestampTz => {
-                    TemporalLiteralKind::Timestamp {
-                        zoned: kind == TemporalKind::TimestampTz,
-                        precision: None,
-                    }
-                }
-                TemporalKind::Time { zoned } => {
-                    TemporalLiteralKind::Time { zoned, precision: None }
-                }
-            };
-            let literal = crate::impls::shared_helpers::normalize_temporal_literal_expr(
-                kind,
-                literal.translate_with_warnings(schema, options, emit)?,
-                Some(crate::impls::shared_helpers::ZoneSite { schema, options }),
-            )?;
-            let operand = operand.translate_with_warnings(schema, options, emit)?;
-            let (left, right) = if literal_first { (literal, operand) } else { (operand, literal) };
-            return Ok(Expr::BinaryOp {
-                left: Box::new(left),
-                op: op.clone(),
-                right: Box::new(right),
-            });
-        }
-    }
     // Interval arithmetic answers before the NUMERIC rules, which would read
     // a scaled factor beside an interval as minor units of a NUMERIC result.
     if matches!(
@@ -3751,13 +3678,13 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             let tr = right.translate_with_warnings(schema, options, emit)?;
             return Ok(Expr::BinaryOp {
                 left: Box::new(if right_is_col {
-                    convert_beside_column_expr(right, tl, left, schema, options)?
+                    convert_beside_column_expr(right, tl, schema, options)?
                 } else {
                     tl
                 }),
                 op: op.clone(),
                 right: Box::new(if left_is_col {
-                    convert_beside_column_expr(left, tr, right, schema, options)?
+                    convert_beside_column_expr(left, tr, schema, options)?
                 } else {
                     tr
                 }),
@@ -4745,9 +4672,7 @@ impl TranslateUnfinished for Expr {
                                 .map(|item| {
                                     let v = scale_or_translate(item, scale, schema, options, emit)?;
                                     if scale.is_none() {
-                                        convert_beside_column_expr(
-                                            operand, v, item, schema, options,
-                                        )
+                                        convert_beside_column_expr(operand, v, schema, options)
                                     } else {
                                         Ok(v)
                                     }
@@ -4789,8 +4714,8 @@ impl TranslateUnfinished for Expr {
                     let high_v = scale_or_translate(high, scale, schema, options, emit)?;
                     let (low_v, high_v) = if scale.is_none() {
                         (
-                            convert_beside_column_expr(operand, low_v, low, schema, options)?,
-                            convert_beside_column_expr(operand, high_v, high, schema, options)?,
+                            convert_beside_column_expr(operand, low_v, schema, options)?,
+                            convert_beside_column_expr(operand, high_v, schema, options)?,
                         )
                     } else {
                         (low_v, high_v)
