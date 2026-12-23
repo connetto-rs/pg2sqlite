@@ -10,7 +10,7 @@ use pg_diesel::{
 };
 
 const _: () = assert!(
-    CATALOG_ROWS_FORMAT_VERSION == 8,
+    CATALOG_ROWS_FORMAT_VERSION == 12,
     "write tables.postcard.lz4 again as tests/it/test_bench_catalog.rs says, then set its format here"
 );
 

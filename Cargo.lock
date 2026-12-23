@@ -1260,7 +1260,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#fba7b59c30ee62af805d92f56be5aca61c18e0c7"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
 dependencies = [
  "diesel",
  "libc",
@@ -1276,7 +1276,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#fba7b59c30ee62af805d92f56be5aca61c18e0c7"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1293,7 +1293,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#fba7b59c30ee62af805d92f56be5aca61c18e0c7"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1304,7 +1304,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#fba7b59c30ee62af805d92f56be5aca61c18e0c7"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1315,7 +1315,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#fba7b59c30ee62af805d92f56be5aca61c18e0c7"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1326,7 +1326,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#fba7b59c30ee62af805d92f56be5aca61c18e0c7"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1337,7 +1337,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#fba7b59c30ee62af805d92f56be5aca61c18e0c7"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1797,7 +1797,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#58cb6c2e6ae45edd428dcf1ced37b3d1a067fc84"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#03090f8376686241fa28969d3f52c6a75188f1c0"
 dependencies = [
  "geometric-traits",
  "once_cell",
