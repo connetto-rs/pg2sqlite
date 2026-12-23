@@ -340,24 +340,6 @@ pub(crate) fn to_char_zone_codes_to_literals(
     Ok(result)
 }
 
-/// The `to_char` format split at its `OF` codes, quoted runs kept whole.
-///
-/// # Errors
-///
-/// Refuses an unterminated quote.
-pub(crate) fn split_at_offset_codes(pg_format: &str) -> Result<Vec<&str>, Error> {
-    let mut segments = Vec::new();
-    let mut start = 0;
-    for (piece, range) in format_pieces(pg_format)? {
-        if piece == FormatPiece::Offset {
-            segments.push(&pg_format[start..range.start]);
-            start = range.end;
-        }
-    }
-    segments.push(&pg_format[start..]);
-    Ok(segments)
-}
-
 /// Copy a quoted run into the format, doubling every `%`.
 ///
 /// SQLite reads a `%` as introducing a specifier and answers NULL for one it

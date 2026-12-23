@@ -12,7 +12,7 @@ use sql_values::postgres::{InputContext, PgTimestampTz};
 use sqlparser::ast::Statement;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness, zone_functions};
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 /// The roles the deployment names, declared for the translation, which reads
 /// them from the schema.
@@ -86,8 +86,7 @@ impl Events {
         sqlite_query(&mut self.replica(roles, options), &query)
     }
 
-    /// The replica's schema under `roles` and `options`, holding the one row,
-    /// on a connection with the zone functions registered.
+    /// The replica's schema under `roles` and `options`, holding the one row.
     pub(super) fn replica(&self, roles: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
         let statements = BothCatalogs::default()
             .sql(&format!("{roles}{TABLE}{GRANT}"))
@@ -95,7 +94,6 @@ impl Events {
             .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"))
             .into_vec();
         let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
-        zone_functions::register(&mut connection);
         apply_with_seed(&mut connection, &statements, |connection| {
             use schema::events;
             diesel::insert_into(events::table)
@@ -255,12 +253,7 @@ pub(super) fn parse_instant(
     }
 }
 
-/// A request acting as `app` in `zone`, with the zone functions named.
-pub(super) fn options(zone: &str) -> Pg2SqliteOptions {
-    zoned(zone).with_time_zone_functions(zone_functions::functions())
-}
-
-/// A request acting as `app` in `zone`, with no zone functions named.
+/// A request acting as `app` in `zone`.
 pub(super) fn zoned(zone: &str) -> Pg2SqliteOptions {
     let deployment = Deployment::new("postgres", ["app"], [])
         .and_then(|deployment| deployment.with_default_time_zone(zone))
@@ -268,10 +261,9 @@ pub(super) fn zoned(zone: &str) -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role("app")
 }
 
-/// The four zones every case runs in, with the options each needs.
-pub(super) fn zones() -> [(&'static str, Pg2SqliteOptions); 4] {
+/// The three zones every case runs in, with the options each needs.
+pub(super) fn zones() -> [(&'static str, Pg2SqliteOptions); 3] {
     [
-        ("Europe/Rome", options("Europe/Rome")),
         ("UTC", zoned("UTC")),
         ("+05:30", zoned("+05:30")),
         ("interval '+05:30'", zoned("interval '+05:30'")),
@@ -358,12 +350,11 @@ pub(super) fn timetz_parts(text: &str) -> (f64, i64) {
 
 /// The expected answers of a case, in the order of [`zones`].
 pub(super) fn expected(
-    rome: &'static str,
     utc: &'static str,
     posix: &'static str,
     interval: &'static str,
-) -> [&'static str; 4] {
-    [rome, utc, posix, interval]
+) -> [&'static str; 3] {
+    [utc, posix, interval]
 }
 
 /// The refusal `expression` meets under `options`.

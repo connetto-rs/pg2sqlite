@@ -13,16 +13,13 @@ const AT_STORED: &str = "2026-10-24 23:30:00.250000+00:00";
 
 const EVENTS: Events = Events::new(AT, AT_STORED);
 
-/// A wall clock cast to an instant names it in the zone, Rome's skipped
-/// 02:30 taking the offset before the change and its repeated 02:30 the one
-/// after.
+/// A wall clock cast to an instant names it in the zone.
 #[test]
 fn a_wall_clock_cast_to_an_instant_reads_in_the_zone() {
     for (expression, expectations) in [
         (
             "ts::timestamptz",
             expected(
-                "2026-10-24 23:30:00+02",
                 "2026-10-24 23:30:00+00",
                 "2026-10-24 23:30:00-05:30",
                 "2026-10-24 23:30:00+05:30",
@@ -31,7 +28,6 @@ fn a_wall_clock_cast_to_an_instant_reads_in_the_zone() {
         (
             "timestamp '2026-03-29 02:30'::timestamptz",
             expected(
-                "2026-03-29 03:30:00+02",
                 "2026-03-29 02:30:00+00",
                 "2026-03-29 02:30:00-05:30",
                 "2026-03-29 02:30:00+05:30",
@@ -40,7 +36,6 @@ fn a_wall_clock_cast_to_an_instant_reads_in_the_zone() {
         (
             "timestamp '2026-10-25 02:30:00.123456'::timestamptz",
             expected(
-                "2026-10-25 02:30:00.123456+01",
                 "2026-10-25 02:30:00.123456+00",
                 "2026-10-25 02:30:00.123456-05:30",
                 "2026-10-25 02:30:00.123456+05:30",
@@ -49,7 +44,6 @@ fn a_wall_clock_cast_to_an_instant_reads_in_the_zone() {
         (
             "date '2026-10-25'::timestamptz",
             expected(
-                "2026-10-25 00:00:00+02",
                 "2026-10-25 00:00:00+00",
                 "2026-10-25 00:00:00-05:30",
                 "2026-10-25 00:00:00+05:30",
@@ -58,7 +52,6 @@ fn a_wall_clock_cast_to_an_instant_reads_in_the_zone() {
         (
             "ts::date::timestamptz",
             expected(
-                "2026-10-24 00:00:00+02",
                 "2026-10-24 00:00:00+00",
                 "2026-10-24 00:00:00-05:30",
                 "2026-10-24 00:00:00+05:30",
@@ -67,7 +60,6 @@ fn a_wall_clock_cast_to_an_instant_reads_in_the_zone() {
         (
             "(ts + interval '1 hour')::timestamptz",
             expected(
-                "2026-10-25 00:30:00+02",
                 "2026-10-25 00:30:00+00",
                 "2026-10-25 00:30:00-05:30",
                 "2026-10-25 00:30:00+05:30",

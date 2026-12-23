@@ -2454,10 +2454,8 @@ pub(crate) fn normalize_temporal_literal_expr<DB: sql_traits::traits::DatabaseLi
     site: Option<ZoneSite<'_, '_, DB>>,
 ) -> Result<Expr, Error> {
     use crate::impls::{
-        expr_helpers::concat,
-        function_helpers::single_quoted_literal,
         temporal_literals::{TemporalLiteralKind, normalize_temporal_literal},
-        zone_clock::{offset_now, zoned_wall_clock},
+        zone_clock::{OffsetForm, zoned_wall_clock},
     };
     let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), span }) = &expr else {
         return Ok(expr);
@@ -2481,11 +2479,7 @@ pub(crate) fn normalize_temporal_literal_expr<DB: sql_traits::traits::DatabaseLi
         return Ok(literal(normalized));
     };
     let zoned = zoned_wall_clock(&operation, "read the UTC offset of", site.schema, site.options)?;
-    let offset = offset_now(zoned);
-    Ok(match single_quoted_literal(&offset) {
-        Some(offset) => literal(format!("{normalized}{offset}")),
-        None => concat(literal(normalized), offset),
-    })
+    Ok(literal(format!("{normalized}{}", zoned.offset(OffsetForm::Stored))))
 }
 
 /// `text`, already in the form a column of `kind` holds, rounded to the
@@ -2530,7 +2524,7 @@ pub(crate) fn convert_temporal_value<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     mut expr: Expr,
     source: Option<crate::impls::timezone::TimestampAwareness>,
-    zone: Option<crate::impls::zone_clock::ZonedWallClock<'_>>,
+    zone: Option<crate::impls::zone_clock::ZonedWallClock>,
     written: Option<&Expr>,
     operation: Option<&str>,
     site: Option<ZoneSite<'_, '_, DB>>,
@@ -2586,9 +2580,8 @@ pub(crate) fn convert_temporal_value<DB: sql_traits::traits::DatabaseLike>(
         let source_expr = expr.clone();
         let value = guarded(expr, &source_expr, &|expr| {
             Ok(match zone {
-                Some(zoned @ ZonedWallClock::Zone(_)) => {
-                    if zoned.instant_reads_twice()
-                        && let (Some(written), Some(options)) = (written, options)
+                Some(zoned @ ZonedWallClock::Offset(_)) => {
+                    if let (Some(written), Some(options)) = (written, options)
                         && !is_replayable(written, options)
                     {
                         return Err(reject_duplicated_operand(
@@ -2626,9 +2619,9 @@ pub(crate) fn convert_temporal_value<DB: sql_traits::traits::DatabaseLike>(
     }
     let source_expr = instant.clone();
     guarded(instant, &source_expr, &|instant| {
-        if let Some(ZonedWallClock::Zone(clock)) = zone {
+        if let Some(ZonedWallClock::Offset(offset)) = zone {
             return zoned_temporal_value(
-                kind, instant, is_text, clock, written, operation, options,
+                kind, instant, is_text, offset, written, operation, options,
             );
         }
         Ok(utc_temporal_value(kind, instant, is_text))
@@ -2728,9 +2721,10 @@ fn utc_temporal_value(
     }
 }
 
-/// [`convert_temporal_value`] of an instant, read from the wall clock of the
-/// request's zone `clock`. `is_text` says whether `instant` is the replica's
-/// own text, which the slicing builders read, or any SQLite time value.
+/// [`convert_temporal_value`] of an instant, read from the wall clock
+/// `offset` seconds east of UTC. `is_text` says whether `instant` is the
+/// replica's own text, which the slicing builders read, or any SQLite time
+/// value.
 ///
 /// # Errors
 ///
@@ -2739,18 +2733,20 @@ fn zoned_temporal_value<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     instant: Expr,
     is_text: bool,
-    clock: crate::impls::zone_clock::ZoneClock<'_>,
+    offset: i32,
     written: Option<&Expr>,
     operation: Option<&str>,
     options: Option<&crate::options::TranslationContext<'_, DB>>,
 ) -> Result<Expr, Error> {
     use crate::impls::{
-        datetime_helpers::{round_instant, round_time_of_instant, time_of_day},
+        datetime_helpers::{
+            local_timestamp_text, round_instant, round_time_of_instant, time_of_day,
+        },
         expr_helpers::concat,
         function_helpers::{simple_function_expr, string_literal},
         replay::{is_replayable, reject_duplicated_operand},
         temporal_literals::TemporalLiteralKind,
-        zone_clock::{OffsetForm, ZoneClock, ZonedWallClock, offset_text},
+        zone_clock::{OffsetForm, offset_text, shift_modifier},
     };
     // A form naming the operand more than once refuses one it cannot replay.
     // The replica's own text was checked before it got here.
@@ -2763,56 +2759,45 @@ fn zoned_temporal_value<DB: sql_traits::traits::DatabaseLike>(
         }
         Ok(())
     };
-    // A zone's function parses `now` only once SQLite computes it.
+    // The wall clock is sliced from a text, which `now` is only once SQLite
+    // computes it.
     let base = if is_text {
         instant.clone()
     } else {
         simple_function_expr("datetime", vec![instant.clone()], None)
     };
-    let local = clock.local(base.clone());
-    let precision = kind.rounding_precision();
-    Ok(match (kind, precision, clock) {
-        (TemporalLiteralKind::Date, _, ZoneClock::Offset(offset)) if !is_text => {
-            shifted("date", vec![instant], offset)
-        }
-        (TemporalLiteralKind::Date, _, _) => simple_function_expr("date", vec![local], None),
-        (TemporalLiteralKind::Timestamp { .. }, _, _) if is_text => round_column_text(kind, local),
-        (TemporalLiteralKind::Timestamp { .. }, Some(precision), _) => {
+    let local = local_timestamp_text(base, shift_modifier(offset).as_deref());
+    Ok(match (kind, kind.rounding_precision()) {
+        (TemporalLiteralKind::Date, _) if !is_text => shifted("date", vec![instant], offset),
+        (TemporalLiteralKind::Date, _) => simple_function_expr("date", vec![local], None),
+        (TemporalLiteralKind::Timestamp { .. }, _) if is_text => round_column_text(kind, local),
+        (TemporalLiteralKind::Timestamp { .. }, Some(precision)) => {
             replay_guard()?;
             round_instant(&local, precision)
         }
-        (TemporalLiteralKind::Timestamp { .. }, None, _) => {
-            if clock.reads_twice() {
-                replay_guard()?;
-            }
+        (TemporalLiteralKind::Timestamp { .. }, None) => {
+            replay_guard()?;
             local
         }
-        (TemporalLiteralKind::Time { zoned: false, .. }, None, ZoneClock::Offset(offset))
-            if !is_text =>
-        {
+        (TemporalLiteralKind::Time { zoned: false, .. }, None) if !is_text => {
             shifted("time", vec![instant], offset)
         }
-        (TemporalLiteralKind::Time { zoned: true, .. }, None, ZoneClock::Offset(offset))
-            if !is_text =>
-        {
+        (TemporalLiteralKind::Time { zoned: true, .. }, None) if !is_text => {
             concat(
                 shifted("strftime", vec![string_literal("%H:%M:%S"), instant], offset),
                 string_literal(&offset_text(offset, OffsetForm::Stored)),
             )
         }
-        (TemporalLiteralKind::Time { zoned, .. }, precision, _) => {
+        (TemporalLiteralKind::Time { zoned, .. }, precision) => {
             let time = match precision {
                 Some(precision) if !is_text => {
                     replay_guard()?;
                     round_time_of_instant(&local, precision, false)
                 }
-                _ => time_of_day(local.clone()),
+                _ => time_of_day(local),
             };
             let time = if zoned {
-                if matches!(clock, ZoneClock::Registered(_)) {
-                    replay_guard()?;
-                }
-                concat(time, ZonedWallClock::Zone(clock).offset(local, base, OffsetForm::Stored))
+                concat(time, string_literal(&offset_text(offset, OffsetForm::Stored)))
             } else {
                 time
             };
