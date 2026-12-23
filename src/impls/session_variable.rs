@@ -266,6 +266,21 @@ pub(crate) fn served_roles<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(acting_role(schema, options)?.into_iter().collect())
 }
 
+/// The [`served_roles`] a statement translates for, once it is known to
+/// translate in the batch that checks it for each of them.
+///
+/// # Errors
+///
+/// As [`served_roles`], and refuses a statement translated on its own under a
+/// runtime role function.
+pub(crate) fn checked_roles<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Vec<&'s <DB as DatabaseLike>::Role>, Error> {
+    acting_role(schema, options)?;
+    served_roles(schema, options)
+}
+
 /// The acting role this translation runs as, declared in `schema`.
 pub(crate) fn acting_role<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
@@ -365,8 +380,8 @@ fn acting_role_answer<DB: sql_traits::traits::DatabaseLike>(
             .acting_roles()
             .map(|role| CaseWhen { condition: string_literal(role), result: string_literal(role) })
             .collect(),
-        else_result: Some(Box::new(raised_error(&format!(
-            "{function}() answers no acting role of the deployment"
+        else_result: Some(Box::new(raised_error(&crate::impls::role_set::no_acting_role(
+            function,
         )))),
     })
 }
