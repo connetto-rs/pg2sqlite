@@ -240,6 +240,7 @@ mod test_query_shape;
 mod test_quote_literal;
 mod test_raise_format_arguments;
 mod test_raise_sqlstate;
+mod test_read_privileges_at_prepare;
 mod test_readonly_nonrls_deny_triggers;
 mod test_reads_left_to_server;
 mod test_recursive_view;

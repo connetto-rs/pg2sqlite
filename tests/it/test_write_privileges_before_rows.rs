@@ -139,7 +139,7 @@ fn replica_of(
     connection.batch_execute(&script.into_vec().join(";\n")).unwrap();
     diesel::insert_into(items::table).values(items::id.eq(1)).execute(&mut connection).unwrap();
     exempt.store(false, Ordering::Relaxed);
-    let authorizer = Authorizer::load(&mut connection).unwrap();
+    let authorizer = Authorizer::load(&mut connection, "app").unwrap();
     authorizer.install(&mut connection);
     (connection, exempt, authorizer)
 }

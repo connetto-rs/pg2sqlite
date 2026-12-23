@@ -489,8 +489,8 @@ struct Replica {
     /// Why the key of each measured view a write cannot be traced through
     /// reaches no column of the table the write lands on.
     untraced: BTreeMap<String, UntracedKey>,
-    /// The authorizer refusing the writes the acting role lacks a privilege
-    /// for, installed once the seed rows landed.
+    /// The authorizer refusing the statements the acting role lacks a
+    /// privilege for, installed once the seed rows landed.
     authorizer: Authorizer,
 }
 
@@ -563,7 +563,7 @@ impl Replica {
         session.exempt.store(false, Ordering::Relaxed);
         let untraced = track_changes(&mut connection, &case.config.tables, schema, &manifest)
             .map_err(database("Tracking the changed rows".to_owned()))?;
-        let authorizer = Authorizer::load(&mut connection)
+        let authorizer = Authorizer::load(&mut connection, role)
             .map_err(database("Reading the recorded refusals".to_owned()))?;
         authorizer.install(&mut connection);
         Ok(Self {
