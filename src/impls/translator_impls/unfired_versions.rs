@@ -2,14 +2,17 @@
 //! fire it.
 //!
 //! A trigger is emitted again, after a drop, at every statement changing its
-//! translation. Between two statements writing rows nothing fires it, so only
-//! the last version there is ever seen.
+//! translation. Between two statements that may fire it, only the last
+//! version is ever seen.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 
-use sqlparser::ast::{ObjectType, Statement};
+use sqlparser::ast::{
+    AlterTableOperation, ColumnDef, ColumnOption, ForeignKeyConstraint, ObjectName, ObjectType,
+    Statement, TableConstraint,
+};
 
-use super::held_views::key;
+use super::{held_views::key, hidden_referenced_rows::writes_rows, plpgsql::written_relations};
 use crate::history::placement::is_transaction_control;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -21,24 +24,15 @@ use crate::no_std::prelude::*;
 /// A transaction boundary keeps the triggers created before it, since undoing
 /// the transaction undoes the drop.
 pub(crate) fn leave_out(sources: &[Statement], translated: &mut [Vec<Statement>]) {
-    let mut unfired = BTreeMap::new();
+    let mut versions = Versions::default();
     let mut left_out = BTreeSet::new();
     for (unit, (source, statements)) in sources.iter().zip(&*translated).enumerate() {
         if is_transaction_control(source) {
-            unfired.clear();
+            versions.fire_all();
         }
         for (position, statement) in statements.iter().enumerate() {
-            match statement {
-                Statement::CreateTrigger(create) => {
-                    unfired.insert(key(&create.name), (unit, position));
-                }
-                Statement::DropTrigger(drop) => {
-                    if let Some(created) = unfired.remove(&key(&drop.trigger_name)) {
-                        left_out.extend([created, (unit, position)]);
-                    }
-                }
-                statement if fires_nothing(statement) => {}
-                _ => unfired.clear(),
+            if let Some(created) = versions.apply(statement, (unit, position)) {
+                left_out.extend([created, (unit, position)]);
             }
         }
     }
@@ -54,17 +48,135 @@ pub(crate) fn leave_out(sources: &[Statement], translated: &mut [Vec<Statement>]
     }
 }
 
-/// Whether `statement` changes the schema alone, writing no row a trigger
-/// could fire on. Dropping a table deletes its rows, which runs the actions
-/// of the foreign keys into it.
-fn fires_nothing(statement: &Statement) -> bool {
-    match statement {
-        Statement::CreateTable(create) => create.query.is_none(),
-        Statement::CreateView(_)
-        | Statement::CreateIndex(_)
-        | Statement::CreateVirtualTable { .. }
-        | Statement::AlterTable(_)
-        | Statement::Drop { object_type: ObjectType::View | ObjectType::Index, .. } => true,
-        _ => false,
+/// The unit a statement belongs to and its position there.
+type At = (usize, usize);
+
+/// A trigger in force.
+struct Version {
+    /// Where it is created, `None` once a statement may have fired it.
+    unfired: Option<At>,
+    /// The tables and views its body writes.
+    writes: Vec<String>,
+}
+
+/// The triggers in force and what leads a write to them, every name folded as
+/// SQLite compares it.
+#[derive(Default)]
+struct Versions {
+    /// The triggers on each table or view, by name.
+    on: BTreeMap<String, BTreeMap<String, Version>>,
+    /// The table or view each trigger is on.
+    owners: BTreeMap<String, String>,
+    /// The tables whose rows a foreign key action writes when a row of the
+    /// table they reference changes.
+    referencing: BTreeMap<String, Vec<String>>,
+    /// The tables a write reached since the last trigger or foreign key was
+    /// added, whose triggers may all have fired.
+    reached: BTreeSet<String>,
+}
+
+impl Versions {
+    /// Applies `statement`, emitted at `at`, and answers where the trigger it
+    /// drops was created when nothing could fire it.
+    fn apply(&mut self, statement: &Statement, at: At) -> Option<At> {
+        match statement {
+            Statement::CreateTrigger(create) => {
+                let (name, owner) = (key(&create.name), key(&create.table_name));
+                let version = Version { unfired: Some(at), writes: written(statement) };
+                self.on.entry(owner.clone()).or_default().insert(name.clone(), version);
+                self.owners.insert(name, owner);
+                self.reached.clear();
+            }
+            Statement::DropTrigger(drop) => {
+                let name = key(&drop.trigger_name);
+                let owner = self.owners.remove(&name)?;
+                return self.on.get_mut(&owner)?.remove(&name)?.unfired;
+            }
+            Statement::CreateTable(create) => {
+                self.reference(&create.name, &create.columns, &create.constraints);
+            }
+            Statement::AlterTable(alter) => {
+                for operation in &alter.operations {
+                    if let AlterTableOperation::AddColumn { column_def, .. } = operation {
+                        self.reference(&alter.name, core::slice::from_ref(column_def), &[]);
+                    }
+                }
+            }
+            Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Query(_) => self.write(written(statement)),
+            // Its rows are deleted, which runs the actions of the keys into it.
+            Statement::Drop { object_type: ObjectType::Table, names, .. } => {
+                self.write(names.iter().map(key).collect());
+            }
+            Statement::CreateView(_)
+            | Statement::CreateIndex(_)
+            | Statement::CreateVirtualTable { .. }
+            | Statement::Drop { object_type: ObjectType::View | ObjectType::Index, .. } => {}
+            _ => self.fire_all(),
+        }
+        None
     }
+
+    /// Records the foreign keys of `table` among `columns` and `constraints`
+    /// whose action writes its rows.
+    fn reference(
+        &mut self,
+        table: &ObjectName,
+        columns: &[ColumnDef],
+        constraints: &[TableConstraint],
+    ) {
+        let of_columns = columns.iter().flat_map(|column| &column.options).filter_map(|option| {
+            match &option.option {
+                ColumnOption::ForeignKey(foreign_key) => Some(foreign_key),
+                _ => None,
+            }
+        });
+        let of_table = constraints.iter().filter_map(|constraint| {
+            match constraint {
+                TableConstraint::ForeignKey(foreign_key) => Some(foreign_key),
+                _ => None,
+            }
+        });
+        for ForeignKeyConstraint { foreign_table, on_delete, on_update, .. } in
+            of_columns.chain(of_table)
+        {
+            if [on_delete, on_update].into_iter().flatten().any(|action| writes_rows(*action)) {
+                self.referencing.entry(key(foreign_table)).or_default().push(key(table));
+                self.reached.clear();
+            }
+        }
+    }
+
+    /// Records that every trigger a write to `tables` leads to may have fired.
+    fn write(&mut self, mut tables: Vec<String>) {
+        while let Some(table) = tables.pop() {
+            if self.reached.contains(&table) {
+                continue;
+            }
+            tables.extend(self.referencing.get(&table).into_iter().flatten().cloned());
+            for version in self.on.get_mut(&table).into_iter().flat_map(BTreeMap::values_mut) {
+                version.unfired = None;
+                tables.extend(version.writes.iter().cloned());
+            }
+            self.reached.insert(table);
+        }
+    }
+
+    /// Records that every trigger in force may have fired.
+    fn fire_all(&mut self) {
+        for version in self.on.values_mut().flat_map(BTreeMap::values_mut) {
+            version.unfired = None;
+        }
+    }
+}
+
+/// The tables and views `statement` writes, a trigger those its body writes.
+fn written(statement: &Statement) -> Vec<String> {
+    let mut tables = written_relations(statement);
+    for table in &mut tables {
+        table.make_ascii_lowercase();
+    }
+    tables
 }

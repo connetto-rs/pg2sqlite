@@ -178,3 +178,110 @@ fn a_version_created_before_a_transaction_stays() {
     let schema = with_body(COPY_BODY) + "BEGIN;" + &noting("first") + "COMMIT;";
     assert_eq!(creations_and_drops(&schema), (2, 1));
 }
+
+/// A row written to a table that leads to no write of the trigger's own keeps
+/// no replaced version.
+#[test]
+fn a_seed_elsewhere_keeps_no_replaced_version() {
+    let schema = with_body(COPY_BODY)
+        + &noting("first")
+        + "CREATE TABLE apart (id INTEGER PRIMARY KEY);
+           INSERT INTO apart (id) VALUES (1);"
+        + &noting("second")
+        + "INSERT INTO docs (id, owner) VALUES (2, 'bob');";
+    assert_eq!(creations_and_drops(&schema), (1, 0));
+    assert_eq!(audited(&mut replica(&schema)), [(2, Some("second".to_owned()))]);
+}
+
+/// A row written to a table whose own trigger writes `docs` runs the version
+/// in force at that point.
+#[test]
+fn a_seed_reaching_the_table_through_a_trigger_runs_the_version_in_force() {
+    let schema = with_body(COPY_BODY)
+        + "CREATE TABLE entries (id INTEGER PRIMARY KEY);
+           CREATE FUNCTION relay() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             INSERT INTO docs (id, owner) VALUES (NEW.id, 'relay');
+             RETURN NEW;
+           END $$;
+           CREATE TRIGGER relay AFTER INSERT ON entries FOR EACH ROW EXECUTE FUNCTION relay();"
+        + &noting("first")
+        + "INSERT INTO entries (id) VALUES (1);"
+        + &noting("second")
+        + "INSERT INTO entries (id) VALUES (2);";
+    assert_eq!(creations_and_drops(&schema), (2, 1));
+    assert_eq!(
+        audited(&mut replica(&schema)),
+        [(1, Some("first".to_owned())), (2, Some("second".to_owned()))]
+    );
+}
+
+/// A row deleted from a table runs the version in force on the rows a foreign
+/// key deletes with it, whether the table was created with the key or given
+/// it later.
+#[test]
+fn a_seed_reaching_the_table_through_a_foreign_key_runs_the_version_in_force() {
+    let noting = |note: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               INSERT INTO audit (id, note) VALUES (OLD.id, '{note}');
+               RETURN OLD;
+             END $$;"
+        )
+    };
+    for papers in [
+        "CREATE TABLE papers (id INTEGER PRIMARY KEY,
+                              owner INTEGER REFERENCES owners (id) ON DELETE CASCADE);",
+        "CREATE TABLE papers (id INTEGER PRIMARY KEY);
+         ALTER TABLE papers ADD COLUMN owner INTEGER REFERENCES owners (id) ON DELETE CASCADE;",
+    ] {
+        let schema = format!(
+            "CREATE TABLE owners (id INTEGER PRIMARY KEY);
+             {papers}
+             CREATE TABLE audit (id INTEGER, note TEXT);
+             INSERT INTO owners (id) VALUES (1), (2);
+             INSERT INTO papers (id, owner) VALUES (1, 1), (2, 2);
+             {}
+             CREATE TRIGGER audit AFTER DELETE ON papers FOR EACH ROW EXECUTE FUNCTION audit();
+             DELETE FROM owners WHERE id = 1;
+             {}
+             DELETE FROM owners WHERE id = 2;",
+            noting("first"),
+            noting("second"),
+        );
+        assert_eq!(creations_and_drops(&schema), (2, 1), "{papers}");
+        assert_eq!(
+            audited(&mut replica(&schema)),
+            [(1, Some("first".to_owned())), (2, Some("second".to_owned()))],
+            "{papers}"
+        );
+    }
+}
+
+/// Replacing the function of a deferred constraint trigger, which drops the
+/// table queueing its rows, keeps no replaced version of another trigger.
+#[test]
+fn a_dropped_queue_table_keeps_no_replaced_version_of_another_trigger() {
+    let refusing = |id: i32| {
+        format!(
+            "CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF NEW.id = {id} THEN RAISE EXCEPTION 'refused'; END IF;
+               RETURN NEW;
+             END $$;"
+        )
+    };
+    let schema = with_body(COPY_BODY)
+        + "CREATE TABLE apart (id INTEGER PRIMARY KEY);"
+        + &refusing(1)
+        + "CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON apart
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse();"
+        + &noting("first")
+        + &refusing(2)
+        + &noting("second");
+    assert_eq!(creations_and_drops(&schema), (1, 0));
+    let mut connection = replica(&schema);
+    run(&mut connection, "INSERT INTO docs (id, owner) VALUES (1, 'alice')").unwrap();
+    assert_eq!(audited(&mut connection), [(1, Some("second".to_owned()))]);
+}
