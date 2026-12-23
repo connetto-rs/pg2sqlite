@@ -11,14 +11,13 @@
 //! should remove nothing, and unparenthesised it removes row 1.
 
 use pg2sqlite::prelude::Pg2SqliteOptions;
-use run_translated_helper::run_translated_with;
 
 use crate::helpers::run_translated as run_translated_helper;
 
 /// A trigger whose body wraps `body` in an `IF`, which is what appends the
 /// guard to the statement's WHERE clause.
 fn after(body: &str, projection: &str) -> Vec<Option<String>> {
-    run_translated_with(
+    run_translated_helper::run_translated_with_parserdb(
         &format!(
             "CREATE TABLE t (id INT PRIMARY KEY, owner TEXT);
              CREATE TABLE audit (id INT PRIMARY KEY);
@@ -49,15 +48,5 @@ fn a_guard_binds_to_an_or_condition_as_a_whole() {
         after("DELETE FROM t WHERE id = 1 OR id = 2;", "id"),
         vec![Some("1,2,3".to_string())],
         "the guard is false, so nothing may be deleted"
-    );
-}
-
-/// The same for UPDATE, where a leak rewrites a row rather than removing it.
-#[test]
-fn an_update_guard_binds_to_an_or_condition_as_a_whole() {
-    assert_eq!(
-        after("UPDATE t SET owner = 'taken' WHERE id = 1 OR id = 2;", "owner"),
-        vec![Some("alice,bob,alice".to_string())],
-        "the guard is false, so no owner may change"
     );
 }

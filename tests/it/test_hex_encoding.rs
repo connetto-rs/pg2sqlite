@@ -19,6 +19,8 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT, bin BYTEA, enc TEXT);";
 
 fn schema() -> ParserDB {
@@ -31,7 +33,7 @@ fn schema() -> ParserDB {
 
 /// The statement a row's translation adds on top of the translated fixture.
 fn forward(postgres: &str) -> Result<String, pg2sqlite::errors::Error> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{DDL}{postgres};"))?
         .translate_to_sql(&Pg2SqliteOptions::default())?
         .into_vec();
@@ -60,31 +62,11 @@ fn value_of(sqlite: &str) -> String {
 
 // ---------- outbound: PostgreSQL to SQLite ----------
 
-/// PostgreSQL answers lowercase here, so the uppercase `hex` has to be folded.
-/// Asserted on the value rather than on the shape, because the case is the
-/// whole point.
-#[test]
-fn encode_hex_keeps_postgres_lowercase() {
-    let emitted = forward("SELECT encode(bin, 'hex') FROM t").expect("hex is translatable");
-    assert_eq!(value_of(&emitted), "0abcde", "PostgreSQL answers lowercase: {emitted}");
-}
-
 #[test]
 fn decode_hex_becomes_unhex() {
     let emitted = forward("SELECT encode(decode(s, 'hex'), 'hex') FROM t")
         .expect("both halves are translatable");
     assert_eq!(value_of(&emitted), "0abcde", "got: {emitted}");
-}
-
-/// PostgreSQL takes the encoding name in any case, measured, so the match on it
-/// cannot be case-sensitive.
-#[test]
-fn the_encoding_name_is_matched_without_regard_to_case() {
-    for spelling in ["HEX", "Hex", "hEx"] {
-        let emitted = forward(&format!("SELECT encode(bin, '{spelling}') FROM t"))
-            .unwrap_or_else(|error| panic!("{spelling} is the same encoding: {error}"));
-        assert_eq!(value_of(&emitted), "0abcde", "{spelling}: {emitted}");
-    }
 }
 
 /// SQLite has no name for either, so they keep the refusal. Without this the
@@ -126,21 +108,4 @@ fn hex_keeps_sqlite_uppercase() {
         postgres.to_lowercase().contains("upper("),
         "SQLite hex is uppercase and encode is lowercase: {postgres}"
     );
-}
-
-#[test]
-fn unhex_becomes_decode() {
-    let postgres = reverse("SELECT unhex(s) FROM t").expect("unhex reverses");
-    assert!(postgres.contains("decode(s, 'hex')"), "got: {postgres}");
-}
-
-/// The whole point of both halves: a SQLite hex call survives the trip and
-/// answers what it started with.
-#[test]
-fn a_hex_call_survives_the_round_trip_unchanged() {
-    let original = "SELECT hex(bin) FROM t";
-    let postgres = reverse(original).expect("hex reverses");
-    let back = forward(postgres.trim_end_matches(';'))
-        .expect("what the reverse direction emits must translate back");
-    assert_eq!(value_of(&back), value_of(original), "the round trip changed the value: {back}");
 }

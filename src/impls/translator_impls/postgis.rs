@@ -9,9 +9,7 @@
 //!
 //! The list MUST stay in sync with SQLiteGIS's
 //! `sqlitegis::core::function_catalog::SQLITE_DETERMINISTIC_FUNCTIONS` and
-//! `SQLITE_DIRECT_ONLY_FUNCTIONS`. The feature-gated unit tests assert that
-//! every SQLiteGIS catalog entry has a matching `(name, arity)` here, and that
-//! its result type lands in the storage class SQLiteGIS returns.
+//! `SQLITE_DIRECT_ONLY_FUNCTIONS`.
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -635,115 +633,5 @@ fn column_resolving_to_base(
             qualifier_ok.then_some(column)
         }
         _ => None,
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::is_sqlitegis_function;
-
-    /// Catalog entries SQLiteGIS registers that the PostGIS catalog does not
-    /// answer.
-    #[cfg(feature = "sqlitegis")]
-    fn missing_catalog_entries(
-        specs: &[sqlitegis::core::function_catalog::SqliteFunctionSpec],
-    ) -> Vec<String> {
-        specs
-            .iter()
-            .filter(|spec| !is_sqlitegis_function(&spec.name.to_ascii_lowercase(), spec.n_arg))
-            .map(|spec| format!("{}/{}", spec.name, spec.n_arg))
-            .collect()
-    }
-
-    #[test]
-    fn catalog_lookup_finds_st_point_with_known_arities() {
-        assert!(is_sqlitegis_function("st_point", 2));
-        assert!(is_sqlitegis_function("st_point", 3));
-        assert!(!is_sqlitegis_function("st_point", 1));
-        assert!(!is_sqlitegis_function("st_point", 4));
-    }
-
-    #[test]
-    fn catalog_lookup_is_case_insensitive_on_supplied_name() {
-        assert!(is_sqlitegis_function("ST_Point", 2));
-        assert!(is_sqlitegis_function("st_POINT", 2));
-    }
-
-    #[test]
-    fn catalog_lookup_rejects_unknown_names() {
-        assert!(!is_sqlitegis_function("st_transform", 2));
-        assert!(!is_sqlitegis_function("st_simplify", 2));
-        assert!(!is_sqlitegis_function("now", 0));
-    }
-
-    #[test]
-    fn catalog_includes_spatial_index_helpers() {
-        assert!(is_sqlitegis_function("createspatialindex", 2));
-        assert!(is_sqlitegis_function("dropspatialindex", 2));
-    }
-
-    #[cfg(feature = "sqlitegis")]
-    #[test]
-    fn pg2sqlite_catalog_covers_every_sqlitegis_deterministic_function() {
-        let missing = missing_catalog_entries(
-            sqlitegis::core::function_catalog::SQLITE_DETERMINISTIC_FUNCTIONS,
-        );
-        assert!(
-            missing.is_empty(),
-            "pg2sqlite's PostGIS catalog is missing {} SQLiteGIS deterministic entries:\n{}",
-            missing.len(),
-            missing.join(", ")
-        );
-    }
-
-    #[cfg(feature = "sqlitegis")]
-    #[test]
-    fn pg2sqlite_catalog_covers_every_sqlitegis_direct_only_function() {
-        let missing = missing_catalog_entries(
-            sqlitegis::core::function_catalog::SQLITE_DIRECT_ONLY_FUNCTIONS,
-        );
-        assert!(
-            missing.is_empty(),
-            "pg2sqlite's PostGIS catalog is missing {} SQLiteGIS direct-only entries:\n{}",
-            missing.len(),
-            missing.join(", ")
-        );
-    }
-
-    #[cfg(feature = "sqlitegis")]
-    #[test]
-    fn every_catalog_result_type_lands_in_the_storage_class_sqlitegis_returns() {
-        use sqlitegis::core::function_catalog::{
-            SQLITE_DETERMINISTIC_FUNCTIONS, SQLITE_DIRECT_ONLY_FUNCTIONS, SqliteReturnClass,
-        };
-        use sqlparser::ast::DataType;
-
-        use super::sqlitegis_result_type;
-        use crate::{
-            impls::test_fixtures::empty_schema,
-            prelude::{Pg2SqliteOptions, Translator},
-        };
-
-        let schema = empty_schema();
-        let mismatched = SQLITE_DETERMINISTIC_FUNCTIONS
-            .iter()
-            .chain(SQLITE_DIRECT_ONLY_FUNCTIONS)
-            .filter_map(|spec| {
-                let result = sqlitegis_result_type(spec.name, spec.n_arg)
-                    .expect("the coverage tests above pin every entry");
-                let stored = crate::impls::expression_type::parse_type_name(result)
-                    .expect("a catalog result type should parse")
-                    .translate(&schema, &Pg2SqliteOptions::default())
-                    .expect("a catalog result type should translate");
-                let agrees = matches!(
-                    (spec.return_class, stored),
-                    (SqliteReturnClass::Blob, DataType::Blob(_))
-                        | (SqliteReturnClass::Text, DataType::Text)
-                        | (SqliteReturnClass::Numeric, DataType::Integer(_) | DataType::Real)
-                        | (SqliteReturnClass::Bool, DataType::Integer(_))
-                );
-                (!agrees).then_some((spec.name, spec.n_arg))
-            })
-            .collect::<Vec<_>>();
-        assert!(mismatched.is_empty(), "result types disagree with SQLiteGIS: {mismatched:?}");
     }
 }

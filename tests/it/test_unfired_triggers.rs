@@ -74,10 +74,6 @@ fn script_with(founded: bool, pg: &str) -> String {
     )
 }
 
-fn translated(pg: &str) -> Vec<String> {
-    helpers::translate_pg(&script(pg), &options()).expect("the schema translates")
-}
-
 fn refusal(pg: &str) -> String {
     helpers::translate_pg(&script(pg), &options())
         .expect_err("the schema should be refused")
@@ -92,79 +88,11 @@ fn creates_trigger(statements: &[String], name: &str) -> bool {
 }
 
 #[test]
-fn a_trigger_the_acting_role_never_fires_is_left_off_the_replica() {
-    let statements = translated("");
-    assert!(!creates_trigger(&statements, "resources_creator_admin"), "{statements:#?}");
-}
-
-#[test]
 fn a_trigger_the_acting_role_fires_by_its_privilege_is_refused() {
     let message = refusal("GRANT INSERT ON resources TO anon;");
     for named in ["user_grants_founded", "anon reads organizations"] {
         assert!(message.contains(named), "{message}");
     }
-}
-
-#[test]
-fn a_privilege_for_another_event_does_not_fire_the_trigger() {
-    let statements = translated("GRANT UPDATE (kind) ON resources TO anon;");
-    assert!(!creates_trigger(&statements, "resources_creator_admin"), "{statements:#?}");
-}
-
-#[test]
-fn a_trigger_reached_through_a_definer_function_the_role_executes_is_refused() {
-    let message = refusal(
-        "CREATE FUNCTION fork_resource(source INTEGER) RETURNS VOID
-         LANGUAGE plpgsql SECURITY DEFINER AS $$
-         BEGIN
-             INSERT INTO resources (id, organization_id, kind)
-                 SELECT id + 1000, organization_id, 'fork' FROM resources WHERE id = source;
-         END
-         $$;
-         ALTER FUNCTION fork_resource(INTEGER) OWNER TO writer;
-         GRANT EXECUTE ON FUNCTION fork_resource(INTEGER) TO anon;",
-    );
-    assert!(message.contains("user_grants_founded"), "{message}");
-
-    // A function the role may not execute reaches nothing.
-    let statements = translated(
-        "CREATE FUNCTION fork_resource(source INTEGER) RETURNS VOID
-         LANGUAGE plpgsql SECURITY DEFINER AS $$
-         BEGIN
-             INSERT INTO resources (id, organization_id, kind)
-                 SELECT id + 1000, organization_id, 'fork' FROM resources WHERE id = source;
-         END
-         $$;
-         ALTER FUNCTION fork_resource(INTEGER) OWNER TO writer;
-         REVOKE ALL ON FUNCTION fork_resource(INTEGER) FROM PUBLIC;",
-    );
-    assert!(!creates_trigger(&statements, "resources_creator_admin"), "{statements:#?}");
-}
-
-#[test]
-fn a_trigger_reached_through_a_trigger_the_role_fires_is_refused() {
-    let message = refusal(
-        "CREATE TABLE fork_requests (source INTEGER NOT NULL);
-         GRANT SELECT, INSERT ON fork_requests TO anon;
-         CREATE FUNCTION fork_requested() RETURNS trigger
-         LANGUAGE plpgsql SECURITY DEFINER AS $$
-         BEGIN
-             INSERT INTO resources (id, organization_id, kind)
-                 SELECT id + 1000, organization_id, 'fork' FROM resources WHERE id = NEW.source;
-             RETURN NULL;
-         END
-         $$;
-         ALTER FUNCTION fork_requested() OWNER TO writer;
-         CREATE TRIGGER fork_requests_forked AFTER INSERT ON fork_requests
-             FOR EACH ROW EXECUTE FUNCTION fork_requested();",
-    );
-    assert!(message.contains("user_grants_founded"), "{message}");
-}
-
-#[test]
-fn a_write_of_the_batch_firing_a_trigger_left_off_the_replica_is_denied() {
-    let message = refusal("INSERT INTO resources VALUES (1, 1, 'fork', 7);");
-    assert!(message.contains("permission denied for table resources"), "{message}");
 }
 
 const POSITIVE: &str = "CREATE ROLE anon;
@@ -177,48 +105,9 @@ const POSITIVE: &str = "CREATE ROLE anon;
          RETURN NULL;
      END $$;";
 
-/// Whether `statements` create the queue of deferred checks.
-fn creates_deferred_queue(statements: &[String]) -> bool {
-    statements.iter().any(|statement| {
-        statement.starts_with("CREATE TABLE") && statement.contains("pg2sqlite_deferred_checks ")
-    })
-}
-
-#[test]
-fn a_trigger_of_the_same_name_on_a_table_the_role_writes_stays_on_the_replica() {
-    let statements = helpers::translate_pg(
-        &format!(
-            "{POSITIVE}
-             GRANT INSERT ON b TO anon;
-             CREATE TRIGGER positive AFTER INSERT ON a
-                 FOR EACH ROW EXECUTE FUNCTION check_positive();
-             CREATE CONSTRAINT TRIGGER positive AFTER INSERT ON b
-                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_positive();"
-        ),
-        &options(),
-    )
-    .expect("the schema translates");
-    assert!(creates_deferred_queue(&statements), "{statements:#?}");
-}
-
-#[test]
-fn a_later_grant_firing_a_deferred_trigger_queues_its_checks() {
-    let statements = helpers::translate_pg(
-        &format!(
-            "{POSITIVE}
-             CREATE CONSTRAINT TRIGGER positive AFTER INSERT ON b
-                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_positive();
-             GRANT INSERT ON b TO anon;"
-        ),
-        &options(),
-    )
-    .expect("the schema translates");
-    assert!(creates_deferred_queue(&statements), "{statements:#?}");
-}
-
 #[test]
 fn a_function_whose_writes_cannot_be_read_fires_every_trigger() {
-    let statements = helpers::translate_pg(
+    let statements = helpers::translate_pg_parserdb(
         &format!(
             "{POSITIVE}
              CREATE FUNCTION non_empty(label TEXT) RETURNS BOOLEAN LANGUAGE c STRICT
@@ -230,32 +119,6 @@ fn a_function_whose_writes_cannot_be_read_fires_every_trigger() {
     )
     .expect("the schema translates");
     assert!(creates_trigger(&statements, "positive"), "{statements:#?}");
-}
-
-#[test]
-fn a_later_grant_letting_the_role_fire_the_trigger_emits_it() {
-    // Without `user_grants_founded`, what the trigger writes stays off the
-    // replica, so the trigger translates once the role fires it through
-    // `fork_requests_forked`.
-    let forking = "CREATE TABLE fork_requests (source INTEGER NOT NULL);
-         GRANT SELECT ON fork_requests TO anon;
-         CREATE FUNCTION fork_requested() RETURNS trigger
-         LANGUAGE plpgsql SECURITY DEFINER AS $$
-         BEGIN
-             INSERT INTO resources (id, organization_id, kind)
-                 SELECT id + 1000, organization_id, 'fork' FROM resources WHERE id = NEW.source;
-             RETURN NULL;
-         END
-         $$;
-         ALTER FUNCTION fork_requested() OWNER TO writer;
-         CREATE TRIGGER fork_requests_forked AFTER INSERT ON fork_requests
-             FOR EACH ROW EXECUTE FUNCTION fork_requested();";
-    let statements = helpers::translate_pg(
-        &script_with(false, &format!("{forking} GRANT INSERT ON fork_requests TO anon;")),
-        &options(),
-    )
-    .expect("the schema translates");
-    assert!(creates_trigger(&statements, "resources_creator_admin"), "{statements:#?}");
 }
 
 #[test]

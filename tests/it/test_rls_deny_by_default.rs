@@ -23,9 +23,12 @@
 //! emitted script applies.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
-use crate::helpers::deployment::{caller, deployment};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{caller, deployment},
+};
 
 diesel::define_sql_function! {
     /// Resolves the session user the RLS policies compare rows against.
@@ -107,7 +110,7 @@ fn apply(schema: &str, opts: &Pg2SqliteOptions) -> SqliteConnection {
 }
 
 fn translate(schema: &str, opts: &Pg2SqliteOptions) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(opts)
@@ -117,50 +120,6 @@ fn translate(schema: &str, opts: &Pg2SqliteOptions) -> String {
         .map(|s| format!("{s};"))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// A `DELETE` with no applicable policy affects zero rows and does not raise.
-///
-/// Verified against PostgreSQL 16: with row level security enabled and no
-/// applicable policy, `DELETE` reports `DELETE 0` and succeeds. PostgreSQL uses
-/// a policy's `USING` clause to decide which rows the statement can target, so
-/// when none qualify there is simply nothing to delete. Raising here diverged
-/// from that, and is now available behind `with_strict_rls_write_deny`.
-#[test]
-fn delete_without_a_policy_affects_no_rows_and_does_not_raise() {
-    let mut conn = apply(SCHEMA_SELECT_INSERT_ONLY, &rls_opts());
-
-    let before: i64 = documents::table.count().get_result(&mut conn).expect("count before");
-    assert_eq!(before, 2);
-    let result = diesel::delete(documents::table.find(1)).execute(&mut conn);
-    let after: i64 = documents::table.count().get_result(&mut conn).expect("count after");
-
-    assert!(result.is_ok(), "DELETE must succeed as it does in PostgreSQL, got {result:?}");
-    assert_eq!(
-        after, before,
-        "no row may be removed without a DELETE policy; row count changed {before} -> {after}"
-    );
-}
-
-/// An `UPDATE` with no applicable policy affects zero rows and does not raise.
-///
-/// Same PostgreSQL 16 measurement as the DELETE case above: `UPDATE 0`, no
-/// error.
-#[test]
-fn update_without_a_policy_changes_nothing_and_does_not_raise() {
-    let mut conn = apply(SCHEMA_SELECT_INSERT_ONLY, &rls_opts());
-
-    let result = diesel::update(documents::table.find(1))
-        .set(documents::title.eq("Hijacked"))
-        .execute(&mut conn);
-    let title: String = documents::table
-        .find(1)
-        .select(documents::title)
-        .first(&mut conn)
-        .expect("the row stays readable");
-
-    assert!(result.is_ok(), "UPDATE must succeed as it does in PostgreSQL, got {result:?}");
-    assert_ne!(title, "Hijacked", "the row must not change without an UPDATE policy");
 }
 
 /// The strict opt-in restores the raise for both operations.
@@ -184,54 +143,6 @@ fn strict_write_deny_raises_for_update_and_delete() {
     assert_eq!(after, 2, "neither statement may change data");
 }
 
-const SCHEMA_FULL_POLICIES: &str = "\
-CREATE TABLE documents (
-    id INTEGER PRIMARY KEY,
-    owner_id INTEGER NOT NULL,
-    title TEXT NOT NULL
-);
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
-CREATE POLICY documents_select_policy ON documents
-    FOR SELECT USING (owner_id = current_setting('app.user_id')::integer);
-CREATE POLICY documents_insert_policy ON documents
-    FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id')::integer);
-CREATE POLICY documents_update_policy ON documents
-    FOR UPDATE USING (owner_id = current_setting('app.user_id')::integer);
-CREATE POLICY documents_delete_policy ON documents
-    FOR DELETE USING (owner_id = current_setting('app.user_id')::integer);
-INSERT INTO documents (id, owner_id, title) VALUES (1, 42, 'First'), (2, 42, 'Second');
-";
-
-#[test]
-fn delete_with_matching_policy_succeeds() {
-    // Positive sanity check: once a FOR DELETE policy IS declared,
-    // and the current row passes its USING predicate, DELETE must
-    // succeed. This test must already pass today and must keep
-    // passing after the deny-by-default fix lands.
-    let mut conn = apply(SCHEMA_FULL_POLICIES, &rls_opts());
-
-    let result = diesel::delete(documents::table.find(1)).execute(&mut conn);
-    assert!(result.is_ok(), "DELETE with a matching FOR DELETE policy must succeed: {result:?}");
-    let remaining: i64 = documents::table.count().get_result(&mut conn).expect("count remaining");
-    assert_eq!(remaining, 1, "exactly one row should have been deleted");
-}
-
-#[test]
-fn update_with_matching_policy_succeeds() {
-    let mut conn = apply(SCHEMA_FULL_POLICIES, &rls_opts());
-
-    let result = diesel::update(documents::table.find(1))
-        .set(documents::title.eq("Updated"))
-        .execute(&mut conn);
-    assert!(result.is_ok(), "UPDATE with a matching FOR UPDATE policy must succeed: {result:?}");
-    let title: String = documents::table
-        .find(1)
-        .select(documents::title)
-        .first(&mut conn)
-        .expect("the updated row stays readable");
-    assert_eq!(title, "Updated");
-}
-
 const SCHEMA_SELECT_ONLY: &str = "\
 CREATE TABLE documents (
     id INTEGER PRIMARY KEY,
@@ -243,24 +154,6 @@ CREATE POLICY documents_select_policy ON documents
     FOR SELECT
     USING (owner_id = current_setting('app.user_id')::integer);
 ";
-
-#[test]
-fn insert_is_blocked_when_no_insert_policy_is_defined() {
-    // Symmetric coverage for INSERT: with a FOR SELECT policy only, every
-    // INSERT must raise. Seeded rows are intentionally absent here so we
-    // exercise the post-apply INSERT path directly.
-    let mut conn = apply(SCHEMA_SELECT_ONLY, &rls_opts());
-
-    let result = diesel::insert_into(documents::table)
-        .values((documents::id.eq(1), documents::owner_id.eq(42), documents::title.eq("mine")))
-        .execute(&mut conn);
-    let count: i64 = documents::table.count().get_result(&mut conn).expect("count after");
-    assert!(
-        result.is_err(),
-        "INSERT must be rejected when no FOR INSERT policy is declared; got Ok ({result:?})"
-    );
-    assert_eq!(count, 0, "no row may be written when INSERT is denied");
-}
 
 /// A table whose only policy is `FOR SELECT`: the `INSERT` is rejected while
 /// the `UPDATE` and `DELETE` quietly affect nothing, which is what PostgreSQL

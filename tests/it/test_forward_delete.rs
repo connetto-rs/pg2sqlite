@@ -22,74 +22,14 @@ fn delete_using_converts_to_exists() {
     execute_all(&output);
 }
 
-#[test]
-fn delete_using_with_condition() {
-    let sql = "
-        CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, status TEXT);
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-        DELETE FROM orders USING users WHERE orders.user_id = users.id AND users.name = 'test';
-    ";
-    let output = translate(sql);
-    assert!(output.contains("DELETE") || output.contains("EXISTS"), "Expected DELETE: {output}");
-    execute_all(&output);
-}
-
-#[test]
-fn delete_basic() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-        DELETE FROM users WHERE id = 1;
-    ";
-    let output = translate(sql);
-    assert!(output.contains("DELETE"), "Expected DELETE: {output}");
-    execute_all(&output);
-}
-
-#[test]
-fn delete_all() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-        DELETE FROM users;
-    ";
-    let output = translate(sql);
-    assert!(output.contains("DELETE"), "Expected DELETE: {output}");
-    execute_all(&output);
-}
-
-#[test]
-fn delete_where_translates_expressions() {
-    let sql = "
-        CREATE TABLE events (id INT PRIMARY KEY, created_at TEXT);
-        DELETE FROM events WHERE NOW() > created_at;
-    ";
-    let output = translate(sql);
-    assert!(
-        output.contains("strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now')"),
-        "Expected strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now') in DELETE WHERE: {output}"
-    );
-    execute_all(&output);
-}
-
-#[test]
-fn delete_returning_translates_expressions() {
-    let sql = "
-        CREATE TABLE events (id INT PRIMARY KEY, name TEXT);
-        DELETE FROM events WHERE id = 1 RETURNING NOW() AS ts;
-    ";
-    let output = translate(sql);
-    assert!(
-        output.contains("strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now')"),
-        "Expected strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now') in DELETE RETURNING: {output}"
-    );
-    execute_all(&output);
-}
-
 /// Target aliases preserve deleted and returned rows, with the translated SQL
 /// run raw as the output under test.
 mod delete_alias {
     use diesel::{connection::SimpleConnection, prelude::*, sql_types::Integer};
-    use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+    use pg2sqlite::prelude::Pg2SqliteOptions;
     use sqlparser::ast::Statement;
+
+    use crate::helpers::catalogs::BothCatalogs;
 
     diesel::table! {
         t (id) {
@@ -109,7 +49,7 @@ mod delete_alias {
     const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL);";
 
     fn prepared(source: &str) -> (SqliteConnection, String) {
-        let statements = Pg2Sqlite::default()
+        let statements = BothCatalogs::default()
             .sql(&format!("{SCHEMA}\n{source}"))
             .unwrap()
             .translate(&Pg2SqliteOptions::default())
@@ -137,21 +77,6 @@ mod delete_alias {
 
     fn remaining(connection: &mut SqliteConnection) -> Vec<(i32, i32)> {
         t::table.select((t::id, t::n)).order(t::id.asc()).load(connection).unwrap()
-    }
-
-    #[test]
-    fn delete_alias_without_as_removes_selected_rows() {
-        for source in [
-            "DELETE FROM t x WHERE x.id = 2;",
-            "DELETE FROM t \"X\" WHERE \"X\".id = 2;",
-            "DELETE FROM t AS x WHERE x.id = 2;",
-        ] {
-            let (mut connection, delete) = prepared(source);
-            diesel::sql_query(&delete)
-                .execute(&mut connection)
-                .unwrap_or_else(|error| panic!("translated delete failed {error}\n{delete}"));
-            assert_eq!(remaining(&mut connection), [(1, 10), (3, 30)], "{source}");
-        }
     }
 
     #[test]

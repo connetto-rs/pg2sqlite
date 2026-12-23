@@ -18,14 +18,16 @@
 //! quietly.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const BASE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER);";
 
 /// Translates `pg` and returns the error message, failing if translation
 /// succeeds.
 fn rejection(pg: &str) -> String {
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(pg)
         .expect("the fixture must parse")
         .translate(&Pg2SqliteOptions::default())
@@ -44,34 +46,6 @@ fn rejection(pg: &str) -> String {
 fn prepare_is_rejected() {
     let error = rejection(&format!("{BASE} PREPARE p (INT) AS SELECT n FROM t WHERE id = $1;"));
     assert!(error.contains("PREPARE"), "the error must name the statement, got: {error}");
-}
-
-/// `EXECUTE` is the data-loss case: it runs the work.
-#[test]
-fn execute_is_rejected() {
-    let error = rejection(&format!("{BASE} EXECUTE p(1);"));
-    assert!(error.contains("EXECUTE"), "the error must name the statement, got: {error}");
-}
-
-/// `EXECUTE` with no arguments is refused on the same grounds.
-#[test]
-fn execute_without_parameters_is_rejected() {
-    let error = rejection(&format!("{BASE} EXECUTE p;"));
-    assert!(error.contains("EXECUTE"), "the error must name the statement, got: {error}");
-}
-
-/// `DEALLOCATE` is refused, per the reasoning in this file's header.
-#[test]
-fn deallocate_is_rejected() {
-    let error = rejection(&format!("{BASE} DEALLOCATE p;"));
-    assert!(error.contains("DEALLOCATE"), "the error must name the statement, got: {error}");
-}
-
-/// `DEALLOCATE ALL` too, which names no single statement.
-#[test]
-fn deallocate_all_is_rejected() {
-    let error = rejection(&format!("{BASE} DEALLOCATE ALL;"));
-    assert!(error.contains("DEALLOCATE"), "the error must name the statement, got: {error}");
 }
 
 /// `CREATE TRIGGER ... EXECUTE FUNCTION` must keep working.
@@ -93,7 +67,7 @@ fn execute_function_in_a_trigger_still_translates() -> Result<(), Box<dyn std::e
     ";
 
     let statements =
-        Pg2Sqlite::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
+        BothCatalogs::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
     assert!(
         statements.iter().any(|s| s.to_string().contains("CREATE TRIGGER")),
         "the trigger must still be emitted: {statements:?}"

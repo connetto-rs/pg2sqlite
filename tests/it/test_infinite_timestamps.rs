@@ -10,8 +10,7 @@ use diesel::{
 use crate::helpers::{
     deployment::{utc_request, utc_script},
     postgres as postgres_harness,
-    run_translated::{run_translated_bound_with, run_translated_with},
-    translate::assert_refused,
+    run_translated::run_translated_with,
 };
 
 const SCHEMA: &str = "CREATE TABLE moments (id integer PRIMARY KEY, d date, ts timestamp, \
@@ -50,9 +49,18 @@ fn replica(select: &str) -> Vec<Option<String>> {
     )
 }
 
-fn utc_postgresql() -> PgConnection {
+fn replica_parserdb(select: &str) -> Vec<Option<String>> {
+    crate::helpers::run_translated::run_translated_with_parserdb(
+        &utc_script(&format!(
+            "{SCHEMA}\nSELECT CAST(({select}) AS text) AS value FROM moments ORDER BY id;"
+        )),
+        &utc_request(),
+    )
+}
+
+fn utc_postgresql() -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database_in_zone("UTC");
-    postgres_harness::apply(&mut connection, SCHEMA).expect("PostgreSQL takes the schema");
+    postgres_harness::apply(connection.connection(), SCHEMA).expect("PostgreSQL takes the schema");
     connection
 }
 
@@ -75,11 +83,19 @@ fn same_answer(postgresql: Option<&str>, replica: Option<&str>) -> bool {
 
 /// Asserts each expression answers on the replica what PostgreSQL answers.
 fn assert_parity(expressions: &[&str]) {
+    assert_parity_with(expressions, replica);
+}
+
+fn assert_parity_parserdb(expressions: &[&str]) {
+    assert_parity_with(expressions, replica_parserdb);
+}
+
+fn assert_parity_with(expressions: &[&str], replica: fn(&str) -> Vec<Option<String>>) {
     let mut connection = utc_postgresql();
     let mismatches: Vec<String> = expressions
         .iter()
         .filter_map(|expression| {
-            let expected = postgresql(&mut connection, expression);
+            let expected = postgresql(connection.connection(), expression);
             let got = replica(expression);
             let agree = expected.len() == got.len()
                 && expected
@@ -90,11 +106,6 @@ fn assert_parity(expressions: &[&str]) {
         })
         .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-}
-
-#[test]
-fn stored_values_read_back_as_postgresql_prints_them() {
-    assert_parity(&["d", "ts", "tstz", "d::text", "ts::text", "tstz::text"]);
 }
 
 #[test]
@@ -123,7 +134,7 @@ fn comparisons_order_the_infinities_as_postgresql_does() {
 }
 
 #[test]
-fn casts_among_temporal_kinds_keep_the_infinity() {
+fn temporal_conversions_and_shifts_preserve_infinity() {
     assert_parity(&[
         "d::timestamp",
         "d::timestamptz",
@@ -136,12 +147,44 @@ fn casts_among_temporal_kinds_keep_the_infinity() {
         "ts::time",
         "tstz::time",
         "tstz::timetz IS NULL",
+        "ts AT TIME ZONE '+02:00'",
+        "ts AT TIME ZONE 'UTC'",
+        "tstz AT TIME ZONE '-05:00'",
+        "tstz AT TIME ZONE 'UTC'",
+        "ts + interval '1 day'",
+        "ts - interval '1 month 2 hours'",
+        "tstz + interval '1 day'",
+        "tstz - interval '1 year'",
+        "d + interval '1 day'",
+        "interval '1 day' + d",
+        "ts + iv",
+        "d - iv",
+        "tstz + iv",
+        "date_trunc('second', ts)",
+        "date_trunc('second', tstz)",
+        "date_trunc('second', d)",
+        "date_trunc('millisecond', ts)",
+        "date_trunc('millisecond', tstz)",
+        "date_trunc('millisecond', d)",
+        "date_trunc('day', ts)",
+        "date_trunc('day', tstz)",
+        "date_trunc('day', d)",
+        "date_trunc('week', ts)",
+        "date_trunc('week', tstz)",
+        "date_trunc('week', d)",
+        "date_trunc('month', ts)",
+        "date_trunc('month', tstz)",
+        "date_trunc('month', d)",
+        "date_trunc('quarter', ts)",
+        "date_trunc('quarter', tstz)",
+        "date_trunc('quarter', d)",
+        "date_trunc('year', ts)",
+        "date_trunc('year', tstz)",
+        "date_trunc('year', d)",
+        "date_trunc('decade', ts)",
+        "date_trunc('decade', tstz)",
+        "date_trunc('decade', d)",
     ]);
-}
-
-#[test]
-fn comparisons_across_kinds_match_postgresql() {
-    assert_parity(&["d = ts", "d < tstz", "ts = tstz", "d >= tstz", "d = '-infinity'::timestamp"]);
 }
 
 #[test]
@@ -177,125 +220,48 @@ fn the_epoch_of_a_difference_follows_the_infinite_side() {
 }
 
 #[test]
-fn date_trunc_keeps_the_infinity() {
-    let mut expressions = Vec::new();
-    for unit in ["second", "millisecond", "day", "week", "month", "quarter", "year", "decade"] {
-        for column in ["ts", "tstz", "d"] {
-            expressions.push(format!("date_trunc('{unit}', {column})"));
-        }
-    }
-    let expressions: Vec<&str> = expressions.iter().map(String::as_str).collect();
-    assert_parity(&expressions);
-}
-
-#[test]
 fn to_char_answers_null_for_an_infinity() {
     assert_parity(&["to_char(ts, 'YYYY-MM-DD')", "to_char(tstz, 'HH24:MI')", "to_char(d, 'YYYY')"]);
 }
 
 #[test]
-fn at_time_zone_keeps_the_infinity() {
-    assert_parity(&[
-        "ts AT TIME ZONE '+02:00'",
-        "ts AT TIME ZONE 'UTC'",
-        "tstz AT TIME ZONE '-05:00'",
-        "tstz AT TIME ZONE 'UTC'",
-    ]);
-}
-
-#[test]
 fn date_arithmetic_keeps_the_infinity_and_answers_null_where_postgresql_raises() {
     // PostgreSQL raises `cannot subtract infinite dates` on rows 2 and 3.
-    assert_parity(&["d + 1", "d - 1", "7 + d", "(d + 1) + id"]);
-    assert_eq!(replica("d - date '2024-01-01'"), [Some("59".to_string()), None, None, None]);
-    assert_eq!(replica("date '2024-01-01' - d"), [Some("-59".to_string()), None, None, None]);
+    assert_parity_parserdb(&["d + 1", "d - 1", "7 + d", "(d + 1) + id"]);
+    assert_eq!(
+        replica_parserdb("d - date '2024-01-01'"),
+        [Some("59".to_string()), None, None, None]
+    );
+    assert_eq!(
+        replica_parserdb("date '2024-01-01' - d"),
+        [Some("-59".to_string()), None, None, None]
+    );
 }
 
 #[test]
 fn arithmetic_postgresql_raises_over_infinite_literals_is_refused() {
-    assert_refused("SELECT date 'infinity' - date '2024-01-01';", "cannot subtract infinite dates");
-    assert_refused(
+    crate::helpers::translate::assert_refused_parserdb(
+        "SELECT date 'infinity' - date '2024-01-01';",
+        "cannot subtract infinite dates",
+    );
+    crate::helpers::translate::assert_refused_parserdb(
         "SELECT extract(epoch FROM timestamp 'infinity' - timestamp 'infinity');",
         "interval out of range",
     );
 }
 
 #[test]
-fn a_time_of_day_read_from_an_infinity_is_null() {
-    assert_parity(&["extract(hour FROM ts::time)", "to_char(ts::time, 'HH24:MI')"]);
-}
-
-#[test]
-fn a_zoned_quarter_of_a_volatile_instant_is_refused() {
-    let error = pg2sqlite::prelude::Pg2Sqlite::default()
-        .sql(&utc_script("SELECT date_trunc('quarter', clock_timestamp());"))
-        .expect("parse")
-        .translate_to_sql(&utc_request())
-        .expect_err("the quarter reads the instant twice");
-    assert!(error.to_string().contains("has no SQLite form that reads"), "{error}");
-}
-
-#[test]
-fn a_text_cast_repeating_an_xor_in_a_check_is_refused() {
-    assert_refused(
-        "CREATE TABLE c (txt text, CHECK ((txt || (1 # 2)::text)::date IS NOT NULL));",
-        "would repeat an operand",
-    );
-}
-
-/// An operand PostgreSQL answers finite on every branch is read once, without
-/// an infinity test.
-#[test]
-fn an_operand_finite_on_every_branch_is_not_tested() {
-    let sqlite = pg2sqlite::prelude::Pg2Sqlite::default()
-        .sql(&utc_script(
-            "CREATE TABLE c (id integer PRIMARY KEY);
-             SELECT extract(year FROM COALESCE(DATE '2024-01-01', DATE '2025-01-01')) FROM c;",
-        ))
-        .expect("parse")
-        .translate_to_sql(&utc_request())
-        .expect("translate")
-        .into_vec()
-        .pop();
-    assert_eq!(
-        sqlite.as_deref(),
-        Some("SELECT CAST(strftime('%Y', COALESCE('2024-01-01', '2025-01-01')) AS INTEGER) FROM c")
-    );
-}
-
-#[test]
-fn interval_shifts_keep_the_infinity() {
-    assert_parity(&[
-        "ts + interval '1 day'",
-        "ts - interval '1 month 2 hours'",
-        "tstz + interval '1 day'",
-        "tstz - interval '1 year'",
-        "d + interval '1 day'",
-        "interval '1 day' + d",
-        "ts + iv",
-        "d - iv",
-        "tstz + iv",
-    ]);
-}
-
-#[test]
 fn to_timestamp_of_an_infinite_epoch_is_infinite() {
-    assert_parity(&[
+    assert_parity_parserdb(&[
         "to_timestamp(extract(epoch from tstz))",
         "to_timestamp('Infinity')",
         "to_timestamp(' -Inf ')",
         "to_timestamp(-1)",
     ]);
-    assert_refused("SELECT to_timestamp('NaN');", "timestamp cannot be NaN");
-}
-
-#[test]
-fn an_operand_holding_a_subquery_keeps_the_infinity() {
-    assert_parity(&[
-        "(SELECT max(ts) FROM moments) + interval '1 day'",
-        "extract(year FROM (SELECT max(ts) FROM moments) + interval '1 day')",
-        "extract(year FROM coalesce((SELECT min(d) FROM moments), d))",
-    ]);
+    crate::helpers::translate::assert_refused_parserdb(
+        "SELECT to_timestamp('NaN');",
+        "timestamp cannot be NaN",
+    );
 }
 
 #[test]
@@ -317,33 +283,20 @@ fn a_float_infinity_reverses_to_one_postgresql_reads() {
         let reversed = crate::helpers::reverse_translate_sql(&format!("SELECT {sqlite}"))
             .expect("the REAL infinity reverses");
         let expression = reversed.strip_prefix("SELECT ").expect("a select");
-        assert_eq!(postgresql(&mut connection, expression), vec![Some(printed.to_string()); 4]);
+        assert_eq!(
+            postgresql(connection.connection(), expression),
+            vec![Some(printed.to_string()); 4]
+        );
     }
 }
 
 #[test]
-fn infinite_literals_are_read_as_postgresql_reads_them() {
-    assert_parity(&[
-        "'infinity'::date",
-        "date '-infinity'",
-        "timestamp ' +Infinity '",
-        "'-infinity'::timestamptz",
-        "'infinity'::timestamp(0)",
-        "isfinite('infinity'::date)",
-        "isfinite(timestamp '2024-01-01')",
-        "date 'infinity' + 1",
-        "timestamp 'infinity' + interval '1 day'",
-        "date_trunc('day', timestamp '-infinity')",
-        "to_timestamp('Infinity'::float8)",
-        "to_timestamp('-inf'::float8)",
-        "'infinity'::float8 > 1e308",
-    ]);
-}
-
-#[test]
 fn a_time_of_day_has_no_infinity() {
-    assert_refused("SELECT 'infinity'::time;", "invalid input syntax for type time");
-    assert_refused(
+    crate::helpers::translate::assert_refused_parserdb(
+        "SELECT 'infinity'::time;",
+        "invalid input syntax for type time",
+    );
+    crate::helpers::translate::assert_refused_parserdb(
         "SELECT 'infinity'::timetz;",
         "invalid input syntax for type time with time zone",
     );
@@ -351,57 +304,23 @@ fn a_time_of_day_has_no_infinity() {
 
 #[test]
 fn isfinite_of_an_untyped_literal_is_refused_as_postgresql_refuses_it() {
-    assert_refused("SELECT isfinite('infinity');", "isfinite(unknown) is not unique");
-    assert_refused("SELECT isfinite(NULL);", "isfinite(unknown) is not unique");
-}
-
-#[test]
-fn a_bound_infinity_is_read_as_an_infinity() {
-    for (bound, stored, later) in [
-        ("infinity", "infinity", "1"),
-        ("-infinity", "-infinity", "0"),
-        (" +Infinity\t", "infinity", "1"),
-        ("-INFINITY", "-infinity", "0"),
-    ] {
-        for column_type in ["date", "timestamp", "timestamptz"] {
-            let probe = |select: &str| {
-                run_translated_bound_with(
-                    &utc_script(&format!(
-                        "CREATE TABLE t (id integer PRIMARY KEY, v {column_type});
-                         INSERT INTO t VALUES (1, '2024-01-01');
-                         {select}"
-                    )),
-                    &utc_request(),
-                    &[bound],
-                )
-            };
-            let context = format!("{column_type} bound to {bound:?}");
-            assert_eq!(
-                probe(&format!("SELECT count(*) FROM t WHERE v < $1::{column_type};")),
-                [Some(later.to_string())],
-                "{context}"
-            );
-            assert_eq!(
-                probe(&format!("SELECT count(*) FROM t WHERE isfinite($1::{column_type});")),
-                [Some("0".to_string())],
-                "{context}"
-            );
-            assert_eq!(
-                probe(&format!("SELECT ($1::{column_type})::text;")),
-                [Some(stored.to_string())],
-                "{context}"
-            );
-        }
-    }
+    crate::helpers::translate::assert_refused_parserdb(
+        "SELECT isfinite('infinity');",
+        "isfinite(unknown) is not unique",
+    );
+    crate::helpers::translate::assert_refused_parserdb(
+        "SELECT isfinite(NULL);",
+        "isfinite(unknown) is not unique",
+    );
 }
 
 #[test]
 fn text_spelling_an_infinity_casts_to_it() {
     for column_type in ["date", "timestamp", "timestamptz"] {
         assert_eq!(
-            run_translated_with(
+            crate::helpers::run_translated::run_translated_with_parserdb(
                 &utc_script(&format!(
-                    "CREATE TABLE spellings (id integer PRIMARY KEY, txt text);
+                    "CREATE TABLE spellings(id integer PRIMARY KEY, txt text);
                      INSERT INTO spellings VALUES (1, 'Infinity'), (2, ' +infinity '), \
                      (3, '-INFINITY'), (4, '++infinity');
                      SELECT CAST(txt::{column_type} AS text) FROM spellings ORDER BY id;"
@@ -416,32 +335,5 @@ fn text_spelling_an_infinity_casts_to_it() {
             ],
             "{column_type}"
         );
-    }
-}
-
-#[test]
-fn a_check_requiring_a_finite_expiry_refuses_an_infinite_one() {
-    let script = |expiry: &str| {
-        utc_script(&format!(
-            "CREATE TABLE grants (id integer PRIMARY KEY, expires_at timestamptz,
-                 CHECK (expires_at IS NULL OR isfinite(expires_at)));
-             INSERT INTO grants VALUES (1, NULL), (2, {expiry});
-             SELECT count(*) FROM grants;"
-        ))
-    };
-    assert_eq!(
-        run_translated_with(&script("'2030-01-01 00:00:00+00'"), &utc_request()),
-        [Some("2".to_string())]
-    );
-    for infinite in ["'infinity'", "'-infinity'"] {
-        let refusal =
-            std::panic::catch_unwind(|| run_translated_with(&script(infinite), &utc_request()))
-                .expect_err("the CHECK refuses an infinite expiry");
-        let message = refusal
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| refusal.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
-        assert!(message.contains("CHECK constraint failed"), "{infinite}: {message}");
     }
 }

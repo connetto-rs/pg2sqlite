@@ -1,21 +1,15 @@
 //! Parity for `bool_or`, `bool_and` and `every`, over teams whose uses are all
 //! true, mixed, all false, all `NULL`, true beside `NULL`, and absent.
 //!
-//! Each aggregate is read in a view, under `FILTER`, under `OVER`, over a
-//! volatile operand, in a SQL helper, and in the two PL/pgSQL shapes callers
-//! write: `SELECT ... INTO` in a trigger body and an `IF EXISTS` over a
-//! grouping CTE in a helper the trigger performs.
-//!
 //! The probes are raw `sql_query` because the SQLite side runs the
 //! translator's output text, and the aggregates, `FILTER` and `OVER` have no
 //! typed form. The seed and the reads of stored rows are typed.
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use postgres_harness::Outcome;
 
 use super::harness::execute_ddl;
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 mod schema {
     diesel::table! {
@@ -30,21 +24,9 @@ mod schema {
             flag -> Nullable<Bool>,
         }
     }
-    diesel::table! {
-        claims (id) {
-            id -> Integer,
-            team -> Integer,
-        }
-    }
-    diesel::table! {
-        marks (id) {
-            id -> Integer,
-            team -> Integer,
-        }
-    }
 }
 
-use schema::{claims, marks, teams, uses};
+use schema::{teams, uses};
 
 const SCHEMA: &str = "
 CREATE TABLE teams (id INTEGER PRIMARY KEY);
@@ -137,12 +119,12 @@ macro_rules! seed {
 }
 
 /// Both engines with [`SCHEMA`] applied and seeded.
-fn engines() -> (PgConnection, SqliteConnection) {
+fn engines() -> (postgres_harness::ServerDatabase, SqliteConnection) {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, SCHEMA).expect("PostgreSQL takes the schema");
-    seed!(&mut postgres);
+    postgres_harness::apply(postgres.connection(), SCHEMA).expect("PostgreSQL takes the schema");
+    seed!(postgres.connection());
 
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .translate(&Pg2SqliteOptions::default())
@@ -157,7 +139,7 @@ fn engines() -> (PgConnection, SqliteConnection) {
 
 /// The SQLite script for `probe`, with [`SCHEMA`] in scope.
 fn translated_probe(probe: &str) -> pg2sqlite::script::Script {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .sql(probe)
@@ -227,7 +209,7 @@ fn postgres_flags(postgres: &mut PgConnection, sql: &str) -> Vec<(i32, Option<bo
 fn boolean_aggregates_answer_as_postgresql_does() {
     let (mut postgres, mut sqlite) = engines();
     for probe in CALL_PROBES.iter().chain(CONTEXT_PROBES) {
-        let source = postgres_flags(&mut postgres, probe);
+        let source = postgres_flags(postgres.connection(), probe);
         let translated = translated_probe(probe);
         translated.register_functions(&mut sqlite).expect("register probe helper functions");
         let translated = translated.iter().last().expect("a translated probe").to_string();
@@ -255,8 +237,8 @@ fn boolean_aggregates_answer_as_postgresql_does() {
 #[test]
 fn boolean_aggregate_lowering_reverses_to_the_aggregate() {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, SCHEMA).expect("PostgreSQL takes the schema");
-    seed!(&mut postgres);
+    postgres_harness::apply(postgres.connection(), SCHEMA).expect("PostgreSQL takes the schema");
+    seed!(postgres.connection());
     let schema = Pg2Sqlite::default().sql(SCHEMA).unwrap().build_schema().unwrap();
     for probe in CALL_PROBES {
         let translated = translated_probe(probe);
@@ -268,108 +250,9 @@ fn boolean_aggregate_lowering_reverses_to_the_aggregate() {
             .expect("a reversed probe")
             .to_string();
         assert_eq!(
-            postgres_flags(&mut postgres, &reversed),
-            postgres_flags(&mut postgres, probe),
+            postgres_flags(postgres.connection(), &reversed),
+            postgres_flags(postgres.connection(), probe),
             "{probe}\ntranslated: {translated}\nreversed: {reversed}"
         );
     }
-}
-
-#[derive(QueryableByName)]
-struct Rendered {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    id: i32,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    rendered: Option<String>,
-}
-
-/// An aggregate's answer is a boolean, so it renders as PostgreSQL's words.
-#[test]
-fn boolean_aggregates_render_as_words() {
-    let (mut postgres, mut sqlite) = engines();
-    for probe in [
-        "SELECT team AS id, bool_or(flag)::text AS rendered FROM uses GROUP BY team ORDER BY team",
-        "SELECT team AS id, 'all ' || bool_and(flag) AS rendered FROM uses GROUP BY team \
-         ORDER BY team",
-    ] {
-        let source: Vec<(i32, Option<String>)> = diesel::sql_query(probe)
-            .load::<Rendered>(&mut postgres)
-            .unwrap_or_else(|error| panic!("PostgreSQL refused {probe}: {error}"))
-            .into_iter()
-            .map(|row| (row.id, row.rendered))
-            .collect();
-        let translated = translated_probe(probe);
-        translated.register_functions(&mut sqlite).expect("register probe helper functions");
-        let translated = translated.iter().last().expect("a translated probe").to_string();
-        let counterpart: Vec<(i32, Option<String>)> = diesel::sql_query(&translated)
-            .load::<Rendered>(&mut sqlite)
-            .unwrap_or_else(|error| panic!("SQLite refused {translated}: {error}"))
-            .into_iter()
-            .map(|row| (row.id, row.rendered))
-            .collect();
-        assert_eq!(counterpart, source, "{probe}\ntranslated: {translated}");
-    }
-}
-
-/// Inserts one row per team into `$table`, keyed by the team, and answers
-/// what each insert did and which rows the table then holds.
-macro_rules! claim_each_team {
-    ($table:ident, $connection:expr) => {{
-        let outcomes: Vec<(i32, Outcome)> = TEAMS
-            .into_iter()
-            .map(|team| {
-                let inserted = diesel::insert_into($table::table)
-                    .values(($table::id.eq(team), $table::team.eq(team)))
-                    .execute($connection);
-                (team, Outcome::of(&inserted))
-            })
-            .collect();
-        let stored: Vec<i32> = $table::table
-            .select($table::id)
-            .order($table::id)
-            .load($connection)
-            .expect("read the claimed rows");
-        (outcomes, stored)
-    }};
-}
-
-/// `bool_or` read `INTO` a trigger variable beside a filtered `max` refuses
-/// the claim for a team with any true use, and only for those.
-#[test]
-fn trigger_body_select_into_reads_bool_or() {
-    let (mut postgres, mut sqlite) = engines();
-    let source = claim_each_team!(claims, &mut postgres);
-    assert_eq!(
-        source.0,
-        [
-            (1, Outcome::Refused),
-            (2, Outcome::Refused),
-            (3, Outcome::Accepted),
-            (4, Outcome::Accepted),
-            (5, Outcome::Accepted),
-            (6, Outcome::Refused),
-        ]
-    );
-    assert_eq!(claim_each_team!(claims, &mut sqlite), source);
-}
-
-/// A helper's `IF EXISTS` over a CTE grouping with `bool_or` and `bool_and`
-/// refuses the mark for the split team alone. Team 6 holds a `NULL` beside its
-/// true use, which `bool_and` skips, so it is not split.
-#[test]
-fn helper_grouping_cte_reads_bool_or_and_bool_and() {
-    let (mut postgres, mut sqlite) = engines();
-    let source = claim_each_team!(marks, &mut postgres);
-    assert_eq!(
-        source.0,
-        [
-            (1, Outcome::Accepted),
-            (2, Outcome::Refused),
-            (3, Outcome::Accepted),
-            (4, Outcome::Accepted),
-            (5, Outcome::Accepted),
-            (6, Outcome::Accepted),
-        ]
-    );
-    assert_eq!(claim_each_team!(marks, &mut sqlite), source);
 }

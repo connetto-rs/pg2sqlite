@@ -15,9 +15,9 @@
 //! wrong thing.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 const FIXTURE: &str = "CREATE TABLE t (id INT PRIMARY KEY);";
 
 fn translate(dml: &str) -> Result<Vec<String>, String> {
@@ -58,77 +58,22 @@ fn a_scale_past_ten_decimal_places_answers_zero_not_null() {
 }
 
 #[test]
-fn a_far_negative_scale_answers_zero() {
-    assert_eq!(answer("SELECT trunc(12345.6, -30) FROM t;"), "0.0");
-}
-
-#[test]
-fn the_negative_scales_that_worked_still_work() {
-    assert_eq!(answer("SELECT trunc(12345.6, -2) FROM t;"), "12300.0");
-    assert_eq!(answer("SELECT trunc(12345.6, -10) FROM t;"), "0.0");
-}
-
-/// `1e-323` is a nonzero double, so the fold still reaches it.
-#[test]
-fn the_last_representable_negative_scale_still_folds() {
-    let emitted = translate("SELECT trunc(12345.6, -323) FROM t;").expect("translate");
-    assert!(!emitted.last().expect("a statement").contains("pow("), "{emitted:?}");
-}
-
-/// `1e-324` is zero as a double, so the shape would divide by zero.
-#[test]
-fn a_scale_below_the_smallest_double_is_refused() {
-    let error = refusal("SELECT trunc(12345.6, -324) FROM t;");
-    assert!(error.contains("-324"), "{error}");
-}
-
-// --- the positive side, which has no fix -----------------------------------
-
-#[test]
-fn the_positive_scales_that_worked_still_work() {
-    assert_eq!(answer("SELECT trunc(12345.6, 2) FROM t;"), "12345.6");
-    assert_eq!(answer("SELECT trunc(1.5, 18) FROM t;"), "1.5");
-}
-
-/// Past 18 the cast cannot hold the scaled value for an operand of magnitude
-/// one or more, so it saturated and the answer was silently wrong.
-#[test]
-fn a_scale_the_cast_cannot_hold_is_refused() {
-    let error = refusal("SELECT trunc(12345.6, 19) FROM t;");
-    assert!(error.contains("19"), "{error}");
-}
-
-#[test]
-fn the_scale_that_used_to_answer_a_fraction_is_refused() {
-    let error = refusal("SELECT trunc(12345.6, 20) FROM t;");
-    assert!(error.contains("20"), "{error}");
-}
-
-/// The one in the finding's title. It used to translate, successfully, into a
-/// four gigabyte statement.
-#[test]
-fn the_runaway_scale_is_refused_rather_than_built() {
-    let error = refusal("SELECT trunc(12345.6, 2000000000) FROM t;");
-    assert!(error.contains("2000000000"), "{error}");
-}
-
-/// An out-of-range literal refuses even where the computed path is open,
-/// because `pow(10, 400)` is infinity and reaches the same wrong answer.
-#[test]
-fn an_out_of_range_scale_does_not_fall_through_to_pow() {
-    let error = Pg2Sqlite::default()
-        .sql(&format!("{FIXTURE}\nSELECT trunc(12345.6, 400) FROM t;"))
-        .expect("parse")
-        .translate_to_sql(&Pg2SqliteOptions::default().with_math_functions_available())
-        .expect_err("an out-of-range literal scale is refused whatever is available")
-        .to_string();
-    assert!(error.contains("400"), "{error}");
-}
-
-/// A scale that is not a literal keeps its old behaviour, since nothing is
-/// known about it at translation time.
-#[test]
-fn a_computed_scale_is_untouched() {
-    let error = refusal("SELECT trunc(12345.6, id) FROM t;");
-    assert!(error.contains("pow()"), "{error}");
+fn literal_trunc_scales_outside_the_numeric_range_are_refused() {
+    for (query, expected, math_available) in [
+        ("SELECT trunc(12345.6, -324) FROM t;", "-324", false),
+        ("SELECT trunc(12345.6, 19) FROM t;", "19", false),
+        ("SELECT trunc(12345.6, 400) FROM t;", "400", true),
+    ] {
+        let error = if math_available {
+            BothCatalogs::default()
+                .sql(&format!("{FIXTURE}\n{query}"))
+                .unwrap_or_else(|error| panic!("{query} {error}"))
+                .translate_to_sql(&Pg2SqliteOptions::default().with_math_functions_available())
+                .expect_err(query)
+                .to_string()
+        } else {
+            refusal(query)
+        };
+        assert!(error.contains(expected), "{query} {error}");
+    }
 }

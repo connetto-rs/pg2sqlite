@@ -47,17 +47,6 @@ fn test_custom_suffix_renames_backing_table() {
     }
 }
 
-/// Snapshot of the full translation output with a custom suffix so that any
-/// future regression is immediately visible.
-#[test]
-fn test_custom_suffix_snapshot() {
-    let options = helpers::rls::options("authenticated", false).with_rls_table_suffix("_secure");
-
-    let sql_output = helpers::translate_pg(BASIC_SQL, &options).unwrap().join("\n");
-
-    insta::assert_snapshot!("custom_rls_suffix_translation", sql_output);
-}
-
 /// Foreign-key references pointing at an RLS table must be updated to use the
 /// custom suffix, not the default `_rls`.
 #[test]

@@ -16,9 +16,9 @@ use diesel::{
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 const SCHEMA: &str = "
 CREATE TABLE json_vals (
@@ -98,9 +98,9 @@ struct Val {
     val: Option<String>,
 }
 
-fn setup_pg() -> PgConnection {
+fn setup_pg() -> postgres_harness::ServerDatabase {
     let mut conn = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut conn, &format!("SET TimeZone = 'UTC';{SCHEMA}{SEEDS}"))
+    postgres_harness::apply(conn.connection(), &format!("SET TimeZone = 'UTC';{SCHEMA}{SEEDS}"))
         .expect("apply schema and seeds to PostgreSQL");
     conn
 }
@@ -109,7 +109,7 @@ fn setup_pg() -> PgConnection {
 // form, and the seeds carry bytea, uuid and array literals no shared
 // insertable covers on both backends.
 fn setup_sqlite() -> SqliteConnection {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{SCHEMA}{SEEDS}"))
         .expect("parse schema and seeds")
         .translate_to_sql(&options())
@@ -142,7 +142,7 @@ fn sqlite_answer(
     filter: &str,
 ) -> Result<Option<String>, String> {
     let probe = format!("{SCHEMA}SELECT {expression} AS val FROM json_vals {filter};");
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&probe)
         .expect("parse probe")
         .translate_to_sql(&options())
@@ -207,8 +207,8 @@ fn json_constructors_convert_every_argument_as_postgresql_does() {
         .filter_map(|(expression, rows)| {
             let filter = rows.filter();
             let filter = filter.as_str();
-            let expected = postgres_answer(&mut pg, expression, filter);
-            let actual = sqlite_answer(&mut pg, &mut sqlite, expression, filter);
+            let expected = postgres_answer(pg.connection(), expression, filter);
+            let actual = sqlite_answer(pg.connection(), &mut sqlite, expression, filter);
             (actual.as_ref() != Ok(&expected)).then(|| {
                 format!("{expression} {filter}\n  postgres: {expected:?}\n  sqlite:   {actual:?}")
             })

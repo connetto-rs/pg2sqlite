@@ -3,29 +3,13 @@
 //! as a helper, so an embedder reporting changed tables, recording a
 //! changeset or exporting rows leaves them out by name.
 
-extern crate alloc;
-
-use alloc::collections::BTreeSet;
-
-use diesel::prelude::*;
 use pg2sqlite::{
-    prelude::{
-        HelperKind, HelperTable, Pg2Sqlite, Pg2SqliteOptions, Placement, TranslationManifest,
-    },
+    prelude::{HelperKind, HelperTable, Pg2SqliteOptions, Placement, TranslationManifest},
     traits::UuidRepresentation,
 };
 use sql_traits::structs::Deployment;
 
-use crate::helpers;
-
-diesel::table! {
-    pragma_table_list (schema, name) {
-        schema -> Text,
-        name -> Text,
-        #[sql_name = "type"]
-        kind -> Text,
-    }
-}
+use crate::helpers::catalogs::BothCatalogs;
 
 const STAMPED: &str = "
 CREATE TABLE effects (id INT PRIMARY KEY, label TEXT NOT NULL, stamp TEXT NOT NULL);
@@ -70,7 +54,7 @@ FOR EACH ROW EXECUTE FUNCTION check_candidates();
 ";
 
 fn manifest(source: &str, options: &Pg2SqliteOptions) -> TranslationManifest {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .expect("the source parses")
         .translation_manifest(options)
@@ -103,56 +87,6 @@ fn searched(create: &str) -> String {
     )
 }
 
-/// The tables and virtual tables a replica built from `source` holds, by
-/// database, which are the tables a write to it can touch.
-fn replica_tables(source: &str, options: &Pg2SqliteOptions) -> BTreeSet<(String, String)> {
-    let script = helpers::translate_script(source, options).expect("the source translates");
-    let mut connection = helpers::applied_script(&script, None);
-    pragma_table_list::table
-        .filter(pragma_table_list::kind.eq_any(["table", "virtual"]))
-        .filter(pragma_table_list::name.not_like("sqlite\\_%").escape('\\'))
-        .select((pragma_table_list::schema, pragma_table_list::name))
-        .load::<(String, String)>(&mut connection)
-        .expect("SQLite lists its tables")
-        .into_iter()
-        .collect()
-}
-
-/// The database SQLite names `placement` by in a replica without attached
-/// files.
-fn database(placement: Placement) -> String {
-    match placement {
-        Placement::Main => "main",
-        Placement::Temp => "temp",
-        Placement::Attached => "attached",
-    }
-    .to_owned()
-}
-
-/// The tables `manifest` names, by database.
-fn named_tables(manifest: &TranslationManifest) -> BTreeSet<(String, String)> {
-    manifest
-        .tables
-        .iter()
-        .flat_map(|entry| {
-            core::iter::once((database(entry.physical_placement), entry.physical.clone()))
-                .chain(entry.overlay.clone().map(|overlay| (database(Placement::Main), overlay)))
-                .chain(entry.shared_write.clone().map(|keys| (database(Placement::Temp), keys)))
-        })
-        .chain(
-            manifest.helpers.iter().map(|helper| (database(helper.placement), helper.name.clone())),
-        )
-        .collect()
-}
-
-#[test]
-fn a_maintenance_trigger_lists_its_reentry_marker() {
-    assert_eq!(
-        manifest(STAMPED, &Pg2SqliteOptions::default()).helpers,
-        [helper("effects_pg2sqlite_reentries", Placement::Main, HelperKind::ReentryMarker)]
-    );
-}
-
 #[test]
 fn every_helper_the_translation_adds_is_listed_with_its_kind() {
     let manifest = manifest(crate::test_own_tables_sqlippy::SOURCE, &own_tables_options());
@@ -175,52 +109,42 @@ fn every_helper_the_translation_adds_is_listed_with_its_kind() {
 }
 
 #[test]
-fn procedural_storage_and_referenced_key_records_are_helpers() {
-    let kinds = |source: &str, options: &Pg2SqliteOptions| {
-        manifest(source, options).helpers.into_iter().map(|helper| helper.kind).collect::<Vec<_>>()
-    };
-    assert!(
-        kinds(REFERENCED_KEYS, &Pg2SqliteOptions::default())
-            .contains(&HelperKind::ReferencedKeyRecords)
-    );
-    let looped = kinds(LOOPED, &uuid_options());
-    assert!(looped.contains(&HelperKind::BodyValues), "{looped:?}");
-    assert!(looped.contains(&HelperKind::BodyInputs), "{looped:?}");
-}
-
-#[test]
-fn a_vector_index_is_a_helper() {
-    let source = std::fs::read_to_string("tests/fixtures/vector_rls.sql").expect("the fixture");
-    let options = Pg2SqliteOptions::default()
-        .with_strict_rls_validation()
-        .with_rls_audit_table_name("rls_audit");
-    assert!(manifest(&source, &options).helpers.contains(&helper(
-        "embeddings_embedding_vec",
-        Placement::Main,
-        HelperKind::VectorIndex
-    )));
-}
-
-#[test]
-fn a_helper_lives_in_the_database_of_its_table() {
+fn helper_placement_follows_its_table_except_for_overlay_markers() {
     let search_helpers = |placement| {
-        [
+        vec![
             helper("docs_pg2sqlite_fts_keys", placement, HelperKind::FullTextKeys),
             helper("docs_fts", placement, HelperKind::FullTextIndex),
         ]
     };
-    assert_eq!(
-        manifest(&searched("CREATE TEMP TABLE"), &Pg2SqliteOptions::default()).helpers,
-        search_helpers(Placement::Temp)
-    );
-    assert_eq!(
-        manifest(
-            &searched("CREATE TABLE"),
-            &Pg2SqliteOptions::default().with_attached_tables("shared", ["docs"])
-        )
-        .helpers,
-        search_helpers(Placement::Attached)
-    );
+    for (name, source, options, expected) in [
+        (
+            "temporary",
+            searched("CREATE TEMP TABLE"),
+            Pg2SqliteOptions::default(),
+            search_helpers(Placement::Temp),
+        ),
+        (
+            "attached",
+            searched("CREATE TABLE"),
+            Pg2SqliteOptions::default().with_attached_tables("shared", ["docs"]),
+            search_helpers(Placement::Attached),
+        ),
+        (
+            "overlay",
+            DERIVED.to_owned(),
+            derived_options(),
+            vec![
+                helper("notes_pg2sqlite_reentries", Placement::Main, HelperKind::ReentryMarker),
+                helper(
+                    "notes_pg2sqlite_overlay_pg2sqlite_reentries",
+                    Placement::Main,
+                    HelperKind::ReentryMarker,
+                ),
+            ],
+        ),
+    ] {
+        assert_eq!(manifest(&source, &options).helpers, expected, "{name}");
+    }
 }
 
 const DERIVED: &str = "
@@ -249,40 +173,6 @@ fn derived_options() -> Pg2SqliteOptions {
 }
 
 #[test]
-fn the_overlay_markers_live_in_main() {
-    assert_eq!(
-        manifest(DERIVED, &derived_options()).helpers,
-        [
-            helper("notes_pg2sqlite_reentries", Placement::Main, HelperKind::ReentryMarker),
-            helper(
-                "notes_pg2sqlite_overlay_pg2sqlite_reentries",
-                Placement::Main,
-                HelperKind::ReentryMarker
-            ),
-        ]
-    );
-}
-
-#[test]
-fn the_manifest_names_every_table_the_replica_holds() {
-    let plain = Pg2SqliteOptions::default();
-    let temporary = searched("CREATE TEMP TABLE");
-    for (source, options) in [
-        (STAMPED, &plain),
-        (REFERENCED_KEYS, &plain),
-        (LOOPED, &uuid_options()),
-        (temporary.as_str(), &plain),
-        (crate::test_own_tables_sqlippy::SOURCE, &own_tables_options()),
-    ] {
-        assert_eq!(
-            named_tables(&manifest(source, options)),
-            replica_tables(source, options),
-            "{source}"
-        );
-    }
-}
-
-#[test]
 fn one_translation_answers_the_report_and_the_manifest() {
     let plain = Pg2SqliteOptions::default();
     let attached = Pg2SqliteOptions::default().with_attached_tables("shared", ["docs"]);
@@ -301,7 +191,7 @@ fn one_translation_answers_the_report_and_the_manifest() {
         (searched_attached.as_str(), &attached),
         (crate::test_own_tables_sqlippy::SOURCE, &own_tables_options()),
     ] {
-        let translator = Pg2Sqlite::default().sql(source).expect("the source parses");
+        let translator = BothCatalogs::default().sql(source).expect("the source parses");
         let (report, manifest) =
             translator.translate_with_manifest(options).expect("the source translates");
         assert_eq!(

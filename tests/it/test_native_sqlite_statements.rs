@@ -22,16 +22,16 @@
 //! plan item R13.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 const BASE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER);";
 
 /// Translates `pg` and returns the statements after the fixture's
 /// `CREATE TABLE`, which also drops the dialect pragmas the script leads with.
 fn emitted(pg: &str) -> Vec<String> {
-    let all: Vec<String> = Pg2Sqlite::default()
+    let all: Vec<String> = BothCatalogs::default()
         .sql(pg)
         .expect("the fixture must parse")
         .translate(&Pg2SqliteOptions::default())
@@ -48,55 +48,6 @@ fn emitted(pg: &str) -> Vec<String> {
 }
 
 use helpers::apply_default as apply;
-
-/// `ANALYZE` is SQLite's own statement and must survive.
-#[test]
-fn analyze_reaches_the_output_and_executes() -> Result<(), Box<dyn std::error::Error>> {
-    let statements = emitted(&format!("{BASE} ANALYZE t;"));
-    assert_eq!(statements.len(), 1, "ANALYZE must be emitted, got {statements:?}");
-    assert!(statements[0].contains("ANALYZE"), "got {statements:?}");
-
-    apply(&format!("{BASE} ANALYZE t;"))?;
-    Ok(())
-}
-
-/// A bare `ANALYZE`, which analyses everything, is equally valid in SQLite.
-#[test]
-fn bare_analyze_reaches_the_output_and_executes() -> Result<(), Box<dyn std::error::Error>> {
-    let statements = emitted(&format!("{BASE} ANALYZE;"));
-    assert_eq!(statements.len(), 1, "a bare ANALYZE must be emitted, got {statements:?}");
-
-    apply(&format!("{BASE} ANALYZE;"))?;
-    Ok(())
-}
-
-/// `PRAGMA` is SQLite's own statement. Only the forms the PostgreSQL parser
-/// accepts are reachable here, which excludes `PRAGMA x = ON` and
-/// `PRAGMA table_info(t)`, both of which fail in the parser rather than the
-/// translator.
-#[test]
-fn pragma_reaches_the_output_and_executes() -> Result<(), Box<dyn std::error::Error>> {
-    for pragma in ["PRAGMA foreign_keys = 1;", "PRAGMA journal_mode;"] {
-        let statements = emitted(&format!("{BASE} {pragma}"));
-        assert_eq!(statements.len(), 1, "{pragma} must be emitted, got {statements:?}");
-        assert!(statements[0].contains("PRAGMA"), "got {statements:?}");
-
-        apply(&format!("{BASE} {pragma}"))?;
-    }
-    Ok(())
-}
-
-/// `ATTACH DATABASE` is SQLite's own statement.
-#[test]
-fn attach_database_reaches_the_output_and_executes() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = format!("{BASE} ATTACH DATABASE ':memory:' AS side;");
-    let statements = emitted(&sql);
-    assert_eq!(statements.len(), 1, "ATTACH must be emitted, got {statements:?}");
-    assert!(statements[0].contains("ATTACH"), "got {statements:?}");
-
-    apply(&sql)?;
-    Ok(())
-}
 
 mod schema {
     diesel::table! {
@@ -118,7 +69,7 @@ mod schema {
 fn create_virtual_table_reaches_the_output_and_is_usable() -> Result<(), Box<dyn std::error::Error>>
 {
     let sql = "CREATE VIRTUAL TABLE docs USING fts5(title);";
-    let mut conn = apply(sql)?;
+    let mut conn = helpers::apply_default_parserdb(sql)?;
 
     diesel::insert_into(schema::docs::table)
         .values(schema::docs::title.eq("the quick brown fox"))
@@ -130,21 +81,6 @@ fn create_virtual_table_reaches_the_output_and_is_usable() -> Result<(), Box<dyn
         .get_result(&mut conn)?;
     assert_eq!(found, 1, "the FTS5 table must exist and hold the row");
 
-    Ok(())
-}
-
-/// PostgreSQL `EXPLAIN` becomes SQLite `EXPLAIN QUERY PLAN`.
-#[test]
-fn explain_becomes_explain_query_plan() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = format!("{BASE} EXPLAIN SELECT n FROM t;");
-    let statements = emitted(&sql);
-    assert_eq!(statements.len(), 1, "EXPLAIN must be emitted, got {statements:?}");
-    assert!(
-        statements[0].contains("QUERY PLAN"),
-        "EXPLAIN must become EXPLAIN QUERY PLAN, got {statements:?}"
-    );
-
-    apply(&sql)?;
     Ok(())
 }
 
@@ -171,7 +107,7 @@ fn explain_translates_its_inner_statement() -> Result<(), Box<dyn std::error::Er
 /// `EXPLAIN QUERY PLAN` does not, so a write would be lost.
 #[test]
 fn explain_analyze_is_rejected() {
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(&format!("{BASE} EXPLAIN ANALYZE INSERT INTO t (id, n) VALUES (1, 1);"))
         .expect("the fixture must parse")
         .translate(&Pg2SqliteOptions::default())

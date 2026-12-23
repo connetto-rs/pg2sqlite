@@ -6,10 +6,10 @@
 //! that moves a row to another key.
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Script, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Script, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 const SCHEMA: &str = "
 CREATE TABLE notes (
@@ -190,7 +190,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn script(source: &str) -> Script<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .expect("parse the source")
         .translate_to_sql(&options())
@@ -249,10 +249,10 @@ where
 #[test]
 fn a_search_over_a_uuid_or_composite_key_answers_as_postgresql_does() {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, SCHEMA).expect("create the PostgreSQL tables");
-    seed_postgres(&mut postgres);
-    postgres_harness::apply(&mut postgres, INDEXES).expect("create the PostgreSQL indexes");
-    later_postgres(&mut postgres);
+    postgres_harness::apply(postgres.connection(), SCHEMA).expect("create the PostgreSQL tables");
+    seed_postgres(postgres.connection());
+    postgres_harness::apply(postgres.connection(), INDEXES).expect("create the PostgreSQL indexes");
+    later_postgres(postgres.connection());
 
     let tables: Vec<String> = script(SCHEMA).files.iter().cloned().collect();
     let everything = script(&format!("{SCHEMA}{INDEXES}"));
@@ -266,8 +266,10 @@ fn a_search_over_a_uuid_or_composite_key_answers_as_postgresql_does() {
     execute(&mut sqlite, index_statements);
     later_sqlite(&mut sqlite);
 
-    let note_answers = searches::<NoteKey>(&mut postgres, &mut sqlite, note_search, &NOTE_QUERIES);
-    let page_answers = searches::<PageKey>(&mut postgres, &mut sqlite, page_search, &PAGE_QUERIES);
+    let note_answers =
+        searches::<NoteKey>(postgres.connection(), &mut sqlite, note_search, &NOTE_QUERIES);
+    let page_answers =
+        searches::<PageKey>(postgres.connection(), &mut sqlite, page_search, &PAGE_QUERIES);
     let mismatches: Vec<String> = note_answers
         .iter()
         .filter(|(_, expected, actual)| expected != actual)

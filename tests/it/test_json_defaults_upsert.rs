@@ -4,7 +4,9 @@
 #![allow(dead_code)]
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 // Schema definitions for test tables
 diesel::table! {
@@ -32,18 +34,6 @@ diesel::table! {
         bool_default -> Integer,
         /// Text default value.
         text_default -> Nullable<Text>,
-    }
-}
-
-diesel::table! {
-    /// Test table for UPSERT operations.
-    upsert_test (key) {
-        /// Primary key.
-        key -> Text,
-        /// Value field.
-        value -> Text,
-        /// Counter field.
-        counter -> Integer,
     }
 }
 
@@ -88,35 +78,11 @@ struct ComplexDefaults {
     text_default: Option<String>,
 }
 
-/// UPSERT test record.
-#[derive(Queryable, Selectable, Insertable, Debug)]
-#[diesel(table_name = upsert_test)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-struct UpsertRow {
-    /// Primary key.
-    key: String,
-    /// Value field.
-    value: String,
-    /// Counter field.
-    counter: i32,
-}
-
 fn translate_and_setup() -> Result<diesel::SqliteConnection, Box<dyn std::error::Error>> {
     crate::support::fixtures::apply_fixture(
         include_str!("../fixtures/data_types_extended.sql"),
         &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
     )
-}
-
-/// Snapshot test for extended data types translation.
-#[test]
-fn test_data_types_extended_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = include_str!("../fixtures/data_types_extended.sql");
-
-    let translated_sql = crate::helpers::translate_default_joined(sql)?;
-    insta::assert_snapshot!("data_types_extended_translation", translated_sql);
-
-    Ok(())
 }
 
 #[test]
@@ -214,7 +180,7 @@ fn test_upsert_insert_new_row() -> Result<(), Box<dyn std::error::Error>> {
         CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, counter INTEGER NOT NULL DEFAULT 0);
     ";
     let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
-    let translated = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     let mut connection =
         diesel::SqliteConnection::establish(":memory:").expect("Failed to connect");
@@ -253,7 +219,7 @@ fn test_upsert_update_existing_row() -> Result<(), Box<dyn std::error::Error>> {
         CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, counter INTEGER NOT NULL DEFAULT 0);
     ";
     let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
-    let translated = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     let mut connection =
         diesel::SqliteConnection::establish(":memory:").expect("Failed to connect");

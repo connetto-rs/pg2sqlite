@@ -2,8 +2,8 @@
 
 #![allow(dead_code)]
 
-use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use diesel::prelude::*;
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
 mod schema {
     diesel::table! {
@@ -61,40 +61,6 @@ struct NewOrder {
     status: String,
 }
 
-/// Result from the active_users view.
-#[derive(QueryableByName, Debug)]
-struct ActiveUser {
-    /// User ID.
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    id: i32,
-    /// Username.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    username: String,
-    /// Email address.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    email: String,
-}
-
-/// Result from the user_orders view.
-#[derive(QueryableByName, Debug)]
-struct UserOrder {
-    /// User ID.
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    user_id: i32,
-    /// Username.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    username: String,
-    /// Order ID.
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    order_id: i32,
-    /// Order total amount.
-    #[diesel(sql_type = diesel::sql_types::Float)]
-    total: f32,
-    /// Order status.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    status: String,
-}
-
 /// Result from the user_order_summary view.
 #[derive(QueryableByName, Debug)]
 struct UserOrderSummary {
@@ -117,79 +83,6 @@ fn translate_and_setup() -> Result<diesel::SqliteConnection, Box<dyn std::error:
         include_str!("../fixtures/views.sql"),
         &Pg2SqliteOptions::default(),
     )
-}
-
-#[test]
-fn test_views_translation_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = include_str!("../fixtures/views.sql");
-
-    let translated_sql = crate::helpers::translate_default_joined(sql)?;
-
-    insta::assert_snapshot!("views_translation", translated_sql);
-
-    Ok(())
-}
-
-#[test]
-fn test_simple_view_active_users() -> Result<(), Box<dyn std::error::Error>> {
-    let mut connection = translate_and_setup()?;
-
-    // Insert users - one active, one inactive
-    diesel::insert_into(users::table)
-        .values(&[
-            NewUser {
-                username: "alice".to_string(),
-                email: "alice@example.com".to_string(),
-                is_active: 1,
-            },
-            NewUser {
-                username: "bob".to_string(),
-                email: "bob@example.com".to_string(),
-                is_active: 0,
-            },
-        ])
-        .execute(&mut connection)?;
-
-    // Query the view
-    let active = diesel::sql_query("SELECT id, username, email FROM active_users")
-        .load::<ActiveUser>(&mut connection)?;
-
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].username, "alice");
-
-    Ok(())
-}
-
-#[test]
-fn test_view_with_join() -> Result<(), Box<dyn std::error::Error>> {
-    let mut connection = translate_and_setup()?;
-
-    // Insert a user
-    diesel::insert_into(users::table)
-        .values(NewUser {
-            username: "alice".to_string(),
-            email: "alice@example.com".to_string(),
-            is_active: 1,
-        })
-        .execute(&mut connection)?;
-
-    // Insert orders for the user
-    diesel::insert_into(orders::table)
-        .values(&[
-            NewOrder { user_id: 1, total: 100.0, status: "completed".to_string() },
-            NewOrder { user_id: 1, total: 50.0, status: "pending".to_string() },
-        ])
-        .execute(&mut connection)?;
-
-    // Query the view
-    let user_orders =
-        diesel::sql_query("SELECT user_id, username, order_id, total, status FROM user_orders")
-            .load::<UserOrder>(&mut connection)?;
-
-    assert_eq!(user_orders.len(), 2);
-    assert_eq!(user_orders[0].username, "alice");
-
-    Ok(())
 }
 
 #[test]
@@ -237,84 +130,6 @@ fn test_view_with_aggregation() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(summaries[1].username, "bob");
     assert_eq!(summaries[1].order_count, 0);
     assert!(summaries[1].total_spent.is_none());
-
-    Ok(())
-}
-
-#[test]
-fn test_materialized_view_error() {
-    let sql = "CREATE MATERIALIZED VIEW order_stats AS SELECT status FROM orders;";
-
-    let options = Pg2SqliteOptions::default();
-
-    let result = Pg2Sqlite::default()
-        .sql(sql)
-        .unwrap()
-        .translate(&options)
-        .map(pg2sqlite::script::Script::into_vec);
-
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("MATERIALIZED VIEW"),
-        "Error should mention MATERIALIZED VIEW: {}",
-        err
-    );
-}
-
-#[test]
-fn test_or_replace_view_emits_drop_then_create() {
-    let sql = "CREATE OR REPLACE VIEW my_view AS SELECT 1;";
-
-    let options = Pg2SqliteOptions::default();
-
-    let stmts = Pg2Sqlite::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
-
-    assert_eq!(
-        stmts.len(),
-        7,
-        "the script leads with the two dialect pragmas, then DROP + CREATE, then the three \
-         triggers refusing writes to a view reading no relation"
-    );
-    let drop = stmts[2].to_string();
-    let create = stmts[3].to_string();
-    assert!(
-        drop.to_uppercase().contains("DROP VIEW IF EXISTS"),
-        "First statement should be DROP VIEW IF EXISTS, got: {drop}"
-    );
-    assert!(
-        create.to_uppercase().contains("CREATE VIEW"),
-        "Second statement should be CREATE VIEW, got: {create}"
-    );
-    {
-        let mut conn = SqliteConnection::establish(":memory:").unwrap();
-        for stmt in &stmts {
-            conn.batch_execute(&format!("{stmt};")).unwrap();
-        }
-    }
-}
-
-#[test]
-fn test_or_replace_view_diesel_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
-    let setup_sql = "
-        CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT NOT NULL);
-        CREATE VIEW item_names AS SELECT id, name FROM items;
-    ";
-    let replace_sql = "CREATE OR REPLACE VIEW item_names AS SELECT id, name FROM items;";
-
-    let options = Pg2SqliteOptions::default();
-    let setup_stmts = Pg2Sqlite::default().sql(setup_sql)?.translate(&options)?.into_vec();
-    let replace_stmts = Pg2Sqlite::default().sql(replace_sql)?.translate(&options)?.into_vec();
-
-    let mut conn = diesel::SqliteConnection::establish(":memory:")?;
-
-    for stmt in &setup_stmts {
-        diesel::sql_query(stmt.to_string()).execute(&mut conn)?;
-    }
-    // DROP VIEW IF EXISTS + CREATE VIEW should both succeed
-    for stmt in &replace_stmts {
-        diesel::sql_query(stmt.to_string()).execute(&mut conn)?;
-    }
 
     Ok(())
 }

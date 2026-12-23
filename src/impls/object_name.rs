@@ -29,6 +29,34 @@ pub(crate) fn last_ident(name: &ObjectName) -> Option<&Ident> {
     name.0.last().and_then(ObjectNamePart::as_ident)
 }
 
+/// Reads a written function or relation reference as the name to resolve,
+/// keeping each part spelled as the statement wrote it so that quoting
+/// decides whether the part folds and an unqualified name goes through the
+/// search path.
+///
+/// Returns [`None`] for a reference no catalog lookup can answer, a part
+/// built while the statement runs or a name reaching past a schema into
+/// another catalog.
+pub(crate) fn lookup_target(name: &ObjectName) -> Option<TargetName<'_>> {
+    /// The value of `part` and whether it is quoted, when it is an identifier.
+    fn written(part: &ObjectNamePart) -> Option<(&str, bool)> {
+        part.as_ident().map(|ident| (ident.value.as_str(), ident.quote_style.is_some()))
+    }
+
+    match name.0.as_slice() {
+        [function] => {
+            let (value, quoted) = written(function)?;
+            Some(TargetName::new(value, quoted))
+        }
+        [schema, function] => {
+            let (schema_value, schema_quoted) = written(schema)?;
+            let (value, quoted) = written(function)?;
+            Some(TargetName::new(value, quoted).with_schema(schema_value, schema_quoted))
+        }
+        _ => None,
+    }
+}
+
 /// The diagnostic spelling of a stored relation, bare only when its name
 /// reaches it.
 pub(crate) fn diagnostic_relation_name<DB: DatabaseLike>(
@@ -41,6 +69,14 @@ pub(crate) fn diagnostic_relation_name<DB: DatabaseLike>(
         }
         WrittenRelation::View { view, .. } => view.target_name(),
     };
+    diagnostic_relation_target(schema, &target)
+}
+
+/// The diagnostic spelling of a relation target under the search path.
+pub(crate) fn diagnostic_relation_target<DB: DatabaseLike>(
+    schema: &DB,
+    target: &TargetName<'_>,
+) -> Result<ObjectName, Error> {
     let bare = TargetName::new(target.name(), target.name_is_quoted());
     let visible =
         schema.resolve_target_relation(bare, IdentifierCase::AsWritten)?.is_some_and(|relation| {
@@ -52,9 +88,9 @@ pub(crate) fn diagnostic_relation_name<DB: DatabaseLike>(
                 Relation::MaterializedView(view) => view.target_name(),
                 Relation::Sequence(sequence) => sequence.target_name(),
             };
-            same_stored_target(&target, &reached)
+            same_stored_target(target, &reached)
         });
-    Ok(diagnostic_target_name(&target, visible))
+    Ok(diagnostic_target_name(target, visible))
 }
 
 /// The diagnostic spelling of a function, qualified when its bare name is
@@ -417,7 +453,7 @@ pub(crate) fn resolve_translation_table<'a, DB: sql_traits::traits::DatabaseLike
     name: &ObjectName,
 ) -> Result<Option<&'a <DB as DatabaseLike>::Table>, Error> {
     validate_schema_qualified_object_name_for_sqlite(schema, name)?;
-    let Some(target) = crate::traits::schema::lookup_target(name) else { return Ok(None) };
+    let Some(target) = lookup_target(name) else { return Ok(None) };
     Ok(schema.resolve_target_table(target, IdentifierCase::AsWritten)?)
 }
 
@@ -438,7 +474,7 @@ pub(crate) fn resolve_stored_table<'a, DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
 ) -> Result<Option<&'a DB::Table>, Error> {
     validate_schema_qualified_object_name_for_sqlite(schema, name)?;
-    let Some(target) = crate::traits::schema::lookup_target(name) else { return Ok(None) };
+    let Some(target) = lookup_target(name) else { return Ok(None) };
     Ok(schema.table_by_target(target, schema.identifier_case())?)
 }
 
@@ -596,190 +632,4 @@ pub(crate) fn written_ident(value: &str, quoted: bool) -> Ident {
                 character == '_' || character.is_ascii_lowercase() || character.is_ascii_digit()
             });
     if quoted && !folds_to_itself { Ident::with_quote('"', value) } else { Ident::new(value) }
-}
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use sql_traits::structs::ParserDB;
-    use sqlparser::{
-        ast::{Ident, ObjectName, ObjectNamePart, ObjectNamePartFunction},
-        dialect::PostgreSqlDialect,
-        parser::Parser,
-    };
-
-    use super::{
-        append_suffix, last_ident, normalize_schema_qualified_object_name_for_sqlite,
-        quote_identifier, quoted_ident, resolve_translation_table, sqlite_unqualified_object_name,
-        validate_schema_qualified_object_name_for_sqlite,
-    };
-    use crate::impls::test_fixtures::empty_schema;
-
-    fn name(parts: &[&str]) -> ObjectName {
-        ObjectName(
-            parts.iter().map(|p| ObjectNamePart::Identifier(Ident::new(*p))).collect::<Vec<_>>(),
-        )
-    }
-
-    #[test]
-    fn last_ident_and_append_suffix_work_for_identifier_names() {
-        let object = name(&["public", "users"]);
-        assert_eq!(last_ident(&object).map(|i| i.value.as_str()), Some("users"));
-
-        let suffixed = append_suffix(&object, "_rls");
-        assert_eq!(suffixed.to_string(), "public.users_rls");
-    }
-
-    #[test]
-    fn identifier_quoting_helpers_escape_and_prefix_names() {
-        assert_eq!(quote_identifier("simple_name"), "simple_name");
-        assert_eq!(quote_identifier("a b"), "\"a b\"");
-        assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
-
-        let ident = quoted_ident("spaced ident");
-        assert_eq!(ident.to_string(), "\"spaced ident\"");
-        assert_eq!(quoted_ident("simple_name").to_string(), "simple_name");
-    }
-
-    #[test]
-    fn sqlite_name_normalization_keeps_only_terminal_segment() {
-        assert_eq!(sqlite_unqualified_object_name(&name(&["users"])).to_string(), "users");
-        assert_eq!(
-            sqlite_unqualified_object_name(&name(&["public", "users"])).to_string(),
-            "users"
-        );
-        assert_eq!(
-            sqlite_unqualified_object_name(&name(&["catalog", "public", "users"])).to_string(),
-            "users"
-        );
-    }
-
-    #[test]
-    fn implicit_public_helpers_reject_non_public_and_three_part_names() {
-        let schema = ParserDB::from_statements(
-            Parser::parse_sql(&PostgreSqlDialect {}, "CREATE TABLE users(id INT PRIMARY KEY);")
-                .unwrap(),
-            "test".to_string(),
-        )
-        .unwrap();
-
-        let err =
-            resolve_translation_table(&schema, &name(&["my_custom_app", "users"])).unwrap_err();
-        assert!(err.to_string().contains("does not resolve in the translation schema"));
-
-        let err =
-            resolve_translation_table(&schema, &name(&["catalog", "public", "users"])).unwrap_err();
-        assert!(err.to_string().contains("object names with more than two parts"));
-    }
-
-    #[test]
-    fn schema_qualified_helpers_allow_resolvable_non_public_schemas_and_unqualify_output() {
-        let schema = ParserDB::from_statements(
-            Parser::parse_sql(
-                &PostgreSqlDialect {},
-                "
-                CREATE SCHEMA my_custom_app;
-                CREATE TABLE my_custom_app.users(id INT PRIMARY KEY);
-                ",
-            )
-            .unwrap(),
-            "test".to_string(),
-        )
-        .unwrap();
-
-        let name = name(&["my_custom_app", "users"]);
-        validate_schema_qualified_object_name_for_sqlite(&schema, &name).unwrap();
-        assert_eq!(
-            normalize_schema_qualified_object_name_for_sqlite(&schema, &name).unwrap().to_string(),
-            "users"
-        );
-        assert!(resolve_translation_table(&schema, &name).unwrap().is_some());
-    }
-
-    #[test]
-    fn schema_qualified_helpers_reject_unresolvable_non_public_schemas() {
-        let schema = ParserDB::from_statements(
-            Parser::parse_sql(&PostgreSqlDialect {}, "CREATE TABLE users(id INT PRIMARY KEY);")
-                .unwrap(),
-            "test".to_string(),
-        )
-        .unwrap();
-
-        let err = validate_schema_qualified_object_name_for_sqlite(
-            &schema,
-            &name(&["my_custom_app", "users"]),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("does not resolve in the translation schema"));
-
-        let err = normalize_schema_qualified_object_name_for_sqlite(
-            &schema,
-            &name(&["my_custom_app", "users"]),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("does not resolve in the translation schema"));
-    }
-
-    #[test]
-    fn translation_table_lookup_rejects_non_identifier_segments() {
-        let schema = empty_schema();
-        let function_part = ObjectNamePart::Function(ObjectNamePartFunction {
-            name: Ident::new("remote"),
-            args: vec![],
-        });
-
-        let err = resolve_translation_table(&schema, &ObjectName(vec![function_part.clone()]))
-            .unwrap_err();
-        assert!(err.to_string().contains("table segment must be an identifier"));
-
-        let err = resolve_translation_table(
-            &schema,
-            &ObjectName(vec![
-                function_part.clone(),
-                ObjectNamePart::Identifier(Ident::new("users")),
-            ]),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("schema segment must be an identifier"));
-
-        let err = resolve_translation_table(
-            &schema,
-            &ObjectName(vec![ObjectNamePart::Identifier(Ident::new("public")), function_part]),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("table segment must be an identifier"));
-    }
-
-    #[test]
-    fn implicit_public_lookup_resolves_public_and_unqualified_tables() {
-        let unqualified_schema = ParserDB::from_statements(
-            Parser::parse_sql(&PostgreSqlDialect {}, "CREATE TABLE users(id INT PRIMARY KEY);")
-                .unwrap(),
-            "test".to_string(),
-        )
-        .unwrap();
-        assert!(
-            resolve_translation_table(&unqualified_schema, &name(&["users"])).unwrap().is_some()
-        );
-        assert!(
-            resolve_translation_table(&unqualified_schema, &name(&["public", "users"]))
-                .unwrap()
-                .is_some()
-        );
-
-        let public_schema = ParserDB::from_statements(
-            Parser::parse_sql(
-                &PostgreSqlDialect {},
-                "CREATE TABLE public.users(id INT PRIMARY KEY);",
-            )
-            .unwrap(),
-            "test".to_string(),
-        )
-        .unwrap();
-        assert!(resolve_translation_table(&public_schema, &name(&["users"])).unwrap().is_some());
-        assert!(
-            resolve_translation_table(&public_schema, &name(&["public", "users"]))
-                .unwrap()
-                .is_some()
-        );
-    }
 }

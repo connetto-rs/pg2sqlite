@@ -384,6 +384,10 @@ pub(crate) fn decided_condition<'c, 's, DB: sql_traits::traits::DatabaseLike>(
     }
     let caller = calling_role(schema, options)?;
     let mut condition = condition.clone();
+    let _: ControlFlow<()> = walk_expressions_mut(&mut condition, |expr| {
+        crate::impls::function_helpers::drop_call_output_name(expr);
+        ControlFlow::Continue(())
+    });
     let mut values = Vec::new();
     let mut written = Vec::new();
     let _: ControlFlow<()> = walk_expressions_mut(&mut condition, |expr| {
@@ -2226,7 +2230,11 @@ fn check_reads_relations<DB: sql_traits::traits::DatabaseLike>(
         if let Some(acting) = acting
             && !RoleTable::in_batch(table, Some(acting), schema, options)?.reads_any()
         {
-            return Err(refusal(name, &hidden_read(relation, acting)));
+            let relation = crate::impls::object_name::diagnostic_relation_target(
+                schema,
+                &crate::impls::object_name::stored_table_target(table),
+            )?;
+            return Err(refusal(name, &hidden_read(&relation, acting)));
         }
         Ok(())
     };
@@ -2358,10 +2366,11 @@ fn body_query<DB: sql_traits::traits::DatabaseLike>(
     helper: &DB::Function,
     schema: &DB,
 ) -> Result<Box<Query>, Error> {
-    match helper.body_expression(schema)? {
-        Some(expression) => Ok(Box::new(select_of(expression.into_owned()))),
-        None => statement_query(name, helper, schema),
-    }
+    let query = match helper.body_expression(schema)? {
+        Some(expression) => select_of(expression.into_owned()),
+        None => *statement_query(name, helper, schema)?,
+    };
+    Ok(Box::new(crate::impls::scope_context::stored_spelling(query)))
 }
 
 /// `SELECT <expression>`.
@@ -2480,10 +2489,9 @@ fn returned_row_types<'f, DB: sql_traits::traits::DatabaseLike>(
     schema: &'f DB,
 ) -> Result<Vec<&'f DB::DataType>, Error> {
     let returned = helper.return_type(schema);
-    if returned.is_some_and(|returned| {
-        matches!(returned.spelled(schema).as_ref(), DataType::Table(Some(_)))
-    }) {
-        return Ok(helper.returned_columns(schema).map(|(_, data_type)| data_type).collect());
+    let columns: Vec<_> = helper.returned_columns(schema).map(|(_, data_type)| data_type).collect();
+    if !columns.is_empty() {
+        return Ok(columns);
     }
     if helper.returns_set()
         && let Some(element) = returned

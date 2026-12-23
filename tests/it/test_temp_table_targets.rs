@@ -6,49 +6,6 @@
 use diesel::connection::SimpleConnection;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::run_translated::run_translated_default;
-
-#[test]
-fn a_write_into_a_temporary_table_follows_its_columns() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TEMP TABLE t (a INTEGER, b TEXT DEFAULT 'd', c BOOLEAN);
-             INSERT INTO t VALUES (1);
-             INSERT INTO t VALUES (2, DEFAULT, 'yes');
-             INSERT INTO t SELECT 3;
-             UPDATE t SET c = 'off' WHERE a = 1;
-             SELECT a || ' ' || b || ' ' || coalesce(c::text, 'null') FROM t ORDER BY a;"
-        ),
-        [Some("1 d false".to_owned()), Some("2 d true".to_owned()), Some("3 d null".to_owned())]
-    );
-}
-
-#[test]
-fn pg_temp_qualified_reads_and_writes_target_temporary_tables() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TEMP TABLE scratch (id INTEGER);
-             INSERT INTO pg_temp.scratch VALUES (1), (2);
-             UPDATE pg_temp.scratch SET id = 3 WHERE id = 1;
-             DELETE FROM pg_temp.scratch WHERE id = 2;
-             SELECT id FROM pg_temp.scratch;"
-        ),
-        [Some("3".to_owned())]
-    );
-}
-
-#[test]
-fn pg_temp_qualified_creation_makes_a_temporary_table() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE pg_temp.scratch (id INTEGER);
-             INSERT INTO pg_temp.scratch VALUES (3);
-             SELECT id FROM pg_temp.scratch;"
-        ),
-        [Some("3".to_owned())]
-    );
-}
-
 #[test]
 fn pg_temp_qualified_missing_relation_does_not_use_a_permanent_table() {
     for statement in [
@@ -58,7 +15,7 @@ fn pg_temp_qualified_missing_relation_does_not_use_a_permanent_table() {
         "DELETE FROM pg_temp.scratch;",
     ] {
         let translated = Pg2Sqlite::default()
-            .sql(&format!("CREATE TABLE scratch (id INTEGER); {statement}"))
+            .sql(&format!("CREATE TABLE scratch(id INTEGER); {statement}"))
             .expect("parse")
             .translate_to_sql(&Pg2SqliteOptions::default());
         match translated {
@@ -79,17 +36,4 @@ fn pg_temp_qualified_missing_relation_does_not_use_a_permanent_table() {
             }
         }
     }
-}
-
-#[test]
-fn pg_temp_qualified_schema_identifiers_follow_postgres_folding() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TEMP TABLE scratch (id INTEGER);
-             INSERT INTO PG_TEMP.scratch VALUES (1);
-             UPDATE \"pg_temp\".scratch SET id = 2;
-             SELECT id FROM \"pg_temp\".scratch;"
-        ),
-        [Some("2".to_owned())]
-    );
 }

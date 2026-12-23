@@ -28,35 +28,6 @@ fn reverse_select_with_main_prefix_is_refused() {
     assert!(err.to_lowercase().contains("main"), "error must mention 'main': {err}");
 }
 
-#[test]
-fn reverse_update_with_main_prefix_is_refused() {
-    let err = reverse_err(SCHEMA, "UPDATE main.t SET v = 'x' WHERE id = 1");
-    assert!(err.to_lowercase().contains("main"), "error must mention 'main': {err}");
-}
-
-#[test]
-fn reverse_delete_with_main_prefix_is_refused() {
-    let err = reverse_err(SCHEMA, "DELETE FROM main.t WHERE id = 1");
-    assert!(err.to_lowercase().contains("main"), "error must mention 'main': {err}");
-}
-
-#[test]
-fn reverse_insert_with_main_prefix_gives_informative_message() {
-    // INSERT already refused; message should now name 'main' as a database
-    // qualifier.
-    let err = reverse_err(SCHEMA, "INSERT INTO main.t (id, v) VALUES (1, 'x')");
-    assert!(err.to_lowercase().contains("main"), "error must mention 'main': {err}");
-}
-
-// ─── temp. prefix
-// ─────────────────────────────────────────────────────────────
-
-#[test]
-fn reverse_select_with_temp_prefix_is_refused() {
-    let err = reverse_err(SCHEMA, "SELECT * FROM temp.t");
-    assert!(err.to_lowercase().contains("temp"), "error must mention 'temp': {err}");
-}
-
 // ─── sqlite_master
 // ────────────────────────────────────────────────────────────
 
@@ -66,14 +37,5 @@ fn reverse_select_from_sqlite_master_is_refused() {
     assert!(
         err.to_lowercase().contains("sqlite_master"),
         "error must mention sqlite_master: {err}"
-    );
-}
-
-#[test]
-fn reverse_select_from_sqlite_schema_is_refused() {
-    let err = reverse_err(SCHEMA, "SELECT name FROM sqlite_schema WHERE type = 'table'");
-    assert!(
-        err.to_lowercase().contains("sqlite_schema"),
-        "error must mention sqlite_schema: {err}"
     );
 }

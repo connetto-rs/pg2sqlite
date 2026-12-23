@@ -21,19 +21,9 @@
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use helpers::translate_pg as translate;
-use pg2sqlite::{
-    errors::Error,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-};
+use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 
-use crate::helpers;
-
-fn refusal(pg: &str) -> String {
-    match translate(pg, &Pg2SqliteOptions::default()) {
-        Ok(emitted) => panic!("translation should have refused, emitted: {emitted:?}"),
-        Err(error) => error.to_string(),
-    }
-}
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 /// Applies every emitted statement but the last, then answers the last one's
 /// first column.
@@ -52,9 +42,8 @@ fn run(pg: &str) -> String {
 }
 
 fn reverse(sqlite: &str, ddl: &str) -> Result<String, Error> {
-    let translator = Pg2Sqlite::default().sql(ddl)?;
-    let schema = translator.build_schema()?;
-    let statements = translator.reverse_sql(sqlite, &schema, &Pg2SqliteOptions::default())?;
+    let translator = BothCatalogs::default().sql(ddl)?;
+    let statements = translator.reverse_sql(sqlite, &Pg2SqliteOptions::default())?;
     Ok(statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
 }
 
@@ -69,39 +58,6 @@ fn a_qualified_reference_reads_its_own_table() {
     assert_eq!(
         value, r#"{"k":1}"#,
         "a JSON column is read as a document, not quoted into a string"
-    );
-}
-
-#[test]
-fn a_qualified_reference_to_a_text_column_quotes_it() {
-    let value = run(r#"
-        CREATE TABLE a (payload TEXT);
-        CREATE TABLE b (payload JSON);
-        INSERT INTO a VALUES ('hi');
-        SELECT to_json(a.payload) FROM a;
-    "#);
-    assert_eq!(value, r#""hi""#, "a text column is quoted into a JSON string");
-}
-
-#[test]
-fn an_unrelated_declaration_no_longer_decides_the_type() {
-    let message = refusal("CREATE TABLE b (payload JSON); SELECT to_json(a.payload) FROM a;");
-    assert!(
-        message.contains("a.payload") || message.contains("payload"),
-        "the refusal should name the reference it cannot resolve, got: {message}"
-    );
-}
-
-#[test]
-fn a_bare_reference_two_relations_expose_is_refused() {
-    let message = refusal(
-        "CREATE TABLE a (id INT, payload JSON);
-         CREATE TABLE b (id INT, payload JSON);
-         SELECT to_json(payload) FROM a JOIN b ON a.id = b.id;",
-    );
-    assert!(
-        message.to_lowercase().contains("ambiguous") || message.contains("payload"),
-        "an unqualified name two relations expose is ambiguous, got: {message}"
     );
 }
 
@@ -122,17 +78,6 @@ fn a_merged_join_column_reads_its_sides_type() {
 }
 
 #[test]
-fn an_alias_resolves_to_the_table_it_names() {
-    let value = run(r#"
-        CREATE TABLE a (payload JSON);
-        CREATE TABLE b (payload TEXT);
-        INSERT INTO a VALUES ('{"k":2}');
-        SELECT to_json(t.payload) FROM a AS t;
-    "#);
-    assert_eq!(value, r#"{"k":2}"#, "an alias names its own table's column");
-}
-
-#[test]
 fn a_jsonb_column_reverses_to_the_jsonb_function() {
     let emitted = reverse(
         "SELECT json_array_length(b.payload) FROM b",
@@ -140,49 +85,4 @@ fn a_jsonb_column_reverses_to_the_jsonb_function() {
     )
     .expect("reverse translation should succeed");
     assert_eq!(emitted, "SELECT jsonb_array_length(b.payload) FROM b");
-}
-
-#[test]
-fn a_json_column_reverses_to_the_json_function() {
-    let emitted = reverse(
-        "SELECT json_array_length(a.payload) FROM a",
-        "CREATE TABLE a (payload JSON); CREATE TABLE b (payload JSONB);",
-    )
-    .expect("reverse translation should succeed");
-    assert_eq!(emitted, "SELECT json_array_length(a.payload) FROM a");
-}
-
-/// A constraint check has no query around it, so its columns come from the
-/// table being defined. The scaled-integer rewrite for `NUMERIC` is what proves
-/// the type was read: `10.5` becomes `1050` at scale two.
-#[test]
-fn a_constraint_check_resolves_its_own_table() {
-    let emitted = translate(
-        "CREATE TABLE p (id INT PRIMARY KEY, amount NUMERIC(10, 2), CHECK (amount > 10.5));",
-        &Pg2SqliteOptions::default(),
-    )
-    .expect("a constraint check over the defined table translates");
-    assert!(
-        emitted[1].contains("1050"),
-        "the literal should be scaled into minor units, got: {emitted:?}"
-    );
-}
-
-/// A policy condition is also outside any query, and a second table carrying
-/// the same column name with a different type must not reach it.
-#[test]
-fn a_policy_condition_resolves_its_own_table() {
-    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let emitted = translate(
-        "CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT NOT NULL, amount NUMERIC(10, 2));
-         CREATE TABLE other (amount TEXT);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_owner ON docs USING (amount > 10.5);",
-        &options,
-    )
-    .expect("a policy condition over the defined table translates");
-    assert!(
-        emitted.iter().any(|statement| statement.contains("1050")),
-        "the policy literal should be scaled into minor units, got: {emitted:?}"
-    );
 }

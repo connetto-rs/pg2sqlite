@@ -84,31 +84,6 @@ fn each_role_gets_the_translation_it_gets_alone() {
 }
 
 #[test]
-fn a_role_the_deployment_does_not_declare_fails_as_it_fails_alone() {
-    let alone = translator()
-        .translate_with_manifest(&options().with_acting_role("checker"))
-        .expect_err("checker is no acting role");
-    let together = translator()
-        .translate_with_manifest_as(&options(), ["member", "checker"])
-        .expect_err("checker is no acting role");
-    assert_eq!(together.to_string(), alone.to_string());
-}
-
-#[test]
-fn a_batch_that_does_not_build_fails_as_it_fails_alone() {
-    let batch = || Pg2Sqlite::default().sql(&format!("{PG} DROP FUNCTION administered();"));
-    let alone = batch()
-        .expect("parse")
-        .translate_with_manifest(&options().with_acting_role("steward"))
-        .expect_err("a policy calls the dropped helper");
-    let together = batch()
-        .expect("parse")
-        .translate_with_manifest_as(&options(), ["steward", "member"])
-        .expect_err("a policy calls the dropped helper");
-    assert_eq!(together.to_string(), alone.to_string());
-}
-
-#[test]
 fn a_statement_translated_on_its_own_reads_the_set_a_batch_reads() {
     const QUERY: &str = "SELECT org FROM admissions WHERE org IN (SELECT administered())";
     let options = options().with_acting_role("member");

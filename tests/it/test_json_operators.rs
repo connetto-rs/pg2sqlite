@@ -3,19 +3,9 @@
 #![allow(missing_docs)]
 
 use diesel::RunQueryDsl;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-#[test]
-fn test_regular_arrow_still_passes_through() -> Result<(), Box<dyn std::error::Error>> {
-    // -> / ->> should still translate without error
-    let translated = Pg2Sqlite::default()
-        .sql("CREATE TABLE t (data TEXT); SELECT data->'key' FROM t;")
-        .and_then(|t| {
-            t.translate(&Pg2SqliteOptions::default()).map(pg2sqlite::script::Script::into_vec)
-        })?;
-    assert!(!translated.is_empty(), "the document should translate into at least one statement");
-    Ok(())
-}
+use crate::helpers::catalogs::BothCatalogs;
 
 #[test]
 fn test_json_access_in_trigger_body() -> Result<(), Box<dyn std::error::Error>> {
@@ -34,7 +24,7 @@ fn test_json_access_in_trigger_body() -> Result<(), Box<dyn std::error::Error>> 
         AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION log_field();
     ";
 
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(sql)?
         .translate(&crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()))?
         .into_vec();

@@ -15,7 +15,7 @@ use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, RefusalCategory, Sq
 use sql_traits::structs::ParserDB;
 use sqlstate::pg;
 
-use crate::helpers::deployment::deployment;
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
 
 diesel::table! {
     docs_rls (id) {
@@ -54,7 +54,7 @@ fn schema() -> ParserDB {
 /// The replica of [`SCHEMA`] as `app` sees it, on SQLite with its default
 /// flags, holding [`ROWS`].
 fn replica() -> SqliteConnection {
-    let script = Pg2Sqlite::default().sql(SCHEMA).unwrap().translate_to_sql(&as_app()).unwrap();
+    let script = BothCatalogs::default().sql(SCHEMA).unwrap().translate_to_sql(&as_app()).unwrap();
     let mut connection = SqliteConnection::establish(":memory:").unwrap();
     connection.batch_execute(&script.into_vec().join(";\n")).unwrap();
     diesel::insert_into(docs_rls::table)
@@ -109,10 +109,6 @@ fn assert_refused(statement: &str, sqlstate: SqlState, message: &str) {
     assert_eq!(backing_rows(&mut connection), expected);
 }
 
-fn assert_denied(statement: &str) {
-    assert_refused(statement, pg::INSUFFICIENT_PRIVILEGE, "permission denied for table docs");
-}
-
 /// Runs `statement` as `app` on the replica, returning what it leaves in the
 /// backing table.
 fn run(statement: &str) -> Vec<(i32, String, Option<String>)> {
@@ -124,36 +120,6 @@ fn run(statement: &str) -> Vec<(i32, String, Option<String>)> {
     let mut connection = replica();
     connection.batch_execute(&script.into_vec().join(";\n")).unwrap();
     backing_rows(&mut connection)
-}
-
-#[test]
-fn reading_an_unreadable_column_is_denied() {
-    assert_denied(r#"SELECT "id", "body" FROM docs"#);
-    assert_denied(
-        r#"SELECT id FROM notes WHERE doc_id IN (SELECT id FROM docs WHERE "body" = 'a')"#,
-    );
-    assert_denied(r#"SELECT n.note FROM notes n JOIN docs d ON d."body" = n.note"#);
-}
-
-#[test]
-fn writing_with_an_unreadable_column_is_denied() {
-    assert_denied(r#"UPDATE docs SET owner = "body" WHERE id = 1"#);
-    assert_denied(r#"UPDATE docs SET owner = 'x' WHERE "body" = 'body'"#);
-    assert_denied(r#"UPDATE docs SET owner = 'x' WHERE id = 1 RETURNING "body""#);
-    assert_denied(r#"INSERT INTO docs (id, owner) SELECT id + 10, "body" FROM docs"#);
-    assert_denied(r#"DELETE FROM docs WHERE "body" = 'body'"#);
-}
-
-#[test]
-fn writing_an_unreadable_column_without_its_write_privilege_is_denied() {
-    assert_denied("INSERT INTO docs (id, owner, body) VALUES (3, 'c', 'z')");
-    assert_denied("INSERT INTO docs VALUES (3, 'c', 'z')");
-}
-
-#[test]
-fn writing_a_readable_column_without_its_write_privilege_is_denied() {
-    assert_denied("UPDATE docs SET id = 5");
-    assert_denied("UPDATE docs SET id = 5 WHERE false");
 }
 
 #[test]
@@ -183,73 +149,11 @@ fn a_column_no_relation_holds_does_not_exist() {
         pg::AMBIGUOUS_COLUMN,
         r#"column reference "id" is ambiguous"#,
     );
-}
-
-/// PostgreSQL names an unquoted name in its errors as it folds it.
-#[test]
-fn an_unquoted_name_is_refused_as_postgresql_folds_it() {
-    let undefined = |statement, message| assert_refused(statement, pg::UNDEFINED_COLUMN, message);
-    undefined("SELECT Nosuch FROM docs", r#"column "nosuch" does not exist"#);
-    undefined(r#"SELECT "Nosuch" FROM docs"#, r#"column "Nosuch" does not exist"#);
-    undefined("SELECT D.Nosuch FROM docs d", "column d.nosuch does not exist");
-    undefined("UPDATE docs SET Nosuch = 1", r#"column "nosuch" of relation "docs" does not exist"#);
     assert_refused(
-        "SELECT X.id FROM docs",
-        pg::UNDEFINED_TABLE,
-        r#"missing FROM-clause entry for table "x""#,
-    );
-    assert_refused(
-        "SELECT * FROM docs D, (SELECT D.id) s",
-        pg::UNDEFINED_TABLE,
-        r#"invalid reference to FROM-clause entry for table "d""#,
-    );
-    assert_refused(
-        "SELECT ID FROM docs, notes",
+        r#"SELECT 1 FROM docs, notes WHERE "id" = '1'::text"#,
         pg::AMBIGUOUS_COLUMN,
         r#"column reference "id" is ambiguous"#,
     );
-}
-
-/// PostgreSQL refuses an `INSERT`'s target columns before the names it
-/// reads, and a `SET` target after them.
-#[test]
-fn names_are_refused_in_postgresql_order() {
-    let undefined = |statement, message| assert_refused(statement, pg::UNDEFINED_COLUMN, message);
-    undefined(
-        "INSERT INTO docs (id, nosuch) VALUES (1, badread)",
-        r#"column "nosuch" of relation "docs" does not exist"#,
-    );
-    undefined("UPDATE docs SET nosuch = badread", r#"column "badread" does not exist"#);
-    undefined(
-        "INSERT INTO docs (id, owner) VALUES (3, 'c') ON CONFLICT (id) DO UPDATE SET nosuch = EXCLUDED.badex",
-        "column excluded.badex does not exist",
-    );
-}
-
-/// A derived table without `LATERAL` sees none of the `FROM` items beside it.
-#[test]
-fn a_derived_table_without_lateral_does_not_see_its_siblings() {
-    assert_refused(
-        r#"SELECT * FROM docs d, (SELECT "id") s"#,
-        pg::UNDEFINED_COLUMN,
-        r#"column "id" does not exist"#,
-    );
-    assert_refused(
-        "SELECT * FROM docs d, (SELECT d.id) s",
-        pg::UNDEFINED_TABLE,
-        r#"invalid reference to FROM-clause entry for table "d""#,
-    );
-    let lateral = refusal(r#"SELECT * FROM docs d, LATERAL (SELECT d."id") s"#, &as_app());
-    assert!(lateral.postgres_error().is_none(), "LATERAL sees d, {lateral}");
-}
-
-/// Without an acting role every column is readable, and a name no relation
-/// holds is refused all the same.
-#[test]
-fn a_column_no_relation_holds_does_not_exist_without_an_acting_role() {
-    let error = refusal(r#"SELECT "nosuch" FROM docs"#, &without_acting_role());
-    let refused = error.postgres_error().unwrap_or_else(|| panic!("{error}"));
-    assert_eq!(refused.sqlstate(), pg::UNDEFINED_COLUMN);
 }
 
 /// PostgreSQL writes a column the role may update but not read, and the

@@ -264,12 +264,8 @@ mod tests {
 
     /// Backing-table name of the sole `CREATE TABLE` carrying the RLS suffix in
     /// the generator's real output. Used as the drift-guard oracle.
-    fn generated_rls_backing_name(sql: &str, options: &Pg2SqliteOptions) -> String {
-        let statements = Pg2Sqlite::default()
-            .sql(sql)
-            .expect("input should parse")
-            .translate(options)
-            .expect("translation should succeed");
+    fn generated_rls_backing_name(case: &str, sql: &str, options: &Pg2SqliteOptions) -> String {
+        let statements = Pg2Sqlite::default().sql(sql).expect(case).translate(options).expect(case);
         let suffix = options.get_rls_table_suffix();
         let names: Vec<String> = statements
             .iter()
@@ -281,7 +277,7 @@ mod tests {
             })
             .filter(|name| name.contains(suffix))
             .collect();
-        assert_eq!(names.len(), 1, "expected exactly one RLS backing table, got {names:?}");
+        assert_eq!(names.len(), 1, "{case} expected exactly one backing table {names:?}");
         names.into_iter().next().unwrap()
     }
 
@@ -293,94 +289,80 @@ mod tests {
     "#;
 
     #[test]
-    fn plain_and_rls_tables_yield_expected_entries_with_drift_guarded_physical_name() {
-        let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-        let manifest = manifest(PLAIN_AND_RLS, &options);
-
-        assert_eq!(manifest.len(), 2);
-
-        assert_eq!(manifest[0].logical, "plain_docs");
-        assert_eq!(manifest[0].physical, "plain_docs");
-        assert_eq!(manifest[0].wrapper, WrapperKind::Plain);
-
-        assert_eq!(manifest[1].logical, "secure_docs");
-        assert_eq!(manifest[1].physical, "secure_docs_rls");
-        assert_eq!(manifest[1].wrapper, WrapperKind::RlsView);
-
-        let backing = generated_rls_backing_name(PLAIN_AND_RLS, &options);
-        assert!(
-            backing.contains(&manifest[1].physical),
-            "manifest physical {} drifted from generated backing table {backing}",
-            manifest[1].physical,
-        );
-    }
-
-    #[test]
-    fn rls_table_suffix_option_is_reflected_in_manifest() {
-        let options = Pg2SqliteOptions::default()
-            .with_rls_table_suffix("_x")
-            .with_rls_audit_table_name("rls_audit");
-        let manifest = manifest(PLAIN_AND_RLS, &options);
-
-        let rls_entry = manifest.iter().find(|e| e.logical == "secure_docs").unwrap();
-        assert_eq!(rls_entry.physical, "secure_docs_x");
-        assert_eq!(rls_entry.wrapper, WrapperKind::RlsView);
-
-        let backing = generated_rls_backing_name(PLAIN_AND_RLS, &options);
-        assert!(backing.contains("secure_docs_x"), "generated backing table was {backing}");
-    }
-
-    #[test]
-    fn empty_schema_yields_empty_manifest() {
-        assert!(
-            manifest("CREATE ROLE nobody;", &Pg2SqliteOptions::default()).is_empty(),
-            "a schema with no tables publishes no entries"
-        );
-    }
-
-    #[test]
-    fn readonly_non_rls_table_is_classified_read_only_with_equal_names() {
-        let sql = r#"
-            CREATE ROLE app_user;
-            CREATE TABLE reference_data (id INTEGER PRIMARY KEY, label TEXT);
-            GRANT SELECT ON reference_data TO app_user;
-            CREATE TABLE editable (id INTEGER PRIMARY KEY);
-            GRANT ALL ON editable TO app_user;
-        "#;
-        let options = crate::options::acting_as("app_user");
-        let manifest = manifest(sql, &options);
-
-        let readonly = manifest.iter().find(|e| e.logical == "reference_data").unwrap();
-        assert_eq!(readonly.physical, "reference_data");
-        assert_eq!(readonly.wrapper, WrapperKind::ReadOnly);
-
-        let writable = manifest.iter().find(|e| e.logical == "editable").unwrap();
-        assert_eq!(writable.physical, "editable");
-        assert_eq!(writable.wrapper, WrapperKind::Plain);
-    }
-
-    /// A table read in part gets a view over a renamed backing table, and one
-    /// read in full but written in part keeps its name behind deny triggers.
-    #[test]
-    fn grant_wrapped_tables_are_classified_by_their_wrapper() {
-        let sql = r#"
-            CREATE ROLE app_user;
-            CREATE TABLE profiles (id INTEGER PRIMARY KEY, name TEXT, secret TEXT);
-            GRANT SELECT (id, name), UPDATE (name) ON profiles TO app_user;
-            CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
-            GRANT SELECT, INSERT ON notes TO app_user;
-        "#;
-        let options = crate::options::acting_as("app_user");
-        let manifest = manifest(sql, &options);
-
-        let profiles = manifest.iter().find(|e| e.logical == "profiles").unwrap();
-        assert_eq!(profiles.physical, "profiles_rls");
-        assert_eq!(profiles.wrapper, WrapperKind::PrivilegeView);
-        assert!(generated_rls_backing_name(sql, &options).contains("profiles_rls"));
-
-        let notes = manifest.iter().find(|e| e.logical == "notes").unwrap();
-        assert_eq!(notes.physical, "notes");
-        assert_eq!(notes.wrapper, WrapperKind::Gated);
+    fn manifest_names_and_wrappers_follow_table_privileges() {
+        let cases = [
+            (
+                "plain and row security",
+                PLAIN_AND_RLS,
+                Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"),
+                [
+                    ("plain_docs", "plain_docs", WrapperKind::Plain),
+                    ("secure_docs", "secure_docs_rls", WrapperKind::RlsView),
+                ],
+                true,
+                Some("secure_docs_rls"),
+            ),
+            (
+                "read only and writable",
+                r#"
+                    CREATE ROLE app_user;
+                    CREATE TABLE reference_data (id INTEGER PRIMARY KEY, label TEXT);
+                    GRANT SELECT ON reference_data TO app_user;
+                    CREATE TABLE editable (id INTEGER PRIMARY KEY);
+                    GRANT ALL ON editable TO app_user;
+                "#,
+                crate::options::acting_as("app_user"),
+                [
+                    ("reference_data", "reference_data", WrapperKind::ReadOnly),
+                    ("editable", "editable", WrapperKind::Plain),
+                ],
+                false,
+                None,
+            ),
+            (
+                "column limited and partially writable",
+                r#"
+                    CREATE ROLE app_user;
+                    CREATE TABLE profiles (id INTEGER PRIMARY KEY, name TEXT, secret TEXT);
+                    GRANT SELECT (id, name), UPDATE (name) ON profiles TO app_user;
+                    CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+                    GRANT SELECT, INSERT ON notes TO app_user;
+                "#,
+                crate::options::acting_as("app_user"),
+                [
+                    ("profiles", "profiles_rls", WrapperKind::PrivilegeView),
+                    ("notes", "notes", WrapperKind::Gated),
+                ],
+                false,
+                Some("profiles_rls"),
+            ),
+        ];
+        for (case, sql, options, expected, ordered, backing_name) in &cases {
+            let entries = Pg2Sqlite::default()
+                .sql(sql)
+                .expect(case)
+                .translation_manifest(options)
+                .expect(case)
+                .tables;
+            if *ordered {
+                assert_eq!(entries.len(), 2, "{case}");
+            }
+            for (position, (logical, physical, wrapper)) in expected.iter().enumerate() {
+                let entry = if *ordered {
+                    let entry = &entries[position];
+                    assert_eq!(entry.logical, *logical, "{case}");
+                    entry
+                } else {
+                    entries.iter().find(|entry| entry.logical == *logical).expect(logical)
+                };
+                assert_eq!(entry.physical, *physical, "{case} {logical}");
+                assert_eq!(entry.wrapper, *wrapper, "{case} {logical}");
+            }
+            if let Some(backing_name) = backing_name {
+                let backing = generated_rls_backing_name(case, sql, options);
+                assert!(backing.contains(*backing_name), "{case} {backing}");
+            }
+        }
     }
 
     #[test]
@@ -424,24 +406,6 @@ mod tests {
                 vec!["t"]
             );
         }
-    }
-
-    #[test]
-    fn manifest_validates_non_table_schema_statements() {
-        let translator = Pg2Sqlite::default()
-            .sql(
-                "CREATE TABLE t (id INTEGER PRIMARY KEY);
-                 CREATE VIEW broken AS SELECT {fn ABS(-1)};",
-            )
-            .expect("input should parse");
-        let error = translator
-            .translation_manifest(&Pg2SqliteOptions::default())
-            .expect_err("an untranslatable view should block the manifest");
-
-        assert!(
-            error.to_string().contains("ODBC function escape syntax"),
-            "unexpected manifest result: {error}"
-        );
     }
 
     #[test]

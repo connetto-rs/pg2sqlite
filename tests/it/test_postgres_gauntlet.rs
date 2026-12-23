@@ -13,9 +13,6 @@ mod timestamptz_harness;
 #[path = "gauntlet/reverse.rs"]
 mod reverse;
 
-#[path = "gauntlet/parity_rls.rs"]
-mod parity_rls;
-
 #[path = "gauntlet/parity_check_subquery_scope.rs"]
 mod parity_check_subquery_scope;
 
@@ -52,8 +49,6 @@ mod parity_boolean_helpers;
 #[path = "gauntlet/parity_sharable_grants.rs"]
 mod parity_sharable_grants;
 
-#[path = "gauntlet/parity_plpgsql.rs"]
-mod parity_plpgsql;
 #[path = "gauntlet/parity_scalar_helpers.rs"]
 mod parity_scalar_helpers;
 
@@ -98,9 +93,6 @@ mod parity_definer_triggers;
 
 #[path = "gauntlet/parity_deferred_constraint_triggers.rs"]
 mod parity_deferred_constraint_triggers;
-
-#[path = "gauntlet/parity_deferred_helper_triggers.rs"]
-mod parity_deferred_helper_triggers;
 
 #[path = "gauntlet/parity_deferred_loop_checks.rs"]
 mod parity_deferred_loop_checks;

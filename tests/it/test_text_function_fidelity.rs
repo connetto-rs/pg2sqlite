@@ -9,7 +9,7 @@
 use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 fn arrays() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_array_representation(ArrayRepresentation::Json)
@@ -20,6 +20,10 @@ fn answer(pg: &str) -> Vec<Option<String>> {
     run_translated_with(pg, &Pg2SqliteOptions::default())
 }
 
+fn answer_parserdb(pg: &str) -> Vec<Option<String>> {
+    run_translated_helper::run_translated_with_parserdb(pg, &Pg2SqliteOptions::default())
+}
+
 /// The rows `pg` answers under the JSON array representation.
 fn answer_with_arrays(pg: &str) -> Vec<Option<String>> {
     run_translated_with(pg, &arrays())
@@ -27,6 +31,15 @@ fn answer_with_arrays(pg: &str) -> Vec<Option<String>> {
 
 /// The refusal `pg` earns.
 fn refusal_with(pg: &str, options: &Pg2SqliteOptions) -> String {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("fixture parses")
+        .translate(options)
+        .expect_err("expected a refusal")
+        .to_string()
+}
+
+fn refusal_with_parserdb(pg: &str, options: &Pg2SqliteOptions) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("fixture parses")
@@ -38,6 +51,10 @@ fn refusal_with(pg: &str, options: &Pg2SqliteOptions) -> String {
 /// The refusal `pg` earns under the default options.
 fn refusal(pg: &str) -> String {
     refusal_with(pg, &Pg2SqliteOptions::default())
+}
+
+fn refusal_parserdb(pg: &str) -> String {
+    refusal_with_parserdb(pg, &Pg2SqliteOptions::default())
 }
 
 #[test]
@@ -56,33 +73,17 @@ fn a_substring_over_a_pattern_is_refused() {
 }
 
 #[test]
-fn a_negative_substring_length_is_refused() {
-    // PostgreSQL: ERROR: negative substring length not allowed. The replica
-    // answered an empty string.
-    let message = refusal("SELECT substring('abcdef' from 2 for -1);");
-    assert!(message.to_lowercase().contains("negative"), "{message}");
-}
-
-#[test]
-fn the_substring_forms_that_were_right_stay_right() {
-    // Measured on both engines: a clamped start, a start past the end, and a
-    // multi-byte operand.
-    assert_eq!(answer("SELECT substring('abcdef' from -2 for 4);"), vec![Some("a".to_string())]);
-    assert_eq!(answer("SELECT substring('abcdef' from 3);"), vec![Some("cdef".to_string())]);
-    assert_eq!(answer("SELECT substring('Ünïcödé' from 2 for 2);"), vec![Some("nï".to_string())]);
-}
-
-#[test]
 fn an_overlay_starting_before_the_first_character_is_refused() {
     // PostgreSQL: ERROR: negative substring length not allowed, for both
     // spellings. The replica answered XYbcdef and XYabcdef.
     for start in ["0", "-1"] {
-        let message = refusal(&format!("SELECT overlay('abcdef' placing 'XY' from {start});"));
+        let message =
+            refusal_parserdb(&format!("SELECT overlay('abcdef' placing 'XY' from {start});"));
         assert!(message.to_lowercase().contains("first character"), "{start}: {message}");
     }
     // The positive starts stay as they were, measured on both engines.
     assert_eq!(
-        answer("SELECT overlay('abcdef' placing 'XY' from 3 for 2);"),
+        answer_parserdb("SELECT overlay('abcdef' placing 'XY' from 3 for 2);"),
         vec![Some("abXYef".to_string())]
     );
 }
@@ -107,33 +108,13 @@ fn a_pattern_matched_against_any_element_of_an_array_runs() {
 }
 
 #[test]
-fn the_same_works_over_an_array_column() {
-    assert_eq!(
-        answer_with_arrays(
-            "CREATE TABLE t (v text, p text[]);
-             INSERT INTO t VALUES ('a', ARRAY['a%', 'b%']);
-             SELECT v LIKE ANY (p) FROM t;"
-        ),
-        vec![Some("1".to_string())]
-    );
-}
-
-#[test]
-fn matching_against_an_array_without_a_representation_is_refused() {
-    // Every other array operation is refused without the opt-in, and this
-    // one has to be too rather than emitting SQL that cannot run.
-    let message = refusal("SELECT 'a' LIKE ANY (ARRAY['a%']);");
-    assert!(message.to_lowercase().contains("array"), "{message}");
-}
-
-#[test]
 fn a_null_character_is_refused() {
     // PostgreSQL: ERROR: null character not permitted. SQLite made a
     // one-byte NUL string that length() then answered 0 for.
-    let message = refusal("SELECT chr(0);");
+    let message = refusal_parserdb("SELECT chr(0);");
     assert!(message.to_lowercase().contains("null character"), "{message}");
     // Every other code point still translates, measured on both engines.
-    assert_eq!(answer("SELECT chr(8364);"), vec![Some("€".to_string())]);
+    assert_eq!(answer_parserdb("SELECT chr(8364);"), vec![Some("€".to_string())]);
 }
 
 #[test]

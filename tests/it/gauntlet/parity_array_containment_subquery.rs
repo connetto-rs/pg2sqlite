@@ -6,10 +6,11 @@
 use std::cell::RefCell;
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
     postgres as postgres_harness,
 };
@@ -132,18 +133,18 @@ where
     edges::table.select(edges::id).order(edges::id.asc()).load(connection).expect("read edges")
 }
 
-fn postgres(policies: &str) -> PgConnection {
+fn postgres(policies: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, &format!("{SCHEMA}{policies}"))
+    postgres_harness::apply(connection.connection(), &format!("{SCHEMA}{policies}"))
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
     postgres_harness::apply(
-        &mut connection,
+        connection.connection(),
         "GRANT SELECT ON projects TO app; GRANT SELECT, DELETE ON edges TO app;",
     )
     .expect("grant reads and deletes to app");
-    seed!(&mut connection, edges);
+    seed!(connection.connection(), edges);
     // Role and session settings have no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
@@ -152,7 +153,7 @@ fn sqlite(policies: &str) -> SqliteConnection {
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment([], [caller("app.owner", "text")]))
         .with_session_variable(SessionVariableMapping::new("app.owner", "app_owner"));
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{SCHEMA}{policies}"))
         .expect("parse")
         .translate(&options)
@@ -184,8 +185,8 @@ fn assert_read_parity(predicate: &str, expected: [&[&str]; CALLERS.len()]) {
     let mut source = postgres(&policy);
     let mut replica = sqlite(&policy);
     for (caller, expected) in CALLERS.into_iter().zip(expected) {
-        act_as(caller, &mut source);
-        let source_rows = visible_edges(&mut source);
+        act_as(caller, source.connection());
+        let source_rows = visible_edges(source.connection());
         assert_eq!(source_rows, expected, "PostgreSQL, {caller:?} reading under {predicate}");
         assert_eq!(
             visible_edges(&mut replica),
@@ -196,61 +197,36 @@ fn assert_read_parity(predicate: &str, expected: [&[&str]; CALLERS.len()]) {
 }
 
 #[test]
-fn contained_ends_show_the_same_rows() {
-    let expected: [&[&str]; 5] = [&[], &["e1"], &["e3"], &["e5"], &[]];
-    assert_read_parity(
-        &format!("ARRAY[organization_id, parent_id] <@ ARRAY({OWNED_IDS})"),
-        expected,
-    );
-    assert_read_parity(
-        &format!("ARRAY({OWNED_IDS}) @> ARRAY[organization_id, parent_id]"),
-        expected,
-    );
-}
-
-/// A `NULL` end makes containment false, so its negation shows the edge.
-#[test]
-fn ends_not_contained_show_the_same_rows() {
-    assert_read_parity(
-        &format!("NOT (ARRAY[organization_id, parent_id] <@ ARRAY({OWNED_IDS}))"),
-        [ALL, &["e2", "e3", "e4", "e5"], &["e1", "e2", "e4", "e5"], &["e1", "e2", "e3", "e4"], ALL],
-    );
-}
-
-/// A `NULL` row matches no end, so containment stays decided either way.
-#[test]
-fn ends_in_a_set_with_a_null_row_show_the_same_rows() {
-    let contained = format!("ARRAY[organization_id, parent_id] <@ ARRAY({OWNED_LINKS})");
-    assert_read_parity(&contained, [&[], &["e3"], &[], &["e5"], &[]]);
-    assert_read_parity(
-        &format!("NOT ({contained})"),
-        [ALL, &["e1", "e2", "e4", "e5"], ALL, &["e1", "e2", "e3", "e4"], ALL],
-    );
-}
-
-/// Each caller deletes every edge on a fresh pair of databases, and both keep
-/// the same edges.
-#[test]
-fn contained_ends_delete_the_same_rows() {
-    let policies = format!(
-        "CREATE POLICY edges_read ON edges FOR SELECT USING (TRUE);
-         CREATE POLICY edges_delete ON edges FOR DELETE
-           USING (ARRAY[organization_id, parent_id] <@ ARRAY({OWNED_IDS}));"
-    );
-    let expected: [&[&str]; 5] =
-        [ALL, &["e2", "e3", "e4", "e5"], &["e1", "e2", "e4", "e5"], &["e1", "e2", "e3", "e4"], ALL];
-    for (caller, expected) in CALLERS.into_iter().zip(expected) {
-        let mut source = postgres(&policies);
-        let mut replica = sqlite(&policies);
-        act_as(caller, &mut source);
-        diesel::delete(schema::edges::table).execute(&mut source).expect("delete on PostgreSQL");
-        diesel::delete(schema::edges::table).execute(&mut replica).expect("delete on SQLite");
-        let kept = visible_edges(&mut source);
-        assert_eq!(kept, expected, "PostgreSQL, {caller:?} deleting");
-        assert_eq!(
-            visible_edges(&mut replica),
-            kept,
-            "SQLite against PostgreSQL, {caller:?} deleting"
-        );
+fn array_subquery_containment_preserves_direction_negation_and_null_rules() {
+    let cases: &[(String, [&[&str]; CALLERS.len()])] = &[
+        (
+            format!("ARRAY[organization_id, parent_id] <@ ARRAY({OWNED_IDS})"),
+            [&[], &["e1"], &["e3"], &["e5"], &[]],
+        ),
+        (
+            format!("ARRAY({OWNED_IDS}) @> ARRAY[organization_id, parent_id]"),
+            [&[], &["e1"], &["e3"], &["e5"], &[]],
+        ),
+        (
+            format!("NOT (ARRAY[organization_id, parent_id] <@ ARRAY({OWNED_IDS}))"),
+            [
+                ALL,
+                &["e2", "e3", "e4", "e5"],
+                &["e1", "e2", "e4", "e5"],
+                &["e1", "e2", "e3", "e4"],
+                ALL,
+            ],
+        ),
+        (
+            format!("ARRAY[organization_id, parent_id] <@ ARRAY({OWNED_LINKS})"),
+            [&[], &["e3"], &[], &["e5"], &[]],
+        ),
+        (
+            format!("NOT (ARRAY[organization_id, parent_id] <@ ARRAY({OWNED_LINKS}))"),
+            [ALL, &["e1", "e2", "e4", "e5"], ALL, &["e1", "e2", "e3", "e4"], ALL],
+        ),
+    ];
+    for (predicate, expected) in cases {
+        assert_read_parity(predicate, *expected);
     }
 }

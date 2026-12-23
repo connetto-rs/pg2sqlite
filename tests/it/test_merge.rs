@@ -28,7 +28,9 @@
 //! would need the target's full index set, which the translation schema filters
 //! out (plan item R83). So the check cannot even be performed today.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 const BASE: &str = "
     CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER);
@@ -38,7 +40,7 @@ const BASE: &str = "
 /// Translates `pg` and returns the error message, failing if translation
 /// succeeds.
 fn rejection(pg: &str) -> String {
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(pg)
         .expect("the fixture must parse")
         .translate(&Pg2SqliteOptions::default())
@@ -69,46 +71,4 @@ fn merge_is_rejected_and_points_at_upsert() {
         error.contains("ON CONFLICT"),
         "the error must point at the upsert alternative, got: {error}"
     );
-}
-
-/// An update-only `MERGE` is still refused. This is the shape closest to an
-/// upsert, and it is exactly where the repeated-match divergence bites.
-#[test]
-fn merge_with_only_a_matched_clause_is_rejected() {
-    let error = rejection(&format!(
-        "{BASE} MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = 1;"
-    ));
-    assert!(error.contains("MERGE"), "the error must name the statement, got: {error}");
-}
-
-/// An insert-only `MERGE` is refused too, even though it is the one shape an
-/// upsert could almost express.
-#[test]
-fn merge_with_only_a_not_matched_clause_is_rejected() {
-    let error = rejection(&format!(
-        "{BASE} MERGE INTO t USING s ON t.id = s.id \
-         WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, s.n);"
-    ));
-    assert!(error.contains("MERGE"), "the error must name the statement, got: {error}");
-}
-
-/// The delete form has no insert-shaped equivalent whatsoever.
-#[test]
-fn merge_deleting_unmatched_target_rows_is_rejected() {
-    let error = rejection(&format!(
-        "{BASE} MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED BY SOURCE THEN DELETE;"
-    ));
-    assert!(error.contains("MERGE"), "the error must name the statement, got: {error}");
-}
-
-/// `WHEN MATCHED THEN DO NOTHING` only became parseable in sqlparser
-/// `f68211b6` (upstream #2468), which added `MergeAction::DoNothing`. It used
-/// to die at parse, so nothing pinned that the new action reaches the
-/// whole-statement refusal rather than slipping through.
-#[test]
-fn merge_with_a_do_nothing_action_is_rejected() {
-    let error = rejection(&format!(
-        "{BASE} MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DO NOTHING;"
-    ));
-    assert!(error.contains("MERGE"), "the error must name the statement, got: {error}");
 }

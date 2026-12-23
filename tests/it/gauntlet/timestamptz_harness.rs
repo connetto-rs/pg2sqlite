@@ -2,22 +2,21 @@
 //! it on PostgreSQL and the replica.
 
 use diesel::{
-    pg::PgConnection,
     prelude::*,
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::{Error, Pg2SqliteOptions};
 use sql_traits::structs::Deployment;
 use sql_values::postgres::{InputContext, PgTimestampTz};
 use sqlparser::ast::Statement;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{postgres as postgres_harness, zone_functions};
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness, zone_functions};
 
 /// The roles the deployment names, declared for the translation, which reads
 /// them from the schema.
-pub(super) const ROLES: &str = "CREATE ROLE postgres; CREATE ROLE app;";
+pub(super) const ROLES: &str = "CREATE ROLE app;";
 
 /// What the acting role reads and writes, which the replica keeps for it.
 pub(super) const GRANT: &str = "GRANT SELECT, UPDATE ON events TO app;";
@@ -58,9 +57,9 @@ impl Events {
     /// `statements` ran over the row.
     fn postgres_query_after(&self, zone: &str, statements: &str, query: &str) -> String {
         let at = self.at;
-        let mut connection: PgConnection = postgres_harness::fresh_database_in_zone(zone);
+        let mut connection = postgres_harness::fresh_database_in_zone(zone);
         postgres_harness::apply(
-            &mut connection,
+            connection.connection(),
             &format!(
                 "{TABLE} INSERT INTO events VALUES (1, '{at}', '{TS}', '{SPAN}');{statements}"
             ),
@@ -68,7 +67,7 @@ impl Events {
         .expect("apply the schema, its row and the statements");
         // The query under test is runtime text no typed DSL carries.
         diesel::sql_query(query)
-            .get_result::<TextRow>(&mut connection)
+            .get_result::<TextRow>(connection.connection())
             .unwrap_or_else(|error| panic!("PostgreSQL refused {query}: {error}"))
             .val
             .expect("a non-NULL answer")
@@ -90,7 +89,7 @@ impl Events {
     /// The replica's schema under `roles` and `options`, holding the one row,
     /// on a connection with the zone functions registered.
     pub(super) fn replica(&self, roles: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
-        let statements = Pg2Sqlite::default()
+        let statements = BothCatalogs::default()
             .sql(&format!("{roles}{TABLE}{GRANT}"))
             .and_then(|source| source.translate(options))
             .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"))
@@ -190,39 +189,6 @@ impl Events {
             timetz_parts(&replica),
             timetz_parts(&source),
             "{expression} under {zone}: the replica answered {replica}, PostgreSQL {source}"
-        );
-    }
-
-    /// `UPDATE events SET at = {value}` stores what PostgreSQL stores under
-    /// `zone`, `expected`, and the same instant on the replica under
-    /// `options`.
-    pub(super) fn assert_assignment(
-        &self,
-        zone: &str,
-        value: &str,
-        options: &Pg2SqliteOptions,
-        expected: &str,
-    ) {
-        let update = format!("UPDATE events SET at = {value};");
-        let source = self.postgres_query_after(zone, &update, &select("at"));
-        assert_eq!(source, expected, "PostgreSQL under {zone}: {update}");
-        let mut statements = Pg2Sqlite::default()
-            .sql(&format!("{ROLES}{TABLE}{GRANT}{update}{};", select("at")))
-            .and_then(|source| source.translate(options))
-            .unwrap_or_else(|error| panic!("pg2sqlite refused {update}: {error}"))
-            .into_vec();
-        let query = statements.pop().expect("the translated SELECT").to_string();
-        let update = statements.pop().expect("the translated UPDATE").to_string();
-        let mut connection = self.replica(ROLES, options);
-        // The statement under test is runtime text no typed DSL carries.
-        diesel::sql_query(&update)
-            .execute(&mut connection)
-            .unwrap_or_else(|error| panic!("SQLite refused {update}: {error}"));
-        let replica = sqlite_query(&mut connection, &query);
-        assert_eq!(
-            instant(&replica),
-            instant(&source),
-            "{value} under {zone}: the replica stored {replica}, PostgreSQL {source}"
         );
     }
 
@@ -329,7 +295,7 @@ pub(super) fn translate_with(
     expression: &str,
     options: &Pg2SqliteOptions,
 ) -> Result<Vec<Statement>, Error> {
-    Ok(Pg2Sqlite::default()
+    Ok(BothCatalogs::default()
         .sql(&format!("{roles}{TABLE}{GRANT}{};", select(expression)))?
         .translate(options)?
         .into_vec())

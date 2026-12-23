@@ -1630,6 +1630,8 @@ impl Pg2Sqlite {
         crate::impls::translator_impls::rls::ensure_usable_rls_table_suffix(options)?;
         crate::impls::session_variable::check_mappings(options)?;
         crate::impls::refused_changes::reject_drops_and_renames(statements)?;
+        crate::impls::translator_impls::create_table::reject_commit_dispositions(statements)?;
+        crate::impls::translator_impls::create_trigger::reject_firing_changes(statements)?;
         if initial_schema.is_some() {
             crate::impls::refused_changes::reject_schema_changes(statements)?;
         }
@@ -1743,6 +1745,14 @@ impl Pg2Sqlite {
                     construct: "CREATE TABLE IF NOT EXISTS",
                     reason: REASON_TABLE_EXISTS,
                 };
+            }
+            if let Statement::Drop { object_type: ObjectType::Type, names, cascade, .. } = statement
+            {
+                crate::impls::enum_type::drop_type(
+                    names,
+                    *cascade,
+                    &*shared_snapshot(&mut input, current)?,
+                )?;
             }
             if Self::changes_columns(statement)
                 || Self::adds_foreign_key(statement)

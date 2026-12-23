@@ -1,25 +1,34 @@
 //! The expr-eval [`Context`] over a translation's own scope.
 //!
 //! It resolves a column, a variable or a parameter from the statement's scope,
-//! and a call or a scalar subquery from the types the statement settles, and
-//! leaves operators, casts and the built-in calls to expr-eval's PostgreSQL
+//! and a call, an operator or a scalar subquery from the types the statement
+//! settles, and leaves casts and the built-in calls to expr-eval's PostgreSQL
 //! rules. [`DecidingContext`] extends it for a condition the acting role
 //! decides.
 
 use core::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
+    structs::{
+        CallResolution as SelectedCall, CastHandle, CatalogType, ColumnScope, FunctionHandle,
+        IdentifierCase, OperandEvidence, OperandType, OperatorHandle, OperatorResolution,
+        TargetName,
+    },
     traits::{DataTypeLike as _, FunctionLike},
     utils::walk::walk_expressions,
 };
 use sqlparser::{
-    ast::{BinaryOperator, DataType, Expr, Function, InTarget, Query},
+    ast::{
+        BinaryOperator, CastKind, DataType, Expr, Function, InTarget, Interval, Query, Select,
+        SetExpr, Value, ValueWithSpan,
+    },
     dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
-    Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult, Planning,
-    QueryEvaluation, Raises, Resolved, Rows, TextRules, Type, Volatility, builtin_type, evaluate,
-    function_volatility,
+    Builtin, CallArgument, CallCoercions, CallResolution, Callee, CalleeKind, Coercion,
+    CoercionStep, Context, Evaluation, Guarantees, NullInput, NullResult, OperatorCoercions,
+    Planning, QueryEvaluation, Raises, Resolved, Rows, TextRules, Type, Volatility, builtin_type,
+    evaluate, function_volatility,
     sql_values::postgres::{BuiltinType, PgValue},
     syntax::{and_or_terms, is_reference, unnest},
 };
@@ -29,12 +38,22 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        expression_type::{call_type_name, parse_type_name},
+        expression_type::{
+            UNKNOWN, argument_type_names, call_type_name, parse_type_name, type_name,
+        },
         function_helpers::{query_projection, string_literal_text},
+        query_builder::make_query,
         server_settings::readable_by_every_role,
         session_variable::{self, SessionRead},
-        shared_helpers::{declared_in_scope, scalar_query_declared},
-        translator_impls::sql_helper::{declared_helper, never_raises},
+        shared_helpers::{
+            declared_in_scope, referenced_column_name, scalar_query_declared,
+            scope_declines_column, variable_declaration,
+        },
+        translator_impls::{
+            array::WholeRow,
+            sql_helper::{declared_helper, never_raises},
+            trigger_slots::folded_ident,
+        },
     },
     options::TranslationContext,
 };
@@ -43,6 +62,172 @@ use crate::{
 struct ScopeContext<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
     schema: &'s DB,
     options: &'o TranslationContext<'c, DB>,
+    /// The `SELECT`s of the expression [`Context::enter_select`] entered,
+    /// outermost first, each the body of a query of its own.
+    entered: Vec<Query>,
+    /// The `WITH` clauses [`Context::enter_ctes`] declared, outermost first,
+    /// each with whether it is recursive.
+    declared: Vec<(Vec<sqlparser::ast::Cte>, bool)>,
+}
+
+/// What a reference resolves to, equal for the spellings reading one column.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReferenceIdentity {
+    /// A column, by how many scopes out of the innermost the scope binding it
+    /// stands, the relation and column names it binds and the addresses of
+    /// the `FROM` item or the join merging it.
+    Column {
+        level: usize,
+        relation: Option<(String, bool)>,
+        column: Option<(String, bool)>,
+        item: Option<(usize, usize)>,
+        merged: Option<(usize, usize, usize)>,
+    },
+    /// A parameter, a variable or a name no scope binds alone, as written.
+    Written(String),
+}
+
+impl ReferenceIdentity {
+    /// The identity of `reference` in the scope of `options`.
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        reference: &Expr,
+        options: &TranslationContext<'_, DB>,
+    ) -> Self {
+        let read = unnest(reference);
+        let column = referenced_column_name(read).filter(|column| {
+            variable_declaration(read, options).is_none()
+                && !scope_declines_column(read, column, options)
+        });
+        let Some((level, binding)) = column.and_then(|_| options.column_binding(read)) else {
+            return Self::Written(reference.to_string());
+        };
+        let owned =
+            |name: Option<(&str, bool)>| name.map(|(name, quoted)| (name.to_owned(), quoted));
+        Self::Column {
+            level,
+            relation: owned(binding.relation()),
+            column: owned(binding.exposed()),
+            item: binding
+                .entry()
+                .map(|entry| (core::ptr::from_ref(entry.factor()).addr(), entry.ordinal())),
+            merged: binding.merge().map(|merged| {
+                (core::ptr::from_ref(merged.from()).addr(), merged.join(), merged.ordinal())
+            }),
+        }
+    }
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> ScopeContext<'_, '_, '_, DB> {
+    /// The `WITH` clause a `SELECT` reads its declared common table
+    /// expressions through, each name meaning its innermost declaration and
+    /// the clauses kept outermost first, so a declaration reads those around
+    /// it. A declaration the scope cannot read fails the whole clause, so its
+    /// name never reaches a table.
+    fn visible_ctes(&self) -> Option<sqlparser::ast::With> {
+        use sqlparser::ast::{With, helpers::attached_token::AttachedToken};
+
+        let mut seen = Vec::new();
+        let mut kept = Vec::new();
+        for (ctes, _) in self.declared.iter().rev() {
+            let names = ctes.iter().map(|cte| folded_ident(&cte.alias.name)).collect::<Vec<_>>();
+            let unseen = ctes
+                .iter()
+                .zip(&names)
+                .filter(|(_, name)| !seen.contains(*name))
+                .map(|(cte, _)| cte.clone())
+                .collect::<Vec<_>>();
+            seen.extend(names);
+            kept.push(unseen);
+        }
+        let recursive = self.declared.iter().any(|(_, recursive)| *recursive);
+        let cte_tables = kept.into_iter().rev().flatten().collect::<Vec<_>>();
+        (!cte_tables.is_empty())
+            .then(|| With { with_token: AttachedToken::empty(), recursive, cte_tables })
+    }
+
+    /// What `read` answers in the scope of the entered `SELECT`s. Each one's
+    /// scope is built from the `SELECT` alone, without the `WITH` clauses of
+    /// the queries around it, so inside one a failure to resolve answers
+    /// `unresolved` and the translation of the query reports it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal `read` raises outside every entered `SELECT`.
+    fn scoped<R>(
+        &self,
+        unresolved: R,
+        read: impl FnOnce(&TranslationContext<'_, DB>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let answer = within(&self.entered, self.schema, self.options, read);
+        if self.entered.is_empty() { answer } else { Ok(answer.unwrap_or(unresolved)) }
+    }
+}
+
+/// What `read` answers in `options` nested in the scope of each of `entered`,
+/// outermost first.
+///
+/// # Errors
+///
+/// Returns the error building a scope or `read` raises.
+fn within<DB: sql_traits::traits::DatabaseLike, R>(
+    entered: &[Query],
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    read: impl FnOnce(&TranslationContext<'_, DB>) -> Result<R, Error>,
+) -> Result<R, Error> {
+    let Some((query, inner)) = entered.split_first() else { return read(options) };
+    let scope = ColumnScope::from_query(query, schema, IdentifierCase::AsWritten)?;
+    let whole_rows = query
+        .body
+        .as_select()
+        .map(|select| WholeRow::of_relations(&select.from))
+        .unwrap_or_default();
+    within(inner, schema, &options.with_select_scope(&scope, &whole_rows), read)
+}
+
+/// The conversion PostgreSQL applies to an argument through the nonempty
+/// `steps`, carrying it to the type the last step reaches. Only the input of
+/// a literal, a relabelling or function cast, a domain read as its base and a
+/// domain's check are answered, and any other step leaves the coercion
+/// unanswered.
+fn argument_coercion<'s, DB: sql_traits::traits::DatabaseLike>(
+    steps: &[CoercionStep<CastHandle<'s, DB>, CatalogType>],
+    schema: &'s DB,
+) -> Option<Coercion<CastHandle<'s, DB>, CatalogType>> {
+    let mut target = None;
+    for step in steps {
+        target = Some(match step {
+            CoercionStep::LiteralInput { type_name } => type_name.clone(),
+            CoercionStep::Relabel(cast) | CoercionStep::Function(cast) => {
+                cast.target_type(schema).into_owned()
+            }
+            CoercionStep::DomainToBase { base } => base.clone(),
+            CoercionStep::DomainCheck { .. } => target?,
+            _ => return None,
+        });
+    }
+    Some(Coercion { target: target?, steps: steps.to_vec() })
+}
+
+/// The domain `data_type` names in `schema`, as a catalog type.
+fn domain_type<DB: sql_traits::traits::DatabaseLike>(
+    data_type: &DataType,
+    schema: &DB,
+) -> Option<CatalogType> {
+    let DataType::Custom(name, modifiers) = data_type else { return None };
+    let target = crate::impls::object_name::lookup_target(name)?;
+    schema.type_facts(target.clone())?.domain()?;
+    modifiers.is_empty().then(|| CatalogType::new(&target))
+}
+
+/// The operand type PostgreSQL's operator resolution reads for an operand
+/// whose type is `name`, an untyped literal for a bare string or `NULL`.
+fn operand_type(name: Option<&str>) -> OperandType<'_> {
+    match name {
+        None => OperandType::Unknown,
+        Some(UNKNOWN) => OperandType::UntypedLiteral,
+        Some(name) => OperandType::Known { type_name: TargetName::new(name, false), typmod: None },
+    }
 }
 
 /// The type PostgreSQL gives `expr`, as far as the statement settles it.
@@ -56,7 +241,7 @@ pub(crate) fn expression_type<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
-) -> Result<Option<Type>, Error> {
+) -> Result<Option<Type<CatalogType>>, Error> {
     Ok(expression_evaluation(expr, schema, options)?.ty().cloned())
 }
 
@@ -70,8 +255,81 @@ pub(crate) fn expression_evaluation<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
-) -> Result<Evaluation, Error> {
-    evaluate(expr, &PostgreSqlDialect {}, &mut ScopeContext { schema, options }, &Guarantees::new())
+) -> Result<Evaluation<CatalogType>, Error> {
+    evaluate(
+        expr,
+        &PostgreSqlDialect {},
+        &mut ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
+        &Guarantees::new(),
+    )
+}
+
+/// The operands of `left op right` with each bare string literal PostgreSQL's
+/// operator resolution reads as an interval, a date, a timestamp or a time
+/// typed as it reads it, an interval as an `INTERVAL` literal and the others
+/// as a cast. `None` when no operand is such a literal or the operator does
+/// not resolve in the statement's scope.
+///
+/// # Errors
+///
+/// Returns a reference's scope refusal.
+pub(crate) fn typed_literal_operands<DB: sql_traits::traits::DatabaseLike>(
+    (left, op, right): (&Expr, &BinaryOperator, &Expr),
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<(Expr, Expr)>, Error> {
+    let literal = |operand: &Expr| {
+        matches!(operand, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_), .. }))
+    };
+    if !literal(left) && !literal(right) {
+        return Ok(None);
+    }
+    let expression = Expr::BinaryOp {
+        left: Box::new(left.clone()),
+        op: op.clone(),
+        right: Box::new(right.clone()),
+    };
+    let mut context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
+    let Some(resolution) = context.operator_coercions(&expression)? else { return Ok(None) };
+    let typed = |operand: &Expr, coercion: Option<&Coercion<CastHandle<'_, DB>, CatalogType>>| {
+        match coercion.and_then(|coercion| coercion.steps.first())? {
+            CoercionStep::LiteralInput {
+                type_name:
+                    Type::Builtin(
+                        read_as @ (BuiltinType::Date
+                        | BuiltinType::Timestamp(_)
+                        | BuiltinType::TimestampTz(_)
+                        | BuiltinType::Time(_)),
+                    ),
+            } => {
+                Some(Expr::Cast {
+                    kind: CastKind::DoubleColon,
+                    expr: Box::new(operand.clone()),
+                    data_type: parse_type_name(&read_as.to_string())?,
+                    format: None,
+                })
+            }
+            CoercionStep::LiteralInput { type_name: Type::Builtin(BuiltinType::Interval(_)) } => {
+                Some(Expr::Interval(Interval {
+                    value: Box::new(operand.clone()),
+                    leading_field: None,
+                    leading_precision: None,
+                    last_field: None,
+                    fractional_seconds_precision: None,
+                }))
+            }
+            _ => None,
+        }
+    };
+    let typed_left = literal(left).then(|| typed(left, resolution.left.as_ref())).flatten();
+    let typed_right = literal(right).then(|| typed(right, resolution.right.as_ref())).flatten();
+    if typed_left.is_none() && typed_right.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((
+        typed_left.unwrap_or_else(|| left.clone()),
+        typed_right.unwrap_or_else(|| right.clone()),
+    )))
 }
 
 /// Normalizes literal casts in the expression's own scope.
@@ -84,8 +342,14 @@ pub(crate) fn bare_literals<DB: sql_traits::traits::DatabaseLike>(
     sqlparser_expr_eval::bare_literals(
         expression,
         destination,
-        &mut ScopeContext { schema, options },
+        &mut ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
     )
+}
+
+/// `node` with each spelling PostgreSQL stores alike written one way and
+/// without the parentheses its SQL does not need, as either catalog holds it.
+pub(crate) fn stored_spelling<N: sql_traits::utils::walk::WalkMut>(node: N) -> N {
+    sqlparser_expr_eval::minimal_parentheses(sqlparser_expr_eval::stored_forms(node))
 }
 
 /// Whether `expr` may hold an infinity once SQLite's date functions read it.
@@ -125,7 +389,7 @@ pub(crate) fn may_hold_infinity<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// Always `value`.
-fn boolean(value: bool) -> Evaluation {
+fn boolean(value: bool) -> Evaluation<CatalogType> {
     Evaluation::known(PgValue::Boolean(value), Type::Builtin(BuiltinType::Boolean))
 }
 
@@ -153,13 +417,20 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
         options: &'d TranslationContext<'c, DB>,
         bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
     ) -> Self {
-        Self { scope: ScopeContext { schema, options }, bound }
+        Self {
+            scope: ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
+            bound,
+        }
     }
 
     /// What `node`, which stands for `read`, evaluates to, `read` cast to the
     /// type `node` casts to as PostgreSQL converts an argument to its
     /// parameter's type.
-    fn bound_evaluation(&mut self, node: &Expr, read: &Expr) -> Result<Evaluation, Error> {
+    fn bound_evaluation(
+        &mut self,
+        node: &Expr,
+        read: &Expr,
+    ) -> Result<Evaluation<CatalogType>, Error> {
         let converted;
         let read = match node {
             Expr::Cast { kind, data_type, format, .. } => {
@@ -179,7 +450,7 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
     /// The literal the session read `node` answers on every request the
     /// replica serves, and a text never `NULL` and never raising for a read
     /// of PostgreSQL's own setting every role reads.
-    fn session_answer(&self, node: &Expr) -> Option<Evaluation> {
+    fn session_answer(&self, node: &Expr) -> Option<Evaluation<CatalogType>> {
         let read = session_variable::session_read(node)?;
         // A read the replica cannot answer stays, and its translation refuses
         // it.
@@ -223,7 +494,7 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
         left: &Expr,
         right: &Expr,
         and: bool,
-    ) -> Result<Option<Evaluation>, Error> {
+    ) -> Result<Option<Evaluation<CatalogType>>, Error> {
         let deciding = !and;
         let mut undecided = false;
         for term in and_or_terms(left, right, and) {
@@ -251,7 +522,7 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
     /// # Errors
     ///
     /// Returns the refusal resolving a call in `term` raises.
-    pub(crate) fn disjunct(&mut self, term: &Expr) -> Result<Evaluation, Error> {
+    pub(crate) fn disjunct(&mut self, term: &Expr) -> Result<Evaluation<CatalogType>, Error> {
         if let Expr::BinaryOp { left, op: BinaryOperator::And, right } = unnest(term)
             && let Some(evaluation) = self.ordered_chain(left, right, true)?
         {
@@ -313,19 +584,22 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Context for DecidingContext<'_, '_, DB> {
-    type Reference = String;
-    type Type = Infallible;
+    type Reference = ReferenceIdentity;
+    type Type = CatalogType;
     type Operator = Infallible;
     type Function = Infallible;
     type Cast = Infallible;
     type OperatorFamily = Infallible;
     type Error = Error;
 
-    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<String>>, Error> {
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<ReferenceIdentity, CatalogType>>, Error> {
         self.scope.reference(expression)
     }
 
-    fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Error> {
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<CatalogType>>, Error> {
         let mut callees = self.scope.callees(call)?;
         let (schema, options) = (self.scope.schema, self.scope.options);
         if let Ok(Some(helper)) = declared_helper(call, schema, options)
@@ -338,7 +612,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Context for DecidingContext<'_, '_, D
         Ok(callees)
     }
 
-    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Error> {
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<CatalogType>>, Error> {
         if let Some(read) = (self.bound)(expression) {
             return self.bound_evaluation(expression, read).map(Some);
         }
@@ -364,8 +638,8 @@ impl<DB: sql_traits::traits::DatabaseLike> Context for DecidingContext<'_, '_, D
     fn query(
         &mut self,
         query: &Query,
-        guarantees: &Guarantees<String>,
-    ) -> Result<QueryEvaluation, Error> {
+        guarantees: &Guarantees<ReferenceIdentity, CatalogType>,
+    ) -> Result<QueryEvaluation<CatalogType>, Error> {
         let Some(projected) =
             query_projection(query).filter(|projected| !self.may_return_set(projected))
         else {
@@ -377,44 +651,185 @@ impl<DB: sql_traits::traits::DatabaseLike> Context for DecidingContext<'_, '_, D
     }
 }
 
-impl<DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'_, '_, '_, DB> {
-    type Reference = String;
-    type Type = Infallible;
-    type Operator = Infallible;
-    type Function = Infallible;
-    type Cast = Infallible;
+impl<'s, DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'s, '_, '_, DB> {
+    type Reference = ReferenceIdentity;
+    type Type = CatalogType;
+    type Operator = OperatorHandle<'s, DB>;
+    type Function = FunctionHandle<'s, DB>;
+    type Cast = CastHandle<'s, DB>;
     type OperatorFamily = Infallible;
     type Error = Error;
 
-    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<String>>, Error> {
-        let evaluation = match expression {
-            Expr::Value(value) => {
-                self.options
-                    .parameter_type(&value.value)
-                    .and_then(builtin_type)
-                    .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
-            }
-            _ => {
-                declared_in_scope(
-                    expression,
-                    self.schema,
-                    self.options,
-                    |column| {
-                        builtin_type(column.data_type().spelled(self.schema).as_ref())
-                            .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
-                    },
-                    |expression, schema, options| {
-                        expression_evaluation(expression, schema, options).map(Some)
-                    },
-                )?
-            }
-        };
-        Ok(evaluation.map(|evaluation| Resolved { reference: expression.to_string(), evaluation }))
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<ReferenceIdentity, CatalogType>>, Error> {
+        let schema = self.schema;
+        self.scoped(None, |options| {
+            let evaluation = match expression {
+                Expr::Value(value) => {
+                    options
+                        .parameter_type(&value.value)
+                        .and_then(builtin_type)
+                        .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
+                }
+                _ => {
+                    declared_in_scope(
+                        expression,
+                        schema,
+                        options,
+                        |column| {
+                            Some(Evaluation::unknown(
+                                builtin_type(column.data_type().spelled(schema).as_ref())
+                                    .map(Type::Builtin),
+                            ))
+                        },
+                        |expression, schema, options| {
+                            expression_evaluation(expression, schema, options).map(Some)
+                        },
+                    )?
+                }
+            };
+            let reference = ReferenceIdentity::of(expression, options);
+            let evaluation = evaluation.or_else(|| {
+                matches!(reference, ReferenceIdentity::Column { .. })
+                    .then(|| Evaluation::unknown(None))
+            });
+            Ok(evaluation.map(|evaluation| Resolved { reference, evaluation }))
+        })
     }
 
-    fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Error> {
+    fn data_type(&self, data_type: &DataType) -> Option<Type<CatalogType>> {
+        builtin_type(data_type)
+            .map(Type::Builtin)
+            .or_else(|| domain_type(data_type, self.schema).map(Type::Catalog))
+    }
+
+    fn domain_base(&self, handle: &CatalogType) -> Option<Type<CatalogType>> {
+        let name = handle.type_name(self.schema)?;
+        let facts = self.schema.type_facts(name)?;
+        let base = facts.domain()?.base();
+        let spelled = parse_type_name(&base.to_string())?;
+        Some(
+            builtin_type(&spelled)
+                .map_or_else(|| Type::Catalog(CatalogType::new(base)), Type::Builtin),
+        )
+    }
+
+    fn enter_select(&mut self, select: &Select) -> Result<bool, Error> {
+        let query = make_query(self.visible_ctes(), SetExpr::Select(Box::new(select.clone())));
+        let scoped =
+            ColumnScope::from_query(&query, self.schema, IdentifierCase::AsWritten).is_ok();
+        self.entered.extend(scoped.then_some(query));
+        Ok(scoped)
+    }
+
+    fn leave_select(&mut self) {
+        self.entered.pop();
+    }
+
+    fn enter_ctes(&mut self, ctes: &[sqlparser::ast::Cte], recursive: bool) -> Result<(), Error> {
+        self.declared.push((ctes.to_vec(), recursive));
+        Ok(())
+    }
+
+    fn leave_ctes(&mut self) {
+        self.declared.pop();
+    }
+
+    fn call_resolution(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<CallResolution<FunctionHandle<'s, DB>, CastHandle<'s, DB>, CatalogType>>,
+        Error,
+    > {
+        let Expr::Function(call) = expression else { return Ok(None) };
+        let schema = self.schema;
+        self.scoped(None, |options| {
+            let argument_types =
+                argument_type_names(call, |argument| type_name(argument, schema, options))?;
+            let argument_types = argument_types.iter().map(Option::as_deref).collect::<Vec<_>>();
+            let resolution =
+                schema.resolve_call(call, &argument_types, IdentifierCase::AsWritten)?;
+            let Some(SelectedCall::Selected(selected)) = resolution else { return Ok(None) };
+            let arguments = selected.arguments().iter().map(|argument| {
+                match argument.evidence().conversion() {
+                    [] => Some(None),
+                    steps => argument_coercion(steps, schema).map(Some),
+                }
+            });
+            let Some(arguments) = arguments.collect::<Option<Vec<_>>>() else { return Ok(None) };
+            let positional = selected.variadic().is_some()
+                || selected
+                    .arguments()
+                    .iter()
+                    .enumerate()
+                    .all(|(position, argument)| argument.parameter() == position);
+            let parameters = (!positional).then(|| {
+                (0..selected.arguments().len() + selected.defaulted())
+                    .map(|parameter| {
+                        selected
+                            .arguments()
+                            .iter()
+                            .position(|argument| argument.parameter() == parameter)
+                            .map_or_else(
+                                || CallArgument::Default(Evaluation::unknown(None)),
+                                CallArgument::Written,
+                            )
+                    })
+                    .collect()
+            });
+            Ok(Some(CallResolution::Function(CallCoercions {
+                function: FunctionHandle::new(selected.function()),
+                arguments,
+                parameters,
+            })))
+        })
+    }
+
+    fn operator_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<OperatorCoercions<OperatorHandle<'s, DB>, CastHandle<'s, DB>, CatalogType>>,
+        Error,
+    > {
+        let Expr::BinaryOp { left, op, right } = expression else { return Ok(None) };
+        let schema = self.schema;
+        self.scoped(None, |options| {
+            let left = type_name(left, schema, options)?;
+            let right = type_name(right, schema, options)?;
+            let resolution = schema.resolve_operator(
+                TargetName::new(&op.to_string(), false),
+                Some(operand_type(left.as_deref())),
+                operand_type(right.as_deref()),
+                IdentifierCase::AsWritten,
+            );
+            let OperatorResolution::Selected(selected) = resolution else { return Ok(None) };
+            // An operand passed as it is takes no coercion, and one whose
+            // steps name a catalog type leaves the operator unanswered.
+            let coercion = |evidence: &OperandEvidence<'s, DB>| {
+                match evidence.conversion() {
+                    [] => Some(None),
+                    steps => argument_coercion(steps, schema).map(Some),
+                }
+            };
+            let left = selected.left().and_then(coercion);
+            let Some((left, right)) = left.zip(coercion(selected.right())) else { return Ok(None) };
+            Ok(Some(OperatorCoercions {
+                operator: OperatorHandle::new(selected.operator()),
+                left,
+                right,
+            }))
+        })
+    }
+
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<CatalogType>>, Error> {
         let builtin = builtin(call);
-        let returns = call_type_name(call, self.schema, self.options)
+        let schema = self.schema;
+        let returns = self
+            .scoped(None, |options| call_type_name(call, schema, options))
             .ok()
             .flatten()
             .and_then(|name| parse_type_name(&name))
@@ -447,21 +862,129 @@ impl<DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'_, '_, '_, 
         )])
     }
 
-    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Error> {
-        if let Expr::Subquery(query) = expression {
-            return scalar_query_declared(
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<CatalogType>>, Error> {
+        let Expr::Subquery(query) = expression else { return Ok(None) };
+        let schema = self.schema;
+        self.scoped(None, |options| {
+            scalar_query_declared(
                 query,
-                self.schema,
-                self.options,
+                schema,
+                options,
                 |column| {
-                    builtin_type(column.data_type().spelled(self.schema).as_ref())
+                    builtin_type(column.data_type().spelled(schema).as_ref())
                         .map(|ty| Evaluation::unknown(Type::Builtin(ty)))
                 },
                 |expression, schema, options| {
                     expression_evaluation(expression, schema, options).map(Some)
                 },
+            )
+        })
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use sql_traits::{
+        structs::{ColumnScope, IdentifierCase, ParserDB, TargetName},
+        traits::DatabaseLike,
+    };
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser_expr_eval::{CoercionStep, Context, Type, sql_values::postgres::BuiltinType};
+
+    use super::ScopeContext;
+    use crate::{
+        impls::test_fixtures::parse_expr, options::TranslationContext, prelude::Pg2SqliteOptions,
+    };
+
+    /// Runs `read` over the scope of `items`, whose `feeling` is an enum.
+    fn over_items(read: impl FnOnce(&mut ScopeContext<'_, '_, '_, ParserDB>)) {
+        let schema = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TYPE mood AS ENUM ('calm'); CREATE DOMAIN label AS TEXT; \
+             CREATE TABLE items (slug TEXT, name TEXT, feeling mood, tag label, codes VARCHAR[], \
+             short VARCHAR(4));",
+        )
+        .expect("the schema parses");
+        let table = schema
+            .table_by_target(TargetName::new("items", false), IdentifierCase::Folded)
+            .expect("the lookup answers")
+            .expect("items exists");
+        let scope = ColumnScope::for_table(table, &schema, IdentifierCase::AsWritten);
+        let options = Pg2SqliteOptions::default();
+        let root = TranslationContext::new(&options);
+        let scoped = root.with_select_scope(&scope, &[]);
+        read(&mut ScopeContext {
+            schema: &schema,
+            options: &scoped,
+            entered: Vec::new(),
+            declared: Vec::new(),
+        });
+    }
+
+    /// An operand of a domain type is read as the domain's base, the
+    /// conversion `tag = 'x'` takes to PostgreSQL's `text = text`.
+    #[test]
+    fn a_domain_operand_is_read_as_its_base() {
+        over_items(|context| {
+            let resolution = context
+                .operator_coercions(&parse_expr("tag = 'x'"))
+                .expect("typed")
+                .expect("resolved");
+            let text = Type::Builtin(BuiltinType::Text);
+            assert_eq!(
+                resolution.left.map(|coercion| (coercion.target, coercion.steps)),
+                Some((text.clone(), vec![CoercionStep::DomainToBase { base: text.clone() }]))
             );
-        }
-        Ok(None)
+            assert_eq!(
+                resolution.right.map(|coercion| coercion.steps),
+                Some(vec![CoercionStep::LiteralInput { type_name: text }])
+            );
+        });
+    }
+
+    /// An array operand converted element by element leaves the operator
+    /// unanswered.
+    #[test]
+    fn an_array_conversion_leaves_the_operator_unanswered() {
+        over_items(|context| {
+            let resolution = context.operator_coercions(&parse_expr("codes || ARRAY[name]"));
+            assert!(resolution.expect("typed").is_none());
+        });
+    }
+
+    /// `name || '!'` and `slug = name || '!'` run the operator PostgreSQL
+    /// selects for the literal stored cast to `text` and for the literal
+    /// written bare, which it reads as `text` through its input function.
+    #[test]
+    fn a_concatenated_literal_selects_one_operator_cast_or_bare() {
+        over_items(|context| {
+            let mut resolved = |sql: &str| {
+                context.operator_coercions(&parse_expr(sql)).expect("typed").expect("resolved")
+            };
+            let stored = resolved("name || '!'::text");
+            let bare = resolved("name || '!'");
+            assert_eq!(stored.operator, bare.operator);
+            assert_eq!((&stored.left, &stored.right, &bare.left), (&None, &None, &None));
+            let read_as_text =
+                CoercionStep::LiteralInput { type_name: Type::Builtin(BuiltinType::Text) };
+            assert_eq!(bare.right.map(|coercion| coercion.steps), Some(vec![read_as_text]));
+
+            let stored = resolved("slug = (name || '!'::text)");
+            let bare = resolved("slug = name || '!'");
+            assert_eq!(stored, bare);
+        });
+    }
+
+    /// An operand whose type nothing settles and an expression that is no
+    /// binary operator leave the operator unanswered, so `bare_literals`
+    /// keeps the casts around it.
+    #[test]
+    fn an_operand_the_scope_cannot_type_leaves_the_operator_unanswered() {
+        over_items(|context| {
+            for sql in ["name = $1", "-1"] {
+                let resolution = context.operator_coercions(&parse_expr(sql)).expect("typed");
+                assert!(resolution.is_none(), "{sql} {resolution:?}");
+            }
+        });
     }
 }

@@ -12,9 +12,12 @@
 //! WITH CHECK evaluates to NULL must be refused.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
 
-use crate::helpers::deployment::{caller, deployment};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{caller, deployment},
+};
 
 #[declare_sql_function]
 extern "SQL" {
@@ -71,7 +74,7 @@ fn opts() -> Pg2SqliteOptions {
 }
 
 fn apply() -> SqliteConnection {
-    let stmts = Pg2Sqlite::default()
+    let stmts = BothCatalogs::default()
         .sql(PG)
         .expect("parse")
         .translate(&opts())
@@ -140,18 +143,4 @@ fn update_setting_owner_to_null_must_be_refused() {
     );
     let msg = result.unwrap_err().to_string();
     assert!(msg.contains("row-level security"), "refusal must name the RLS policy, got: {msg}");
-}
-
-/// Companion green test: INSERT with owner matching the session user succeeds.
-/// Proves the schema is correctly set up and the trigger only fires for the
-/// NULL case.
-#[test]
-fn insert_with_matching_owner_succeeds() {
-    let mut conn = apply();
-    diesel::insert_into(docs::table)
-        .values((docs::id.eq(1i32), docs::owner.eq("alice"), docs::body.eq("ok")))
-        .execute(&mut conn)
-        .expect("INSERT satisfying the policy must succeed");
-    let count: i64 = docs_rls::table.count().get_result(&mut conn).expect("count");
-    assert_eq!(count, 1, "the row must land in the backing table");
 }

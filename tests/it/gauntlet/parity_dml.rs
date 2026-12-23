@@ -22,14 +22,15 @@
 
 #![allow(clippy::too_many_lines)]
 
-use diesel::{
-    connection::SimpleConnection, pg::PgConnection, prelude::*, sqlite::SqliteConnection,
-};
+use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 /// PostgreSQL source for the table under test.
 ///
@@ -64,7 +65,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn sqlite_ddl() -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .translate_to_sql(&options())
@@ -75,7 +76,7 @@ fn sqlite_ddl() -> Vec<String> {
 /// Translates a PostgreSQL DML statement in the context of SCHEMA and returns
 /// only the DML portion of the output.
 fn sqlite_dml(pg_dml: &str) -> Vec<String> {
-    let all = Pg2Sqlite::default()
+    let all = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .sql(pg_dml)
@@ -87,9 +88,9 @@ fn sqlite_dml(pg_dml: &str) -> Vec<String> {
     all.into_iter().skip(skip).collect()
 }
 
-fn pg_setup() -> PgConnection {
+fn pg_setup() -> postgres_harness::ServerDatabase {
     let mut conn = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut conn, SCHEMA).expect("DDL accepted by PostgreSQL");
+    postgres_harness::apply(conn.connection(), SCHEMA).expect("DDL accepted by PostgreSQL");
     conn
 }
 
@@ -116,7 +117,7 @@ fn run_on_sqlite(conn: &mut SqliteConnection, pg_dml: &str) -> Outcome {
 }
 
 struct PgRunner {
-    conn: PgConnection,
+    conn: postgres_harness::ServerDatabase,
 }
 
 struct SqRunner {
@@ -126,17 +127,17 @@ struct SqRunner {
 /// Generates the diesel typed DML steps that compile identically for both
 /// PgConnection and SqliteConnection.
 macro_rules! impl_common {
-    ($t:ident) => {
+    ($t:ident $(, $access:ident)?) => {
         impl $t {
             fn count(&mut self) -> i64 {
-                items::table.count().get_result::<i64>(&mut self.conn).expect("count items")
+                items::table.count().get_result::<i64>((&mut self.conn)$(.$access())?).expect("count items")
             }
 
             fn score(&mut self, slug: &str) -> i32 {
                 items::table
                     .filter(items::slug.eq(slug))
                     .select(items::score)
-                    .first::<i32>(&mut self.conn)
+                    .first::<i32>((&mut self.conn)$(.$access())?)
                     .expect("score for slug")
             }
 
@@ -144,14 +145,14 @@ macro_rules! impl_common {
                 items::table
                     .filter(items::slug.eq(slug))
                     .select(items::label)
-                    .first::<Option<String>>(&mut self.conn)
+                    .first::<Option<String>>((&mut self.conn)$(.$access())?)
                     .expect("label for slug")
             }
 
             fn seed(&mut self, slug: &str, score: i32) {
                 diesel::insert_into(items::table)
                     .values((items::slug.eq(slug), items::score.eq(score)))
-                    .execute(&mut self.conn)
+                    .execute((&mut self.conn)$(.$access())?)
                     .expect("seed row");
             }
 
@@ -160,7 +161,7 @@ macro_rules! impl_common {
                     &diesel::insert_into(items::table)
                         .values((items::slug.eq(slug), items::score.eq(score)))
                         .on_conflict_do_nothing()
-                        .execute(&mut self.conn),
+                        .execute((&mut self.conn)$(.$access())?),
                 )
             }
 
@@ -171,13 +172,13 @@ macro_rules! impl_common {
                         .on_conflict(items::slug)
                         .do_update()
                         .set(items::score.eq(diesel::upsert::excluded(items::score)))
-                        .execute(&mut self.conn),
+                        .execute((&mut self.conn)$(.$access())?),
                 )
             }
 
             fn insert_default_values(&mut self) -> Outcome {
                 Outcome::of(
-                    &diesel::insert_into(items::table).default_values().execute(&mut self.conn),
+                    &diesel::insert_into(items::table).default_values().execute((&mut self.conn)$(.$access())?),
                 )
             }
 
@@ -190,21 +191,21 @@ macro_rules! impl_common {
                             (items::slug.eq("alpha"), items::score.eq(99)),
                         ])
                         .on_conflict_do_nothing()
-                        .execute(&mut self.conn),
+                        .execute((&mut self.conn)$(.$access())?),
                 )
             }
 
             fn update_score_direct(&mut self, slug: &str, score: i32) {
                 diesel::update(items::table.filter(items::slug.eq(slug)))
                     .set(items::score.eq(score))
-                    .execute(&mut self.conn)
+                    .execute((&mut self.conn)$(.$access())?)
                     .expect("update score");
             }
         }
     };
 }
 
-impl_common!(PgRunner);
+impl_common!(PgRunner, connection);
 impl_common!(SqRunner);
 
 impl PgRunner {
@@ -220,7 +221,7 @@ impl PgRunner {
                 .on_conflict(on_constraint("uq_slug"))
                 .do_update()
                 .set(items::score.eq(diesel::upsert::excluded(items::score)))
-                .execute(&mut self.conn),
+                .execute(self.conn.connection()),
         )
     }
 
@@ -232,7 +233,7 @@ impl PgRunner {
         diesel::insert_into(items::table)
             .values(items::slug.eq(slug))
             .returning((items::slug, items::score))
-            .get_results::<(Option<String>, i32)>(&mut self.conn)
+            .get_results::<(Option<String>, i32)>(self.conn.connection())
             .expect("RETURNING on PG")
     }
 
@@ -242,7 +243,7 @@ impl PgRunner {
     /// batch_execute is used because diesel's typed insert DSL has no way to
     /// emit the DEFAULT keyword inside a VALUES row.
     fn insert_values_default_literal(&mut self, slug: &str) -> Outcome {
-        Outcome::of(&self.conn.batch_execute(&format!(
+        Outcome::of(&self.conn.connection().batch_execute(&format!(
             "INSERT INTO items (slug, score, label) VALUES ('{slug}', DEFAULT, 'given')"
         )))
     }
@@ -252,7 +253,7 @@ impl PgRunner {
     ///
     /// Same reasoning as insert_values_default_literal.
     fn insert_values_default_function(&mut self, slug: &str) -> Outcome {
-        Outcome::of(&self.conn.batch_execute(&format!(
+        Outcome::of(&self.conn.connection().batch_execute(&format!(
             "INSERT INTO items (slug, score, label) VALUES ('{slug}', 5, DEFAULT)"
         )))
     }
@@ -265,6 +266,7 @@ impl PgRunner {
         Outcome::of(
             &self
                 .conn
+                .connection()
                 .batch_execute(&format!("UPDATE items SET score = DEFAULT WHERE slug = '{slug}'")),
         )
     }

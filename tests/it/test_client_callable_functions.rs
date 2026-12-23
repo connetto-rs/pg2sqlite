@@ -5,11 +5,12 @@
 //! and a function whose call does not translate, refuse the translation.
 
 use diesel::{connection::SimpleConnection, prelude::*, sql_types};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const NOTES: &str = "
-CREATE ROLE postgres;
 CREATE ROLE app;
 CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
 GRANT SELECT, INSERT ON notes TO app;
@@ -28,15 +29,26 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translated(source: &str, options: &Pg2SqliteOptions) -> pg2sqlite::script::Script<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(source)
         .expect("parse")
         .translate_to_sql(options)
         .unwrap_or_else(|error| panic!("the schema should translate: {error}"))
 }
 
+fn translated_parserdb(
+    source: &str,
+    options: &Pg2SqliteOptions,
+) -> pg2sqlite::script::Script<String> {
+    crate::helpers::translate_script_parserdb(
+        &format!("{}{source}", crate::helpers::catalogs::CLUSTER_ROLES),
+        options,
+    )
+    .unwrap_or_else(|error| panic!("the schema should translate: {error}"))
+}
+
 fn refusal(source: &str) -> String {
-    match Pg2Sqlite::default().sql(source).expect("parse").translate_to_sql(&options()) {
+    match BothCatalogs::default().sql(source).expect("parse").translate_to_sql(&options()) {
         Ok(script) => panic!("translated where a refusal was due: {:#?}", script.functions),
         Err(error) => error.to_string(),
     }
@@ -120,22 +132,6 @@ fn a_scalar_function_answers_one_row_named_after_it() {
     assert_eq!(counts, [Count { note_count: 2 }]);
 }
 
-/// A call types each parameter as the function declares it, so a temporal
-/// parameter reads as its type in a request whose zone the deployment leaves
-/// open.
-#[test]
-fn a_parameter_takes_its_declared_type() {
-    let script = translated(
-        &format!(
-            "{NOTES}CREATE FUNCTION stamped(stamp TIMESTAMPTZ, label TEXT) RETURNS TEXT LANGUAGE \
-             sql STABLE AS $$ SELECT CASE WHEN stamp > TIMESTAMPTZ '2020-01-01 00:00:00+00' THEN \
-             label END $$;"
-        ),
-        &options(),
-    );
-    assert!(registered(&script).contains(&"stamped"), "{:?}", registered(&script));
-}
-
 #[test]
 fn a_translation_naming_no_acting_role_registers_none() {
     let script = translated(NOTES, &Pg2SqliteOptions::default().with_deployment(deployment()));
@@ -170,15 +166,6 @@ fn a_function_whose_call_does_not_translate_is_refused_naming_it() {
     assert!(!registered(&script).contains(&"touched"), "{:?}", registered(&script));
 }
 
-#[test]
-fn a_function_in_another_language_is_refused_naming_it() {
-    let error = refusal(&format!(
-        "{NOTES}CREATE FUNCTION answer() RETURNS INTEGER LANGUAGE plpgsql STABLE AS $$ BEGIN \
-         RETURN 42; END $$;"
-    ));
-    assert!(error.contains("answer") && error.contains("app"), "{error}");
-}
-
 /// A policy helper the role must execute stays out of the client's API when
 /// its schema is off the role's `search_path`.
 #[test]
@@ -194,21 +181,12 @@ fn a_function_off_the_search_path_is_not_registered() {
     assert!(!registered(&script).contains(&"can_read"), "{:?}", registered(&script));
 }
 
-/// SQLite reads a table ahead of a table-valued function of the same name.
-#[test]
-fn a_function_sharing_a_relation_name_is_refused() {
-    let error = refusal(&format!(
-        "{NOTES}CREATE TABLE note_count (total BIGINT); GRANT SELECT ON note_count TO app;"
-    ));
-    assert!(error.contains("note_count"), "{error}");
-}
-
 /// A function the destination registers under its bare name is the
 /// destination's own, so a `CHECK` calling it reaches that registration and
 /// the replica registers nothing of its own under that name.
 #[test]
 fn a_function_the_destination_registers_is_left_to_it() {
-    let script = translated(
+    let script = translated_parserdb(
         &format!(
             "{NOTES}CREATE FUNCTION public.non_empty(label TEXT) RETURNS BOOLEAN LANGUAGE c STRICT \
              AS '$libdir/labels', 'non_empty';

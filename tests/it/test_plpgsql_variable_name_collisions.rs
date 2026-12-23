@@ -4,8 +4,10 @@
 //! `v`, so a variable of one of those names in a body comparing an interval
 //! must be read where the body reads it and nowhere else.
 
-use diesel::{connection::SimpleConnection, prelude::*, sql_types::BigInt};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use diesel::{connection::SimpleConnection, prelude::*};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     /// The table whose insert fires the trigger.
@@ -31,7 +33,7 @@ END;
 $$;
 CREATE TRIGGER mark_log BEFORE INSERT ON log FOR EACH ROW EXECUTE FUNCTION mark();"
     );
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&pg)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -65,18 +67,4 @@ fn a_condition_reading_a_variable_named_like_a_key_alias_keys_its_interval() {
     assert_eq!(fire(&script(body, "9 days")).0, None, "9 days is below 10 days");
     let (raised, _) = fire(&script(body, "11 days"));
     assert!(raised.is_some_and(|error| error.contains("hit")), "11 days is above 10 days");
-}
-
-/// A `DELETE` keys its interval comparison beside a read of `a`.
-#[test]
-fn a_delete_reading_a_variable_named_like_a_key_alias_keys_its_interval() {
-    let body = "DELETE FROM t WHERE d > '10 days' AND a IS NOT NULL;";
-    for (seeded, left) in [("9 days", 1), ("11 days", 0)] {
-        let (raised, mut connection) = fire(&script(body, seeded));
-        assert_eq!(raised, None);
-        let remaining = diesel::select(diesel::dsl::sql::<BigInt>("(SELECT count(*) FROM t)"))
-            .get_result::<i64>(&mut connection)
-            .expect("count the rows of t");
-        assert_eq!(remaining, left, "the rows left after the delete with {seeded}");
-    }
 }

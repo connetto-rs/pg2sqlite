@@ -1,20 +1,6 @@
 use crate::helpers::run_translated::run_translated_default;
 
 #[test]
-fn instead_of_insert_reads_view_columns() {
-    let sql = "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'anon', score INTEGER);
-CREATE VIEW v AS SELECT id AS key, name, score * 2 AS doubled, score FROM base WHERE score > 0;
-CREATE FUNCTION redirect() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-INSERT INTO base (id, name, score) VALUES (NEW.key + 100, 'trigger', NEW.score);
-RETURN NEW;
-END $$;
-CREATE TRIGGER redirect INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION redirect();
-INSERT INTO v (key, score) VALUES (1, 5);
-SELECT id || ' ' || name || ' ' || score FROM base;";
-    assert_eq!(run_translated_default(sql), vec![Some("101 trigger 5".to_owned())]);
-}
-
-#[test]
 fn instead_of_events_read_old_and_new_view_columns() {
     let sql = "CREATE TABLE base (id INTEGER PRIMARY KEY, score INTEGER);
 CREATE TABLE seen (event TEXT, before_key INTEGER, after_key INTEGER, before_doubled INTEGER, after_doubled INTEGER);

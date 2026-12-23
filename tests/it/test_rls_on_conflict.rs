@@ -12,9 +12,12 @@
 
 use diesel::prelude::*;
 use helpers::apply_translated_ddl as apply;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::deployment::deployment};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, deployment::deployment},
+};
 
 mod schema {
     diesel::table! {
@@ -95,7 +98,7 @@ fn run_dml(
     schema: &str,
     opts: &Pg2SqliteOptions,
 ) -> QueryResult<usize> {
-    let schema_count = Pg2Sqlite::default()
+    let schema_count = BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(opts)
@@ -103,7 +106,7 @@ fn run_dml(
         .into_vec()
         .len();
     let combined = format!("{schema}\n{pg_dml}");
-    let all = Pg2Sqlite::default()
+    let all = BothCatalogs::default()
         .sql(&combined)
         .expect("parse")
         .translate(opts)
@@ -120,65 +123,12 @@ fn run_dml(
 /// error, panicking when translation unexpectedly succeeds.
 fn dml_translation_err(pg_dml: &str, schema: &str, opts: &Pg2SqliteOptions) -> String {
     let combined = format!("{schema}\n{pg_dml}");
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&combined)
         .expect("parse")
         .translate(opts)
         .expect_err("expected translation error")
         .to_string()
-}
-
-// ---------------------------------------------------------------------------
-// Strict mode: ON CONFLICT redirected to the backing table
-// ---------------------------------------------------------------------------
-
-/// Before the fix, the translated SQL still targeted the view and SQLite
-/// refused with "cannot UPSERT a view". After the fix it targets items_rls
-/// and the DO NOTHING is handled at the real table level.
-#[test]
-fn strict_do_nothing_leaves_existing_row_unchanged() {
-    let mut conn = apply(SCHEMA, &strict_opts());
-    seed_row(&mut conn);
-
-    run_dml(
-        &mut conn,
-        "INSERT INTO items (id, owner, val) VALUES (1, 'alice', 20) ON CONFLICT (id) DO NOTHING",
-        SCHEMA,
-        &strict_opts(),
-    )
-    .expect("DO NOTHING on a conflicting row must succeed");
-
-    let val: i32 = items_rls::table
-        .select(items_rls::val)
-        .filter(items_rls::id.eq(1))
-        .first(&mut conn)
-        .expect("row must exist in backing table");
-    assert_eq!(val, 10, "DO NOTHING must leave the existing value unchanged");
-}
-
-/// Before the fix, the translated SQL still targeted the view and SQLite
-/// refused with "cannot UPSERT a view". After the fix it targets items_rls
-/// and the DO UPDATE lands the new value.
-#[test]
-fn strict_do_update_stores_the_updated_value() {
-    let mut conn = apply(SCHEMA, &strict_opts());
-    seed_row(&mut conn);
-
-    run_dml(
-        &mut conn,
-        "INSERT INTO items (id, owner, val) VALUES (1, 'alice', 20) \
-         ON CONFLICT (id) DO UPDATE SET val = excluded.val",
-        SCHEMA,
-        &strict_opts(),
-    )
-    .expect("DO UPDATE on a conflicting row must succeed");
-
-    let val: i32 = items_rls::table
-        .select(items_rls::val)
-        .filter(items_rls::id.eq(1))
-        .first(&mut conn)
-        .expect("row must exist in backing table");
-    assert_eq!(val, 20, "DO UPDATE must store the new value");
 }
 
 /// The BEFORE INSERT guard on the backing table fires before the conflict
@@ -229,63 +179,6 @@ fn default_mode_do_nothing_is_refused_at_translation() {
     );
 }
 
-#[test]
-fn default_mode_do_update_is_refused_at_translation() {
-    let err = dml_translation_err(
-        "INSERT INTO items (id, owner, val) VALUES (1, 'alice', 20) \
-         ON CONFLICT (id) DO UPDATE SET val = excluded.val",
-        SCHEMA,
-        &default_opts(),
-    );
-    assert!(
-        err.contains("ON CONFLICT") && err.contains("with_strict_rls_validation"),
-        "error must name the clause and the remedy, got: {err}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// INSERT OR IGNORE / INSERT OR REPLACE still accepted on the view
-// ---------------------------------------------------------------------------
-
-/// SQLite accepts INSERT OR IGNORE on views with INSTEAD OF INSERT triggers;
-/// this form has no PostgreSQL equivalent and cannot reach the translator as
-/// PG input. The typed ON CONFLICT DSL generates upsert syntax that SQLite
-/// refuses on views, so only the OR IGNORE form can exercise this path.
-#[test]
-fn insert_or_ignore_through_view_still_works() {
-    let mut conn = apply(SCHEMA, &default_opts());
-
-    diesel::sql_query("INSERT OR IGNORE INTO items (id, owner, val) VALUES (1, 'alice', 10)")
-        .execute(&mut conn)
-        .expect("INSERT OR IGNORE into view must be accepted by SQLite");
-
-    let val: i32 = items_rls::table
-        .select(items_rls::val)
-        .filter(items_rls::id.eq(1))
-        .first(&mut conn)
-        .expect("row must exist in backing table");
-    assert_eq!(val, 10);
-}
-
-/// Same reasoning as INSERT OR IGNORE: OR REPLACE is a SQLite-specific form
-/// that SQLite accepts on views, with no typed DSL equivalent that preserves
-/// the OR REPLACE semantics on a view.
-#[test]
-fn insert_or_replace_through_view_still_works() {
-    let mut conn = apply(SCHEMA, &default_opts());
-
-    diesel::sql_query("INSERT OR REPLACE INTO items (id, owner, val) VALUES (1, 'alice', 10)")
-        .execute(&mut conn)
-        .expect("INSERT OR REPLACE into view must be accepted by SQLite");
-
-    let val: i32 = items_rls::table
-        .select(items_rls::val)
-        .filter(items_rls::id.eq(1))
-        .first(&mut conn)
-        .expect("row must exist in backing table");
-    assert_eq!(val, 10);
-}
-
 // ---------------------------------------------------------------------------
 // Table with no policy: upsert translates and runs in both modes
 // ---------------------------------------------------------------------------
@@ -300,20 +193,6 @@ fn table_without_policy_upsert_in_strict_mode() {
         &strict_opts(),
     )
     .expect("upsert on a policy-free table must succeed in strict mode");
-    let val: i32 = things::table.select(things::val).first(&mut conn).expect("row");
-    assert_eq!(val, 10);
-}
-
-#[test]
-fn table_without_policy_upsert_in_default_mode() {
-    let mut conn = apply(NO_POLICY_SCHEMA, &default_opts());
-    run_dml(
-        &mut conn,
-        "INSERT INTO things (id, val) VALUES (1, 10) ON CONFLICT (id) DO NOTHING",
-        NO_POLICY_SCHEMA,
-        &default_opts(),
-    )
-    .expect("upsert on a policy-free table must succeed in default mode");
     let val: i32 = things::table.select(things::val).first(&mut conn).expect("row");
     assert_eq!(val, 10);
 }

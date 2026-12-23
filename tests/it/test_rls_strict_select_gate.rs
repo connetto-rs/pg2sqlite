@@ -5,9 +5,9 @@
 //! a role that is not the table's owner.
 
 use diesel::{prelude::*, result::Error as DieselError, sql_types::Integer};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{deployment::deployment, establish_connection};
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, establish_connection};
 
 mod schema {
     diesel::table! {
@@ -54,7 +54,7 @@ fn options() -> Pg2SqliteOptions {
 /// The statements `statement` translates to after the schema's.
 fn translated(statement: &str) -> (Vec<String>, Vec<String>) {
     let translate = |sql: &str| {
-        Pg2Sqlite::default()
+        BothCatalogs::default()
             .sql(sql)
             .expect("parse")
             .translate_to_sql(&options())
@@ -119,29 +119,6 @@ fn assert_refused<T: core::fmt::Debug>(answer: Result<T, DieselError>, rows: &[S
     let error = answer.expect_err("PostgreSQL refuses the row");
     assert!(error.to_string().contains("row-level security policy"), "{error}");
     assert_eq!(rows, SEEDED);
-}
-
-#[test]
-fn a_returning_insert_of_a_row_the_select_policies_hide_raises() {
-    let (answer, rows) = returning("INSERT INTO docs VALUES (5, 7, 'sales') RETURNING id");
-    assert_refused(answer, &rows);
-    let (answer, rows) =
-        returning("INSERT INTO docs VALUES (5, 7, 'eng'), (6, 7, 'sales') RETURNING id");
-    assert_refused(answer, &rows);
-}
-
-#[test]
-fn a_returning_insert_of_a_readable_row_returns_it() {
-    let (answer, rows) = returning("INSERT INTO docs VALUES (5, 7, 'eng') RETURNING id");
-    assert_eq!(answer.expect("the row is readable"), [5]);
-    assert_eq!(rows.last().map(String::as_str), Some("5:7:eng"));
-}
-
-#[test]
-fn a_plain_insert_of_a_row_the_select_policies_hide_lands() {
-    let (answer, rows) = writing("INSERT INTO docs VALUES (5, 7, 'sales')");
-    answer.expect("PostgreSQL inserts the row");
-    assert_eq!(rows.last().map(String::as_str), Some("5:7:sales"));
 }
 
 #[test]

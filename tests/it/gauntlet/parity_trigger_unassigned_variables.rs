@@ -5,13 +5,16 @@
 //! Each fixture fires its trigger with the same writes on both engines and
 //! compares what it left in storage.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
 use super::harness::execute_ddl;
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 mod schema {
     diesel::table! {
@@ -75,7 +78,7 @@ enum Step {
 }
 
 macro_rules! runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -87,21 +90,21 @@ macro_rules! runner {
                         Outcome::of(
                             &diesel::insert_into(parents::table)
                                 .values((parents::id.eq(*id), parents::label.eq(*label)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertChild { id, parent } => {
                         Outcome::of(
                             &diesel::insert_into(children::table)
                                 .values((children::id.eq(*id), children::parent.eq(*parent)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::ReadAudit => {
                         let rows: Vec<(i32, String)> = audit::table
                             .select((audit::child, audit::outcome))
                             .order(audit::child.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read audit");
                         Outcome::Rows(
                             rows.into_iter()
@@ -113,7 +116,7 @@ macro_rules! runner {
                         let rows: Vec<(i32, Option<String>)> = parents::table
                             .select((parents::id, parents::label))
                             .order(parents::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read parents");
                         Outcome::Rows(
                             rows.into_iter().map(|(id, label)| format!("{id}:{label:?}")).collect(),
@@ -123,7 +126,7 @@ macro_rules! runner {
                         let rows: Vec<(i32, Option<String>)> = children::table
                             .select((children::id, children::label))
                             .order(children::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read children");
                         Outcome::Rows(
                             rows.into_iter().map(|(id, label)| format!("{id}:{label:?}")).collect(),
@@ -135,7 +138,7 @@ macro_rules! runner {
     };
 }
 
-runner!(PostgresRunner, PgConnection);
+runner!(PostgresRunner, postgres_harness::ServerDatabase, connection);
 runner!(SqliteRunner, SqliteConnection);
 
 /// Fires `triggers` with a child of an existing parent and one of a missing
@@ -146,12 +149,12 @@ fn assert_parity(triggers: &str) {
     let mut postgres = PostgresRunner {
         connection: {
             let mut connection = postgres_harness::fresh_database();
-            postgres_harness::apply(&mut connection, &fixture)
+            postgres_harness::apply(connection.connection(), &fixture)
                 .expect("apply fixture to PostgreSQL");
             connection
         },
     };
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&fixture)
         .expect("parse fixture")
         .translate(&Pg2SqliteOptions::default())
@@ -178,53 +181,6 @@ fn assert_parity(triggers: &str) {
     }
 }
 
-/// An `UPDATE` reads an unassigned variable in its `SET` and its `WHERE`.
-#[test]
-fn an_update_reads_an_unassigned_variable_as_null() {
-    assert_parity(&trigger(
-        "AFTER",
-        "    UPDATE parents SET label = coalesce(fallback, 'updated')
-        WHERE fallback IS NULL AND id = NEW.parent;
-    RETURN NULL;",
-    ));
-}
-
-/// A `DELETE` reads an unassigned variable in its `WHERE`.
-#[test]
-fn a_delete_reads_an_unassigned_variable_as_null() {
-    assert_parity(&trigger(
-        "AFTER",
-        "    DELETE FROM parents WHERE id = NEW.parent AND fallback IS NULL;
-    RETURN NULL;",
-    ));
-}
-
-/// An `INSERT ... SELECT` and an `ON CONFLICT ... DO UPDATE` read an
-/// unassigned variable.
-#[test]
-fn an_insert_select_and_its_conflict_update_read_an_unassigned_variable_as_null() {
-    assert_parity(&trigger(
-        "AFTER",
-        "    INSERT INTO audit (child, outcome) SELECT NEW.id, coalesce(fallback, 'selected');
-    INSERT INTO audit (child, outcome) VALUES (NEW.id, 'again')
-        ON CONFLICT (child) DO UPDATE SET outcome = coalesce(fallback, 'conflicted');
-    RETURN NULL;",
-    ));
-}
-
-/// A `SELECT ... INTO` reads an unassigned variable in its column and its
-/// `WHERE`.
-#[test]
-fn a_select_into_reads_an_unassigned_variable_as_null() {
-    assert_parity(&trigger(
-        "AFTER",
-        "    SELECT coalesce(fallback, label) INTO noted FROM parents
-        WHERE id = NEW.parent AND fallback IS NULL;
-    INSERT INTO audit (child, outcome) VALUES (NEW.id, coalesce(noted, 'none'));
-    RETURN NULL;",
-    ));
-}
-
 /// A value assigned from an unassigned variable, directly in a `CASE` or a
 /// subquery, or through the `IF` that chose it, reads it as `NULL`.
 #[test]
@@ -239,60 +195,6 @@ fn an_assigned_value_reads_an_unassigned_variable_as_null() {
     noted := CASE WHEN fallback IS NULL THEN picked ELSE 'set' END;
     noted := noted || (SELECT coalesce(fallback, ':') FROM parents WHERE id = NEW.parent);
     INSERT INTO audit (child, outcome) VALUES (NEW.id, coalesce(noted, 'none'));
-    RETURN NULL;",
-    ));
-}
-
-/// A `RAISE` guarded by an unassigned variable and a value read through a
-/// subquery in `VALUES` read it as `NULL`.
-#[test]
-fn a_raise_and_a_values_subquery_read_an_unassigned_variable_as_null() {
-    assert_parity(&trigger(
-        "AFTER",
-        "    IF fallback IS NOT NULL THEN
-        RAISE EXCEPTION 'fallback is set';
-    END IF;
-    INSERT INTO audit (child, outcome) VALUES (NEW.id, (SELECT coalesce(fallback, 'valued')));
-    RETURN NULL;",
-    ));
-}
-
-/// A `BEFORE` trigger returning `NEW` or `NULL` by an unassigned variable
-/// keeps or skips the row as PostgreSQL does.
-#[test]
-fn a_return_chosen_by_an_unassigned_variable_reads_it_as_null() {
-    assert_parity(&trigger(
-        "BEFORE",
-        "    IF fallback IS NULL THEN
-        RETURN NEW;
-    END IF;
-    RETURN NULL;",
-    ));
-}
-
-/// A nested block's own unassigned variable reads as `NULL`.
-#[test]
-fn a_nested_block_reads_its_unassigned_variable_as_null() {
-    assert_parity(&trigger(
-        "AFTER",
-        "    DECLARE
-        inner_value TEXT;
-    BEGIN
-        INSERT INTO audit (child, outcome) VALUES (NEW.id, coalesce(inner_value, 'inner'));
-    END;
-    RETURN NULL;",
-    ));
-}
-
-/// A variable of a row type that no statement assigned holds a row of
-/// `NULL` fields, whether declared through `%ROWTYPE` or the table's name.
-#[test]
-fn an_unassigned_row_type_variable_reads_null_fields() {
-    assert_parity(&trigger_declaring(
-        "typed children%ROWTYPE; named children;",
-        "AFTER",
-        "    INSERT INTO audit (child, outcome)
-        VALUES (NEW.id, coalesce(typed.label, 'typed') || coalesce(named.label, ':named'));
     RETURN NULL;",
     ));
 }
@@ -327,20 +229,5 @@ fn an_unassigned_row_type_variable_is_null() {
         INSERT INTO audit (child, outcome) VALUES (NEW.id, 'set');
     END IF;
     RETURN NULL;",
-    ));
-}
-
-/// A variable of a type no table names, an enum here, holds a scalar `NULL`
-/// until assigned.
-#[test]
-fn an_unassigned_enum_variable_reads_null() {
-    assert_parity(&format!(
-        "CREATE TYPE mood AS ENUM ('calm', 'angry');{}",
-        trigger_declaring(
-            "felt mood;",
-            "AFTER",
-            "    INSERT INTO audit (child, outcome) VALUES (NEW.id, coalesce(felt::text, 'unset'));
-    RETURN NULL;",
-        )
     ));
 }

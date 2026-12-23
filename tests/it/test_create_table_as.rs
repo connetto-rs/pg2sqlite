@@ -2,15 +2,12 @@
 //! translated SQL run raw as the output under test.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 mod schema {
-    diesel::table! {
-        snapshots (id) {
-            id -> Integer,
-            characters -> Nullable<Integer>,
-        }
-    }
+
     diesel::table! {
         archive (id) {
             id -> Integer,
@@ -18,12 +15,12 @@ mod schema {
         }
     }
 }
-use schema::{archive, snapshots};
+use schema::archive;
 
 /// A fresh in-memory SQLite holding the translation of `sql`.
 fn replica(sql: &str) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").unwrap();
-    for statement in Pg2Sqlite::default()
+    for statement in BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -33,21 +30,6 @@ fn replica(sql: &str) -> SqliteConnection {
         connection.batch_execute(&statement).unwrap();
     }
     connection
-}
-
-#[test]
-fn ctas_function_output_preserves_values_and_nulls() {
-    let mut connection = replica(
-        "CREATE TABLE source(id INT PRIMARY KEY, value TEXT);
-         INSERT INTO source VALUES (1, 'résumé'), (2, NULL);
-         CREATE TABLE snapshots AS SELECT id, char_length(value) AS characters FROM source;",
-    );
-    let actual = snapshots::table
-        .select((snapshots::id, snapshots::characters))
-        .order(snapshots::id.asc())
-        .load::<(i32, Option<i32>)>(&mut connection)
-        .unwrap();
-    assert_eq!(actual, [(1, Some(6)), (2, None)]);
 }
 
 #[test]

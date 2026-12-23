@@ -1,7 +1,9 @@
 //! Test for DELETE ... USING translation inside triggers.
 
 use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 // Schema definitions for test tables
 diesel::table! {
@@ -82,7 +84,7 @@ FOR EACH ROW EXECUTE FUNCTION propagate_delete();
 ";
 
     // 2. Translate to SQLite
-    let translator = Pg2Sqlite::default().sql(sql)?;
+    let translator = BothCatalogs::default().sql(sql)?;
     let translated = translator.translate(&Pg2SqliteOptions::default())?.into_vec();
 
     // 3. Verify Translation (Insta Snapshot)
@@ -213,7 +215,7 @@ fn test_delete_using_with_rls_table() -> Result<(), Box<dyn std::error::Error>> 
         DELETE FROM posts USING users WHERE posts.author_id = users.id AND users.active = false;
     ";
 
-    let translator = Pg2Sqlite::default().sql(sql)?;
+    let translator = BothCatalogs::default().sql(sql)?;
     let translated = translator.translate(&options)?.into_vec();
 
     // Find the DELETE statement in the translated output

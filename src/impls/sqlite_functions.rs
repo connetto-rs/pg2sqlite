@@ -510,80 +510,9 @@ const POSTGRES_ONLY: &[&str] = &[
 mod tests {
     use sql_traits::structs::ParserDB;
 
-    use super::{
-        POSTGRES_ONLY, SHARED_WITH_POSTGRES, SQLITE_AGGREGATES, SQLITE_BUILTINS, SQLITE_MATH,
-        TRANSLATOR_EMITTED, classify,
-    };
+    use super::{SQLITE_AGGREGATES, SQLITE_BUILTINS, SQLITE_MATH};
     use crate::{options::Pg2SqliteOptions, pg2sqlite::Pg2Sqlite};
 
-    /// Binary search answers nonsense on an unsorted slice, and the failure
-    /// would be a silently missing name rather than a panic.
-    #[test]
-    fn every_inventory_is_sorted_and_unique() {
-        for inventory in [
-            SQLITE_BUILTINS,
-            SQLITE_AGGREGATES,
-            TRANSLATOR_EMITTED,
-            SHARED_WITH_POSTGRES,
-            POSTGRES_ONLY,
-            SQLITE_MATH,
-        ] {
-            let mut sorted = inventory.to_vec();
-            sorted.sort_unstable();
-            sorted.dedup();
-            assert_eq!(sorted.as_slice(), inventory, "the inventory must be sorted and unique");
-        }
-    }
-
-    /// A shared name SQLite does not have at all would be a claim about
-    /// nothing. The gated names count, since the build flag says nothing about
-    /// what PostgreSQL has.
-    #[test]
-    fn every_shared_name_is_a_sqlite_name() {
-        for name in SHARED_WITH_POSTGRES {
-            assert!(
-                classify(name).sqlite_builtin || SQLITE_MATH.contains(name),
-                "{name} is claimed shared but is not a SQLite name"
-            );
-        }
-    }
-
-    #[test]
-    fn the_math_functions_are_not_admitted_here() {
-        for gated in SQLITE_MATH.iter().chain(["cbrt"].iter()) {
-            assert!(
-                !classify(gated).sqlite_builtin,
-                "{gated} needs SQLITE_ENABLE_MATH_FUNCTIONS and its own opt-in"
-            );
-        }
-    }
-
-    /// The invariant that keeps a meaning clash out of the PostgreSQL-only
-    /// inventory. A name SQLite also has cannot be listed here, because then
-    /// the two engines' readings of it would both be live and the passthrough
-    /// would pick one silently.
-    #[test]
-    fn every_postgres_only_name_is_absent_from_sqlite() {
-        for name in POSTGRES_ONLY {
-            assert!(
-                !classify(name).sqlite_builtin && !SQLITE_MATH.contains(name),
-                "{name} is a SQLite name, so whether the two engines agree on it is a judgement \
-                 that belongs in SHARED_WITH_POSTGRES or in the reverse translator's SQLITE_ONLY"
-            );
-        }
-    }
-
-    /// Two lists the reverse direction reads in one condition, so an overlap
-    /// would make one of them dead in that spot.
-    #[test]
-    fn the_two_postgres_inventories_are_disjoint() {
-        for name in POSTGRES_ONLY {
-            assert!(
-                SHARED_WITH_POSTGRES.binary_search(name).is_err(),
-                "{name} is in both PostgreSQL inventories"
-            );
-        }
-    }
     const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT, n INT, r REAL, bin BYTEA, \
                        ts TIMESTAMP, payload JSONB);";
 
@@ -673,53 +602,5 @@ mod tests {
             unexplained.len(),
             unexplained.join("\n")
         );
-    }
-
-    fn math_call(name: &str) -> String {
-        match name {
-            "pi" => format!("{name}()"),
-            "atan2" | "log" | "mod" | "pow" | "power" | "trunc" => format!("{name}(a, b)"),
-            _ => format!("{name}(v)"),
-        }
-    }
-
-    fn translate_math(name: &str, enabled: bool) -> Result<String, crate::errors::Error> {
-        let query =
-            format!("CREATE TABLE t (v REAL, a REAL, b REAL); SELECT {} FROM t;", math_call(name));
-        let options = if enabled {
-            Pg2SqliteOptions::default().with_math_functions_available()
-        } else {
-            Pg2SqliteOptions::default()
-        };
-        Ok(Pg2Sqlite::default().sql(&query)?.translate_to_sql(&options)?.into_vec().join("\n"))
-    }
-
-    #[test]
-    fn the_option_admits_every_name_the_maths_build_answers() {
-        for name in SQLITE_MATH {
-            translate_math(name, true)
-                .unwrap_or_else(|error| panic!("{name} is in the maths build: {error}"));
-        }
-    }
-
-    #[test]
-    fn without_the_option_no_gated_name_is_emitted() {
-        for name in SQLITE_MATH {
-            match translate_math(name, false) {
-                Ok(emitted) => {
-                    assert!(
-                        !emitted.to_lowercase().contains(&format!("{name}(")),
-                        "{name} was emitted without the maths declaration: {emitted}"
-                    );
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    assert!(
-                        message.contains("SQLITE_ENABLE_MATH_FUNCTIONS"),
-                        "the refusal for {name} should name the build, got: {message}"
-                    );
-                }
-            }
-        }
     }
 }

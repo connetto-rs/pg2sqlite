@@ -16,7 +16,7 @@ use sql_traits::{
     traits::{FunctionLike, RoleLike},
 };
 use sqlparser::{
-    ast::{ArgMode, Statement},
+    ast::{ArgMode, ObjectName, Statement},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -27,7 +27,7 @@ use crate::{
     errors::{Error, SqlParseError},
     impls::{
         column_access,
-        object_name::{target_object_name, written_ident},
+        object_name::{diagnostic_function_name, written_ident},
         session_variable,
     },
     options::{Declaration, TranslationContext},
@@ -65,13 +65,16 @@ pub(crate) fn client_functions<DB: sql_traits::traits::DatabaseLike>(
         if context.declares_user_defined_function(function.target_name().name()) {
             continue;
         }
-        registered.push(client_function(function, schema, context, emit).map_err(|source| {
-            Error::ClientFunctionUntranslatable {
-                role: role.to_owned(),
-                function: signature(function, schema),
-                source: Box::new(source),
-            }
-        })?);
+        let called = diagnostic_function_name(schema, function)?;
+        registered.push(client_function(function, &called, schema, context, emit).map_err(
+            |source| {
+                Error::ClientFunctionUntranslatable {
+                    role: role.to_owned(),
+                    function: signature(function, &called, schema),
+                    source: Box::new(source),
+                }
+            },
+        )?);
     }
     Ok(registered)
 }
@@ -81,6 +84,7 @@ pub(crate) fn client_functions<DB: sql_traits::traits::DatabaseLike>(
 /// its position, `pg2sqlite_argument_1` for the first.
 fn client_function<DB: sql_traits::traits::DatabaseLike>(
     function: &DB::Function,
+    called: &ObjectName,
     schema: &DB,
     context: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
@@ -99,7 +103,6 @@ fn client_function<DB: sql_traits::traits::DatabaseLike>(
             )
         })
         .collect();
-    let called = target_object_name(&target);
     let arguments: Vec<String> =
         (1..=parameters.len()).map(|position| format!("${position}")).collect();
     let arguments = arguments.join(", ");
@@ -148,12 +151,16 @@ fn stored(target: &TargetName<'_>) -> String {
 }
 
 /// `function` as PostgreSQL names it in a message, `api.search(text)`.
-fn signature<DB: sql_traits::traits::DatabaseLike>(function: &DB::Function, schema: &DB) -> String {
+fn signature<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    called: &ObjectName,
+    schema: &DB,
+) -> String {
     let types: Vec<_> = function
         .argument_type_names(schema)
         .zip(function.argument_modes())
         .filter(|(_, mode)| *mode != ArgMode::Out)
         .map(|(data_type, _)| data_type.to_ascii_lowercase())
         .collect();
-    format!("{}({})", target_object_name(&function.target_name()), types.join(", "))
+    format!("{called}({})", types.join(", "))
 }

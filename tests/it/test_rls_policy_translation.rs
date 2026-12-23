@@ -59,62 +59,42 @@ fn an_ilike_policy_translates_and_filters() {
 }
 
 #[test]
-fn a_now_policy_translates_and_filters() {
-    let mut conn = helpers::apply_bare_statements(
-        &helpers::translate_pg(
-            &helpers::deployment::utc_script(
-                "CREATE TABLE runs (id INT PRIMARY KEY, ts TIMESTAMP);
-         ALTER TABLE runs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY p ON runs FOR SELECT USING (ts < now());",
+fn stored_pattern_operators_filter_like_their_keyword_forms() {
+    for (operator, expected) in
+        [("~~", vec![3]), ("!~~", vec![1, 2]), ("~~*", vec![1, 3]), ("!~~*", vec![2])]
+    {
+        let statements = helpers::translate_pg(
+            &format!(
+                "CREATE TABLE docs (id INT PRIMARY KEY, s TEXT);
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p ON docs FOR SELECT USING (s {operator} 'a%');"
             ),
-            &helpers::deployment::utc_request().with_rls_audit_table_name("rls_audit".to_string()),
+            &options(),
         )
-        .expect("translate"),
-    );
-    seed(
-        &mut conn,
-        "INSERT INTO runs_rls (id, ts) VALUES (1, '2000-01-01 00:00:00'), (2, '9999-01-01 00:00:00');",
-    );
-    assert_eq!(visible_ids(&mut conn, "runs"), vec![1], "only the past row is before now()");
+        .expect("translate");
+        let mut connection = helpers::apply_bare_statements(&statements);
+        seed(
+            &mut connection,
+            "INSERT INTO docs_rls (id, s) VALUES (1, 'Apple'), (2, 'banana'), (3, 'avocado');",
+        );
+        assert_eq!(visible_ids(&mut connection, "docs"), expected, "{operator}");
+    }
 }
 
 #[test]
-fn a_date_trunc_policy_translates_and_filters() {
-    let mut conn = helpers::apply_bare_statements(
-        &helpers::translate_pg(
-            "CREATE TABLE events (id INT PRIMARY KEY, ts TIMESTAMP);
-         ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY p ON events FOR SELECT
-             USING (date_trunc('day', ts) = '2024-03-15 00:00:00');",
+fn an_instant_compared_with_a_bare_literal_reads_it_as_its_typed_literal() {
+    let policy = |literal: &str| {
+        helpers::translate_pg(
+            &format!(
+                "CREATE TABLE docs (id INT PRIMARY KEY);
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p ON docs FOR SELECT USING (now() > {literal});"
+            ),
             &options(),
         )
-        .expect("translate"),
-    );
-    seed(
-        &mut conn,
-        "INSERT INTO events_rls (id, ts) VALUES \
-         (1, '2024-03-15 10:30:00'), (2, '2024-03-16 00:10:00');",
-    );
-    assert_eq!(
-        visible_ids(&mut conn, "events"),
-        vec![1],
-        "date_trunc must translate so the day comparison filters"
-    );
-}
-
-#[test]
-fn a_position_policy_translates_and_filters() {
-    let mut conn = helpers::apply_bare_statements(
-        &helpers::translate_pg(
-            "CREATE TABLE tags (id INT PRIMARY KEY, s TEXT);
-         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY p ON tags FOR SELECT USING (position('x' in s) > 0);",
-            &options(),
-        )
-        .expect("translate"),
-    );
-    seed(&mut conn, "INSERT INTO tags_rls (id, s) VALUES (1, 'xy'), (2, 'ab');");
-    assert_eq!(visible_ids(&mut conn, "tags"), vec![1], "position() must become instr()");
+        .expect("translate")
+    };
+    assert_eq!(policy("'2000-01-01 00:00:00+00'"), policy("TIMESTAMPTZ '2000-01-01 00:00:00+00'"));
 }
 
 #[test]

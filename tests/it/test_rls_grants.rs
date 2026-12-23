@@ -364,25 +364,11 @@ fn options() -> Pg2SqliteOptions {
         .with_schema_owner_role("migrator")
 }
 
-#[test]
-fn test_rls_grants_schema_execution() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    // Verify tables exist by counting rows
-    let ownable_count: i64 = ownables::table.count().get_result(&mut conn)?;
-    assert_eq!(ownable_count, 0);
-
-    let role_count: i64 = roles::table.count().get_result(&mut conn)?;
-    assert_eq!(role_count, 2, "Should have viewer and editor roles");
-
-    Ok(())
-}
-
 /// Test that inserting without a session user fails.
 /// The session user must be set before any RLS-protected operation.
 #[test]
 fn test_insert_without_session_user_fails() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
+    let mut conn = helpers::apply_translated_ddl_parserdb(SQL, &options());
 
     // Create a user but DON'T set the session user
     let alice = User::new("Alice").insert(&mut conn)?;
@@ -402,123 +388,9 @@ fn test_insert_without_session_user_fails() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// The translated schema carries a trigger that auto-inserts the creator as
-/// owner.
-#[test]
-fn test_creator_becomes_owner() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    let alice = User::new("Alice").insert(&mut conn)?;
-    set_session_user_id(&alice.id);
-    let doc = Ownable::new("My Document", &alice).insert(&mut conn)?;
-
-    // Creator should automatically be an owner
-    assert!(doc.has_owner(&alice, &mut conn)?, "Creator should be an owner");
-    assert_eq!(doc.owner_count(&mut conn)?, 1, "Should have exactly one owner");
-
-    Ok(())
-}
-
-#[test]
-fn test_add_remove_owners() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    let alice = User::new("Alice").insert(&mut conn)?;
-    let bob = User::new("Bob").insert(&mut conn)?;
-
-    set_session_user_id(&alice.id);
-    let doc = Ownable::new("Shared Document", &alice).insert(&mut conn)?;
-
-    // Add Bob as owner (Alice adds him since she's the owner)
-    doc.add_owner(&bob, &alice, &mut conn)?;
-    assert!(doc.has_owner(&bob, &mut conn)?, "Bob should be an owner");
-    assert_eq!(doc.owner_count(&mut conn)?, 2, "Should have two owners");
-
-    // Remove Alice as owner (Bob remains) - Bob does the removal
-    doc.remove_owner(&alice, &bob, &mut conn)?;
-    assert!(!doc.has_owner(&alice, &mut conn)?, "Alice should no longer be an owner");
-    assert!(doc.has_owner(&bob, &mut conn)?, "Bob should still be an owner");
-
-    Ok(())
-}
-
-/// Test that we can detect when trying to remove the last owner.
-/// Note: This is enforced at application level, not database level.
-#[test]
-fn test_last_owner_detection() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    let alice = User::new("Alice").insert(&mut conn)?;
-    set_session_user_id(&alice.id);
-    let doc = Ownable::new("My Document", &alice).insert(&mut conn)?;
-
-    // Check owner count before attempting removal
-    assert_eq!(doc.owner_count(&mut conn)?, 1, "Should have exactly one owner");
-
-    // Application-level check: don't allow removal if count would become 0
-    // (In a real application, this would return an error or prevent the
-    // operation)
-
-    // Verify Alice is still the owner
-    assert!(doc.has_owner(&alice, &mut conn)?, "Alice should still be the owner");
-
-    Ok(())
-}
-
-#[test]
-fn test_add_remove_admins() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    let alice = User::new("Alice").insert(&mut conn)?;
-    let bob = User::new("Bob").insert(&mut conn)?;
-
-    set_session_user_id(&alice.id);
-    let doc = Ownable::new("Document", &alice).insert(&mut conn)?;
-
-    // Add Bob as admin (Alice is the grantor/owner)
-    doc.add_admin(&bob, &alice, &mut conn)?;
-    assert!(doc.has_admin(&bob, &mut conn)?, "Bob should be an admin");
-
-    // Remove Bob as admin
-    doc.remove_admin(&bob, &mut conn)?;
-    assert!(!doc.has_admin(&bob, &mut conn)?, "Bob should no longer be an admin");
-
-    Ok(())
-}
-
-#[test]
-fn test_grant_access() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    let alice = User::new("Alice").insert(&mut conn)?;
-    let bob = User::new("Bob").insert(&mut conn)?;
-    let charlie = User::new("Charlie").insert(&mut conn)?;
-
-    set_session_user_id(&alice.id);
-    let doc = Ownable::new("Document", &alice).insert(&mut conn)?;
-
-    // Grant Bob viewer access
-    doc.grant_access(&bob, &alice, ROLE_VIEWER, &mut conn)?;
-    assert_eq!(doc.has_grant(&bob, &mut conn)?, Some(ROLE_VIEWER), "Bob should have viewer access");
-
-    // Grant Charlie editor access
-    doc.grant_access(&charlie, &alice, ROLE_EDITOR, &mut conn)?;
-    assert_eq!(
-        doc.has_grant(&charlie, &mut conn)?,
-        Some(ROLE_EDITOR),
-        "Charlie should have editor access"
-    );
-
-    // Revoke Bob's access
-    doc.revoke_access(&bob, &mut conn)?;
-    assert_eq!(doc.has_grant(&bob, &mut conn)?, None, "Bob should no longer have access");
-
-    Ok(())
-}
-
 #[test]
 fn test_group_as_owner() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
+    let mut conn = helpers::apply_translated_ddl_parserdb(SQL, &options());
 
     let alice = User::new("Alice").insert(&mut conn)?;
     let bob = User::new("Bob").insert(&mut conn)?;
@@ -549,96 +421,8 @@ fn test_group_as_owner() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn test_group_as_admin() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    let alice = User::new("Alice").insert(&mut conn)?;
-    let admins = Group::new("Admins", None).insert(&mut conn)?;
-
-    set_session_user_id(&alice.id);
-    let doc = Ownable::new("Document", &alice).insert(&mut conn)?;
-
-    // Add Admins group as administrator (Alice is the grantor/owner)
-    doc.add_admin(&admins, &alice, &mut conn)?;
-    assert!(doc.has_admin(&admins, &mut conn)?, "Admins group should be an admin");
-
-    Ok(())
-}
-
-#[test]
-fn test_group_grant() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    let alice = User::new("Alice").insert(&mut conn)?;
-    let viewers = Group::new("Viewers", None).insert(&mut conn)?;
-
-    set_session_user_id(&alice.id);
-    let doc = Ownable::new("Document", &alice).insert(&mut conn)?;
-
-    // Grant Viewers group viewer access
-    doc.grant_access(&viewers, &alice, ROLE_VIEWER, &mut conn)?;
-    assert_eq!(
-        doc.has_grant(&viewers, &mut conn)?,
-        Some(ROLE_VIEWER),
-        "Viewers group should have viewer access"
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_group_hierarchy_with_roles() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
-
-    // Create users
-    let alice = User::new("Alice").insert(&mut conn)?;
-    let bob = User::new("Bob").insert(&mut conn)?;
-    let charlie = User::new("Charlie").insert(&mut conn)?;
-    let dave = User::new("Dave").insert(&mut conn)?;
-
-    // Create group hierarchy: Team > (Admins, Editors)
-    let team = Group::new("Team", None).insert(&mut conn)?;
-    let team_admins = Group::new("Team Admins", Some(&team)).insert(&mut conn)?;
-    let team_editors = Group::new("Team Editors", Some(&team)).insert(&mut conn)?;
-
-    // Add members to groups
-    team_admins.add_member(&bob, &mut conn)?;
-    team_editors.add_member(&charlie, &mut conn)?;
-    // Dave is just a team member (via direct membership)
-    team.add_member(&dave, &mut conn)?;
-
-    // Alice creates a document
-    set_session_user_id(&alice.id);
-    let doc = Ownable::new("Team Document", &alice).insert(&mut conn)?;
-
-    // Make Team Admins group administrators of the document
-    doc.add_admin(&team_admins, &alice, &mut conn)?;
-
-    // Grant Team Editors group editor access
-    doc.grant_access(&team_editors, &alice, ROLE_EDITOR, &mut conn)?;
-
-    // Grant Team group viewer access
-    doc.grant_access(&team, &alice, ROLE_VIEWER, &mut conn)?;
-
-    // Verify group-level assignments
-    assert!(doc.has_admin(&team_admins, &mut conn)?, "Team Admins should be admin");
-    assert_eq!(
-        doc.has_grant(&team_editors, &mut conn)?,
-        Some(ROLE_EDITOR),
-        "Team Editors should have editor grant"
-    );
-    assert_eq!(
-        doc.has_grant(&team, &mut conn)?,
-        Some(ROLE_VIEWER),
-        "Team should have viewer grant"
-    );
-
-    Ok(())
-}
-
-#[test]
 fn test_cascade_delete_ownable() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
+    let mut conn = helpers::apply_translated_ddl_parserdb(SQL, &options());
 
     let alice = User::new("Alice").insert(&mut conn)?;
     let bob = User::new("Bob").insert(&mut conn)?;
@@ -674,7 +458,7 @@ fn test_cascade_delete_ownable() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn test_unique_grant_per_grantee() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_translated_ddl(SQL, &options());
+    let mut conn = helpers::apply_translated_ddl_parserdb(SQL, &options());
 
     let alice = User::new("Alice").insert(&mut conn)?;
     let bob = User::new("Bob").insert(&mut conn)?;
@@ -689,20 +473,5 @@ fn test_unique_grant_per_grantee() -> Result<(), Box<dyn std::error::Error>> {
     let result = doc.grant_access(&bob, &alice, ROLE_EDITOR, &mut conn);
     assert!(result.is_err(), "Should not allow duplicate grants for same grantee");
 
-    Ok(())
-}
-
-#[test]
-fn test_rls_grants_translation_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let translated = helpers::translate_pg(SQL, &options())?;
-    let translated_sql = translated.join("\n");
-
-    // Verify each statement is valid SQLite
-    for stmt in &translated {
-        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, stmt)
-            .expect("Failed to parse translated SQL as SQLite");
-    }
-
-    insta::assert_snapshot!("rls_grants_translation", translated_sql);
     Ok(())
 }

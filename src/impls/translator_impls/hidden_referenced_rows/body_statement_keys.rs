@@ -99,7 +99,7 @@ fn observed<DB: sql_traits::traits::DatabaseLike>(
     };
     for trigger in options.live_table_triggers() {
         if let Some(function) = &trigger.function {
-            include(function, crate::traits::schema::trigger_function(schema, function)?);
+            include(function, crate::impls::trigger_function::trigger_function(schema, function)?);
         }
     }
     let mut acting = None;

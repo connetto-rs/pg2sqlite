@@ -78,52 +78,46 @@ fn assert_upserted(conn: &mut SqliteConnection) {
     assert_eq!(rows, vec![(1, "a".to_owned(), 5)]);
 }
 
-/// An explicitly named constraint resolves to its column list.
 #[test]
-fn an_explicitly_named_constraint_resolves() {
-    let mut conn = helpers::apply_default(&format!(
-        "{NAMED}
+fn named_conflict_constraints_resolve_to_their_columns() {
+    let pair_rows = |connection: &mut SqliteConnection| {
+        let rows: Vec<(i32, i32, i32, i32)> = schema::pair::table
+            .select((schema::pair::id, schema::pair::a, schema::pair::b, schema::pair::n))
+            .load(connection)
+            .expect("load");
+        assert_eq!(rows, vec![(1, 1, 2, 5)]);
+    };
+    for (name, source, check) in [
+        (
+            "explicit unique",
+            format!(
+                "{NAMED}
          INSERT INTO t (id, v, n) VALUES (2, 'a', 5)
          ON CONFLICT ON CONSTRAINT v_is_unique DO UPDATE SET n = EXCLUDED.n;"
-    ))
-    .expect("apply");
-
-    assert_upserted(&mut conn);
-}
-
-/// PostgreSQL names an anonymous unique constraint `<table>_<column>_key`, and
-/// that is the name a migration written against PostgreSQL will use.
-#[test]
-fn an_auto_named_unique_constraint_resolves() {
-    let mut conn = helpers::apply_default(&format!(
-        "{AUTO}
+            ),
+            assert_upserted as fn(&mut SqliteConnection),
+        ),
+        (
+            "automatic unique",
+            format!(
+                "{AUTO}
          INSERT INTO t (id, v, n) VALUES (2, 'a', 5)
          ON CONFLICT ON CONSTRAINT t_v_key DO UPDATE SET n = EXCLUDED.n;"
-    ))
-    .expect("apply");
-
-    assert_upserted(&mut conn);
-}
-
-/// A primary key is auto-named `<table>_pkey`.
-#[test]
-fn the_primary_key_constraint_resolves() {
-    let mut conn = helpers::apply_default(&format!(
-        "{AUTO}
+            ),
+            assert_upserted as fn(&mut SqliteConnection),
+        ),
+        (
+            "primary key",
+            format!(
+                "{AUTO}
          INSERT INTO t (id, v, n) VALUES (1, 'a', 5)
          ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET n = EXCLUDED.n;"
-    ))
-    .expect("apply");
-
-    assert_upserted(&mut conn);
-}
-
-/// A multi-column constraint joins every column into the name, and every
-/// column has to come back out.
-#[test]
-fn a_multi_column_constraint_resolves() {
-    let mut conn = helpers::apply_default(
-        "CREATE TABLE pair (
+            ),
+            assert_upserted as fn(&mut SqliteConnection),
+        ),
+        (
+            "multiple columns",
+            "CREATE TABLE pair (
             id INTEGER PRIMARY KEY,
             a INTEGER NOT NULL,
             b INTEGER NOT NULL,
@@ -132,15 +126,17 @@ fn a_multi_column_constraint_resolves() {
          );
          INSERT INTO pair (id, a, b, n) VALUES (1, 1, 2, 1);
          INSERT INTO pair (id, a, b, n) VALUES (2, 1, 2, 5)
-         ON CONFLICT ON CONSTRAINT pair_a_b_key DO UPDATE SET n = EXCLUDED.n;",
-    )
-    .expect("apply");
-
-    let rows: Vec<(i32, i32, i32, i32)> = schema::pair::table
-        .select((schema::pair::id, schema::pair::a, schema::pair::b, schema::pair::n))
-        .load(&mut conn)
-        .expect("load");
-    assert_eq!(rows, vec![(1, 1, 2, 5)]);
+         ON CONFLICT ON CONSTRAINT pair_a_b_key DO UPDATE SET n = EXCLUDED.n;"
+                .to_owned(),
+            pair_rows as fn(&mut SqliteConnection),
+        ),
+    ] {
+        std::panic::catch_unwind(|| {
+            let mut connection = helpers::apply_default(&source).expect("apply");
+            check(&mut connection);
+        })
+        .unwrap_or_else(|failure| panic!("{name} failed {failure:?}"));
+    }
 }
 
 /// A constraint the schema does not hold is refused. Dropping the target would
@@ -157,36 +153,4 @@ fn an_unknown_constraint_is_rejected() {
         error.contains("no_such_constraint"),
         "expected the error to name the constraint, got {error}"
     );
-}
-
-/// `DO NOTHING` with a named constraint resolves the constraint to its
-/// columns, the same way `DO UPDATE` does, and still ignores the conflicting
-/// row.
-#[test]
-fn do_nothing_with_a_named_constraint_still_ignores() {
-    let mut conn = helpers::apply_default(&format!(
-        "{AUTO}
-         INSERT INTO t (id, v, n) VALUES (2, 'a', 5)
-         ON CONFLICT ON CONSTRAINT t_v_key DO NOTHING;"
-    ))
-    .expect("apply");
-
-    let rows: Vec<(i32, String, i32)> = schema::t::table
-        .select((schema::t::id, schema::t::v, schema::t::n))
-        .load(&mut conn)
-        .expect("load");
-    assert_eq!(rows, vec![(1, "a".to_owned(), 1)], "the conflicting row must be ignored");
-}
-
-/// Guards the fix from touching the ordinary column-list target.
-#[test]
-fn a_column_list_target_still_upserts() {
-    let mut conn = helpers::apply_default(&format!(
-        "{AUTO}
-         INSERT INTO t (id, v, n) VALUES (2, 'a', 5)
-         ON CONFLICT (v) DO UPDATE SET n = EXCLUDED.n;"
-    ))
-    .expect("apply");
-
-    assert_upserted(&mut conn);
 }

@@ -4,11 +4,12 @@
 
 use std::cell::RefCell;
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
+use diesel::{prelude::*, sqlite::SqliteConnection};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
     postgres as postgres_harness,
 };
@@ -110,15 +111,15 @@ where
     orders::table.select(orders::id).order(orders::id.asc()).load(connection).expect("read orders")
 }
 
-fn postgres(policy: &str) -> PgConnection {
+fn postgres(policy: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, &format!("{SCHEMA}{policy}"))
+    postgres_harness::apply(connection.connection(), &format!("{SCHEMA}{policy}"))
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
-    postgres_harness::apply(&mut connection, "GRANT SELECT ON projects, orders TO app;")
+    postgres_harness::apply(connection.connection(), "GRANT SELECT ON projects, orders TO app;")
         .expect("grant reads to app");
-    seed!(&mut connection, orders);
+    seed!(connection.connection(), orders);
     // Role and session settings have no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
@@ -127,7 +128,7 @@ fn sqlite(policy: &str) -> SqliteConnection {
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment([], [caller("app.owner", "text")]))
         .with_session_variable(SessionVariableMapping::new("app.owner", "app_owner"));
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{SCHEMA}{policy}"))
         .expect("parse")
         .translate(&options)
@@ -150,11 +151,11 @@ fn assert_parity(predicate: &str, expected: [&[&str]; CALLERS.len()]) {
     for (caller, expected) in CALLERS.into_iter().zip(expected) {
         if let Some(owner) = caller {
             diesel::sql_query(format!("SET app.owner = '{owner}'"))
-                .execute(&mut source)
+                .execute(source.connection())
                 .expect("set app.owner");
         }
         OWNER.with(|current| *current.borrow_mut() = caller.map(str::to_owned));
-        let source_rows = visible_orders(&mut source);
+        let source_rows = visible_orders(source.connection());
         assert_eq!(source_rows, expected, "PostgreSQL, {caller:?} reading under {predicate}");
         assert_eq!(
             visible_orders(&mut replica),
@@ -165,41 +166,29 @@ fn assert_parity(predicate: &str, expected: [&[&str]; CALLERS.len()]) {
 }
 
 #[test]
-fn any_over_an_array_subquery_shows_the_same_rows() {
-    assert_parity(
-        &format!("project_id = ANY (ARRAY({OWNED_IDS}))"),
-        [&[], &["o1", "o2"], &["o3"], &["o4"], &[]],
-    );
-}
-
-#[test]
-fn all_over_an_array_subquery_shows_the_same_rows() {
-    assert_parity(
-        &format!("project_id <> ALL (ARRAY({OWNED_IDS}))"),
-        [
-            &["o1", "o2", "o3", "o4"],
-            &["o3", "o4"],
-            &["o1", "o2", "o4"],
-            &["o1", "o2", "o3"],
-            &["o1", "o2", "o3", "o4"],
-        ],
-    );
-}
-
-/// A `NULL` row leaves `= ANY` undecided unless another row matches.
-#[test]
-fn any_over_an_array_subquery_with_a_null_row_shows_the_same_rows() {
-    assert_parity(
-        &format!("project_id = ANY (ARRAY({OWNED_LINKS}))"),
-        [&[], &["o3"], &[], &["o4"], &[]],
-    );
-}
-
-/// A `NULL` row leaves `<> ALL` undecided for every order, so nothing shows.
-#[test]
-fn all_over_an_array_subquery_with_a_null_row_shows_the_same_rows() {
-    assert_parity(
-        &format!("project_id <> ALL (ARRAY({OWNED_LINKS}))"),
-        [&["o1", "o2", "o3", "o4"], &[], &[], &["o1", "o2", "o3"], &["o1", "o2", "o3", "o4"]],
-    );
+fn quantified_array_subqueries_preserve_membership_and_null_truth_rules() {
+    let cases: &[(String, [&[&str]; CALLERS.len()])] = &[
+        (
+            format!("project_id = ANY (ARRAY({OWNED_IDS}))"),
+            [&[], &["o1", "o2"], &["o3"], &["o4"], &[]],
+        ),
+        (
+            format!("project_id <> ALL (ARRAY({OWNED_IDS}))"),
+            [
+                &["o1", "o2", "o3", "o4"],
+                &["o3", "o4"],
+                &["o1", "o2", "o4"],
+                &["o1", "o2", "o3"],
+                &["o1", "o2", "o3", "o4"],
+            ],
+        ),
+        (format!("project_id = ANY (ARRAY({OWNED_LINKS}))"), [&[], &["o3"], &[], &["o4"], &[]]),
+        (
+            format!("project_id <> ALL (ARRAY({OWNED_LINKS}))"),
+            [&["o1", "o2", "o3", "o4"], &[], &[], &["o1", "o2", "o3"], &["o1", "o2", "o3", "o4"]],
+        ),
+    ];
+    for (predicate, expected) in cases {
+        assert_parity(predicate, *expected);
+    }
 }

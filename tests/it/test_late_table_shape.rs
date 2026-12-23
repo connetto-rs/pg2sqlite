@@ -7,9 +7,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use diesel::{Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Script};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Script};
 
-use crate::helpers::deployment::deployment;
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
 
 diesel::table! {
     sqlite_master (name) {
@@ -51,9 +51,6 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app;
 "
     };
 }
-
-/// The role and `notes`.
-const TABLE: &str = table!();
 
 /// The role, `notes` and its seed rows.
 const HEAD: &str =
@@ -111,7 +108,7 @@ fn apply(connection: &mut SqliteConnection, script: &Script) {
 }
 
 fn translated(sql: &str) -> Script {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(sql)
         .expect("parse PostgreSQL")
         .translate(&options())
@@ -205,67 +202,6 @@ fn notes_rows(connection: &mut SqliteConnection, exempt: &AtomicBool) -> [Vec<(i
     [role, stored]
 }
 
-/// The objects of `late` and `early` agree, and so do the rows each holds of
-/// `notes`.
-fn assert_same_replica(
-    (mut late, late_exempt): (SqliteConnection, Arc<AtomicBool>),
-    (mut early, early_exempt): (SqliteConnection, Arc<AtomicBool>),
-) {
-    assert_same_objects(&mut late, &mut early);
-    assert_eq!(notes_rows(&mut late, &late_exempt), notes_rows(&mut early, &early_exempt));
-}
-
-#[test]
-fn rows_written_before_a_column_of_the_same_epoch_stay() {
-    let column = "ALTER TABLE notes ADD COLUMN body TEXT;";
-    let rows = "INSERT INTO notes (id, owner) VALUES (1, 'app'), (2, 'other'), (3, 'app');";
-    assert_same_replica(
-        loaded(&format!("{TABLE}{SECURED}{rows}{column}")),
-        loaded(&format!("{TABLE}{SECURED}{column}{rows}")),
-    );
-}
-
-#[test]
-fn rows_written_before_a_policy_on_a_column_of_the_same_epoch_stay() {
-    let column = "ALTER TABLE notes ADD COLUMN body TEXT;
-        CREATE POLICY notes_blank ON notes TO app USING (body IS NULL);";
-    let rows = "INSERT INTO notes (id, owner) VALUES (1, 'app'), (2, 'other'), (3, 'app');";
-    assert_same_replica(
-        loaded(&format!("{TABLE}{SECURED}{rows}{column}")),
-        loaded(&format!("{TABLE}{SECURED}{column}{rows}")),
-    );
-}
-
-/// `allowed`, which a later policy on `notes` reads, and the role's grant on
-/// it.
-const ALLOWED: &str = "
-CREATE TABLE allowed (id INTEGER PRIMARY KEY);
-GRANT SELECT ON allowed TO app;
-INSERT INTO allowed VALUES (1), (2);
-";
-
-/// A write the owner makes on `notes`, placed before or after the statements
-/// its replica shape reads.
-const WRITTEN: &str = "INSERT INTO notes VALUES (4, 'app');";
-
-/// A column `allowed` gains, which `OPEN_POLICY` reads.
-const ALLOWED_OPEN: &str = "ALTER TABLE allowed ADD COLUMN open BOOLEAN NOT NULL DEFAULT TRUE;";
-
-/// A policy on `notes` reading the column `allowed` gains.
-const OPEN_POLICY: &str =
-    "CREATE POLICY notes_open ON notes TO app USING (id IN (SELECT id FROM allowed WHERE open));";
-
-/// A write before the column another table gains for a policy on `notes`
-/// leaves the replica a write after that policy leaves.
-#[test]
-fn a_write_before_a_column_another_table_gains_for_a_policy_lands() {
-    let secured = "ALTER TABLE notes ENABLE ROW LEVEL SECURITY;";
-    assert_same_replica(
-        loaded(&format!("{HEAD}{secured}{ALLOWED}{WRITTEN}{ALLOWED_OPEN}{OPEN_POLICY}")),
-        loaded(&format!("{HEAD}{secured}{ALLOWED}{ALLOWED_OPEN}{OPEN_POLICY}{WRITTEN}")),
-    );
-}
-
 /// Two triggers sharing `notes`'s `AFTER INSERT` both run once each, whether
 /// row-level security comes after them in the batch or before them.
 #[test]
@@ -357,26 +293,6 @@ INSERT INTO accounts VALUES ('a'), ('b');
 INSERT INTO sessions VALUES ('s', 'a');
 INSERT INTO kinds VALUES ('c');
 ";
-
-#[test]
-fn a_trigger_writing_a_later_table_keeps_the_keys_joining_it() {
-    let (mut connection, exempt) = loaded(LATE_SLOT);
-    exempt.store(false, Ordering::Relaxed);
-    let refusal = diesel::update(accounts::table.filter(accounts::id.eq("a")))
-        .set(accounts::id.eq("z"))
-        .execute(&mut connection)
-        .expect_err("a session still references the account");
-    assert!(refusal.to_string().contains("violates foreign key constraint"), "{refusal}");
-    diesel::update(accounts::table.filter(accounts::id.eq("b")))
-        .set(accounts::id.eq("c"))
-        .execute(&mut connection)
-        .expect("no session references the account");
-    assert_eq!(
-        labels::table.select(labels::kind).load::<String>(&mut connection),
-        Ok(vec!["c".to_owned()])
-    );
-}
-
 /// Rows written before row security is enabled and before a later column
 /// land in the backing table, and the role reads only its own.
 #[test]

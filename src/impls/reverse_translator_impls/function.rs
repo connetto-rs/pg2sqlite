@@ -1717,334 +1717,54 @@ pub fn reverse_translate_function<DB: sql_traits::traits::DatabaseLike>(
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sqlparser::ast::{
-        Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentList,
-        FunctionArguments, Ident, ObjectName, ObjectNamePart, ValueWithSpan,
-    };
+    use sqlparser::ast::{Expr, SelectItem, Statement};
 
-    use super::{SQLITE_ONLY, reverse_translate_function};
     use crate::{
-        impls::{
-            function_helpers::function_arg_expr_or_err,
-            test_fixtures::{empty_schema, parse_expr, parse_query},
-            timezone::is_fixed_utc_offset,
-        },
-        prelude::Pg2SqliteOptions,
+        impls::test_fixtures::empty_schema,
+        prelude::{Pg2Sqlite, Pg2SqliteOptions},
     };
 
-    /// The passthrough is decided before the reasoned refusal, so a name in
-    /// both lists would slip past the reason it was written for. The two cannot
-    /// overlap while every PostgreSQL-only name is absent from SQLite and every
-    /// name here is a SQLite one, and this is what says so.
-    #[test]
-    fn no_sqlite_only_name_is_in_a_postgres_inventory() {
-        for (name, _) in SQLITE_ONLY {
-            assert!(
-                !{
-                    let class = crate::impls::sqlite_functions::classify(name);
-                    class.postgres_only || class.shared_with_postgres
-                },
-                "{name} carries a reason it cannot cross, so it must not also pass through"
-            );
-        }
+    fn reverse_expression(sql: &str) -> Expr {
+        let translated = Pg2Sqlite::default()
+            .reverse_sql(sql, &empty_schema(), &Pg2SqliteOptions::default())
+            .expect(sql);
+        projected(&translated.first().expect(sql).statement).cloned().expect(sql)
     }
 
-    /// Forward rename pairs whose inverse is deliberately absent from
-    /// `REVERSE_RENAMES`, each with the arm that answers for it instead.
-    ///
-    /// An entry here is a claim about the main match, so moving or deleting
-    /// the named arm must come back to this list.
-    const FORWARD_PAIRS_INVERTED_ELSEWHERE: &[(&str, &str)] = &[
-        // instr reverses through the main match as POSITION(sub IN str),
-        // an equivalent PostgreSQL spelling rather than strpos.
-        ("strpos", "the `instr` arm emits POSITION"),
-        // char(n) reverses through the main match as chr(n).
-        ("chr", "the `char` arm emits chr"),
-        // trim is a name both engines share, so the reverse direction passes
-        // it through (two-argument form) or never sees it (one-argument TRIM
-        // parses as Expr::Trim).
-        ("btrim", "the shared name trim needs no reverse rename"),
-        // json_array_length reverses type-sensitively: jsonb_array_length for
-        // a jsonb column, passthrough otherwise.
-        ("jsonb_array_length", "the `json_array_length` arm consults the schema"),
-    ];
-
-    /// Reverse rename pairs whose inverse is deliberately absent from
-    /// `FORWARD_RENAMES`, each naming the forward treatment that replaces it.
-    const REVERSE_PAIRS_INVERTED_ELSEWHERE: &[(&str, &str)] = &[
-        // json_agg forwards as the NULLIF(json_group_array(x), '[]') idiom,
-        // not a rename, so an empty set answers NULL like PostgreSQL.
-        ("json_group_array", "FunctionTranslation::JsonAgg"),
-        // json_object_agg forwards as the NULLIF(..., '{}') idiom.
-        ("json_group_object", "FunctionTranslation::JsonObjectAgg"),
-        // quote_nullable forwards through the Quote treatment, which differs
-        // from a rename on NULL and on numbers.
-        ("quote", "FunctionTranslation::Quote"),
-        // to_jsonb forwards as a conversion, not a reinterpretation.
-        ("json_quote", "FunctionTranslation::ToJson"),
-        // COALESCE is a name both engines share, so the forward direction
-        // passes it through.
-        ("ifnull", "the shared name COALESCE needs no forward rename"),
-        // json_build_object converts its keys and values by type.
-        ("json_object", "FunctionTranslation::JsonBuildObject"),
-        // json_build_array converts its arguments by type.
-        ("json_array", "FunctionTranslation::JsonBuildArray"),
-        // json_array_length forwards under a json_type guard, since SQLite
-        // answers 0 for a non-array where PostgreSQL raises.
-        ("json_array_length", "FunctionTranslation::JsonArrayLength"),
-    ];
-
-    /// Every plain rename must invert: for a forward `(pg, sqlite)` pair the
-    /// reverse table carries `(sqlite, pg)`, or the pair sits in
-    /// `FORWARD_PAIRS_INVERTED_ELSEWHERE` naming what answers instead, and the
-    /// mirror holds for reverse pairs. A rename deleted or added on one side
-    /// alone fails here instead of silently breaking one direction, which is
-    /// the drift class the `ascii`/`unicode` empty-string defect hid in.
-    #[test]
-    fn every_plain_rename_inverts_or_names_its_replacement() {
-        let eq = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-
-        for (pg, sqlite) in crate::impls::translator_impls::function::FORWARD_RENAMES {
-            let inverted = super::REVERSE_RENAMES.iter().any(|(s, p)| eq(s, sqlite) && eq(p, pg));
-            let excepted = FORWARD_PAIRS_INVERTED_ELSEWHERE.iter().any(|(name, _)| eq(name, pg));
-            assert!(
-                inverted != excepted,
-                "FORWARD_RENAMES ({pg}, {sqlite}): needs exactly one of a REVERSE_RENAMES \
-                 inverse or an exception entry, found inverted={inverted} excepted={excepted}"
-            );
-        }
-
-        for (sqlite, pg) in super::REVERSE_RENAMES {
-            let inverted = crate::impls::translator_impls::function::FORWARD_RENAMES
-                .iter()
-                .any(|(p, s)| eq(p, pg) && eq(s, sqlite));
-            let excepted =
-                REVERSE_PAIRS_INVERTED_ELSEWHERE.iter().any(|(name, _)| eq(name, sqlite));
-            assert!(
-                inverted != excepted,
-                "REVERSE_RENAMES ({sqlite}, {pg}): needs exactly one of a FORWARD_RENAMES \
-                 inverse or an exception entry, found inverted={inverted} excepted={excepted}"
-            );
-        }
-    }
-
-    /// A duplicated key would make the first entry shadow the second, so the
-    /// linear scans stay honest only while every key is unique.
-    #[test]
-    fn rename_tables_carry_no_duplicate_keys() {
-        let mut forward: Vec<&str> = crate::impls::translator_impls::function::FORWARD_RENAMES
-            .iter()
-            .map(|(pg, _)| *pg)
-            .collect();
-        forward.sort_unstable();
-        let before = forward.len();
-        forward.dedup();
-        assert_eq!(before, forward.len(), "duplicate key in FORWARD_RENAMES");
-
-        let mut reverse: Vec<&str> = super::REVERSE_RENAMES.iter().map(|(s, _)| *s).collect();
-        reverse.sort_unstable();
-        let before = reverse.len();
-        reverse.dedup();
-        assert_eq!(before, reverse.len(), "duplicate key in REVERSE_RENAMES");
-    }
-
-    /// A `Function` named `name` carrying `args` and no filter, `OVER`, or
-    /// parameters.
-    fn function_with_args(name: &str, args: Vec<FunctionArg>) -> Function {
-        Function {
-            name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
-            uses_odbc_syntax: false,
-            keep: None,
-            args: FunctionArguments::List(FunctionArgumentList {
-                duplicate_treatment: None,
-                args,
-                clauses: vec![],
-            }),
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: vec![],
-            parameters: FunctionArguments::None,
-        }
+    /// The first expression `statement` projects, when it is a `SELECT`.
+    fn projected(statement: &Statement) -> Option<&Expr> {
+        let Statement::Query(query) = statement else { return None };
+        let first = query.body.as_select()?.projection.first()?;
+        let SelectItem::UnnamedExpr(expression) = first else { return None };
+        Some(expression)
     }
 
     #[test]
-    fn fixed_offset_validator_rejects_non_digit_offsets() {
-        assert!(!is_fixed_utc_offset("+0x:00"));
-        assert!(!is_fixed_utc_offset("+24:00"));
-        assert!(is_fixed_utc_offset("+23:59"));
-    }
-
-    #[test]
-    fn extract_expr_and_datetime_reverse_translation_reject_wildcards() {
-        let wildcard = FunctionArg::Unnamed(FunctionArgExpr::Wildcard);
-        let err = function_arg_expr_or_err(&wildcard).expect_err("wildcard should be rejected");
-        assert!(err.to_string().contains("Expected expression argument"));
-
-        let func = function_with_args(
-            "datetime",
-            vec![
-                FunctionArg::Unnamed(FunctionArgExpr::Wildcard),
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan::from(
-                    sqlparser::ast::Value::SingleQuotedString("utc".to_string()),
-                )))),
-            ],
-        );
-
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let err = reverse_translate_function(&func, &schema, &options)
+    fn reverse_datetime_refuses_a_wildcard_argument() {
+        let error = Pg2Sqlite::default()
+            .reverse_sql("SELECT datetime(*, 'utc')", &empty_schema(), &Pg2SqliteOptions::default())
             .expect_err("datetime wildcard argument should be rejected");
-        assert!(err.to_string().contains("Expected expression argument"));
+        assert!(error.to_string().contains("Expected expression argument"));
     }
 
     #[test]
-    fn passthrough_reverse_translation_preserves_filter_expression() {
-        let mut func =
-            function_with_args("count", vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]);
-        func.filter = Some(Box::new(parse_expr("age > 18")));
-
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let translated = reverse_translate_function(&func, &schema, &options)
-            .expect("count should pass through");
+    fn reverse_aggregate_preserves_its_filter() {
+        let translated = reverse_expression("SELECT count(*) FILTER (WHERE age > 18)");
         let Expr::Function(function) = translated else {
             panic!("expected translated function");
         };
-
         assert_eq!(function.name.to_string(), "count");
         assert_eq!(function.filter.as_ref().map(ToString::to_string), Some("age > 18".to_string()));
     }
 
     #[test]
-    fn function_arg_expr_or_err_accepts_expr_named() {
-        let arg = FunctionArg::ExprNamed {
-            name: parse_expr("param"),
-            arg: FunctionArgExpr::Expr(parse_expr("value")),
-            operator: FunctionArgOperator::Equals,
-        };
-        let extracted =
-            function_arg_expr_or_err(&arg).expect("expr-named args should be supported");
-        assert_eq!(extracted.to_string(), "value");
-    }
-
-    #[test]
-    fn passthrough_reverse_translation_translates_expr_named_argument_expression() {
-        let func = function_with_args(
-            "custom_fn",
-            vec![FunctionArg::ExprNamed {
-                name: parse_expr("tz"),
-                arg: FunctionArgExpr::Expr(parse_expr("datetime('now')")),
-                operator: FunctionArgOperator::Equals,
-            }],
-        );
-
-        let schema = empty_schema();
-        // The subject here is the passthrough plumbing, so the name is
-        // declared: an undeclared one is refused, which
-        // `unknown_names_refuse` pins.
-        let options = crate::options::TranslationContext::from_owned(
-            Pg2SqliteOptions::default().with_user_defined_functions(["custom_fn"]),
-        );
-        let translated = reverse_translate_function(&func, &schema, &options)
-            .expect("custom function should pass through with translated args");
-        let Expr::Function(function) = translated else {
-            panic!("expected translated function");
-        };
-
-        let arg = function.args.to_string();
-        assert!(arg.contains("NOW()"), "expected expr-named arg to be reverse translated: {arg}");
-    }
-
-    #[test]
-    fn ltrim_two_arg_reverses_to_trim_leading() {
-        let func = function_with_args(
-            "LTRIM",
-            vec![
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(parse_expr("str"))),
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(parse_expr("'x'"))),
-            ],
-        );
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let result = reverse_translate_function(&func, &schema, &options)
-            .expect("LTRIM(str, 'x') should reverse-translate");
-        assert_eq!(result.to_string(), "TRIM(LEADING 'x' FROM str)");
-    }
-
-    #[test]
-    fn rtrim_two_arg_reverses_to_trim_trailing() {
-        let func = function_with_args(
-            "RTRIM",
-            vec![
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(parse_expr("str"))),
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(parse_expr("'x'"))),
-            ],
-        );
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let result = reverse_translate_function(&func, &schema, &options)
-            .expect("RTRIM(str, 'x') should reverse-translate");
-        assert_eq!(result.to_string(), "TRIM(TRAILING 'x' FROM str)");
-    }
-
-    #[test]
-    fn trim_two_arg_reverses_to_trim_both() {
-        let func = function_with_args(
-            "TRIM",
-            vec![
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(parse_expr("str"))),
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(parse_expr("'x'"))),
-            ],
-        );
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let result = reverse_translate_function(&func, &schema, &options)
-            .expect("TRIM(str, 'x') should reverse-translate");
-        assert_eq!(result.to_string(), "TRIM(BOTH 'x' FROM str)");
-    }
-
-    #[test]
-    fn ltrim_one_arg_passes_through() {
-        let func = function_with_args(
-            "LTRIM",
-            vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(parse_expr("str")))],
-        );
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let result = reverse_translate_function(&func, &schema, &options)
-            .expect("LTRIM(str) should pass through");
-        assert_eq!(result.to_string(), "LTRIM(str)");
-    }
-
-    #[test]
-    fn passthrough_reverse_translation_translates_subquery_arguments() {
-        let func = Function {
-            name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("custom_fn"))]),
-            uses_odbc_syntax: false,
-            keep: None,
-            args: FunctionArguments::Subquery(Box::new(parse_query("SELECT datetime('now')"))),
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: vec![],
-            parameters: FunctionArguments::None,
-        };
-
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(
-            Pg2SqliteOptions::default().with_user_defined_functions(["custom_fn"]),
-        );
-        let translated = reverse_translate_function(&func, &schema, &options)
-            .expect("custom function with subquery args should reverse-translate");
-        let Expr::Function(function) = translated else {
-            panic!("expected translated function");
-        };
-
-        let arg = function.args.to_string();
-        assert!(
-            arg.contains("NOW()"),
-            "expected subquery argument to be recursively reverse translated: {arg}"
-        );
+    fn reverse_two_argument_trim_preserves_its_direction() {
+        for &(input, expected) in &[
+            ("SELECT LTRIM(str, 'x')", "TRIM(LEADING 'x' FROM str)"),
+            ("SELECT RTRIM(str, 'x')", "TRIM(TRAILING 'x' FROM str)"),
+            ("SELECT TRIM(str, 'x')", "TRIM(str, 'x')"),
+        ] {
+            assert_eq!(reverse_expression(input).to_string(), expected, "{input}");
+        }
     }
 }

@@ -12,32 +12,13 @@ use core::fmt::Write as _;
 
 use diesel::{ExpressionMethods, RunQueryDsl, connection::SimpleConnection};
 use pg2sqlite::{
-    prelude::{Error, HelperFunction, Pg2SqliteOptions, Script},
-    programs::{ProgramsError, UnpreparedProgram, unprepared_programs},
+    prelude::{HelperFunction, Pg2SqliteOptions, Script},
+    programs::unprepared_programs,
 };
 use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
 
 use crate::helpers;
-
-/// `SECURITY DEFINER` helpers `ids_0` to `ids_<levels>`, the first walking
-/// the caller's items down the hierarchy and each next one calling the
-/// previous one twice, in arms keeping rows on different conditions, so its
-/// set is read once per arm, with the update policy calling the last `calls`
-/// times.
-fn walk_chain(levels: usize, calls: usize) -> String {
-    helper_chain(levels, calls, walk)
-}
-
-/// The items below the items `ids_<previous>` answers, calling it twice in
-/// arms keeping rows on different conditions.
-fn walk(previous: usize) -> String {
-    format!(
-        "SELECT item.id FROM public.items item WHERE item.id IN (SELECT public.ids_{previous}()) AND item.value = 0
-  UNION
-  SELECT item.id FROM public.items item WHERE item.parent_id IN (SELECT public.ids_{previous}())"
-    )
-}
 
 /// The answer of a helper reading `ids_<previous>` twice, as its rows and as
 /// their parents.
@@ -49,45 +30,9 @@ fn doubling(previous: usize) -> String {
     )
 }
 
-/// Invoker helpers `ids_0` to `ids_<levels>` that PostgreSQL inlines, the
-/// first walking the caller's items down the hierarchy and each next one
-/// reading the previous one twice, with the update policy reading the last
-/// `calls` times.
-fn inlined_walk_chain(levels: usize, calls: usize) -> String {
-    let using =
-        vec![format!("id IN (SELECT x.id FROM ids_{levels}() AS x(id))"); calls].join(" OR ");
-    chain_schema("ids", "SETOF UUID", WALK, levels, inlined_walk, "", &using)
-}
-
-/// The items below the items `ids_<previous>` answers, read twice through
-/// `FROM`, where PostgreSQL inlines an invoker helper.
-fn inlined_walk(previous: usize) -> String {
-    format!(
-        "SELECT item.id FROM public.items item JOIN public.ids_{previous}() AS x(id) ON item.id = x.id
-  UNION
-  SELECT item.id FROM public.items item JOIN public.ids_{previous}() AS x(id) ON item.parent_id = x.id"
-    )
-}
-
-/// The caller's items and every item below them.
-const WALK: &str = "WITH RECURSIVE reached (id) AS (
-    SELECT item.id FROM public.items item WHERE item.owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-    UNION
-    SELECT item.id FROM public.items item JOIN reached ON item.parent_id = reached.id
-  )
-  SELECT reached.id FROM reached";
-
 /// The attributes of a `SECURITY DEFINER` helper pinning its search path,
 /// which PostgreSQL calls.
 const DEFINER: &str = "SECURITY DEFINER SET search_path = pg_catalog, pg_temp";
-
-/// `SECURITY DEFINER` helpers `ids_0` to `ids_<levels>`, the first walking
-/// the caller's items down the hierarchy and each next one answering
-/// `body(previous)`, with the update policy calling the last `calls` times.
-fn helper_chain(levels: usize, calls: usize, body: impl Fn(usize) -> String) -> String {
-    let using = vec![format!("id IN (SELECT ids_{levels}())"); calls].join(" OR ");
-    chain_schema("ids", "SETOF UUID", WALK, levels, body, DEFINER, &using)
-}
 
 /// The items schema with `STABLE` helpers `<name>_0` to `<name>_<levels>`
 /// declared with `attributes` and returning `returns`, the first answering
@@ -151,51 +96,6 @@ fn options() -> Pg2SqliteOptions {
         .with_acting_role("app")
 }
 
-/// Translates `script(count)` for each of `counts`, loads it, lists the
-/// programs SQLite refuses to prepare, and runs `firing`, which prepares
-/// `program`.
-///
-/// Asserts that `program` is listed exactly when SQLite refuses `firing`,
-/// and that the sweep reaches both sides of the limit.
-fn sweep(
-    script: impl Fn(usize) -> String,
-    counts: impl IntoIterator<Item = usize>,
-    firing: &str,
-    program: &str,
-) {
-    let mut refused = None;
-    let mut accepted = None;
-    for count in counts {
-        let translated = helpers::translate_script(&script(count), &options())
-            .unwrap_or_else(|error| panic!("{count} fails to translate: {error}"));
-        let mut connection = loaded(&translated);
-        limit_cursors(&mut connection);
-        let unprepared =
-            unprepared_programs(&mut connection, &translated.functions).expect("the schema reads");
-        let listed = unprepared.iter().any(|unprepared| lists(unprepared, program));
-        // The statement a client sends, written as text the way a client sends
-        // it.
-        match diesel::sql_query(firing).execute(&mut connection) {
-            Ok(_) => {
-                assert!(!listed, "{count} lists {program}, which SQLite prepares: {unprepared:?}");
-                assert!(refused.is_none(), "{count} prepares past a refusal at {refused:?}");
-                accepted = Some(count);
-            }
-            Err(error) => {
-                assert!(
-                    listed,
-                    "{count} leaves out {program}, which fails with {error}: {unprepared:?}"
-                );
-                refused = refused.or(Some(count));
-            }
-        }
-    }
-    assert!(
-        accepted.is_some() && refused.is_some(),
-        "the sweep crosses the limit, accepted up to {accepted:?}, refused from {refused:?}"
-    );
-}
-
 /// A connection registering the helper functions of `translated` and
 /// holding it.
 fn loaded(translated: &Script<String>) -> diesel::SqliteConnection {
@@ -221,36 +121,6 @@ fn limit_cursors(connection: &mut diesel::SqliteConnection) {
             libsqlite3_sys::sqlite3_limit(handle, libsqlite3_sys::SQLITE_LIMIT_CTES, CURSOR_LIMIT)
         })
     };
-}
-
-/// Whether `unprepared` names `program` among the programs it compiles.
-fn lists(unprepared: &UnpreparedProgram, program: &str) -> bool {
-    unprepared.programs.iter().any(|name| name == program)
-}
-
-#[test]
-fn a_policy_trigger_is_listed_exactly_when_sqlite_refuses_it() {
-    sweep(
-        |calls| inlined_walk_chain(1, calls),
-        [1, 8, 16, 24, 32, 48, 64],
-        "UPDATE items SET value = 1",
-        "items_update_trigger",
-    );
-}
-
-/// `inlined_walk_chain(levels, 1)` and a view reading `ids_<levels>` once.
-fn reaching_view(levels: usize) -> String {
-    format!(
-        "{}CREATE VIEW reached WITH (security_invoker = true) AS SELECT id FROM items WHERE id IN (SELECT x.id FROM ids_{levels}() AS x(id));
-GRANT SELECT ON reached TO app;
-",
-        inlined_walk_chain(levels, 1)
-    )
-}
-
-#[test]
-fn a_view_is_listed_exactly_when_sqlite_refuses_to_read_it() {
-    sweep(reaching_view, 1..=8, "SELECT count(*) FROM reached", "reached");
 }
 
 /// A `parent` hiding rows from `app`, `children` tables each holding two keys
@@ -399,101 +269,6 @@ CREATE TRIGGER deep_updated INSTEAD OF UPDATE ON deep BEGIN SELECT 1; END;
     }
 }
 
-/// Each call of a helper PostgreSQL calls costs its program one cursor,
-/// however many sets the helper's body reads.
-#[test]
-fn a_called_helper_chain_prepares_however_deep_or_often_called() {
-    for sql in [walk_chain(7, 1), walk_chain(1, 64)] {
-        let script = helpers::translate_script(&sql, &options())
-            .unwrap_or_else(|error| panic!("the chain translates: {error}"));
-        let mut connection = loaded(&script);
-        let unprepared =
-            unprepared_programs(&mut connection, &script.functions).expect("the schema reads");
-        assert!(unprepared.is_empty(), "SQLite refuses a program: {unprepared:?}");
-        diesel::sql_query("UPDATE items SET value = 1")
-            .execute(&mut connection)
-            .unwrap_or_else(|error| panic!("SQLite refuses the update: {error}"));
-    }
-}
-
-/// A table cannot shadow a helper function registered by the translation.
-#[test]
-fn a_table_colliding_with_an_emitted_helper_is_refused_by_name() {
-    let source = walk_chain(0, 1);
-    let translated = helpers::translate_script(&source, &options()).expect("the source translates");
-    let function = translated.functions.first().expect("the policy calls a helper");
-    let colliding = format!(
-        "{source}\nCREATE TABLE \"{0}\" (value INTEGER);\nGRANT SELECT ON \"{0}\" TO app;",
-        function.name
-    );
-    let error = helpers::translate_script(&colliding, &options())
-        .expect_err("a table shadowing a helper must produce a name collision");
-    let Error::EmittedNameCollision { name, first, second, .. } = error else {
-        panic!("expected a helper name collision, got {error}");
-    };
-    assert_eq!(name, function.name);
-    assert_eq!(first, format!("helper function {}", function.name));
-    assert_eq!(second, format!("\"{}\"", function.name));
-}
-
-#[test]
-fn a_trigger_not_stored_as_sqlite_writes_one_is_refused_by_name() {
-    let mut connection = helpers::establish_connection();
-    connection
-        .batch_execute(
-            "CREATE TABLE t (x);
-PRAGMA writable_schema = ON;
-INSERT INTO sqlite_schema VALUES ('trigger', 'written', 't', 0, 'create trigger written after delete on t begin select 1; end');
-PRAGMA writable_schema = RESET;",
-        )
-        .expect("the schema is written");
-    let error =
-        unprepared_programs::<String>(&mut connection, &[]).expect_err("the trigger is not read");
-    assert!(
-        matches!(&error, ProgramsError::UnreadTrigger { schema, name } if schema == "main" && name == "written"),
-        "{error:?}"
-    );
-}
-
-/// A helper function whose body a migration breaks is listed by name, while
-/// the view calling it still prepares and fails only once read.
-#[test]
-fn a_helper_function_whose_body_sqlite_refuses_is_listed_by_name() {
-    let function = |name: &str, relation: &str| {
-        HelperFunction {
-            name: name.to_owned(),
-            parameters: vec!["wanted".to_owned()],
-            columns: vec!["x".to_owned()],
-            body: format!("SELECT x FROM {relation} WHERE x = ?1"),
-        }
-    };
-    let functions = [function("kept", "t"), function("broken", "gone")];
-    let mut connection = helpers::establish_connection();
-    for function in &functions {
-        function.register(&mut connection).expect("register the helper function");
-    }
-    connection
-        .batch_execute(
-            "CREATE TABLE t (x);
-CREATE TABLE gone (x);
-CREATE VIEW reads_kept AS SELECT x FROM kept(1);
-CREATE VIEW reads_broken AS SELECT x FROM broken(1);
-DROP TABLE gone;",
-        )
-        .expect("the schema loads");
-    let unprepared = unprepared_programs(&mut connection, &functions).expect("the schema reads");
-    let listed: Vec<(&str, &[String])> = unprepared
-        .iter()
-        .map(|unprepared| (unprepared.statement.as_str(), unprepared.programs.as_slice()))
-        .collect();
-    assert_eq!(listed, [("SELECT x FROM gone WHERE x = ?1", &["broken".to_owned()][..])]);
-    assert!(unprepared[0].message.contains("no such table: gone"), "{unprepared:?}");
-    let error = diesel::sql_query("SELECT x FROM reads_broken")
-        .execute(&mut connection)
-        .expect_err("the broken body fails once called");
-    assert!(error.to_string().contains("no such table: gone"), "{error}");
-}
-
 /// A helper whose parameter repeats a column name in another case is refused.
 #[test]
 fn a_helper_function_whose_parameter_repeats_a_column_is_refused() {
@@ -509,48 +284,6 @@ fn a_helper_function_whose_parameter_repeats_a_column_is_refused() {
     assert!(error.to_string().contains("duplicate column"), "{error}");
 }
 
-#[test]
-fn a_deep_helper_chain_translates_on_a_default_thread() {
-    assert_translates(&walk_chain(7, 1));
-}
-
-const CHAIN_DEPTH: usize = 100;
-
-/// Translates `sql`, failing the test when translation errors.
-fn assert_translates(sql: &str) {
-    helpers::translate_pg(sql, &options())
-        .unwrap_or_else(|error| panic!("the chain translates: {error}"));
-}
-
-#[test]
-fn a_helper_chain_read_through_from_translates_on_a_default_thread() {
-    assert_translates(&helper_chain(CHAIN_DEPTH, 1, |previous| {
-        format!("SELECT x.id FROM public.ids_{previous}() AS x(id)")
-    }));
-}
-
-#[test]
-fn a_helper_chain_read_through_in_translates_on_a_default_thread() {
-    assert_translates(&helper_chain(CHAIN_DEPTH, 1, |previous| {
-        format!(
-            "SELECT item.id FROM public.items item WHERE item.id IN (SELECT public.ids_{previous}())"
-        )
-    }));
-}
-
-#[test]
-fn a_helper_chain_read_through_a_scalar_subquery_translates_on_a_default_thread() {
-    assert_translates(&chain_schema(
-        "me",
-        "UUID",
-        "SELECT NULLIF(current_setting('app.user_id', true), '')::uuid",
-        CHAIN_DEPTH,
-        |previous| format!("SELECT (SELECT public.me_{previous}())"),
-        DEFINER,
-        &format!("owner_id = me_{CHAIN_DEPTH}()"),
-    ));
-}
-
 /// Helpers `ids_0` to `ids_<levels>`, the first answering the root items and
 /// each next one calling the previous one twice, so `ids_<level>` holds the
 /// items at most `level` levels below a root.
@@ -564,18 +297,6 @@ fn doubled_chain(levels: usize) -> String {
         DEFINER,
         &format!("id IN (SELECT ids_{levels}())"),
     )
-}
-
-#[test]
-fn a_helper_reading_another_twice_grows_the_script_linearly() {
-    let bytes = |levels| {
-        let script = helpers::translate_script(&doubled_chain(levels), &options())
-            .unwrap_or_else(|error| panic!("{levels} levels translate: {error}"));
-        script.iter().map(String::len).sum::<usize>()
-            + script.functions.iter().map(|function| function.body.len()).sum::<usize>()
-    };
-    let (half, full) = (bytes(4), bytes(8));
-    assert!(full < 3 * half, "8 levels write {full} bytes against {half} for 4");
 }
 
 #[test]

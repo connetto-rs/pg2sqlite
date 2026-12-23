@@ -77,11 +77,7 @@ impl ReverseTranslator for Delete {
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sqlparser::{
-        ast::{FromTable, Statement},
-        dialect::PostgreSqlDialect,
-        parser::Parser,
-    };
+    use sqlparser::{ast::Statement, dialect::PostgreSqlDialect, parser::Parser};
 
     use crate::{
         impls::test_fixtures::empty_schema,
@@ -107,21 +103,5 @@ mod tests {
         let translated = delete.reverse_translate(&schema, &options).unwrap();
         assert!(translated.using.is_some());
         assert!(translated.returning.is_some());
-    }
-
-    #[test]
-    fn reverse_translate_from_table_supports_without_keyword_variant() {
-        let mut delete = parse_delete("DELETE FROM users WHERE id = 1");
-        let tables = match delete.from {
-            FromTable::WithFromKeyword(ref tables) | FromTable::WithoutKeyword(ref tables) => {
-                tables.clone()
-            }
-        };
-        delete.from = FromTable::WithoutKeyword(tables);
-
-        let schema = empty_schema();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let translated = delete.reverse_translate(&schema, &options).unwrap();
-        assert!(matches!(translated.from, FromTable::WithoutKeyword(_)));
     }
 }

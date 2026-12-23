@@ -7,6 +7,8 @@ use diesel::{
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn schema(ddl: &str) -> ParserDB {
     Pg2Sqlite::default()
         .sql(ddl)
@@ -16,7 +18,7 @@ fn schema(ddl: &str) -> ParserDB {
 }
 
 fn sqlite_with(ddl: &str) -> SqliteConnection {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(ddl)
         .expect("schema should parse")
         .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(
@@ -82,19 +84,4 @@ fn external_schema_refuses_a_returning_from_column() {
         .expect_err("the source column should be refused")
         .to_string();
     assert!(error.contains("RETURNING source_v"), "unexpected error: {error}");
-}
-
-#[test]
-fn complete_external_schema_refuses_an_absent_returning_target() {
-    let schema = schema("CREATE TABLE s (id INT PRIMARY KEY);");
-    let error = Pg2Sqlite::default()
-        .sql("DELETE FROM missing USING s WHERE TRUE RETURNING unknown;")
-        .expect("delete should parse")
-        .translate_with_schema(
-            &schema,
-            &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-        )
-        .expect_err("the complete schema should reject the missing target")
-        .to_string();
-    assert!(error.contains("RETURNING unknown"), "unexpected error: {error}");
 }

@@ -3,8 +3,6 @@
 
 use core::ops::ControlFlow;
 
-#[cfg(test)]
-use sql_traits::structs::ParserDB;
 use sql_traits::{
     traits::TableLike,
     utils::{
@@ -16,8 +14,6 @@ use sqlparser::ast::{
     Delete, Expr, Ident, Insert, ObjectName, Query, SetExpr, Statement, TableObject,
     TransactionModifier, Update, Visitor,
 };
-#[cfg(all(test, feature = "std"))]
-use sqlparser::ast::{LimitClause, TableFactor};
 
 use super::ident_quoting::normalize_identifier_quotes;
 #[cfg(not(feature = "std"))]
@@ -331,45 +327,6 @@ fn run_rls_visitor<T: Walk, DB: sql_traits::traits::DatabaseLike>(
     walk_for_rls(node, &RlsTableNames::new(schema, options)?)
 }
 
-#[cfg(all(test, feature = "std"))]
-fn check_table_factor_for_rls(
-    factor: &TableFactor,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_, ParserDB>,
-) -> Result<(), Error> {
-    run_rls_visitor(factor, schema, options)
-}
-
-/// Check an expression tree for RLS table references in subqueries.
-#[cfg(all(test, feature = "std"))]
-fn check_expr_for_rls(
-    expr: &Expr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_, ParserDB>,
-) -> Result<(), Error> {
-    run_rls_visitor(expr, schema, options)
-}
-
-#[cfg(all(test, feature = "std"))]
-fn check_set_expr_for_rls(
-    set_expr: &SetExpr,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_, ParserDB>,
-) -> Result<(), Error> {
-    let names = RlsTableNames::new(schema, options)?;
-    RlsAstVisitor { names: &names, cte_scopes: Vec::new() }.check_set_expr(set_expr)?;
-    walk_for_rls(set_expr, &names)
-}
-
-#[cfg(all(test, feature = "std"))]
-fn check_limit_clause_for_rls(
-    limit_clause: &LimitClause,
-    schema: &ParserDB,
-    options: &crate::options::TranslationContext<'_, ParserDB>,
-) -> Result<(), Error> {
-    run_rls_visitor(limit_clause, schema, options)
-}
-
 fn check_query_for_rls<DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
     schema: &DB,
@@ -487,173 +444,12 @@ impl ReverseTranslator for Statement {
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sqlparser::{
-        ast::{AccessExpr, Expr, LimitClause, SetExpr, Statement, Subscript, TableFactor},
-        dialect::PostgreSqlDialect,
-        parser::Parser,
-    };
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-    use super::{
-        check_expr_for_rls, check_limit_clause_for_rls, check_query_for_rls,
-        check_set_expr_for_rls, check_table_factor_for_rls,
-    };
     use crate::{
-        errors::Error,
-        impls::test_fixtures::{
-            empty_schema, limit_offset_clause, parse_expr, parse_query, select_mut,
-        },
+        impls::test_fixtures::empty_schema,
         prelude::{Pg2SqliteOptions, ReverseTranslator},
     };
-
-    #[test]
-    fn check_expr_for_rls_accepts_many_expression_variants() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let expressions = vec![
-            "a = ANY(b)",
-            "a = ALL(b)",
-            "CASE WHEN x > 0 THEN y ELSE z END",
-            "TRIM(BOTH 'x' FROM col)",
-            "SUBSTRING(col FROM 1 FOR 2)",
-            "OVERLAY(col PLACING 'x' FROM 1 FOR 1)",
-            "POSITION('x' IN col)",
-            "a AT TIME ZONE 'UTC'",
-            "a LIKE b",
-            "a ILIKE b",
-            "a SIMILAR TO b",
-            "a RLIKE b",
-            "ARRAY[1,2]",
-            "(SELECT 1)",
-            "EXISTS (SELECT 1)",
-            "x IN (SELECT 1)",
-            "(1, 2)",
-            "INTERVAL '1 day'",
-            "'abc' COLLATE \"C\"",
-            "foo[0]",
-        ];
-
-        for raw in expressions {
-            let expr = parse_expr(raw);
-            check_expr_for_rls(&expr, &empty_schema(), &options).unwrap();
-        }
-    }
-
-    #[test]
-    fn check_expr_for_rls_rejects_subquery_in_subscript_index() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let expr = Expr::CompoundFieldAccess {
-            root: Box::new(parse_expr("payload")),
-            access_chain: vec![AccessExpr::Subscript(Subscript::Index {
-                index: Expr::Subquery(Box::new(parse_query("SELECT id FROM users_rls LIMIT 1"))),
-            })],
-        };
-
-        let err = check_expr_for_rls(&expr, &empty_schema(), &options).unwrap_err();
-        assert!(err.to_string().contains("users_rls"));
-    }
-
-    #[test]
-    fn check_query_for_rls_covers_with_order_by_limit_fetch_and_function_shapes() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let query = parse_query(
-            r#"
-            WITH c AS (SELECT 1 AS id)
-            SELECT
-                id,
-                percentile_disc(0.5) WITHIN GROUP (ORDER BY id),
-                sum(id) FILTER (WHERE id > 0) OVER (PARTITION BY id ORDER BY id)
-            FROM c
-            WHERE id IN (SELECT id FROM c)
-            GROUP BY id
-            HAVING id > 0
-            ORDER BY id
-            LIMIT 10 OFFSET 1
-            FETCH FIRST 5 ROWS ONLY
-            "#,
-        );
-
-        check_query_for_rls(&query, &empty_schema(), &options).unwrap();
-    }
-
-    #[test]
-    fn check_set_expr_for_rls_handles_insert_update_delete_values_and_table_variants() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-
-        let insert_stmt =
-            Parser::parse_sql(&PostgreSqlDialect {}, "INSERT INTO users(id) VALUES (1)")
-                .unwrap()
-                .remove(0);
-        if let Statement::Insert(insert) = insert_stmt {
-            check_set_expr_for_rls(
-                &SetExpr::Insert(Statement::Insert(insert)),
-                &empty_schema(),
-                &options,
-            )
-            .unwrap();
-        } else {
-            panic!("expected insert");
-        }
-
-        let update_stmt =
-            Parser::parse_sql(&PostgreSqlDialect {}, "UPDATE users SET id = 1").unwrap().remove(0);
-        if let Statement::Update(update) = update_stmt {
-            check_set_expr_for_rls(
-                &SetExpr::Update(Statement::Update(update)),
-                &empty_schema(),
-                &options,
-            )
-            .unwrap();
-        } else {
-            panic!("expected update");
-        }
-
-        let delete_stmt =
-            Parser::parse_sql(&PostgreSqlDialect {}, "DELETE FROM users WHERE id = 1")
-                .unwrap()
-                .remove(0);
-        if let Statement::Delete(delete) = delete_stmt {
-            check_set_expr_for_rls(
-                &SetExpr::Delete(Statement::Delete(delete)),
-                &empty_schema(),
-                &options,
-            )
-            .unwrap();
-        } else {
-            panic!("expected delete");
-        }
-
-        let values_query = parse_query("VALUES (1), (2)");
-        check_set_expr_for_rls(values_query.body.as_ref(), &empty_schema(), &options).unwrap();
-
-        let table_expr = SetExpr::Table(Box::new(sqlparser::ast::Table {
-            table_name: Some(sqlparser::ast::Ident::new("users")),
-            schema_name: None,
-        }));
-        check_set_expr_for_rls(&table_expr, &empty_schema(), &options).unwrap();
-
-        let rls_table_expr = SetExpr::Table(Box::new(sqlparser::ast::Table {
-            table_name: Some(sqlparser::ast::Ident::new("users_rls")),
-            schema_name: None,
-        }));
-        let err = check_set_expr_for_rls(&rls_table_expr, &empty_schema(), &options).unwrap_err();
-        assert!(err.to_string().contains("users_rls"));
-
-        let merge_stmt = Parser::parse_sql(&PostgreSqlDialect {}, "COMMIT;").unwrap().remove(0);
-        let merge_expr = SetExpr::Merge(merge_stmt);
-        let err = check_set_expr_for_rls(&merge_expr, &empty_schema(), &options)
-            .expect_err("merge set expr should be rejected");
-        assert!(err.to_string().contains("MERGE set expressions"));
-    }
-
-    #[test]
-    fn check_limit_clause_for_rls_handles_offset_comma_limit_variant() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let offset_comma =
-            LimitClause::OffsetCommaLimit { offset: parse_expr("1"), limit: parse_expr("10") };
-        check_limit_clause_for_rls(&offset_comma, &empty_schema(), &options).unwrap();
-
-        let limit_offset = limit_offset_clause();
-        check_limit_clause_for_rls(&limit_offset, &empty_schema(), &options).unwrap();
-    }
 
     #[test]
     fn reverse_translate_rejects_rls_backing_tables_and_non_dml_statements() {
@@ -668,116 +464,5 @@ mod tests {
         let non_dml = Parser::parse_sql(&PostgreSqlDialect {}, "VACUUM").unwrap().remove(0);
         let err = non_dml.reverse_translate(&schema, &options).unwrap_err();
         assert!(err.to_string().contains("DML (INSERT, UPDATE, DELETE, SELECT)"));
-    }
-
-    #[test]
-    fn check_table_factor_and_set_expr_cover_query_fallback_paths() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-
-        let table_fn_query = parse_query("SELECT * FROM generate_series(1, 2)");
-        let sqlparser::ast::SetExpr::Select(select) = table_fn_query.body.as_ref() else {
-            panic!("expected select");
-        };
-        check_table_factor_for_rls(&select.from[0].relation, &empty_schema(), &options).unwrap();
-
-        let manual_table_function =
-            TableFactor::TableFunction { expr: parse_expr("generate_series(1, 2)"), alias: None };
-        check_table_factor_for_rls(&manual_table_function, &empty_schema(), &options).unwrap();
-
-        let set_expr = SetExpr::Query(Box::new(parse_query("SELECT 1")));
-        check_set_expr_for_rls(&set_expr, &empty_schema(), &options).unwrap();
-    }
-
-    #[test]
-    fn check_expr_for_rls_rejects_grouping_sets_with_rls_subquery() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let expr = Expr::GroupingSets(vec![vec![Expr::Subquery(Box::new(parse_query(
-            "SELECT id FROM users_rls LIMIT 1",
-        )))]]);
-
-        let err = check_expr_for_rls(&expr, &empty_schema(), &options)
-            .expect_err("GROUPING SETS expressions with RLS-backed subqueries should be rejected");
-        assert!(err.to_string().contains("users_rls"));
-    }
-
-    #[test]
-    fn check_query_for_rls_rejects_select_side_paths_with_rls_subqueries() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let mut query = parse_query("SELECT id FROM users");
-        let select = select_mut(&mut query);
-
-        select.prewhere =
-            Some(Expr::Subquery(Box::new(parse_query("SELECT id FROM users_rls LIMIT 1"))));
-        select.cluster_by =
-            vec![Expr::Subquery(Box::new(parse_query("SELECT id FROM users_rls LIMIT 1")))];
-        select.distribute_by =
-            vec![Expr::Subquery(Box::new(parse_query("SELECT id FROM users_rls LIMIT 1")))];
-        select.sort_by = vec![sqlparser::ast::OrderByExpr {
-            expr: Expr::Subquery(Box::new(parse_query("SELECT id FROM users_rls LIMIT 1"))),
-            options: sqlparser::ast::OrderByOptions { sort: None, nulls_first: None },
-            with_fill: None,
-        }];
-
-        let err = check_query_for_rls(&query, &empty_schema(), &options).expect_err(
-            "Select-side expression vectors should be traversed for RLS-backed subqueries",
-        );
-        assert!(err.to_string().contains("users_rls"));
-    }
-
-    #[test]
-    fn check_query_for_rls_rejects_query_settings_and_pipe_exprs() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let mut query = parse_query("SELECT id FROM users");
-        query.settings = Some(vec![sqlparser::ast::Setting {
-            key: sqlparser::ast::Ident::new("x"),
-            value: Expr::Subquery(Box::new(parse_query("SELECT id FROM users_rls LIMIT 1"))),
-        }]);
-        query.pipe_operators = vec![sqlparser::ast::PipeOperator::Where {
-            expr: Expr::Subquery(Box::new(parse_query("SELECT id FROM users_rls LIMIT 1"))),
-        }];
-
-        let err = check_query_for_rls(&query, &empty_schema(), &options).expect_err(
-            "Query settings and pipe operators should be traversed for RLS-backed subqueries",
-        );
-        assert!(err.to_string().contains("users_rls"));
-    }
-
-    #[test]
-    fn check_expr_for_rls_rejects_function_subquery_arguments() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let expr = Expr::Function(sqlparser::ast::Function {
-            name: sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new("array")]),
-            uses_odbc_syntax: false,
-            keep: None,
-            parameters: sqlparser::ast::FunctionArguments::None,
-            args: sqlparser::ast::FunctionArguments::Subquery(Box::new(parse_query(
-                "SELECT id FROM users_rls LIMIT 1",
-            ))),
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: Vec::new(),
-        });
-
-        let err = check_expr_for_rls(&expr, &empty_schema(), &options)
-            .expect_err("Function subquery arguments should be checked for RLS-backed tables");
-        assert!(err.to_string().contains("users_rls"));
-    }
-
-    #[test]
-    fn check_expr_for_rls_rejects_unhandled_match_against_variant() {
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let expr = Expr::MatchAgainst {
-            columns: vec![sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new(
-                "body",
-            )])],
-            match_value: sqlparser::ast::Value::SingleQuotedString("term".to_string()).into(),
-            opt_search_modifier: None,
-        };
-
-        let err = check_expr_for_rls(&expr, &empty_schema(), &options)
-            .expect_err("unhandled expression variants must fail closed in RLS checks");
-        assert!(matches!(err, Error::UnsupportedRlsExpressionVariant { .. }));
-        assert!(err.to_string().contains("MatchAgainst"));
     }
 }

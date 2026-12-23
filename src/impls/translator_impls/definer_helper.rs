@@ -460,7 +460,13 @@ fn lower<'db, DB: sql_traits::traits::DatabaseLike>(
         {
             return Err(Error::forward_refusal(format!(
                 "{name}() cannot be translated as the set it returns: it {}.",
-                hidden_read(&stored_table_name(table), acting)
+                hidden_read(
+                    &crate::impls::object_name::diagnostic_relation_target(
+                        schema,
+                        &crate::impls::object_name::stored_table_target(table),
+                    )?,
+                    acting,
+                )
             )));
         }
         let table_name = table.table_name();

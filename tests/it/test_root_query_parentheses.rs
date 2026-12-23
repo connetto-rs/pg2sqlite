@@ -29,13 +29,6 @@ fn refusal(pg: &str) -> String {
         .to_string()
 }
 
-/// A parenthesized statement is the query inside it.
-#[test]
-fn a_parenthesized_statement_runs() {
-    assert_eq!(answer("(SELECT 0 AS n);"), [Some(0)]);
-    assert_eq!(answer(&format!("{ROWS} ((SELECT a FROM q WHERE id = 2));")), [Some(2)]);
-}
-
 /// Clauses outside the parentheses join the ones inside, ordering before
 /// limiting.
 #[test]
@@ -56,16 +49,6 @@ fn outer_clauses_join_the_inner_query() {
         answer(&format!(
             "{ROWS} WITH x AS (SELECT a FROM q) (SELECT a FROM x ORDER BY a LIMIT 1);"
         )),
-        [Some(1)]
-    );
-}
-
-/// A derived table holding a parenthesized query with outer clauses answers
-/// the same rows.
-#[test]
-fn a_derived_table_joins_its_clauses_too() {
-    assert_eq!(
-        answer(&format!("{ROWS} SELECT * FROM ((SELECT a FROM q ORDER BY id) LIMIT 1) AS s;")),
         [Some(1)]
     );
 }

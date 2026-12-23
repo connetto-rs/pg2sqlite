@@ -1,7 +1,9 @@
 //! Tests for trigger translation with multiple inserts and ON CONFLICT clauses.
 
 use diesel::{Connection, RunQueryDsl, SqliteConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 // Define Diesel schema and models
 
@@ -82,7 +84,7 @@ struct NewNextProcedure {
 fn test_trigger_translation() -> Result<(), Box<dyn std::error::Error>> {
     let sql = include_str!("../fixtures/trigger_issue.sql");
 
-    let translated_migrations = Pg2Sqlite::default()
+    let translated_migrations = BothCatalogs::default()
         .sql(sql)?
         .translate(&Pg2SqliteOptions::default().with_remove_unsupported_check_constraints())?
         .into_vec();

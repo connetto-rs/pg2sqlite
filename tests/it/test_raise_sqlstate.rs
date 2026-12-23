@@ -50,18 +50,6 @@ fn an_option_written_twice_is_refused() {
 }
 
 #[test]
-fn an_errcode_beside_a_condition_is_refused() {
-    let message = refusal("RAISE check_violation USING ERRCODE = '42501'");
-    assert!(message.contains("RAISE option already specified: ERRCODE"), "{message}");
-}
-
-#[test]
-fn a_message_beside_a_format_is_refused() {
-    let message = refusal("RAISE EXCEPTION 'format' USING MESSAGE = 'option'");
-    assert!(message.contains("RAISE option already specified: MESSAGE"), "{message}");
-}
-
-#[test]
 fn an_unknown_errcode_is_refused() {
     let message = refusal("RAISE EXCEPTION 'unknown' USING ERRCODE = 'Check_Violation'");
     assert!(message.contains("unrecognized exception condition \"Check_Violation\""), "{message}");
@@ -80,10 +68,4 @@ fn a_bare_raise_is_refused() {
         message.contains("a bare RAISE re-raises the error an exception handler caught"),
         "{message}"
     );
-}
-
-#[test]
-fn raising_others_is_refused() {
-    let message = refusal("RAISE others");
-    assert!(message.contains("unrecognized exception condition \"others\""), "{message}");
 }

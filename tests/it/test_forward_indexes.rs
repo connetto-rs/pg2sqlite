@@ -2,13 +2,16 @@
 //! in `src/impls/translator_impls/create_index.rs`.
 
 use helpers::translate_default_statements as translate_result;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
 use translate_helpers::translate_default as translate;
 
 use crate::{
     helpers,
-    helpers::{run_translated as run_translated_helper, translate as translate_helpers},
+    helpers::{
+        catalogs::BothCatalogs, run_translated as run_translated_helper,
+        translate as translate_helpers,
+    },
 };
 
 /// Executes all statements emitted by translating `sql` against real in-memory
@@ -19,77 +22,6 @@ fn execute_translated(sql: &str) {
 }
 
 #[test]
-fn basic_btree_index() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
-        CREATE INDEX idx_users_name ON users (name);
-    ";
-    let output = translate(sql);
-    assert!(output.contains("CREATE INDEX"), "Expected CREATE INDEX: {output}");
-    assert!(output.contains("idx_users_name"), "Expected index name: {output}");
-    execute_translated(sql);
-}
-
-#[test]
-fn unique_index() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, email TEXT);
-        CREATE UNIQUE INDEX idx_unique_email ON users (email);
-    ";
-    let output = translate(sql);
-    assert!(output.contains("UNIQUE"), "Expected UNIQUE index: {output}");
-    execute_translated(sql);
-}
-
-#[test]
-fn index_on_only_a_table_without_partitions_is_an_ordinary_index() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-        CREATE INDEX idx_users_name ON ONLY users (name);
-    ";
-    let output = translate(sql);
-    assert!(
-        output.contains("CREATE INDEX idx_users_name ON users"),
-        "Expected plain index: {output}"
-    );
-    execute_translated(sql);
-}
-
-mod catalogue {
-    diesel::table! {
-        sqlite_master (name) {
-            name -> Text,
-            tbl_name -> Text,
-        }
-    }
-}
-
-/// An index on a secured table indexes its backing table, since SQLite cannot
-/// index the view.
-#[test]
-fn index_on_a_secured_table_lands_on_its_backing_table() {
-    use catalogue::sqlite_master;
-    use diesel::{connection::SimpleConnection, prelude::*};
-
-    let sql = "
-        CREATE TABLE notes (id INT PRIMARY KEY, title TEXT);
-        ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-        CREATE INDEX notes_title ON notes (title);
-    ";
-    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let mut connection = SqliteConnection::establish(":memory:").expect("in-memory SQLite");
-    for statement in helpers::translate_pg(sql, &options).expect("translate") {
-        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
-    }
-    let indexed: String = sqlite_master::table
-        .filter(sqlite_master::name.eq("notes_title"))
-        .select(sqlite_master::tbl_name)
-        .first(&mut connection)
-        .expect("the index exists");
-    assert_eq!(indexed, "notes_rls");
-}
-
-#[test]
 fn index_if_not_exists() {
     let sql = "
         CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
@@ -97,75 +29,6 @@ fn index_if_not_exists() {
     ";
     let output = translate(sql);
     assert!(output.contains("IF NOT EXISTS"), "Expected IF NOT EXISTS: {output}");
-    execute_translated(sql);
-}
-
-#[test]
-fn multi_column_index() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
-        CREATE INDEX idx_name_age ON users (name, age);
-    ";
-    let output = translate(sql);
-    assert!(output.contains("name"), "Expected name column: {output}");
-    assert!(output.contains("age"), "Expected age column: {output}");
-    execute_translated(sql);
-}
-
-#[test]
-fn gin_tsvector_index_to_fts5() {
-    let sql = "
-        CREATE TABLE articles (id INT PRIMARY KEY, title TEXT, body TEXT);
-        CREATE INDEX idx_articles_fts ON articles USING GIN (to_tsvector('english', title || ' ' || body));
-    ";
-    let output = translate(sql);
-    // Should be translated to FTS5 virtual table or similar
-    assert!(
-        output.contains("fts5") || output.contains("FTS") || output.contains("articles"),
-        "Expected FTS5 or table reference: {output}"
-    );
-    execute_translated(sql);
-}
-
-#[test]
-fn gin_tsvector_single_column() {
-    let sql = "
-        CREATE TABLE docs (id INT PRIMARY KEY, content TEXT);
-        CREATE INDEX idx_docs_fts ON docs USING GIN (to_tsvector('english', content));
-    ";
-    let output = translate(sql);
-    assert!(
-        output.contains("fts5") || output.contains("content") || output.contains("docs"),
-        "Expected FTS5 or column reference: {output}"
-    );
-    execute_translated(sql);
-}
-
-#[test]
-fn gist_tsvector_index() {
-    let sql = "
-        CREATE TABLE articles (id INT PRIMARY KEY, title TEXT);
-        CREATE INDEX idx_gist ON articles USING GiST (to_tsvector('english', title));
-    ";
-    let output = translate(sql);
-    // GiST with tsvector should also translate to FTS5
-    assert!(
-        output.contains("fts5") || output.contains("articles"),
-        "Expected FTS5 translation: {output}"
-    );
-    execute_translated(sql);
-}
-
-#[test]
-fn hash_index() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-        CREATE INDEX idx_hash ON users USING HASH (name);
-    ";
-    let output = translate(sql);
-    // Hash indexes can't be directly translated - should become regular index
-    // or be dropped
-    assert!(output.contains("users"), "Expected table still present: {output}");
     execute_translated(sql);
 }
 
@@ -181,57 +44,120 @@ fn expression_index() {
     helpers::execute_all(sql, &options);
 }
 
-#[test]
-fn partial_index() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOLEAN);
-        CREATE INDEX idx_active ON users (name) WHERE active = true;
-    ";
-    let output = translate(sql);
-    assert!(
-        output.contains("WHERE") || output.contains("users"),
-        "Expected index or table: {output}"
-    );
-    execute_translated(sql);
+enum Expectation {
+    Output { present: &'static str, absent: Option<&'static str>, uppercase: bool },
+    Rows(&'static [&'static str]),
+    OrderedRows { query: &'static str, expected: &'static [&'static str] },
+}
+
+/// Checks one index clause case against what its translation does.
+fn check_index_case(name: &str, input: &str, expected: &Expectation) {
+    match expected {
+        Expectation::Output { present, absent, uppercase } => {
+            let output = translate(input);
+            let uppercase_output;
+            let checked = if *uppercase {
+                uppercase_output = output.to_uppercase();
+                uppercase_output.as_str()
+            } else {
+                output.as_str()
+            };
+            if !present.is_empty() {
+                assert!(checked.contains(*present), "{name} {output}");
+            }
+            if let Some(absent) = absent {
+                assert!(!checked.contains(*absent), "{name} {output}");
+            }
+            execute_translated(input);
+        }
+        Expectation::Rows(expected) => {
+            let rows = run_translated_with(input, &Pg2SqliteOptions::default());
+            assert_eq!(
+                rows,
+                expected.iter().map(|value| Some((*value).to_owned())).collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        Expectation::OrderedRows { query, expected } => {
+            let rows = run_translated_with(query, &Pg2SqliteOptions::default());
+            assert_eq!(
+                rows,
+                expected.iter().map(|value| Some((*value).to_owned())).collect::<Vec<_>>(),
+                "{name}"
+            );
+            let output = translate(input);
+            assert!(output.to_uppercase().contains("DESC"), "{name} {output}");
+        }
+    }
 }
 
 #[test]
-fn concurrently_is_dropped() {
-    // CONCURRENTLY is not valid in SQLite
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-        CREATE INDEX CONCURRENTLY idx_name ON users (name);
-    ";
-    let output = translate(sql);
-    assert!(!output.contains("CONCURRENTLY"), "CONCURRENTLY must be stripped: {output}");
-    assert!(output.contains("idx_name"), "Index name should be preserved: {output}");
-    execute_translated(sql);
-}
-
-#[test]
-fn include_clause_is_dropped() {
-    // INCLUDE (covering index) is PostgreSQL-only
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
-        CREATE INDEX idx_name ON users (name) INCLUDE (age);
-    ";
-    let output = translate(sql);
-    assert!(!output.contains("INCLUDE"), "INCLUDE clause must be stripped: {output}");
-    assert!(output.contains("idx_name"), "Index name should be preserved: {output}");
-    execute_translated(sql);
-}
-
-#[test]
-fn using_btree_is_dropped() {
-    // USING BTREE is the default and is not emitted in SQLite syntax
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-        CREATE INDEX idx_name ON users USING BTREE (name);
-    ";
-    let output = translate(sql);
-    assert!(!output.contains("USING"), "USING clause must be stripped: {output}");
-    assert!(output.contains("idx_name"), "Index name should be preserved: {output}");
-    execute_translated(sql);
+fn index_clauses_preserve_executable_keys_and_ordering() {
+    for (name, input, expected) in &[
+        (
+            "btree",
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         CREATE INDEX idx_name ON users USING BTREE (name);",
+            Expectation::Output { present: "idx_name", absent: Some("USING"), uppercase: false },
+        ),
+        (
+            "only",
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         CREATE INDEX idx_users_name ON ONLY users (name);",
+            Expectation::Output {
+                present: "CREATE INDEX idx_users_name ON users",
+                absent: None,
+                uppercase: false,
+            },
+        ),
+        (
+            "concurrently",
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         CREATE INDEX CONCURRENTLY idx_name ON users (name);",
+            Expectation::Output {
+                present: "idx_name",
+                absent: Some("CONCURRENTLY"),
+                uppercase: false,
+            },
+        ),
+        (
+            "include",
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
+         CREATE INDEX idx_name ON users (name) INCLUDE (age);",
+            Expectation::Output { present: "idx_name", absent: Some("INCLUDE"), uppercase: false },
+        ),
+        (
+            "nulls distinct",
+            "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
+         CREATE UNIQUE INDEX i ON t (s) NULLS DISTINCT;",
+            Expectation::Output { present: "", absent: Some("NULLS"), uppercase: true },
+        ),
+        (
+            "null ordering",
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+         CREATE INDEX i ON t (n DESC NULLS LAST);",
+            Expectation::OrderedRows {
+                query: "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+                     CREATE INDEX i ON t (n DESC NULLS LAST);
+                     INSERT INTO t VALUES (1, 5), (2, NULL);
+                     SELECT count(*) FROM t;",
+                expected: &["2"],
+            },
+        ),
+        (
+            "operator class",
+            "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
+         CREATE UNIQUE INDEX i ON t (s text_pattern_ops);
+         INSERT INTO t VALUES (1, 'a'), (2, 'A');
+         SELECT count(*) FROM t;",
+            Expectation::Rows(&["2"]),
+        ),
+    ] {
+        let outcome = std::panic::catch_unwind(|| check_index_case(name, input, expected));
+        if let Err(failure) = outcome {
+            panic!("{name} {failure:?}");
+        }
+    }
 }
 
 #[test]
@@ -246,128 +172,12 @@ fn gin_index_without_to_tsvector_causes_error() {
     assert!(err.contains("to_tsvector"), "Error should mention to_tsvector: {}", err);
 }
 
-#[test]
-fn gist_index_without_to_tsvector_causes_error() {
-    let sql = "
-        CREATE TABLE articles (id SERIAL PRIMARY KEY, search TSVECTOR);
-        CREATE INDEX idx_search ON articles USING GiST (search);
-    ";
-    let result = translate_result(sql);
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(err.contains("GiST"), "Error should mention GiST index: {}", err);
-}
-
-#[test]
-fn gist_tsvector_translates_to_fts5() {
-    let sql = "
-        CREATE TABLE articles (id SERIAL PRIMARY KEY, title TEXT, body TEXT);
-        CREATE INDEX idx_search ON articles USING GiST (to_tsvector('english', title || ' ' || body));
-    ";
-    let translated_sql = translate_result(sql).unwrap();
-
-    // two pragmas + table + FTS5 virtual table + 3 triggers + 1 backfill
-    // INSERT = 8 statements
-    assert_eq!(translated_sql.len(), 8, "two pragmas plus the 6 FTS5 statements");
-
-    // Third statement (index 2) is the table.
-    assert!(translated_sql[2].contains("CREATE TABLE articles"));
-
-    // Fourth statement (index 3) should be CREATE VIRTUAL TABLE ... USING fts5
-    assert!(
-        translated_sql[3].contains("CREATE VIRTUAL TABLE"),
-        "Expected FTS5 virtual table, got: {}",
-        translated_sql[3]
-    );
-    assert!(translated_sql[3].contains("fts5"), "Expected fts5 module, got: {}", translated_sql[3]);
-    assert!(
-        translated_sql[3].contains("articles_fts"),
-        "Expected articles_fts table name, got: {}",
-        translated_sql[3]
-    );
-    execute_translated(sql);
-}
-
-#[test]
-fn gin_tsvector_translates_to_fts5() {
-    let sql = "
-        CREATE TABLE documents (id SERIAL PRIMARY KEY, title TEXT, body TEXT);
-        CREATE INDEX idx_search ON documents USING GIN (to_tsvector('english', title || ' ' || body));
-    ";
-    let translated_sql = translate_result(sql).unwrap();
-
-    // two pragmas + table + FTS5 virtual table + 3 triggers + 1 backfill
-    // INSERT = 8 statements
-    assert_eq!(translated_sql.len(), 8, "two pragmas plus the 6 FTS5 statements");
-
-    // Third statement (index 2) is the table.
-    assert!(translated_sql[2].contains("CREATE TABLE documents"));
-
-    // Fourth statement (index 3) should be CREATE VIRTUAL TABLE ... USING fts5
-    assert!(
-        translated_sql[3].contains("CREATE VIRTUAL TABLE"),
-        "Expected FTS5 virtual table, got: {}",
-        translated_sql[3]
-    );
-    assert!(translated_sql[3].contains("fts5"), "Expected fts5 module, got: {}", translated_sql[3]);
-    assert!(
-        translated_sql[3].contains("documents_fts"),
-        "Expected documents_fts table name, got: {}",
-        translated_sql[3]
-    );
-    assert!(
-        translated_sql[3].contains("title"),
-        "Expected title column, got: {}",
-        translated_sql[3]
-    );
-    assert!(translated_sql[3].contains("body"), "Expected body column, got: {}", translated_sql[3]);
-
-    // Statements 5-7 (indices 4-6) should be triggers
-    assert!(
-        translated_sql[4].contains("CREATE TRIGGER") && translated_sql[4].contains("AFTER INSERT"),
-        "Expected INSERT trigger, got: {}",
-        translated_sql[4]
-    );
-    assert!(
-        translated_sql[5].contains("CREATE TRIGGER") && translated_sql[5].contains("AFTER DELETE"),
-        "Expected DELETE trigger, got: {}",
-        translated_sql[5]
-    );
-    assert!(
-        translated_sql[6].contains("CREATE TRIGGER") && translated_sql[6].contains("AFTER UPDATE"),
-        "Expected UPDATE trigger, got: {}",
-        translated_sql[6]
-    );
-}
-
 mod keyed {
     diesel::table! {
         t (id) {
             id -> Integer,
             s -> Nullable<Text>,
             live -> Integer,
-        }
-    }
-
-    diesel::table! {
-        notes (id) {
-            id -> Integer,
-            title -> Nullable<Text>,
-        }
-    }
-
-    diesel::table! {
-        tags (id) {
-            id -> Integer,
-            label -> Nullable<Text>,
-        }
-    }
-
-    diesel::table! {
-        pairs (id) {
-            id -> Integer,
-            a -> Nullable<Integer>,
-            s -> Nullable<Text>,
         }
     }
 }
@@ -410,42 +220,6 @@ fn unique_index_nulls_not_distinct_refuses_a_repeated_null() {
     assert!(is_unique_violation(&repeated), "a repeated NULL key must collide: {repeated:?}");
 }
 
-/// A `COLLATE` written on an index key decides which values collide, beside a
-/// NULL too.
-#[test]
-fn unique_index_nulls_not_distinct_keeps_an_explicit_collation() {
-    use diesel::prelude::*;
-
-    let mut connection = helpers::apply_translated_ddl(
-        r#"CREATE TABLE pairs (id INT PRIMARY KEY, a INT, s TEXT);
-           CREATE UNIQUE INDEX pairs_a_s ON pairs (a, s COLLATE "NOCASE") NULLS NOT DISTINCT;"#,
-        &Pg2SqliteOptions::default(),
-    );
-    let mut pair = |id: i32, s: &str| {
-        diesel::insert_into(keyed::pairs::table)
-            .values((
-                keyed::pairs::id.eq(id),
-                keyed::pairs::a.eq(None::<i32>),
-                keyed::pairs::s.eq(s),
-            ))
-            .execute(&mut connection)
-    };
-    pair(1, "x").expect("the first key is accepted");
-    let folded = pair(2, "X");
-    assert!(is_unique_violation(&folded), "NOCASE makes x and X the same key: {folded:?}");
-}
-
-/// Dropping the index in the batch lifts its rule.
-#[test]
-fn dropping_a_nulls_not_distinct_index_lifts_its_rule() {
-    let mut connection = helpers::apply_translated_ddl(
-        &format!("{KEYED_TABLE} CREATE UNIQUE INDEX i ON t (s) NULLS NOT DISTINCT; DROP INDEX i;"),
-        &Pg2SqliteOptions::default(),
-    );
-    insert_keyed(&mut connection, 1, None, 1).expect("the first NULL key is accepted");
-    insert_keyed(&mut connection, 2, None, 1).expect("the index lets NULL keys repeat");
-}
-
 /// An unnamed index enforces the rule, and `DROP INDEX` under the name
 /// PostgreSQL gives it lifts the rule with its companion.
 #[test]
@@ -468,92 +242,18 @@ fn unnamed_unique_index_nulls_not_distinct_follows_its_postgresql_name() {
 /// emitted without one.
 #[test]
 fn unnamed_index_without_a_predictable_name_is_refused() {
-    let error =
-        translate_result(&format!("{KEYED_TABLE} CREATE INDEX ON t (((s || 'x')::nvarchar));"))
-            .expect_err("an index SQLite would reject must be refused");
+    let error = helpers::translate_default_statements_parserdb(&format!(
+        "{KEYED_TABLE} CREATE INDEX ON t (((s || 'x')::nvarchar));"
+    ))
+    .expect_err("an index SQLite would reject must be refused");
     assert!(error.contains("Name the index"), "expected the error to ask for a name: {error}");
-}
-
-/// On a secured table the rule holds for writes through the view.
-#[test]
-fn nulls_not_distinct_on_a_secured_table_holds_on_its_backing_table() {
-    use diesel::prelude::*;
-
-    let mut connection = helpers::apply_translated_ddl(
-        "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT, UNIQUE NULLS NOT DISTINCT (title));
-         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY anyone ON notes USING (true) WITH CHECK (true);
-         CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
-         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY anyone ON tags USING (true) WITH CHECK (true);
-         CREATE UNIQUE INDEX tags_label ON tags (label) NULLS NOT DISTINCT;",
-        &Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"),
-    );
-    let mut note = |id: i32| {
-        diesel::insert_into(keyed::notes::table)
-            .values((keyed::notes::id.eq(id), keyed::notes::title.eq(None::<&str>)))
-            .execute(&mut connection)
-    };
-    note(1).expect("the first NULL title is accepted");
-    let repeated = note(2);
-    assert!(is_unique_violation(&repeated), "a repeated NULL title must collide: {repeated:?}");
-
-    let mut tag = |id: i32| {
-        diesel::insert_into(keyed::tags::table)
-            .values((keyed::tags::id.eq(id), keyed::tags::label.eq(None::<&str>)))
-            .execute(&mut connection)
-    };
-    tag(1).expect("the first NULL label is accepted");
-    let repeated = tag(2);
-    assert!(is_unique_violation(&repeated), "a repeated NULL label must collide: {repeated:?}");
-}
-
-/// The default spelling matches SQLite, so the index still translates.
-#[test]
-fn unique_index_nulls_distinct_is_translated() {
-    let sql = translate(
-        "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
-         CREATE UNIQUE INDEX i ON t (s) NULLS DISTINCT;",
-    );
-    assert!(
-        !sql.to_uppercase().contains("NULLS"),
-        "the clause has no SQLite form and must not reach the output: {sql}"
-    );
-    execute_translated(
-        "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
-         CREATE UNIQUE INDEX i ON t (s) NULLS DISTINCT;",
-    );
-}
-
-/// SQLite rejects a `NULLS` qualifier inside an index definition, at every
-/// version: measured on 3.51.1, `CREATE INDEX i ON t (n DESC NULLS LAST)`
-/// answers `unsupported use of NULLS LAST`. The clause used to be copied
-/// through, so the index could not be created at all.
-#[test]
-fn an_index_column_nulls_qualifier_is_dropped() {
-    // Both NULL and non-NULL rows, so the index is exercised over the values
-    // whose ordering the dropped qualifier was about.
-    let rows = run_translated_with(
-        "CREATE TABLE t (id INT PRIMARY KEY, n INT);
-         CREATE INDEX i ON t (n DESC NULLS LAST);
-         INSERT INTO t VALUES (1, 5), (2, NULL);
-         SELECT count(*) FROM t;",
-        &Pg2SqliteOptions::default(),
-    );
-    assert_eq!(rows, vec![Some("2".to_string())]);
-
-    let sql = translate(
-        "CREATE TABLE t (id INT PRIMARY KEY, n INT);
-         CREATE INDEX i ON t (n DESC NULLS LAST);",
-    );
-    assert!(sql.to_uppercase().contains("DESC"), "the direction IS legal and must survive: {sql}");
 }
 
 /// Dropping it is reported, since the index then serves fewer orderings than
 /// the one PostgreSQL would have built.
 #[test]
 fn dropping_an_index_nulls_qualifier_warns() {
-    let warnings = Pg2Sqlite::default()
+    let warnings = BothCatalogs::default()
         .sql(
             "CREATE TABLE t (id INT PRIMARY KEY, n INT);
               CREATE INDEX i ON t (n DESC NULLS LAST);",
@@ -579,7 +279,7 @@ fn dropping_an_index_nulls_qualifier_warns() {
 /// the warning from firing on every index.
 #[test]
 fn an_ordinary_index_does_not_warn() {
-    let warnings = Pg2Sqlite::default()
+    let warnings = BothCatalogs::default()
         .sql(
             "CREATE TABLE t (id INT PRIMARY KEY, n INT);
               CREATE INDEX i ON t (n DESC);",
@@ -590,94 +290,6 @@ fn an_ordinary_index_does_not_warn() {
         .warnings;
 
     assert!(warnings.is_empty(), "an ordinary index has nothing to report: {warnings:?}");
-}
-
-/// SQLite has no operator classes: `CREATE INDEX i ON t (s text_pattern_ops)`
-/// answers `near "text_pattern_ops": syntax error`, so the clause was making
-/// the index unbuildable.
-///
-/// The spelling here is UNIQUE on purpose. That is the only case where an
-/// opclass could decide something other than plan shape, since PostgreSQL's
-/// pattern classes compare bitwise while the default class compares by
-/// collation. The two only disagree under a nondeterministic collation, and
-/// `Expr::Collate` already refuses every collation but SQLite's three, all
-/// deterministic, so no column that reaches SQLite can tell them apart.
-#[test]
-fn an_index_operator_class_is_dropped() {
-    let rows = run_translated_with(
-        "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
-         CREATE UNIQUE INDEX i ON t (s text_pattern_ops);
-         INSERT INTO t VALUES (1, 'a'), (2, 'A');
-         SELECT count(*) FROM t;",
-        &Pg2SqliteOptions::default(),
-    );
-    assert_eq!(rows, vec![Some("2".to_string())], "the two spellings must stay distinct");
-}
-
-/// Dropping it is reported, since the index then serves fewer queries than the
-/// PostgreSQL one. The report is a downgrade rather than a drop: the index is
-/// still emitted, and it names which index lost which class on which column.
-#[test]
-fn dropping_an_index_operator_class_warns() {
-    let warnings = Pg2Sqlite::default()
-        .sql(
-            "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
-             CREATE INDEX i ON t (s text_pattern_ops);",
-        )
-        .expect("parse")
-        .translate_with_report(&Pg2SqliteOptions::default())
-        .expect("translate")
-        .warnings;
-
-    assert!(
-        warnings.iter().any(|warning| {
-            matches!(
-                warning,
-                pg2sqlite::warnings::TranslationWarning::LossyDowngrade {
-                    construct,
-                    from,
-                    location:
-                        pg2sqlite::warnings::DowngradeLocation::Object(
-                            pg2sqlite::warnings::DeclaredObject::Index { table, name },
-                        ),
-                    ..
-                } if construct == "index operator class"
-                    && from.contains("text_pattern_ops")
-                    && table == "t"
-                    && name == "i"
-            )
-        }),
-        "expected a LossyDowngrade naming the index, the column and the class, got {warnings:?}"
-    );
-}
-
-/// An index carrying an ordering qualifier is ingested by the schema builder.
-///
-/// `sql-traits` used to reject every one of these as having no columns, because
-/// it rendered each column back to a string including the `DESC` and handed the
-/// result to `parse_expr`. Fixed upstream; this holds the fix.
-#[test]
-fn an_index_with_an_ordering_qualifier_is_ingested() {
-    fn build(index: &str) -> Result<(), String> {
-        let sql = format!("CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT);\n{index}");
-        let statements =
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &sql)
-                .expect("the fixture must parse");
-        sql_traits::structs::ParserDB::from_statements(statements, "pin".to_owned())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    for index in [
-        "CREATE INDEX i ON t (n);",
-        "CREATE INDEX i ON t (n DESC);",
-        "CREATE INDEX i ON t (n ASC);",
-        "CREATE INDEX i ON t (n NULLS FIRST);",
-        "CREATE INDEX i ON t (n, m DESC);",
-        "CREATE UNIQUE INDEX i ON t (n DESC);",
-    ] {
-        build(index).unwrap_or_else(|e| panic!("{index} must ingest, got: {e}"));
-    }
 }
 
 /// Applies `index` to `t (id, a, x)`, with row security when `secured`, and

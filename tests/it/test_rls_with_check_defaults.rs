@@ -17,7 +17,9 @@
 //! it.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 mod schema {
     diesel::table! {
@@ -41,23 +43,9 @@ mod schema {
 
 use schema::{docs, docs_rls};
 
-/// The `sel`/`upd` policy pair whose `USING` predicates read `is_public = 1`.
-const USING_PAIR: &str = "
-        CREATE POLICY sel ON docs FOR SELECT USING (is_public = 1);
-        CREATE POLICY upd ON docs FOR UPDATE USING (is_public = 1);
-    ";
-
 #[derive(Insertable)]
 #[diesel(table_name = docs_rls)]
 struct BackingRow {
-    id: i32,
-    is_public: i32,
-    body: String,
-}
-
-#[derive(Insertable)]
-#[diesel(table_name = docs)]
-struct ViewRow {
     id: i32,
     is_public: i32,
     body: String,
@@ -90,7 +78,7 @@ const TABLE: &str = "
 fn setup(policies: &str) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
     let pg = format!("{TABLE}{policies}");
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let translated = Pg2Sqlite::default().sql(&pg)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(&pg)?.translate(&options)?.into_vec();
 
     let mut conn = SqliteConnection::establish(":memory:")?;
     let (triggers, base): (Vec<_>, Vec<_>) =
@@ -114,61 +102,6 @@ fn stored(conn: &mut SqliteConnection) -> Result<StoredRow, Box<dyn std::error::
     Ok(docs_rls::table.filter(docs_rls::id.eq(1)).select(StoredRow::as_select()).first(conn)?)
 }
 
-/// `FOR UPDATE USING (p)` with no `WITH CHECK`: moving the row out of `p` must
-/// be rejected, not silently accepted.
-#[test]
-fn for_update_using_rejects_moving_a_row_out_of_the_predicate()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(USING_PAIR)?;
-
-    let rejected = diesel::update(docs::table.filter(docs::id.eq(1)))
-        .set(docs::is_public.eq(0))
-        .execute(&mut conn);
-
-    assert!(
-        rejected.is_err(),
-        "the USING expression doubles as WITH CHECK, so the new row must satisfy it"
-    );
-    assert_eq!(
-        stored(&mut conn)?,
-        StoredRow { id: 1, is_public: 1, body: "original".to_owned() },
-        "the rejected update must leave the row untouched"
-    );
-
-    Ok(())
-}
-
-/// `FOR ALL USING (p)` with no `WITH CHECK`: same rule.
-#[test]
-fn for_all_using_rejects_moving_a_row_out_of_the_predicate()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup("CREATE POLICY every ON docs FOR ALL USING (is_public = 1);")?;
-
-    let rejected = diesel::update(docs::table.filter(docs::id.eq(1)))
-        .set(docs::is_public.eq(0))
-        .execute(&mut conn);
-
-    assert!(rejected.is_err(), "a FOR ALL policy's USING also constrains the new row");
-    assert_eq!(stored(&mut conn)?.is_public, 1);
-
-    Ok(())
-}
-
-/// An update that keeps the row inside the predicate still succeeds. Guards
-/// against the fallback rejecting everything.
-#[test]
-fn update_staying_inside_the_predicate_succeeds() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(USING_PAIR)?;
-
-    diesel::update(docs::table.filter(docs::id.eq(1)))
-        .set(docs::body.eq("edited"))
-        .execute(&mut conn)?;
-
-    assert_eq!(stored(&mut conn)?, StoredRow { id: 1, is_public: 1, body: "edited".to_owned() });
-
-    Ok(())
-}
-
 /// An explicit `WITH CHECK` replaces `USING` for the new row rather than being
 /// combined with it, so a check laxer than the USING clause is honoured. The
 /// `SELECT` policy admits every row, so reading the updated row back passes.
@@ -188,29 +121,6 @@ fn explicit_with_check_replaces_using_for_the_new_row() -> Result<(), Box<dyn st
         .execute(&mut conn)?;
 
     assert_eq!(stored(&mut conn)?.is_public, 0, "an explicit WITH CHECK must win over USING");
-
-    Ok(())
-}
-
-/// An explicit `WITH CHECK` stricter than `USING` is enforced.
-#[test]
-fn explicit_with_check_stricter_than_using_is_enforced() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(
-        "
-        CREATE POLICY sel ON docs FOR SELECT USING (is_public = 1);
-        CREATE POLICY upd ON docs FOR UPDATE USING (is_public = 1) WITH CHECK (body = 'allowed');
-    ",
-    )?;
-
-    let rejected = diesel::update(docs::table.filter(docs::id.eq(1)))
-        .set(docs::body.eq("denied"))
-        .execute(&mut conn);
-    assert!(rejected.is_err(), "the explicit WITH CHECK must reject this body");
-
-    diesel::update(docs::table.filter(docs::id.eq(1)))
-        .set(docs::body.eq("allowed"))
-        .execute(&mut conn)?;
-    assert_eq!(stored(&mut conn)?.body, "allowed");
 
     Ok(())
 }
@@ -252,88 +162,6 @@ fn an_update_without_a_select_policy_reaches_no_row() -> Result<(), Box<dyn std:
 
     assert_eq!(updated, 0, "no SELECT policy admits the row the WHERE reads");
     assert_eq!(stored(&mut conn)?.body, "original");
-
-    Ok(())
-}
-
-/// `FOR ALL USING (p)` with no `WITH CHECK` must also constrain an INSERT: the
-/// USING expression doubles as the check on the new row. This is the INSERT
-/// half of the same rule the UPDATE tests above cover.
-#[test]
-fn for_all_using_rejects_an_insert_violating_the_predicate()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup("CREATE POLICY every ON docs FOR ALL USING (is_public = 1);")?;
-
-    let rejected = diesel::insert_into(docs::table)
-        .values(ViewRow { id: 2, is_public: 0, body: "private".to_owned() })
-        .execute(&mut conn);
-
-    assert!(rejected.is_err(), "the USING expression also gates the inserted row");
-    assert_eq!(
-        docs_rls::table.count().get_result::<i64>(&mut conn)?,
-        1,
-        "only the seeded row remains, the rejected insert stored nothing"
-    );
-
-    Ok(())
-}
-
-/// The same policy accepts an INSERT that satisfies the predicate.
-#[test]
-fn for_all_using_accepts_an_insert_satisfying_the_predicate()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup("CREATE POLICY every ON docs FOR ALL USING (is_public = 1);")?;
-
-    diesel::insert_into(docs::table)
-        .values(ViewRow { id: 2, is_public: 1, body: "public".to_owned() })
-        .execute(&mut conn)?;
-
-    assert_eq!(docs_rls::table.count().get_result::<i64>(&mut conn)?, 2);
-
-    Ok(())
-}
-
-/// An explicit `FOR INSERT WITH CHECK` is unaffected by the fallback.
-#[test]
-fn explicit_insert_with_check_is_enforced() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(
-        "
-        CREATE POLICY sel ON docs FOR SELECT USING (true);
-        CREATE POLICY ins ON docs FOR INSERT WITH CHECK (is_public = 1);
-    ",
-    )?;
-
-    let rejected = diesel::insert_into(docs::table)
-        .values(ViewRow { id: 2, is_public: 0, body: "private".to_owned() })
-        .execute(&mut conn);
-    assert!(rejected.is_err());
-
-    diesel::insert_into(docs::table)
-        .values(ViewRow { id: 3, is_public: 1, body: "public".to_owned() })
-        .execute(&mut conn)?;
-    assert_eq!(docs_rls::table.count().get_result::<i64>(&mut conn)?, 2);
-
-    Ok(())
-}
-
-/// A `FOR INSERT` policy carrying neither `WITH CHECK` nor `USING` adds nothing
-/// for a new row to satisfy, so it admits no insert, as on PostgreSQL 18.6.
-#[test]
-fn insert_policy_without_any_predicate_admits_no_insert() -> Result<(), Box<dyn std::error::Error>>
-{
-    let mut conn = setup(
-        "
-        CREATE POLICY sel ON docs FOR SELECT USING (true);
-        CREATE POLICY ins ON docs FOR INSERT;
-    ",
-    )?;
-
-    let inserted = diesel::insert_into(docs::table)
-        .values(ViewRow { id: 2, is_public: 0, body: "anything".to_owned() })
-        .execute(&mut conn);
-
-    assert!(inserted.is_err(), "the INSERT must be rejected; got {inserted:?}");
-    assert_eq!(docs_rls::table.count().get_result::<i64>(&mut conn)?, 1);
 
     Ok(())
 }

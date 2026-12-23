@@ -65,7 +65,7 @@ fn single_argument_trunc_still_casts() {
 /// build that would answer `no such function`.
 #[test]
 fn a_computed_scale_is_refused_without_math_functions() {
-    let error = pg2sqlite::prelude::Pg2Sqlite::default()
+    let error = crate::helpers::catalogs::BothCatalogs::default()
         .sql("CREATE TABLE t (id INT PRIMARY KEY, n INT); SELECT trunc(1.7, n) FROM t;")
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())

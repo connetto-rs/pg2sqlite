@@ -190,23 +190,16 @@ pub(crate) fn refuse_sqlite_specific_names(name: &ObjectName) -> Result<(), Erro
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sqlparser::{dialect::SQLiteDialect, parser::Parser};
-
-    use super::normalize_identifier_quotes;
-
-    fn norm(sql: &str) -> String {
-        let mut stmts = Parser::parse_sql(&SQLiteDialect {}, sql).unwrap();
-        normalize_identifier_quotes(&mut stmts[0]).unwrap();
-        stmts[0].to_string()
-    }
+    use crate::{
+        impls::test_fixtures::empty_schema,
+        prelude::{Pg2Sqlite, Pg2SqliteOptions},
+    };
 
     #[test]
-    fn normalizes_table_and_column_idents() {
-        assert_eq!(norm("SELECT `t`.`c` FROM `t`"), r#"SELECT "t"."c" FROM "t""#);
-    }
-
-    #[test]
-    fn normalizes_function_name_ident() {
-        assert_eq!(norm("SELECT `max`(`c`) FROM `t`"), r#"SELECT "max"("c") FROM "t""#);
+    fn reverse_translation_double_quotes_backtick_identifiers() {
+        let translated = Pg2Sqlite::default()
+            .reverse_sql("SELECT `t`.`c` FROM `t`", &empty_schema(), &Pg2SqliteOptions::default())
+            .expect("identifiers should translate");
+        assert_eq!(translated[0].to_string(), r#"SELECT "t"."c" FROM "t""#);
     }
 }

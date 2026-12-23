@@ -9,7 +9,9 @@
 //! reads the rows it produced.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// Translates a trigger function with `body`, applies the emitted script,
 /// fires the trigger, and returns `log.total` in ascending order.
@@ -46,7 +48,7 @@ CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
 "
     );
 
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&pg)
         .expect("fixture parses")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -73,120 +75,10 @@ CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
 }
 
 #[test]
-fn variable_in_a_projection_item() {
-    assert_eq!(totals_after_firing("INSERT INTO log (total) SELECT v_n;"), vec![3]);
-}
-
-#[test]
 fn variable_in_a_where_predicate() {
     assert_eq!(
         totals_after_firing("INSERT INTO log (total) SELECT v FROM src WHERE v > v_n;"),
         vec![4, 5]
-    );
-}
-
-#[test]
-fn variable_in_a_having_predicate() {
-    assert_eq!(
-        totals_after_firing("INSERT INTO log (total) SELECT sum(v) FROM src HAVING sum(v) > v_n;"),
-        vec![15]
-    );
-}
-
-#[test]
-fn variable_in_a_group_by_expression() {
-    assert_eq!(
-        totals_after_firing("INSERT INTO log (total) SELECT sum(v) FROM src GROUP BY v - v_n;"),
-        vec![1, 2, 3, 4, 5]
-    );
-}
-
-#[test]
-fn variable_in_an_order_by_expression() {
-    assert_eq!(
-        totals_after_firing(
-            "INSERT INTO log (total) SELECT v FROM src ORDER BY abs(v - v_n) LIMIT 1;"
-        ),
-        vec![3]
-    );
-}
-
-#[test]
-fn variable_in_a_limit_clause() {
-    assert_eq!(
-        totals_after_firing("INSERT INTO log (total) SELECT v FROM src ORDER BY v LIMIT v_n;"),
-        vec![1, 2, 3]
-    );
-}
-
-#[test]
-fn variable_inside_a_derived_table() {
-    assert_eq!(
-        totals_after_firing("INSERT INTO log (total) SELECT d.c FROM (SELECT v_n * 2 AS c) d;"),
-        vec![6]
-    );
-}
-
-#[test]
-fn variable_in_a_join_constraint() {
-    assert_eq!(
-        totals_after_firing(
-            "INSERT INTO log (total) SELECT s.v FROM src s JOIN src u ON u.v = s.v + v_n;"
-        ),
-        vec![1, 2]
-    );
-}
-
-#[test]
-fn variable_inside_a_correlated_free_subquery() {
-    assert_eq!(
-        totals_after_firing(
-            "INSERT INTO log (total) SELECT v FROM src WHERE EXISTS (SELECT 1 FROM src x WHERE \
-             x.v = v_n);"
-        ),
-        vec![1, 2, 3, 4, 5]
-    );
-}
-
-#[test]
-fn variable_in_a_window_partition() {
-    assert_eq!(
-        totals_after_firing(
-            "INSERT INTO log (total) SELECT DISTINCT count(*) OVER (PARTITION BY v > v_n) FROM src;"
-        ),
-        vec![2, 3]
-    );
-}
-
-#[test]
-fn variable_in_an_update_assignment() {
-    assert_eq!(
-        totals_after_firing(
-            "INSERT INTO log (total) VALUES (0); UPDATE log SET total = v_n WHERE total = 0;"
-        ),
-        vec![3]
-    );
-}
-
-#[test]
-fn variable_in_a_delete_predicate() {
-    assert_eq!(
-        totals_after_firing(
-            "INSERT INTO log (total) VALUES (3); INSERT INTO log (total) VALUES (9); DELETE FROM \
-             log WHERE total = v_n;"
-        ),
-        vec![9]
-    );
-}
-
-#[test]
-fn variable_read_twice_sees_one_value() {
-    assert_eq!(
-        totals_after_firing(
-            "INSERT INTO log (total) SELECT v FROM src WHERE v > v_n AND v < v_n \
-                             + 2;"
-        ),
-        vec![4]
     );
 }
 

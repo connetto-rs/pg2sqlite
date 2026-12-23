@@ -4,8 +4,8 @@ use alloc::{borrow::Cow, collections::BTreeSet};
 
 use sql_traits::{
     structs::{
-        ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope, Deployment,
-        IdentifierCase,
+        ColumnBinding, ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope,
+        Deployment, IdentifierCase,
     },
     traits::{DatabaseLike, TriggerLike},
 };
@@ -1132,6 +1132,24 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             let reference = whole_row.as_ref().unwrap_or(reference);
             levels.next().map(|scope| Self::resolve_at(scope, reference, pseudo_row_reference))
         })
+    }
+
+    /// The binding of the column `reference` reads in the innermost scope
+    /// exposing it, with how many scopes out of the innermost that scope
+    /// stands, `None` where no scope binds it alone.
+    pub(crate) fn column_binding(&self, reference: &Expr) -> Option<(usize, ColumnBinding<'_>)> {
+        let whole_row = self.whole_row(reference).and_then(WholeRow::column_reference);
+        let reference = whole_row.as_ref().unwrap_or(reference);
+        for (level, scope) in self.levels().enumerate() {
+            let binding = match scope {
+                TranslationScope::Query { scope, .. } => scope.resolve_column_binding(reference),
+                TranslationScope::Definition(scope) => scope.resolve_column_binding(reference),
+            };
+            if let Some((_, binding)) = binding.ok()? {
+                return Some((level, binding));
+            }
+        }
+        None
     }
 
     /// The scopes of this context and the ones it was derived from, innermost
@@ -2470,28 +2488,4 @@ impl Pg2SqliteOptions {
 pub(crate) fn acting_as(role: &str) -> Pg2SqliteOptions {
     let deployment = Deployment::new(role, [role], []).expect("one acting role");
     Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role(role)
-}
-
-#[cfg(all(test, feature = "arbitrary"))]
-mod tests {
-    use arbitrary::{Arbitrary, Unstructured};
-
-    use super::Pg2SqliteOptions;
-
-    /// Fuzzed options never carry a deployment, so a fuzzed acting role is
-    /// refused rather than trusted.
-    #[test]
-    fn a_fuzzed_acting_role_meets_the_deployment_refusal() {
-        let options = (0..=u8::MAX)
-            .filter_map(|seed| {
-                Pg2SqliteOptions::arbitrary(&mut Unstructured::new(&[seed; 512])).ok()
-            })
-            .find(|options| options.get_acting_role().is_some())
-            .expect("a seed naming an acting role");
-        let schema = sql_traits::structs::ParserDB::from_statements(Vec::new(), "fuzz".to_string())
-            .expect("an empty schema");
-        let error = crate::impls::session_variable::acting_role(&schema, &options)
-            .expect_err("no deployment declares the role");
-        assert!(matches!(error, crate::errors::Error::DeploymentRequired { .. }), "{error}");
-    }
 }

@@ -112,6 +112,7 @@ pub(crate) fn split_clock_checks<'t, DB: sql_traits::traits::DatabaseLike>(
             insert: Enforced::Always,
             update: Enforced::Always,
             judged: Judged::Written,
+            is_check: true,
         });
         *held = None;
     }

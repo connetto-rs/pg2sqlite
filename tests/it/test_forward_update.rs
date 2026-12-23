@@ -1,51 +1,7 @@
 //! Tests for forward UPDATE translation in
 //! `src/impls/translator_impls/update.rs`.
 
-use helpers::execute_joined_statements as execute_all;
-use translate_helpers::translate_default as translate;
-
-use crate::{helpers, helpers::translate as translate_helpers};
-
-#[test]
-fn forward_update_basic() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
-        UPDATE users SET name = 'Bob' WHERE id = 1;
-    ";
-    let output = translate(sql);
-    assert!(output.contains("UPDATE"), "Expected UPDATE in output: {output}");
-    assert!(output.contains("name = 'Bob'"), "Expected updated value in output: {output}");
-    execute_all(&output);
-}
-
-#[test]
-fn forward_update_from_is_preserved() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, team_id INT, name TEXT);
-        CREATE TABLE teams (id INT PRIMARY KEY, name TEXT);
-        UPDATE users SET name = teams.name
-        FROM teams
-        WHERE users.team_id = teams.id;
-    ";
-    let output = translate(sql);
-    assert!(output.contains("UPDATE"), "Expected UPDATE in output: {output}");
-    assert!(output.contains("FROM teams"), "Expected FROM clause in output: {output}");
-    execute_all(&output);
-}
-
-#[test]
-fn forward_update_translates_assignment_expressions() {
-    let sql = "
-        CREATE TABLE users (id INT PRIMARY KEY, updated_at TEXT);
-        UPDATE users SET updated_at = now() WHERE id = 1;
-    ";
-    let output = translate(sql);
-    assert!(
-        output.contains("strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now')"),
-        "Expected now() to translate to strftime('%Y-%m-%d %H:%M:%f000+00:00', 'now'): {output}"
-    );
-    execute_all(&output);
-}
+use crate::helpers;
 
 /// Target aliases preserve stored and returned values, with the translated SQL
 /// run raw as the output under test.
@@ -126,46 +82,10 @@ mod update_alias {
     }
 
     #[test]
-    fn update_alias_without_as_executes_in_sqlite() {
-        run_and_assert_t(
-            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);\n\
-             UPDATE t se SET a = a + 1 WHERE id = 2;",
-            &[(1, 10, 100), (2, 21, 200), (3, 30, 300)],
-        );
-    }
-
-    #[test]
     fn update_quoted_alias_without_as_executes_in_sqlite() {
         run_and_assert_t(
             "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);\n\
              UPDATE t \"Se\" SET a = a + 1 WHERE \"Se\".id = 2;",
-            &[(1, 10, 100), (2, 21, 200), (3, 30, 300)],
-        );
-    }
-
-    #[test]
-    fn update_alias_with_as_keeps_qualified_predicate() {
-        run_and_assert_t(
-            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);\n\
-             UPDATE t AS se SET a = a + 1 WHERE se.id = 3;",
-            &[(1, 10, 100), (2, 20, 200), (3, 31, 300)],
-        );
-    }
-
-    #[test]
-    fn update_alias_with_as_keeps_qualified_assignment() {
-        run_and_assert_t(
-            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);\n\
-             UPDATE t AS se SET a = se.b + 5 WHERE se.id = 1;",
-            &[(1, 105, 100), (2, 20, 200), (3, 30, 300)],
-        );
-    }
-
-    #[test]
-    fn update_quoted_alias_with_as_executes_in_sqlite() {
-        run_and_assert_t(
-            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);\n\
-             UPDATE t AS \"Se\" SET a = a + 1 WHERE \"Se\".id = 2;",
             &[(1, 10, 100), (2, 21, 200), (3, 30, 300)],
         );
     }

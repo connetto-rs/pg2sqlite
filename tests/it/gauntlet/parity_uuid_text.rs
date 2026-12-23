@@ -11,10 +11,10 @@ use diesel::{
     sql_types::{Nullable, Text},
     sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation, postgres_error};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation, postgres_error};
 use rosetta_uuid::Uuid;
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 const SCHEMA: &str = "CREATE TABLE ids (id INTEGER PRIMARY KEY, u UUID, v UUID);";
 
@@ -50,7 +50,7 @@ fn options() -> Pg2SqliteOptions {
 /// Translates `source` and applies every statement, answering the error of the
 /// first one SQLite refuses.
 fn apply_translated(connection: &mut SqliteConnection, source: &str) -> QueryResult<()> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(source)
         .expect("parse the source")
         .translate_to_sql(&options())
@@ -77,7 +77,7 @@ fn probe_query(expression: &str, id: u8) -> String {
 
 fn sqlite_answer(sqlite: &mut SqliteConnection, expression: &str, id: u8) -> Option<String> {
     let source = format!("{SCHEMA}{};", probe_query(expression, id));
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&source)
         .expect("parse probe")
         .translate_to_sql(&options())
@@ -94,7 +94,7 @@ fn sqlite_answer(sqlite: &mut SqliteConnection, expression: &str, id: u8) -> Opt
 #[test]
 fn a_blob_uuid_converts_to_text_as_postgresql_prints_it() {
     let mut pg = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut pg, &format!("{SCHEMA}{SEEDS}"))
+    postgres_harness::apply(pg.connection(), &format!("{SCHEMA}{SEEDS}"))
         .expect("apply schema and seeds to PostgreSQL");
     let mut sqlite = establish_connection();
     apply_translated(&mut sqlite, &format!("{SCHEMA}{SEEDS}")).expect("seed SQLite");
@@ -104,7 +104,7 @@ fn a_blob_uuid_converts_to_text_as_postgresql_prints_it() {
         .flat_map(|expression| (1..=3).map(move |id| (*expression, id)))
         .filter_map(|(expression, id)| {
             let expected = diesel::sql_query(probe_query(expression, id))
-                .get_result::<Val>(&mut pg)
+                .get_result::<Val>(pg.connection())
                 .unwrap_or_else(|error| panic!("PostgreSQL refused {expression}: {error}"))
                 .val;
             let actual = sqlite_answer(&mut sqlite, expression, id);
@@ -141,10 +141,10 @@ mod schema {
 
 fn postgres_message(parent: Option<Uuid>) -> String {
     let mut pg = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut pg, GUARDED).expect("apply the trigger to PostgreSQL");
+    postgres_harness::apply(pg.connection(), GUARDED).expect("apply the trigger to PostgreSQL");
     diesel::insert_into(schema::resources::table)
         .values((schema::resources::id.eq(1), schema::resources::parent.eq(parent)))
-        .execute(&mut pg)
+        .execute(pg.connection())
         .expect_err("the trigger aborts on PostgreSQL")
         .to_string()
 }

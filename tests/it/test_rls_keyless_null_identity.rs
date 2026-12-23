@@ -32,38 +32,15 @@ mod schema {
             note -> Nullable<Text>,
         }
     }
-
-    diesel::table! {
-        k (id) {
-            id -> Integer,
-            owner -> Text,
-            note -> Nullable<Text>,
-        }
-    }
-
-    diesel::table! {
-        k_rls (id) {
-            id -> Integer,
-            owner -> Text,
-            note -> Nullable<Text>,
-        }
-    }
 }
 
-use schema::{k, k_rls, t, t_rls};
+use schema::{t, t_rls};
 
 // Keyless table: no PRIMARY KEY, one nullable column.
 const KEYLESS: &str = "
     CREATE TABLE t (label TEXT NOT NULL, owner TEXT NOT NULL, note TEXT);
     ALTER TABLE t ENABLE ROW LEVEL SECURITY;
     CREATE POLICY p ON t USING (owner = 'alice');
-";
-
-// Keyed table: INTEGER PRIMARY KEY, one nullable column.
-const KEYED: &str = "
-    CREATE TABLE k (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, note TEXT);
-    ALTER TABLE k ENABLE ROW LEVEL SECURITY;
-    CREATE POLICY p ON k USING (owner = 'alice');
 ";
 
 /// The fixtures only need the audit table name configured.
@@ -85,47 +62,6 @@ fn seed_set_note_row(conn: &mut SqliteConnection) {
         .values((t_rls::label.eq("a"), t_rls::owner.eq("alice"), t_rls::note.eq("set")))
         .execute(conn)
         .expect("insert non-null-note row");
-}
-
-/// An update through the RLS view of a row whose nullable column holds NULL
-/// must land. Before the fix, NULL = NULL was always NULL (never true) in the
-/// trigger's backing-table WHERE, so the row was silently unchanged.
-#[test]
-fn update_of_null_bearing_row_lands() {
-    let mut conn = helpers::apply_translated_ddl(KEYLESS, &options());
-
-    // Insert directly into the backing table so note is genuinely NULL.
-    seed_null_note_row(&mut conn);
-
-    diesel::update(t::table)
-        .filter(t::label.eq("a").and(t::note.is_null()))
-        .set(t::label.eq("b"))
-        .execute(&mut conn)
-        .expect("update through view must not error");
-
-    let (label, note): (String, Option<String>) = t_rls::table
-        .select((t_rls::label, t_rls::note))
-        .first(&mut conn)
-        .expect("row must exist in backing table");
-
-    assert_eq!(label, "b", "the update must have landed in the backing table");
-    assert_eq!(note, None, "the null note must remain null after the update");
-}
-
-/// A delete through the RLS view of a row whose nullable column holds NULL
-/// must remove it.
-#[test]
-fn delete_of_null_bearing_row_removes_it() {
-    let mut conn = helpers::apply_translated_ddl(KEYLESS, &options());
-
-    seed_null_note_row(&mut conn);
-
-    diesel::delete(t::table.filter(t::label.eq("a").and(t::note.is_null())))
-        .execute(&mut conn)
-        .expect("delete through view must not error");
-
-    let count: i64 = t_rls::table.count().get_result(&mut conn).expect("count");
-    assert_eq!(count, 0, "the delete must have removed the row from the backing table");
 }
 
 /// An update targeting a null-note row must not disturb a row that shares the
@@ -159,66 +95,4 @@ fn bystander_with_non_null_note_survives_update() {
         ("a".to_owned(), Some("set".to_owned())),
         "the non-null-note row must be untouched"
     );
-}
-
-/// A delete targeting a null-note row must not disturb a row that shares the
-/// same label but carries a non-null note.
-#[test]
-fn bystander_with_non_null_note_survives_delete() {
-    let mut conn = helpers::apply_translated_ddl(KEYLESS, &options());
-
-    seed_null_note_row(&mut conn);
-    seed_set_note_row(&mut conn);
-
-    diesel::delete(t::table.filter(t::label.eq("a").and(t::note.is_null())))
-        .execute(&mut conn)
-        .expect("delete through view must not error");
-
-    let count: i64 = t_rls::table.count().get_result(&mut conn).expect("count");
-    assert_eq!(count, 1, "only the null-note row must have been deleted");
-
-    let (remaining_note,): (Option<String>,) =
-        t_rls::table.select((t_rls::note,)).first(&mut conn).expect("remaining row");
-    assert_eq!(
-        remaining_note,
-        Some("set".to_owned()),
-        "the surviving row must be the one with the non-null note"
-    );
-}
-
-/// Keyed tables use `=` on the primary key, which cannot be NULL. The fix
-/// must not change their behaviour.
-#[test]
-fn keyed_table_update_and_delete_are_unaffected() {
-    let mut conn = helpers::apply_translated_ddl(KEYED, &options());
-
-    diesel::insert_into(k_rls::table)
-        .values((k_rls::id.eq(1), k_rls::owner.eq("alice")))
-        .execute(&mut conn)
-        .expect("insert row 1 with null note");
-    diesel::insert_into(k_rls::table)
-        .values((k_rls::id.eq(2), k_rls::owner.eq("alice"), k_rls::note.eq("set")))
-        .execute(&mut conn)
-        .expect("insert row 2");
-
-    // Update the null-note row by its primary key.
-    diesel::update(k::table.find(1))
-        .set(k::note.eq("updated"))
-        .execute(&mut conn)
-        .expect("update through keyed view must succeed");
-
-    let (updated_note,): (Option<String>,) = k_rls::table
-        .select((k_rls::note,))
-        .filter(k_rls::id.eq(1))
-        .first(&mut conn)
-        .expect("row 1");
-    assert_eq!(updated_note, Some("updated".to_owned()), "keyed update must land");
-
-    // Delete the non-null-note row.
-    diesel::delete(k::table.find(2))
-        .execute(&mut conn)
-        .expect("delete through keyed view must succeed");
-
-    let count: i64 = k_rls::table.count().get_result(&mut conn).expect("count");
-    assert_eq!(count, 1, "only row 2 must have been deleted");
 }

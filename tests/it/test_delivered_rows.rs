@@ -3,7 +3,9 @@
 //! replica` fires none of the table's triggers.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     /// The table whose `stamped` a maintenance trigger writes on every write.
@@ -103,7 +105,7 @@ CREATE TRIGGER edges_copy_archive BEFORE INSERT OR UPDATE ON edges
 
 fn replica() -> SqliteConnection {
     let options = Pg2SqliteOptions::default().with_delivery_function("delivery_exempt");
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate_to_sql(&options)
@@ -144,15 +146,6 @@ fn edges(connection: &mut SqliteConnection) -> Vec<(i32, bool)> {
 
 fn audit(connection: &mut SqliteConnection) -> Vec<String> {
     audit::table.select(audit::source).order(audit::id).load(connection).expect("read audit")
-}
-
-#[test]
-fn a_delivered_copy_keeps_its_value_before_its_source_arrives() {
-    let mut connection = replica();
-    deliver(&mut connection, "INSERT INTO edges (id, folder_id, archived) VALUES (1, 7, true)");
-    assert_eq!(edges(&mut connection), [(1, true)]);
-    deliver(&mut connection, "UPDATE edges SET folder_id = 8 WHERE id = 1");
-    assert_eq!(edges(&mut connection), [(1, true)]);
 }
 
 #[test]

@@ -64,8 +64,8 @@ use crate::{
         },
         session_variable,
         translator_impls::off_replica::row_write,
+        trigger_function::trigger_function,
     },
-    traits::schema::trigger_function,
 };
 
 /// The shared stack of ownership, statement, and invocation frames.

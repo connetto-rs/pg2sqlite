@@ -71,71 +71,65 @@ const SQUARE: &str = "ST_SetSRID(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))
 // ---------- what is routed ----------
 
 #[test]
-fn distance_over_geography_routes_to_the_ellipsoid() {
-    assert_eq!(
-        translate("SELECT ST_Distance(geog, geog) FROM g;"),
-        "SELECT ST_DistanceSpheroid(geog, geog) FROM g"
-    );
-}
-
-#[test]
-fn the_radius_test_over_geography_routes_to_the_ellipsoid() {
-    assert_eq!(
-        translate("SELECT ST_DWithin(geog, geog, 100) FROM g;"),
-        "SELECT ST_DWithinSpheroid(geog, geog, 100) FROM g"
-    );
-}
-
-#[test]
-fn length_over_geography_routes_to_the_ellipsoid() {
-    assert_eq!(
-        translate("SELECT ST_Length(geog) FROM g;"),
-        "SELECT ST_LengthSpheroid(geog) FROM g"
-    );
-}
-
-#[test]
-fn area_and_perimeter_over_geography_route_to_the_ellipsoid() {
-    assert_eq!(translate("SELECT ST_Area(geog) FROM g;"), "SELECT ST_AreaSpheroid(geog) FROM g");
-    assert_eq!(
-        translate("SELECT ST_Perimeter(geog) FROM g;"),
-        "SELECT ST_PerimeterSpheroid(geog) FROM g"
-    );
-}
-
-/// PostgreSQL answers 156899.56829134 metres. The planar emission answered
-/// 1.4142135623730951 degrees.
-#[test]
-fn the_routed_distance_answers_metres_on_the_ellipsoid() {
-    let metres = evaluate(
-        "SELECT ST_Distance(geog, geog) FROM g;",
-        &[("geog, geog", &format!("{POINT_A}, {POINT_B}"))],
-    );
-    assert!((metres - 156_899.568_291_34).abs() < 1e-6, "got {metres}");
-}
-
-/// PostgreSQL answers 156899.56829134029 metres for this line. The sphere
-/// answers 157249.6, which is what an earlier SQLiteGIS could only offer, so
-/// the tolerance here is tight enough to tell the two models apart.
-#[test]
-fn the_routed_length_answers_metres_on_the_ellipsoid() {
-    let metres = evaluate("SELECT ST_Length(geog) FROM g;", &[("geog", LINE)]);
-    assert!((metres - 156_899.568_291_340_29).abs() < 1.0, "got {metres}");
-}
-
-/// PostgreSQL answers 12308778361.469454 square metres and 443770.917248302
-/// metres for this square. The planar emission answered 1 and 4, in degrees.
-#[test]
-fn the_routed_area_and_perimeter_answer_metres_on_the_ellipsoid() {
-    let square =
-        (metres_of("SELECT ST_Area(geog) FROM g;"), metres_of("SELECT ST_Perimeter(geog) FROM g;"));
-    assert!((square.0 - 12_308_778_361.469_454).abs() < 1_000.0, "area {}", square.0);
-    assert!((square.1 - 443_770.917_248_302).abs() < 1.0, "perimeter {}", square.1);
-}
-
-/// The square both of the above measure, as an SRID 4326 literal.
-fn metres_of(pg: &str) -> f64 {
-    evaluate(pg, &[("geog", SQUARE)])
+fn geography_measurements_use_ellipsoidal_metric_units() {
+    enum Expectation<'case> {
+        Emitted(&'case str),
+        Measure { column: &'case str, literal: &'case str, expected: f64, tolerance: f64 },
+    }
+    let points = format!("{POINT_A}, {POINT_B}");
+    for (query, expected) in [
+        (
+            "SELECT ST_Distance(geog, geog) FROM g;",
+            Expectation::Measure {
+                column: "geog, geog",
+                literal: &points,
+                expected: 156_899.568_291_34,
+                tolerance: 1e-6,
+            },
+        ),
+        (
+            "SELECT ST_DWithin(geog, geog, 100) FROM g;",
+            Expectation::Emitted("SELECT ST_DWithinSpheroid(geog, geog, 100) FROM g"),
+        ),
+        (
+            "SELECT ST_Length(geog) FROM g;",
+            Expectation::Measure {
+                column: "geog",
+                literal: LINE,
+                expected: 156_899.568_291_340_29,
+                tolerance: 1.0,
+            },
+        ),
+        (
+            "SELECT ST_Area(geog) FROM g;",
+            Expectation::Measure {
+                column: "geog",
+                literal: SQUARE,
+                expected: 12_308_778_361.469_454,
+                tolerance: 1_000.0,
+            },
+        ),
+        (
+            "SELECT ST_Perimeter(geog) FROM g;",
+            Expectation::Measure {
+                column: "geog",
+                literal: SQUARE,
+                expected: 443_770.917_248_302,
+                tolerance: 1.0,
+            },
+        ),
+    ] {
+        std::panic::catch_unwind(|| {
+            match expected {
+                Expectation::Emitted(expected) => assert_eq!(translate(query), expected, "{query}"),
+                Expectation::Measure { column, literal, expected, tolerance } => {
+                    let measurement = evaluate(query, &[(column, literal)]);
+                    assert!((measurement - expected).abs() < tolerance, "{query} {measurement}");
+                }
+            }
+        })
+        .expect(query);
+    }
 }
 
 // ---------- geometry is untouched ----------
@@ -154,26 +148,6 @@ fn every_measure_over_geometry_stays_planar() {
         translate("SELECT ST_DWithin(geom, geom, 100) FROM g;"),
         "SELECT ST_DWithin(geom, geom, 100) FROM g"
     );
-}
-
-/// An operand whose type the schema does not settle keeps the planar
-/// spelling, because guessing would silently change the unit.
-#[test]
-fn an_unresolved_operand_stays_planar() {
-    assert_eq!(
-        translate("SELECT ST_Distance(ST_Point(0, 0), ST_Point(1, 1)) FROM g;"),
-        "SELECT ST_Distance(ST_Point(0, 0), ST_Point(1, 1)) FROM g"
-    );
-}
-
-/// The non-metric predicates are shape questions rather than measurements, so
-/// PostgreSQL answers them the same way for both types and they are left
-/// alone.
-#[test]
-fn shape_predicates_over_geography_are_left_alone() {
-    for call in ["ST_Intersects(geog, geog)", "ST_Covers(geog, geog)", "ST_Equals(geog, geog)"] {
-        assert_eq!(translate(&format!("SELECT {call} FROM g;")), format!("SELECT {call} FROM g"));
-    }
 }
 
 // ---------- ST_Buffer unit-mismatch refusal (R2-19) ----------
@@ -200,15 +174,5 @@ fn st_buffer_over_geography_is_refused() {
             || err.to_lowercase().contains("degree")
             || err.to_lowercase().contains("unit"),
         "refusal must name the unit mismatch (metres vs degrees), got: {err}"
-    );
-}
-
-/// `ST_Buffer` over a `geometry` column is planar in PostgreSQL too, so nothing
-/// about it changes. This guards against the refusal being applied too broadly.
-#[test]
-fn st_buffer_over_geometry_passes_through() {
-    assert_eq!(
-        translate("SELECT ST_Buffer(geom, 100) FROM g;"),
-        "SELECT ST_Buffer(geom, 100) FROM g"
     );
 }

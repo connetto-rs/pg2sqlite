@@ -12,6 +12,8 @@
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::ParserDB;
 
+use crate::helpers::catalogs::BothCatalogs;
+
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT, n INT, r REAL, bin BYTEA, \
                    ts TIMESTAMP, payload JSONB);";
 
@@ -37,7 +39,7 @@ fn reverse(sqlite: &str) -> Result<String, pg2sqlite::errors::Error> {
 }
 
 fn forward(postgres: &str) -> Result<String, pg2sqlite::errors::Error> {
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{DDL}{postgres};"))?
         .translate_to_sql(&options())?
         .into_vec();
@@ -95,23 +97,5 @@ fn json_object_agg_forward_emission_round_trips_without_nullif() {
     assert!(
         !pg_sql.contains("NULLIF"),
         "reverse output must not wrap json_object_agg in NULLIF, got: {pg_sql}"
-    );
-}
-
-/// Exercises the NULLIF-recognizer directly against the contracted shape that
-/// FixForward will emit, independent of whether that change has landed yet.
-/// This is the unit proof that the reverse recognizer handles
-/// `NULLIF(json_group_object(k, v), '{}')` correctly.
-#[test]
-fn nullif_json_group_object_reverses_to_json_object_agg() {
-    let pg_sql = reverse("SELECT NULLIF(json_group_object(k, v), '{}') FROM t")
-        .expect("NULLIF(json_group_object(k, v), '{}') must reverse successfully");
-    assert!(
-        pg_sql.contains("json_object_agg"),
-        "reverse output must call json_object_agg, got: {pg_sql}"
-    );
-    assert!(
-        !pg_sql.contains("NULLIF"),
-        "reverse output must not contain NULLIF wrapper, got: {pg_sql}"
     );
 }

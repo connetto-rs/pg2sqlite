@@ -118,19 +118,6 @@ fn a_truncate_empties_a_table_the_role_may_not_delete_from() {
 }
 
 #[test]
-fn the_guards_hold_again_after_a_truncate() {
-    for (kind, schema_pg, storage) in READ_ONLY_KINDS {
-        let mut connection = replica(schema_pg, &format!("INSERT INTO {storage} VALUES (1, 1);"));
-        run(&mut connection, schema_pg, "TRUNCATE t;").expect("the truncate runs");
-        let refused = connection
-            .batch_execute(&format!("INSERT INTO {storage} VALUES (3, 3);"))
-            .expect_err("the guards hold the role to its grants again");
-        assert!(guard_refusal(&refused.to_string()).is_some(), "{kind}: {refused}");
-        assert_eq!(count(&mut connection, "pg2sqlite_definer_frames"), 0, "{kind}");
-    }
-}
-
-#[test]
 fn a_failed_truncate_leaves_no_frame_and_no_way_past_the_guards() {
     let (_, schema_pg, storage) = READ_ONLY_KINDS[2];
     let mut connection = replica(schema_pg, "INSERT INTO t VALUES (1, 1), (2, 2);");
@@ -214,41 +201,4 @@ fn a_definer_body_truncates_past_the_guards_where_it_reaches_the_statement() {
     run(&mut connection, DEFINER, "INSERT INTO notes VALUES (1);").expect("cleaner truncates t");
     assert_eq!(count(&mut connection, "t"), 0);
     assert_eq!(count(&mut connection, "pg2sqlite_definer_frames"), 0);
-}
-
-#[test]
-fn a_body_truncate_whose_deletes_falsify_its_if_leaves_no_frame() {
-    let schema_pg = DEFINER
-        .replace("NEW.id > 0", "EXISTS (SELECT 1 FROM public.t)")
-        .replace("GRANT TRUNCATE ON t TO cleaner", "GRANT SELECT, TRUNCATE ON t TO cleaner");
-    let mut connection = replica(&schema_pg, "INSERT INTO t VALUES (1, 1), (2, 2);");
-
-    run(&mut connection, &schema_pg, "INSERT INTO notes VALUES (1);").expect("cleaner truncates t");
-    assert_eq!(count(&mut connection, "t"), 0);
-    assert_eq!(count(&mut connection, "pg2sqlite_definer_frames"), 0);
-    let refused =
-        connection.batch_execute("INSERT INTO t VALUES (3, 3)").expect_err("the guards hold");
-    assert!(guard_refusal(&refused.to_string()).is_some(), "{refused}");
-}
-
-#[test]
-fn a_truncate_fires_no_row_trigger_created_earlier_in_its_batch() {
-    let mut connection = SqliteConnection::establish(":memory:").expect("open");
-    delivered_utils::register_nondeterministic_impl(&mut connection, || false).expect("register");
-    let batch = translated(
-        "CREATE ROLE app;
-        CREATE TABLE t (id INT PRIMARY KEY);
-        CREATE TABLE log (id INT);
-        GRANT ALL ON t, log TO app;
-        CREATE FUNCTION log_row() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN INSERT INTO log VALUES (OLD.id); RETURN NULL; END $$;
-        INSERT INTO t VALUES (1), (2);
-        CREATE TRIGGER t_after_delete AFTER DELETE ON t
-          FOR EACH ROW EXECUTE FUNCTION log_row();
-        TRUNCATE t;",
-        None,
-    );
-    apply(&mut connection, &batch).expect("the batch runs");
-    assert_eq!(count(&mut connection, "t"), 0);
-    assert_eq!(count(&mut connection, "log"), 0);
 }

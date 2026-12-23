@@ -3,8 +3,18 @@
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Script};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 /// Translates `sql` with the default options, expecting both steps to succeed.
 pub fn script(sql: &str) -> Script<String> {
+    BothCatalogs::default()
+        .sql(sql)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("translate")
+}
+
+pub fn script_parserdb(sql: &str) -> Script<String> {
     Pg2Sqlite::default()
         .sql(sql)
         .expect("parse")

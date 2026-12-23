@@ -13,12 +13,15 @@
 
 #![allow(clippy::too_many_lines)]
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 /// Four tables: two FK parents, a child carrying all the constraints, and a
 /// table carrying the table-level NOT NULL clause in its three spellings.
@@ -211,7 +214,7 @@ enum Step {
 /// The step implementation is identical for both connection types; diesel's
 /// typed DSL handles the backend translation.
 macro_rules! runner {
-    ($name:ident, $conn:ty) => {
+    ($name:ident, $conn:ty $(, $access:ident)?) => {
         struct $name {
             connection: $conn,
         }
@@ -226,7 +229,7 @@ macro_rules! runner {
                                     parent_cascade::id.eq(*id),
                                     parent_cascade::label.eq(*label),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertParentRestrict { id, label } => {
@@ -236,7 +239,7 @@ macro_rules! runner {
                                     parent_restrict::id.eq(*id),
                                     parent_restrict::label.eq(*label),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertItem { id, score, name } => {
@@ -247,14 +250,14 @@ macro_rules! runner {
                                     items::score.eq(*score),
                                     items::name.eq(Some(*name)),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertItemWithoutName { id, score } => {
                         Outcome::of(
                             &diesel::insert_into(items::table)
                                 .values((items::id.eq(*id), items::score.eq(*score)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertItemWithCode { id, score, name, code } => {
@@ -266,7 +269,7 @@ macro_rules! runner {
                                     items::name.eq(Some(*name)),
                                     items::code.eq(Some(*code)),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertItemWithShortName { id, score, name, short_name } => {
@@ -278,7 +281,7 @@ macro_rules! runner {
                                     items::name.eq(Some(*name)),
                                     items::short_name.eq(Some(*short_name)),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertItemWithDoubled { id, score, name, doubled_score } => {
@@ -290,7 +293,7 @@ macro_rules! runner {
                                     items::name.eq(Some(*name)),
                                     items::doubled_score.eq(*doubled_score),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertItemWithCascadeId { id, score, name, cascade_id } => {
@@ -302,7 +305,7 @@ macro_rules! runner {
                                     items::name.eq(Some(*name)),
                                     items::cascade_id.eq(Some(*cascade_id)),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertItemWithRestrictId { id, score, name, restrict_id } => {
@@ -314,7 +317,7 @@ macro_rules! runner {
                                     items::name.eq(Some(*name)),
                                     items::restrict_id.eq(Some(*restrict_id)),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertNotNullRow { id, value } => {
@@ -326,7 +329,7 @@ macro_rules! runner {
                                     not_null_tables::named.eq(Some(*value)),
                                     not_null_tables::combined.eq(Some(*value)),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertNotNullNullBare { id } => {
@@ -338,7 +341,7 @@ macro_rules! runner {
                                     not_null_tables::named.eq(Some(*id)),
                                     not_null_tables::combined.eq(Some(*id)),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertNotNullNullNamed { id } => {
@@ -350,7 +353,7 @@ macro_rules! runner {
                                     not_null_tables::named.eq(None::<i32>),
                                     not_null_tables::combined.eq(Some(*id)),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::InsertNotNullNullCombined { id } => {
@@ -362,7 +365,7 @@ macro_rules! runner {
                                     not_null_tables::named.eq(Some(*id)),
                                     not_null_tables::combined.eq(None::<i32>),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::DeleteParentCascade { id } => {
@@ -370,7 +373,7 @@ macro_rules! runner {
                             &diesel::delete(
                                 parent_cascade::table.filter(parent_cascade::id.eq(*id)),
                             )
-                            .execute(&mut self.connection),
+                            .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::DeleteParentRestrict { id } => {
@@ -378,13 +381,13 @@ macro_rules! runner {
                             &diesel::delete(
                                 parent_restrict::table.filter(parent_restrict::id.eq(*id)),
                             )
-                            .execute(&mut self.connection),
+                            .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     Step::CountItems => {
                         let n: i64 = items::table
                             .count()
-                            .get_result(&mut self.connection)
+                            .get_result((&mut self.connection)$(.$access())?)
                             .expect("count items");
                         Outcome::Count(n)
                     }
@@ -392,7 +395,7 @@ macro_rules! runner {
                         let n: i64 = items::table
                             .filter(items::id.eq(*id).and(items::status.eq(Some("pending"))))
                             .count()
-                            .get_result(&mut self.connection)
+                            .get_result((&mut self.connection)$(.$access())?)
                             .expect("count items where status = pending");
                         Outcome::Count(n)
                     }
@@ -400,7 +403,7 @@ macro_rules! runner {
                         let n: i64 = items::table
                             .filter(items::id.eq(*id).and(items::created_at.is_not_null()))
                             .count()
-                            .get_result(&mut self.connection)
+                            .get_result((&mut self.connection)$(.$access())?)
                             .expect("count items where created_at is not null");
                         Outcome::Count(n)
                     }
@@ -408,7 +411,7 @@ macro_rules! runner {
                         let n: i64 = items::table
                             .filter(items::id.eq(*id).and(items::doubled_score.eq(*doubled)))
                             .count()
-                            .get_result(&mut self.connection)
+                            .get_result((&mut self.connection)$(.$access())?)
                             .expect("count items where doubled_score matches");
                         Outcome::Count(n)
                     }
@@ -416,21 +419,21 @@ macro_rules! runner {
                         let n: i64 = items::table
                             .filter(items::cascade_id.eq(Some(*cascade_id)))
                             .count()
-                            .get_result(&mut self.connection)
+                            .get_result((&mut self.connection)$(.$access())?)
                             .expect("count items where cascade_id matches");
                         Outcome::Count(n)
                     }
                     Step::CountParentRestrict => {
                         let n: i64 = parent_restrict::table
                             .count()
-                            .get_result(&mut self.connection)
+                            .get_result((&mut self.connection)$(.$access())?)
                             .expect("count parent_restrict");
                         Outcome::Count(n)
                     }
                     Step::CountNotNullRows => {
                         let n: i64 = not_null_tables::table
                             .count()
-                            .get_result(&mut self.connection)
+                            .get_result((&mut self.connection)$(.$access())?)
                             .expect("count not_null_tables");
                         Outcome::Count(n)
                     }
@@ -440,7 +443,7 @@ macro_rules! runner {
     };
 }
 
-runner!(PgRunner, PgConnection);
+runner!(PgRunner, postgres_harness::ServerDatabase, connection);
 runner!(SqliteRunner, SqliteConnection);
 
 fn scenario() -> Vec<Step> {
@@ -514,13 +517,13 @@ fn scenario() -> Vec<Step> {
 
 fn pg_runner() -> PgRunner {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, SOURCE)
+    postgres_harness::apply(connection.connection(), SOURCE)
         .unwrap_or_else(|e| panic!("apply source to pg: {e}"));
     PgRunner { connection }
 }
 
 fn sqlite_runner() -> SqliteRunner {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(SOURCE)
         .expect("parse source")
         .translate(&options())

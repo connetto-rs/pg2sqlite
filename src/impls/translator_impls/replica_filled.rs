@@ -126,7 +126,8 @@ impl Filled {
                 .collect()
         };
         let dropping = options.is_remove_unsupported_check_constraints_enabled();
-        let check_options = options.without_subqueries();
+        let subquery_free = options.without_subqueries();
+        let check_options = subquery_free.with_catalog_expression();
         let mut taken = Vec::new();
         let mut take = |slot: Slot, check: &CheckConstraint| {
             if check.enforced != Some(false) && self.reads_any(&reads(&check.expr)) {
@@ -177,6 +178,7 @@ impl Filled {
                 insert: Enforced::Always,
                 update: Enforced::Always,
                 judged: Judged::Stored,
+                is_check: true,
             });
             *held = None;
         }
@@ -191,6 +193,7 @@ impl Filled {
                 insert: Enforced::Always,
                 update: Enforced::Always,
                 judged: Judged::Stored,
+                is_check: false,
             });
             slots.push(Slot::Column(column_index, option_index));
         }

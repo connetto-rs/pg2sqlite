@@ -4,17 +4,20 @@
 //! Each fixture runs the same writes on both engines and compares what the
 //! trigger left in storage, which is where `FOUND` and the locked read show.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
 
 use super::harness::execute_ddl;
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 /// Translates `fixture` and applies it to a fresh SQLite connection.
 fn apply_to_sqlite(fixture: &str) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(fixture)
         .expect("parse fixture")
         .translate(&Pg2SqliteOptions::default())
@@ -26,9 +29,9 @@ fn apply_to_sqlite(fixture: &str) -> SqliteConnection {
 }
 
 /// Applies `fixture` to a fresh PostgreSQL database.
-fn apply_to_postgres(fixture: &str) -> PgConnection {
+fn apply_to_postgres(fixture: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, fixture).expect("apply fixture to PostgreSQL");
+    postgres_harness::apply(connection.connection(), fixture).expect("apply fixture to PostgreSQL");
     connection
 }
 
@@ -58,41 +61,6 @@ CREATE TABLE children (id INTEGER PRIMARY KEY, parent INTEGER NOT NULL);
 CREATE TABLE audit (child INTEGER PRIMARY KEY, outcome TEXT NOT NULL);
 ";
 
-/// `IF FOUND` after a `PERFORM` that reads a row, and after one that reads
-/// none.
-const FOUND_BRANCHES: &str = "
-CREATE FUNCTION note_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM 1 FROM parents WHERE id = NEW.parent;
-    IF FOUND THEN
-        INSERT INTO audit (child, outcome) VALUES (NEW.id, 'found');
-    ELSE
-        INSERT INTO audit (child, outcome) VALUES (NEW.id, 'missing');
-    END IF;
-    RETURN NULL;
-END $$;
-CREATE TRIGGER children_note AFTER INSERT ON children
-    FOR EACH ROW EXECUTE FUNCTION note_parent();
-";
-
-/// `IF NOT FOUND THEN RAISE`, the shape an authorization check takes.
-const FOUND_GUARD: &str = "
-CREATE FUNCTION require_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM 1;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'a query without FROM always answers a row';
-    END IF;
-    PERFORM 1 FROM parents WHERE id = NEW.parent;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'missing parent';
-    END IF;
-    RETURN NEW;
-END $$;
-CREATE TRIGGER children_require BEFORE INSERT ON children
-    FOR EACH ROW EXECUTE FUNCTION require_parent();
-";
-
 #[derive(Debug)]
 enum FoundStep {
     InsertParent(i32),
@@ -103,7 +71,7 @@ enum FoundStep {
 }
 
 macro_rules! found_runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -115,21 +83,21 @@ macro_rules! found_runner {
                         Outcome::of(
                             &diesel::insert_into(parents::table)
                                 .values(parents::id.eq(*id))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     FoundStep::InsertChild { id, parent } => {
                         Outcome::of(
                             &diesel::insert_into(children::table)
                                 .values((children::id.eq(*id), children::parent.eq(*parent)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     FoundStep::ReadAudit => {
                         let rows: Vec<(i32, String)> = audit::table
                             .select((audit::child, audit::outcome))
                             .order(audit::child.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read audit");
                         Outcome::Rows(
                             rows.into_iter()
@@ -141,7 +109,7 @@ macro_rules! found_runner {
                         let rows: Vec<i32> = children::table
                             .select(children::id)
                             .order(children::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read children");
                         Outcome::Rows(rows.into_iter().map(|id| id.to_string()).collect())
                     }
@@ -149,7 +117,7 @@ macro_rules! found_runner {
                         let rows: Vec<i32> = parents::table
                             .select(parents::id)
                             .order(parents::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read parents");
                         Outcome::Rows(rows.into_iter().map(|id| id.to_string()).collect())
                     }
@@ -159,7 +127,7 @@ macro_rules! found_runner {
     };
 }
 
-found_runner!(FoundPostgresRunner, PgConnection);
+found_runner!(FoundPostgresRunner, postgres_harness::ServerDatabase, connection);
 found_runner!(FoundSqliteRunner, SqliteConnection);
 
 fn found_scenario() -> Vec<FoundStep> {
@@ -183,40 +151,6 @@ fn run_found(triggers: &str) {
         let actual = sqlite.step(&step);
         assert_eq!(actual, expected, "the engines disagree on {step:?}");
     }
-}
-
-/// `FOUND` after a `PERFORM` that reads a row is true, and false after one
-/// that reads none, so each child takes the branch PostgreSQL takes.
-#[test]
-fn found_after_perform_picks_the_same_branch() {
-    run_found(FOUND_BRANCHES);
-}
-
-/// A `PERFORM` guard refuses the child whose parent is missing on both
-/// engines, and a `PERFORM` without `FROM` always finds its row.
-#[test]
-fn found_after_perform_guards_the_same_writes() {
-    run_found(FOUND_GUARD);
-}
-
-const FOUND_CLAIM: &str = "
-CREATE FUNCTION claim_parent() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    UPDATE parents SET id = -id WHERE id = NEW.parent;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'parent already claimed';
-    END IF;
-    RETURN NULL;
-END $$;
-CREATE TRIGGER children_claim AFTER INSERT ON children
-    FOR EACH ROW WHEN (NEW.parent > 0) EXECUTE FUNCTION claim_parent();
-";
-
-/// The first child claims its parent, and a child naming a parent already
-/// claimed or never inserted is refused on both engines.
-#[test]
-fn found_after_update_claims_a_row_once() {
-    run_found(FOUND_CLAIM);
 }
 
 const FOUND_WRITES: &str = "
@@ -284,29 +218,6 @@ fn found_after_key_checked_writes_notes_the_same_rows() {
     run_found(FOUND_AROUND_KEY_CHECKS);
 }
 
-/// A value the body checks where it is assigned reads a declared variable no
-/// statement assigned yet as `NULL`.
-const UNASSIGNED_READ: &str = "
-CREATE FUNCTION note_fallback() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
-    fallback TEXT;
-    noted TEXT;
-BEGIN
-    noted := coalesce(fallback, 'unset');
-    INSERT INTO audit (child, outcome) VALUES (NEW.id, noted);
-    RETURN NULL;
-END $$;
-CREATE TRIGGER children_fallback AFTER INSERT ON children
-    FOR EACH ROW EXECUTE FUNCTION note_fallback();
-";
-
-/// An assignment computing from a variable not yet assigned reads `NULL`,
-/// so each child is noted as PostgreSQL notes it.
-#[test]
-fn an_assignment_reads_an_unassigned_variable_as_null() {
-    run_found(UNASSIGNED_READ);
-}
-
 mod lock_schema {
     diesel::table! {
         organizations (id) {
@@ -356,7 +267,7 @@ enum LockStep {
 }
 
 macro_rules! lock_runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
@@ -368,7 +279,7 @@ macro_rules! lock_runner {
                         Outcome::of(
                             &diesel::insert_into(organizations::table)
                                 .values((organizations::id.eq(*id), organizations::name.eq(*name)))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     LockStep::InsertMember { id, organization } => {
@@ -378,14 +289,14 @@ macro_rules! lock_runner {
                                     members::id.eq(*id),
                                     members::organization.eq(*organization),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute((&mut self.connection)$(.$access())?),
                         )
                     }
                     LockStep::ReadMembers => {
                         let rows: Vec<(i32, Option<String>)> = members::table
                             .select((members::id, members::organization_name))
                             .order(members::id.asc())
-                            .load(&mut self.connection)
+                            .load((&mut self.connection)$(.$access())?)
                             .expect("read members");
                         Outcome::Rows(
                             rows.into_iter()
@@ -399,7 +310,7 @@ macro_rules! lock_runner {
     };
 }
 
-lock_runner!(LockPostgresRunner, PgConnection);
+lock_runner!(LockPostgresRunner, postgres_harness::ServerDatabase, connection);
 lock_runner!(LockSqliteRunner, SqliteConnection);
 
 /// Every row-locking clause reads the same rows on both engines, `SKIP

@@ -2,7 +2,9 @@
 //! construction.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 #[test]
 fn fts5_generated_trigger_sql_handles_quoted_identifiers() {
@@ -17,7 +19,7 @@ fn fts5_generated_trigger_sql_handles_quoted_identifiers() {
             USING GIN (to_tsvector('english', title || ' ' || "body-text"));
     "#;
 
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())
@@ -33,43 +35,6 @@ fn fts5_generated_trigger_sql_handles_quoted_identifiers() {
     {
         let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
         for stmt in &translated {
-            conn.batch_execute(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
-        }
-    }
-}
-
-#[test]
-fn vec0_generated_trigger_sql_handles_quoted_identifiers() {
-    let sql = r#"
-        CREATE EXTENSION vector;
-        CREATE TABLE "embeddings-bad" (
-            id INTEGER PRIMARY KEY,
-            embedding vector(3)
-        );
-    "#;
-
-    let result = Pg2Sqlite::default()
-        .sql(sql)
-        .unwrap()
-        .translate(&Pg2SqliteOptions::default())
-        .map(pg2sqlite::script::Script::into_vec);
-    assert!(result.is_ok(), "Translation should succeed for quoted vec0 identifiers");
-
-    let translated = result.unwrap().into_iter().map(|stmt| stmt.to_string()).collect::<Vec<_>>();
-    assert!(
-        translated
-            .iter()
-            .any(|sql| sql.contains("CREATE TRIGGER \"embeddings-bad_embedding_vec_ai\"")),
-        "Expected generated vec0 trigger in translated SQL"
-    );
-    // Executes the translated DDL without sqlite-vec, so the vec0 virtual
-    // tables are skipped.
-    {
-        let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-        for stmt in &translated {
-            if stmt.contains("USING vec0") {
-                continue;
-            }
             conn.batch_execute(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
         }
     }

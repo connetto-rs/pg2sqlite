@@ -17,15 +17,16 @@
 //! A superuser and a table owner both bypass row-level security, so the
 //! PostgreSQL side acts as a role holding nothing but DML grants.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
+use diesel::{prelude::*, sqlite::SqliteConnection};
 use helpers::{establish_connection, set_session_user_id};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 use postgres_harness::Outcome;
 use rosetta_uuid::Uuid;
 
 use crate::{
     helpers,
     helpers::{
+        catalogs::BothCatalogs,
         deployment::{caller, deployment},
         postgres as postgres_harness,
     },
@@ -223,7 +224,7 @@ fn scenario() -> Vec<Step> {
 /// same diesel either way, but each connection type needs its own copy, and
 /// spelling out the backend bounds costs more than this does.
 macro_rules! runner {
-    ($name:ident, $conn:ty) => {
+    ($name:ident, $conn:ty, $borrow:expr) => {
         struct $name {
             connection: $conn,
             acting: Uuid,
@@ -234,7 +235,7 @@ macro_rules! runner {
                 for (id, name) in [(alice(), "alice"), (bob(), "bob"), (carol(), "carol")] {
                     diesel::insert_into(users::table)
                         .values((users::id.eq(id), users::name.eq(name)))
-                        .execute(&mut self.connection)
+                        .execute(($borrow)(&mut self.connection))
                         .expect("seed a user");
                 }
             }
@@ -253,7 +254,7 @@ macro_rules! runner {
                                     ownables::title.eq(*title),
                                     ownables::created_by.eq(*creator),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     Step::AddOwner { ownable, owner } => {
@@ -263,7 +264,7 @@ macro_rules! runner {
                                     ownable_owners::ownable_id.eq(*ownable),
                                     ownable_owners::owner_id.eq(*owner),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     Step::AddAdmin { ownable, admin } => {
@@ -275,7 +276,7 @@ macro_rules! runner {
                                     ownable_administrators::administrator_id.eq(*admin),
                                     ownable_administrators::granted_by.eq(granted_by),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     Step::GrantViewer { id, ownable, grantee } => {
@@ -289,13 +290,13 @@ macro_rules! runner {
                                     grants::grantor_id.eq(grantor),
                                     grants::role_id.eq(2_i16),
                                 ))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     Step::VisibleTitles => {
                         let mut titles: Vec<String> = ownables::table
                             .select(ownables::title)
-                            .load(&mut self.connection)
+                            .load(($borrow)(&mut self.connection))
                             .expect("a read through a policy must not error");
                         titles.sort();
                         Outcome::Rows(titles)
@@ -303,7 +304,7 @@ macro_rules! runner {
                     Step::DeleteOwnable { ownable } => {
                         Outcome::of(
                             &diesel::delete(ownables::table.filter(ownables::id.eq(*ownable)))
-                                .execute(&mut self.connection),
+                                .execute(($borrow)(&mut self.connection)),
                         )
                     }
                     Step::StoredOwnables => Outcome::Count(self.stored_count(Stored::Ownables)),
@@ -314,29 +315,33 @@ macro_rules! runner {
     };
 }
 
-runner!(PgRunner, PgConnection);
-runner!(SqliteRunner, SqliteConnection);
+runner!(PgRunner, postgres_harness::ServerDatabase, postgres_harness::ServerDatabase::connection);
+runner!(SqliteRunner, SqliteConnection, std::convert::identity);
 
 impl PgRunner {
     fn become_user(&mut self, user: Uuid) {
         self.acting = user;
         // Vendor-specific session command, not expressible via Diesel DSL.
         diesel::sql_query(format!("SET app.user_id = '{user}'"))
-            .execute(&mut self.connection)
+            .execute(self.connection.connection())
             .expect("set session user");
     }
 
     fn stored_count(&mut self, stored: Stored) -> i64 {
         use schema::{ownable_owners, ownables};
         // Vendor-specific role command to read past RLS.
-        diesel::sql_query("RESET ROLE").execute(&mut self.connection).expect("reset role");
+        diesel::sql_query("RESET ROLE").execute(self.connection.connection()).expect("reset role");
         let count = match stored {
-            Stored::Ownables => ownables::table.count().get_result(&mut self.connection),
-            Stored::Owners => ownable_owners::table.count().get_result(&mut self.connection),
+            Stored::Ownables => ownables::table.count().get_result(self.connection.connection()),
+            Stored::Owners => {
+                ownable_owners::table.count().get_result(self.connection.connection())
+            }
         }
         .expect("count the table");
         // Vendor-specific role restoration.
-        diesel::sql_query("SET ROLE app").execute(&mut self.connection).expect("restore role");
+        diesel::sql_query("SET ROLE app")
+            .execute(self.connection.connection())
+            .expect("restore role");
         count
     }
 }
@@ -370,9 +375,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn sqlite_runner() -> SqliteRunner {
-    let translated = Pg2Sqlite::default()
-        .sql("CREATE ROLE postgres;")
-        .expect("parse the schema owner")
+    let translated = BothCatalogs::default()
         .sql(GROUPS)
         .expect("parse the groups fixture")
         .sql(GRANTS)
@@ -398,16 +401,16 @@ fn sqlite_runner() -> SqliteRunner {
 fn pg_runner() -> PgRunner {
     let mut connection = postgres_harness::fresh_database();
     for script in [GROUPS, GRANTS] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|e| panic!("apply fixture: {e}"));
     }
     // The app role exists cluster-wide; this grants DML on the fixture tables.
-    postgres_harness::apply(&mut connection, PG_ROLE_GRANT).expect("grant DML to app");
+    postgres_harness::apply(connection.connection(), PG_ROLE_GRANT).expect("grant DML to app");
 
     let mut runner = PgRunner { connection, acting: alice() };
     runner.seed_users();
     // Vendor-specific role switch so RLS applies to subsequent queries.
-    diesel::sql_query("SET ROLE app").execute(&mut runner.connection).expect("set role");
+    diesel::sql_query("SET ROLE app").execute(runner.connection.connection()).expect("set role");
     runner.become_user(alice());
     runner
 }

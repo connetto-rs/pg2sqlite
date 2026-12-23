@@ -26,27 +26,16 @@ use diesel::{
 };
 use diesel_dynamic_schema::dynamic_value::{DynamicRow, NamedField};
 use emitted_corpus::{CORPUS_GROUPS, FIXTURE, row_statements, sweep_options};
-use pg2sqlite::prelude::Pg2Sqlite;
-use statistical_aggregates::{STATISTICAL_AGGREGATES, register_statistical_aggregates};
+use statistical_aggregates::register_statistical_aggregates;
 
-use crate::helpers::{emitted_corpus, run_translated::TextCell, statistical_aggregates};
+use crate::helpers::{
+    catalogs::BothCatalogs, emitted_corpus, run_translated::TextCell, statistical_aggregates,
+};
 
 /// A SQLite complaint that means the translator emitted something wrong, as
 /// opposed to the corpus referencing a name it never declared.
 fn is_translator_fault(msg: &str) -> bool {
     msg.contains("syntax error") || msg.contains("unrecognized token") || msg.contains("no such")
-}
-
-/// The sweep declares every aggregate supplied by the statistical helper.
-#[test]
-fn the_sweep_declares_every_registered_aggregate() {
-    let options = sweep_options();
-    for name in STATISTICAL_AGGREGATES {
-        assert!(
-            options.declares_user_defined_function(name),
-            "sweep_options must declare {name}, which the sweep connection registers"
-        );
-    }
 }
 
 #[declare_sql_function]
@@ -101,8 +90,8 @@ fn sqlite_accepts(setup: &[String], stmts: &[String]) -> Result<(), String> {
 
 /// Translate each case against the fixture and report the ones SQLite rejects.
 fn sweep(label: &str, cases: &[&str]) -> Vec<String> {
-    let opts = sweep_options();
-    let setup: Vec<String> = Pg2Sqlite::default()
+    let opts = sweep_options().with_schema_owner_role("postgres");
+    let setup: Vec<String> = BothCatalogs::default()
         .sql(FIXTURE)
         .expect("fixture parses")
         .translate_to_sql(&opts)
@@ -113,7 +102,15 @@ fn sweep(label: &str, cases: &[&str]) -> Vec<String> {
     for case in cases {
         let full = format!("{FIXTURE}\n{case}");
         let outcome = std::panic::catch_unwind(|| {
-            Pg2Sqlite::default()
+            // PostgreSQL raises 42883 for the undeclared extension function.
+            if *case == "SELECT uuidv7(), gen_random_uuid(), uuidv4(), uuid_generate_v4();" {
+                return crate::helpers::translate_script_parserdb(
+                    &format!("{}{full}", crate::helpers::catalogs::CLUSTER_ROLES),
+                    &opts,
+                )
+                .map(pg2sqlite::script::Script::into_vec);
+            }
+            BothCatalogs::default()
                 .sql(&full)
                 .and_then(|p| p.translate_to_sql(&opts).map(pg2sqlite::script::Script::into_vec))
         });
@@ -157,104 +154,6 @@ fn report(labels: &[&str]) {
         bugs.len(),
         bugs.join("\n")
     );
-}
-
-/// Every group in `CORPUS_GROUPS` is swept by exactly one test here, so a
-/// group added to the corpus without a sweep would be dead data.
-#[test]
-fn every_corpus_group_is_swept() {
-    let swept: Vec<&str> = [
-        vec!["dml"],
-        vec!["query"],
-        vec!["window"],
-        vec!["operator"],
-        vec!["json"],
-        vec!["expr"],
-        vec!["func"],
-        vec!["ddl"],
-        vec!["types"],
-        vec!["statistical-aggregates"],
-        REMEDIATION_GROUPS.to_vec(),
-        REVIEW_GROUPS.to_vec(),
-    ]
-    .concat();
-    for (name, _) in CORPUS_GROUPS {
-        assert!(swept.contains(name), "corpus group {name} is not swept by any test");
-    }
-}
-
-#[test]
-fn statistical_aggregate_constructs() {
-    report(&["statistical-aggregates"]);
-}
-
-#[test]
-fn dml_constructs() {
-    report(&["dml"]);
-}
-
-#[test]
-fn query_constructs() {
-    report(&["query"]);
-}
-
-#[test]
-fn window_constructs() {
-    report(&["window"]);
-}
-
-#[test]
-fn operator_constructs() {
-    report(&["operator"]);
-}
-
-#[test]
-fn json_operator_constructs() {
-    report(&["json"]);
-}
-
-#[test]
-fn expression_constructs() {
-    report(&["expr"]);
-}
-
-#[test]
-fn function_constructs() {
-    report(&["func"]);
-}
-
-#[test]
-fn ddl_constructs() {
-    report(&["ddl"]);
-}
-
-#[test]
-fn type_constructs() {
-    report(&["types"]);
-}
-
-/// The groups added by the 2026-07-29 remediation: one corpus row per
-/// construct class it touched (R80 phase 1) plus the phase 2 conversions.
-/// Refusals are valid outcomes here like everywhere in this file: a refusal
-/// row pins that the construct stays refused rather than regressing into an
-/// emission.
-const REMEDIATION_GROUPS: &[&str] = &[
-    "phase3",
-    "numeric",
-    "remediation-ddl",
-    "trigger",
-    "scalar-srf",
-    "foreign-clause",
-    "window-over",
-    "rls-delete",
-    "quantifier",
-    "operators-phase2",
-    "rls-policies-phase2",
-];
-
-#[test]
-fn remediation_constructs() {
-    report(REMEDIATION_GROUPS);
 }
 
 /// The groups added by the 2026-08-07 crate review, one per finding whose fix

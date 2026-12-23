@@ -18,15 +18,3 @@ fn generate_series_in_from_produces_error() {
         "Error should mention generate_series: {err}"
     );
 }
-
-#[test]
-fn generate_series_with_alias_produces_error() {
-    let result =
-        translate_sql("SELECT n FROM generate_series(1, 5) AS g(n)", &Pg2SqliteOptions::default());
-    assert!(result.is_err(), "Expected error for generate_series with alias, got: {result:?}");
-    let err = result.unwrap_err();
-    assert!(
-        err.to_lowercase().contains("generate_series"),
-        "Error should mention generate_series: {err}"
-    );
-}

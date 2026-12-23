@@ -2,13 +2,15 @@
 //! SQLite refuses, keeps the remaining outputs under their own names.
 
 use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// The view reads `n`, the output past the column list, on the database file
 /// and, after reconnecting, through the connection program.
 #[test]
 fn a_partial_cte_column_list_keeps_the_remaining_output_names() {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(
             "CREATE TABLE papers(id INT PRIMARY KEY, n INT);
              INSERT INTO papers VALUES(1, 7);

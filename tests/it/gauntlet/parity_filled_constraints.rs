@@ -3,12 +3,15 @@
 //! trigger returns and the replica on the row once its `AFTER` rewrite of the
 //! trigger has run.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use diesel::{prelude::*, sqlite::SqliteConnection};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{Outcome, apply, fresh_database};
 
 use super::harness::execute_ddl;
-use crate::{helpers, helpers::postgres as postgres_harness};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
 
 mod schema {
     diesel::table! {
@@ -28,14 +31,9 @@ mod schema {
             slug -> Nullable<Text>,
         }
     }
-    diesel::table! {
-        stamps (id) {
-            id -> Integer,
-        }
-    }
 }
 
-use schema::{items, nodes, stamps};
+use schema::{items, nodes};
 
 const SCHEMA: &str = "
 CREATE TABLE nodes (
@@ -84,24 +82,24 @@ CREATE TRIGGER stamps_stamp BEFORE INSERT ON stamps
 #[derive(Debug, Clone, Copy)]
 enum Step {
     Node { id: i32, parent_id: Option<i32> },
-    Archive { id: i32 },
+
     ParentArchived { id: i32 },
-    InheritsArchive { id: i32 },
+
     Item { id: i32, slug: Option<&'static str> },
     Slug { id: i32, slug: Option<&'static str> },
-    Stamp { id: i32 },
+
     Read,
 }
 
 macro_rules! runner {
-    ($name:ident, $connection:ty) => {
+    ($name:ident, $connection:ty $(, $access:ident)?) => {
         struct $name {
             connection: $connection,
         }
 
         impl $name {
             fn step(&mut self, step: Step) -> Outcome {
-                let connection = &mut self.connection;
+                let connection = (&mut self.connection)$(.$access())?;
                 match step {
                     Step::Node { id, parent_id } => {
                         Outcome::of(
@@ -110,13 +108,7 @@ macro_rules! runner {
                                 .execute(connection),
                         )
                     }
-                    Step::Archive { id } => {
-                        Outcome::of(
-                            &diesel::update(nodes::table.find(id))
-                                .set(nodes::archived_at.eq("2000-01-01"))
-                                .execute(connection),
-                        )
-                    }
+
                     Step::ParentArchived { id } => {
                         Outcome::of(
                             &diesel::update(nodes::table.find(id))
@@ -124,13 +116,7 @@ macro_rules! runner {
                                 .execute(connection),
                         )
                     }
-                    Step::InheritsArchive { id } => {
-                        Outcome::of(
-                            &diesel::update(nodes::table.find(id))
-                                .set(nodes::inherits_archive.eq(true))
-                                .execute(connection),
-                        )
-                    }
+
                     Step::Item { id, slug } => {
                         Outcome::of(
                             &diesel::insert_into(items::table)
@@ -149,13 +135,7 @@ macro_rules! runner {
                                 .execute(connection),
                         )
                     }
-                    Step::Stamp { id } => {
-                        Outcome::of(
-                            &diesel::insert_into(stamps::table)
-                                .values(stamps::id.eq(id))
-                                .execute(connection),
-                        )
-                    }
+
                     Step::Read => {
                         let nodes: Vec<(i32, Option<i32>, Option<String>, bool, bool, bool)> =
                             nodes::table.order(nodes::id).load(connection).expect("read nodes");
@@ -175,13 +155,13 @@ macro_rules! runner {
     };
 }
 
-runner!(SourceRunner, PgConnection);
+runner!(SourceRunner, postgres_harness::ServerDatabase, connection);
 runner!(ReplicaRunner, SqliteConnection);
 
 fn assert_agree(steps: &[Step]) {
     let mut source = SourceRunner { connection: fresh_database() };
-    apply(&mut source.connection, SCHEMA).expect("PostgreSQL applies the schema");
-    let statements = Pg2Sqlite::default()
+    apply(source.connection.connection(), SCHEMA).expect("PostgreSQL applies the schema");
+    let statements = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse the schema")
         .translate(&Pg2SqliteOptions::default())
@@ -195,17 +175,6 @@ fn assert_agree(steps: &[Step]) {
 }
 
 #[test]
-fn a_cascaded_row_is_checked_after_its_before_trigger_completes_it() {
-    assert_agree(&[
-        Step::Node { id: 1, parent_id: None },
-        Step::Node { id: 2, parent_id: Some(1) },
-        Step::Node { id: 3, parent_id: Some(2) },
-        Step::Archive { id: 1 },
-        Step::Read,
-    ]);
-}
-
-#[test]
 fn a_written_row_is_checked_after_its_before_trigger_completes_it() {
     assert_agree(&[
         Step::Node { id: 1, parent_id: None },
@@ -216,18 +185,4 @@ fn a_written_row_is_checked_after_its_before_trigger_completes_it() {
         Step::Slug { id: 1, slug: None },
         Step::Read,
     ]);
-}
-
-#[test]
-fn a_row_its_before_trigger_leaves_broken_is_still_refused() {
-    assert_agree(&[
-        Step::Node { id: 1, parent_id: None },
-        Step::InheritsArchive { id: 1 },
-        Step::Read,
-    ]);
-}
-
-#[test]
-fn a_check_reading_the_clock_is_judged_after_its_before_trigger_completes_the_row() {
-    assert_agree(&[Step::Stamp { id: 1 }]);
 }

@@ -1,10 +1,10 @@
 //! PostgreSQL regex parity over nullable text.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, RegexFunctions};
+use pg2sqlite::prelude::{Pg2SqliteOptions, RegexFunctions};
 
 use super::harness::apply_with_seed;
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 diesel::table! { regex_texts (id) { id -> Integer, content -> Nullable<Text>, } }
 diesel::table! { regex_matches (id) { id -> Integer, } }
@@ -69,9 +69,10 @@ fn regex_constant_patterns_match_postgresql_rows() {
                  CREATE VIEW regex_matches AS SELECT id FROM regex_texts WHERE content {operator} '{pattern}';"
             );
             let mut source = postgres_harness::fresh_database();
-            postgres_harness::apply(&mut source, &document).expect("apply PostgreSQL schema");
-            seed!(&mut source);
-            let translated = Pg2Sqlite::default()
+            postgres_harness::apply(source.connection(), &document)
+                .expect("apply PostgreSQL schema");
+            seed!(source.connection());
+            let translated = BothCatalogs::default()
                 .sql(&document)
                 .expect("parse")
                 .translate(&options)
@@ -84,7 +85,7 @@ fn regex_constant_patterns_match_postgresql_rows() {
             let expected = regex_matches::table
                 .select(regex_matches::id)
                 .order(regex_matches::id)
-                .load::<i32>(&mut source)
+                .load::<i32>(source.connection())
                 .expect("PostgreSQL matched rows");
             let actual = regex_matches::table
                 .select(regex_matches::id)

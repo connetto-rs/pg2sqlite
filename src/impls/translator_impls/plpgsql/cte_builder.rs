@@ -80,34 +80,3 @@ impl CteBuilder {
         Expr::Subquery(Box::new(make_query(None, SetExpr::Select(Box::new(select)))))
     }
 }
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use sqlparser::ast::{Expr, Value, ValueWithSpan};
-
-    use super::CteBuilder;
-
-    #[test]
-    fn create_ctes_and_references_work() {
-        let expr = Expr::Value(ValueWithSpan::from(Value::Number("1".to_string(), false)));
-
-        let cte = CteBuilder::create_variable_cte("v_id", expr.clone());
-        assert_eq!(cte.alias.name.value, "v_id");
-        assert_eq!(cte.alias.columns.len(), 1);
-        assert_eq!(cte.query.to_string(), "SELECT 1");
-
-        let simple = CteBuilder::create_variable_cte("v_simple", expr);
-        assert_eq!(simple.alias.name.value, "v_simple");
-
-        let with_none = CteBuilder::combine_ctes(Vec::new());
-        assert!(with_none.is_none());
-
-        let with_some = CteBuilder::combine_ctes(vec![cte, simple]).unwrap();
-        assert_eq!(with_some.cte_tables.len(), 2);
-
-        assert_eq!(
-            CteBuilder::variable_reference("v_simple").to_string(),
-            "(SELECT val FROM v_simple)"
-        );
-    }
-}

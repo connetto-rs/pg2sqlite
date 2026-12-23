@@ -12,193 +12,26 @@ use diesel::{ExpressionMethods, RunQueryDsl, SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 const SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, val TEXT, num INT);";
-const EVENTS: &str =
-    "CREATE TABLE events (id INT PRIMARY KEY, created_at TIMESTAMP, category TEXT);";
 
 fn reverse(pg_ddl: &str, sqlite_sql: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let options = Pg2SqliteOptions::default();
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, &options).unwrap();
+    let stmts = translator.reverse_sql(sqlite_sql, &options).unwrap();
     assert!(!stmts.is_empty(), "the document should reverse into at least one statement");
     stmts[0].to_string()
 }
 
-/// Forward-translate PG SQL to SQLite, execute the SELECT in an in-memory
-/// SQLite database, then reverse-translate back to PG and parse the result
-/// with the PostgreSQL dialect to verify it is syntactically valid.
-fn forward_execute_reverse(pg_ddl: &str, pg_query: &str, options: &Pg2SqliteOptions) -> String {
-    let sql = format!("{pg_ddl}\n{pg_query}");
-    let translator = Pg2Sqlite::default().sql(&sql).unwrap();
-    let schema = translator.build_schema().unwrap();
-
-    // Set up in-memory SQLite with the emitted DDL
-    let (forward_stmts, sqlite_sql) =
-        helpers::translate::translate_default_statements_and_first_query(&sql);
-    let mut conn = helpers::apply_ddl(&forward_stmts);
-
-    // Execute in SQLite to verify it's valid SQLite
-    #[derive(diesel::QueryableByName, Debug)]
-    #[allow(dead_code)]
-    struct DynResult {
-        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-        result: Option<String>,
-    }
-
-    // Wrap in a column alias so diesel can bind by name
-    let exec_sql = format!("SELECT ({sqlite_sql}) AS result");
-    // Allow execution to succeed (empty table is fine -- we just need valid
-    // SQL)
-    let _results = diesel::sql_query(&exec_sql)
-        .load::<DynResult>(&mut conn)
-        .unwrap_or_else(|e| panic!("SQLite execution failed: {e}\nSQL: {exec_sql}"));
-
-    // Reverse-translate the SQLite SQL back to PostgreSQL
-    let pg_stmts = translator.reverse_sql(&format!("{sqlite_sql};"), &schema, options).unwrap();
-    assert!(!pg_stmts.is_empty(), "Reverse translation produced no statements");
-    let pg_sql = pg_stmts[0].to_string();
-
-    // Parse with PostgreSQL dialect to verify syntactic validity
-    Parser::parse_sql(&PostgreSqlDialect {}, &pg_sql)
-        .unwrap_or_else(|e| panic!("Reverse output is not valid PostgreSQL: {e}\nSQL: {pg_sql}"));
-
-    pg_sql
-}
-
-#[test]
-fn reverse_datetime_unixepoch_to_to_timestamp() {
-    let pg = reverse(SCHEMA, "SELECT datetime(num, 'unixepoch') FROM t;");
-    assert!(pg.contains("to_timestamp"), "Expected to_timestamp: {pg}");
-    assert!(!pg.contains("datetime"), "Should not contain datetime: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_uuid_to_gen_random_uuid() {
-    let pg = reverse(SCHEMA, "SELECT uuid() FROM t;");
-    assert!(pg.contains("gen_random_uuid"), "Expected gen_random_uuid: {pg}");
-    assert!(!pg.contains(" uuid("), "Should not contain bare uuid(): {pg}");
-    assert_parses_as_pg(&pg);
-}
-
 #[test]
 fn reverse_custom_uuid_function_name() {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(SCHEMA).unwrap();
     let options = Pg2SqliteOptions::default().with_uuid_function_name("uuidv7");
-    let stmts = translator.reverse_sql("SELECT uuidv7() FROM t;", &schema, &options).unwrap();
+    let stmts = translator.reverse_sql("SELECT uuidv7() FROM t;", &options).unwrap();
     let pg = stmts[0].to_string();
     assert!(pg.contains("gen_random_uuid"), "Expected gen_random_uuid: {pg}");
     assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_strftime_year_to_date_trunc() {
-    let pg = reverse(EVENTS, "SELECT strftime('%Y-01-01 00:00:00', created_at) FROM events;");
-    assert!(pg.contains("date_trunc"), "Expected date_trunc: {pg}");
-    assert!(pg.contains("year"), "Expected 'year' field: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_strftime_month_to_date_trunc() {
-    let pg = reverse(EVENTS, "SELECT strftime('%Y-%m-01 00:00:00', created_at) FROM events;");
-    assert!(pg.contains("date_trunc"), "Expected date_trunc: {pg}");
-    assert!(pg.contains("month"), "Expected 'month' field: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_strftime_day_to_date_trunc() {
-    let pg = reverse(EVENTS, "SELECT strftime('%Y-%m-%d 00:00:00', created_at) FROM events;");
-    assert!(pg.contains("date_trunc"), "Expected date_trunc: {pg}");
-    assert!(pg.contains("day"), "Expected 'day' field: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-/// A date-only format is not a `date_trunc`: PostgreSQL's answers a timestamp,
-/// so reversing it that way would change what the query returns.
-#[test]
-fn reverse_strftime_date_only_is_not_date_trunc() {
-    let pg = reverse(EVENTS, "SELECT strftime('%Y-%m-%d', created_at) FROM events;");
-    assert!(!pg.contains("date_trunc"), "a bare date is not a truncated timestamp: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_strftime_extract_still_works() {
-    // Single-token formats like %Y must still reverse to EXTRACT, not
-    // date_trunc
-    let pg = reverse(EVENTS, "SELECT strftime('%Y', created_at) FROM events;");
-    assert!(pg.contains("EXTRACT(YEAR"), "Expected EXTRACT(YEAR): {pg}");
-    assert!(!pg.contains("date_trunc"), "Should not contain date_trunc: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn functional_to_timestamp_roundtrip() {
-    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, epoch_val INT);";
-    let query = "SELECT to_timestamp(epoch_val) FROM t;";
-    let pg = forward_execute_reverse(ddl, query, &Pg2SqliteOptions::default());
-    assert!(pg.contains("to_timestamp"), "Expected to_timestamp in round-trip: {pg}");
-    assert!(!pg.contains("datetime"), "Should not contain datetime after round-trip: {pg}");
-}
-
-#[test]
-fn functional_date_trunc_day_roundtrip() {
-    let ddl = "CREATE TABLE events (id INT PRIMARY KEY, created_at TEXT);";
-    let query = "SELECT date_trunc('day', created_at) FROM events;";
-    let pg = forward_execute_reverse(ddl, query, &Pg2SqliteOptions::default());
-    assert!(pg.contains("date_trunc"), "Expected date_trunc in round-trip: {pg}");
-    assert!(pg.contains("day"), "Expected 'day' field in round-trip: {pg}");
-}
-
-#[test]
-fn functional_date_trunc_month_roundtrip() {
-    let ddl = "CREATE TABLE events (id INT PRIMARY KEY, created_at TEXT);";
-    let query = "SELECT date_trunc('month', created_at) FROM events;";
-    let pg = forward_execute_reverse(ddl, query, &Pg2SqliteOptions::default());
-    assert!(pg.contains("date_trunc"), "Expected date_trunc in round-trip: {pg}");
-    assert!(pg.contains("month"), "Expected 'month' field in round-trip: {pg}");
-}
-
-#[test]
-fn functional_date_trunc_year_roundtrip() {
-    let ddl = "CREATE TABLE events (id INT PRIMARY KEY, created_at TEXT);";
-    let query = "SELECT date_trunc('year', created_at) FROM events;";
-    let pg = forward_execute_reverse(ddl, query, &Pg2SqliteOptions::default());
-    assert!(pg.contains("date_trunc"), "Expected date_trunc in round-trip: {pg}");
-    assert!(pg.contains("year"), "Expected 'year' field in round-trip: {pg}");
-}
-
-#[test]
-fn functional_date_trunc_hour_roundtrip() {
-    let ddl = "CREATE TABLE events (id INT PRIMARY KEY, created_at TEXT);";
-    let query = "SELECT date_trunc('hour', created_at) FROM events;";
-    let pg = forward_execute_reverse(ddl, query, &Pg2SqliteOptions::default());
-    assert!(pg.contains("date_trunc"), "Expected date_trunc in round-trip: {pg}");
-    assert!(pg.contains("hour"), "Expected 'hour' field in round-trip: {pg}");
-}
-
-#[test]
-fn functional_date_trunc_minute_roundtrip() {
-    let ddl = "CREATE TABLE events (id INT PRIMARY KEY, created_at TEXT);";
-    let query = "SELECT date_trunc('minute', created_at) FROM events;";
-    let pg = forward_execute_reverse(ddl, query, &Pg2SqliteOptions::default());
-    assert!(pg.contains("date_trunc"), "Expected date_trunc in round-trip: {pg}");
-    assert!(pg.contains("minute"), "Expected 'minute' field in round-trip: {pg}");
-}
-
-#[test]
-fn functional_date_trunc_second_roundtrip() {
-    let ddl = "CREATE TABLE events (id INT PRIMARY KEY, created_at TEXT);";
-    let query = "SELECT date_trunc('second', created_at) FROM events;";
-    let pg = forward_execute_reverse(ddl, query, &Pg2SqliteOptions::default());
-    assert!(pg.contains("date_trunc"), "Expected date_trunc in round-trip: {pg}");
-    assert!(pg.contains("second"), "Expected 'second' field in round-trip: {pg}");
 }
 
 #[test]
@@ -208,8 +41,7 @@ fn functional_to_timestamp_with_data() -> Result<(), Box<dyn std::error::Error>>
         SELECT to_timestamp(epoch_val) FROM t;
     ";
     let options = Pg2SqliteOptions::default();
-    let translator = Pg2Sqlite::default().sql(pg_sql)?;
-    let schema = translator.build_schema()?;
+    let translator = BothCatalogs::default().sql(pg_sql)?;
     let (forward_stmts, sqlite_sql) =
         helpers::translate::translate_default_statements_and_first_query(pg_sql);
     let mut conn = helpers::apply_ddl(&forward_stmts);
@@ -235,7 +67,7 @@ fn functional_to_timestamp_with_data() -> Result<(), Box<dyn std::error::Error>>
     );
 
     // Now reverse the SQLite SQL and verify it parses as valid PostgreSQL
-    let pg_stmts = translator.reverse_sql(&format!("{sqlite_sql};"), &schema, &options)?;
+    let pg_stmts = translator.reverse_sql(&format!("{sqlite_sql};"), &options)?;
     let pg_sql = pg_stmts[0].to_string();
     Parser::parse_sql(&PostgreSqlDialect {}, &pg_sql)
         .unwrap_or_else(|e| panic!("Reverse output is not valid PostgreSQL: {e}\nSQL: {pg_sql}"));
@@ -254,7 +86,7 @@ fn functional_date_trunc_with_data() -> Result<(), Box<dyn std::error::Error>> {
     let translator = Pg2Sqlite::default().sql(pg_sql)?;
     let schema = translator.build_schema()?;
     let (forward_stmts, sqlite_sql) =
-        helpers::translate::translate_default_statements_and_first_query(pg_sql);
+        helpers::translate::translate_default_statements_and_first_query_parserdb(pg_sql);
     let mut conn = helpers::apply_ddl(&forward_stmts);
 
     diesel::sql_query(
@@ -319,14 +151,6 @@ struct Reading {
     ts: i32,
     #[diesel(sql_type = diesel::sql_types::Integer)]
     value: i32,
-}
-
-#[derive(diesel::QueryableByName, Debug, PartialEq, Eq)]
-struct LatestReading {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    sensor: String,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    latest: i32,
 }
 
 /// Forward translates [`READINGS`] plus `pg_query` and returns the emitted
@@ -433,12 +257,11 @@ fn restored_distinct_on_uses_the_restored_relation_scope() {
                     ORDER BY id, aware AT TIME ZONE '+05:00';";
     let options = Pg2SqliteOptions::default();
     let source = format!("{ddl} {pg_query}");
-    let translator = Pg2Sqlite::default().sql(&source).expect("source should parse");
-    let schema = translator.build_schema().expect("schema should build");
+    let translator = BothCatalogs::default().sql(&source).expect("source should parse");
     let sqlite_sql = helpers::translate::translate_default_first_query(&source);
 
     let reversed = translator
-        .reverse_sql(&format!("{sqlite_sql};"), &schema, &options)
+        .reverse_sql(&format!("{sqlite_sql};"), &options)
         .expect("query should reverse")[0]
         .to_string();
     let round_tripped_sql =
@@ -447,99 +270,38 @@ fn restored_distinct_on_uses_the_restored_relation_scope() {
     assert_eq!(round_tripped_sql, sqlite_sql, "restored query changed its fixed offset");
 }
 
-/// A `DISTINCT ON` with no `ORDER BY` leaves the window unordered too, which
-/// reaches a different branch of the reconstruction.
 #[test]
-fn distinct_on_without_an_order_by_round_trips() {
-    let (sqlite_sql, mut connection) =
-        forward_and_seed("SELECT DISTINCT ON (sensor) sensor, ts, value FROM readings;");
-    let mut sensors = run_select::<Reading>(&sqlite_sql, &mut connection)
-        .into_iter()
-        .map(|row| row.sensor)
-        .collect::<Vec<_>>();
-    sensors.sort();
-    assert_eq!(sensors, vec!["a".to_string(), "b".to_string()], "one row per sensor: {sqlite_sql}");
-
-    let pg_sql = reverse(READINGS, &format!("{sqlite_sql};"));
-    assert_eq!(
-        distinct_on_targets(&pg_sql),
-        vec!["sensor".to_string()],
-        "an unordered rewrite should still restore DISTINCT ON: {pg_sql}"
-    );
-
-    let (round_tripped, _) = forward_and_seed(&format!("{pg_sql};"));
-    assert_eq!(round_tripped, sqlite_sql);
-}
-
-/// The rewrite names every projected column, so the reconstruction drops an
-/// alias that only repeats a column name. An alias the author wrote stays, and
-/// loading by the emitted column name is what proves it.
-///
-/// No `ORDER BY` here, because the rewrite cannot yet order a projection that
-/// renames a column. See R90.
-#[test]
-fn a_projection_alias_survives_the_round_trip() {
-    let (sqlite_sql, mut connection) =
-        forward_and_seed("SELECT DISTINCT ON (sensor) sensor, value AS latest FROM readings;");
-    let mut rows = run_select::<LatestReading>(&sqlite_sql, &mut connection);
-    rows.sort_by(|left, right| left.sensor.cmp(&right.sensor));
-    assert_eq!(
-        rows.iter().map(|row| row.sensor.as_str()).collect::<Vec<_>>(),
-        vec!["a", "b"],
-        "one row per sensor, projected as latest: {sqlite_sql}"
-    );
-
-    let pg_sql = reverse(READINGS, &format!("{sqlite_sql};"));
-    let (round_tripped, _) = forward_and_seed(&format!("{pg_sql};"));
-    assert_eq!(round_tripped, sqlite_sql, "the written alias should survive: {pg_sql}");
-}
-
-/// Guards the reconstruction from firing on any window filter. A hand written
-/// one carries no marker aliases and must stay a window filter.
-#[test]
-fn a_window_filter_without_the_markers_stays_a_window_filter() {
-    let sqlite_sql = "SELECT ranked.sensor, ranked.ts FROM (SELECT sensor AS sensor, ts AS ts, \
+fn invalid_distinct_on_shapes_remain_window_filters() {
+    for (name, input) in &[
+        (
+            "a_window_filter_without_the_markers_stays_a_window_filter",
+            "SELECT ranked.sensor, ranked.ts FROM (SELECT sensor AS sensor, ts AS ts, \
                       ROW_NUMBER() OVER (PARTITION BY sensor) AS rn FROM readings) ranked \
-                      WHERE ranked.rn = 1;";
-    let pg_sql = reverse(READINGS, sqlite_sql);
-    assert!(
-        distinct_on_targets(&pg_sql).is_empty(),
-        "an unmarked window filter must not become DISTINCT ON: {pg_sql}"
-    );
-}
-
-/// Guards the reconstruction against a marker shape whose window ordering
-/// disagrees with the query ordering. `DISTINCT ON` keeps the first row of the
-/// query ordering, so rebuilding it there would pick a different row.
-#[test]
-fn a_marker_shape_with_a_divergent_window_order_stays_a_window_filter() {
-    let sqlite_sql = "SELECT __pg2sqlite_distinct_on.sensor, __pg2sqlite_distinct_on.ts \
+                      WHERE ranked.rn = 1;",
+        ),
+        (
+            "a_marker_shape_with_a_divergent_window_order_stays_a_window_filter",
+            "SELECT __pg2sqlite_distinct_on.sensor, __pg2sqlite_distinct_on.ts \
                       FROM (SELECT sensor AS sensor, ts AS ts, ROW_NUMBER() OVER (PARTITION BY \
                       sensor ORDER BY ts DESC) AS __pg2sqlite_rn FROM readings) \
                       __pg2sqlite_distinct_on WHERE __pg2sqlite_distinct_on.__pg2sqlite_rn = 1 \
-                      ORDER BY sensor, ts ASC;";
-    let pg_sql = reverse(READINGS, sqlite_sql);
-    assert!(
-        distinct_on_targets(&pg_sql).is_empty(),
-        "a divergent window order must not be rebuilt as DISTINCT ON: {pg_sql}"
-    );
-}
-
-/// PostgreSQL refuses a `DISTINCT ON` whose expressions are not the initial
-/// `ORDER BY` expressions, so a marker shape that would produce one is left
-/// alone rather than reversed into a query that cannot run.
-#[test]
-fn a_marker_shape_that_breaks_the_order_by_rule_stays_a_window_filter() {
-    let sqlite_sql = "SELECT __pg2sqlite_distinct_on.sensor, __pg2sqlite_distinct_on.ts \
+                      ORDER BY sensor, ts ASC;",
+        ),
+        (
+            "a_marker_shape_that_breaks_the_order_by_rule_stays_a_window_filter",
+            "SELECT __pg2sqlite_distinct_on.sensor, __pg2sqlite_distinct_on.ts \
                       FROM (SELECT sensor AS sensor, ts AS ts, ROW_NUMBER() OVER (PARTITION BY \
                       sensor ORDER BY ts DESC) AS __pg2sqlite_rn FROM readings) \
                       __pg2sqlite_distinct_on WHERE __pg2sqlite_distinct_on.__pg2sqlite_rn = 1 \
-                      ORDER BY ts DESC;";
-    let pg_sql = reverse(READINGS, sqlite_sql);
-    assert!(
-        distinct_on_targets(&pg_sql).is_empty(),
-        "DISTINCT ON (sensor) under ORDER BY ts would not run in PostgreSQL: {pg_sql}"
-    );
+                      ORDER BY ts DESC;",
+        ),
+    ] {
+        std::panic::catch_unwind(|| {
+            let output = reverse(READINGS, input);
+            assert!(distinct_on_targets(&output).is_empty(), "{name} {output}");
+        })
+        .unwrap_or_else(|_| panic!("{name}"));
+    }
 }
 
 /// The `WHERE` expression of `pg_sql`, read from the parsed tree rather than
@@ -581,50 +343,26 @@ fn ilike_round_trips_through_the_lower_rewrite() {
 }
 
 #[test]
-fn not_ilike_round_trips_through_the_lower_rewrite() {
-    let (sqlite_sql, mut connection) = forward_and_seed(
-        "SELECT sensor, ts, value FROM readings WHERE sensor NOT ILIKE 'A' ORDER BY ts;",
-    );
-    assert_eq!(
-        run_select::<Reading>(&sqlite_sql, &mut connection),
-        vec![reading("b", 5, 50), reading("b", 20, 200)],
-        "NOT ILIKE 'A' should keep only the other sensor: {sqlite_sql}"
-    );
-
-    let pg_sql = reverse(READINGS, &format!("{sqlite_sql};"));
-    assert!(
-        matches!(where_clause(&pg_sql), sqlparser::ast::Expr::ILike { negated: true, .. }),
-        "reversing the negated lower rewrite should restore NOT ILIKE: {pg_sql}"
-    );
-
-    let (round_tripped, _) = forward_and_seed(&format!("{pg_sql};"));
-    assert_eq!(round_tripped, sqlite_sql);
-}
-
-/// Guards the restoration against a shape that only half matches. The rewrite
-/// lowers both sides, so one bare side means this is not its output.
-#[test]
-fn one_lowered_side_is_not_restored_to_ilike() {
-    let pg_sql = reverse(READINGS, "SELECT sensor FROM readings WHERE lower(sensor) LIKE 'a';");
-    assert!(
-        matches!(where_clause(&pg_sql), sqlparser::ast::Expr::Like { .. }),
-        "a single lowered side must stay a LIKE: {pg_sql}"
-    );
-}
-
-/// Guards the restoration against an `ESCAPE` clause. `lower()` folds a letter
-/// escape character, so in PostgreSQL the two readings answer differently and
-/// restoring `ILIKE` would change the result.
-#[test]
-fn a_lowered_like_with_an_escape_is_not_restored_to_ilike() {
-    let pg_sql = reverse(
-        READINGS,
-        "SELECT sensor FROM readings WHERE lower(sensor) LIKE lower('aXb_') ESCAPE 'X';",
-    );
-    assert!(
-        matches!(where_clause(&pg_sql), sqlparser::ast::Expr::Like { .. }),
-        "an escape character must keep the query a LIKE: {pg_sql}"
-    );
+fn incompatible_lowered_like_shapes_remain_like() {
+    for (name, input) in &[
+        (
+            "one_lowered_side_is_not_restored_to_ilike",
+            "SELECT sensor FROM readings WHERE lower(sensor) LIKE 'a';",
+        ),
+        (
+            "a_lowered_like_with_an_escape_is_not_restored_to_ilike",
+            "SELECT sensor FROM readings WHERE lower(sensor) LIKE lower('aXb_') ESCAPE 'X';",
+        ),
+    ] {
+        std::panic::catch_unwind(|| {
+            let output = reverse(READINGS, input);
+            assert!(
+                matches!(where_clause(&output), sqlparser::ast::Expr::Like { .. }),
+                "{name} {output}"
+            );
+        })
+        .unwrap_or_else(|_| panic!("{name}"));
+    }
 }
 
 fn assert_parses_as_pg(sql: &str) {

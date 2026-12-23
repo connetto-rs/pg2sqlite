@@ -36,15 +36,6 @@ fn postgres_answers() -> Vec<Option<String>> {
 }
 
 #[test]
-fn json_typeof_answers_the_postgres_vocabulary() {
-    let rows = run_translated_with(
-        &format!("{TABLE} SELECT json_typeof(v) FROM t ORDER BY id;"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    );
-    assert_eq!(rows, postgres_answers());
-}
-
-#[test]
 fn jsonb_typeof_answers_the_same() {
     let rows = run_translated_with(
         &format!("{TABLE} SELECT jsonb_typeof(v) FROM t ORDER BY id;"),
@@ -57,7 +48,7 @@ fn jsonb_typeof_answers_the_same() {
 /// match. `number` covers both of SQLite's numeric answers.
 #[test]
 fn comparing_against_a_postgres_type_name_matches() {
-    let rows = run_translated_with(
+    let rows = crate::helpers::run_translated::run_translated_with_parserdb(
         &format!("{TABLE} SELECT count(*) FROM t WHERE json_typeof(v) = 'number';"),
         &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
     );

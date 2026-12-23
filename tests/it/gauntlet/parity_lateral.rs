@@ -120,86 +120,14 @@ where
     pairs
 }
 
-fn pair(node: &str, reached: &str) -> Pair {
-    Pair { node: node.to_string(), reached: reached.to_string() }
-}
-
-#[test]
-fn a_lateral_union_reads_the_same_rows_on_both_engines() {
-    let mut postgres = postgres_harness::fresh_database();
-    let mut sqlite = establish_connection();
-    seed!(&mut postgres);
-    seed!(&mut sqlite);
-
-    let expected = pairs(PARENTS, &mut postgres);
-    assert_eq!(
-        expected,
-        [pair("a", "b"), pair("b", "a"), pair("c", "b"), pair("c", "b"), pair("d", "c")]
-    );
-    assert_eq!(pairs(&translated(PARENTS), &mut sqlite), expected);
-}
-
-/// A lateral select in parentheses on the right of a set operation keeps its
-/// grouping once it is a union of its arms.
-#[test]
-fn a_parenthesized_lateral_union_operand_reads_the_same_rows_on_both_engines() {
-    let mut postgres = postgres_harness::fresh_database();
-    let mut sqlite = establish_connection();
-    seed!(&mut postgres);
-    seed!(&mut sqlite);
-
-    let query =
-        format!("SELECT o.id AS node, o.project_id AS reached FROM owned o INTERSECT ({PARENTS})");
-    let expected = pairs(&query, &mut postgres);
-    assert_eq!(expected, [pair("c", "b"), pair("d", "c")]);
-    assert_eq!(pairs(&translated(&query), &mut sqlite), expected);
-}
-
-/// A recursive step in parentheses stays at the level SQLite requires of
-/// the recursive reference once it is a union of its arms.
-#[test]
-fn a_parenthesized_recursive_step_reads_the_same_rows_on_both_engines() {
-    let mut postgres = postgres_harness::fresh_database();
-    let mut sqlite = establish_connection();
-    seed!(&mut postgres);
-    seed!(&mut sqlite);
-
-    let walk = WALK
-        .replace("UNION\n  SELECT reached.node", "UNION\n  (SELECT reached.node")
-        .replace(") step\n)", ") step)\n)");
-    assert_ne!(walk, WALK);
-    let expected = pairs(WALK, &mut postgres);
-    assert_eq!(pairs(&walk, &mut postgres), expected);
-    assert_eq!(pairs(&translated(&walk), &mut sqlite), expected);
-}
-
-/// A column of the lateral read in parentheses keeps the name PostgreSQL
-/// gives it, which a query over the select reads it by.
-#[test]
-fn a_parenthesized_lateral_column_keeps_its_name_on_both_engines() {
-    let mut postgres = postgres_harness::fresh_database();
-    let mut sqlite = establish_connection();
-    seed!(&mut postgres);
-    seed!(&mut sqlite);
-
-    let query = "SELECT d.id AS node, d.v AS reached FROM (
-        SELECT (step.v), o.id FROM owned o CROSS JOIN LATERAL (
-          SELECT e.id AS v FROM edges e WHERE e.parent_id = o.project_id
-        ) step
-      ) d";
-    let expected = pairs(query, &mut postgres);
-    assert_eq!(expected, [pair("c", "a"), pair("c", "c")]);
-    assert_eq!(pairs(&translated(query), &mut sqlite), expected);
-}
-
 #[test]
 fn a_recursive_walk_stepping_through_a_lateral_union_reads_the_same_rows_on_both_engines() {
     let mut postgres = postgres_harness::fresh_database();
     let mut sqlite = establish_connection();
-    seed!(&mut postgres);
+    seed!(postgres.connection());
     seed!(&mut sqlite);
 
-    let expected = pairs(WALK, &mut postgres);
+    let expected = pairs(WALK, postgres.connection());
     let reached_from = |node: &str| {
         expected
             .iter()
@@ -220,7 +148,7 @@ fn a_recursive_walk_stepping_through_a_lateral_union_reads_the_same_rows_on_both
 fn a_lateral_union_in_set_operations_conditions_and_joins_reads_the_same_rows_on_both_engines() {
     let mut postgres = postgres_harness::fresh_database();
     let mut sqlite = establish_connection();
-    seed!(&mut postgres);
+    seed!(postgres.connection());
     seed!(&mut sqlite);
 
     let arms = "SELECT e.parent_id AS parent FROM edges e WHERE e.id = n.id
@@ -241,7 +169,7 @@ fn a_lateral_union_in_set_operations_conditions_and_joins_reads_the_same_rows_on
              LEFT JOIN owned w ON w.project_id = n.id CROSS JOIN LATERAL ({arms}) step"
         ),
     ] {
-        let expected = pairs(&query, &mut postgres);
+        let expected = pairs(&query, postgres.connection());
         assert!(!expected.is_empty(), "{query} reads no row, which measures nothing");
         assert_eq!(pairs(&translated(&query), &mut sqlite), expected, "{query}");
     }

@@ -3,7 +3,9 @@
 //! `NULL` printed as `<NULL>`, after the SQLSTATE `P0001`.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     readings (id) {
@@ -28,7 +30,7 @@ fn schema(raise: &str) -> String {
 }
 
 fn translate(raise: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    Ok(Pg2Sqlite::default()
+    Ok(BothCatalogs::default()
         .sql(&schema(raise))?
         .translate_to_sql(&Pg2SqliteOptions::default())?
         .into_vec()
@@ -54,25 +56,30 @@ fn abort_message(raise: &str, val: Option<i32>) -> String {
 }
 
 #[test]
-fn each_placeholder_shows_its_argument() {
-    assert_eq!(
-        abort_message("RAISE EXCEPTION 'val % of row % is negative', NEW.val, NEW.id", Some(-3)),
-        "P0001: val -3 of row 7 is negative"
-    );
-}
-
-#[test]
-fn a_null_argument_shows_as_postgresql_prints_it() {
-    assert_eq!(
-        abort_message("RAISE EXCEPTION 'val % is missing', NEW.val", None),
-        "P0001: val <NULL> is missing"
-    );
-}
-
-#[test]
-fn a_doubled_percent_is_one_percent() {
-    assert_eq!(
-        abort_message("RAISE EXCEPTION 'over 100%% of %', NEW.id", Some(-1)),
-        "P0001: over 100% of 7"
-    );
+fn raised_messages_preserve_arguments_nulls_and_escaped_percent_signs() {
+    for &(name, statement, value, expected) in &[
+        (
+            "ordered arguments",
+            "RAISE EXCEPTION 'val % of row % is negative', NEW.val, NEW.id",
+            Some(-3),
+            "P0001: val -3 of row 7 is negative",
+        ),
+        (
+            "null argument",
+            "RAISE EXCEPTION 'val % is missing', NEW.val",
+            None,
+            "P0001: val <NULL> is missing",
+        ),
+        (
+            "escaped percent",
+            "RAISE EXCEPTION 'over 100%% of %', NEW.id",
+            Some(-1),
+            "P0001: over 100% of 7",
+        ),
+    ] {
+        std::panic::catch_unwind(|| {
+            assert_eq!(abort_message(statement, value), expected, "{name}");
+        })
+        .unwrap_or_else(|_| panic!("{name}"));
+    }
 }

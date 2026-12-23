@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{
-    ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
+    ArrayRepresentation, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
 use rosetta_uuid::Uuid;
 use sql_traits::structs::SetPacking;
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment, scalar, set},
     postgres as postgres_harness,
 };
@@ -221,11 +222,11 @@ fn policy(predicate: &str) -> String {
     format!("CREATE POLICY notes_read ON notes FOR SELECT TO app USING ({predicate});")
 }
 
-fn postgres(predicate: &str) -> PgConnection {
+fn postgres(predicate: &str) -> postgres_harness::ServerDatabase {
     use schema::source::notes;
     let mut connection = postgres_harness::fresh_database();
     for script in [PG_ROLES, SCHEMA, &policy(predicate)] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
     }
     for (id, owner, email, link, depth) in NOTES {
@@ -237,19 +238,19 @@ fn postgres(predicate: &str) -> PgConnection {
                 notes::link_id.eq(link.map(uuid)),
                 notes::depth.eq(depth),
             ))
-            .execute(&mut connection)
+            .execute(connection.connection())
             .expect("seed notes");
     }
-    postgres_harness::apply(&mut connection, TRIGGERS)
+    postgres_harness::apply(connection.connection(), TRIGGERS)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the triggers: {error}"));
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
 fn sqlite(predicate: &str, request: &Arc<Mutex<Request>>) -> SqliteConnection {
     use schema::replica::notes_rls;
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{ROLES}{SCHEMA}{}{TRIGGERS}", policy(predicate)))
         .expect("parse")
         .translate(&options())
@@ -338,15 +339,15 @@ fn every_scalar_helper_keeps_the_rows_and_writes_postgresql_keeps() {
         let mut dropped_any = false;
         let mut wrote_any = false;
         for (index, request) in REQUESTS.into_iter().enumerate() {
-            send(&mut source, request);
+            send(source.connection(), request);
             *current.lock().expect("the request lock") = request;
-            let expected = visible(&mut source);
+            let expected = visible(source.connection());
             kept_any |= !expected.is_empty();
             dropped_any |= expected.len() < NOTES.len();
             assert_eq!(visible(&mut replica), expected, "{case} reads under {request:?}");
             for depth in [5, 25] {
                 let id = format!("w{index}-{depth}");
-                let wrote = insert_source(&mut source, &id, depth);
+                let wrote = insert_source(source.connection(), &id, depth);
                 wrote_any |= wrote;
                 assert_eq!(
                     insert_replica(&mut replica, &id, depth),

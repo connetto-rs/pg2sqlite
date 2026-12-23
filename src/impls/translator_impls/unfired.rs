@@ -29,10 +29,9 @@ use crate::{
     errors::Error,
     impls::{
         batch_cache::address, derived_writes::function_writes, privileges::RoleTable,
-        session_variable,
+        session_variable, trigger_function::trigger_function,
     },
     options::{TableTrigger, TranslationContext},
-    traits::schema::trigger_function,
 };
 
 type Role<DB> = <DB as DatabaseLike>::Role;

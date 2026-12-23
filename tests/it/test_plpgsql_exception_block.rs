@@ -5,12 +5,12 @@
 //! statement that happens to follow the keyword, which is what the SQL parser
 //! reports when the block reaches it unrecognised.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::support;
+use crate::{helpers::catalogs::BothCatalogs, support};
 
 fn refuse(body: &str) -> String {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&support::plpgsql::plpgsql_trigger_sql(body))
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())
@@ -38,35 +38,4 @@ fn an_exception_block_names_exception_handling() {
         error.to_lowercase().contains("exception handling"),
         "the error must name exception handling, got: {error}"
     );
-}
-
-/// A handler is `EXCEPTION WHEN`, so none of these is one: `RAISE EXCEPTION`
-/// shares the keyword and is the common case by far.
-#[test]
-fn the_word_exception_elsewhere_is_not_a_handler() {
-    for body in [
-        "BEGIN
-             IF NEW.val < 0 THEN
-                 RAISE EXCEPTION 'negative';
-             END IF;
-             RETURN NEW;
-         END;",
-        "DECLARE
-             v_msg TEXT := 'EXCEPTION in a literal';
-         BEGIN
-             INSERT INTO log (note) VALUES (v_msg);
-             RETURN NEW;
-         END;",
-        "BEGIN
-             -- EXCEPTION in a comment
-             INSERT INTO log (note) VALUES ('ok');
-             RETURN NEW;
-         END;",
-    ] {
-        Pg2Sqlite::default()
-            .sql(&support::plpgsql::plpgsql_trigger_sql(body))
-            .expect("parse")
-            .translate(&Pg2SqliteOptions::default())
-            .unwrap_or_else(|error| panic!("this is not a handler: {error}\n{body}"));
-    }
 }

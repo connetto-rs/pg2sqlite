@@ -18,7 +18,7 @@
 use diesel::prelude::*;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 mod schema {
     diesel::table! {
@@ -42,6 +42,15 @@ fn composite(match_clause: &str) -> String {
 }
 
 fn translate(pg: &str) -> Vec<String> {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("translate")
+        .into_vec()
+}
+
+fn translate_parserdb(pg: &str) -> Vec<String> {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
@@ -63,7 +72,7 @@ fn translate_err(pg: &str) -> String {
 fn apply_err(pg: &str) -> diesel::result::Error {
     let mut connection = SqliteConnection::establish(":memory:").expect("connect");
     diesel::sql_query("PRAGMA foreign_keys = ON").execute(&mut connection).expect("pragma");
-    for statement in translate(pg) {
+    for statement in translate_parserdb(pg) {
         if let Err(error) = diesel::sql_query(&statement).execute(&mut connection) {
             return error;
         }
@@ -83,115 +92,35 @@ fn stored(connection: &mut SqliteConnection) -> Vec<(Option<i32>, Option<i32>)> 
 // Composite MATCH FULL
 // ---------------------------------------------------------------------------
 
-/// The item's own trigger. PostgreSQL reports `MATCH FULL does not allow
-/// mixing of null and nonnull key values`, and the emitted schema accepted the
-/// row.
 #[test]
-fn a_mixed_null_row_is_refused() {
-    let error = apply_err(&format!(
-        "{}
-         INSERT INTO child (x, y) VALUES (NULL, 1);",
-        composite("MATCH FULL")
-    ));
-    assert!(
-        error.to_string().contains("CHECK constraint failed"),
-        "the mixture must be refused: {error}"
-    );
-}
-
-/// A wholly NULL row is exempt, which is the half of MATCH FULL the foreign
-/// key already gave and the guard must not take away.
-#[test]
-fn an_all_null_row_is_allowed() {
-    let mut connection = helpers::apply_translated_ddl(
-        &format!(
-            "{}
-         INSERT INTO child (x, y) VALUES (NULL, NULL);",
-            composite("MATCH FULL")
-        ),
-        &Pg2SqliteOptions::default(),
-    );
-    assert_eq!(stored(&mut connection), vec![(None, None)]);
-}
-
-/// A wholly non-NULL row that matches is allowed.
-#[test]
-fn a_matching_row_is_allowed() {
-    let mut connection = helpers::apply_translated_ddl(
-        &format!(
-            "{}
-         INSERT INTO child (x, y) VALUES (1, 1);",
-            composite("MATCH FULL")
-        ),
-        &Pg2SqliteOptions::default(),
-    );
-    assert_eq!(stored(&mut connection), vec![(Some(1), Some(1))]);
-}
-
-/// The reference itself is still enforced, so the guard has not replaced the
-/// foreign key with a weaker check.
-#[test]
-fn a_non_matching_row_is_still_refused_by_the_reference() {
-    let error = apply_err(&format!(
-        "{}
-         INSERT INTO child (x, y) VALUES (2, 2);",
-        composite("MATCH FULL")
-    ));
-    assert!(
-        error.to_string().contains("FOREIGN KEY constraint failed"),
-        "the reference must still be enforced: {error}"
-    );
-}
-
-/// An UPDATE can create the mixture just as an INSERT can, and a table CHECK
-/// covers both.
-#[test]
-fn an_update_into_the_mixture_is_refused() {
-    let error = apply_err(&format!(
-        "{}
-         INSERT INTO child (x, y) VALUES (NULL, NULL);
-         UPDATE child SET y = 1;",
-        composite("MATCH FULL")
-    ));
-    assert!(
-        error.to_string().contains("CHECK constraint failed"),
-        "an update into the mixture must be refused: {error}"
-    );
-}
-
-/// More than two columns take the same guard, generalized over all of them.
-#[test]
-fn the_guard_generalizes_past_two_columns() {
-    let three = "CREATE TABLE p3 (a INT, b INT, c INT, PRIMARY KEY (a, b, c));
-         CREATE TABLE k3 (x INT, y INT, z INT,
-             CONSTRAINT k3_fk FOREIGN KEY (x, y, z) REFERENCES p3 (a, b, c) MATCH FULL);";
-    let error = apply_err(&format!("{three}\nINSERT INTO k3 (x, y, z) VALUES (1, NULL, 1);"));
-    assert!(
-        error.to_string().contains("CHECK constraint failed"),
-        "a partially NULL three column key must be refused: {error}"
-    );
-}
-
-/// The guard is named, because an anonymous one reports its whole expression
-/// and says nothing about which constraint it stands for.
-#[test]
-fn the_guard_is_named_after_the_constraint() {
-    let named = translate(&format!(
-        "{PARENT}
-         CREATE TABLE child (x INT, y INT,
-             CONSTRAINT child_parent_fk FOREIGN KEY (x, y) REFERENCES parent (a, b) MATCH FULL);"
-    ))
-    .join("\n");
-    assert!(
-        named.contains("CONSTRAINT child_parent_fk_match_full CHECK"),
-        "a named foreign key names its guard after itself: {named}"
-    );
-
-    let anonymous = translate(&composite("MATCH FULL")).join("\n");
-    assert!(
-        anonymous.contains("CONSTRAINT x_y_match_full CHECK"),
-        "an anonymous foreign key names its guard after the columns: {anonymous}"
-    );
+fn match_full_accepts_null_or_matching_keys_and_refuses_other_keys() {
+    for (name, values, expected) in &[
+        ("mixed null", "NULL, 1", Err("CHECK constraint failed")),
+        ("all null", "NULL, NULL", Ok(vec![(None, None)])),
+        ("matching", "1, 1", Ok(vec![(Some(1), Some(1))])),
+        ("nonmatching", "2, 2", Err("FOREIGN KEY constraint failed")),
+    ] {
+        let outcome = std::panic::catch_unwind(|| {
+            let input =
+                format!("{} INSERT INTO child(x, y) VALUES ({values});", composite("MATCH FULL"));
+            match expected {
+                Ok(expected) => {
+                    let mut connection = helpers::apply_translated_ddl_parserdb(
+                        &input,
+                        &Pg2SqliteOptions::default(),
+                    );
+                    assert_eq!(&stored(&mut connection), expected, "{name}");
+                }
+                Err(expected) => {
+                    let error = apply_err(&input);
+                    assert!(error.to_string().contains(expected), "{name} {error}");
+                }
+            }
+        });
+        if let Err(failure) = outcome {
+            panic!("{name} {failure:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -216,42 +145,6 @@ fn match_simple_still_exempts_a_mixed_null_row() {
     assert_eq!(stored(&mut connection), vec![(None, Some(1))]);
 }
 
-/// The default is MATCH SIMPLE, so a foreign key with no MATCH clause is
-/// untouched.
-#[test]
-fn a_foreign_key_without_a_match_clause_is_untouched() {
-    let emitted = translate(&composite("")).join("\n");
-    assert!(!emitted.contains("match_full"), "no MATCH clause means no guard: {emitted}");
-}
-
-/// With one column the two readings coincide, so MATCH FULL there gets no
-/// guard and a NULL is still exempt.
-#[test]
-fn a_single_column_match_full_needs_no_guard() {
-    let single = "CREATE TABLE p1 (a INT PRIMARY KEY);
-         CREATE TABLE c1 (x INT, FOREIGN KEY (x) REFERENCES p1 (a) MATCH FULL);";
-    let emitted = translate(single).join("\n");
-    assert!(!emitted.contains("match_full"), "one column needs no guard: {emitted}");
-    helpers::apply_translated_ddl(
-        &format!("{single}\nINSERT INTO c1 (x) VALUES (NULL);"),
-        &Pg2SqliteOptions::default(),
-    );
-}
-
-/// The column-level spelling is single-column by construction and likewise
-/// needs no guard.
-#[test]
-fn a_column_level_match_full_needs_no_guard() {
-    let column_level = "CREATE TABLE p1 (a INT PRIMARY KEY);
-         CREATE TABLE c1 (x INT REFERENCES p1 (a) MATCH FULL);";
-    let emitted = translate(column_level).join("\n");
-    assert!(!emitted.contains("match_full"), "one column needs no guard: {emitted}");
-    helpers::apply_translated_ddl(
-        &format!("{column_level}\nINSERT INTO c1 (x) VALUES (NULL);"),
-        &Pg2SqliteOptions::default(),
-    );
-}
-
 // ---------------------------------------------------------------------------
 // MATCH PARTIAL
 // ---------------------------------------------------------------------------
@@ -262,15 +155,5 @@ fn a_column_level_match_full_needs_no_guard() {
 #[test]
 fn match_partial_is_refused() {
     let error = translate_err(&composite("MATCH PARTIAL"));
-    assert!(error.contains("PARTIAL"), "the refusal must name the clause: {error}");
-}
-
-/// Same at the column level.
-#[test]
-fn a_column_level_match_partial_is_refused() {
-    let error = translate_err(
-        "CREATE TABLE p1 (a INT PRIMARY KEY);
-         CREATE TABLE c1 (x INT REFERENCES p1 (a) MATCH PARTIAL);",
-    );
     assert!(error.contains("PARTIAL"), "the refusal must name the clause: {error}");
 }

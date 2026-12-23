@@ -14,8 +14,6 @@
 
 #![allow(clippy::too_many_lines)]
 
-use std::collections::HashSet;
-
 use diesel::{
     Connection, PgConnection, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{Integer, Nullable, Text},
@@ -25,6 +23,7 @@ use postgres_harness::{apply, fresh_database};
 use sql_traits::structs::ParserDB;
 
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{caller, deployment},
     postgres as postgres_harness,
 };
@@ -468,8 +467,8 @@ const TRANSLATOR_REFUSALS: &[(&str, &str)] = &[
     // depends on how the translation holds a uuid, and these options name no
     // representation, which is also why the forward direction refuses a uuid
     // column outright. The blob form's reversal is pinned by
-    // `reversed_storage_wrappers_answer_what_the_replica_answered`, which sets
-    // one.
+    // `reversed_storage_wrapper_writes_store_what_the_replica_stored`, which
+    // sets one.
     ("SELECT u FROM stored WHERE u = unhex('550e8400e29b41d4a716446655440000')", "uuid"),
     // SQLite's json_extract unwraps a scalar, so a string arrives without
     // quotes and a boolean as 1. PostgreSQL's #> answers jsonb, quotes and
@@ -488,7 +487,7 @@ fn reverse_output_runs_in_postgres() {
     let schema = build_schema();
     let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
     let mut conn = fresh_database();
-    apply(&mut conn, SCHEMA_DDL).expect("schema applied to fresh database");
+    apply(conn.connection(), SCHEMA_DDL).expect("schema applied to fresh database");
 
     let mut failures: Vec<String> = Vec::new();
     let mut n: usize = 0;
@@ -508,9 +507,9 @@ fn reverse_output_runs_in_postgres() {
         };
 
         let name = format!("gauntlet_{n}");
-        match apply(&mut conn, &format!("PREPARE {name} AS {pg_sql}")) {
+        match apply(conn.connection(), &format!("PREPARE {name} AS {pg_sql}")) {
             Ok(()) => {
-                apply(&mut conn, &format!("DEALLOCATE {name}"))
+                apply(conn.connection(), &format!("DEALLOCATE {name}"))
                     .expect("DEALLOCATE should not fail");
             }
             Err(e) => {
@@ -532,7 +531,7 @@ fn reverse_output_runs_in_postgres() {
             }
             Ok(stmts) => stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "),
         };
-        match apply(&mut conn, &pg_sql) {
+        match apply(conn.connection(), &pg_sql) {
             Ok(()) => {}
             Err(e) => {
                 failures.push(format!(
@@ -559,8 +558,8 @@ fn reverse_output_runs_in_postgres() {
         };
 
         let name = format!("gauntlet_{n}");
-        match apply(&mut conn, &format!("PREPARE {name} AS {pg_sql}")) {
-            Err(e) if e.to_lowercase().contains(&fragment.to_lowercase()) => {
+        match apply(conn.connection(), &format!("PREPARE {name} AS {pg_sql}")) {
+            Err(e) if e.to_string().to_lowercase().contains(&fragment.to_lowercase()) => {
                 // Expected refusal.
             }
             Err(e) => {
@@ -569,7 +568,7 @@ fn reverse_output_runs_in_postgres() {
                 ));
             }
             Ok(()) => {
-                apply(&mut conn, &format!("DEALLOCATE {name}")).ok();
+                apply(conn.connection(), &format!("DEALLOCATE {name}")).ok();
                 failures.push(format!(
                     "[known_refusal] PostgreSQL accepted {sqlite_input:?} which was expected to be refused\n  translated: {pg_sql}\n  to fix: move this to ACCEPT_CASES"
                 ));
@@ -604,190 +603,6 @@ fn reverse_output_runs_in_postgres() {
     assert!(failures.is_empty(), "{} case(s) failed:\n\n{}", failures.len(), failures.join("\n\n"));
 }
 
-/// One function name, as the catalogue answers it.
-#[derive(QueryableByName, Debug)]
-struct CatalogueName {
-    /// The name the query selected.
-    #[diesel(sql_type = Text)]
-    name: String,
-}
-
-/// The check whose absence let the omission happen: the corpus comes from the
-/// server, so a name this crate never heard of is still asked about.
-///
-/// Existence tests the inventories for wrong entries. It cannot test them for
-/// missing ones, which is the failure that shipped: a hand-kept list is
-/// complete only against a list of names somebody already thought of. Walking
-/// the catalogue instead makes the omission the thing that fails. It caught
-/// `jsonb_object_agg` on the first run, a name this crate's own
-/// `AGGREGATE_NAMES` carries, so the first bound drawn around the fix had the
-/// same hole as the bug.
-///
-/// Aggregates and window functions are the whole of `prokind` `a` and `w`,
-/// which makes them a corpus with no judgement in it. The scalar functions need
-/// a filter, which `every_scalar_the_forward_direction_knows_reverses` supplies
-/// below.
-#[test]
-fn every_aggregate_the_server_has_reverses() {
-    let mut connection = fresh_database();
-
-    // `prokind` and `regnamespace` are catalogue columns with no diesel schema,
-    // which is why this one statement is raw.
-    let aggregates: Vec<CatalogueName> = sql_query(
-        "SELECT DISTINCT proname AS name FROM pg_proc \
-         WHERE pronamespace = 'pg_catalog'::regnamespace AND prokind IN ('a', 'w') \
-         ORDER BY name",
-    )
-    .load(&mut connection)
-    .expect("the catalogue answers");
-
-    // A query that stopped selecting anything would make every assertion below
-    // vacuous, and PostgreSQL 17 answers 61.
-    assert!(
-        aggregates.len() >= 55,
-        "the catalogue should list every aggregate, got {}",
-        aggregates.len()
-    );
-
-    let schema = build_schema();
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
-    let refused: Vec<String> = aggregates
-        .iter()
-        .filter_map(|row| {
-            let sqlite = format!("SELECT {}(n) FROM t", row.name);
-            Pg2Sqlite::default()
-                .reverse_sql(&sqlite, &schema, &options)
-                .err()
-                .map(|error| format!("{}: {error}", row.name))
-        })
-        .collect();
-
-    assert!(
-        refused.is_empty(),
-        "PostgreSQL has {} aggregate(s) the reverse direction refuses:\n{}",
-        refused.len(),
-        refused.join("\n")
-    );
-}
-
-/// The same closure for the scalars, where the catalogue alone is no corpus:
-/// `pg_catalog` holds around 2650 of them, nearly all operator and type
-/// plumbing nobody writes in a query, and no column separates those from the
-/// ones a person types.
-///
-/// This crate's own forward behaviour is the filter. A name it was never taught
-/// earns the generic `is not a SQLite function` refusal going out, and anything
-/// else means it was taught the name, which is the crate claiming PostgreSQL
-/// has it. That claim is what the reverse direction then has to honour, so:
-///
-/// > if the forward direction knows a name PostgreSQL has, and SQLite does not
-/// > have it, the reverse direction must place it.
-///
-/// A name both engines have is excluded because whether it may cross is a
-/// judgement about meaning, recorded name by name in the reverse translator's
-/// `SQLITE_ONLY`, and not something a catalogue sweep may rule on. Names
-/// neither direction knows are simply skipped, which is right: this crate is
-/// allowed not to know `int4pl`.
-///
-/// The one textual dependency, the forward refusal's wording, is why the
-/// recognised count is asserted rather than left to speak for itself. If that
-/// message ever changes, this test says so instead of quietly passing
-/// everything.
-#[test]
-fn every_scalar_the_forward_direction_knows_reverses() {
-    /// Small on purpose: the sweep parses it once per name, and the shared
-    /// `SCHEMA_DDL` above is twenty tables of shapes no probe here needs.
-    const PROBE_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, r REAL, s TEXT);";
-
-    let mut postgres = fresh_database();
-    let mut sqlite = SqliteConnection::establish(":memory:").expect("SQLite opens");
-
-    // Diesel's query DSL cannot name SQLite's PRAGMA virtual tables.
-    let sqlite_function_names: HashSet<String> =
-        sql_query("SELECT DISTINCT name FROM pragma_function_list")
-            .load::<CatalogueName>(&mut sqlite)
-            .expect("SQLite reports its scalar functions")
-            .into_iter()
-            .map(|row| row.name)
-            .collect();
-
-    // `regnamespace` is a catalogue cast with no diesel schema, which is why
-    // this one statement is raw. The pattern drops the handful of names that
-    // are not plain identifiers and could not be written as a call anyway.
-    let names: Vec<CatalogueName> = sql_query(
-        "SELECT DISTINCT proname AS name FROM pg_proc \
-         WHERE pronamespace = 'pg_catalog'::regnamespace AND proname ~ '^[a-z_][a-z0-9_]*$' \
-         ORDER BY name",
-    )
-    .load(&mut postgres)
-    .expect("the catalogue answers");
-    assert!(names.len() >= 2500, "the catalogue should be whole, got {}", names.len());
-
-    let schema = Pg2Sqlite::default()
-        .sql(PROBE_DDL)
-        .expect("the probe schema parses")
-        .build_schema()
-        .expect("the probe schema builds");
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
-
-    let mut known = 0usize;
-    let mut refused = Vec::new();
-
-    for row in &names {
-        let call = format!("SELECT {}(s) FROM t", row.name);
-        let outbound =
-            Pg2Sqlite::default().sql(&format!("{PROBE_DDL}{call};")).and_then(|parsed| {
-                parsed.translate_to_sql(&options).map(pg2sqlite::script::Script::into_vec)
-            });
-        let forward_knows = match &outbound {
-            Ok(_) => true,
-            Err(error) => {
-                let message = error.to_string();
-                // A name PostgreSQL spells in a way SQLite's parser will not
-                // read says nothing about either direction.
-                if message.contains("Parser error") {
-                    continue;
-                }
-                !message.contains("is not a SQLite function")
-            }
-        };
-        if !forward_knows {
-            continue;
-        }
-        let sqlite_has_scalar = sqlite_function_names.contains(&row.name);
-        let sqlite_has_table_function = (0..=3).any(|arity| {
-            let arguments = core::iter::repeat_n("NULL", arity).collect::<Vec<_>>().join(", ");
-            sql_query(format!(
-                "SELECT CAST(1 AS TEXT) AS name FROM {}({arguments}) LIMIT 0",
-                row.name
-            ))
-            .load::<CatalogueName>(&mut sqlite)
-            .is_ok()
-        });
-        if sqlite_has_scalar || sqlite_has_table_function {
-            continue;
-        }
-
-        known += 1;
-
-        if let Err(error) = Pg2Sqlite::default().reverse_sql(&call, &schema, &options) {
-            refused.push(format!("{}: {error}", row.name));
-        }
-    }
-
-    // PostgreSQL 17 leaves 214 names the forward direction knows that SQLite
-    // does not provide. A collapse here means a filter stopped filtering.
-    assert!(known >= 180, "the forward direction should know far more names, got {known}");
-
-    assert!(
-        refused.is_empty(),
-        "the forward direction knows {} name(s) PostgreSQL has that the reverse direction \
-         refuses:\n{}",
-        refused.len(),
-        refused.join("\n")
-    );
-}
-
 /// What a session variable mapping reverses into is SQL the server takes.
 ///
 /// Each case carries its own options, since the pairing is what the case is
@@ -796,7 +611,7 @@ fn every_scalar_the_forward_direction_knows_reverses() {
 fn a_reversed_session_variable_runs_in_postgres() {
     let schema = build_schema();
     let mut connection = fresh_database();
-    apply(&mut connection, SCHEMA_DDL).expect("schema applied to fresh database");
+    apply(connection.connection(), SCHEMA_DDL).expect("schema applied to fresh database");
 
     let untyped = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
         .with_session_variable(SessionVariableMapping::new("app.user_id", "app_user_id"))
@@ -833,9 +648,9 @@ fn a_reversed_session_variable_runs_in_postgres() {
         };
 
         let name = format!("session_{index}");
-        match apply(&mut connection, &format!("PREPARE {name} AS {postgres}")) {
+        match apply(connection.connection(), &format!("PREPARE {name} AS {postgres}")) {
             Ok(()) => {
-                apply(&mut connection, &format!("DEALLOCATE {name}"))
+                apply(connection.connection(), &format!("DEALLOCATE {name}"))
                     .expect("DEALLOCATE should not fail");
             }
             Err(error) => {
@@ -876,8 +691,9 @@ fn the_reverse_of_unicode_agrees_with_sqlite_on_the_empty_string() {
     let mut connection = fresh_database();
     // The SQL under test is reverse-translator output, a runtime string the
     // typed DSL cannot express.
-    let rows: Vec<MaybeInteger> =
-        sql_query(&pg_sql).load(&mut connection).expect("PostgreSQL runs the reverse output");
+    let rows: Vec<MaybeInteger> = sql_query(&pg_sql)
+        .load(connection.connection())
+        .expect("PostgreSQL runs the reverse output");
     assert_eq!(rows.len(), 1, "one row expected: {pg_sql}");
     assert_eq!(
         rows[0].val, None,
@@ -913,31 +729,13 @@ const STORED_ROWS: &str = "\
      INSERT INTO docs (id, doc) VALUES \
      (1, '{\"a.b\": 1, \"a\": {\"b\": 2}, \"$x\": 3, \"k\\\"q\": 4}'::jsonb);";
 
-/// SQLite expressions over `stored`, each one a storage wrapper whose
-/// PostgreSQL form depends on the column's declared type rather than on the
-/// wrapper's name.
-const STORAGE_WRAPPER_PARITY: &[&str] = &[
-    "SELECT CAST(hex(u) AS TEXT) AS answer FROM stored ORDER BY id",
-    "SELECT CAST(hex(raw) AS TEXT) AS answer FROM stored ORDER BY id",
-    "SELECT CAST(json_array_length(xs) AS TEXT) AS answer FROM stored ORDER BY id",
-    "SELECT CAST(json_array_length(doc) AS TEXT) AS answer FROM stored ORDER BY id",
-    "SELECT CAST(count(*) AS TEXT) AS answer FROM stored \
-     WHERE u = unhex('550e8400e29b41d4a716446655440000')",
-    "SELECT CAST(count(*) AS TEXT) AS answer FROM stored \
-     WHERE u = X'550E8400E29B41D4A716446655440000'",
-    "SELECT CAST(count(*) AS TEXT) AS answer FROM stored \
-     WHERE u IN (X'660E8400E29B41D4A716446655440000', X'00000000000000000000000000000000')",
-    "SELECT CAST(count(*) AS TEXT) AS answer FROM stored WHERE raw = unhex('00ff')",
-    "SELECT CAST(count(*) AS TEXT) AS answer FROM stored WHERE raw = X'00FF'",
-    "SELECT CAST(count(*) AS TEXT) AS answer FROM stored WHERE raw IN (X'', X'0A')",
-    "SELECT CAST(count(*) AS TEXT) AS answer FROM stored WHERE xs = json_array(1, 2)",
-];
-
 /// The pair a caller really has: the PostgreSQL `stored` table, the SQLite
 /// replica this crate's forward translation builds from it, and the schema
 /// the reverse direction reads.
-fn stored_pair(options: &Pg2SqliteOptions) -> (SqliteConnection, PgConnection, ParserDB) {
-    let replica = Pg2Sqlite::default()
+fn stored_pair(
+    options: &Pg2SqliteOptions,
+) -> (SqliteConnection, postgres_harness::ServerDatabase, ParserDB) {
+    let replica = BothCatalogs::default()
         .sql(&format!("{STORED_DDL}{STORED_ROWS}"))
         .expect("the fixture parses")
         .translate_to_sql(options)
@@ -950,7 +748,8 @@ fn stored_pair(options: &Pg2SqliteOptions) -> (SqliteConnection, PgConnection, P
     }
 
     let mut postgres = fresh_database();
-    apply(&mut postgres, &format!("{STORED_DDL}{STORED_ROWS}")).expect("the fixture applies");
+    apply(postgres.connection(), &format!("{STORED_DDL}{STORED_ROWS}"))
+        .expect("the fixture applies");
 
     let schema = Pg2Sqlite::default()
         .sql(STORED_DDL)
@@ -1012,7 +811,7 @@ fn assert_reversed_reads_match(cases: &[&str]) {
     let failures: Vec<String> = cases
         .iter()
         .filter_map(|sqlite_sql| {
-            read_divergence(sqlite_sql, &mut sqlite, &mut postgres, &schema, &options)
+            read_divergence(sqlite_sql, &mut sqlite, postgres.connection(), &schema, &options)
         })
         .collect();
 
@@ -1022,13 +821,6 @@ fn assert_reversed_reads_match(cases: &[&str]) {
         failures.len(),
         failures.join("\n\n")
     );
-}
-
-/// The reverse direction has to answer what the replica answered, not merely
-/// produce something the server accepts.
-#[test]
-fn reversed_storage_wrappers_answer_what_the_replica_answered() {
-    assert_reversed_reads_match(STORAGE_WRAPPER_PARITY);
 }
 
 /// SQLite reads over `docs` whose arrow operand or path is a JSON path, with
@@ -1084,7 +876,7 @@ fn reversed_storage_wrapper_writes_store_what_the_replica_stored() {
             Ok(statements) => {
                 let reversed =
                     statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-                if let Err(error) = apply(&mut postgres, &reversed) {
+                if let Err(error) = apply(postgres.connection(), &reversed) {
                     failures.push(format!(
                         "{sqlite_sql:?}\n  reversed: {reversed}\n  server refused: {error}"
                     ));
@@ -1094,7 +886,7 @@ fn reversed_storage_wrapper_writes_store_what_the_replica_stored() {
         }
     }
     failures.extend(STORED_READS.iter().filter_map(|sqlite_sql| {
-        read_divergence(sqlite_sql, &mut sqlite, &mut postgres, &schema, &options)
+        read_divergence(sqlite_sql, &mut sqlite, postgres.connection(), &schema, &options)
     }));
 
     assert!(

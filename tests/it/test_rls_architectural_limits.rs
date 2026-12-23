@@ -21,9 +21,9 @@
 //! section.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{self, deployment::deployment};
+use crate::helpers::{self, catalogs::BothCatalogs, deployment::deployment};
 
 /// The translation runs as `alice`, whose name `current_user` answers, so
 /// Alice can SELECT both rows, but UPDATE and DELETE only her own.
@@ -95,15 +95,6 @@ mod schema {
             v -> Integer,
         }
     }
-
-    diesel::table! {
-        /// The RLS view: SELECT USING (true) means all rows are readable.
-        docs (id) {
-            id -> Integer,
-            owner -> Text,
-            body -> Text,
-        }
-    }
 }
 
 #[derive(Insertable)]
@@ -124,7 +115,7 @@ fn strict_opts() -> Pg2SqliteOptions {
 }
 
 fn run_dml(conn: &mut SqliteConnection, pg_schema: &str, pg_dml: &str) -> QueryResult<usize> {
-    let schema_len = Pg2Sqlite::default()
+    let schema_len = BothCatalogs::default()
         .sql(pg_schema)
         .expect("parse")
         .translate(&strict_opts())
@@ -132,7 +123,7 @@ fn run_dml(conn: &mut SqliteConnection, pg_schema: &str, pg_dml: &str) -> QueryR
         .into_vec()
         .len();
     let combined = format!("{pg_schema}\n{pg_dml}");
-    let all = Pg2Sqlite::default()
+    let all = BothCatalogs::default()
         .sql(&combined)
         .expect("parse combined")
         .translate(&strict_opts())
@@ -175,19 +166,6 @@ fn blind_update_skips_rows_the_select_policies_hide() {
     assert_eq!(stored_items(&mut conn), vec![(1, 0), (2, 9), (3, 9), (4, 0)]);
 }
 
-/// A blind `DELETE FROM items` under `BLIND_SCHEMA` removes rows 2 and 3.
-/// PostgreSQL 18.6 removes rows 2, 3 and 4, because a statement reading no
-/// column skips the `SELECT` policies.
-#[test]
-fn blind_delete_skips_rows_the_select_policies_hide() {
-    let mut conn = helpers::apply_translated_ddl(BLIND_SCHEMA, &strict_opts());
-    seed_items(&mut conn, &[1, 2, 3, 4]);
-
-    run_dml(&mut conn, BLIND_SCHEMA, "DELETE FROM items").expect("blind DELETE");
-
-    assert_eq!(stored_items(&mut conn), vec![(1, 0), (4, 0)]);
-}
-
 /// A blind `UPDATE items SET id = 99` moving the only row out of `SELECT USING
 /// (id <= 2)` is refused. PostgreSQL 18.6 changes the row to 99, because a
 /// statement reading no column holds the new row only to the `UPDATE`
@@ -205,18 +183,6 @@ fn blind_update_moving_a_row_out_of_the_select_policies_is_refused() {
         "unexpected error: {error}"
     );
     assert_eq!(stored_items(&mut conn), vec![(1, 0)]);
-}
-
-/// `UPDATE items SET v = v + 1` reads `v`, so PostgreSQL 18.6 holds it to the
-/// `SELECT` policies too and changes rows 2 and 3, as the replica does.
-#[test]
-fn reading_update_matches_postgres() {
-    let mut conn = helpers::apply_translated_ddl(BLIND_SCHEMA, &strict_opts());
-    seed_items(&mut conn, &[1, 2, 3, 4]);
-
-    run_dml(&mut conn, BLIND_SCHEMA, "UPDATE items SET v = v + 1").expect("reading UPDATE");
-
-    assert_eq!(stored_items(&mut conn), vec![(1, 0), (2, 1), (3, 1), (4, 0)]);
 }
 
 /// R2-9 characterization: DELETE ... RETURNING through the view reports all

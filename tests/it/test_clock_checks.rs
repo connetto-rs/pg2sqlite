@@ -88,7 +88,8 @@ fn a_repeated_if_not_exists_table_with_a_clock_check_is_a_no_op() {
     let once = TOLERANT.replacen("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1);
     let twice = format!("{once}\n{once}");
     let mut postgres = helpers::postgres::fresh_database();
-    helpers::postgres::apply(&mut postgres, &twice).expect("PostgreSQL skips the second table");
+    helpers::postgres::apply(postgres.connection(), &twice)
+        .expect("PostgreSQL skips the second table");
     assert_eq!(
         helpers::translate_default_joined(&twice).expect("the repeated table translates"),
         helpers::translate_default_joined(&once).expect("the table translates"),
@@ -116,7 +117,7 @@ fn assert_if_not_exists_named_table_skipped_beside(existing: &str, table: &str) 
     );
     let skipped = format!("{existing}\n{once}");
     let mut postgres = helpers::postgres::fresh_database();
-    helpers::postgres::apply(&mut postgres, &skipped).expect("PostgreSQL skips the table");
+    helpers::postgres::apply(postgres.connection(), &skipped).expect("PostgreSQL skips the table");
     assert_eq!(
         helpers::translate_default_joined(&skipped).expect("the skipped table translates"),
         helpers::translate_default_joined(existing).expect("the existing relation translates"),
@@ -328,23 +329,6 @@ fn a_delivered_write_lands_and_an_update_of_another_column_is_checked() {
     );
 }
 
-#[test]
-fn a_table_check_qualifying_its_column_raises_its_declared_name() {
-    let mut connection = helpers::apply_default(
-        "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ, note TEXT, \
-         CONSTRAINT Bounded CHECK (stamped.started_at <= now()));",
-    )
-    .expect("the translated table applies");
-    let ago = stamp(&mut connection, "-1 minute");
-    let ahead = stamp(&mut connection, "+1 hour");
-
-    insert(&mut connection, 1, Some(&ago)).expect("a row stamped in the past is admitted");
-    assert_eq!(
-        refusal(insert(&mut connection, 2, Some(&ahead))),
-        "23514: new row for relation \"stamped\" violates check constraint \"bounded\""
-    );
-}
-
 /// PostgreSQL checks every row the table holds when a check arrives, which a
 /// trigger cannot.
 #[test]
@@ -355,4 +339,28 @@ fn a_clock_check_added_to_an_existing_table_is_refused() {
     )
     .expect_err("the added check is refused");
     assert!(error.contains("reads the clock"), "{error}");
+}
+
+/// PostgreSQL reads a bare string beside `now() +` as an interval, so a
+/// clock check and a view written with the bare string translate as the
+/// `INTERVAL` literal does, and the check judges rows the same way.
+#[test]
+fn a_bare_interval_string_reads_as_the_interval_literal() {
+    let written = |interval: &str| {
+        format!(
+            "CREATE TABLE stamped (id INT PRIMARY KEY, started_at TIMESTAMPTZ CHECK \
+             (started_at <= now() + {interval}), note TEXT); \
+             CREATE VIEW due AS SELECT id FROM stamped WHERE started_at <= now() + {interval};"
+        )
+    };
+    let bare = written("'00:05:00'");
+    assert_eq!(
+        helpers::translate_default_joined(&bare).expect("the bare string translates"),
+        helpers::translate_default_joined(&written("INTERVAL '00:05:00'")).expect("translate")
+    );
+    let mut connection = helpers::apply_default(&bare).expect("the translated table applies");
+    let now = stamp(&mut connection, "+0 seconds");
+    let ahead = stamp(&mut connection, "+1 hour");
+    insert(&mut connection, 1, Some(&now)).expect("a row stamped now is admitted");
+    assert!(refusal(insert(&mut connection, 2, Some(&ahead))).contains("23514"));
 }

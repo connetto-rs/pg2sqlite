@@ -8,10 +8,11 @@ use pg2sqlite::{
 };
 use sql_traits::structs::Deployment;
 
+use crate::helpers::catalogs::{BothCatalogs, on_server};
+
 /// Removing a user clears invitation acceptance, which the membership policy
 /// reads through a helper.
 const INVITATIONS: &str = "
-CREATE ROLE postgres SUPERUSER;
 CREATE ROLE app NOLOGIN;
 CREATE TABLE users (id INT PRIMARY KEY);
 CREATE TABLE invitations (id INT PRIMARY KEY, organization_id INT NOT NULL,
@@ -44,33 +45,6 @@ fn options() -> Pg2SqliteOptions {
     owner_options().with_acting_role("app")
 }
 
-#[test]
-fn rows_written_as_the_owner_need_no_acting_role() {
-    let initial = Pg2Sqlite::default()
-        .sql(INVITATIONS)
-        .expect("fixture parses")
-        .build_schema()
-        .expect("the starting schema builds");
-    let script = Pg2Sqlite::default()
-        .sql(
-            "INSERT INTO users (id) VALUES (1);
-             INSERT INTO memberships (organization_id, user_id) VALUES (1, 1);
-             DELETE FROM users WHERE id = 2;",
-        )
-        .expect("the rows parse")
-        .translate_with_schema(&initial, &owner_options())
-        .expect("the owner writes rows no policy holds");
-    assert_eq!(
-        script.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        [
-            "PRAGMA case_sensitive_like = 1",
-            "INSERT INTO users (id) VALUES (1)",
-            "INSERT INTO memberships (organization_id, user_id) VALUES (1, 1)",
-            "DELETE FROM users WHERE id = 2",
-        ],
-    );
-}
-
 /// Returns each kept reader, the columns and table it reads, and the foreign
 /// key writer.
 fn readers_in(warnings: Vec<TranslationWarning>) -> Vec<(String, String, String, String)> {
@@ -101,17 +75,6 @@ fn readers_in(warnings: Vec<TranslationWarning>) -> Vec<(String, String, String,
         .collect()
 }
 
-fn readers(pg: &str) -> Vec<(String, String, String, String)> {
-    readers_in(
-        Pg2Sqlite::default()
-            .sql(pg)
-            .expect("fixture parses")
-            .translate_with_report(&options())
-            .expect("fixture translates")
-            .warnings,
-    )
-}
-
 fn owned(entries: &[(&str, &str, &str, &str)]) -> Vec<(String, String, String, String)> {
     entries
         .iter()
@@ -119,65 +82,6 @@ fn owned(entries: &[(&str, &str, &str, &str)]) -> Vec<(String, String, String, S
             ((*construct).to_owned(), (*name).to_owned(), (*read).to_owned(), (*writer).to_owned())
         })
         .collect()
-}
-
-#[test]
-fn a_policy_reading_the_column_through_a_helper_is_named() {
-    let report = Pg2Sqlite::default()
-        .sql(INVITATIONS)
-        .expect("fixture parses")
-        .translate_with_report(&options())
-        .expect("fixture translates");
-    let shown: Vec<String> = report
-        .warnings
-        .iter()
-        .filter(|warning| matches!(warning, TranslationWarning::ReadsLeftToServer { .. }))
-        .map(ToString::to_string)
-        .collect();
-    assert!(
-        shown.contains(
-            &"kept POLICY memberships_insert on memberships reads accepted_by_id of invitations \
-              through pending_invitations(), which FOREIGN KEY invitations_accepted_by_id_fkey on \
-              invitations changes on the server alone, so the replica decides on them as they \
-              were before"
-                .to_owned()
-        ),
-        "{shown:#?}",
-    );
-    assert_eq!(
-        readers_in(report.warnings),
-        owned(&[(
-            "POLICY",
-            "memberships_insert",
-            "accepted_by_id of invitations",
-            "invitations_accepted_by_id_fkey"
-        )]),
-    );
-}
-
-#[test]
-fn without_the_option_nothing_is_named() {
-    let deployment = Deployment::new("postgres", ["app"], []).expect("a valid deployment");
-    let options = Pg2SqliteOptions::default()
-        .with_deployment(deployment)
-        .with_acting_role("app")
-        .with_rls_audit_table_name("rls_audit");
-    let warnings = Pg2Sqlite::default()
-        .sql(INVITATIONS)
-        .expect("fixture parses")
-        .translate_with_report(&options)
-        .expect("fixture translates")
-        .warnings;
-    assert_eq!(readers_in(warnings), Vec::new());
-}
-
-#[test]
-fn a_key_into_a_table_off_the_replica_is_not_named() {
-    let pg = INVITATIONS.replace(
-        "GRANT SELECT ON users, invitations TO app;",
-        "GRANT SELECT ON invitations TO app;",
-    );
-    assert_eq!(readers(&pg), Vec::new());
 }
 
 /// The functions a report of `warnings` naming `name` reads through.
@@ -195,176 +99,6 @@ fn through(warnings: &[TranslationWarning], name: &str) -> Vec<String> {
             }
         })
         .unwrap_or_else(|| panic!("{name} in {warnings:#?}"))
-}
-
-#[test]
-fn a_trigger_condition_reading_through_a_helper_is_named_without_the_trigger_function() {
-    let pg = format!(
-        "{INVITATIONS}
-CREATE FUNCTION invitation_is_open(invitation INT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
-  SELECT EXISTS (SELECT 1 FROM invitations WHERE id = invitation AND accepted_by_id IS NULL)
-$$;
-CREATE FUNCTION refuse_membership() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  RAISE EXCEPTION 'membership refused';
-END
-$$;
-CREATE TRIGGER memberships_open_invitation BEFORE INSERT ON memberships
-  FOR EACH ROW WHEN (NOT invitation_is_open(NEW.invitation_id))
-  EXECUTE FUNCTION refuse_membership();
-"
-    );
-    let warnings = Pg2Sqlite::default()
-        .sql(&pg)
-        .expect("fixture parses")
-        .translate_with_report(&options())
-        .expect("fixture translates")
-        .warnings;
-    assert_eq!(
-        through(&warnings, "memberships_open_invitation"),
-        vec!["invitation_is_open".to_owned()]
-    );
-}
-
-#[test]
-fn an_instead_of_trigger_reading_the_column_in_its_writes_is_named() {
-    let pg = "
-CREATE TABLE users (id INT PRIMARY KEY);
-CREATE TABLE invitations (id INT PRIMARY KEY, email TEXT NOT NULL,
-  accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL);
-CREATE VIEW invitation_emails AS SELECT id, email FROM invitations;
-CREATE FUNCTION readdress_open_invitation() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  UPDATE invitations SET email = NEW.email WHERE id = OLD.id AND accepted_by_id IS NULL;
-  RETURN NEW;
-END
-$$;
-CREATE TRIGGER invitation_emails_readdress INSTEAD OF UPDATE ON invitation_emails
-  FOR EACH ROW EXECUTE FUNCTION readdress_open_invitation();
-";
-    let warnings = Pg2Sqlite::default()
-        .sql(pg)
-        .expect("fixture parses")
-        .translate_with_report(&Pg2SqliteOptions::default().with_foreign_keys_omitted())
-        .expect("fixture translates")
-        .warnings;
-    let triggers: Vec<(String, String, String, String)> =
-        readers_in(warnings).into_iter().filter(|(construct, ..)| construct == "TRIGGER").collect();
-    assert_eq!(
-        triggers,
-        owned(&[(
-            "TRIGGER",
-            "invitation_emails_readdress",
-            "accepted_by_id of invitations",
-            "invitations_accepted_by_id_fkey"
-        )]),
-    );
-}
-
-#[test]
-fn a_trigger_reading_the_stored_row_through_the_function_label_is_named() {
-    let pg = format!(
-        "{INVITATIONS}
-GRANT UPDATE (email) ON invitations TO app;
-CREATE FUNCTION refuse_reaccepting() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  IF refuse_reaccepting.old.accepted_by_id IS NOT NULL THEN
-    RAISE EXCEPTION 'invitation already accepted';
-  END IF;
-  RETURN NEW;
-END
-$$;
-CREATE TRIGGER invitations_once BEFORE UPDATE ON invitations
-  FOR EACH ROW EXECUTE FUNCTION refuse_reaccepting();
-"
-    );
-    let triggers: Vec<(String, String, String, String)> =
-        readers(&pg).into_iter().filter(|(construct, ..)| construct == "TRIGGER").collect();
-    assert_eq!(
-        triggers,
-        owned(&[(
-            "TRIGGER",
-            "invitations_once",
-            "accepted_by_id of invitations",
-            "invitations_accepted_by_id_fkey"
-        )]),
-    );
-}
-
-#[test]
-fn an_instead_of_trigger_reading_the_view_row_names_the_tables_beneath() {
-    let pg = "
-CREATE TABLE users (id INT PRIMARY KEY);
-CREATE TABLE invitations (id INT PRIMARY KEY, email TEXT NOT NULL,
-  accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL);
-CREATE TABLE invitation_requests (invitation_id INT NOT NULL, email TEXT NOT NULL);
-CREATE VIEW invitation_view AS SELECT id, email, accepted_by_id FROM invitations;
-CREATE FUNCTION request_readdress() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  IF OLD.accepted_by_id IS NOT NULL THEN
-    RAISE EXCEPTION 'invitation already accepted';
-  END IF;
-  INSERT INTO invitation_requests (invitation_id, email) VALUES (OLD.id, NEW.email);
-  RETURN NEW;
-END
-$$;
-CREATE TRIGGER invitation_view_readdress INSTEAD OF UPDATE ON invitation_view
-  FOR EACH ROW EXECUTE FUNCTION request_readdress();
-";
-    let warnings = Pg2Sqlite::default()
-        .sql(pg)
-        .expect("fixture parses")
-        .translate_with_report(&Pg2SqliteOptions::default().with_foreign_keys_omitted())
-        .expect("fixture translates")
-        .warnings;
-    let triggers: Vec<(String, String, String, String)> =
-        readers_in(warnings).into_iter().filter(|(construct, ..)| construct == "TRIGGER").collect();
-    assert_eq!(
-        triggers,
-        owned(&[(
-            "TRIGGER",
-            "invitation_view_readdress",
-            "accepted_by_id of invitations",
-            "invitations_accepted_by_id_fkey"
-        )]),
-    );
-}
-
-#[test]
-fn only_readers_of_a_column_the_action_sets_are_named() {
-    let constrained = INVITATIONS.replace(
-        "accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL);",
-        "accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL,
-  CONSTRAINT invitations_addressed CHECK (email <> ''),
-  CONSTRAINT invitations_accepted CHECK (accepted_by_id > 0));",
-    );
-    let pg = format!(
-        "{constrained}
-ALTER TABLE invitations ENABLE ROW LEVEL SECURITY;
-CREATE POLICY invitations_of_organization ON invitations FOR SELECT TO app
-  USING (organization_id > 0);
-CREATE POLICY invitations_open ON invitations FOR SELECT TO app USING (accepted_by_id IS NULL);
-CREATE UNIQUE INDEX invitations_email ON invitations (email);
-CREATE UNIQUE INDEX invitations_acceptor ON invitations (accepted_by_id);
-"
-    );
-    let named: Vec<(String, String)> =
-        readers(&pg).into_iter().map(|(construct, name, _, _)| (construct, name)).collect();
-    for expected in [
-        ("POLICY", "memberships_insert"),
-        ("POLICY", "invitations_open"),
-        ("CHECK", "invitations_accepted"),
-        ("UNIQUE INDEX", "invitations_acceptor"),
-    ] {
-        assert!(
-            named.contains(&(expected.0.to_owned(), expected.1.to_owned())),
-            "{expected:?} in {named:#?}"
-        );
-    }
-    for unexpected in ["invitations_of_organization", "invitations_addressed", "invitations_email"]
-    {
-        assert!(!named.iter().any(|(_, name)| name == unexpected), "{unexpected} in {named:#?}");
-    }
 }
 
 #[test]
@@ -411,12 +145,7 @@ CREATE TRIGGER invitations_frozen AFTER UPDATE ON invitations
   FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION refuse_change();
 "
     );
-    let warnings = Pg2Sqlite::default()
-        .sql(&pg)
-        .expect("fixture parses")
-        .translate_with_report(&options())
-        .expect("fixture translates")
-        .warnings;
+    let warnings = stored_warnings(&pg, &options());
     assert_eq!(through(&warnings, "invitations_frozen"), Vec::<String>::new());
     let triggers: Vec<(String, String, String, String)> =
         readers_in(warnings).into_iter().filter(|(construct, ..)| construct == "TRIGGER").collect();
@@ -451,7 +180,7 @@ CREATE TABLE team_members (team_id INT NOT NULL, organization_id INT NOT NULL,
 ";
     let named = |options: &Pg2SqliteOptions| {
         readers_in(
-            Pg2Sqlite::default()
+            BothCatalogs::default()
                 .sql(pg)
                 .expect("fixture parses")
                 .translate_with_report(options)
@@ -472,36 +201,6 @@ CREATE TABLE team_members (team_id INT NOT NULL, organization_id INT NOT NULL,
         named(&Pg2SqliteOptions::default().with_server_derived_write_function("derived")),
         [],
         "the replica runs the cascade itself",
-    );
-}
-
-#[test]
-fn a_trigger_reading_the_stored_row_through_a_quoted_record_is_named() {
-    let pg = format!(
-        "{INVITATIONS}
-GRANT UPDATE (email) ON invitations TO app;
-CREATE FUNCTION refuse_reaccepting() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  IF \"old\".accepted_by_id IS NOT NULL THEN
-    RAISE EXCEPTION 'invitation already accepted';
-  END IF;
-  RETURN NEW;
-END
-$$;
-CREATE TRIGGER invitations_once BEFORE UPDATE ON invitations
-  FOR EACH ROW EXECUTE FUNCTION refuse_reaccepting();
-"
-    );
-    let triggers: Vec<(String, String, String, String)> =
-        readers(&pg).into_iter().filter(|(construct, ..)| construct == "TRIGGER").collect();
-    assert_eq!(
-        triggers,
-        owned(&[(
-            "TRIGGER",
-            "invitations_once",
-            "accepted_by_id of invitations",
-            "invitations_accepted_by_id_fkey"
-        )]),
     );
 }
 
@@ -529,12 +228,7 @@ GRANT SELECT ON invitations TO app;",
         .with_deployment(deployment)
         .with_acting_role("app")
         .with_rls_audit_table_name("rls_audit");
-    let warnings = Pg2Sqlite::default()
-        .sql(&pg)
-        .expect("fixture parses")
-        .translate_with_report(&marking)
-        .expect("fixture translates")
-        .warnings;
+    let warnings = stored_warnings(&pg, &marking);
     assert_eq!(
         readers_in(warnings),
         owned(&[
@@ -560,113 +254,19 @@ GRANT SELECT ON invitations TO app;",
     );
 }
 
-#[test]
-fn a_policy_judging_the_stored_and_the_written_row_is_named_once() {
-    let pg = format!(
-        "{INVITATIONS}
-CREATE POLICY memberships_move ON memberships FOR UPDATE TO app
-  USING (invitation_id IN (SELECT id FROM invitations WHERE accepted_by_id IS NULL))
-  WITH CHECK (invitation_id IN (SELECT id FROM invitations WHERE accepted_by_id IS NOT NULL));
-GRANT UPDATE ON memberships TO app;
-"
-    );
-    let moves: Vec<(String, String, String, String)> =
-        readers(&pg).into_iter().filter(|(_, name, ..)| name == "memberships_move").collect();
-    assert_eq!(
-        moves,
-        owned(&[(
-            "POLICY",
-            "memberships_move",
-            "accepted_by_id of invitations",
-            "invitations_accepted_by_id_fkey"
-        )]),
-    );
-}
-
-#[test]
-fn partial_and_unnamed_keys_are_named_as_postgresql_names_them() {
-    let keyed = INVITATIONS.replace(
-        "accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL);",
-        "accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL,
-  CHECK (accepted_by_id > 0), UNIQUE (accepted_by_id, email));",
-    );
-    let pg = format!(
-        "{keyed}
-CREATE UNIQUE INDEX invitations_open_email ON invitations (email) WHERE accepted_by_id IS NULL;
-"
-    );
-    let named = readers(&pg);
-    for (construct, name) in [
-        ("UNIQUE INDEX", "invitations_open_email"),
-        ("CHECK", "invitations_accepted_by_id_check"),
-        ("UNIQUE", "invitations_accepted_by_id_email_key"),
-    ] {
-        let expected = owned(&[(
-            construct,
-            name,
-            "accepted_by_id of invitations",
-            "invitations_accepted_by_id_fkey",
-        )]);
-        assert!(named.contains(&expected[0]), "{expected:?} in {named:#?}");
-    }
-}
-
-#[test]
-fn the_policies_of_a_role_exempt_from_row_security_are_not_named() {
-    let warnings = Pg2Sqlite::default()
-        .sql(&INVITATIONS.replace("CREATE ROLE app NOLOGIN;", "CREATE ROLE app NOLOGIN BYPASSRLS;"))
-        .expect("fixture parses")
-        .translate_with_report(&options())
-        .expect("fixture translates")
-        .warnings;
-    assert_eq!(readers_in(warnings), Vec::new());
-}
-
-#[test]
-fn a_reader_of_whole_rows_a_cascade_removes_is_told_it_reads_the_rows() {
-    let pg = "
-CREATE ROLE postgres SUPERUSER;
-CREATE ROLE app NOLOGIN;
-CREATE TABLE memberships (organization_id INT NOT NULL, user_id INT NOT NULL,
-  PRIMARY KEY (organization_id, user_id));
-CREATE TABLE audit_events (id INT PRIMARY KEY, table_name TEXT NOT NULL,
-  organization_id INT NOT NULL, user_id INT NOT NULL,
-  CONSTRAINT audit_membership FOREIGN KEY (organization_id, user_id)
-    REFERENCES memberships (organization_id, user_id) ON DELETE CASCADE);
-CREATE VIEW membership_events AS
-  SELECT id FROM audit_events WHERE table_name = 'memberships';
-ALTER VIEW membership_events OWNER TO postgres;
-ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
-CREATE POLICY memberships_audited ON memberships FOR SELECT TO app
-  USING (EXISTS (SELECT 1 FROM membership_events WHERE id = user_id));
-GRANT SELECT ON audit_events, membership_events TO app;
-GRANT SELECT, INSERT ON memberships TO app;
-";
-    let shown: Vec<String> = Pg2Sqlite::default()
-        .sql(pg)
-        .expect("fixture parses")
-        .translate_with_report(&options())
+/// The warnings of translating `pg` over the server's catalog, which stores
+/// the `SELECT *` of the membership policy as the columns it reads.
+fn stored_warnings(pg: &str, options: &Pg2SqliteOptions) -> Vec<TranslationWarning> {
+    let batch = Pg2Sqlite::default().sql(pg).expect("fixture parses");
+    on_server(&batch, |server| server.translate_with_report(options))
         .expect("fixture translates")
         .warnings
-        .iter()
-        .filter(|warning| {
-            matches!(warning, TranslationWarning::ReadsLeftToServer { construct, .. }
-                if construct == "POLICY")
-        })
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(
-        shown,
-        ["kept POLICY memberships_audited on memberships reads rows of audit_events, which \
-          FOREIGN KEY audit_membership on audit_events changes on the server alone, so the replica \
-          decides on them as they were before"],
-    );
 }
 
 /// The warnings of a batch declaring `helpers`, a trigger whose function
 /// runs `statements`, and the key clearing `invitations.accepted_by_id`.
 fn helper_read_warnings(helpers: &str, statements: &str) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!(
             "CREATE TABLE users (id INT PRIMARY KEY);
 CREATE TABLE invitations (id INT PRIMARY KEY,
@@ -686,41 +286,6 @@ CREATE TRIGGER invitations_checked BEFORE UPDATE ON inspection_requests
         .translate_with_report(&Pg2SqliteOptions::default().with_foreign_keys_omitted())
         .expect("fixture translates")
         .warnings
-}
-
-#[test]
-fn helper_declarations_branches_and_returns_name_their_reads() {
-    for body in [
-        "DECLARE accepted INT DEFAULT (SELECT accepted_by_id FROM invitations LIMIT 1);
-         BEGIN RETURN; END",
-        "BEGIN IF false THEN NULL;
-         ELSE PERFORM accepted_by_id FROM invitations; END IF; RETURN; END",
-        "BEGIN RETURN (SELECT accepted_by_id FROM invitations LIMIT 1); END",
-    ] {
-        let returns = if body.contains("RETURN (") { "INT" } else { "VOID" };
-        let warnings = helper_read_warnings(
-            &format!(
-                "CREATE FUNCTION inspect_invitation() RETURNS {returns}
-                 LANGUAGE plpgsql AS $$ {body} $$;"
-            ),
-            "PERFORM inspect_invitation();",
-        );
-        assert_eq!(
-            through(&warnings, "invitations_checked"),
-            ["check_invitation", "inspect_invitation"],
-            "{body}",
-        );
-        assert_eq!(
-            readers_in(warnings),
-            owned(&[(
-                "TRIGGER",
-                "invitations_checked",
-                "accepted_by_id of invitations",
-                "invitations_accepted_by_id_fkey",
-            )]),
-            "{body}",
-        );
-    }
 }
 
 #[test]

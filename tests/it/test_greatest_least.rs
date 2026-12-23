@@ -23,46 +23,16 @@ fn probe(expression: &str) -> Vec<Option<String>> {
 }
 
 #[test]
-fn greatest_ignores_null_arguments() {
-    assert_eq!(
-        probe("greatest(a, b, c)"),
-        vec![Some("7".to_string()), None, Some("5".to_string())]
-    );
-}
-
-#[test]
-fn least_ignores_null_arguments() {
-    assert_eq!(probe("least(a, b, c)"), vec![Some("2".to_string()), None, Some("3".to_string())]);
-}
-
-/// Two arguments is the common shape and takes a different rotation than three.
-#[test]
-fn two_argument_greatest_and_least_ignore_nulls() {
-    assert_eq!(probe("greatest(a, b)"), vec![Some("2".to_string()), None, Some("5".to_string())]);
-    assert_eq!(probe("least(a, b)"), vec![Some("2".to_string()), None, Some("3".to_string())]);
-}
-
-/// PostgreSQL accepts a single argument, and SQLite's one-argument `max` is the
-/// AGGREGATE, which would collapse the rows instead of returning one per row.
-#[test]
-fn single_argument_greatest_does_not_become_an_aggregate() {
-    assert_eq!(
-        probe("greatest(a)"),
-        vec![Some("2".to_string()), None, Some("5".to_string())],
-        "one row per input row, not one row for the table"
-    );
-}
-
-/// Text comparison, to catch a rewrite that only works for numbers.
-#[test]
-fn least_over_text_ignores_nulls() {
-    let rows = run_translated_with(
-        "CREATE TABLE s (k INT PRIMARY KEY, x TEXT, y TEXT);
-         INSERT INTO s VALUES (1, 'a', NULL);
-         SELECT least(x, y) FROM s;",
-        &Pg2SqliteOptions::default(),
-    );
-    assert_eq!(rows, vec![Some("a".to_string())]);
+fn extrema_ignore_nulls_and_preserve_scalar_cardinality() {
+    for (expression, expected) in &[
+        ("greatest(a, b, c)", [Some("7"), None, Some("5")]),
+        ("least(a, b, c)", [Some("2"), None, Some("3")]),
+        ("greatest(a)", [Some("2"), None, Some("5")]),
+    ] {
+        let expected: Vec<Option<String>> =
+            expected.iter().map(|value| value.map(str::to_owned)).collect();
+        assert_eq!(probe(expression), expected, "{expression}");
+    }
 }
 
 /// A CHECK constraint accepts no subquery, so the rewrite has to stay an

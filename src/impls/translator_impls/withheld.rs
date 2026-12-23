@@ -265,7 +265,8 @@ impl Withheld {
 
         let scope = crate::options::table_column_scope(Some(table), schema);
         let scoped = scope.as_ref().map(|scope| options.with_scope(scope));
-        let check_options = scoped.as_ref().unwrap_or(options).without_subqueries();
+        let subquery_free = scoped.as_ref().unwrap_or(options).without_subqueries();
+        let check_options = subquery_free.with_catalog_expression();
         let mut checks = Vec::new();
         for check in table.check_constraints(schema)? {
             let expression = check.expression(schema);

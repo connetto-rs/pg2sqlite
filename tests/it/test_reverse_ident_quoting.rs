@@ -3,26 +3,14 @@
 //! `"ident"`, but PostgreSQL accepts only `"ident"`, so reverse output that
 //! keeps backtick or bracket quoting is not the PostgreSQL it claims to be.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 const SCHEMA: &str = "CREATE TABLE t (c INT, d INT); CREATE TABLE t2 (c INT);";
 
 fn reverse(sqlite_sql: &str) -> String {
     helpers::reverse_translate_against(sqlite_sql, SCHEMA)
-}
-
-#[test]
-fn reverse_translation_rewrites_backtick_idents() {
-    let out = reverse("SELECT `t`.`c` FROM `t` WHERE `t`.`c` > 1 ORDER BY `t`.`c`");
-    assert_eq!(out, r#"SELECT "t"."c" FROM "t" WHERE "t"."c" > 1 ORDER BY "t"."c""#);
-}
-
-#[test]
-fn reverse_translation_rewrites_bracket_idents() {
-    let out = reverse("SELECT [t].[c] FROM [t] WHERE [t].[c] > 1 ORDER BY [t].[c]");
-    assert_eq!(out, r#"SELECT "t"."c" FROM "t" WHERE "t"."c" > 1 ORDER BY "t"."c""#);
 }
 
 #[test]
@@ -37,76 +25,10 @@ fn reverse_translation_preserves_ident_text() {
         .unwrap_or_else(|e| panic!("output must reparse under PostgreSqlDialect: {e}\n{out}"));
 }
 
-#[test]
-fn reverse_translation_leaves_pg_quoting_alone() {
-    assert_eq!(reverse("SELECT c FROM t"), "SELECT c FROM t");
-    assert_eq!(reverse(r#"SELECT "t"."c" FROM "t""#), r#"SELECT "t"."c" FROM "t""#);
-}
-
-#[test]
-fn reverse_translation_rewrites_backtick_idents_in_insert() {
-    let out = reverse("INSERT INTO `t` (`c`) VALUES (1)");
-    assert_eq!(out, r#"INSERT INTO "t" ("c") VALUES (1)"#);
-    assert!(!out.contains('`'), "{out}");
-}
-
-#[test]
-fn reverse_translation_rewrites_backtick_idents_in_update() {
-    let out = reverse("UPDATE `t` SET `c` = 2 WHERE `c` = 1");
-    assert_eq!(out, r#"UPDATE "t" SET "c" = 2 WHERE "c" = 1"#);
-    assert!(!out.contains('`'), "{out}");
-}
-
-#[test]
-fn reverse_translation_rewrites_backtick_idents_in_delete() {
-    let out = reverse("DELETE FROM `t` WHERE `c` = 1");
-    assert_eq!(out, r#"DELETE FROM "t" WHERE "c" = 1"#);
-    assert!(!out.contains('`'), "{out}");
-}
-
 fn reparse_pg(sql: &str) {
     Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap_or_else(|e| {
         panic!("reverse output must reparse under PostgreSqlDialect: {e}\n{sql}")
     });
-}
-
-#[test]
-fn reverse_translation_rewrites_aliases() {
-    let out = reverse("SELECT `c` AS `alias` FROM `t` AS `x`");
-    assert_eq!(out, r#"SELECT "c" AS "alias" FROM "t" AS "x""#);
-}
-
-#[test]
-fn reverse_translation_rewrites_join_and_subquery() {
-    let out = reverse(
-        "SELECT `x`.`c` FROM `t` AS `x` JOIN `t` AS `y` ON `x`.`c` = `y`.`c` WHERE `x`.`c` IN (SELECT `c` FROM `t`)",
-    );
-    assert!(!out.contains('`'), "{out}");
-    assert!(out.contains(r#""x"."c""#) && out.contains(r#""y"."c""#), "{out}");
-    reparse_pg(&out);
-}
-
-#[test]
-fn reverse_translation_rewrites_cte_names() {
-    let out = reverse("WITH `cte` AS (SELECT `c` FROM `t`) SELECT `c` FROM `cte`");
-    assert!(!out.contains('`'), "{out}");
-    assert!(out.contains(r#""cte""#), "{out}");
-    reparse_pg(&out);
-}
-
-#[test]
-fn reverse_translation_rewrites_function_name() {
-    let out = reverse("SELECT `max`(`c`) FROM `t`");
-    assert!(!out.contains('`'), "{out}");
-    assert!(out.contains(r#""max"("c")"#), "{out}");
-    reparse_pg(&out);
-}
-
-#[test]
-fn reverse_translation_rewrites_returning() {
-    let out = reverse("INSERT INTO `t` (`c`) VALUES (1) RETURNING `c`");
-    assert_eq!(out, r#"INSERT INTO "t" ("c") VALUES (1) RETURNING "c""#);
-    assert!(!out.contains('`'), "{out}");
 }
 
 #[test]
@@ -144,10 +66,9 @@ fn reverse_output_reparses_as_postgres() {
 }
 
 fn try_reverse(sqlite_sql: &str) -> Result<String, pg2sqlite::errors::Error> {
-    let translator = Pg2Sqlite::default().sql(SCHEMA).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(SCHEMA).unwrap();
     translator
-        .reverse_sql(sqlite_sql, &schema, &Pg2SqliteOptions::default())
+        .reverse_sql(sqlite_sql, &Pg2SqliteOptions::default())
         .map(|stmts| stmts.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
 }
 

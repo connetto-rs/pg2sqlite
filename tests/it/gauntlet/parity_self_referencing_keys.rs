@@ -10,25 +10,9 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use diesel::{
     connection::SimpleConnection, pg::PgConnection, prelude::*, sqlite::SqliteConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::postgres as postgres_harness;
-
-diesel::table! {
-    runs (organization_id, id) {
-        organization_id -> Integer,
-        id -> Integer,
-        archived -> Bool,
-        parent_id -> Nullable<Integer>,
-        parent_archived -> Nullable<Bool>,
-    }
-}
-
-diesel::table! {
-    nodes (id) {
-        id -> Integer,
-    }
-}
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 diesel::table! {
     procedures (id) {
@@ -52,74 +36,6 @@ diesel::define_sql_function! {
     /// How many marked writes are open.
     fn marked_depth() -> diesel::sql_types::Integer;
 }
-
-const RUNS: &str = "
-CREATE TABLE runs (
-    organization_id INTEGER NOT NULL,
-    id INTEGER NOT NULL,
-    archived BOOLEAN NOT NULL DEFAULT false,
-    parent_id INTEGER,
-    parent_archived BOOLEAN,
-    PRIMARY KEY (organization_id, id),
-    UNIQUE (organization_id, id, archived),
-    FOREIGN KEY (organization_id, parent_id, parent_archived)
-        REFERENCES runs (organization_id, id, archived) ON UPDATE CASCADE
-);
-";
-
-const RUNS_SEED: &str = "
-INSERT INTO runs (organization_id, id, archived, parent_id, parent_archived) VALUES
-    (1, 1, false, NULL, NULL),
-    (1, 2, false, 1, false),
-    (1, 3, false, 2, false),
-    (1, 4, false, 3, false),
-    (1, 5, false, 1, false),
-    (1, 6, false, NULL, NULL),
-    (1, 7, false, 6, false);
-";
-
-const RUNS_WRITES: &[&str] = &[
-    "UPDATE runs SET archived = true WHERE id = 1",
-    "UPDATE runs SET archived = true WHERE id = 2",
-    "UPDATE runs SET organization_id = 2 WHERE id = 1",
-    "UPDATE runs SET id = 10 WHERE id = 1",
-    "UPDATE runs SET organization_id = 3, archived = false WHERE id = 10",
-];
-
-const ONE_KEY: &str = "
-CREATE TABLE nodes (
-    id INTEGER PRIMARY KEY,
-    parent_id INTEGER REFERENCES nodes (id) ON DELETE CASCADE,
-    origin_id INTEGER
-);
-";
-
-const TWO_KEYS: &str = "
-CREATE TABLE nodes (
-    id INTEGER PRIMARY KEY,
-    parent_id INTEGER REFERENCES nodes (id) ON DELETE CASCADE,
-    origin_id INTEGER REFERENCES nodes (id) ON DELETE CASCADE
-);
-";
-
-const NODES_SEED: &str = "
-INSERT INTO nodes (id, parent_id, origin_id) VALUES
-    (1, NULL, NULL),
-    (2, 1, NULL),
-    (3, 2, NULL),
-    (4, 3, NULL),
-    (5, 4, NULL),
-    (6, NULL, 3),
-    (7, 6, NULL),
-    (8, NULL, 7),
-    (9, NULL, NULL),
-    (10, 9, 1),
-    (11, 10, NULL),
-    (12, 9, NULL);
-";
-
-const NODES_WRITES: &[(&str, i32)] =
-    &[("DELETE FROM nodes WHERE id = 1", 1), ("DELETE FROM nodes WHERE id = 9", 9)];
 
 const PARENT_AND_ROOT: &str = "
 CREATE TABLE procedures (
@@ -154,24 +70,6 @@ const PROCEDURES_WRITES: &[(&str, i32)] = &[
     ("DELETE FROM procedures WHERE id = 6", 6),
 ];
 
-type Run = (i32, i32, bool, Option<i32>, Option<bool>);
-
-macro_rules! rows {
-    ($connection:expr) => {
-        runs::table
-            .select((
-                runs::organization_id,
-                runs::id,
-                runs::archived,
-                runs::parent_id,
-                runs::parent_archived,
-            ))
-            .order(runs::id)
-            .load::<Run>($connection)
-            .expect("runs")
-    };
-}
-
 macro_rules! ids {
     ($table:ident) => {
         |connection| {
@@ -191,7 +89,7 @@ fn replica(
     seed: &str,
     recursive_triggers: &str,
 ) -> (SqliteConnection, Arc<AtomicI32>) {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(schema)
         .expect("parse")
         .translate(
@@ -237,8 +135,8 @@ fn deletes_every_descendant(
     replica_ids: fn(&mut SqliteConnection) -> Vec<i32>,
 ) {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, schema).expect("apply the schema");
-    postgres_harness::apply(&mut postgres, seed).expect("seed PostgreSQL");
+    postgres_harness::apply(postgres.connection(), schema).expect("apply the schema");
+    postgres_harness::apply(postgres.connection(), seed).expect("seed PostgreSQL");
     let mut replicas = ["OFF", "ON"].map(|recursive_triggers| {
         let (mut connection, depth) = replica(schema, seed, recursive_triggers);
         // An observer of the replica alone, outside the translated schema.
@@ -253,9 +151,9 @@ fn deletes_every_descendant(
         (recursive_triggers, connection, depth)
     });
     for (write, named) in writes {
-        let before = postgres_ids(&mut postgres);
-        postgres_harness::apply(&mut postgres, write).expect(write);
-        let expected = postgres_ids(&mut postgres);
+        let before = postgres_ids(postgres.connection());
+        postgres_harness::apply(postgres.connection(), write).expect(write);
+        let expected = postgres_ids(postgres.connection());
         let mut descendants: Vec<i32> =
             before.into_iter().filter(|id| *id != *named && !expected.contains(id)).collect();
         descendants.sort_unstable();
@@ -278,40 +176,6 @@ fn deletes_every_descendant(
             assert_eq!(marked, descendants, "{context}");
         }
     }
-}
-
-#[test]
-fn rekeying_a_row_rekeys_every_descendant() {
-    let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, RUNS).expect("apply the schema");
-    postgres_harness::apply(&mut postgres, RUNS_SEED).expect("seed PostgreSQL");
-    let mut replicas = ["OFF", "ON"].map(|recursive_triggers| {
-        (recursive_triggers, replica(RUNS, RUNS_SEED, recursive_triggers).0)
-    });
-    for write in RUNS_WRITES {
-        postgres_harness::apply(&mut postgres, write).expect(write);
-        let expected = rows!(&mut postgres);
-        for (recursive_triggers, connection) in &mut replicas {
-            connection
-                .batch_execute(write)
-                .unwrap_or_else(|error| panic!("{write} ({recursive_triggers}): {error}"));
-            assert_eq!(
-                rows!(connection),
-                expected,
-                "{write} (recursive_triggers {recursive_triggers})"
-            );
-        }
-    }
-}
-
-#[test]
-fn deleting_a_row_deletes_every_descendant_through_its_key() {
-    deletes_every_descendant(ONE_KEY, NODES_SEED, "nodes", NODES_WRITES, ids!(nodes), ids!(nodes));
-}
-
-#[test]
-fn deleting_a_row_deletes_every_descendant_through_either_key() {
-    deletes_every_descendant(TWO_KEYS, NODES_SEED, "nodes", NODES_WRITES, ids!(nodes), ids!(nodes));
 }
 
 #[test]

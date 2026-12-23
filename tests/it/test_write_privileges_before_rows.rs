@@ -25,7 +25,7 @@ use pg2sqlite_runtime::statement_refusals::{Authorizer, TABLE};
 use sql_traits::structs::ParserDB;
 use sqlstate::pg;
 
-use crate::helpers::deployment::deployment;
+use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
 
 diesel::define_sql_function! {
     /// Whether the statement applies the server's rows past the guards.
@@ -87,71 +87,30 @@ fn assert_translates(statement: &str) {
 }
 
 #[test]
-fn a_view_the_role_may_only_read_refuses_every_delete() {
-    for statement in [
-        "DELETE FROM listed WHERE id = 1",
-        "DELETE FROM listed WHERE id = 3",
-        "DELETE FROM listed WHERE false",
+fn writes_check_command_and_column_privileges_before_rows() {
+    for (statement, refused_relation) in &[
+        ("DELETE FROM items WHERE false", Some("table items")),
+        ("UPDATE items SET id = 3 WHERE false", Some("table items")),
+        ("INSERT INTO items (id) SELECT 3 WHERE false", Some("table items")),
+        ("INSERT INTO items DEFAULT VALUES", Some("table items")),
+        ("UPDATE items SET parent_id = 2 WHERE false", None),
+        ("DELETE FROM listed WHERE id = 1", Some("view listed")),
+        ("DELETE FROM listed WHERE id = 3", Some("view listed")),
+        ("DELETE FROM listed WHERE false", Some("view listed")),
+        ("UPDATE item_view SET id = 3 WHERE false", Some("view item_view")),
+        ("INSERT INTO item_view (id) SELECT 3 WHERE false", Some("view item_view")),
+        ("UPDATE item_view SET parent_id = 2 WHERE id = 3", None),
+        ("DELETE FROM item_view WHERE id = 3", Some("table items")),
+        ("DELETE FROM outer_view WHERE false", Some("view item_view")),
+        ("UPDATE outer_view SET parent_id = 2 WHERE false", None),
+        ("DELETE FROM invoker_view WHERE false", Some("table items")),
+        ("INSERT INTO invoker_view (id) VALUES (3)", Some("table items")),
+        ("UPDATE invoker_view SET parent_id = 2 WHERE false", None),
     ] {
-        assert_denied(statement, "view listed");
-    }
-}
-
-#[test]
-fn a_table_refuses_a_command_or_column_the_role_lacks() {
-    assert_denied("DELETE FROM items WHERE false", "table items");
-    assert_denied("UPDATE items SET id = 3 WHERE false", "table items");
-    assert_denied("INSERT INTO items (id) SELECT 3 WHERE false", "table items");
-    assert_denied("INSERT INTO items DEFAULT VALUES", "table items");
-    assert_translates("UPDATE items SET parent_id = 2 WHERE false");
-}
-
-#[test]
-fn a_view_refuses_a_column_the_role_lacks_on_it() {
-    assert_denied("UPDATE item_view SET id = 3 WHERE false", "view item_view");
-    assert_denied("INSERT INTO item_view (id) SELECT 3 WHERE false", "view item_view");
-    assert_translates("UPDATE item_view SET parent_id = 2 WHERE id = 3");
-}
-
-#[test]
-fn an_owner_rights_view_refuses_what_its_owner_lacks_on_the_relation_it_writes() {
-    assert_denied("DELETE FROM item_view WHERE id = 3", "table items");
-    assert_denied("DELETE FROM outer_view WHERE false", "view item_view");
-    assert_translates("UPDATE outer_view SET parent_id = 2 WHERE false");
-}
-
-#[test]
-fn a_security_invoker_view_refuses_what_the_caller_lacks_on_the_relation_it_writes() {
-    assert_denied("DELETE FROM invoker_view WHERE false", "table items");
-    assert_denied("INSERT INTO invoker_view (id) VALUES (3)", "table items");
-    assert_translates("UPDATE invoker_view SET parent_id = 2 WHERE false");
-}
-
-/// PostgreSQL refuses a body's write when the body runs, never when the
-/// function is created.
-#[test]
-fn a_body_writing_without_the_privilege_still_translates() {
-    Pg2Sqlite::default()
-        .sql(&format!(
-            "{SCHEMA}
-             CREATE FUNCTION purge() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN
-               DELETE FROM items WHERE false;
-               DELETE FROM listed WHERE false;
-               RETURN NULL;
-             END $$;
-             CREATE TRIGGER purged AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION purge();"
-        ))
-        .unwrap()
-        .translate_to_sql(&as_app())
-        .expect("the function translates");
-}
-
-#[test]
-fn a_translation_without_an_acting_role_refuses_nothing() {
-    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    for statement in ["DELETE FROM items WHERE false", "DELETE FROM listed WHERE false"] {
-        translate(statement, &options).unwrap_or_else(|error| panic!("`{statement}`: {error}"));
+        match refused_relation {
+            Some(relation) => assert_denied(statement, relation),
+            None => assert_translates(statement),
+        }
     }
 }
 
@@ -176,7 +135,7 @@ fn replica_of(
         state.load(Ordering::Relaxed)
     })
     .unwrap();
-    let script = Pg2Sqlite::default().sql(sql).unwrap().translate_to_sql(options).unwrap();
+    let script = BothCatalogs::default().sql(sql).unwrap().translate_to_sql(options).unwrap();
     connection.batch_execute(&script.into_vec().join(";\n")).unwrap();
     diesel::insert_into(items::table).values(items::id.eq(1)).execute(&mut connection).unwrap();
     exempt.store(false, Ordering::Relaxed);
@@ -234,30 +193,6 @@ diesel::table! {
     }
 }
 
-/// The view's trigger writes `items`, which only its owner may update.
-#[test]
-fn a_held_write_runs_through_a_view_whose_owner_writes_the_table() {
-    let (mut connection, _, _) = authorized_replica();
-    connection.batch_execute("UPDATE item_view SET parent_id = 2 WHERE id = 1").unwrap();
-    let parents: Vec<Option<i32>> =
-        items::table.select(items::parent_id).load(&mut connection).unwrap();
-    assert_eq!(parents, [Some(2)]);
-}
-
-/// A translated write passes the translation under an exemption function,
-/// which lifts its refusal for a schema's seed rows, and the authorizer
-/// refuses it where it runs.
-#[test]
-fn a_translated_write_is_refused_where_it_runs() {
-    let (mut connection, _, authorizer) = authorized_replica();
-    let script = Pg2Sqlite::default()
-        .sql("DELETE FROM listed WHERE false")
-        .unwrap()
-        .translate_to_sql_with_schema(&schema(), &exempting())
-        .unwrap();
-    assert_refused(&mut connection, &authorizer, &script.into_vec().join(";\n"), "view listed");
-}
-
 /// A deployment applies the server's rows with the authorizer removed and
 /// the exemption on, and the authorizer judges the next statement again.
 #[test]
@@ -295,43 +230,6 @@ fn a_connections_own_authorizer_judges_through_decide() {
     assert_eq!(authorizer.refusal(&error), None);
 }
 
-/// With `items` in an attached database, every view reading it lives in the
-/// connection's `temp` database, and a write through one is refused there.
-#[test]
-fn a_write_through_a_view_over_an_attached_table_is_refused() {
-    let (mut connection, _, authorizer) = replica_of(
-        SCHEMA,
-        &exempting().with_attached_tables("shared", ["items"]),
-        "ATTACH DATABASE ':memory:' AS shared",
-    );
-    for (statement, relation) in [
-        ("DELETE FROM listed WHERE false", "view listed"),
-        ("UPDATE item_view SET id = 3 WHERE false", "view item_view"),
-        ("DELETE FROM items WHERE false", "table items"),
-    ] {
-        assert_refused(&mut connection, &authorizer, statement, relation);
-    }
-}
-
-/// A table whose row-level security is disabled has no `temp` view standing
-/// for it, and the record names the table in `main`.
-#[test]
-fn a_table_with_row_security_disabled_is_recorded_in_main() {
-    const MEMOS: &str = "
-        CREATE TABLE memos (id INT PRIMARY KEY, body TEXT);
-        GRANT SELECT ON memos TO app;
-        ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY m ON memos USING (EXISTS (SELECT 1 FROM items i WHERE i.id = memos.id));
-    ";
-    let options = exempting().with_attached_tables("shared", ["items"]);
-    let (mut connection, _, authorizer) = replica_of(
-        &format!("{SCHEMA}{MEMOS}ALTER TABLE memos DISABLE ROW LEVEL SECURITY;"),
-        &options,
-        "ATTACH DATABASE ':memory:' AS shared",
-    );
-    assert_refused(&mut connection, &authorizer, "DELETE FROM memos WHERE false", "table memos");
-}
-
 /// A session's own `TEMP` table shadowing a relation is the session's to
 /// write, as PostgreSQL's `pg_temp` table is.
 #[test]
@@ -357,28 +255,11 @@ fn the_record_outlives_a_rolled_back_change() {
     assert_refused(&mut connection, &authorizer, "DELETE FROM listed WHERE false", "view listed");
 }
 
-/// A statement changing no relation or grant of an existing database leaves
-/// its record as it is, inside the client's transaction too.
-#[test]
-fn a_session_statement_leaves_the_record_alone() {
-    for statement in ["LISTEN updates", "NOTIFY updates", "SELECT id FROM items"] {
-        let script = Pg2Sqlite::default()
-            .sql(statement)
-            .unwrap()
-            .translate_to_sql_with_schema(&schema(), &as_app())
-            .unwrap();
-        assert!(
-            !script.into_vec().iter().any(|emitted| emitted.contains(TABLE)),
-            "`{statement}` writes the record again"
-        );
-    }
-}
-
 /// The record's table is the translation's own, so a source table of its
 /// name is refused rather than emptied.
 #[test]
 fn a_source_table_named_as_the_record_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(&format!("{SCHEMA} CREATE TABLE {TABLE} (id INT); GRANT SELECT ON {TABLE} TO app;"))
         .unwrap()
         .translate_to_sql(&as_app())

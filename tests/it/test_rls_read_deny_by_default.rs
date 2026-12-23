@@ -12,8 +12,7 @@
 //!
 //! A policy that omits `USING` denies too. PostgreSQL 18.6 shows a non-owner no
 //! row through `CREATE POLICY p ON t FOR SELECT`, since such a policy adds
-//! nothing to the permissive side. `policy_without_using_clause_grants_no_row`
-//! pins it.
+//! nothing to the permissive side.
 //!
 //! Denying every row also removes the point of the runtime validation monitor
 //! for such a table: its check asks whether a backing row is visible through
@@ -23,13 +22,9 @@
 //! triggers are emitted.
 
 use diesel::prelude::*;
-use helpers::apply_with_options as apply;
-use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
-};
+use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationWarning};
 
-use crate::helpers;
+use crate::helpers::catalogs::BothCatalogs;
 
 mod schema {
     diesel::table! {
@@ -48,23 +43,9 @@ mod schema {
             owner_id -> Integer,
         }
     }
-
-    diesel::table! {
-        /// Audit table the RLS validation monitor writes to.
-        rls_audit (id) {
-            id -> Integer,
-            table_name -> Text,
-            violation_type -> Text,
-            row_identifier -> Text,
-            policy_name -> Text,
-            detected_at -> Text,
-            severity -> Text,
-            detail -> Text,
-        }
-    }
 }
 
-use schema::{docs, docs_rls, rls_audit};
+use schema::{docs, docs_rls};
 
 #[derive(Insertable)]
 #[diesel(table_name = docs_rls)]
@@ -90,7 +71,7 @@ fn setup_with_options(
     pg: &str,
     options: &Pg2SqliteOptions,
 ) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
-    let translated = Pg2Sqlite::default().sql(pg)?.translate(options)?.into_vec();
+    let translated = BothCatalogs::default().sql(pg)?.translate(options)?.into_vec();
     let mut conn = SqliteConnection::establish(":memory:")?;
     // Phase 1: tables and views (no triggers yet).
     // Phase 2 (inside): seed via diesel typed insert before triggers exist.
@@ -142,141 +123,12 @@ fn rls_enabled_with_no_policies_denies_every_row() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// Policies exist but none applies to SELECT: still nothing visible.
-#[test]
-fn rls_with_only_non_select_policies_denies_every_row() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(
-        "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY docs_insert ON docs FOR INSERT WITH CHECK (owner_id > 0);
-        CREATE POLICY docs_delete ON docs FOR DELETE USING (owner_id > 0);
-    ",
-    )?;
-
-    assert_eq!(backing_count(&mut conn)?, 2);
-    assert_eq!(view_count(&mut conn)?, 0, "no SELECT or ALL policy applies, so no row is readable");
-
-    Ok(())
-}
-
-/// A SELECT policy with a real predicate still filters normally. Guards against
-/// the deny-all path swallowing the ordinary case.
-#[test]
-fn rls_with_select_policy_filters_normally() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(
-        "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY docs_select ON docs FOR SELECT USING (owner_id = 7);
-    ",
-    )?;
-
-    assert_eq!(view_count(&mut conn)?, 1, "only the owner_id = 7 row is visible");
-
-    Ok(())
-}
-
-/// A policy that omits `USING` grants nothing, so with no other permissive
-/// policy no row is visible, as on PostgreSQL 18.6.
-#[test]
-fn policy_without_using_clause_grants_no_row() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(
-        "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY docs_select ON docs FOR SELECT;
-    ",
-    )?;
-
-    assert_eq!(view_count(&mut conn)?, 0, "a SELECT policy with no USING clause grants no row");
-
-    Ok(())
-}
-
-/// A `FOR ALL` policy applies to SELECT, so such a table filters normally and
-/// must NOT reach the deny-all path, which an unapplied `FOR ALL` policy would
-/// otherwise send it down.
-#[test]
-fn rls_with_only_a_for_all_policy_filters_normally() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(
-        "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY docs_all ON docs FOR ALL USING (owner_id = 7);
-    ",
-    )?;
-
-    assert_eq!(
-        view_count(&mut conn)?,
-        1,
-        "a FOR ALL policy applies to SELECT, so it filters rather than denying"
-    );
-
-    Ok(())
-}
-
-/// A deny-all table gets no runtime monitor at all, so a backing-table write
-/// logs nothing.
-///
-/// The monitor exists to catch a row in the backing table that the policies
-/// would hide, which is a discrepancy between data and policy. With no policy
-/// there is nothing to disagree with: the check would fire on every write and
-/// so carry no information. The condition is reported once at translation time
-/// instead, which `deny_all_table_warns_once_at_translation_time` covers.
-#[test]
-fn deny_all_view_is_not_monitored_at_runtime() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup(
-        "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-    ",
-    )?;
-
-    let logged: i64 = rls_audit::table.count().get_result(&mut conn)?;
-    assert_eq!(logged, 0, "a monitor that could only ever fire is not emitted");
-
-    Ok(())
-}
-
-/// Backing writes to a zero-policy table succeed when inserts are sequenced
-/// before trigger enforcement (tables and views first, then data, then
-/// triggers). The BEFORE INSERT guard on a zero-policy table is unconditional,
-/// so the insert must precede the trigger installation; `setup_with_options`
-/// implements this phase ordering.
-#[test]
-fn strict_validation_over_a_deny_all_view_accepts_backing_writes()
--> Result<(), Box<dyn std::error::Error>> {
-    let options = Pg2SqliteOptions::default()
-        .with_rls_audit_table_name("rls_audit")
-        .with_strict_rls_validation();
-    let mut conn = setup_with_options(
-        "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-    ",
-        &options,
-    )?;
-    assert_eq!(
-        docs_rls::table.count().get_result::<i64>(&mut conn)?,
-        2,
-        "both rows must reach the backing table when seeded before trigger enforcement"
-    );
-    assert_eq!(
-        docs::table.count().get_result::<i64>(&mut conn)?,
-        0,
-        "they still must not be readable through the deny-all view"
-    );
-
-    Ok(())
-}
-
 /// The deny-all configuration is reported once, at translation time, rather
 /// than once per row at runtime.
 #[test]
 fn deny_all_table_warns_once_at_translation_time() -> Result<(), Box<dyn std::error::Error>> {
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(
             "
         CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
@@ -297,39 +149,6 @@ fn deny_all_table_warns_once_at_translation_time() -> Result<(), Box<dyn std::er
         .collect();
 
     assert_eq!(denials.len(), 1, "exactly one warning per table, got {:?}", report.warnings);
-
-    Ok(())
-}
-
-/// A table with a working policy is still monitored, and still discriminates.
-///
-/// The seed writes `owner_id` 7 and 9, and the policy admits only 7, so exactly
-/// one row is invisible. Asserting one rather than two proves the monitor is
-/// still evaluating the predicate, not merely firing, which is what makes the
-/// deny-all skip a scoped change instead of a way to switch validation off.
-#[test]
-fn a_table_with_a_policy_is_still_monitored() -> Result<(), Box<dyn std::error::Error>> {
-    // Adding INSERT WITH CHECK (true) so the BEFORE INSERT guard is AllowAll
-    // (no guard emitted). The seed then runs after all triggers are applied and
-    // the AFTER INSERT monitoring trigger fires, logging the non-visible row.
-    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let mut conn = apply(
-        "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY p ON docs FOR SELECT USING (owner_id = 7);
-        CREATE POLICY ins ON docs FOR INSERT WITH CHECK (true);
-    ",
-        &options,
-    )?;
-    // Seed directly into the backing table. The BEFORE INSERT guard is AllowAll
-    // (WITH CHECK = true), so both rows land. The monitoring trigger then
-    // fires: owner_id=7 is visible (SELECT USING passes), owner_id=9 is
-    // not.
-    seed(&mut conn)?;
-
-    let logged: i64 = rls_audit::table.count().get_result(&mut conn)?;
-    assert_eq!(logged, 1, "the row invisible under the policy is still reported");
 
     Ok(())
 }

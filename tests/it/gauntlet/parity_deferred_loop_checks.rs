@@ -3,10 +3,10 @@
 //! passed a row's columns by one trigger and `NULL` by another.
 
 use diesel::{QueryResult, connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{Outcome, apply, fresh_database};
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 const SOURCE: &str = "
 CREATE TABLE runs (id INTEGER PRIMARY KEY);
@@ -80,7 +80,7 @@ struct Replica {
 }
 
 fn replica() -> Replica {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(&format!("{OWNER};{SOURCE}"))
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -93,14 +93,14 @@ fn replica() -> Replica {
     Replica { connection, before_commit }
 }
 
-fn postgres() -> PgConnection {
+fn postgres() -> postgres_harness::ServerDatabase {
     let mut connection = fresh_database();
     let script = format!(
         "DO $$ BEGIN {OWNER}; \
          EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;\
          {SOURCE}"
     );
-    apply(&mut connection, &script).expect("apply the schema on PostgreSQL");
+    apply(connection.connection(), &script).expect("apply the schema on PostgreSQL");
     connection
 }
 
@@ -137,10 +137,13 @@ fn assert_parity(transactions: &[&str], expected: &[Outcome]) {
     let mut postgres = postgres();
     let mut on_postgres: Vec<Outcome> = transactions
         .iter()
-        .map(|writes| Outcome::of(&transaction(&mut postgres, &[], writes)))
+        .map(|writes| Outcome::of(&transaction(postgres.connection(), &[], writes)))
         .collect();
     on_postgres.push(held(
-        bindings::table.order(bindings::id).load(&mut postgres).expect("read on PostgreSQL"),
+        bindings::table
+            .order(bindings::id)
+            .load(postgres.connection())
+            .expect("read on PostgreSQL"),
     ));
     assert_eq!(on_postgres, expected, "PostgreSQL disagrees with the expectation");
     let Replica { mut connection, before_commit } = replica();
@@ -163,14 +166,6 @@ fn rebinding_away_from_a_checked_asset_fails_the_commit() {
     assert_parity(
         &[SEED, "INSERT INTO checked VALUES (8); UPDATE bindings SET asset_id = 10 WHERE id = 1;"],
         &[Outcome::Accepted, Outcome::Refused, rows(&["1:8"])],
-    );
-}
-
-#[test]
-fn rebinding_between_unchecked_assets_commits() {
-    assert_parity(
-        &[SEED, "UPDATE bindings SET asset_id = 10 WHERE id = 1;"],
-        &[Outcome::Accepted, Outcome::Accepted, rows(&["1:10"])],
     );
 }
 

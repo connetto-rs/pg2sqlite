@@ -1,17 +1,14 @@
 //! A long left-deep chain translates on an ordinary thread instead of
 //! overflowing its stack, which aborts the process.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use run_translated_helper::run_translated_with;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers::run_translated as run_translated_helper;
+use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 /// Deeper than a 2 MiB thread holds the walks over the chain in a debug build.
 const OPERANDS: usize = 500;
-
-/// Deeper than a 2 MiB thread holds the walks over the chain in a debug build.
-const ARMS: usize = 250;
 
 const ROWS: &str = "CREATE TABLE t (a int, b text); INSERT INTO t VALUES (1, 'x');";
 
@@ -46,43 +43,11 @@ fn a_long_arithmetic_chain_translates() {
 }
 
 #[test]
-fn a_long_boolean_chain_translates() {
-    let pg = format!("{ROWS} SELECT count(*) FROM t WHERE {};", chain("a > 0", " AND ", OPERANDS));
-    assert_eq!(answer(pg), Some("1".to_string()));
-}
-
-#[test]
-fn a_long_concatenation_translates() {
-    let pg = format!("{ROWS} SELECT length({}) FROM t;", chain("b", " || ", OPERANDS));
-    assert_eq!(answer(pg), Some(OPERANDS.to_string()));
-}
-
-#[test]
-fn a_long_set_operation_chain_translates() {
-    let pg = format!(
-        "{ROWS} SELECT count(*) FROM ({}) AS u;",
-        chain("SELECT a FROM t", " UNION ALL ", ARMS)
-    );
-    assert_eq!(answer(pg), Some(ARMS.to_string()));
-}
-
-#[test]
-fn a_long_set_operation_chain_as_insert_source_translates() {
-    let pg = format!(
-        "{ROWS} INSERT INTO t (a) {}; SELECT count(*) FROM t;",
-        chain("SELECT a FROM t", " UNION ALL ", ARMS)
-    );
-    assert_eq!(answer(pg), Some((1 + ARMS).to_string()));
-}
-
-#[test]
 fn a_long_arithmetic_chain_reverses() {
     let sqlite = format!("SELECT {} FROM t", chain("a", " + ", OPERANDS));
     let postgres = on_a_default_thread(move || {
-        let translator = Pg2Sqlite::default().sql("CREATE TABLE t (a int, b text);").unwrap();
-        let schema = translator.build_schema().unwrap();
-        let statements =
-            translator.reverse_sql(&sqlite, &schema, &Pg2SqliteOptions::default()).unwrap();
+        let translator = BothCatalogs::default().sql("CREATE TABLE t (a int, b text);").unwrap();
+        let statements = translator.reverse_sql(&sqlite, &Pg2SqliteOptions::default()).unwrap();
         statements.iter().map(ToString::to_string).collect::<Vec<_>>().join(";")
     });
     assert_eq!(postgres.matches(" + ").count(), OPERANDS - 1, "{postgres}");

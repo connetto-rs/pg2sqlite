@@ -24,12 +24,13 @@ use diesel::{
     sqlite::SqliteConnection,
 };
 use pg2sqlite::prelude::{
-    ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
+    ArrayRepresentation, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
 use rosetta_uuid::Uuid;
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    catalogs::BothCatalogs,
     deployment::{deployment, scalar},
     postgres as postgres_harness,
 };
@@ -355,20 +356,28 @@ fn options() -> Pg2SqliteOptions {
         .with_acting_role("app")
 }
 
-fn postgres(policy: &str) -> PgConnection {
+fn postgres(policy: &str) -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
     for script in [PG_OWNER, SCHEMA, policy] {
-        postgres_harness::apply(&mut connection, script)
+        postgres_harness::apply(connection.connection(), script)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the document: {error}"));
     }
-    seed!(&mut connection, source, resources, resource_parents, ownables, uuid, PG_ARCHIVED);
+    seed!(
+        connection.connection(),
+        source,
+        resources,
+        resource_parents,
+        ownables,
+        uuid,
+        PG_ARCHIVED
+    );
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE app").execute(&mut connection).expect("set role app");
+    diesel::sql_query("SET ROLE app").execute(connection.connection()).expect("set role app");
     connection
 }
 
 fn sqlite(policy: &str) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{OWNER}{SCHEMA}{policy}"))
         .expect("parse")
         .translate(&options())
@@ -438,7 +447,7 @@ fn every_read_policy_keeps_the_resources_postgresql_keeps() {
         let policy = format!(
             "CREATE POLICY resources_read ON resources FOR SELECT TO app USING ({predicate});"
         );
-        let (expected, kept) = kept(&mut postgres(&policy), &mut sqlite(&policy));
+        let (expected, kept) = kept(postgres(&policy).connection(), &mut sqlite(&policy));
         assert_eq!(kept, expected, "{predicate}");
         assert!(
             !expected.is_empty() && expected.len() < RESOURCES.len(),
@@ -456,13 +465,13 @@ fn a_setting_a_definer_helper_passes_on_is_the_callers() {
     let mut source = postgres(policy);
     let mut replica = sqlite(policy);
     SCOPE.with(|scope| *scope.borrow_mut() = None);
-    let (unset, kept_unset) = kept(&mut source, &mut replica);
+    let (unset, kept_unset) = kept(source.connection(), &mut replica);
     assert_eq!(kept_unset, unset, "app.archive_scope unset");
     diesel::select(set_config("app.archive_scope", "elsewhere", false))
-        .execute(&mut source)
+        .execute(source.connection())
         .expect("set app.archive_scope");
     SCOPE.with(|scope| *scope.borrow_mut() = Some("elsewhere".to_owned()));
-    let (set, kept_set) = kept(&mut source, &mut replica);
+    let (set, kept_set) = kept(source.connection(), &mut replica);
     assert_eq!(kept_set, set, "app.archive_scope set");
     assert_ne!(set, unset, "the setting changes no resource kept, which measures nothing");
 }
@@ -486,7 +495,7 @@ fn every_write_policy_takes_the_ownables_postgresql_takes() {
                         ownables::id.eq(uuid(ownable)),
                         ownables::project_id.eq(uuid(project)),
                     ))
-                    .execute(&mut source)
+                    .execute(source.connection())
                     .is_ok()
             };
             took_any |= took;

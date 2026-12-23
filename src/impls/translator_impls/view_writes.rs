@@ -35,7 +35,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        derived_writes::{Event, FiringTrigger},
+        derived_writes::Event,
         object_name::{declared_column_ident, last_ident, written_ident},
         privileges::RoleTable,
         query_builder::aliased_table_factor,
@@ -468,7 +468,7 @@ fn view_refusal<DB: sql_traits::traits::DatabaseLike>(
     let mut checked = Vec::new();
     let (mut current, mut needs, mut role) = (view, needs, Some(acting));
     loop {
-        let relation = if instead_of_takes(current, event, schema, options) {
+        let relation = if instead_of_takes(current, event, options) {
             None
         } else {
             let Some(base) = current.updatable_base(schema)? else { return Ok(None) };
@@ -614,26 +614,21 @@ pub(super) fn rewritten_base<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<WrittenRelation<'s, DB>>, Error> {
-    if instead_of_takes(view, event, schema, options) {
+    if instead_of_takes(view, event, options) {
         return Ok(None);
     }
     Ok(view.updatable_base(schema)?.map(|base| base.relation))
 }
 
-/// Whether an `INSTEAD OF` trigger takes a write of `event` on `view`, the
-/// translated script's or the schema's it is translated against.
+/// Whether an `INSTEAD OF` trigger takes a write of `event` on `view` where
+/// the translation stands, one of the schema it is translated against or one
+/// the script created before.
 pub(super) fn instead_of_takes<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     event: Event,
-    schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> bool {
-    let stored = view.stored_view_name();
-    options.instead_of_trigger_takes(&stored, |fired| Event::of(fired) == event)
-        || schema
-            .triggers()
-            .filter_map(FiringTrigger::of)
-            .any(|trigger| trigger.takes(stored.as_ref(), &[event]))
+    options.instead_of_trigger_takes(&view.stored_view_name(), |fired| Event::of(fired) == event)
 }
 
 /// The one `SELECT` a definition holds, through any parentheses.
@@ -813,7 +808,7 @@ fn outputs<DB: sql_traits::traits::DatabaseLike>(
         })?;
         let mut requalified = expression.clone();
         replace(&mut requalified, replacements);
-        Ok(requalified)
+        Ok(crate::impls::scope_context::stored_spelling(requalified))
     };
     let mut outputs = Vec::new();
     for item in &select.projection {

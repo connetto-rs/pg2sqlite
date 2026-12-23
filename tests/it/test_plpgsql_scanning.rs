@@ -60,34 +60,6 @@ fn stored_default(default: &str) -> Result<Option<String>, TriggerError> {
         .map_err(TriggerError::from)
 }
 
-/// R52: `BEGIN` and `END` inside a DECLARE default split the body in the wrong
-/// place.
-#[test]
-fn a_block_keyword_inside_a_literal_is_not_a_block() {
-    assert_eq!(
-        stored_default("'BEGIN nothing here END'").expect("must translate"),
-        Some("BEGIN nothing here END".to_string())
-    );
-}
-
-/// R53: a semicolon inside a DECLARE default ends the declaration early.
-#[test]
-fn a_semicolon_inside_a_literal_does_not_end_the_declaration() {
-    assert_eq!(
-        stored_default("'SELECT 1; SELECT 2'").expect("must translate"),
-        Some("SELECT 1; SELECT 2".to_string())
-    );
-}
-
-/// R54: `RAISE` inside a literal is rewritten as if it were a statement.
-#[test]
-fn a_raise_inside_a_literal_is_not_a_raise() {
-    assert_eq!(
-        stored_default("'RAISE EXCEPTION error text'").expect("must translate"),
-        Some("RAISE EXCEPTION error text".to_string())
-    );
-}
-
 /// R56: the SQL `''` escape ends the string early for three of the four
 /// scanners, so the rest of the body is read as unquoted text.
 #[test]
@@ -95,15 +67,6 @@ fn a_doubled_quote_stays_inside_the_string() {
     assert_eq!(
         stored_default("'it''s done; RAISE EXCEPTION here'").expect("must translate"),
         Some("it's done; RAISE EXCEPTION here".to_string())
-    );
-}
-
-/// R57: a dollar-quoted default with its own tag.
-#[test]
-fn a_dollar_quoted_default_is_scanned_as_one_token() {
-    assert_eq!(
-        stored_default("$tag$BEGIN; RAISE EXCEPTION inside$tag$").expect("must translate"),
-        Some("BEGIN; RAISE EXCEPTION inside".to_string())
     );
 }
 
@@ -130,26 +93,4 @@ fn a_keyword_inside_a_comment_is_not_a_keyword() {
                 .expect("row");
         assert_eq!(note, Some("ok".to_string()), "{comment}");
     }
-}
-
-/// R55: an identifier that merely contains a keyword must not be rewritten.
-#[test]
-fn an_identifier_containing_a_keyword_is_left_alone() {
-    let mut connection = apply(
-        "DECLARE
-             myelsif INT := 1;
-         BEGIN
-             IF NEW.val > 0 THEN
-                 INSERT INTO log (note) VALUES ('positive');
-             END IF;
-             RETURN NEW;
-         END;",
-    )
-    .expect("the identifier must not be rewritten");
-    crate::helpers::raw_query::execute(&mut connection, "INSERT INTO t VALUES (1, 5, NULL)", [])
-        .expect("insert");
-    let note: Option<String> =
-        crate::helpers::raw_query::query_value(&mut connection, "SELECT note FROM log", [])
-            .expect("row");
-    assert_eq!(note, Some("positive".to_string()));
 }

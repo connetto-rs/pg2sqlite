@@ -2,9 +2,8 @@
 //! fires them.
 
 use sql_traits::traits::TriggerLike;
-use sqlparser::ast::{CreateTrigger, Statement, TriggerPeriod};
+use sqlparser::ast::{CreateTrigger, Statement};
 
-use super::Event;
 use crate::impls::{
     object_name::last_ident,
     translator_impls::{
@@ -18,33 +17,21 @@ use crate::no_std::prelude::*;
 /// A trigger the schema holds once the translation unit has run, as the
 /// server fires it.
 #[derive(Clone, Debug)]
-pub(crate) struct FiringTrigger {
+struct FiringTrigger {
     /// The trigger's name, folded.
     name: String,
     /// The table or view it fires on, its last name part folded.
     table: String,
-    events: Vec<Event>,
-    instead_of: bool,
 }
 
 impl FiringTrigger {
-    pub(crate) fn of(trigger: &impl TriggerLike) -> Option<Self> {
+    fn of(trigger: &impl TriggerLike) -> Option<Self> {
         trigger.function_name()?;
         let table = trigger.target_relation_name();
         Some(Self {
             name: folded_trigger_name(trigger),
             table: folded_value(table.name(), table.name_is_quoted()),
-            events: trigger.events().iter().map(Event::of).collect(),
-            instead_of: matches!(trigger.timing(), Some(TriggerPeriod::InsteadOf)),
         })
-    }
-
-    /// Whether the trigger takes, in place of the view `relation`, folded,
-    /// a write of one of `events` to it.
-    pub(crate) fn takes(&self, relation: &str, events: &[Event]) -> bool {
-        self.instead_of
-            && self.table == relation
-            && events.iter().any(|event| self.events.contains(event))
     }
 
     /// Whether `other` is the same trigger, by its name and the table it

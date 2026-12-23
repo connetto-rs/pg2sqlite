@@ -58,7 +58,7 @@ pub mod prelude {
         sqlstate::{PostgresError, SqlState, postgres_error},
         traits::{
             ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, RegexFunctions,
-            ReverseTranslator, Schema, SessionVariableMapping, TimeZoneFunctions, Translator,
+            ReverseTranslator, SessionVariableMapping, TimeZoneFunctions, Translator,
             TranslatorWithContext, UuidRepresentation, UuidVersion,
         },
         warnings::{TranslationReport, TranslationWarning, WarningSink},

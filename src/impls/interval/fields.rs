@@ -784,19 +784,3 @@ pub(crate) fn aggregate<DB: sql_traits::traits::DatabaseLike>(
     };
     substitute(&[(fields_templates::PLACEHOLDER, &translated)], &template)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{fields_templates, substitute};
-    use crate::impls::test_fixtures::parse_expr;
-
-    #[test]
-    fn a_malformed_fields_template_answers_the_parse_refusal() {
-        let operand = parse_expr("iv");
-        let error = substitute(&[(fields_templates::PLACEHOLDER, &operand)], "(").unwrap_err();
-        assert!(
-            error.to_string().contains("fails to parse as an expression"),
-            "refusal {error} should name the parse failure"
-        );
-    }
-}

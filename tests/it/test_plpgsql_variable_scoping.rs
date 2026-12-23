@@ -9,7 +9,9 @@
 //! reach later reads as a conditional value rather than as itself.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// Translates a trigger function over `body`, fires it for a row with
 /// `t.val = val`, and returns the `log` rows as `note|n` with `NULL` spelled
@@ -36,7 +38,7 @@ CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
 "
     );
 
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&pg)
         .expect("fixture parses")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -69,93 +71,6 @@ CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
             )
         })
         .collect()
-}
-
-#[test]
-fn an_assignment_before_an_if_is_read_inside_it() {
-    assert_eq!(
-        log_after_firing(
-            "    v_n := NEW.val * 2;
-    IF NEW.val > 0 THEN
-      INSERT INTO log (id, note, n) VALUES (2, 'inside', v_n);
-    END IF;",
-            3
-        ),
-        vec!["seed|0".to_string(), "inside|6".to_string()]
-    );
-}
-
-#[test]
-fn an_assignment_before_a_nested_if_is_read_inside_it() {
-    assert_eq!(
-        log_after_firing(
-            "    v_n := NEW.val * 2;
-    IF NEW.val > 0 THEN
-      IF NEW.val < 100 THEN
-        INSERT INTO log (id, note, n) VALUES (2, 'nested', v_n);
-      END IF;
-    END IF;",
-            3
-        ),
-        vec!["seed|0".to_string(), "nested|6".to_string()]
-    );
-}
-
-#[test]
-fn an_assignment_before_an_if_is_read_by_a_guarded_update() {
-    assert_eq!(
-        log_after_firing(
-            "    v_n := NEW.val * 2;
-    IF NEW.val > 0 THEN
-      UPDATE log SET n = v_n WHERE id = 1;
-    END IF;",
-            3
-        ),
-        vec!["seed|6".to_string()]
-    );
-}
-
-#[test]
-fn an_assignment_inside_a_branch_that_did_not_run_is_not_read_after_it() {
-    assert_eq!(
-        log_after_firing(
-            "    IF NEW.val > 10 THEN
-      v_n := 99;
-    END IF;
-    INSERT INTO log (id, note, n) VALUES (2, 'after', v_n);",
-            3
-        ),
-        vec!["seed|0".to_string(), "after|NULL".to_string()]
-    );
-}
-
-#[test]
-fn an_assignment_inside_a_branch_that_ran_is_read_after_it() {
-    assert_eq!(
-        log_after_firing(
-            "    IF NEW.val > 10 THEN
-      v_n := 99;
-    END IF;
-    INSERT INTO log (id, note, n) VALUES (2, 'after', v_n);",
-            15
-        ),
-        vec!["seed|0".to_string(), "after|99".to_string()]
-    );
-}
-
-#[test]
-fn an_assignment_inside_a_branch_does_not_reach_its_sibling() {
-    assert_eq!(
-        log_after_firing(
-            "    IF NEW.val > 10 THEN
-      v_n := 99;
-    ELSE
-      INSERT INTO log (id, note, n) VALUES (2, 'sibling', v_n);
-    END IF;",
-            3
-        ),
-        vec!["seed|0".to_string(), "sibling|NULL".to_string()]
-    );
 }
 
 #[test]

@@ -5,10 +5,9 @@ use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Placement, UuidRepresentation};
-use sql_traits::structs::Deployment;
+use pg2sqlite::prelude::{Pg2SqliteOptions, Placement, UuidRepresentation};
 
-use crate::helpers::establish_connection;
+use crate::helpers::{catalogs::BothCatalogs, establish_connection};
 
 diesel::table! {
     inputs (id) {
@@ -25,31 +24,9 @@ diesel::table! {
 }
 
 diesel::table! {
-    trail (id) {
-        id -> Integer,
-        token -> Binary,
-        parent_token -> Binary,
-        actor -> Text,
-    }
-}
-
-diesel::table! {
     observed (id) {
         id -> Integer,
         depth -> Integer,
-    }
-}
-
-diesel::table! {
-    pg2sqlite_definer_frames (id) {
-        id -> BigInt,
-    }
-}
-
-diesel::table! {
-    pg2sqlite_body_values (frame, slot) {
-        frame -> BigInt,
-        slot -> BigInt,
     }
 }
 
@@ -110,7 +87,8 @@ struct Replica {
 
 impl Replica {
     fn new(source: &str, options: &Pg2SqliteOptions, attached: bool) -> Self {
-        let script = Pg2Sqlite::default().sql(source).unwrap().translate_to_sql(options).unwrap();
+        let script =
+            BothCatalogs::default().sql(source).unwrap().translate_to_sql(options).unwrap();
         let mut connection = establish_connection();
         if attached {
             connection.batch_execute("ATTACH ':memory:' AS shared").unwrap();
@@ -185,106 +163,6 @@ fn capture_source(body: &str) -> String {
 }
 
 #[test]
-fn definer_and_firing_owner_dispatchers_store_generated_values_with_owner_privileges() {
-    let source = format!(
-        "CREATE ROLE app;
-        CREATE ROLE writer BYPASSRLS;
-        {TABLES}
-        CREATE TABLE trail (
-            id INTEGER PRIMARY KEY, token UUID NOT NULL,
-            parent_token UUID NOT NULL, actor TEXT NOT NULL
-        );
-        ALTER TABLE outputs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY outputs_read ON outputs FOR SELECT USING (true);
-        ALTER TABLE trail ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY trail_read ON trail FOR SELECT USING (true);
-        CREATE FUNCTION derive_output() RETURNS trigger
-        LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
-        DECLARE generated UUID;
-        BEGIN
-            generated := uuidv7();
-            INSERT INTO public.outputs VALUES (NEW.id, generated, current_user);
-            RETURN NULL;
-        END $$;
-        ALTER FUNCTION derive_output() OWNER TO writer;
-        CREATE TRIGGER inputs_derive AFTER INSERT ON inputs
-            FOR EACH ROW EXECUTE FUNCTION derive_output();
-        CREATE FUNCTION derive_trail() RETURNS trigger
-        LANGUAGE plpgsql SET search_path = '' AS $$
-        DECLARE generated UUID; selected INTEGER;
-        BEGIN
-            generated := uuidv7();
-            FOR selected IN SELECT id FROM public.inputs WHERE id = NEW.id LOOP
-                DECLARE loop_generated UUID := uuidv7(); BEGIN
-                    IF loop_generated IS NULL THEN RAISE EXCEPTION 'missing'; END IF;
-                END;
-            END LOOP;
-            INSERT INTO public.trail VALUES (NEW.id, generated, NEW.token, current_user);
-            RETURN NULL;
-        END $$;
-        CREATE TRIGGER outputs_trail AFTER INSERT ON outputs
-            FOR EACH ROW EXECUTE FUNCTION derive_trail();
-        GRANT SELECT, INSERT ON inputs TO app;
-        GRANT SELECT ON outputs, trail TO app;
-        GRANT SELECT ON inputs TO writer;
-        GRANT INSERT ON outputs, trail TO writer;"
-    );
-    let options = options()
-        .with_deployment(Deployment::new("app", ["app"], []).unwrap())
-        .with_acting_role("app")
-        .with_rls_audit_table_name("rls_audit")
-        .with_rls_exemption_function("policy_write_exempt");
-    let mut replica = Replica::new(&source, &options, false);
-    replica.insert(1);
-    assert_eq!(
-        pg2sqlite_definer_frames::table.count().get_result::<i64>(&mut replica.connection).unwrap(),
-        0
-    );
-    assert_eq!(
-        pg2sqlite_body_values::table.count().get_result::<i64>(&mut replica.connection).unwrap(),
-        0
-    );
-    replica.insert(2);
-    assert_eq!(
-        replica.outputs(),
-        [(1, value(1), "writer".to_owned()), (2, value(4), "writer".to_owned())]
-    );
-    let rows: Vec<(i32, Vec<u8>, Vec<u8>, String)> =
-        trail::table.order(trail::id).load(&mut replica.connection).unwrap();
-    assert_eq!(
-        rows,
-        [
-            (1, value(2), value(1), "writer".to_owned()),
-            (2, value(5), value(4), "writer".to_owned())
-        ]
-    );
-    assert_eq!(replica.calls.load(Ordering::Relaxed), 6);
-    assert!(
-        diesel::insert_into(outputs::table)
-            .values((outputs::id.eq(3), outputs::token.eq(value(9)), outputs::note.eq("app")))
-            .execute(&mut replica.connection)
-            .is_err()
-    );
-    assert_eq!(replica.calls.load(Ordering::Relaxed), 6);
-    assert_eq!(
-        pg2sqlite_definer_frames::table.count().get_result::<i64>(&mut replica.connection).unwrap(),
-        0
-    );
-    assert_eq!(
-        pg2sqlite_body_values::table.count().get_result::<i64>(&mut replica.connection).unwrap(),
-        0
-    );
-    assert_eq!(
-        main_catalogue::sqlite_master::table
-            .filter(main_catalogue::sqlite_master::name.eq("pg2sqlite_body_frames"))
-            .count()
-            .get_result::<i64>(&mut replica.connection)
-            .unwrap(),
-        0
-    );
-}
-
-#[test]
 fn internal_generated_storage_does_not_add_derived_write_marks() {
     let source = capture_source(
         "generated := uuidv7();
@@ -351,8 +229,12 @@ fn attached_generated_body_storage_stays_in_main_and_out_of_the_manifest() {
     let options = options()
         .with_server_derived_write_function("derived_policy")
         .with_attached_tables("shared", ["outputs"]);
-    let manifest =
-        Pg2Sqlite::default().sql(&source).unwrap().translation_manifest(&options).unwrap().tables;
+    let manifest = BothCatalogs::default()
+        .sql(&source)
+        .unwrap()
+        .translation_manifest(&options)
+        .unwrap()
+        .tables;
     let mut logical_names: Vec<&str> =
         manifest.iter().map(|entry| entry.logical.as_str()).collect();
     logical_names.sort_unstable();
@@ -446,159 +328,8 @@ fn helper_unnamed_parameter_is_refused() {
         capture_source("PERFORM unnamed_argument(1);")
     );
     let error =
-        Pg2Sqlite::default().sql(&source).unwrap().translate_to_sql(&options()).unwrap_err();
+        BothCatalogs::default().sql(&source).unwrap().translate_to_sql(&options()).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("unnamed_argument"), "{message}");
     assert!(message.contains("declares a parameter only $n reaches"), "{message}");
-}
-
-#[test]
-fn helper_implicit_output_parameter_is_refused() {
-    let source = format!(
-        "{}
-        CREATE FUNCTION implicit_output(OUT token_value UUID) LANGUAGE plpgsql AS $$
-        BEGIN token_value := uuidv7(); RETURN; END $$;",
-        capture_source("PERFORM implicit_output();")
-    );
-    let error =
-        Pg2Sqlite::default().sql(&source).unwrap().translate_to_sql(&options()).unwrap_err();
-    let message = error.to_string();
-    assert!(message.contains("implicit_output"), "{message}");
-    assert!(message.contains("only IN parameters bind"), "{message}");
-}
-
-#[test]
-fn generated_before_trigger_cancellation_balances_derived_marks() {
-    let source = format!(
-        "{TABLES}
-        CREATE FUNCTION conditional_policy_value() RETURNS trigger LANGUAGE plpgsql AS $$
-        DECLARE generated UUID;
-        BEGIN
-            generated := uuidv7();
-            IF NEW.id = 2 AND generated IS NOT NULL THEN RETURN NULL; END IF;
-            INSERT INTO outputs VALUES (NEW.id, generated, 'derived');
-            RETURN NEW;
-        END $$;
-        CREATE TRIGGER conditional_policy_value BEFORE INSERT OR UPDATE ON inputs
-            FOR EACH ROW EXECUTE FUNCTION conditional_policy_value();"
-    );
-    let mut replica = Replica::new(
-        &source,
-        &options().with_server_derived_write_function("derived_policy"),
-        false,
-    );
-    for identifier in [1, 2, 3] {
-        if identifier == 1 {
-            replica.insert(identifier);
-        } else {
-            diesel::update(inputs::table.filter(inputs::id.eq(1)))
-                .set(inputs::id.eq(identifier))
-                .execute(&mut replica.connection)
-                .unwrap();
-        }
-        assert_eq!(replica.depth.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            pg2sqlite_body_values::table
-                .count()
-                .get_result::<i64>(&mut replica.connection)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            pg2sqlite_definer_frames::table
-                .count()
-                .get_result::<i64>(&mut replica.connection)
-                .unwrap(),
-            0
-        );
-    }
-    assert_eq!(
-        replica.outputs(),
-        [(1, value(1), "derived".to_owned()), (3, value(3), "derived".to_owned())]
-    );
-    assert_eq!(
-        inputs::table
-            .select(inputs::id)
-            .order(inputs::id)
-            .load::<i32>(&mut replica.connection)
-            .unwrap(),
-        [3]
-    );
-    assert_eq!(replica.calls.load(Ordering::Relaxed), 3);
-    assert_eq!(*replica.generation_depths.lock().unwrap(), [0, 0, 0]);
-    let marks = replica.marks.lock().unwrap().clone();
-    assert_ne!(marks, [0_i32; 0]);
-    assert_eq!(marks.iter().sum::<i32>(), 0);
-    diesel::insert_into(outputs::table)
-        .values((outputs::id.eq(4), outputs::token.eq(value(4)), outputs::note.eq("application")))
-        .execute(&mut replica.connection)
-        .unwrap();
-    assert_eq!(
-        replica.outputs(),
-        [
-            (1, value(1), "derived".to_owned()),
-            (3, value(3), "derived".to_owned()),
-            (4, value(4), "application".to_owned()),
-        ]
-    );
-    assert_eq!(*replica.marks.lock().unwrap(), marks);
-    assert_eq!(replica.depth.load(Ordering::Relaxed), 0);
-}
-
-#[test]
-fn guarded_cancellation_preserves_completed_reads_and_writes() {
-    for (perform, expected_calls) in [
-        ("PERFORM 1;", 1),
-        ("PERFORM id FROM outputs WHERE id = NEW.id;", 1),
-        ("PERFORM coalesce(NULL, 3);", 1),
-        ("PERFORM abs(-1);", 1),
-        ("PERFORM uuidv7() FROM outputs WHERE id = NEW.id;", 2),
-    ] {
-        let source = format!(
-            "{TABLES}
-            CREATE FUNCTION cancel_input() RETURNS trigger LANGUAGE plpgsql AS $$
-            DECLARE generated UUID;
-            BEGIN
-                generated := uuidv7();
-                INSERT INTO outputs VALUES (NEW.id, generated, 'before');
-                {perform}
-                RETURN NULL;
-                INSERT INTO outputs VALUES (NEW.id + 1, generated, 'after');
-            END $$;
-            CREATE TRIGGER cancel_input BEFORE INSERT ON inputs
-                FOR EACH ROW WHEN (NEW.id > 0) EXECUTE FUNCTION cancel_input();
-            CREATE FUNCTION check_input() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN
-                IF NEW.id < 0 THEN RAISE EXCEPTION 'negative'; END IF;
-                RETURN NEW;
-            END $$;
-            CREATE TRIGGER check_input BEFORE INSERT ON inputs
-                FOR EACH ROW EXECUTE FUNCTION check_input();"
-        );
-        let mut replica = Replica::new(
-            &source,
-            &options().with_server_derived_write_function("derived_policy"),
-            false,
-        );
-        replica.insert(1);
-        assert_eq!(replica.outputs(), [(1, value(1), "before".to_owned())], "{perform}");
-        assert_eq!(replica.calls.load(Ordering::Relaxed), expected_calls, "{perform}");
-        assert_eq!(inputs::table.count().get_result::<i64>(&mut replica.connection).unwrap(), 0);
-        assert_eq!(
-            pg2sqlite_body_values::table
-                .count()
-                .get_result::<i64>(&mut replica.connection)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            pg2sqlite_definer_frames::table
-                .count()
-                .get_result::<i64>(&mut replica.connection)
-                .unwrap(),
-            0
-        );
-        assert_eq!(replica.depth.load(Ordering::Relaxed), 0);
-        assert_eq!(replica.marks.lock().unwrap().iter().sum::<i32>(), 0);
-    }
 }

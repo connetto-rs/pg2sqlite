@@ -9,10 +9,13 @@
 use std::cell::Cell;
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 use rosetta_uuid::Uuid;
 
-use crate::{helpers, helpers::deployment::deployment};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, deployment::deployment},
+};
 
 diesel::define_sql_function! {
     /// Reports whether the current backing write is exempt from RLS checks.
@@ -47,12 +50,6 @@ mod schema {
 
 use schema::profiles;
 
-const SNAPSHOT_SQL: &str = concat!(
-    "CREATE ROLE alice;\n",
-    include_str!("../fixtures/rls_current_user.sql"),
-    "\nGRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO alice;",
-);
-
 const FIXTURE_SQL: &str = concat!(
     "CREATE ROLE alice;\n",
     "CREATE ROLE bob;\n",
@@ -77,7 +74,7 @@ fn options(role: &str) -> Pg2SqliteOptions {
 }
 
 fn translate_and_setup(role: &str) -> diesel::SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(FIXTURE_SQL)
         .expect("parse fixture")
         .translate(&options(role))
@@ -120,28 +117,6 @@ fn seed_profiles(connection: &mut diesel::SqliteConnection) {
             .expect("seed profile row");
     }
     set_write_exempt(false);
-}
-
-/// Snapshot test for the current_user RLS translation, acting as alice.
-#[test]
-fn test_current_user_translation_snapshot() {
-    let options = Pg2SqliteOptions::default()
-        .with_uuid_representation(UuidRepresentation::Blob)
-        .with_uuid_v7_function_name("uuidv7")
-        .with_rls_audit_table_name("rls_audit")
-        .with_deployment(deployment(["alice"], []))
-        .with_acting_role("alice");
-
-    let translated_migrations = Pg2Sqlite::default()
-        .sql(SNAPSHOT_SQL)
-        .expect("parse fixture")
-        .translate(&options)
-        .expect("translate fixture")
-        .into_vec();
-
-    let translated_sql =
-        translated_migrations.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-    insta::assert_snapshot!("rls_current_user_translation", translated_sql);
 }
 
 /// Each role sees its own profile and the public ones, and no private

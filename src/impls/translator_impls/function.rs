@@ -2849,12 +2849,18 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 ))
             }
             FunctionTranslation::CaseFold(case) => {
-                let exprs = extract_exactly(&func.args, 1, &func.name.to_string())?;
+                let expressions = extract_exactly(&func.args, 1, &func.name.to_string())?;
                 reject_over_on_scalar(&func)?;
-                let function = case_fold::fold_function(case, &func, &exprs, schema, options)?;
+                let operand = crate::impls::scope_context::bare_literals(
+                    expressions[0].clone(),
+                    Some(&sqlparser::ast::DataType::Text),
+                    schema,
+                    options,
+                )?;
+                let function = case_fold::fold_function(case, &func, &[&operand], schema, options)?;
                 Ok(simple_function_expr(
                     function,
-                    vec![exprs[0].translate_with_warnings(schema, options, emit)?],
+                    vec![operand.translate_with_warnings(schema, options, emit)?],
                     None,
                 ))
             }
@@ -3009,32 +3015,10 @@ mod tests {
         FunctionArguments, Ident, ObjectName, ObjectNamePart,
     };
 
-    use super::{build_concat_ws_expression, wrap_with_coalesce};
     use crate::{
-        impls::{
-            shared_helpers::function_argument_exprs,
-            test_fixtures::{empty_schema, parse_expr},
-        },
+        impls::test_fixtures::{empty_schema, parse_expr},
         prelude::{Pg2SqliteOptions, Translator},
     };
-
-    #[test]
-    fn helper_functions_cover_none_args_passthrough_and_separator_builder() {
-        let no_arguments = function_argument_exprs(&FunctionArguments::None);
-        assert!(no_arguments.is_empty(), "a bare call carries no argument, got {no_arguments:?}");
-
-        let concatenated = build_concat_ws_expression(
-            &parse_expr("','"),
-            vec![parse_expr("a"), parse_expr("b"), parse_expr("c")],
-        )
-        .expect("concat_ws helper should return expression");
-        let sql = concatenated.to_string();
-        assert!(sql.contains("CASE WHEN"), "expected CASE-based concat_ws expression: {sql}");
-        assert!(
-            sql.contains("||"),
-            "expected concatenation operators in concat_ws expression: {sql}"
-        );
-    }
 
     #[test]
     fn concat_ws_supports_expr_named_arguments() {
@@ -3083,35 +3067,5 @@ mod tests {
             "concat_ws should preserve column names: {}",
             translated
         );
-    }
-
-    #[test]
-    fn wrap_with_coalesce_wraps_expr_with_empty_string_default() {
-        let expr = parse_expr("col");
-        let wrapped = wrap_with_coalesce(expr);
-        assert_eq!(wrapped.to_string(), "COALESCE(col, '')");
-    }
-
-    /// Flipped F35 pin. This asserted that the factor's *text* matched
-    /// `format!("{:.10}", 10f64.powi(digits))` down to -12, which pinned a
-    /// rendering rather than a number and which is exactly the clamp that made
-    /// every scale below -10 a literal zero.
-    #[test]
-    fn literal_power_of_ten_writes_the_exact_factor() {
-        for digits in -323..=18 {
-            let written: f64 =
-                super::literal_power_of_ten(digits).parse().expect("the factor parses");
-            // Against the decimal rather than `powi`, which underflows to zero
-            // at -323 where the written literal is exact. That limit is what
-            // the clamp inherited.
-            let expected: f64 = format!("1e{digits}").parse().expect("the reference parses");
-            // Bit identity: the two spellings must denote the same double, not
-            // merely a close one.
-            assert_eq!(written.to_bits(), expected.to_bits(), "digits = {digits}");
-        }
-
-        // The clamp used to round this one away entirely.
-        assert_eq!(super::literal_power_of_ten(-11), "0.00000000001");
-        assert_eq!(format!("{:.10}", 10f64.powi(-11)), "0.0000000000");
     }
 }

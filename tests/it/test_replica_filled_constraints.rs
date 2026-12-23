@@ -2,9 +2,9 @@
 //! which the replica cannot judge after that trigger.
 
 use diesel::{RunQueryDsl, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     items (id) {
@@ -73,7 +73,7 @@ fn filled_clock_and_plain_checks_each_enforce_their_rows() {
 
 #[test]
 fn a_filled_check_without_translation_is_dropped_only_when_asked() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())

@@ -33,6 +33,7 @@ use crate::{
         derived_writes::Event,
         expr_helpers::{is_not_null, is_null},
         function_helpers::simple_function_expr,
+        object_name::{diagnostic_relation_target, lookup_target},
         privileges::RoleTable,
         query_builder::{from_relation, plain_table_factor, single_expr_query},
         session_variable,
@@ -144,7 +145,7 @@ pub(crate) fn view_triggers<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     if view.updatable_base(schema)?.is_none() {
-        return Ok(not_updatable(view, sqlite_name, schema, options));
+        return Ok(not_updatable(view, sqlite_name, options));
     }
     let names = output_names(view, schema)?;
     let Some(names) = names.into_iter().collect::<Option<Vec<String>>>() else {
@@ -189,12 +190,11 @@ pub(crate) fn view_triggers<DB: sql_traits::traits::DatabaseLike>(
 fn not_updatable<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     sqlite_name: &ObjectName,
-    schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Vec<Statement> {
     [Event::Insert, Event::Update, Event::Delete]
         .into_iter()
-        .filter(|event| !instead_of_takes(view, *event, schema, options))
+        .filter(|event| !instead_of_takes(view, *event, options))
         .map(|event| {
             let message = format!(
                 "{}cannot {} view \"{}\"",
@@ -703,6 +703,9 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
     ) -> Result<Expr, Error> {
         if let Some(read) = crate::impls::scoped_relations::relation_occurrences(condition).first()
         {
+            let target = lookup_target(read);
+            let spelled = target.map(|target| diagnostic_relation_target(schema, &target));
+            let read = spelled.transpose()?.unwrap_or_else(|| read.clone());
             return Err(Error::forward_refusal(format!(
                 "the check option of view {} reads {read}, which a row written through view {} \
                  does not hold, so the replica holding the view as a table cannot check the row. \
@@ -751,7 +754,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
         let mut rewritten = condition.clone();
         let _: core::ops::ControlFlow<()> =
             walk_mut(&mut rewritten, &mut PreOrderReplacements { position: 0, replacements });
-        Ok(rewritten)
+        Ok(crate::impls::scope_context::stored_spelling(rewritten))
     }
 
     /// The trigger refusing with `44000` a row `condition` does not admit,

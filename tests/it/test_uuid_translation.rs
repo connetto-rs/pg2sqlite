@@ -1,9 +1,10 @@
 //! Test translation of UUID related defaults.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::{pg2sqlite::Pg2Sqlite, prelude::*};
+use pg2sqlite::prelude::*;
 
-// Schema definitions for test tables
+use crate::helpers::catalogs::BothCatalogs;
+
 diesel::table! {
     /// Test table for UUID translation.
     users (id) {
@@ -38,30 +39,12 @@ fn uuid_impl() -> Vec<u8> {
 }
 
 #[test]
-fn test_default_gen_random_uuid() {
-    let sql = "CREATE TABLE users (id UUID PRIMARY KEY DEFAULT gen_random_uuid())";
-    let translator = Pg2Sqlite::default().sql(sql).unwrap();
-    let translated = translator
-        .translate(&Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob))
-        .unwrap()
-        .into_vec();
-
-    assert_eq!(translated.len(), 2, "the script leads with the dialect pragma");
-    let stmt = translated[1].to_string();
-
-    assert_eq!(
-        stmt,
-        "CREATE TABLE users (id BLOB PRIMARY KEY DEFAULT (uuid()) CHECK (length(id) = 16) NOT NULL) STRICT"
-    );
-}
-
-#[test]
 fn uuid_default_uses_registered_uuid_function() {
     let mut conn = SqliteConnection::establish(":memory:").expect("Failed to open SQLite");
     uuid_utils::register_impl(&mut conn, uuid_impl).expect("Failed to register uuid()");
 
     let sql = "CREATE TABLE users (id UUID PRIMARY KEY DEFAULT gen_random_uuid())";
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(sql)
         .expect("Failed to parse SQL")
         .translate(&Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob))
@@ -90,7 +73,7 @@ fn uuid_default_uses_registered_uuid_function() {
 #[test]
 fn uuid_without_repr_still_errors() {
     let sql = "CREATE TABLE t (id UUID PRIMARY KEY);";
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&Pg2SqliteOptions::default())

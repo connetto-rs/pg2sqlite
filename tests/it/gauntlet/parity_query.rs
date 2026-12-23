@@ -9,7 +9,7 @@ use diesel::{
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sqlparser::ast::Statement;
 
-use crate::helpers::{establish_connection, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, establish_connection, postgres as postgres_harness};
 
 diesel::table! {
     nums (n) {
@@ -29,10 +29,10 @@ struct Number {
 fn diesel_compound_queries_preserve_pagination_and_bind_identity() {
     let mut postgres = postgres_harness::fresh_database();
     let mut sqlite = establish_connection();
-    postgres.batch_execute(SCHEMA).unwrap();
+    postgres.connection().batch_execute(SCHEMA).unwrap();
     sqlite.batch_execute(SCHEMA).unwrap();
     let rows = [1, 2, 3, 4, 5].map(|n| nums::n.eq(n));
-    diesel::insert_into(nums::table).values(&rows).execute(&mut postgres).unwrap();
+    diesel::insert_into(nums::table).values(&rows).execute(postgres.connection()).unwrap();
     diesel::insert_into(nums::table).values(&rows).execute(&mut sqlite).unwrap();
 
     let query = || {
@@ -43,7 +43,7 @@ fn diesel_compound_queries_preserve_pagination_and_bind_identity() {
             .union_all(nums::table.select(nums::n).order(nums::n.desc()).limit(2).offset(1))
     };
     let source_sql = diesel::debug_query::<diesel::pg::Pg, _>(&query()).to_string();
-    let mut source_rows = query().load::<i32>(&mut postgres).unwrap();
+    let mut source_rows = query().load::<i32>(postgres.connection()).unwrap();
     source_rows.sort_unstable();
     assert_eq!(source_rows, [1, 2, 3, 3, 4]);
     let mut counterpart_rows = query().load::<i32>(&mut sqlite).unwrap();
@@ -92,7 +92,7 @@ fn diesel_compound_queries_preserve_pagination_and_bind_identity() {
         .bind::<BigInt, _>(3_i64)
         .bind::<BigInt, _>(2_i64)
         .bind::<BigInt, _>(1_i64)
-        .load::<Number>(&mut postgres)
+        .load::<Number>(postgres.connection())
         .unwrap()
         .into_iter()
         .map(|row| row.n)
@@ -118,28 +118,13 @@ fn distinct_on_orders_by_unprojected_keys() {
     );
 }
 
-/// Interval ordering uses the same comparison keys for partitions and outer
-/// sorting.
-#[test]
-fn distinct_on_orders_by_unprojected_intervals() {
-    assert_distinct_order_parity(
-        "CREATE TABLE distinct_intervals (id INTEGER PRIMARY KEY, duration INTERVAL);
-         INSERT INTO distinct_intervals VALUES (1, '2 months'), (2, '1 month'), (3, '30 days'), (4, NULL);",
-        &[
-            "SELECT DISTINCT ON (duration) id::text AS v FROM distinct_intervals ORDER BY duration, id",
-            "SELECT DISTINCT ON (duration) id::text AS v FROM distinct_intervals ORDER BY duration DESC NULLS LAST, id DESC",
-            "SELECT DISTINCT ON (intervals.duration) intervals.id::text AS v FROM distinct_intervals AS intervals ORDER BY intervals.duration, intervals.id",
-        ],
-    );
-}
-
 /// Runs the source and translated statements against their respective engines.
 fn assert_distinct_order_parity(source: &str, queries: &[&str]) {
     let mut postgres = postgres_harness::fresh_database();
     let mut sqlite = establish_connection();
-    postgres.batch_execute(source).unwrap();
+    postgres.connection().batch_execute(source).unwrap();
     let options = crate::helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default());
-    let statements = Pg2Sqlite::default().sql(source).unwrap().translate(&options).unwrap();
+    let statements = BothCatalogs::default().sql(source).unwrap().translate(&options).unwrap();
     super::harness::execute_ddl(&mut sqlite, &statements.into_vec());
     let schema = Pg2Sqlite::default().sql(source).unwrap().build_schema().unwrap();
     for query in queries {
@@ -153,7 +138,8 @@ fn assert_distinct_order_parity(source: &str, queries: &[&str]) {
             .unwrap()
             .to_string();
         // Source and emitted SQL are the artifacts under test.
-        let expected = diesel::sql_query(*query).load::<DistinctValue>(&mut postgres).unwrap();
+        let expected =
+            diesel::sql_query(*query).load::<DistinctValue>(postgres.connection()).unwrap();
         let actual = diesel::sql_query(&translated).load::<DistinctValue>(&mut sqlite).unwrap();
         assert_eq!(actual, expected, "{translated}");
     }

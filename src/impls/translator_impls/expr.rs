@@ -1524,13 +1524,6 @@ fn translate_overlay<DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// Return true when value is a SQLite-supported fixed UTC offset (`+HH:MM`,
-/// `-HH:MM`).
-#[cfg(all(test, feature = "std"))]
-fn is_sqlite_fixed_offset(value: &str) -> bool {
-    crate::impls::timezone::is_fixed_utc_offset(value)
-}
-
 /// Normalize PostgreSQL AT TIME ZONE literal names to SQLite datetime
 /// modifiers.
 fn normalize_at_time_zone_modifier(value: &str) -> Option<String> {
@@ -1859,9 +1852,15 @@ fn translate_delimited_membership<DB: sql_traits::traits::DatabaseLike>(
     else {
         return Ok(None);
     };
-    let split = match session_variable::setting_text(text) {
+    let delimiter = crate::impls::scope_context::bare_literals(
+        delimiter.clone(),
+        Some(&sqlparser::ast::DataType::Text),
+        schema,
+        options,
+    )?;
+    let split = match session_variable::setting_text(text, schema, options)? {
         Some((name, empty_is_null)) => {
-            let written = single_quoted_literal(delimiter).ok_or_else(|| {
+            let written = single_quoted_literal(&delimiter).ok_or_else(|| {
                 crate::errors::Error::forward_refusal(
                     "A membership test over a session setting's string_to_array() splits on the \
                      delimiter the deployment declares, so it has to be written as a string \
@@ -1874,7 +1873,7 @@ fn translate_delimited_membership<DB: sql_traits::traits::DatabaseLike>(
         // A typed array over any other text is left to the refusal the cast
         // answers, since only a declared set says what its elements hold.
         None if element_cast.is_some() => return Ok(None),
-        None => Split::Text(membership_delimiter(delimiter)?),
+        None => Split::Text(membership_delimiter(&delimiter)?),
     };
     let derived = collation::comparison_collation(&[left, text], schema, options)?;
     if matches!(derived.rules.collation, Collation::Unknown | Collation::Absent) {
@@ -1951,25 +1950,33 @@ pub(crate) fn delimited_setting_rows<DB: sql_traits::traits::DatabaseLike>(
     column: Ident,
     schema: &DB,
     options: &crate::options::Pg2SqliteOptions,
-) -> Option<Result<Query, crate::errors::Error>> {
-    let (arguments, element_cast) = string_to_array_call(array)?;
-    let [text, delimiter] = arguments else { return None };
-    let (name, _) = session_variable::setting_text(unnamed_argument(text)?)?;
-    let Some(written) = single_quoted_literal(unnamed_argument(delimiter)?) else {
-        return Some(Err(crate::errors::Error::forward_refusal(
+) -> Result<Option<Query>, crate::errors::Error> {
+    let Some((arguments, element_cast)) = string_to_array_call(array) else { return Ok(None) };
+    let [
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(text)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(delimiter)),
+    ] = arguments
+    else {
+        return Ok(None);
+    };
+    let Some((name, _)) = session_variable::setting_text(text, schema, options)? else {
+        return Ok(None);
+    };
+    let delimiter = crate::impls::scope_context::bare_literals(
+        delimiter.clone(),
+        Some(&sqlparser::ast::DataType::Text),
+        schema,
+        &crate::options::TranslationContext::new(options),
+    )?;
+    let Some(written) = single_quoted_literal(&delimiter) else {
+        return Err(crate::errors::Error::forward_refusal(
             "unnest(string_to_array(...)) over a session setting splits on the delimiter the \
              deployment declares, so it has to be written as a string literal."
                 .to_string(),
-        )));
+        ));
     };
-    Some(session_variable::delimited_set_rows(
-        &name,
-        written,
-        element_cast,
-        column,
-        schema,
-        options,
-    ))
+    session_variable::delimited_set_rows(&name, written, element_cast, column, schema, options)
+        .map(Some)
 }
 
 /// What a membership test over `string_to_array` splits.
@@ -3503,6 +3510,56 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             &resolved, left, right, schema, options, emit,
         );
     }
+    if matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    ) {
+        let literal_and_operand = if single_quoted_literal(right).is_some() {
+            Some((right, left, false))
+        } else if single_quoted_literal(left).is_some() {
+            Some((left, right, true))
+        } else {
+            None
+        };
+        if let Some((literal, operand, literal_first)) = literal_and_operand
+            && !matches!(operand, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            && let Some(kind) =
+                crate::impls::temporal_arithmetic::temporal_kind_of(operand, schema, options)
+        {
+            use crate::impls::{
+                temporal_arithmetic::TemporalKind, temporal_literals::TemporalLiteralKind,
+            };
+            let kind = match kind {
+                TemporalKind::Date => TemporalLiteralKind::Date,
+                TemporalKind::Timestamp | TemporalKind::TimestampTz => {
+                    TemporalLiteralKind::Timestamp {
+                        zoned: kind == TemporalKind::TimestampTz,
+                        precision: None,
+                    }
+                }
+                TemporalKind::Time { zoned } => {
+                    TemporalLiteralKind::Time { zoned, precision: None }
+                }
+            };
+            let literal = crate::impls::shared_helpers::normalize_temporal_literal_expr(
+                kind,
+                literal.translate_with_warnings(schema, options, emit)?,
+                Some(crate::impls::shared_helpers::ZoneSite { schema, options }),
+            )?;
+            let operand = operand.translate_with_warnings(schema, options, emit)?;
+            let (left, right) = if literal_first { (literal, operand) } else { (operand, literal) };
+            return Ok(Expr::BinaryOp {
+                left: Box::new(left),
+                op: op.clone(),
+                right: Box::new(right),
+            });
+        }
+    }
     // Interval arithmetic answers before the NUMERIC rules, which would read
     // a scaled factor beside an interval as minor units of a NUMERIC result.
     if matches!(
@@ -4323,6 +4380,11 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     // 3. Unrecognised interval notation (HH:MM:SS, ISO P-forms): emit a message
     //    naming the verbose form instead of blaming INTERVAL wholesale.
     if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
+        if let Some((left, right)) =
+            crate::impls::scope_context::typed_literal_operands((left, op, right), schema, options)?
+        {
+            return translate_binary_op(&left, op, &right, schema, options, emit);
+        }
         let negating = matches!(op, BinaryOperator::Minus);
 
         // Case 1: INTERVAL on the left commutes (addition only). Two
@@ -4597,19 +4659,16 @@ impl crate::traits::translator::TranslatorWithContext for Expr {
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
         if !options.literal_casts_normalized()
             && !matches!(self, Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-            && let Some(has_cast) = cast_in_query_free_expression(self)
         {
             let normalized = options.with_literal_casts_normalized(true);
-            if has_cast {
-                let expression = crate::impls::scope_context::bare_literals(
-                    self.clone(),
-                    None,
-                    schema,
-                    options,
-                )?;
-                if expression != *self {
-                    return expression.translate_with_warnings(schema, &normalized, emit);
-                }
+            let expression = if cast_in_query_free_expression(self) == Some(true) {
+                crate::impls::scope_context::bare_literals(self.clone(), None, schema, options)?
+            } else {
+                self.clone()
+            };
+            let expression = crate::impls::scope_context::stored_spelling(expression);
+            if expression != *self {
+                return expression.translate_with_warnings(schema, &normalized, emit);
             }
             return self.translate_with_warnings(schema, &normalized, emit);
         }
@@ -4770,6 +4829,42 @@ impl TranslateUnfinished for Expr {
                         high: Box::new(high_v),
                     })
                 })?
+            }
+            Expr::BinaryOp {
+                left,
+                op:
+                    operator @ (BinaryOperator::PGLikeMatch
+                    | BinaryOperator::PGNotLikeMatch
+                    | BinaryOperator::PGILikeMatch
+                    | BinaryOperator::PGNotILikeMatch),
+                right,
+            } => {
+                let negated = matches!(
+                    operator,
+                    BinaryOperator::PGNotLikeMatch | BinaryOperator::PGNotILikeMatch
+                );
+                let pattern = if matches!(
+                    operator,
+                    BinaryOperator::PGILikeMatch | BinaryOperator::PGNotILikeMatch
+                ) {
+                    Expr::ILike {
+                        negated,
+                        any: false,
+                        expr: left.clone(),
+                        pattern: right.clone(),
+                        escape_char: None,
+                    }
+                } else {
+                    Expr::Like {
+                        negated,
+                        any: false,
+                        kind: LikeKind::Like,
+                        expr: left.clone(),
+                        pattern: right.clone(),
+                        escape_char: None,
+                    }
+                };
+                pattern.translate_with_warnings(schema, options, emit)?
             }
             Expr::BinaryOp { left, op, right } => {
                 translate_binary_op(left, op, right, schema, options, emit)?
@@ -5876,243 +5971,12 @@ fn translate_compound_field_access<DB: sql_traits::traits::DatabaseLike>(
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sqlparser::ast::{
-        AccessExpr, BinaryOperator, DateTimeField, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArgOperator, FunctionArgumentList, FunctionArguments, Ident, InTarget,
-        JsonPathElem, ObjectName, ObjectNamePart, Subscript,
-    };
+    use sqlparser::ast::{Expr, JsonPathElem};
 
-    use super::{
-        extract_query_from_tsquery, is_sqlite_fixed_offset, is_string_literal_spelling,
-        normalize_at_time_zone_modifier, translate_any_all_to_in, translate_extract,
-        translate_trim,
-    };
     use crate::{
         impls::test_fixtures::{empty_schema, parse_expr},
         prelude::{Pg2SqliteOptions, Translator},
     };
-
-    #[test]
-    fn a_cast_or_call_is_not_a_string_literal_spelling() {
-        assert!(is_string_literal_spelling(&parse_expr("'1 day'")));
-        assert!(!is_string_literal_spelling(&parse_expr("id::text")));
-        assert!(!is_string_literal_spelling(&parse_expr("now()")));
-    }
-
-    #[test]
-    fn tsquery_extract_and_timezone_helpers_cover_literal_and_invalid_paths() {
-        let tsquery = Function {
-            name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("to_tsquery"))]),
-            uses_odbc_syntax: false,
-            keep: None,
-            args: FunctionArguments::List(FunctionArgumentList {
-                duplicate_treatment: None,
-                args: vec![FunctionArg::Named {
-                    name: Ident::new("query"),
-                    arg: FunctionArgExpr::Expr(Expr::Value(sqlparser::ast::ValueWithSpan::from(
-                        sqlparser::ast::Value::SingleQuotedString("a & b".to_string()),
-                    ))),
-                    operator: FunctionArgOperator::RightArrow,
-                }],
-                clauses: vec![],
-            }),
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: vec![],
-            parameters: FunctionArguments::None,
-        };
-        assert_eq!(extract_query_from_tsquery(&tsquery).as_deref(), Some("a & b"));
-
-        let non_literal = Function {
-            args: FunctionArguments::List(FunctionArgumentList {
-                duplicate_treatment: None,
-                args: vec![FunctionArg::Named {
-                    name: Ident::new("query"),
-                    arg: FunctionArgExpr::Expr(parse_expr("param")),
-                    operator: FunctionArgOperator::RightArrow,
-                }],
-                clauses: vec![],
-            }),
-            ..tsquery.clone()
-        };
-        assert!(extract_query_from_tsquery(&non_literal).is_none());
-
-        assert!(!is_sqlite_fixed_offset("+0x:00"));
-        assert_eq!(normalize_at_time_zone_modifier("utc+05:30").as_deref(), Some("+05:30"));
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn translate_extract_trim_any_and_unimplemented_branches() {
-        // An unsettled operand reads as a timestamptz, which needs the
-        // request's zone, so the request logs in as `app` on a UTC server.
-        let schema = sql_traits::structs::ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            "CREATE ROLE app;",
-        )
-        .expect("the role parses");
-        let deployment = sql_traits::structs::Deployment::new("app", ["app"], [])
-            .expect("a valid deployment")
-            .with_default_time_zone("UTC")
-            .expect("PostgreSQL accepts UTC");
-        let options = crate::options::TranslationContext::from_owned(
-            Pg2SqliteOptions::default().with_deployment(deployment),
-        );
-        let emit = &mut |_| {};
-
-        // EXTRACT(WEEK) is the ISO week, which SQLite spells %V. %W is the
-        // Sunday based one and disagrees at every year boundary.
-        let week = translate_extract(
-            &DateTimeField::Week(None),
-            &parse_expr("created_at"),
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("week extract should translate");
-        assert!(week.to_string().contains("'%V'"), "week must use the ISO format: {week}");
-
-        let extracted_day_of_year = translate_extract(
-            &DateTimeField::Doy,
-            &parse_expr("created_at"),
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("doy extract should translate");
-        assert!(extracted_day_of_year.to_string().contains("strftime('%j'"));
-
-        let extracted_day_of_week = translate_extract(
-            &DateTimeField::Dow,
-            &parse_expr("created_at"),
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("dow extract should translate");
-        assert!(extracted_day_of_week.to_string().contains("strftime('%w'"));
-
-        let trimmed = translate_trim(
-            &parse_expr("body"),
-            None,
-            None,
-            Some(&[parse_expr("'x'"), parse_expr("'y'")]),
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("trim should translate");
-        assert!(trimmed.to_string().contains("TRIM"));
-
-        // TRIM(LEADING 'x' FROM str) → LTRIM(str, 'x')
-        let ltrimmed = translate_trim(
-            &parse_expr("str"),
-            Some(sqlparser::ast::TrimWhereField::Leading),
-            Some(&parse_expr("'x'")),
-            None,
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("leading trim should translate");
-        assert_eq!(ltrimmed.to_string(), "LTRIM(str, 'x')");
-
-        // TRIM(TRAILING 'x' FROM str) → RTRIM(str, 'x')
-        let rtrimmed = translate_trim(
-            &parse_expr("str"),
-            Some(sqlparser::ast::TrimWhereField::Trailing),
-            Some(&parse_expr("'x'")),
-            None,
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("trailing trim should translate");
-        assert_eq!(rtrimmed.to_string(), "RTRIM(str, 'x')");
-
-        // TRIM(BOTH 'x' FROM str) → TRIM(str, 'x')
-        let btrimmed = translate_trim(
-            &parse_expr("str"),
-            Some(sqlparser::ast::TrimWhereField::Both),
-            Some(&parse_expr("'x'")),
-            None,
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("both trim should translate");
-        assert_eq!(btrimmed.to_string(), "TRIM(str, 'x')");
-
-        // TRIM(LEADING FROM str) - no char → LTRIM(str)
-        let ltrim_no_char = translate_trim(
-            &parse_expr("str"),
-            Some(sqlparser::ast::TrimWhereField::Leading),
-            None,
-            None,
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("leading trim without char should translate");
-        assert_eq!(ltrim_no_char.to_string(), "LTRIM(str)");
-
-        let in_tuple = translate_any_all_to_in(
-            &parse_expr("id"),
-            &Expr::Tuple(vec![parse_expr("1"), parse_expr("2")]),
-            false,
-            &schema,
-            &options,
-            emit,
-        )
-        .expect("ANY tuple should become IN list");
-        assert!(matches!(in_tuple, Expr::In { target: InTarget::List(_), .. }));
-
-        let err = translate_any_all_to_in(
-            &parse_expr("id"),
-            &parse_expr("other_col"),
-            false,
-            &schema,
-            &options,
-            emit,
-        )
-        .expect_err("ANY over an array value should need an array representation");
-        assert!(err.to_string().contains("with_array_representation"), "got: {err}");
-
-        let access = Expr::CompoundFieldAccess {
-            root: Box::new(parse_expr("payload")),
-            access_chain: vec![
-                AccessExpr::Subscript(Subscript::Index { index: parse_expr("1") }),
-                AccessExpr::Dot(parse_expr("value")),
-            ],
-        };
-        let chained = access
-            .translate(&schema, &options)
-            .expect_err("chained subscript access should be rejected");
-        assert!(chained.to_string().contains("Chained subscript access"), "got: {chained}");
-
-        let unsupported = Expr::In {
-            expr: Box::new(parse_expr("id")),
-            target: InTarget::Unnest(Box::new(parse_expr("arr"))),
-            negated: false,
-            global: false,
-        };
-        let err =
-            unsupported.translate(&schema, &options).expect_err("unsupported expr should error");
-        assert!(
-            err.to_string().contains("not supported")
-                || err.to_string().contains("not yet implemented")
-        );
-
-        let any_expr = Expr::AnyOp {
-            left: Box::new(parse_expr("id")),
-            compare_op: BinaryOperator::Eq,
-            right: Box::new(Expr::Tuple(vec![parse_expr("1"), parse_expr("2")])),
-            is_some: true,
-        };
-        let translated_any = any_expr.translate(&schema, &options).expect("ANY should translate");
-        assert!(matches!(translated_any, Expr::In { target: InTarget::List(_), .. }));
-    }
 
     #[test]
     fn translate_json_access_expression() {

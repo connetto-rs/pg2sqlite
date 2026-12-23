@@ -7,7 +7,9 @@ use diesel::{
     Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
 };
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 diesel::table! {
     sqlite_master (name) {
@@ -44,7 +46,7 @@ const TRIGGER: &str =
 /// `source` translated and installed on SQLite.
 fn installed(source: &str) -> SqliteConnection {
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(source)
         .unwrap()
         .translate_to_sql(&options)

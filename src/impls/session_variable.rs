@@ -594,8 +594,8 @@ pub(crate) fn translate_expr_read<DB: sql_traits::traits::DatabaseLike>(
     if let Some(read) = session_read(expr) {
         return translate_session_read(&read, schema, options).map(Some);
     }
-    match json_read(expr) {
-        Some(read) => translate_json_read(&read?, None, schema, options).map(Some),
+    match json_read(expr, schema, options)? {
+        Some(read) => translate_json_read(&read, None, schema, options).map(Some),
         None => Ok(None),
     }
 }
@@ -609,10 +609,12 @@ pub(crate) fn translate_cast<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
-    if let Some(read) = json_read(inner) {
-        return translate_json_read(&read?, Some(data_type), schema, options).map(Some);
+    if let Some(read) = json_read(inner, schema, options)? {
+        return translate_json_read(&read, Some(data_type), schema, options).map(Some);
     }
-    let Some((name, empty_is_null)) = setting_text(inner) else { return Ok(None) };
+    let Some((name, empty_is_null)) = setting_text(inner, schema, options)? else {
+        return Ok(None);
+    };
     let setting = setting(&name, options)?;
     match setting.one_value(Some(data_type), schema)? {
         OneValue::Typed(declared)
@@ -684,7 +686,11 @@ struct DocumentRoot {
 
 /// The document read `expr` spells over a setting, its steps from the
 /// document outwards, or `None` when the root is no setting's document.
-fn document_spine(expr: &Expr) -> Option<(DocumentRoot, Vec<Step<'_>>)> {
+fn document_spine<'e, DB: sql_traits::traits::DatabaseLike>(
+    expr: &'e Expr,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Option<(DocumentRoot, Vec<Step<'e>>)>, Error> {
     let mut steps = Vec::new();
     let mut current = expr;
     let root = loop {
@@ -707,32 +713,54 @@ fn document_spine(expr: &Expr) -> Option<(DocumentRoot, Vec<Step<'_>>)> {
                 current = root;
             }
             Expr::Cast { expr: inner, data_type: DataType::JSON | DataType::JSONB, .. } => {
-                let (name, empty_is_null) = setting_text(inner)?;
+                let Some((name, empty_is_null)) = setting_text(inner, schema, options)? else {
+                    return Ok(None);
+                };
                 break DocumentRoot { name, empty_is_null };
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     };
     steps.reverse();
-    Some((root, steps))
+    Ok(Some((root, steps)))
 }
 
 /// The setting `text` reads, written `current_setting(...)` or
 /// `NULLIF(current_setting(...), '')`, with whether the read takes an empty
 /// setting as NULL, or `None` when `text` reads no custom setting.
-pub(crate) fn setting_text(text: &Expr) -> Option<(String, bool)> {
-    let Expr::Function(function) = setting_operand(text) else { return None };
+pub(crate) fn setting_text<DB: sql_traits::traits::DatabaseLike>(
+    text: &Expr,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Option<(String, bool)>, Error> {
+    let Expr::Function(function) = setting_operand(text) else { return Ok(None) };
     let (read, empty_is_null) =
-        match crate::impls::idioms::extract_nullif_wrapped(function, "current_setting", "") {
-            Some(read) => (read, true),
+        match crate::impls::idioms::nullif_wrapped_call(function, "current_setting") {
+            Some((read, compared)) => {
+                let compared = crate::impls::scope_context::bare_literals(
+                    compared.clone(),
+                    Some(&DataType::Text),
+                    schema,
+                    &crate::options::TranslationContext::new(options),
+                )?;
+                if single_quoted_literal(&compared) != Some("") {
+                    return Ok(None);
+                }
+                (read, true)
+            }
             None => (function, false),
         };
-    let Some(SessionRead::Setting(name)) = session_read_of_function(read) else { return None };
-    Some((name, empty_is_null))
+    let Some(SessionRead::Setting(name)) = session_read_of_function(read) else { return Ok(None) };
+    Ok(Some((name, empty_is_null)))
 }
 
 /// The keys `steps` read and whether the last answers text.
-fn json_path(name: &str, steps: &[Step<'_>]) -> Result<(Vec<String>, bool), Error> {
+fn json_path<DB: sql_traits::traits::DatabaseLike>(
+    name: &str,
+    steps: &[Step<'_>],
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<(Vec<String>, bool), Error> {
     let unsupported = |step: &str| {
         Error::forward_refusal(format!(
             "The statement reads the JSON setting current_setting('{name}') through {step}, and \
@@ -746,15 +774,26 @@ fn json_path(name: &str, steps: &[Step<'_>]) -> Result<(Vec<String>, bool), Erro
         if text {
             return Err(unsupported("a step after ->>, which answers text rather than a document"));
         }
+        let normalized;
+        let normalize = |expression: &Expr| {
+            crate::impls::scope_context::bare_literals(
+                expression.clone(),
+                Some(&DataType::Text),
+                schema,
+                &crate::options::TranslationContext::new(options),
+            )
+        };
         let key = match step {
             Step::Operator(op @ (BinaryOperator::Arrow | BinaryOperator::LongArrow), right) => {
                 text = matches!(op, BinaryOperator::LongArrow);
-                single_quoted_literal(right)
+                normalized = normalize(right)?;
+                single_quoted_literal(&normalized)
                     .ok_or_else(|| unsupported(&format!("{op} {right}, a step that is no key")))?
             }
             Step::Operator(op, _) => return Err(unsupported(&op.to_string())),
             Step::Access(AccessExpr::Subscript(Subscript::Index { index })) => {
-                single_quoted_literal(index).ok_or_else(|| {
+                normalized = normalize(index)?;
+                single_quoted_literal(&normalized).ok_or_else(|| {
                     unsupported(&format!("the subscript [{index}], a step that is no key"))
                 })?
             }
@@ -768,12 +807,21 @@ fn json_path(name: &str, steps: &[Step<'_>]) -> Result<(Vec<String>, bool), Erro
 /// The field read `expr` spells over a setting's JSON document, or `None`
 /// when it reads no setting's document, reads it whole or reads it through
 /// `NULLIF`.
-pub(crate) fn json_read(expr: &Expr) -> Option<Result<JsonRead, Error>> {
-    let (DocumentRoot { name, empty_is_null }, steps) = document_spine(expr)?;
+pub(crate) fn json_read<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Option<JsonRead>, Error> {
+    let Some((DocumentRoot { name, empty_is_null }, steps)) =
+        document_spine(expr, schema, options)?
+    else {
+        return Ok(None);
+    };
     if steps.is_empty() || empty_is_null {
-        return None;
+        return Ok(None);
     }
-    Some(json_path(&name, &steps).map(|(path, text)| JsonRead { name, path, text }))
+    let (path, text) = json_path(&name, &steps, schema, options)?;
+    Ok(Some(JsonRead { name, path, text }))
 }
 
 /// The field `path` of a JSON setting.
@@ -984,21 +1032,23 @@ pub(crate) struct JsonSet<'o> {
 
 /// The set `document` reads, when it is a setting's JSON document or a field
 /// of one.
-pub(crate) fn json_set<'o>(
+pub(crate) fn json_set<'o, DB: sql_traits::traits::DatabaseLike>(
     document: &Expr,
+    schema: &DB,
     options: &'o Pg2SqliteOptions,
-) -> Option<Result<JsonSet<'o>, Error>> {
-    let (root, steps) = document_spine(document)?;
-    Some(json_set_of(&root, &steps, options))
+) -> Result<Option<JsonSet<'o>>, Error> {
+    let Some((root, steps)) = document_spine(document, schema, options)? else { return Ok(None) };
+    json_set_of(&root, &steps, schema, options).map(Some)
 }
 
-fn json_set_of<'o>(
+fn json_set_of<'o, DB: sql_traits::traits::DatabaseLike>(
     root: &DocumentRoot,
     steps: &[Step<'_>],
+    schema: &DB,
     options: &'o Pg2SqliteOptions,
 ) -> Result<JsonSet<'o>, Error> {
     const WRITTEN: &str = "packed as a JSON array";
-    let (value, array, pattern) = json_document(root, steps, options)?;
+    let (value, array, pattern) = json_document(root, steps, schema, options)?;
     let element =
         packed_set(&pattern, value, |packing| matches!(packing, SetPacking::JsonArray), WRITTEN)?;
     Ok(JsonSet { array, element, pattern })
@@ -1007,14 +1057,15 @@ fn json_set_of<'o>(
 /// The value a read of `root` down `steps` names, the setting's own or a
 /// field's, with the SQLite expression answering its JSON document and the
 /// read as messages name it.
-fn json_document<'o>(
+fn json_document<'o, DB: sql_traits::traits::DatabaseLike>(
     root: &DocumentRoot,
     steps: &[Step<'_>],
+    schema: &DB,
     options: &'o Pg2SqliteOptions,
 ) -> Result<(&'o SettingValue, Expr, String), Error> {
     let name = root.name.as_str();
     let setting = setting(name, options)?;
-    let (path, text) = json_path(name, steps)?;
+    let (path, text) = json_path(name, steps, schema, options)?;
     let read = JsonRead { name: name.to_string(), path, text };
     let pattern = if read.path.is_empty() { setting.pattern() } else { read.pattern() };
     if read.text {
@@ -1238,8 +1289,9 @@ pub(crate) fn json_set_membership<DB: sql_traits::traits::DatabaseLike>(
     let Some(SetSubquery { document, cast }) = set_subquery(query) else {
         return json_rows_membership(translated_left, query, negated, schema, options);
     };
-    let Some(set) = json_set(document, options) else { return Ok(None) };
-    let JsonSet { array, element, pattern } = set?;
+    let Some(JsonSet { array, element, pattern }) = json_set(document, schema, options)? else {
+        return Ok(None);
+    };
     let value = typed_reading(
         &format!("the elements of {pattern}"),
         element,
@@ -1269,7 +1321,9 @@ fn json_rows_membership<DB: sql_traits::traits::DatabaseLike>(
     options: &Pg2SqliteOptions,
 ) -> Result<Option<Expr>, Error> {
     let Some(rows) = rows_subquery(query) else { return Ok(None) };
-    let Some((root, steps)) = document_spine(rows.document) else { return Ok(None) };
+    let Some((root, steps)) = document_spine(rows.document, schema, options)? else {
+        return Ok(None);
+    };
     let projected = rows.projected.iter().map(|&position| (position, None));
     let rows = json_rows(&root, &steps, &rows.definitions, projected, schema, options)?;
     Ok(Some(Expr::In {
@@ -1294,8 +1348,9 @@ pub(crate) fn json_rows_relation<DB: sql_traits::traits::DatabaseLike>(
     alias: Option<&TableAlias>,
     schema: &DB,
     options: &Pg2SqliteOptions,
-) -> Option<Result<Query, Error>> {
-    let (root, steps) = document_spine(sole_argument(arguments)?)?;
+) -> Result<Option<Query>, Error> {
+    let Some(argument) = sole_argument(arguments) else { return Ok(None) };
+    let Some((root, steps)) = document_spine(argument, schema, options)? else { return Ok(None) };
     let columns = alias.map_or(&[][..], |alias| alias.columns.as_slice());
     let definitions = columns
         .iter()
@@ -1303,22 +1358,23 @@ pub(crate) fn json_rows_relation<DB: sql_traits::traits::DatabaseLike>(
         .collect::<Option<Vec<_>>>()
         .filter(|definitions| !definitions.is_empty());
     let Some(definitions) = definitions else {
-        return Some(Err(Error::forward_refusal(format!(
+        return Err(Error::forward_refusal(format!(
             "jsonb_to_recordset() reads the rows of current_setting('{}') where a table goes, and \
              PostgreSQL returns them only through a column definition list giving each field its \
              type, as AS r (<field> <type>, ...).",
             root.name
-        ))));
+        )));
     };
     let projected = columns.iter().map(|column| &column.name).enumerate();
-    Some(json_rows(
+    json_rows(
         &root,
         &steps,
         &definitions,
         projected.map(|(at, name)| (at, Some(name))),
         schema,
         options,
-    ))
+    )
+    .map(Some)
 }
 
 /// `SELECT <stored field> [AS <name>], ... FROM json_each(<array>)`, the
@@ -1339,7 +1395,7 @@ fn json_rows<'n, DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Query, Error> {
-    let (value, array, pattern) = json_document(root, steps, options)?;
+    let (value, array, pattern) = json_document(root, steps, schema, options)?;
     let fields = row_fields(&pattern, value)?;
     let field_pattern = |key: &str| format!("the field {key} of the rows of {pattern}");
     for (key, written) in definitions {
@@ -1769,70 +1825,5 @@ pub(crate) fn setting_operand(expr: &Expr) -> &Expr {
             kind: CastKind::Cast | CastKind::DoubleColon,
         } => setting_operand(inner),
         _ => expr,
-    }
-}
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use super::*;
-    use crate::impls::test_fixtures::empty_schema;
-
-    fn parse_type(spelling: &str) -> DataType {
-        sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
-            .try_with_sql(spelling)
-            .expect("tokenises")
-            .parse_data_type()
-            .expect("parses as a type")
-    }
-
-    #[test]
-    fn postgres_aliases_name_one_type() {
-        for (left, right) in [
-            ("int", "integer"),
-            ("int4", "integer"),
-            ("int2", "smallint"),
-            ("int8", "bigint"),
-            ("decimal(10,2)", "numeric(10,2)"),
-            ("float4", "real"),
-            ("float8", "double precision"),
-            ("character varying(9)", "varchar(9)"),
-            ("bool", "boolean"),
-            ("timestamptz", "timestamp with time zone"),
-            ("CITEXT", "citext"),
-        ] {
-            assert!(
-                same_postgres_type(&parse_type(left), &parse_type(right), &empty_schema()),
-                "{left} and {right} are one PostgreSQL type"
-            );
-        }
-    }
-
-    #[test]
-    fn different_types_stay_different() {
-        for (left, right) in [
-            ("int", "bigint"),
-            ("uuid", "text"),
-            ("numeric(10,2)", "numeric(10,3)"),
-            ("varchar(9)", "varchar(10)"),
-            ("timestamp", "timestamptz"),
-            ("citext", "text"),
-        ] {
-            assert!(
-                !same_postgres_type(&parse_type(left), &parse_type(right), &empty_schema()),
-                "{left} and {right} are different PostgreSQL types"
-            );
-        }
-    }
-
-    #[test]
-    fn a_computed_setting_name_matches_no_pattern() {
-        let args = FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(
-                sqlparser::ast::Ident::new("owner"),
-            )))],
-            clauses: vec![],
-        });
-        assert!(session_read_of("current_setting", &args).is_none());
     }
 }

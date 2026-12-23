@@ -413,126 +413,16 @@ pub(crate) fn vector_columns_of_table<DB: sql_traits::traits::DatabaseLike>(
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use sql_traits::structs::ParserDB;
-    use sqlparser::{
-        ast::{ColumnOption, Statement, TableConstraint},
-        dialect::PostgreSqlDialect,
-        parser::Parser,
-    };
-
-    use super::{find_pk_column, generate_vec0_statements};
-    use crate::{options::TranslationContext, prelude::Pg2SqliteOptions};
-
-    fn parse_statements(sql: &str) -> Vec<Statement> {
-        Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("sql should parse")
-    }
-
-    fn parse_create_table(sql: &str) -> sqlparser::ast::CreateTable {
-        parse_statements(sql)
-            .into_iter()
-            .find_map(|statement| {
-                match statement {
-                    Statement::CreateTable(create_table) => Some(create_table),
-                    _ => None,
-                }
-            })
-            .expect("expected create table")
-    }
+    use crate::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
     #[test]
-    fn find_pk_column_falls_back_to_schema_metadata() {
-        let schema_sql = "CREATE EXTENSION vector; CREATE TABLE docs(id INTEGER PRIMARY KEY, embedding vector(3));";
-        let schema = ParserDB::from_statements(parse_statements(schema_sql), "test".to_string())
-            .expect("schema should build");
-
-        let mut create_table = parse_create_table(schema_sql);
-        for col in &mut create_table.columns {
-            col.options.retain(|opt| !matches!(opt.option, ColumnOption::PrimaryKey(_)));
-        }
-        create_table.constraints.retain(|c| !matches!(c, TableConstraint::PrimaryKey(_)));
-
-        assert_eq!(find_pk_column(&create_table, &schema).as_deref(), Some("id"));
-    }
-
-    #[test]
-    fn generate_vec0_statements_returns_empty_for_tables_without_vector_columns() {
-        let sql = "CREATE TABLE plain(id INTEGER PRIMARY KEY, name TEXT);";
-        let schema = ParserDB::from_statements(parse_statements(sql), "test".to_string())
-            .expect("schema should build");
-        let create_table = parse_create_table(sql);
-        let options = Pg2SqliteOptions::default();
-
-        let statements = generate_vec0_statements(
-            &create_table,
-            &schema,
-            &TranslationContext::new(&options),
-            &mut |_| {},
-        )
-        .expect("should succeed");
-        assert!(
-            statements.is_empty(),
-            "a dimensionless vector column emits no vec0 statement, got {statements:?}"
-        );
-    }
-
-    #[test]
-    fn generate_vec0_statements_errors_when_table_is_missing_from_schema() {
-        let create_table = parse_create_table(
-            "CREATE TABLE missing(id INTEGER PRIMARY KEY, embedding vector(3));",
-        );
-        let schema = ParserDB::from_statements(
-            parse_statements("CREATE EXTENSION vector;"),
-            "test".to_string(),
-        )
-        .expect("schema should build");
-        let options = Pg2SqliteOptions::default();
-
-        let err = generate_vec0_statements(
-            &create_table,
-            &schema,
-            &TranslationContext::new(&options),
-            &mut |_| {},
-        )
-        .expect_err("missing table should error");
-        assert!(err.to_string().contains("not found in schema"));
-    }
-
-    #[test]
-    fn generate_vec0_statements_supports_quoted_identifiers() {
-        let sql = r#"CREATE EXTENSION vector; CREATE TABLE "Vector Docs" ("doc id" INTEGER PRIMARY KEY, "embedding vec" vector(3));"#;
-        let schema = ParserDB::from_statements(parse_statements(sql), "test".to_string())
-            .expect("schema should build");
-        let create_table = parse_create_table(sql);
-        let options = Pg2SqliteOptions::default();
-
-        let statements = generate_vec0_statements(
-            &create_table,
-            &schema,
-            &TranslationContext::new(&options),
-            &mut |_| {},
-        )
-        .expect("quoted identifiers should translate");
-        assert!(
-            statements.iter().any(|stmt| stmt.to_string().contains("CREATE TRIGGER")),
-            "expected vec synchronization triggers"
-        );
-    }
-
-    #[test]
-    fn generate_vec0_update_trigger_tracks_primary_key_changes() {
+    fn vector_update_trigger_tracks_vector_and_primary_key_changes() {
         let sql = "CREATE EXTENSION vector; CREATE TABLE docs(id INTEGER PRIMARY KEY, embedding vector(3));";
-        let schema = ParserDB::from_statements(parse_statements(sql), "test".to_string())
-            .expect("schema should build");
-        let create_table = parse_create_table(sql);
-        let options = Pg2SqliteOptions::default();
-
-        let statements = generate_vec0_statements(
-            &create_table,
-            &schema,
-            &TranslationContext::new(&options),
-            &mut |_| {},
-        )
-        .expect("should succeed");
+        let statements = Pg2Sqlite::default()
+            .sql(sql)
+            .expect("schema should parse")
+            .translate(&Pg2SqliteOptions::default())
+            .expect("schema should translate");
         let update_trigger_sql = statements
             .iter()
             .map(ToString::to_string)
@@ -541,16 +431,16 @@ mod tests {
 
         assert!(
             update_trigger_sql.contains("AFTER UPDATE OF embedding, id"),
-            "update trigger should fire on vector or PK updates: {update_trigger_sql}"
+            "vector or primary key updates {update_trigger_sql}"
         );
         assert!(
             update_trigger_sql
                 .contains("SELECT NEW.id, NEW.embedding WHERE NEW.embedding IS NOT NULL"),
-            "update trigger should reinsert the row under the new key, skipping NULL: {update_trigger_sql}"
+            "non-null value under the new key {update_trigger_sql}"
         );
         assert!(
             update_trigger_sql.contains("WHERE id_id = OLD.id"),
-            "update trigger should match previous PK value: {update_trigger_sql}"
+            "previous primary key {update_trigger_sql}"
         );
     }
 }

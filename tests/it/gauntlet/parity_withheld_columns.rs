@@ -8,16 +8,14 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use diesel::{
-    pg::PgConnection, prelude::*, result::Error as DieselError, sql_types::Bool,
-    sqlite::SqliteConnection,
-};
-use pg2sqlite::prelude::{
-    Pg2Sqlite, Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error,
-};
+use diesel::{prelude::*, result::Error as DieselError, sql_types::Bool, sqlite::SqliteConnection};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers::{deployment::deployment, establish_connection, postgres as postgres_harness};
+use crate::helpers::{
+    catalogs::BothCatalogs, deployment::deployment, establish_connection,
+    postgres as postgres_harness,
+};
 
 mod schema {
     diesel::table! {
@@ -168,26 +166,26 @@ macro_rules! writes {
     };
 }
 
-fn postgres() -> PgConnection {
+fn postgres() -> postgres_harness::ServerDatabase {
     let mut connection = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut connection, TABLES)
+    postgres_harness::apply(connection.connection(), TABLES)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
     diesel::insert_into(docs::table)
         .values(&vec![
             (docs::id.eq(1), docs::owner.eq("a"), docs::secret.eq("s1")),
             (docs::id.eq(2), docs::owner.eq("b"), docs::secret.eq("s2")),
         ])
-        .execute(&mut connection)
+        .execute(connection.connection())
         .expect("store the documents");
     diesel::insert_into(notes::table)
         .values(&vec![
             (notes::id.eq(1), notes::body.eq("x"), notes::state.eq("closed")),
             (notes::id.eq(4), notes::body.eq("z"), notes::state.eq("archived")),
         ])
-        .execute(&mut connection)
+        .execute(connection.connection())
         .expect("store the notes");
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE alice").execute(&mut connection).expect("act as alice");
+    diesel::sql_query("SET ROLE alice").execute(connection.connection()).expect("act as alice");
     connection
 }
 
@@ -199,7 +197,7 @@ fn translated(tables: &str) -> (SqliteConnection, Arc<AtomicBool>, Vec<Translati
         .with_acting_role("alice")
         .with_rls_exemption_function("write_exempt")
         .with_delivery_function("write_exempt");
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&format!("CREATE ROLE alice;{tables}"))
         .expect("parse")
         .translate_with_report(&options)
@@ -261,7 +259,7 @@ fn a_replica_stores_withheld_columns_as_null_and_checks_the_roles_own_writes() {
 
     let readable = docs::table.select((docs::id, docs::owner)).order(docs::id);
     let expected = vec![(1, "a".to_owned()), (2, "b".to_owned())];
-    assert_eq!(readable.load::<(i32, String)>(&mut postgres).expect("read docs"), expected);
+    assert_eq!(readable.load::<(i32, String)>(postgres.connection()).expect("read docs"), expected);
     assert_eq!(readable.load::<(i32, String)>(&mut replica).expect("read docs"), expected);
 
     let expected = [
@@ -280,7 +278,7 @@ fn a_replica_stores_withheld_columns_as_null_and_checks_the_roles_own_writes() {
             "new row for relation \"notes\" violates check constraint \"notes_open_body\"",
         ),
     ];
-    assert_eq!(writes!(&mut postgres), expected, "PostgreSQL");
+    assert_eq!(writes!(postgres.connection()), expected, "PostgreSQL");
     assert_eq!(writes!(&mut replica), expected, "the replica");
 
     let written = notes_rls::table.find(2).select(notes_rls::state);
@@ -294,18 +292,18 @@ fn a_replica_stores_withheld_columns_as_null_and_checks_the_roles_own_writes() {
 #[test]
 fn a_replica_stores_rows_referencing_a_withheld_column() {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, KEYS)
+    postgres_harness::apply(postgres.connection(), KEYS)
         .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
     diesel::insert_into(codes::table)
         .values((codes::id.eq(1), codes::label.eq("one"), codes::code.eq("x")))
-        .execute(&mut postgres)
+        .execute(postgres.connection())
         .expect("store the code");
     diesel::insert_into(uses::table)
         .values((uses::id.eq(1), uses::code.eq("x")))
-        .execute(&mut postgres)
+        .execute(postgres.connection())
         .expect("store the use");
     // A role switch has no typed DSL form.
-    diesel::sql_query("SET ROLE alice").execute(&mut postgres).expect("act as alice");
+    diesel::sql_query("SET ROLE alice").execute(postgres.connection()).expect("act as alice");
 
     let (mut replica, exempt, warnings) = translated(KEYS);
     let left: Vec<TranslationWarning> = warnings
@@ -341,10 +339,16 @@ fn a_replica_stores_rows_referencing_a_withheld_column() {
 
     let codes = codes::table.select((codes::id, codes::label)).order(codes::id);
     let expected = vec![(1, Some("one".to_owned()))];
-    assert_eq!(codes.load::<(i32, Option<String>)>(&mut postgres).expect("read codes"), expected);
+    assert_eq!(
+        codes.load::<(i32, Option<String>)>(postgres.connection()).expect("read codes"),
+        expected
+    );
     assert_eq!(codes.load::<(i32, Option<String>)>(&mut replica).expect("read codes"), expected);
     let uses = uses::table.select((uses::id, uses::code)).order(uses::id);
     let expected = vec![(1, Some("x".to_owned()))];
-    assert_eq!(uses.load::<(i32, Option<String>)>(&mut postgres).expect("read uses"), expected);
+    assert_eq!(
+        uses.load::<(i32, Option<String>)>(postgres.connection()).expect("read uses"),
+        expected
+    );
     assert_eq!(uses.load::<(i32, Option<String>)>(&mut replica).expect("read uses"), expected);
 }

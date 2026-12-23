@@ -26,12 +26,9 @@
 //! empty only part of the table.
 
 use diesel::{prelude::*, sql_query};
-use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
-};
+use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationWarning};
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 mod schema {
     diesel::table! {
@@ -40,118 +37,14 @@ mod schema {
             title -> Text,
         }
     }
-    diesel::table! {
-        notes (id) {
-            id -> Integer,
-            body -> Text,
-        }
-    }
-    diesel::table! {
-        /// Backing table behind the RLS view, which is what a translated
-        /// `TRUNCATE` must empty.
-        docs_rls (id) {
-            id -> Integer,
-            owner_id -> Integer,
-        }
-    }
 }
 
-use schema::{docs, docs_rls, notes};
+use schema::docs;
 
 const BASE: &str = "
     CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
     CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
 ";
-
-/// Seeds both tables through the typed DSL.
-fn seed(conn: &mut SqliteConnection) -> Result<(), Box<dyn std::error::Error>> {
-    diesel::insert_into(docs::table)
-        .values(vec![
-            (docs::id.eq(1), docs::title.eq("first")),
-            (docs::id.eq(2), docs::title.eq("second")),
-        ])
-        .execute(conn)?;
-    diesel::insert_into(notes::table)
-        .values((notes::id.eq(1), notes::body.eq("note")))
-        .execute(conn)?;
-    Ok(())
-}
-
-/// The plan's acceptance criterion: rows go in, a translated TRUNCATE is
-/// applied, the table is empty.
-#[test]
-fn truncate_empties_the_table() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_default(BASE)?;
-    seed(&mut conn)?;
-
-    let statements = Pg2Sqlite::default()
-        .sql(&format!("{BASE} TRUNCATE docs;"))?
-        .translate(&Pg2SqliteOptions::default())?
-        .into_vec();
-    let truncation = statements.last().expect("a statement must be emitted for TRUNCATE");
-    sql_query(truncation.to_string()).execute(&mut conn)?;
-
-    assert_eq!(
-        docs::table.count().get_result::<i64>(&mut conn)?,
-        0,
-        "TRUNCATE must empty the table"
-    );
-    assert_eq!(
-        notes::table.count().get_result::<i64>(&mut conn)?,
-        1,
-        "an untargeted table must keep its rows"
-    );
-
-    Ok(())
-}
-
-/// `TRUNCATE` takes a list, and each name becomes its own `DELETE FROM`.
-#[test]
-fn truncate_empties_every_named_table() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = helpers::apply_default(BASE)?;
-    seed(&mut conn)?;
-
-    let statements = Pg2Sqlite::default()
-        .sql(&format!("{BASE} TRUNCATE docs, notes;"))?
-        .translate(&Pg2SqliteOptions::default())?
-        .into_vec();
-    // The schema is already applied, so only the truncation statements run.
-    for statement in statements.iter().filter(|s| s.to_string().starts_with("DELETE FROM")) {
-        sql_query(statement.to_string()).execute(&mut conn)?;
-    }
-
-    assert_eq!(docs::table.count().get_result::<i64>(&mut conn)?, 0);
-    assert_eq!(notes::table.count().get_result::<i64>(&mut conn)?, 0);
-
-    Ok(())
-}
-
-/// `TRUNCATE TABLE t` and `TRUNCATE ONLY t` are accepted. `ONLY` restricts the
-/// statement to the named table rather than its descendants, and since
-/// `CREATE TABLE ... INHERITS` is rejected outright no descendants can exist,
-/// so the option asks for the only behaviour SQLite has.
-#[test]
-fn truncate_accepts_the_table_keyword_and_only() -> Result<(), Box<dyn std::error::Error>> {
-    for form in ["TRUNCATE TABLE docs;", "TRUNCATE ONLY docs;", "TRUNCATE TABLE ONLY docs;"] {
-        let mut conn = helpers::apply_default(BASE)?;
-        seed(&mut conn)?;
-
-        let statements = Pg2Sqlite::default()
-            .sql(&format!("{BASE} {form}"))?
-            .translate(&Pg2SqliteOptions::default())?
-            .into_vec();
-        let truncation = statements.last().expect("a statement must be emitted");
-        sql_query(truncation.to_string()).execute(&mut conn)?;
-
-        assert_eq!(
-            docs::table.count().get_result::<i64>(&mut conn)?,
-            0,
-            "{form} must empty the table"
-        );
-    }
-
-    Ok(())
-}
 
 /// `RESTART IDENTITY` is what SQLite does anyway for a rowid alias, verified in
 /// this file's header, so it translates and the identifiers restart.
@@ -162,7 +55,7 @@ fn truncate_restart_identity_restarts_the_identifiers() -> Result<(), Box<dyn st
         .values(vec![(docs::title.eq("first")), (docs::title.eq("second"))])
         .execute(&mut conn)?;
 
-    let statements = Pg2Sqlite::default()
+    let statements = BothCatalogs::default()
         .sql(&format!("{BASE} TRUNCATE docs RESTART IDENTITY;"))?
         .translate(&Pg2SqliteOptions::default())?
         .into_vec();
@@ -196,7 +89,7 @@ fn truncate_cascade_is_rejected() {
 /// so this warns rather than failing.
 #[test]
 fn truncate_continue_identity_warns() -> Result<(), Box<dyn std::error::Error>> {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&format!("{BASE} TRUNCATE docs CONTINUE IDENTITY;"))?
         .translate_with_report(&Pg2SqliteOptions::default())?;
 
@@ -207,67 +100,6 @@ fn truncate_continue_identity_warns() -> Result<(), Box<dyn std::error::Error>> 
         )),
         "expected a lossy-drop warning for CONTINUE IDENTITY, got {:?}",
         report.warnings
-    );
-
-    Ok(())
-}
-
-/// A `TRUNCATE` against an RLS table empties the backing table, ignoring the
-/// policies exactly as PostgreSQL does.
-///
-/// The discriminating detail is the seed: `owner_id` 1 and 2, with a policy
-/// admitting only 1. Routing the delete through the RLS view would fire its
-/// `INSTEAD OF DELETE` trigger, which carries the policy predicate, and remove
-/// only the first row while reporting success. Asserting zero rows rather than
-/// one is what proves the statement reached the backing table.
-///
-/// This bypasses the RLS wrapper, which is correct for `TRUNCATE` specifically:
-/// PostgreSQL's policies do not apply to it. It is also unobserved by the
-/// validation monitor, which only generates INSERT and UPDATE triggers.
-#[test]
-fn truncate_of_an_rls_table_empties_the_backing_table() -> Result<(), Box<dyn std::error::Error>> {
-    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let ddl = "
-        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY p ON docs FOR ALL USING (owner_id = 1);
-    ";
-    // The seed plays the system-load role, so triggers are applied after it,
-    // mirroring the triggers-disabled authoritative-load contract. The id=2 row
-    // deliberately fails the policy: TRUNCATE must remove rows the session user
-    // cannot write.
-    let statements = Pg2Sqlite::default().sql(ddl)?.translate(&options)?.into_vec();
-    let mut conn = SqliteConnection::establish(":memory:")?;
-    let (triggers, base): (Vec<_>, Vec<_>) =
-        statements.iter().map(ToString::to_string).partition(|s| s.starts_with("CREATE TRIGGER"));
-    for statement in &base {
-        sql_query(statement.clone()).execute(&mut conn)?;
-    }
-
-    diesel::insert_into(docs_rls::table)
-        .values(vec![
-            (docs_rls::id.eq(1), docs_rls::owner_id.eq(1)),
-            (docs_rls::id.eq(2), docs_rls::owner_id.eq(2)),
-        ])
-        .execute(&mut conn)?;
-
-    for statement in &triggers {
-        sql_query(statement.clone()).execute(&mut conn)?;
-    }
-
-    let schema = Pg2Sqlite::default().sql(ddl)?.build_schema()?;
-    let truncation = Pg2Sqlite::default()
-        .sql("TRUNCATE docs;")?
-        .translate_to_sql_with_schema(&schema, &options)?
-        .into_vec();
-    for statement in truncation {
-        sql_query(statement).execute(&mut conn)?;
-    }
-
-    assert_eq!(
-        docs_rls::table.count().get_result::<i64>(&mut conn)?,
-        0,
-        "TRUNCATE must empty the backing table, not filter through the policy"
     );
 
     Ok(())

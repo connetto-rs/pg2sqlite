@@ -268,7 +268,8 @@ impl ViewTable {
         schema: &DB,
     ) -> Result<Self, Error> {
         let names = listed_names(view, schema)?;
-        let pinned = pin_outputs(view.definition(), schema)?;
+        let pinned =
+            crate::impls::scope_context::stored_spelling(pin_outputs(view.definition(), schema)?);
         let select = plain_select(view, &pinned)?;
         let context = ExpressionContext::new(&pinned, schema, IdentifierCase::AsWritten)?;
         let outputs = output_expressions(view, select)?;
@@ -555,6 +556,10 @@ fn joined_factors<'q>(from: &'q TableWithJoins, factors: &mut Vec<&'q TableFacto
     }
 }
 
+/// The name PostgreSQL prints for a subquery in `FROM` written without an
+/// alias.
+const UNNAMED_SUBQUERY: &str = "unnamed_subquery";
+
 /// The key of the relation `factor` reads, each column by its position
 /// among the relation's columns and its name.
 ///
@@ -568,11 +573,22 @@ fn factor_key<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
 ) -> Result<Vec<(usize, String)>, Error> {
     let TableFactor::Table { name, args: None, .. } = factor else {
-        return Err(unkeyed(view, &format!("reads {factor}, which declares no primary key")));
+        let source = match factor {
+            TableFactor::Derived { alias, .. } => {
+                let name = alias.as_ref().map(|alias| &alias.name);
+                format!("derived table {}", name.map_or(UNNAMED_SUBQUERY.into(), Ident::to_string))
+            }
+            other => other.to_string(),
+        };
+        return Err(unkeyed(view, &format!("reads {source}, which declares no primary key")));
     };
     if let Some(table) = resolve_translation_table(schema, name)? {
         let ordinals = table.primary_key_column_ids(schema)?;
         if ordinals.is_empty() {
+            let name = crate::impls::object_name::diagnostic_relation_target(
+                schema,
+                &crate::impls::object_name::stored_table_target(table),
+            )?;
             return Err(unkeyed(
                 view,
                 &format!("reads table {name}, which declares no primary key"),

@@ -24,7 +24,10 @@
 use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
-use sql_traits::{traits::TableLike, utils::walk::walk_expressions_mut};
+use sql_traits::{
+    traits::{CheckConstraintLike, TableLike},
+    utils::walk::walk_expressions_mut,
+};
 use sqlparser::ast::{
     BinaryOperator, CreateTable, Expr, Ident, ObjectName, Statement, TriggerEvent, TriggerPeriod,
 };
@@ -87,6 +90,9 @@ pub(crate) struct TriggerConstraint {
     pub(crate) insert: Enforced,
     pub(crate) update: Enforced,
     pub(crate) judged: Judged,
+    /// Whether the constraint is a `CHECK`, which PostgreSQL judges by name
+    /// after every `NOT NULL` in column order.
+    pub(crate) is_check: bool,
 }
 
 /// The verbs naming the triggers a constraint enforced on `insert` and on
@@ -145,10 +151,15 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
         || last_ident_value_or_display(&create_table.name),
         |stored| stored.stored_table_name().into_owned(),
     );
-    let mut checks: Vec<_> = stored
-        .map(|table| table.check_constraints(written).map(|checks| checks.map(Some).collect()))
-        .transpose()?
-        .unwrap_or_default();
+    let checks = stored.map(|table| table.check_constraints(written)).transpose()?;
+    let mut named = Vec::new();
+    for check in checks.into_iter().flatten() {
+        named.push((check.constraint_name(written)?, check));
+    }
+    // Name order, which PostgreSQL judges checks in, whatever order the catalog
+    // lists them in.
+    named.sort_by(|first, second| first.0.cmp(&second.0));
+    let mut checks: Vec<_> = named.into_iter().map(|(_, check)| Some(check)).collect();
     let (table, mut constraints) = server_filled::split(
         create_table,
         (stored, &relation),
@@ -276,13 +287,25 @@ impl TriggerConstraints {
             .map(|constraint| constraint.name.as_str())
     }
 
-    /// The triggers enforcing each constraint on the emitted `table`.
+    /// The triggers enforcing each constraint on the emitted `table`, created
+    /// so that SQLite fires them in PostgreSQL's order, oldest first when
+    /// `oldest_first` holds and newest first otherwise.
     pub(crate) fn into_triggers<DB: sql_traits::traits::DatabaseLike>(
         self,
         table: &ObjectName,
+        oldest_first: bool,
         options: &TranslationContext<'_, DB>,
     ) -> Vec<Statement> {
-        let Self { relation, marker, identity, constraints } = self;
+        let Self { relation, marker, identity, mut constraints } = self;
+        constraints.sort_by(|first, second| {
+            first
+                .is_check
+                .then_some(first.name.as_str())
+                .cmp(&second.is_check.then_some(second.name.as_str()))
+        });
+        if !oldest_first {
+            constraints.reverse();
+        }
         constraints
             .into_iter()
             .flat_map(|constraint| {

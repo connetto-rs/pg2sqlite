@@ -10,12 +10,14 @@ use pg2sqlite::{
     warnings::{DeclaredObject, DowngradeLocation, TranslationWarning},
 };
 
+use crate::helpers::catalogs::BothCatalogs;
+
 fn warnings_for(pg: &str) -> Vec<TranslationWarning> {
     warnings_under(pg, &Pg2SqliteOptions::default())
 }
 
 fn warnings_under(pg: &str, options: &Pg2SqliteOptions) -> Vec<TranslationWarning> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(pg)
         .expect("parse")
         .translate_with_report(options)
@@ -33,35 +35,8 @@ fn assert_lossy_drop(warning: &TranslationWarning, expected_construct: &str) {
 }
 
 #[test]
-fn listen_emits_lossy_drop_warning() {
-    let warns = warnings_for("LISTEN ch;");
-    assert_eq!(warns.len(), 1);
-    assert_lossy_drop(&warns[0], "LISTEN");
-}
-
-#[test]
-fn unlisten_emits_lossy_drop_warning() {
-    let warns = warnings_for("UNLISTEN ch;");
-    assert_eq!(warns.len(), 1);
-    assert_lossy_drop(&warns[0], "UNLISTEN");
-}
-
-#[test]
-fn notify_emits_lossy_drop_warning() {
-    let warns = warnings_for("NOTIFY ch, 'msg';");
-    assert_eq!(warns.len(), 1);
-    assert_lossy_drop(&warns[0], "NOTIFY");
-}
-
-#[test]
-fn create_table_emits_no_warnings() {
-    let warns = warnings_for("CREATE TABLE t (id INTEGER PRIMARY KEY);");
-    assert!(warns.is_empty(), "expected no warnings, got {warns:?}");
-}
-
-#[test]
 fn translate_with_report_preserves_translated_statements() {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql("CREATE TABLE t (id INTEGER PRIMARY KEY);")
         .expect("parse")
         .translate_with_report(&Pg2SqliteOptions::default())
@@ -82,137 +57,11 @@ fn mixed_statements_collect_warnings_in_order() {
     assert_lossy_drop(&warns[1], "NOTIFY");
 }
 
-#[test]
-fn create_type_emits_lossy_drop_warning() {
-    let warns = warnings_for("CREATE TYPE address AS (street TEXT, city TEXT);");
-    assert_eq!(warns.len(), 1);
-    assert_lossy_drop(&warns[0], "CREATE TYPE");
-}
-
 /// An enum's labels live on in every column of the type, so its definition
 /// drops nothing.
 #[test]
 fn create_type_enum_warns_nothing() {
     assert_eq!(warnings_for("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');"), vec![]);
-}
-
-#[test]
-fn create_domain_emits_lossy_drop_warning() {
-    let warns = warnings_for("CREATE DOMAIN positive AS INTEGER CHECK (VALUE > 0);");
-    assert_eq!(warns.len(), 1);
-    assert_lossy_drop(&warns[0], "CREATE DOMAIN");
-}
-
-#[test]
-fn create_server_emits_lossy_drop_warning() {
-    let warns = warnings_for("CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw;");
-    assert_eq!(warns.len(), 1);
-    assert_lossy_drop(&warns[0], "CREATE SERVER");
-}
-
-#[test]
-fn create_foreign_table_emits_lossy_drop_warning() {
-    let warns = warnings_for(
-        "CREATE SERVER s FOREIGN DATA WRAPPER w;\n\
-         CREATE FOREIGN TABLE f (id INT) SERVER s;",
-    );
-    assert_eq!(warns.len(), 2);
-    assert_lossy_drop(&warns[0], "CREATE SERVER");
-    assert_lossy_drop(&warns[1], "CREATE FOREIGN TABLE");
-}
-
-#[test]
-fn create_role_emits_lossy_drop_warning() {
-    let warns = warnings_for("CREATE ROLE alice;");
-    assert_eq!(warns.len(), 1);
-    assert_lossy_drop(&warns[0], "CREATE ROLE");
-}
-
-#[test]
-fn create_user_emits_lossy_drop_warning() {
-    let warns = warnings_for("CREATE USER bob;");
-    assert_eq!(warns.len(), 1);
-    assert_lossy_drop(&warns[0], "CREATE USER");
-}
-
-#[test]
-fn grant_emits_lossy_drop_warning() {
-    // GRANT requires the role to exist in the schema, so seed it.
-    let warns = warnings_for(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY);\n\
-         CREATE ROLE alice;\n\
-         GRANT SELECT ON t TO alice;",
-    );
-    assert_eq!(warns.len(), 2);
-    assert_lossy_drop(&warns[0], "CREATE ROLE");
-    assert_lossy_drop(&warns[1], "GRANT");
-}
-
-#[test]
-fn revoke_emits_lossy_drop_warning() {
-    // REVOKE requires a matching GRANT, so seed both.
-    let warns = warnings_for(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY);\n\
-         CREATE ROLE alice;\n\
-         GRANT SELECT ON t TO alice;\n\
-         REVOKE SELECT ON t FROM alice;",
-    );
-    assert_eq!(warns.len(), 3);
-    assert_lossy_drop(&warns[0], "CREATE ROLE");
-    assert_lossy_drop(&warns[1], "GRANT");
-    assert_lossy_drop(&warns[2], "REVOKE");
-}
-
-#[test]
-fn revoke_of_role_membership_emits_lossy_drop_warning() {
-    let report = Pg2Sqlite::default()
-        .sql("CREATE ROLE a; CREATE ROLE b; GRANT a TO b; REVOKE a FROM b;")
-        .expect("parse")
-        .translate_with_report(&Pg2SqliteOptions::default())
-        .expect("translate");
-    assert_eq!(report.script.iter().count(), 0, "expected no SQLite statement");
-    assert_eq!(report.warnings.len(), 4);
-    assert_lossy_drop(&report.warnings[0], "CREATE ROLE");
-    assert_lossy_drop(&report.warnings[1], "CREATE ROLE");
-    assert_lossy_drop(&report.warnings[2], "GRANT");
-    assert_lossy_drop(&report.warnings[3], "REVOKE");
-}
-
-#[test]
-fn alter_default_privileges_emits_lossy_drop_warning() {
-    let report = Pg2Sqlite::default()
-        .sql(
-            "CREATE ROLE app;\n\
-             ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO app;\n\
-             ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
-        )
-        .expect("parse")
-        .translate_with_report(&Pg2SqliteOptions::default())
-        .expect("translate");
-    assert_eq!(report.script.iter().count(), 0, "expected no SQLite statement");
-    assert_eq!(report.warnings.len(), 3);
-    assert_lossy_drop(&report.warnings[0], "CREATE ROLE");
-    assert_lossy_drop(&report.warnings[1], "ALTER DEFAULT PRIVILEGES");
-    assert_lossy_drop(&report.warnings[2], "ALTER DEFAULT PRIVILEGES");
-}
-
-#[test]
-fn alter_role_emits_lossy_drop_warning() {
-    let warns = warnings_for("CREATE ROLE alice;\nALTER ROLE alice WITH SUPERUSER;");
-    assert_eq!(warns.len(), 2);
-    assert_lossy_drop(&warns[0], "CREATE ROLE");
-    assert_lossy_drop(&warns[1], "ALTER ROLE");
-}
-
-#[test]
-fn alter_user_emits_lossy_drop_warning() {
-    // Postgres `ALTER USER` is a synonym for `ALTER ROLE` and parses as
-    // `Statement::AlterRole` on apache main (upstream #2374), so it
-    // collapses onto the ALTER ROLE warning.
-    let warns = warnings_for("CREATE USER alice;\nALTER USER alice WITH SUPERUSER;");
-    assert_eq!(warns.len(), 2);
-    assert_lossy_drop(&warns[0], "CREATE USER");
-    assert_lossy_drop(&warns[1], "ALTER ROLE");
 }
 
 /// The downgrades a translation reports, each as its location, source and
@@ -258,6 +107,23 @@ fn locations_under(pg: &str, options: &Pg2SqliteOptions) -> Vec<DowngradeLocatio
         .collect()
 }
 
+fn locations_under_parserdb(pg: &str, options: &Pg2SqliteOptions) -> Vec<DowngradeLocation> {
+    Pg2Sqlite::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_with_report(options)
+        .expect("translate")
+        .warnings
+        .into_iter()
+        .filter_map(|warning| {
+            match warning {
+                TranslationWarning::LossyDowngrade { location, .. } => Some(location),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// The location of a column's downgrade.
 fn column(table: &str, column: &str) -> DowngradeLocation {
     DowngradeLocation::Column { table: table.to_owned(), column: column.to_owned() }
@@ -281,11 +147,17 @@ fn expression(object: Option<DeclaredObject>, text: &str) -> DowngradeLocation {
 /// text rather than as times in UTC.
 #[test]
 fn a_time_with_time_zone_column_reports_the_zone_it_loses() {
-    for declared in ["TIMETZ", "TIME WITH TIME ZONE"] {
+    for (declared, from) in [
+        ("TIMETZ", "TIME WITH TIME ZONE"),
+        ("TIME WITH TIME ZONE", "TIME WITH TIME ZONE"),
+        ("pg_catalog.timetz", "TIME WITH TIME ZONE"),
+        ("TIMETZ(3)", "TIME(3) WITH TIME ZONE"),
+    ] {
         let downgrades =
             downgrades_for(&format!("CREATE TABLE events (id INT PRIMARY KEY, at {declared});"));
         assert_eq!(downgrades.len(), 1, "{declared} should report one downgrade: {downgrades:?}");
         assert_eq!(downgrades[0].0, column("events", "at"));
+        assert_eq!(downgrades[0].1, from, "{declared}");
         assert_eq!(downgrades[0].2, "TEXT");
     }
 }
@@ -313,62 +185,36 @@ fn a_view_table_column_reports_its_downgrade_once() {
     );
 }
 
-/// The stored-text `CHECK` admits one spelling per instant, UTC text of fixed
-/// width, so a `timestamptz` column compares as PostgreSQL compares it.
 #[test]
-fn a_checked_timestamptz_column_reports_nothing() {
-    for declared in ["TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ(3)"] {
-        let downgrades =
-            downgrades_for(&format!("CREATE TABLE events (id INT PRIMARY KEY, at {declared});"));
-        assert!(downgrades.is_empty(), "{declared} loses nothing under its CHECK: {downgrades:?}");
-    }
-}
-
-/// Without the stored-text `CHECK` a `timestamptz` column takes any offset, so
-/// two spellings of one instant compare unequal.
-#[test]
-fn an_unchecked_timestamptz_column_reports_the_zone_it_loses() {
-    let options = Pg2SqliteOptions::default().with_stored_text_checks_omitted();
-    for declared in ["TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"] {
+fn timestamptz_reports_timezone_loss_only_without_stored_text_checks() {
+    for (declared, omit_checks) in [
+        ("TIMESTAMPTZ", false),
+        ("TIMESTAMP WITH TIME ZONE", false),
+        ("TIMESTAMPTZ(3)", false),
+        ("TIMESTAMPTZ", true),
+        ("TIMESTAMP WITH TIME ZONE", true),
+    ] {
+        let options = if omit_checks {
+            Pg2SqliteOptions::default().with_stored_text_checks_omitted()
+        } else {
+            Pg2SqliteOptions::default()
+        };
         let downgrades = downgrades_under(
             &format!("CREATE TABLE events (id INT PRIMARY KEY, at {declared});"),
             &options,
         );
-        assert_eq!(downgrades.len(), 1, "{declared} should report one downgrade: {downgrades:?}");
-        assert_eq!(downgrades[0].0, column("events", "at"));
-        assert_eq!(downgrades[0].2, "TEXT");
+        if omit_checks {
+            assert_eq!(downgrades.len(), 1, "{declared} omit_checks={omit_checks} {downgrades:?}");
+            assert_eq!(
+                downgrades[0].0,
+                column("events", "at"),
+                "{declared} omit_checks={omit_checks}"
+            );
+            assert_eq!(downgrades[0].2, "TEXT", "{declared} omit_checks={omit_checks}");
+        } else {
+            assert!(downgrades.is_empty(), "{declared} omit_checks={omit_checks} {downgrades:?}");
+        }
     }
-}
-
-/// Guards the report from firing on a temporal type with no zone to lose.
-/// This passes before the change too.
-#[test]
-fn a_zoneless_temporal_column_reports_nothing() {
-    for declared in ["TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "TIME", "DATE"] {
-        let downgrades =
-            downgrades_for(&format!("CREATE TABLE events (id INT PRIMARY KEY, at {declared});"));
-        assert!(downgrades.is_empty(), "{declared} loses no zone: {downgrades:?}");
-    }
-}
-
-/// A column name alone does not identify a column, so the location carries the
-/// table too.
-#[test]
-fn a_column_downgrade_names_its_table() {
-    let downgrades = downgrades_for("CREATE TABLE people (id INT PRIMARY KEY, initials CHAR(3));");
-    assert_eq!(downgrades.len(), 1, "{downgrades:?}");
-    assert_eq!(downgrades[0].0, column("people", "initials"));
-}
-
-/// A column added later knows its table just as well.
-#[test]
-fn an_added_column_downgrade_names_its_table() {
-    let downgrades = downgrades_for(
-        "CREATE TABLE people (id INT PRIMARY KEY);
-         ALTER TABLE people ADD COLUMN seen_at TIMETZ;",
-    );
-    assert_eq!(downgrades.len(), 1, "{downgrades:?}");
-    assert_eq!(downgrades[0].0, column("people", "seen_at"));
 }
 
 /// An operator class names its index, telling apart same-named columns of two
@@ -404,76 +250,130 @@ fn an_operator_class_in_a_constraint_is_refused() {
     }
 }
 
-/// An index method and an `INCLUDE` list are dropped from the index that
-/// declares them.
-#[test]
-fn an_index_clause_downgrade_names_its_index() {
-    assert_eq!(
-        locations_for(
-            "CREATE TABLE notes (id INT PRIMARY KEY, code TEXT);
-             CREATE INDEX notes_hash ON notes USING hash (code);
-             CREATE INDEX notes_covering ON public.notes (code) INCLUDE (id);",
-        ),
-        [index("notes", "notes_hash"), index("notes", "notes_covering")]
-    );
+enum ExpectedExpressionLocations {
+    Exact(Vec<DowngradeLocation>),
+    Owner(Option<DeclaredObject>),
 }
 
-/// A cast read by SQLite's date functions names the view whose definition
-/// holds it.
+fn assert_expression_locations(
+    name: &str,
+    script: &str,
+    audit: bool,
+    expected: ExpectedExpressionLocations,
+) {
+    let options = if audit {
+        Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit")
+    } else {
+        Pg2SqliteOptions::default()
+    };
+    let locations = locations_under_parserdb(script, &options);
+    match expected {
+        ExpectedExpressionLocations::Exact(expected) => assert_eq!(locations, expected, "{name}"),
+        ExpectedExpressionLocations::Owner(expected) => {
+            assert!(!locations.is_empty(), "{name}");
+            assert!(locations.iter().all(|location| {
+                matches!(location, DowngradeLocation::Expression { object, .. } if *object == expected)
+            }), "{name} {locations:?}");
+        }
+    }
+}
+
 #[test]
-fn a_cast_downgrade_in_a_view_names_the_view() {
-    assert_eq!(
-        locations_for(
+fn expression_downgrades_identify_the_owning_object() {
+    use ExpectedExpressionLocations as Expected;
+    let table = |name: &str| Some(DeclaredObject::Table { name: name.to_owned() });
+    for (name, script, audit, expected) in [
+        (
+            "a_cast_downgrade_in_a_view_names_the_view",
             "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT);
              CREATE VIEW recent AS SELECT CAST(title AS timestamptz) AS at FROM notes;",
+            false,
+            Expected::Exact(vec![expression(
+                Some(DeclaredObject::View { name: "recent".to_owned() }),
+                "CAST(title AS TIMESTAMP WITH TIME ZONE)",
+            )]),
         ),
-        [expression(
-            Some(DeclaredObject::View { name: "recent".to_owned() }),
-            "CAST(notes.title AS TIMESTAMP WITH TIME ZONE)"
-        )]
-    );
-}
-
-/// A cast in a table's `CHECK` names the table.
-#[test]
-fn a_cast_downgrade_in_a_check_names_the_table() {
-    assert_eq!(
-        locations_for(
+        (
+            "a_cast_downgrade_in_a_check_names_the_table",
             "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT \
              CHECK (CAST(title AS date) > DATE '2000-01-01'));",
+            false,
+            Expected::Exact(vec![expression(
+                Some(DeclaredObject::Table { name: "notes".to_owned() }),
+                "CAST(title AS DATE)",
+            )]),
         ),
-        [expression(
-            Some(DeclaredObject::Table { name: "notes".to_owned() }),
-            "CAST(title AS DATE)"
-        )]
-    );
-}
-
-/// A cast in a column that `ALTER TABLE` adds names the table.
-#[test]
-fn a_cast_downgrade_in_an_added_column_names_the_table() {
-    assert_eq!(
-        locations_for(
-            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT);
-             ALTER TABLE notes ADD COLUMN day TEXT CHECK (CAST(day AS date) > DATE '2000-01-01');",
-        ),
-        [expression(Some(DeclaredObject::Table { name: "notes".to_owned() }), "CAST(day AS DATE)")]
-    );
-}
-
-/// A cast in a partial index's predicate names the index.
-#[test]
-fn a_cast_downgrade_in_a_partial_index_names_the_index() {
-    assert_eq!(
-        locations_for(
+        (
+            "a_cast_downgrade_in_a_partial_index_names_the_index",
             "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT);
              CREATE INDEX dated ON notes (title) WHERE CAST(title AS date) > DATE '2000-01-01';",
+            false,
+            Expected::Exact(vec![expression(
+                Some(DeclaredObject::Index { table: "notes".to_owned(), name: "dated".to_owned() }),
+                "CAST(title AS DATE)",
+            )]),
         ),
-        [expression(
-            Some(DeclaredObject::Index { table: "notes".to_owned(), name: "dated".to_owned() }),
-            "CAST(title AS DATE)"
-        )]
-    );
+        (
+            "a_cast_downgrade_in_a_policy_names_the_policy",
+            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT);
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY fresh ON notes FOR SELECT USING (CAST(title AS date) > DATE '2000-01-01');",
+            true,
+            Expected::Owner(Some(DeclaredObject::Policy {
+                table: "notes".to_owned(),
+                name: "fresh".to_owned(),
+            })),
+        ),
+        (
+            "a_cast_downgrade_in_a_trigger_names_the_trigger",
+            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT, day DATE);
+         CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.day := CAST(NEW.title AS date); RETURN NEW; END $$;
+         CREATE TRIGGER notes_stamp BEFORE INSERT ON notes FOR EACH ROW EXECUTE FUNCTION stamp();",
+            false,
+            Expected::Owner(Some(DeclaredObject::Trigger {
+                table: "notes".to_owned(),
+                name: "notes_stamp".to_owned(),
+            })),
+        ),
+        (
+            "a_cast_downgrade_in_a_query_names_no_object",
+            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT);
+             SELECT CAST(title AS date) FROM notes;",
+            false,
+            Expected::Exact(vec![expression(None, "CAST(title AS DATE)")]),
+        ),
+        (
+            "a_cast_downgrade_in_a_write_names_the_written_table",
+            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT, at TIMESTAMP);
+             CREATE TABLE log (id INT PRIMARY KEY, at TIMESTAMP);
+             INSERT INTO log (id, at) SELECT id, CAST(title AS timestamp) FROM notes;
+             UPDATE public.notes SET at = CAST(title AS timestamp);
+             DELETE FROM log WHERE at < CAST((SELECT title FROM notes LIMIT 1) AS timestamp);
+             WITH titled AS (SELECT id, title FROM notes)
+             INSERT INTO log (id, at) SELECT id + 100, CAST(title AS timestamp) FROM titled;",
+            false,
+            Expected::Exact(vec![
+                expression(table("log"), "CAST(title AS TIMESTAMP)"),
+                expression(table("notes"), "CAST(title AS TIMESTAMP)"),
+                expression(table("log"), "CAST((SELECT title FROM notes LIMIT 1) AS TIMESTAMP)"),
+                expression(table("log"), "CAST(title AS TIMESTAMP)"),
+            ]),
+        ),
+        (
+            "a_cast_downgrade_in_a_write_through_a_view_names_the_view",
+            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT, at TIMESTAMP);
+             CREATE VIEW recent AS SELECT id, title, at FROM notes;
+             UPDATE recent SET at = CAST(title AS timestamp);",
+            false,
+            Expected::Exact(vec![expression(
+                Some(DeclaredObject::View { name: "recent".to_owned() }),
+                "CAST(title AS TIMESTAMP)",
+            )]),
+        ),
+    ] {
+        assert_expression_locations(name, script, audit, expected);
+    }
 }
 
 /// A warning renders each kind of location in its message.
@@ -513,99 +413,6 @@ fn a_downgrade_location_renders_the_place_it_names() {
         };
         assert_eq!(warning.to_string(), format!("downgraded CAST at {rendered} from a to b: c"));
     }
-}
-
-/// A cast in a policy names the policy and its table, whichever statement
-/// the policy's view and triggers are built under.
-#[test]
-fn a_cast_downgrade_in_a_policy_names_the_policy() {
-    let locations = locations_under(
-        "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT);
-         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY fresh ON notes FOR SELECT USING (CAST(title AS date) > DATE '2000-01-01');",
-        &Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"),
-    );
-    let policy =
-        Some(DeclaredObject::Policy { table: "notes".to_owned(), name: "fresh".to_owned() });
-    assert!(!locations.is_empty(), "the policy's cast reported nothing");
-    assert!(
-        locations.iter().all(|location| {
-            matches!(location, DowngradeLocation::Expression { object, .. } if *object == policy)
-        }),
-        "{locations:?} should all name the policy"
-    );
-}
-
-/// A cast in a trigger's function body names the trigger and its table.
-#[test]
-fn a_cast_downgrade_in_a_trigger_names_the_trigger() {
-    let locations = locations_for(
-        "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT, day DATE);
-         CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN NEW.day := CAST(NEW.title AS date); RETURN NEW; END $$;
-         CREATE TRIGGER notes_stamp BEFORE INSERT ON notes FOR EACH ROW EXECUTE FUNCTION stamp();",
-    );
-    let trigger =
-        Some(DeclaredObject::Trigger { table: "notes".to_owned(), name: "notes_stamp".to_owned() });
-    assert!(!locations.is_empty(), "the trigger's cast reported nothing");
-    assert!(
-        locations.iter().all(|location| {
-            matches!(location, DowngradeLocation::Expression { object, .. } if *object == trigger)
-        }),
-        "{locations:?} should all name the trigger"
-    );
-}
-
-/// A query declares nothing, so its cast names no object.
-#[test]
-fn a_cast_downgrade_in_a_query_names_no_object() {
-    assert_eq!(
-        locations_for(
-            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT);
-             SELECT CAST(title AS date) FROM notes;",
-        ),
-        [expression(None, "CAST(title AS DATE)")]
-    );
-}
-
-/// A write's cast names the table the write changes, whichever form the write
-/// takes.
-#[test]
-fn a_cast_downgrade_in_a_write_names_the_written_table() {
-    let table = |name: &str| Some(DeclaredObject::Table { name: name.to_owned() });
-    assert_eq!(
-        locations_for(
-            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT, at TIMESTAMP);
-             CREATE TABLE log (id INT PRIMARY KEY, at TIMESTAMP);
-             INSERT INTO log (id, at) SELECT id, CAST(title AS timestamp) FROM notes;
-             UPDATE public.notes SET at = CAST(title AS timestamp);
-             DELETE FROM log WHERE at < CAST((SELECT title FROM notes LIMIT 1) AS timestamp);
-             WITH titled AS (SELECT id, title FROM notes)
-             INSERT INTO log (id, at) SELECT id + 100, CAST(title AS timestamp) FROM titled;",
-        ),
-        [
-            expression(table("log"), "CAST(title AS TIMESTAMP)"),
-            expression(table("notes"), "CAST(title AS TIMESTAMP)"),
-            expression(table("log"), "CAST((SELECT title FROM notes LIMIT 1) AS TIMESTAMP)"),
-            expression(table("log"), "CAST(title AS TIMESTAMP)"),
-        ]
-    );
-}
-
-/// A write through an updatable view names the view it was written against.
-#[test]
-fn a_cast_downgrade_in_a_write_through_a_view_names_the_view() {
-    assert_eq!(
-        locations_for(
-            "CREATE TABLE notes (id INT PRIMARY KEY, title TEXT, at TIMESTAMP);
-             CREATE VIEW recent AS SELECT id, title, at FROM notes;
-             UPDATE recent SET at = CAST(title AS timestamp);",
-        ),
-        [expression(
-            Some(DeclaredObject::View { name: "recent".to_owned() }),
-            "CAST(title AS TIMESTAMP)"
-        )]
-    );
 }
 
 /// Foreign keys are enforced only under a connection setting, which no

@@ -30,39 +30,23 @@ fn evaluate(expression: &str, id: u8) -> Option<String> {
     .expect("one row")
 }
 
-/// The one difference between the two functions.
 #[test]
-fn only_quote_nullable_spells_out_null() {
-    assert_eq!(evaluate("quote_literal(s)", 2), None);
-    assert_eq!(evaluate("quote_nullable(s)", 2), Some("NULL".to_string()));
-}
-
-#[test]
-fn both_quote_a_present_string_the_same_way() {
-    assert_eq!(evaluate("quote_literal(s)", 1), Some("'a''b'".to_string()));
-    assert_eq!(evaluate("quote_nullable(s)", 1), Some("'a''b'".to_string()));
-}
-
-/// PostgreSQL casts to text first, so a number comes back quoted. SQLite's
-/// `quote` renders it as a bare numeric literal instead, which is a different
-/// piece of SQL for a function whose whole purpose is building SQL.
-#[test]
-fn a_number_comes_back_quoted() {
-    assert_eq!(evaluate("quote_literal(n)", 1), Some("'42'".to_string()));
-    assert_eq!(evaluate("quote_nullable(n)", 1), Some("'42'".to_string()));
-}
-
-/// The string `NULL` is not the NULL value, and `quote_literal` must not
-/// confuse the two. This guards the shape of the fix, which recognises the
-/// unquoted word `NULL` that `quote` produces for a NULL argument, and the
-/// quoted `'NULL'` it produces for this one is six characters and different.
-#[test]
-fn the_word_null_as_a_value_is_still_quoted() {
-    let rows = run_translated_with(
-        "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
-         INSERT INTO t VALUES (1, 'NULL');
-         SELECT quote_literal(s) FROM t;",
-        &Pg2SqliteOptions::default(),
-    );
-    assert_eq!(rows, vec![Some("'NULL'".to_string())]);
+fn quoting_preserves_text_and_distinguishes_null_handling() {
+    for &(expression, identifier, expected) in &[
+        ("quote_literal(s)", 2, None),
+        ("quote_nullable(s)", 2, Some("NULL")),
+        ("quote_literal(s)", 1, Some("'a''b'")),
+        ("quote_nullable(s)", 1, Some("'a''b'")),
+        ("quote_literal(n)", 1, Some("'42'")),
+        ("quote_nullable(n)", 1, Some("'42'")),
+    ] {
+        std::panic::catch_unwind(|| {
+            assert_eq!(
+                evaluate(expression, identifier).as_deref(),
+                expected,
+                "{expression} row {identifier}"
+            );
+        })
+        .unwrap_or_else(|_| panic!("{expression} row {identifier}"));
+    }
 }

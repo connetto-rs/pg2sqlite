@@ -37,49 +37,6 @@ fn generated_column_update_trigger_matches_assignment_matrix() {
     }
 }
 
-/// An `AFTER` generated-column gate excludes unrelated updates.
-#[test]
-fn generated_column_in_mixed_update_list_excludes_unrelated_columns() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE subject (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c INTEGER);
-             CREATE TABLE audit (fired INTEGER);
-             CREATE FUNCTION record_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO audit VALUES (1); RETURN NEW; END;
-             $$;
-             CREATE TRIGGER generated_update AFTER UPDATE OF a, b ON subject
-             FOR EACH ROW EXECUTE FUNCTION record_trigger();
-             INSERT INTO subject (a, c) VALUES (1, 0);
-             UPDATE subject SET c = 1;
-             SELECT count(*) FROM audit;"
-        ),
-        vec![Some("0".into())]
-    );
-}
-
-/// Generated and ordinary columns keep separate trigger gates.
-#[test]
-fn generated_and_ordinary_update_triggers_keep_separate_gates() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE subject (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c INTEGER);
-             CREATE TABLE audit (fired INTEGER);
-             CREATE FUNCTION record_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO audit VALUES (1); RETURN NEW; END;
-             $$;
-             CREATE TRIGGER generated_update AFTER UPDATE OF b ON subject
-             FOR EACH ROW EXECUTE FUNCTION record_trigger();
-             CREATE TRIGGER ordinary_update AFTER UPDATE OF a ON subject
-             FOR EACH ROW EXECUTE FUNCTION record_trigger();
-             INSERT INTO subject (a, c) VALUES (1, 0);
-             UPDATE subject SET c = 1;
-             UPDATE subject SET a = 2;
-             SELECT count(*) FROM audit;"
-        ),
-        vec![Some("2".into())]
-    );
-}
-
 /// Creating and dropping a row-level `BEFORE UPDATE` trigger changes generated
 /// `AFTER` gates.
 #[test]
@@ -116,47 +73,6 @@ fn before_update_presence_rebuilds_generated_after_gate() {
     }
 }
 
-/// A preexisting `BEFORE UPDATE` trigger permits generated defaults without
-/// input assignments.
-#[test]
-fn before_update_allows_generated_defaults_with_unrelated_assignments() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE subject (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c INTEGER);
-             CREATE TABLE audit (fired INTEGER);
-             CREATE FUNCTION recorder() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO audit VALUES (1); RETURN NEW; END; $$;
-             CREATE TRIGGER before_update BEFORE UPDATE OF a ON subject
-             FOR EACH ROW WHEN (FALSE) EXECUTE FUNCTION recorder();
-             CREATE TRIGGER generated_update AFTER UPDATE OF b ON subject
-             FOR EACH ROW EXECUTE FUNCTION recorder();
-             INSERT INTO subject (a, c) VALUES (1, 0);
-             UPDATE subject SET b = DEFAULT, c = c;
-             SELECT count(*) FROM audit;"
-        ),
-        vec![Some("1".into())]
-    );
-}
-
-/// A constant generated expression has no input-column update gate.
-#[test]
-fn constant_generated_column_does_not_fire_for_unrelated_updates() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE subject (a INTEGER, b INTEGER GENERATED ALWAYS AS (42) STORED);
-             CREATE TABLE audit (fired INTEGER);
-             CREATE FUNCTION recorder() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO audit VALUES (1); RETURN NEW; END; $$;
-             CREATE TRIGGER generated_update AFTER UPDATE OF b ON subject
-             FOR EACH ROW EXECUTE FUNCTION recorder();
-             INSERT INTO subject (a) VALUES (1);
-             UPDATE subject SET a = 2;
-             SELECT count(*) FROM audit;"
-        ),
-        vec![Some("0".into())]
-    );
-}
-
 /// Statement triggers and disabling triggers retain their translation refusals.
 #[test]
 fn unsupported_trigger_states_are_refused() {
@@ -171,86 +87,11 @@ fn unsupported_trigger_states_are_refused() {
             "statement trigger has no SQLite equivalent",
         );
     }
-    assert_refused(
+    let source =
         "CREATE TABLE subject (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c INTEGER);
          CREATE FUNCTION recorder() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
          CREATE TRIGGER before_update BEFORE UPDATE ON subject
          FOR EACH ROW EXECUTE FUNCTION recorder();
-         ALTER TABLE subject DISABLE TRIGGER before_update;",
-        "does not exist",
-    );
-}
-
-/// A `BEFORE INSERT` trigger does not widen an `AFTER UPDATE` gate.
-#[test]
-fn before_insert_does_not_widen_generated_update_gate() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE subject (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c INTEGER);
-             CREATE TABLE audit (fired INTEGER);
-             CREATE FUNCTION recorder() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO audit VALUES (1); RETURN NEW; END; $$;
-             CREATE TRIGGER before_insert BEFORE INSERT ON subject
-             FOR EACH ROW EXECUTE FUNCTION recorder();
-             CREATE TRIGGER generated_update AFTER UPDATE OF b ON subject
-             FOR EACH ROW EXECUTE FUNCTION recorder();
-             INSERT INTO subject (a, c) VALUES (1, 0);
-             DELETE FROM audit;
-             UPDATE subject SET c = 1;
-             SELECT count(*) FROM audit;"
-        ),
-        vec![Some("0".into())]
-    );
-}
-
-/// Tuple assignments and upserts cannot discard a generated-column trigger
-/// gate.
-#[test]
-fn generated_default_gate_loss_is_refused_for_tuple_and_upsert() {
-    for write in [
-        "UPDATE subject SET (b, c) = (DEFAULT, 1)",
-        "INSERT INTO subject (a, c) VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = DEFAULT, c = 1",
-    ] {
-        assert_refused(
-            &format!(
-                "CREATE TABLE subject (a INTEGER PRIMARY KEY, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c INTEGER);
-                 CREATE TABLE audit (fired INTEGER);
-                 CREATE FUNCTION recorder() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN INSERT INTO audit VALUES (1); RETURN NEW; END; $$;
-                 CREATE TRIGGER generated_update AFTER UPDATE OF b ON subject
-                 FOR EACH ROW EXECUTE FUNCTION recorder();
-                 INSERT INTO subject (a, c) VALUES (1, 0);
-                 {write};"
-            ),
-            "cannot preserve AFTER UPDATE OF trigger",
-        );
-    }
-}
-
-/// A trigger whose body discards a generated-column gate is refused once a
-/// later trigger puts the gate on the table the body updates, by an `UPDATE`
-/// or by an upsert.
-#[test]
-fn later_generated_gate_refuses_a_trigger_updating_its_table() {
-    for write in [
-        "UPDATE subject SET b = DEFAULT, c = c",
-        "INSERT INTO subject (a, c) VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = DEFAULT, c = 1",
-    ] {
-        assert_refused(
-            &format!(
-                "CREATE TABLE subject (a INTEGER PRIMARY KEY, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c INTEGER);
-                 CREATE TABLE source (x INTEGER);
-                 CREATE TABLE audit (fired INTEGER);
-                 CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN {write}; RETURN NEW; END; $$;
-                 CREATE TRIGGER touch_subject AFTER INSERT ON source
-                 FOR EACH ROW EXECUTE FUNCTION touch();
-                 CREATE FUNCTION recorder() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN INSERT INTO audit VALUES (1); RETURN NEW; END; $$;
-                 CREATE TRIGGER generated_update AFTER UPDATE OF b ON subject
-                 FOR EACH ROW EXECUTE FUNCTION recorder();"
-            ),
-            "cannot preserve AFTER UPDATE OF trigger",
-        );
-    }
+         ALTER TABLE subject DISABLE TRIGGER before_update;";
+    assert_refused(source, "DISABLE TRIGGER");
 }

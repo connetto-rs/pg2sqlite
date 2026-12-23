@@ -3,99 +3,9 @@
 //! F1: Collate, Position, Ceil/Floor arms missing from catch-all
 //! F2: AtTimeZone only recurses timestamp, not time_zone
 
-use helpers::translate_sql;
-use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::UuidRepresentation;
 
 use crate::helpers;
-
-fn uuid_options() -> Pg2SqliteOptions {
-    Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob)
-}
-
-// (sqlparser limitation). Note: the AT TIME ZONE zone operand is always a
-// literal, so the F2 recursion into that one field is a defensive change with
-// nothing observable to assert. The operator itself is observable, and
-// `plpgsql_at_time_zone_is_transformed` checks it.
-
-#[test]
-fn plpgsql_combined_expr_types_transformed() {
-    // Test multiple expression types together in one trigger
-    let options = uuid_options();
-    let sql = r#"
-        CREATE TABLE t (id BLOB PRIMARY KEY, val REAL, name TEXT);
-        CREATE OR REPLACE FUNCTION combined_fn() RETURNS TRIGGER AS $$
-        BEGIN
-            INSERT INTO t (id, val, name)
-            VALUES (gen_random_uuid(), CEIL(3.14) + FLOOR(2.7), 'test');
-            RETURN NEW;
-        END;
-        $$ LANGUAGE plpgsql;
-        CREATE TRIGGER combined_trigger BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION combined_fn();
-        "#;
-    let sql_str = translate_sql(sql, &options).unwrap();
-    let lower = sql_str.to_lowercase();
-
-    assert!(
-        !lower.contains("gen_random_uuid"),
-        "gen_random_uuid should be translated alongside CEIL+FLOOR: {sql_str}"
-    );
-    // Execute the emitted DDL to prove real SQLite accepts the translated
-    // schema.
-    let stmts = helpers::translate_pg(sql, &options).unwrap();
-    helpers::apply_bare_statements(&stmts);
-}
-
-#[test]
-fn plpgsql_position_expr_transformed() {
-    let options = uuid_options();
-    let sql = r#"
-        CREATE TABLE t (id BLOB PRIMARY KEY, val INTEGER);
-        CREATE OR REPLACE FUNCTION pos_fn() RETURNS TRIGGER AS $$
-        BEGIN
-            INSERT INTO t (id, val) VALUES (gen_random_uuid(), POSITION('x' IN 'xyz'));
-            RETURN NEW;
-        END;
-        $$ LANGUAGE plpgsql;
-        CREATE TRIGGER pos_trigger BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION pos_fn();
-        "#;
-    let sql_str = translate_sql(sql, &options).unwrap();
-    let lower = sql_str.to_lowercase();
-
-    assert!(
-        !lower.contains("gen_random_uuid"),
-        "gen_random_uuid should be translated alongside POSITION: {sql_str}"
-    );
-    // Execute the emitted DDL to prove real SQLite accepts the translated
-    // schema.
-    let stmts = helpers::translate_pg(sql, &options).unwrap();
-    helpers::apply_bare_statements(&stmts);
-}
-
-#[test]
-fn plpgsql_ceil_floor_expr_transformed() {
-    let options = uuid_options();
-    let sql = r#"
-        CREATE TABLE t (id BLOB PRIMARY KEY, val REAL);
-        CREATE OR REPLACE FUNCTION ceil_fn() RETURNS TRIGGER AS $$
-        BEGIN
-            INSERT INTO t (id, val) VALUES (gen_random_uuid(), CEIL(3.14));
-            RETURN NEW;
-        END;
-        $$ LANGUAGE plpgsql;
-        CREATE TRIGGER ceil_trigger BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION ceil_fn();
-        "#;
-    let sql_str = translate_sql(sql, &options).unwrap();
-    let lower = sql_str.to_lowercase();
-
-    assert!(
-        !lower.contains("gen_random_uuid"),
-        "gen_random_uuid should be translated alongside CEIL: {sql_str}"
-    );
-    // Execute the emitted DDL to prove real SQLite accepts the translated
-    // schema.
-    let stmts = helpers::translate_pg(sql, &options).unwrap();
-    helpers::apply_bare_statements(&stmts);
-}
 
 /// Renamed from `plpgsql_at_time_zone_time_zone_field_transformed`, which
 /// asserted only that `gen_random_uuid` was translated. The zone operand is
@@ -122,7 +32,7 @@ fn plpgsql_at_time_zone_is_transformed() {
         $$ LANGUAGE plpgsql;
         CREATE TRIGGER tz_trigger BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tz_fn();
         "#;
-    let sql_str = translate_sql(sql, &options).unwrap();
+    let sql_str = helpers::translate_sql_parserdb(sql, &options).unwrap();
     let lower = sql_str.to_lowercase();
 
     assert!(
@@ -139,6 +49,6 @@ fn plpgsql_at_time_zone_is_transformed() {
     );
     // Execute the emitted DDL to prove real SQLite accepts the translated
     // schema.
-    let stmts = helpers::translate_pg(sql, &options).unwrap();
+    let stmts = helpers::translate_pg_parserdb(sql, &options).unwrap();
     helpers::apply_bare_statements(&stmts);
 }

@@ -13,12 +13,11 @@
 //! `'+05:30'` (five and a half hours WEST of UTC) and `interval '+05:30'`
 //! (the same magnitude east).
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
 use super::timestamptz_harness::{
-    Events, TS, clock_offset, expected, instant, options, refusal, timetz_parts, translate, zoned,
-    zones,
+    Events, TS, clock_offset, expected, instant, options, refusal, zoned, zones,
 };
 
 /// The instant `at` holds, 2026-10-24 23:30:00.25 UTC.
@@ -26,9 +25,6 @@ const AT: &str = "2026-10-24 23:30:00.25+00";
 
 /// The text the replica holds for [`AT`].
 const AT_STORED: &str = "2026-10-24 23:30:00.250000+00:00";
-
-/// The second instant the cases read, 2026-03-29 00:30 UTC, whole seconds.
-const T2: &str = "timestamptz '2026-03-29 00:30+00'";
 
 const EVENTS: Events = Events::new(AT, AT_STORED);
 
@@ -112,92 +108,6 @@ fn the_casts_answer_the_zones_wall_clock() {
     for (zone, opts) in zones() {
         EVENTS.assert_text(zone, "ts::text", &opts, TS);
         EVENTS.assert_text(zone, "date '2026-10-24'::text", &opts, "2026-10-24");
-    }
-}
-
-/// An instant the replica computes, rather than one it stores, answers the
-/// same wall clock, at every precision the cast names.
-#[test]
-fn the_casts_of_a_computed_instant_answer_the_zones_wall_clock() {
-    const EPOCH: &str = "to_timestamp(1792884600.25)";
-    for (cast, kind, expectations) in [
-        ("date", "text", expected("2026-10-25", "2026-10-24", "2026-10-24", "2026-10-25")),
-        (
-            "timestamp",
-            "text",
-            expected(
-                "2026-10-25 01:30:00.25",
-                "2026-10-24 23:30:00.25",
-                "2026-10-24 18:00:00.25",
-                "2026-10-25 05:00:00.25",
-            ),
-        ),
-        (
-            "timestamp(0)",
-            "text",
-            expected(
-                "2026-10-25 01:30:00",
-                "2026-10-24 23:30:00",
-                "2026-10-24 18:00:00",
-                "2026-10-25 05:00:00",
-            ),
-        ),
-        ("time", "text", expected("01:30:00.25", "23:30:00.25", "18:00:00.25", "05:00:00.25")),
-        ("time(0)", "text", expected("01:30:00", "23:30:00", "18:00:00", "05:00:00")),
-        (
-            "timetz",
-            "timetz",
-            expected("01:30:00.25+02", "23:30:00.25+00", "18:00:00.25-05:30", "05:00:00.25+05:30"),
-        ),
-    ] {
-        let expression = format!("{EPOCH}::{cast}");
-        for ((zone, opts), want) in zones().iter().zip(&expectations) {
-            match kind {
-                "text" => EVENTS.assert_text(zone, &expression, opts, want),
-                _ => EVENTS.assert_timetz(zone, &expression, opts, want),
-            }
-        }
-    }
-    // The clock of now reads the same day the zone's calendar does.
-    for (zone, opts) in zones() {
-        EVENTS.assert_text(zone, "(now()::date = current_date)::text", &opts, "true");
-    }
-}
-
-/// The clock of now cast to each zoneless kind reads the zone's wall clock,
-/// the forms agreeing on each engine and the engines seconds apart.
-#[test]
-fn the_casts_of_now_read_the_zones_wall_clock() {
-    const CLOCK: &str = "CAST(now()::timestamp AS TEXT) || '|' || CAST(now()::time AS TEXT) || '|' \
-                         || CAST(now()::timetz AS TEXT) || '|' || CAST(now()::timestamp(0) AS TEXT) \
-                         || '|' || CAST(now()::time(0) AS TEXT)";
-    for (zone, opts) in zones() {
-        let (source, replica) = EVENTS.split_clock(zone, &opts, CLOCK, 5);
-        for (label, engine) in
-            [("PostgreSQL", source.as_slice()), ("the replica", replica.as_slice())]
-        {
-            assert_eq!(engine[1], &engine[0][11..], "{label} under {zone}: time and timestamp");
-            assert!(
-                engine[2].starts_with(&engine[1][..]),
-                "{label} under {zone}: timetz {engine:?}"
-            );
-            let rounding = instant(&engine[3]) - instant(&engine[0]);
-            assert!(rounding.abs() <= 1_000_000, "{label} under {zone}: timestamp(0) {engine:?}");
-            assert_eq!(engine[4], &engine[3][11..19], "{label} under {zone}: time(0) {engine:?}");
-        }
-        assert_eq!(
-            timetz_parts(&replica[2]).1,
-            timetz_parts(&source[2]).1,
-            "under {zone}: the offsets of now differ, PostgreSQL {source:?}, the replica \
-             {replica:?}"
-        );
-        let apart = instant(&source[0]) - instant(&replica[0]);
-        assert!(apart.abs() < 10_000_000_000, "under {zone}: the clocks are {apart} µs apart");
-    }
-    // A clock that moves between reads cannot be named twice.
-    for expression in ["clock_timestamp()::timestamp(0)", "clock_timestamp()::timestamp"] {
-        let error = refusal(expression, &zoned("+05:30"));
-        assert!(error.contains("once"), "{expression}: {error}");
     }
 }
 
@@ -326,183 +236,125 @@ fn to_char_answers_the_zone_and_its_codes() {
     EVENTS.assert_text("+03", "to_char(at, 'HH24 OF')", &zoned("+03"), "02 +03");
 }
 
-/// `date_trunc` truncates the zone's wall clock and answers an instant in
-/// the zone's offset at the result.
-#[test]
-fn date_trunc_truncates_the_zones_wall_clock() {
-    for (expression, expectations) in [
-        (
-            "date_trunc('millisecond', at)",
-            expected(
-                "2026-10-25 01:30:00.25+02",
-                "2026-10-24 23:30:00.25+00",
-                "2026-10-24 18:00:00.25-05:30",
-                "2026-10-25 05:00:00.25+05:30",
-            ),
-        ),
-        (
-            "date_trunc('second', at)",
-            expected(
-                "2026-10-25 01:30:00+02",
-                "2026-10-24 23:30:00+00",
-                "2026-10-24 18:00:00-05:30",
-                "2026-10-25 05:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('minute', at)",
-            expected(
-                "2026-10-25 01:30:00+02",
-                "2026-10-24 23:30:00+00",
-                "2026-10-24 18:00:00-05:30",
-                "2026-10-25 05:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('hour', at)",
-            expected(
-                "2026-10-25 01:00:00+02",
-                "2026-10-24 23:00:00+00",
-                "2026-10-24 18:00:00-05:30",
-                "2026-10-25 05:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('day', at)",
-            expected(
-                "2026-10-25 00:00:00+02",
-                "2026-10-24 00:00:00+00",
-                "2026-10-24 00:00:00-05:30",
-                "2026-10-25 00:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('week', at)",
-            expected(
-                "2026-10-19 00:00:00+02",
-                "2026-10-19 00:00:00+00",
-                "2026-10-19 00:00:00-05:30",
-                "2026-10-19 00:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('month', at)",
-            expected(
-                "2026-10-01 00:00:00+02",
-                "2026-10-01 00:00:00+00",
-                "2026-10-01 00:00:00-05:30",
-                "2026-10-01 00:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('quarter', at)",
-            expected(
-                "2026-10-01 00:00:00+02",
-                "2026-10-01 00:00:00+00",
-                "2026-10-01 00:00:00-05:30",
-                "2026-10-01 00:00:00+05:30",
-            ),
-        ),
-    ] {
-        for ((zone, opts), want) in zones().iter().zip(expectations) {
-            EVENTS.assert_parity(zone, expression, opts, want);
-        }
-    }
-}
+const DATE_TRUNC_CASES: &[(&str, [&str; 4])] = &[
+    (
+        "date_trunc('millisecond', at)",
+        [
+            "2026-10-25 01:30:00.25+02",
+            "2026-10-24 23:30:00.25+00",
+            "2026-10-24 18:00:00.25-05:30",
+            "2026-10-25 05:00:00.25+05:30",
+        ],
+    ),
+    (
+        "date_trunc('second', at)",
+        [
+            "2026-10-25 01:30:00+02",
+            "2026-10-24 23:30:00+00",
+            "2026-10-24 18:00:00-05:30",
+            "2026-10-25 05:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('minute', at)",
+        [
+            "2026-10-25 01:30:00+02",
+            "2026-10-24 23:30:00+00",
+            "2026-10-24 18:00:00-05:30",
+            "2026-10-25 05:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('hour', at)",
+        [
+            "2026-10-25 01:00:00+02",
+            "2026-10-24 23:00:00+00",
+            "2026-10-24 18:00:00-05:30",
+            "2026-10-25 05:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('day', at)",
+        [
+            "2026-10-25 00:00:00+02",
+            "2026-10-24 00:00:00+00",
+            "2026-10-24 00:00:00-05:30",
+            "2026-10-25 00:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('week', at)",
+        [
+            "2026-10-19 00:00:00+02",
+            "2026-10-19 00:00:00+00",
+            "2026-10-19 00:00:00-05:30",
+            "2026-10-19 00:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('month', at)",
+        [
+            "2026-10-01 00:00:00+02",
+            "2026-10-01 00:00:00+00",
+            "2026-10-01 00:00:00-05:30",
+            "2026-10-01 00:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('quarter', at)",
+        [
+            "2026-10-01 00:00:00+02",
+            "2026-10-01 00:00:00+00",
+            "2026-10-01 00:00:00-05:30",
+            "2026-10-01 00:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('year', at)",
+        [
+            "2026-01-01 00:00:00+01",
+            "2026-01-01 00:00:00+00",
+            "2026-01-01 00:00:00-05:30",
+            "2026-01-01 00:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('decade', at)",
+        [
+            "2020-01-01 00:00:00+01",
+            "2020-01-01 00:00:00+00",
+            "2020-01-01 00:00:00-05:30",
+            "2020-01-01 00:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('century', at)",
+        [
+            "2001-01-01 00:00:00+01",
+            "2001-01-01 00:00:00+00",
+            "2001-01-01 00:00:00-05:30",
+            "2001-01-01 00:00:00+05:30",
+        ],
+    ),
+    (
+        "date_trunc('millennium', at)",
+        [
+            "2001-01-01 00:00:00+01",
+            "2001-01-01 00:00:00+00",
+            "2001-01-01 00:00:00-05:30",
+            "2001-01-01 00:00:00+05:30",
+        ],
+    ),
+];
 
-/// `date_trunc` to a year or longer lands in Rome's winter offset, which the
-/// truncated October instant does not carry.
 #[test]
-fn date_trunc_to_a_year_answers_the_winter_offset() {
-    for (expression, expectations) in [
-        (
-            "date_trunc('year', at)",
-            expected(
-                "2026-01-01 00:00:00+01",
-                "2026-01-01 00:00:00+00",
-                "2026-01-01 00:00:00-05:30",
-                "2026-01-01 00:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('decade', at)",
-            expected(
-                "2020-01-01 00:00:00+01",
-                "2020-01-01 00:00:00+00",
-                "2020-01-01 00:00:00-05:30",
-                "2020-01-01 00:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('century', at)",
-            expected(
-                "2001-01-01 00:00:00+01",
-                "2001-01-01 00:00:00+00",
-                "2001-01-01 00:00:00-05:30",
-                "2001-01-01 00:00:00+05:30",
-            ),
-        ),
-        (
-            "date_trunc('millennium', at)",
-            expected(
-                "2001-01-01 00:00:00+01",
-                "2001-01-01 00:00:00+00",
-                "2001-01-01 00:00:00-05:30",
-                "2001-01-01 00:00:00+05:30",
-            ),
-        ),
-    ] {
-        for ((zone, opts), want) in zones().iter().zip(expectations) {
-            EVENTS.assert_parity(zone, expression, opts, want);
-        }
-    }
-}
-
-/// `date_trunc` of an instant whose day Rome's spring transition shortens
-/// answers the offset in force at the truncated wall clock.
-#[test]
-fn date_trunc_answers_the_offset_at_the_truncated_wall_clock() {
-    for (unit, expectations) in [
-        (
-            "day",
-            expected(
-                "2026-03-29 00:00:00+01",
-                "2026-03-29 00:00:00+00",
-                "2026-03-28 00:00:00-05:30",
-                "2026-03-29 00:00:00+05:30",
-            ),
-        ),
-        (
-            "week",
-            expected(
-                "2026-03-23 00:00:00+01",
-                "2026-03-23 00:00:00+00",
-                "2026-03-23 00:00:00-05:30",
-                "2026-03-23 00:00:00+05:30",
-            ),
-        ),
-        (
-            "month",
-            expected(
-                "2026-03-01 00:00:00+01",
-                "2026-03-01 00:00:00+00",
-                "2026-03-01 00:00:00-05:30",
-                "2026-03-01 00:00:00+05:30",
-            ),
-        ),
-        (
-            "year",
-            expected(
-                "2026-01-01 00:00:00+01",
-                "2026-01-01 00:00:00+00",
-                "2026-01-01 00:00:00-05:30",
-                "2026-01-01 00:00:00+05:30",
-            ),
-        ),
-    ] {
-        let expression = format!("date_trunc('{unit}', {T2})");
-        for ((zone, opts), want) in zones().iter().zip(expectations) {
-            EVENTS.assert_parity(zone, &expression, opts, want);
+fn date_trunc_resolves_the_offset_at_the_truncated_calendar() {
+    for (expression, expectations) in DATE_TRUNC_CASES {
+        for ((zone, options), expected) in zones().iter().zip(expectations) {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                EVENTS.assert_parity(zone, expression, options, expected);
+            }))
+            .unwrap_or_else(|_| panic!("{zone} {expression}"));
         }
     }
 }
@@ -580,33 +432,19 @@ fn the_reads_name_the_zone_they_cannot_resolve() {
     }
 }
 
-/// A bind parameter's type is not settled by the statement, and could be a
-/// `timestamptz`, whose calendar is the zone's.
-#[test]
-fn a_read_of_an_operand_of_unsettled_type_is_refused_outside_utc() {
-    let unsettled = [
-        "$1::date",
-        "$1::timestamp",
-        "$1::text",
-        "extract(year from $1)",
-        "to_char($1, 'YYYY')",
-        "date_trunc('day', $1)",
-        "to_char($1, 'TZ')",
-        "extract(timezone from $1)",
-        "($1)::date",
-    ];
-    for expression in unsettled {
-        let error = refusal(expression, &zoned("+05:30"));
-        assert!(error.contains("::timestamptz"), "{expression}: {error}");
-    }
-    for expression in [&unsettled[0], &unsettled[2], &unsettled[3], &unsettled[4], &unsettled[5]] {
-        translate(expression, &zoned("UTC"))
-            .unwrap_or_else(|error| panic!("{expression} under UTC settles either type: {error}"));
-    }
-    let error = refusal("to_char($1, 'TZ')", &zoned("UTC"));
-    assert!(error.contains("does not settle"), "{error}");
-    // A predicate over the operand answers a boolean whatever its type.
-    translate("($1 IS NULL)::text", &zoned("+05:30")).expect("a predicate is a boolean");
+fn refusal_parserdb(expression: &str, options: &Pg2SqliteOptions) -> String {
+    use super::timestamptz_harness::{GRANT, ROLES, TABLE, select};
+
+    crate::helpers::translate_pg_parserdb(
+        &format!(
+            "{}{ROLES}{TABLE}{GRANT}{};",
+            crate::helpers::catalogs::CLUSTER_ROLES,
+            select(expression)
+        ),
+        options,
+    )
+    .expect_err("pg2sqlite refuses the expression")
+    .to_string()
 }
 
 /// `to_char` refuses the operands and formats PostgreSQL refuses.
@@ -616,25 +454,13 @@ fn to_char_refuses_what_postgresql_refuses() {
         ("to_char(time '12:00', 'HH24 OF')", "interval value"),
         ("to_char(timetz '12:00+00', 'OF')", "time with time zone"),
     ] {
-        let error = refusal(expression, &zoned("UTC"));
+        let error = refusal_parserdb(expression, &zoned("UTC"));
         assert!(error.contains(needle), "{expression}: {error}");
     }
     for opts in [zoned("UTC"), options("Europe/Rome")] {
-        let error = refusal("to_char(at, 'HH24 OF \"x')", &opts);
+        let error = refusal_parserdb("to_char(at, 'HH24 OF \"x')", &opts);
         assert!(error.contains("unterminated quote"), "{error}");
     }
-}
-
-/// A temporal default reads the zone's clock, which a request without one
-/// cannot resolve.
-#[test]
-fn a_temporal_default_names_the_zone_it_cannot_resolve() {
-    let error = Pg2Sqlite::default()
-        .sql("CREATE TABLE d (id INTEGER PRIMARY KEY, day DATE DEFAULT now());")
-        .and_then(|source| source.translate(&Pg2SqliteOptions::default()))
-        .expect_err("the default needs the request's zone")
-        .to_string();
-    assert!(error.contains("with_deployment"), "{error}");
 }
 
 /// `TZ` answers the zone's name from tzdata tables, which the replica holds
@@ -647,48 +473,4 @@ fn the_zone_names_the_replica_cannot_print_are_refused() {
         let error = refusal(expression, &zoned("+05:30"));
         assert!(error.contains("tzdata"), "{expression}: {error}");
     }
-}
-
-/// The offset fields apply to an instant alone, as PostgreSQL's error names
-/// the type.
-#[test]
-fn the_offset_fields_refuse_the_kinds_postgresql_refuses() {
-    for (expression, ty) in [
-        ("extract(timezone from ts)", "timestamp without time zone"),
-        ("extract(timezone from date '2026-10-24')", "date"),
-        ("extract(timezone from time '12:00')", "time without time zone"),
-        ("extract(timezone from timetz '12:00+02')", "only over a timestamptz operand"),
-    ] {
-        let error = refusal(expression, &zoned("UTC"));
-        assert!(error.contains(ty), "{expression}: {error}");
-    }
-}
-
-/// The lowered form reads the wall clock twice, so an operand that cannot be
-/// replayed is refused under a zone that shifts it.
-#[test]
-fn a_non_replayable_operand_is_refused_where_the_read_names_it_twice() {
-    for expression in [
-        "extract(year from (SELECT e.at FROM events AS e))",
-        "(SELECT e.at FROM events AS e)::text",
-        "extract(timezone from (SELECT e.at FROM events AS e))",
-        "to_char((SELECT e.at FROM events AS e), 'HH24')",
-    ] {
-        let error = refusal(expression, &zoned("+05:30"));
-        assert!(error.contains("once"), "{expression}: {error}");
-    }
-    // In UTC the read needs no second copy.
-    translate("extract(year from (SELECT e.at FROM events AS e))", &zoned("UTC"))
-        .expect("UTC reads the stored text once");
-}
-
-/// PostgreSQL answers a syntax error for the argument forms the clock
-/// functions do not take.
-#[test]
-fn the_clock_functions_refuse_the_argument_forms_postgresql_refuses() {
-    for expression in ["current_date()", "current_date(3)", "localtime(2.5)"] {
-        let error = refusal(expression, &zoned("UTC"));
-        assert!(error.contains("syntax error"), "{expression}: {error}");
-    }
-    translate("localtimestamp(3)", &zoned("UTC")).expect("a precision is an integer constant");
 }

@@ -2,10 +2,13 @@
 //! owner, judged by that owner's privileges.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use pg2sqlite::prelude::{Error, Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers::deployment::{UTC_REQUEST_ROLE, deployment};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    deployment::{UTC_REQUEST_ROLE, deployment},
+};
 
 /// The schema with `helpers` declared and an `AFTER INSERT` trigger on `t`
 /// whose `SECURITY DEFINER` function, owned by `trigger_owner`, runs `body`.
@@ -27,7 +30,7 @@ fn source(helpers: &str, body: &str) -> String {
 fn translated(helpers: &str, body: &str) -> Result<Vec<String>, Error> {
     let options =
         Pg2SqliteOptions::default().with_deployment(deployment([], [])).with_acting_role("app");
-    Ok(Pg2Sqlite::default().sql(&source(helpers, body))?.translate_to_sql(&options)?.into_vec())
+    Ok(BothCatalogs::default().sql(&source(helpers, body))?.translate_to_sql(&options)?.into_vec())
 }
 
 /// The SQLSTATE and message the replica refuses `app`'s insert into `t` with.

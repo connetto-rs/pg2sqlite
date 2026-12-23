@@ -9,10 +9,10 @@
 //! transactions and leave the same rows.
 
 use diesel::{QueryResult, connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{Outcome, apply, fresh_database};
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
 
 /// connetto-schema `f276257`'s tables reduced to the columns the check reads,
 /// with its body and triggers verbatim but for the identifier type.
@@ -53,7 +53,7 @@ struct Replica {
 }
 
 fn replica() -> Replica {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(SOURCE)
         .expect("parse")
         .translate_to_sql(&Pg2SqliteOptions::default())
@@ -66,9 +66,9 @@ fn replica() -> Replica {
     Replica { connection, before_commit }
 }
 
-fn postgres() -> PgConnection {
+fn postgres() -> postgres_harness::ServerDatabase {
     let mut connection = fresh_database();
-    apply(&mut connection, SOURCE).expect("apply the schema on PostgreSQL");
+    apply(connection.connection(), SOURCE).expect("apply the schema on PostgreSQL");
     connection
 }
 
@@ -106,12 +106,12 @@ fn run<C: SimpleConnection>(
 /// resources left after the last, and that PostgreSQL leaves `expected`.
 fn assert_parity(transactions: &[&str], expected: &[Outcome]) {
     let mut postgres = postgres();
-    let mut on_postgres = run(&mut postgres, &[], transactions);
+    let mut on_postgres = run(postgres.connection(), &[], transactions);
     on_postgres.push(Outcome::Rows(
         resources::table
             .select(resources::id)
             .order(resources::id)
-            .load(&mut postgres)
+            .load(postgres.connection())
             .expect("read the resources on PostgreSQL"),
     ));
     assert_eq!(on_postgres, expected, "PostgreSQL disagrees with the expectation");
@@ -133,55 +133,57 @@ INSERT INTO resource_parents VALUES ('f1', 'root');
 ";
 
 #[test]
-fn an_edge_inserted_after_its_resource_commits() {
-    assert_parity(&[SEED], &[Outcome::Accepted, Outcome::Rows(vec!["f1".into()])]);
-}
-
-#[test]
-fn a_resource_left_without_an_edge_fails_the_commit() {
-    assert_parity(
-        &["INSERT INTO resources VALUES ('p1', 'project');"],
-        &[Outcome::Refused, Outcome::Rows(Vec::new())],
-    );
-}
-
-#[test]
-fn a_resource_needing_no_edge_commits_without_one() {
-    assert_parity(
-        &["INSERT INTO resources VALUES ('d1', 'document');"],
-        &[Outcome::Accepted, Outcome::Rows(vec!["d1".into()])],
-    );
-}
-
-#[test]
-fn removing_the_edge_of_a_kept_resource_fails_the_commit() {
-    assert_parity(
-        &[SEED, "DELETE FROM resource_parents WHERE id = 'f1';"],
-        &[Outcome::Accepted, Outcome::Refused, Outcome::Rows(vec!["f1".into()])],
-    );
-}
-
-#[test]
-fn removing_the_edge_and_its_resource_together_commits() {
-    assert_parity(
-        &[
-            SEED,
-            "DELETE FROM resource_parents WHERE id = 'f1';
+fn deferred_constraints_check_the_final_transaction_state() {
+    let cases: &[(&str, &[&str], &[Outcome])] = &[
+        (
+            "an_edge_inserted_after_its_resource_commits",
+            &[SEED],
+            &[Outcome::Accepted, Outcome::Rows(vec!["f1".into()])],
+        ),
+        (
+            "a_resource_left_without_an_edge_fails_the_commit",
+            &["INSERT INTO resources VALUES ('p1', 'project');"],
+            &[Outcome::Refused, Outcome::Rows(Vec::new())],
+        ),
+        (
+            "a_resource_needing_no_edge_commits_without_one",
+            &["INSERT INTO resources VALUES ('d1', 'document');"],
+            &[Outcome::Accepted, Outcome::Rows(vec!["d1".into()])],
+        ),
+        (
+            "removing_the_edge_of_a_kept_resource_fails_the_commit",
+            &[SEED, "DELETE FROM resource_parents WHERE id = 'f1';"],
+            &[Outcome::Accepted, Outcome::Refused, Outcome::Rows(vec!["f1".into()])],
+        ),
+        (
+            "removing_the_edge_and_its_resource_together_commits",
+            &[
+                SEED,
+                "DELETE FROM resource_parents WHERE id = 'f1';
              DELETE FROM resources WHERE id = 'f1';",
-        ],
-        &[Outcome::Accepted, Outcome::Accepted, Outcome::Rows(Vec::new())],
-    );
-}
-
-#[test]
-fn turning_a_resource_into_a_folder_needs_an_edge_by_commit() {
-    assert_parity(
-        &[
-            "INSERT INTO resources VALUES ('d1', 'document');",
-            "UPDATE resources SET kind = 'folder' WHERE id = 'd1';",
-            "UPDATE resources SET kind = 'folder' WHERE id = 'd1';
+            ],
+            &[Outcome::Accepted, Outcome::Accepted, Outcome::Rows(Vec::new())],
+        ),
+        (
+            "turning_a_resource_into_a_folder_needs_an_edge_by_commit",
+            &[
+                "INSERT INTO resources VALUES ('d1', 'document');",
+                "UPDATE resources SET kind = 'folder' WHERE id = 'd1';",
+                "UPDATE resources SET kind = 'folder' WHERE id = 'd1';
              INSERT INTO resource_parents VALUES ('d1', 'root');",
-        ],
-        &[Outcome::Accepted, Outcome::Refused, Outcome::Accepted, Outcome::Rows(vec!["d1".into()])],
-    );
+            ],
+            &[
+                Outcome::Accepted,
+                Outcome::Refused,
+                Outcome::Accepted,
+                Outcome::Rows(vec!["d1".into()]),
+            ],
+        ),
+    ];
+    for (case_name, transactions, expected) in cases {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_parity(transactions, expected);
+        }))
+        .unwrap_or_else(|_| panic!("{case_name}"));
+    }
 }

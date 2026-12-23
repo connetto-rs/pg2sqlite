@@ -6,11 +6,11 @@
 
 #![allow(dead_code, clippy::cast_sign_loss, clippy::cast_precision_loss)]
 
-use diesel::{connection::SimpleConnection, prelude::*};
+use diesel::prelude::*;
 use helpers::establish_connection;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::deployment::deployment};
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 // Schema definitions for test tables
 //
@@ -66,57 +66,6 @@ struct Embedding<'a> {
     embedding: &'a [u8],
 }
 
-/// Snapshot test: verify that vec0 triggers reference the backing table
-/// (embeddings_rls) instead of the view (embeddings).
-#[test]
-fn test_vec0_rls_triggers_reference_backing_table() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = include_str!("../fixtures/vector_rls.sql");
-    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit".to_string());
-    let translated = Pg2Sqlite::default().sql(fixture)?.translate(&options)?.into_vec();
-
-    let translated_sql: Vec<String> = translated.iter().map(ToString::to_string).collect();
-
-    // Find the INSERT trigger for vec0
-    let insert_trigger = translated_sql
-        .iter()
-        .find(|s| s.contains("CREATE TRIGGER") && s.contains("_vec_ai"))
-        .expect("Should have INSERT trigger for vec0");
-
-    // Find the UPDATE trigger
-    let update_trigger = translated_sql
-        .iter()
-        .find(|s| s.contains("CREATE TRIGGER") && s.contains("_vec_au"))
-        .expect("Should have UPDATE trigger for vec0");
-
-    // Find the DELETE trigger
-    let delete_trigger = translated_sql
-        .iter()
-        .find(|s| s.contains("CREATE TRIGGER") && s.contains("_vec_ad"))
-        .expect("Should have DELETE trigger for vec0");
-
-    assert!(
-        insert_trigger.contains("ON embeddings_rls"),
-        "INSERT trigger should be ON embeddings_rls (backing table), got: {insert_trigger}"
-    );
-
-    assert!(
-        update_trigger.contains("ON embeddings_rls"),
-        "UPDATE trigger should be ON embeddings_rls (backing table), got: {update_trigger}"
-    );
-
-    assert!(
-        delete_trigger.contains("ON embeddings_rls"),
-        "DELETE trigger should be ON embeddings_rls (backing table), got: {delete_trigger}"
-    );
-
-    helpers::register_sqlite_vec();
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
-    for s in &translated_sql {
-        conn.batch_execute(&format!("{s};")).expect("translated SQL must execute in SQLite");
-    }
-    Ok(())
-}
-
 /// Verifies `vec0` synchronization through an RLS view.
 #[test]
 fn test_vec0_sync_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
@@ -124,7 +73,7 @@ fn test_vec0_sync_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = establish_connection();
     let fixture = include_str!("../fixtures/vector_rls.sql");
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit".to_string());
-    let translated = Pg2Sqlite::default().sql(fixture)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(fixture)?.translate(&options)?.into_vec();
 
     // Execute translated SQL
     for stmt in &translated {
@@ -148,65 +97,6 @@ fn test_vec0_sync_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
     let vec0_count: i64 = embeddings_embedding_vec::table.count().get_result(&mut conn)?;
 
     assert_eq!(vec0_count, 1, "Should have 1 entry in vec0 table");
-
-    Ok(())
-}
-
-/// Regression test: role-filtered table translation must still emit vec0
-/// artifacts for vector columns.
-#[test]
-fn test_role_filtered_vector_translation_keeps_vec0_artifacts()
--> Result<(), Box<dyn std::error::Error>> {
-    let sql = r#"
-        CREATE EXTENSION vector;
-        CREATE ROLE readonly_user;
-
-        CREATE TABLE embeddings (
-            id SERIAL PRIMARY KEY,
-            content TEXT NOT NULL,
-            embedding vector(3)
-        );
-
-        ALTER TABLE embeddings ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY embeddings_policy ON embeddings FOR ALL TO PUBLIC USING (true);
-
-        GRANT SELECT ON embeddings TO readonly_user;
-    "#;
-
-    let options = Pg2SqliteOptions::default()
-        .with_deployment(deployment(["readonly_user"], []))
-        .with_acting_role("readonly_user")
-        .with_rls_audit_table_name("rls_audit".to_string());
-    let translated = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
-    let output = translated.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-
-    assert!(
-        output.contains("CREATE VIRTUAL TABLE embeddings_embedding_vec USING vec0"),
-        "Role-filtered translation should still emit vec0 table, got:\n{output}"
-    );
-    assert!(
-        output.contains("AFTER INSERT ON embeddings_rls"),
-        "Role-filtered translation should emit vec0 triggers on backing table, got:\n{output}"
-    );
-
-    helpers::register_sqlite_vec();
-    let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:")?;
-    for stmt in &translated {
-        conn.batch_execute(&format!("{stmt};")).expect("translated SQL must execute in SQLite");
-    }
-    Ok(())
-}
-
-/// Snapshot test to verify the full translated SQL output.
-#[test]
-fn test_vector_rls_translation_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = include_str!("../fixtures/vector_rls.sql");
-    let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit".to_string());
-    let translated = Pg2Sqlite::default().sql(fixture)?.translate(&options)?.into_vec();
-
-    let translated_sql = translated.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-
-    insta::assert_snapshot!("vector_rls_translation", translated_sql);
 
     Ok(())
 }

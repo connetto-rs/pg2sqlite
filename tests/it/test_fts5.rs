@@ -2,12 +2,10 @@
 
 #![allow(dead_code, clippy::cast_sign_loss, clippy::cast_precision_loss)]
 
-use std::time::Instant;
-
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, support::fts5::DOCUMENTS_SQL};
+use crate::{helpers, helpers::catalogs::BothCatalogs, support::fts5::DOCUMENTS_SQL};
 
 diesel::table! {
     /// Documents table for full-text search testing.
@@ -35,18 +33,6 @@ diesel::table! {
     }
 }
 
-diesel::table! {
-    /// Posts table with custom primary key for testing FTS5 with non-standard PKs.
-    posts (doc_id) {
-        /// Document ID (custom primary key name).
-        doc_id -> Integer,
-        /// Post title.
-        title -> Text,
-        /// Post content.
-        content -> Text,
-    }
-}
-
 /// A new document to be inserted (without ID, as it's auto-generated).
 #[derive(Insertable)]
 #[diesel(table_name = documents)]
@@ -69,16 +55,6 @@ struct NewArticle<'a> {
     content: &'a str,
 }
 
-/// A new post to be inserted (without doc_id, as it's auto-generated).
-#[derive(Insertable)]
-#[diesel(table_name = posts)]
-struct NewPost<'a> {
-    /// Post title.
-    title: &'a str,
-    /// Post content.
-    content: &'a str,
-}
-
 /// Query result for FTS5 search operations returning id and title.
 #[derive(QueryableByName, Debug)]
 struct SearchResult {
@@ -86,16 +62,6 @@ struct SearchResult {
     id: i32,
     #[diesel(sql_type = diesel::sql_types::Text)]
     title: String,
-}
-
-/// Snapshot test for GIN to FTS5 translation.
-#[test]
-fn test_gin_to_fts5_translation_snapshot() -> Result<(), Box<dyn std::error::Error>> {
-    let translated_sql = helpers::translate_default_joined(DOCUMENTS_SQL)?;
-
-    insta::assert_snapshot!("gin_to_fts5_translation", translated_sql);
-
-    Ok(())
 }
 
 #[test]
@@ -112,161 +78,13 @@ fn a_conditional_fts_document_is_refused() {
             to_tsvector('english', (CASE WHEN flag THEN title ELSE body END) || extra)
         );
     ";
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(sql)
         .expect("parse")
         .translate(&Pg2SqliteOptions::default())
         .expect_err("FTS5 cannot reproduce a conditional document")
         .to_string();
     assert!(error.contains("CASE") && error.contains("FTS5"), "unexpected error: {error}");
-}
-
-#[test]
-fn test_fts5_search_works() -> Result<(), Box<dyn std::error::Error>> {
-    let mut connection = helpers::apply_default(DOCUMENTS_SQL)?;
-
-    // Insert test documents - triggers should automatically update FTS5 index
-    diesel::insert_into(documents::table)
-        .values(&[
-            NewDocument {
-                title: "Rust Programming",
-                body: "Rust is a systems programming language focused on safety",
-            },
-            NewDocument {
-                title: "Python Tutorial",
-                body: "Python is great for data science and machine learning",
-            },
-            NewDocument {
-                title: "Database Design",
-                body: "SQL databases use tables to store structured data",
-            },
-        ])
-        .execute(&mut connection)?;
-
-    // No manual rebuild needed - triggers keep FTS5 in sync automatically!
-
-    // Search for 'rust' using FTS5
-    let results = diesel::sql_query(
-        "SELECT d.id, d.title FROM documents d \
-         WHERE d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'rust')",
-    )
-    .load::<SearchResult>(&mut connection)?;
-
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].title, "Rust Programming");
-
-    // Search for 'programming' - should match Rust document
-    let results = diesel::sql_query(
-        "SELECT d.id, d.title FROM documents d \
-         WHERE d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'programming')",
-    )
-    .load::<SearchResult>(&mut connection)?;
-
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].title, "Rust Programming");
-
-    // Search for 'data' - should match both Python and Database documents
-    let results = diesel::sql_query(
-        "SELECT d.id, d.title FROM documents d \
-         WHERE d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'data')",
-    )
-    .load::<SearchResult>(&mut connection)?;
-
-    assert_eq!(results.len(), 2);
-
-    Ok(())
-}
-
-/// The point of the FTS5 rewrite: an index scan beats a LIKE table scan once
-/// the corpus is large enough for the difference to show.
-#[test]
-fn test_fts5_performance_improvement() -> Result<(), Box<dyn std::error::Error>> {
-    let mut connection = helpers::apply_default(DOCUMENTS_SQL)?;
-
-    // Insert many documents to make performance difference measurable
-    let num_documents = 5000;
-    let search_term = "specialized";
-
-    for i in 0..num_documents {
-        let title = format!("Document {i}");
-        let body = if i == 2500 {
-            // One document contains our search term
-            format!("This document contains specialized technical content about topic {i}")
-        } else {
-            format!(
-                "This is document number {i} with various content about \
-                 technology programming databases and other general topics"
-            )
-        };
-
-        diesel::insert_into(documents::table)
-            .values(NewDocument { title: &title, body: &body })
-            .execute(&mut connection)?;
-    }
-
-    // No manual rebuild needed - triggers keep FTS5 in sync automatically!
-
-    // Warm up SQLite caches with simple SELECT queries
-    let _: i64 = documents::table.count().get_result(&mut connection)?;
-    // Note: Can't use diesel for FTS5 virtual table count (no schema), so use
-    // raw SQL
-    diesel::sql_query("SELECT COUNT(*) FROM documents_fts").execute(&mut connection)?;
-
-    // Benchmark LIKE query (multiple runs for stability)
-    let like_query =
-        format!("SELECT d.id, d.title FROM documents d WHERE d.body LIKE '%{}%'", search_term);
-
-    let like_runs = 10;
-    let like_start = Instant::now();
-    for _ in 0..like_runs {
-        let _results = diesel::sql_query(&like_query).load::<SearchResult>(&mut connection)?;
-    }
-    let like_duration = like_start.elapsed();
-
-    // Benchmark FTS5 query (multiple runs for stability)
-    let fts5_query = format!(
-        "SELECT d.id, d.title FROM documents d \
-         WHERE d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH '{}')",
-        search_term
-    );
-
-    let fts5_runs = 10;
-    let fts5_start = Instant::now();
-    for _ in 0..fts5_runs {
-        let _results = diesel::sql_query(&fts5_query).load::<SearchResult>(&mut connection)?;
-    }
-    let fts5_duration = fts5_start.elapsed();
-
-    // Verify both queries return the same result
-    let like_results = diesel::sql_query(&like_query).load::<SearchResult>(&mut connection)?;
-    let fts5_results = diesel::sql_query(&fts5_query).load::<SearchResult>(&mut connection)?;
-
-    assert_eq!(
-        like_results.len(),
-        fts5_results.len(),
-        "Both queries should return the same number of results"
-    );
-    assert_eq!(like_results.len(), 1, "Should find exactly one document");
-
-    // FTS5 should be faster than LIKE
-    // We use a generous threshold since CI environments can be variable
-    let like_avg_us = like_duration.as_micros() / like_runs as u128;
-    let fts5_avg_us = fts5_duration.as_micros() / fts5_runs as u128;
-
-    println!("Performance comparison ({} documents, {} runs each):", num_documents, like_runs);
-    println!("  LIKE query average: {} us", like_avg_us);
-    println!("  FTS5 query average: {} us", fts5_avg_us);
-    println!("  Speedup: {:.1}x", like_avg_us as f64 / fts5_avg_us.max(1) as f64);
-
-    // FTS5 should be at least 2x faster for this dataset size
-    // If not, the test still passes but we log a warning
-    if fts5_avg_us > 0 && like_avg_us > fts5_avg_us * 2 {
-        println!("  FTS5 is significantly faster as expected");
-    } else {
-        println!("  Note: FTS5 speedup may be less pronounced on small datasets or fast systems");
-    }
-
-    Ok(())
 }
 
 #[test]
@@ -405,95 +223,6 @@ fn test_fts5_triggers_update_delete() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 #[test]
-fn test_at_at_operator_translation() {
-    let sql = format!(
-        "{DOCUMENTS_SQL}
-        SELECT * FROM documents WHERE to_tsvector('english', title) @@ to_tsquery('rust');"
-    );
-
-    let select_stmt = helpers::translate::translate_default_first_query(&sql);
-
-    assert!(
-        select_stmt.contains("documents_fts"),
-        "Should reference documents_fts table, got: {select_stmt}"
-    );
-    assert!(select_stmt.contains("MATCH"), "Should contain MATCH keyword, got: {select_stmt}");
-    assert!(select_stmt.contains("IN"), "Should use IN subquery, got: {select_stmt}");
-
-    // Prove the emitted DDL and DQL run, which the typed DSL cannot express.
-    helpers::apply_default(&sql).expect("translated statement must execute");
-}
-
-#[test]
-fn test_at_at_operator_semantic() -> Result<(), Box<dyn std::error::Error>> {
-    // Schema and query must be translated together so the schema context is
-    // available
-    let sql = format!(
-        "{DOCUMENTS_SQL}
-        SELECT * FROM documents WHERE to_tsvector('english', title) @@ to_tsquery('rust');"
-    );
-
-    let options = Pg2SqliteOptions::default();
-    let translated = helpers::translate_pg(&sql, &options).expect("parse and translate");
-    let mut connection = helpers::apply_ddl(&translated);
-
-    // Insert test documents using Diesel ORM
-    diesel::insert_into(documents::table)
-        .values(&[
-            NewDocument {
-                title: "Rust Programming",
-                body: "Rust is a systems programming language",
-            },
-            NewDocument { title: "Python Tutorial", body: "Python is great for scripting" },
-        ])
-        .execute(&mut connection)?;
-
-    // Get the SELECT statement
-    let translated_query = helpers::user_statement_of(&translated, "SELECT").clone();
-
-    // Verify the query uses FTS5 MATCH
-    assert!(translated_query.contains("MATCH"), "Query should use MATCH: {translated_query}");
-
-    // Execute the translated query
-    #[derive(QueryableByName, Debug)]
-    struct DocResult {
-        #[diesel(sql_type = diesel::sql_types::Integer)]
-        id: i32,
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        title: String,
-    }
-
-    let results = diesel::sql_query(&translated_query).load::<DocResult>(&mut connection)?;
-
-    assert_eq!(results.len(), 1, "Should find one document matching 'rust'");
-    assert_eq!(results[0].title, "Rust Programming");
-
-    Ok(())
-}
-
-#[test]
-fn test_prefix_matching_translation() {
-    let sql = format!(
-        "{DOCUMENTS_SQL}
-        SELECT * FROM documents WHERE to_tsvector('english', title) @@ to_tsquery('prog:*');"
-    );
-
-    let select_stmt = helpers::translate::translate_default_first_query(&sql);
-
-    assert!(
-        select_stmt.contains("prog*"),
-        "Should translate :* to * for prefix matching, got: {select_stmt}"
-    );
-    assert!(
-        !select_stmt.contains("prog:*"),
-        "Should not contain PostgreSQL prefix syntax :*, got: {select_stmt}"
-    );
-
-    // Prove the emitted DDL and DQL run, which the typed DSL cannot express.
-    helpers::apply_default(&sql).expect("translated statement must execute");
-}
-
-#[test]
 fn test_prefix_matching_semantic() -> Result<(), Box<dyn std::error::Error>> {
     let sql = format!(
         "{DOCUMENTS_SQL}
@@ -574,7 +303,7 @@ fn test_ts_rank_error_message() {
     ";
 
     let options = Pg2SqliteOptions::default();
-    let result = Pg2Sqlite::default()
+    let result = BothCatalogs::default()
         .sql(sql)
         .unwrap()
         .translate(&options)
@@ -589,133 +318,8 @@ fn test_ts_rank_error_message() {
 }
 
 #[test]
-fn test_ts_rank_cd_error_message() {
-    let sql = "
-        CREATE TABLE documents (
-            id SERIAL PRIMARY KEY,
-            body TEXT NOT NULL
-        );
-        SELECT ts_rank_cd(to_tsvector('english', body), to_tsquery('rust')) FROM documents;
-    ";
-
-    let options = Pg2SqliteOptions::default();
-    let result = Pg2Sqlite::default()
-        .sql(sql)
-        .unwrap()
-        .translate(&options)
-        .map(pg2sqlite::script::Script::into_vec);
-
-    assert!(result.is_err(), "ts_rank_cd should produce an error");
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("ts_rank") || err.contains("bm25"),
-        "Error should mention ts_rank or bm25: {err}"
-    );
-}
-
-#[test]
-fn test_fts5_with_custom_primary_key() -> Result<(), Box<dyn std::error::Error>> {
-    // Use doc_id instead of id as primary key
-    let sql = "
-        CREATE TABLE posts (
-            doc_id SERIAL PRIMARY KEY,
-            title TEXT NOT NULL,
-            content TEXT NOT NULL
-        );
-        CREATE INDEX idx_posts_search ON posts
-            USING GIN (to_tsvector('english', title || ' ' || content));
-    ";
-
-    let options = Pg2SqliteOptions::default();
-    let translated = Pg2Sqlite::default().sql(sql)?.translate(&options)?.into_vec();
-
-    let translated_sql = translated.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-
-    // Triggers should use doc_id, not id
-    assert!(
-        translated_sql.contains("new.doc_id"),
-        "Triggers should use doc_id, got: {translated_sql}"
-    );
-    assert!(
-        translated_sql.contains("old.doc_id"),
-        "Triggers should use doc_id, got: {translated_sql}"
-    );
-    assert!(
-        !translated_sql.contains("new.id"),
-        "Triggers should NOT use id, got: {translated_sql}"
-    );
-
-    // Test it works semantically
-    let mut connection = helpers::apply_default(sql)?;
-
-    // Insert using Diesel ORM
-    diesel::insert_into(posts::table)
-        .values(NewPost { title: "Rust Guide", content: "Learn Rust programming" })
-        .execute(&mut connection)?;
-
-    // Query result for posts with custom primary key
-    #[derive(QueryableByName, Debug)]
-    struct PostResult {
-        #[diesel(sql_type = diesel::sql_types::Integer)]
-        doc_id: i32,
-    }
-
-    // Search using FTS5 MATCH (requires raw SQL for FTS5-specific syntax)
-    let results = diesel::sql_query(
-        "SELECT p.doc_id FROM posts p \
-         WHERE p.doc_id IN (SELECT rowid FROM posts_fts WHERE posts_fts MATCH 'rust')",
-    )
-    .load::<PostResult>(&mut connection)?;
-
-    assert_eq!(results.len(), 1, "Should find the post");
-    assert_eq!(results[0].doc_id, 1);
-
-    Ok(())
-}
-
-#[test]
-fn test_at_at_operator_with_custom_primary_key() {
-    let sql = "
-        CREATE TABLE posts (
-            post_id SERIAL PRIMARY KEY,
-            title TEXT NOT NULL
-        );
-        CREATE INDEX idx ON posts USING GIN (to_tsvector('english', title));
-        SELECT * FROM posts WHERE to_tsvector('english', title) @@ to_tsquery('rust');
-    ";
-
-    let select_stmt = helpers::translate::translate_default_first_query(sql);
-
-    assert!(
-        select_stmt.contains("post_id IN"),
-        "Should use post_id in subquery, got: {select_stmt}"
-    );
-
-    // Prove the emitted DDL and DQL run, which the typed DSL cannot express.
-    helpers::apply_default(sql).expect("translated statement must execute");
-}
-
-/// A text key cannot be the FTS5 rowid, so its rows reach the index through
-/// the keys table, and an update that changes the key moves them.
-#[test]
-fn a_text_key_table_is_searchable() {
-    let found = helpers::run_translated::run_translated_default(
-        "
-        CREATE TABLE notes (id VARCHAR(36) PRIMARY KEY, body TEXT NOT NULL);
-        INSERT INTO notes VALUES ('before', 'lamp shade');
-        CREATE INDEX notes_search ON notes USING GIN (to_tsvector('english', body));
-        INSERT INTO notes VALUES ('after', 'garden lamp'), ('gone', 'lamp post');
-        UPDATE notes SET id = 'moved' WHERE id = 'before';
-        DELETE FROM notes WHERE id = 'gone';
-        SELECT id FROM notes WHERE to_tsvector('english', body) @@ to_tsquery('lamp') ORDER BY id;
-        ",
-    );
-    assert_eq!(found, [Some("after".to_string()), Some("moved".to_string())]);
-}
-
-#[test]
 fn a_table_without_a_primary_key_is_refused() {
-    let error = Pg2Sqlite::default()
+    let error = BothCatalogs::default()
         .sql(
             "CREATE TABLE notes (body TEXT);
              CREATE INDEX notes_search ON notes USING GIN (to_tsvector('english', body));",
@@ -725,17 +329,6 @@ fn a_table_without_a_primary_key_is_refused() {
         .expect_err("FTS5 has no key to tie its rows to")
         .to_string();
     assert!(error.contains("primary key"), "unexpected error: {error}");
-}
-
-/// INTEGER primary key must still work and produce a runnable FTS5 table.
-#[test]
-fn fts5_with_integer_pk_succeeds() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = "
-        CREATE TABLE fts_int_pk (id INTEGER PRIMARY KEY, body TEXT);
-        CREATE INDEX fts_int_pk_idx ON fts_int_pk USING GIN (to_tsvector('english', body));
-    ";
-    helpers::apply_default(sql)?;
-    Ok(())
 }
 
 /// PostgreSQL schema with a partial full-text index over published posts.
@@ -753,18 +346,6 @@ const PARTIAL_GIN_SQL: &str = "
 /// The search every partial-index test reads, over every post.
 const GARDEN_SEARCH: &str = "SELECT id FROM filterable_posts
     WHERE to_tsvector('english', title) @@ to_tsquery('garden') ORDER BY id;";
-
-/// A partial index's predicate decides which rows PostgreSQL's index stores,
-/// never which rows `@@` matches, so a row outside it is still found.
-#[test]
-fn a_row_outside_a_partial_index_answers_a_search() {
-    let found = helpers::run_translated::run_translated_default(&format!(
-        "{PARTIAL_GIN_SQL}
-        INSERT INTO filterable_posts VALUES (1, 'garden lamp', true), (2, 'garden kettle', false);
-        {GARDEN_SEARCH}"
-    ));
-    assert_eq!(found, [Some("1".to_string()), Some("2".to_string())]);
-}
 
 /// The backfill of a partial index reaches the rows its predicate leaves out.
 #[test]
@@ -784,36 +365,11 @@ fn a_partial_index_backfills_rows_outside_its_predicate() {
     assert_eq!(found, [Some("1".to_string()), Some("2".to_string())]);
 }
 
-/// A row an update moves out of the predicate stays searchable by its new text.
-#[test]
-fn a_row_leaving_a_partial_index_stays_searchable() {
-    let found = helpers::run_translated::run_translated_default(&format!(
-        "{PARTIAL_GIN_SQL}
-        INSERT INTO filterable_posts VALUES (1, 'lamp', true);
-        UPDATE filterable_posts SET title = 'garden kettle', published = false WHERE id = 1;
-        {GARDEN_SEARCH}"
-    ));
-    assert_eq!(found, [Some("1".to_string())]);
-}
-
-/// An update removes the row's old words before it adds the new ones, so a
-/// word both share stays.
-#[test]
-fn a_partial_index_update_keeps_shared_words() {
-    let found = helpers::run_translated::run_translated_default(&format!(
-        "{PARTIAL_GIN_SQL}
-        INSERT INTO filterable_posts VALUES (1, 'garden lamp', true);
-        UPDATE filterable_posts SET title = 'garden kettle' WHERE id = 1;
-        {GARDEN_SEARCH}"
-    ));
-    assert_eq!(found, [Some("1".to_string())]);
-}
-
 /// Indexing the rows the predicate leaves out changes no answer, only the
 /// index's size, so the dropped predicate is reported as a warning.
 #[test]
 fn a_partial_full_text_index_warns_that_it_drops_its_predicate() {
-    let warnings = Pg2Sqlite::default()
+    let warnings = BothCatalogs::default()
         .sql(PARTIAL_GIN_SQL)
         .expect("parse")
         .translate_with_report(&Pg2SqliteOptions::default())

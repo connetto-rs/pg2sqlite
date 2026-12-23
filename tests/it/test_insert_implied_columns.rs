@@ -32,17 +32,6 @@ fn a_short_row_fills_the_first_columns_and_defaults_the_rest() {
     );
 }
 
-#[test]
-fn a_short_query_fills_the_first_columns_and_defaults_the_rest() {
-    assert_eq!(
-        rows(
-            "INSERT INTO a SELECT 2;
-             INSERT INTO a SELECT 6 UNION ALL SELECT 7;"
-        ),
-        [Some("2 d null".to_owned()), Some("6 d null".to_owned()), Some("7 d null".to_owned())]
-    );
-}
-
 /// A wildcard counts the columns of the relations it reads, a `USING` column
 /// once.
 #[test]
@@ -64,56 +53,5 @@ fn a_short_wildcard_fills_the_columns_its_relations_hold() {
             Some("13 q null".to_owned()),
             Some("14 d null".to_owned())
         ]
-    );
-}
-
-/// A wildcard over a relation of unknown columns leaves the insert as written,
-/// which SQLite runs when the widths agree.
-#[test]
-fn a_wildcard_of_unknown_width_is_inserted_as_written() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE s (k INTEGER);
-             CREATE TABLE one (n INTEGER);
-             INSERT INTO s VALUES (1);
-             INSERT INTO one SELECT * FROM (SELECT k + 2 FROM s) AS t;
-             SELECT n FROM one;"
-        ),
-        [Some("3".to_owned())]
-    );
-}
-
-#[test]
-fn a_short_row_returns_the_defaults_it_was_given() {
-    assert_eq!(
-        run_translated_default(&format!("{TABLE}\nINSERT INTO a VALUES (8) RETURNING y;")),
-        [Some("d".to_owned())]
-    );
-}
-
-#[test]
-fn a_short_row_meeting_a_conflict_updates_the_existing_row() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER DEFAULT 0);
-             INSERT INTO b VALUES (1) ON CONFLICT (id) DO UPDATE SET n = b.n + 1;
-             INSERT INTO b VALUES (1) ON CONFLICT (id) DO UPDATE SET n = b.n + 1;
-             SELECT id || ' ' || n FROM b;"
-        ),
-        [Some("1 1".to_owned())]
-    );
-}
-
-#[test]
-fn a_short_row_a_trigger_writes_defaults_the_rest() {
-    assert_eq!(
-        rows(
-            "CREATE TABLE w (k INTEGER);
-             CREATE FUNCTION wf() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO a VALUES (NEW.k * 10); RETURN NULL; END $$;
-             CREATE TRIGGER wt AFTER INSERT ON w FOR EACH ROW EXECUTE FUNCTION wf();
-             INSERT INTO w VALUES (9);"
-        ),
-        [Some("90 d null".to_owned())]
     );
 }

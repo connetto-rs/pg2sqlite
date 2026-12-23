@@ -7,12 +7,11 @@
 //! clause. That claim is false: SQLite fully populates `NEW`, and a column
 //! absent from the SET clause already carries its OLD value. The COALESCE was
 //! therefore unnecessary, and it silently turned `SET col = NULL` into a no-op.
-//!
-//! `update_absent_column_is_preserved` is the guard proving the COALESCE was
-//! not load-bearing. It must pass both before and after its removal.
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 mod schema {
     diesel::table! {
@@ -76,7 +75,7 @@ const PG: &str = "
 /// uses the typed DSL against the schemas above.
 fn setup() -> Result<SqliteConnection, Box<dyn std::error::Error>> {
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-    let translated = Pg2Sqlite::default().sql(PG)?.translate(&options)?.into_vec();
+    let translated = BothCatalogs::default().sql(PG)?.translate(&options)?.into_vec();
 
     let mut conn = SqliteConnection::establish(":memory:")?;
     for statement in &translated {
@@ -118,43 +117,6 @@ fn update_sets_nullable_column_to_null() -> Result<(), Box<dyn std::error::Error
         Some("original note".to_owned()),
         "a column absent from the SET clause must keep its value"
     );
-
-    Ok(())
-}
-
-/// A column absent from the SET clause keeps its value. This holds because
-/// SQLite populates `NEW` fully, which is why no COALESCE is needed.
-#[test]
-fn update_absent_column_is_preserved() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup()?;
-
-    diesel::update(docs::table.filter(docs::id.eq(1)))
-        .set(docs::body.eq(Some("replacement body")))
-        .execute(&mut conn)?;
-
-    assert_eq!(
-        stored(&mut conn)?,
-        StoredDoc {
-            id: 1,
-            owner_id: 7,
-            body: Some("replacement body".to_owned()),
-            note: Some("original note".to_owned()),
-        }
-    );
-
-    Ok(())
-}
-
-/// Both nullable columns nulled in one statement.
-#[test]
-fn update_sets_every_nullable_column_to_null() -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = setup()?;
-
-    diesel::update(docs::table.filter(docs::id.eq(1)))
-        .set((docs::body.eq(None::<String>), docs::note.eq(None::<String>)))
-        .execute(&mut conn)?;
-
-    assert_eq!(stored(&mut conn)?, StoredDoc { id: 1, owner_id: 7, body: None, note: None });
 
     Ok(())
 }

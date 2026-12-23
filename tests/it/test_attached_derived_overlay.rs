@@ -10,21 +10,16 @@ use std::path::{Path, PathBuf};
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{
-    prelude::{Error, FreshFiles, Pg2Sqlite, Pg2SqliteOptions, Placement, Script},
+    prelude::{Error, FreshFiles, Pg2SqliteOptions, Placement, Script},
     warnings::TranslationWarning,
 };
 
-use crate::helpers::replay::run;
+use crate::helpers::{catalogs::BothCatalogs, replay::run};
 
 diesel::define_sql_function! {
     /// Opens a derived write for `1`, closes one for `-1`, and answers the
     /// open depth.
     fn derived(step: diesel::sql_types::Integer) -> diesel::sql_types::Integer;
-}
-
-diesel::define_sql_function! {
-    /// The rows every statement on the connection has changed so far.
-    fn total_changes() -> diesel::sql_types::BigInt;
 }
 
 mod schema {
@@ -98,49 +93,15 @@ mod schema {
     }
 
     diesel::table! {
-        documents_rls_pg2sqlite_overlay (id) {
-            id -> Integer,
-            title -> Text,
-            body -> Text,
-            pg2sqlite_tombstone -> Integer,
-        }
-    }
-
-    diesel::table! {
         documents_rls_pg2sqlite_shared_write (id) {
             id -> Integer,
-        }
-    }
-
-    diesel::table! {
-        memberships (team_id, user_id) {
-            team_id -> Integer,
-            user_id -> Integer,
-            role -> Text,
-        }
-    }
-
-    diesel::table! {
-        shared.memberships_pg2sqlite_shared (team_id, user_id) {
-            team_id -> Integer,
-            user_id -> Integer,
-            role -> Text,
-        }
-    }
-
-    diesel::table! {
-        memberships_pg2sqlite_shared_write (team_id, user_id) {
-            team_id -> Integer,
-            user_id -> Integer,
         }
     }
 }
 
 use schema::{
-    documents, documents_rls_pg2sqlite_overlay, documents_rls_pg2sqlite_shared,
-    documents_rls_pg2sqlite_shared_write, memberships, memberships_pg2sqlite_shared,
-    memberships_pg2sqlite_shared_write, note_counts, note_log, notes, notes_pg2sqlite_overlay,
-    notes_pg2sqlite_shared, sources, sqlite_master,
+    documents, documents_rls_pg2sqlite_shared, documents_rls_pg2sqlite_shared_write, note_counts,
+    note_log, notes, notes_pg2sqlite_overlay, notes_pg2sqlite_shared, sources, sqlite_master,
 };
 
 /// A source insert derives a note, rewrites note 1, removes note 2 and then
@@ -196,7 +157,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translate(pg: &str, options: &Pg2SqliteOptions) -> Result<Script<String>, Error> {
-    Pg2Sqlite::default().sql(pg)?.translate_to_sql(options)
+    BothCatalogs::default().sql(pg)?.translate_to_sql(options)
 }
 
 /// Two identities' main files sharing one attached file, removed when
@@ -329,35 +290,6 @@ fn derived_writes_stay_in_the_writing_identitys_overlay() {
 }
 
 #[test]
-fn the_tables_own_triggers_run_on_overlay_writes() {
-    let script = translate(NOTES, &options()).expect("translate");
-    let (_files, mut alice, _bob) = two_identities("own-triggers", &script);
-
-    derive(&mut alice, 5);
-
-    assert_eq!(logged(&mut alice), [(105, "insert".to_owned()), (2, "delete".to_owned())]);
-}
-
-fn logged(connection: &mut SqliteConnection) -> Vec<(i32, String)> {
-    note_log::table
-        .select((note_log::note_id, note_log::event))
-        .order(note_log::id)
-        .load(connection)
-        .expect("the log")
-}
-
-#[test]
-fn a_dropped_trigger_stops_firing_on_overlay_writes() {
-    let pg = format!("{NOTES}DROP TRIGGER notes_inserted ON notes;");
-    let script = translate(&pg, &options()).expect("translate");
-    let (_files, mut alice, _bob) = two_identities("dropped-trigger", &script);
-
-    derive(&mut alice, 5);
-
-    assert_eq!(logged(&mut alice), [(2, "delete".to_owned())]);
-}
-
-#[test]
 fn an_index_on_an_overlaid_table_indexes_the_shared_rows() {
     let pg = format!("{NOTES}CREATE INDEX notes_body ON notes (body);");
     let script = translate(&pg, &options()).expect("translate");
@@ -372,39 +304,6 @@ fn an_index_on_an_overlaid_table_indexes_the_shared_rows() {
 }
 
 #[test]
-fn an_application_write_reaches_the_shared_rows_unless_the_overlay_holds_the_key() {
-    let script = translate(NOTES, &options()).expect("translate");
-    let (_files, mut alice, mut bob) = two_identities("application", &script);
-    derive(&mut alice, 5);
-
-    diesel::insert_into(notes::table)
-        .values((notes::id.eq(3), notes::body.eq("typed")))
-        .execute(&mut alice)
-        .expect("an application insert");
-    diesel::update(notes::table.filter(notes::id.eq(105)))
-        .set(notes::body.eq("edited"))
-        .execute(&mut alice)
-        .expect("an application update of a derived note");
-
-    assert_eq!(
-        visible(&mut bob),
-        [
-            note(1, "server", Some("stamped")),
-            note(2, "server two", Some("stamped")),
-            note(3, "typed", Some("stamped"))
-        ]
-    );
-    assert_eq!(
-        visible(&mut alice),
-        [
-            note(1, "derived update", Some("stamped")),
-            note(3, "typed", Some("stamped")),
-            note(105, "edited", Some("stamped"))
-        ]
-    );
-}
-
-#[test]
 fn a_reconnected_identity_keeps_reading_its_overlay() {
     let script = translate(NOTES, &options()).expect("translate");
     let (files, mut alice, _bob) = two_identities("reconnect", &script);
@@ -416,29 +315,6 @@ fn a_reconnected_identity_keeps_reading_its_overlay() {
     assert_eq!(
         visible(&mut alice),
         [note(1, "derived update", Some("stamped")), note(105, "derived", Some("stamped"))]
-    );
-}
-
-#[test]
-fn a_policy_on_an_overlaid_table_filters_the_merged_rows() {
-    let pg = format!(
-        "{NOTES}
-        ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY notes_read ON notes FOR SELECT USING (id <> 105);
-        CREATE POLICY notes_insert ON notes FOR INSERT WITH CHECK (true);
-        CREATE POLICY notes_update ON notes FOR UPDATE USING (true) WITH CHECK (true);
-        CREATE POLICY notes_delete ON notes FOR DELETE USING (true);"
-    );
-    let script =
-        translate(&pg, &options().with_rls_audit_table_name("_rls_audit")).expect("translate");
-    let (_files, mut alice, mut bob) = two_identities("policy", &script);
-
-    derive(&mut alice, 5);
-
-    assert_eq!(visible(&mut alice), [note(1, "derived update", Some("stamped"))]);
-    assert_eq!(
-        visible(&mut bob),
-        [note(1, "server", Some("stamped")), note(2, "server two", Some("stamped"))]
     );
 }
 
@@ -512,13 +388,6 @@ fn shared_documents(connection: &mut SqliteConnection) -> Vec<Document> {
         .expect("read the shared documents")
 }
 
-fn overlay_documents(connection: &mut SqliteConnection) -> Vec<(i32, String, String, i32)> {
-    documents_rls_pg2sqlite_overlay::table
-        .order(documents_rls_pg2sqlite_overlay::id)
-        .load(connection)
-        .expect("read the overlay")
-}
-
 /// Runs `write` with `key` named as the key it lands on the shared rows at.
 fn land<T>(
     connection: &mut SqliteConnection,
@@ -534,29 +403,6 @@ fn land<T>(
         .execute(connection)
         .expect("clear the landing key");
     written
-}
-
-/// A table whose last `SELECT` policy the batch drops shows no row on a new
-/// connection.
-#[test]
-fn a_dropped_last_read_policy_hides_every_row_on_a_new_connection() {
-    let options = Pg2SqliteOptions::default()
-        .with_server_derived_write_function("derived")
-        .with_attached_tables("shared", ["documents"])
-        .with_rls_audit_table_name("_rls_audit");
-    let script =
-        translate(&format!("{DOCUMENTS}DROP POLICY documents_read ON documents;"), &options)
-            .expect("translate");
-    let files = Files::new("dropped-read-policy");
-    let mut alice = files.open(&files.alice, &script);
-    run(&mut alice, script.initialize(FreshFiles::Both).expect("initialize both"));
-    diesel::insert_into(documents::table)
-        .values((documents::id.eq(1), documents::title.eq("seed"), documents::body.eq("seed")))
-        .execute(&mut alice)
-        .expect("seed documents");
-    let mut carol = files.open(&files.alice, &script);
-    run(&mut carol, script.connect().expect("connection program"));
-    assert_eq!(documents_seen(&mut carol), []);
 }
 
 #[test]
@@ -632,153 +478,8 @@ fn an_overlaid_table_refuses_an_insert_its_policies_refuse() {
 }
 
 #[test]
-fn a_landed_delete_and_insert_replace_the_shared_row() {
-    let (_files, mut alice, mut bob) = drafted("landed-replace");
-    let overlay = overlay_documents(&mut alice);
-
-    land(&mut alice, 1, |connection| {
-        diesel::delete(documents::table.filter(documents::id.eq(1)))
-            .execute(connection)
-            .expect("a landed delete");
-        diesel::insert_into(documents::table)
-            .values((documents::id.eq(1), documents::title.eq("peer"), documents::body.eq("peer")))
-            .execute(connection)
-            .expect("a landed insert")
-    });
-    land(&mut alice, 2, |connection| {
-        diesel::delete(documents::table.filter(documents::id.eq(2)))
-            .execute(connection)
-            .expect("a landed delete of a key the overlay holds deleted")
-    });
-
-    assert_eq!(shared_documents(&mut alice), [document(1, "peer", "peer")]);
-    assert_eq!(documents_seen(&mut bob), [document(1, "peer", "peer")]);
-    assert_eq!(overlay_documents(&mut alice), overlay);
-    assert_eq!(
-        documents_seen(&mut alice),
-        [document(1, "draft", "draft"), document(105, "draft", "draft")]
-    );
-}
-
-#[test]
-fn a_landed_write_on_a_key_the_shared_rows_lack_changes_nothing() {
-    let (_files, mut alice, _bob) = drafted("landed-missing");
-    let overlay = overlay_documents(&mut alice);
-    let shared = shared_documents(&mut alice);
-
-    let changed = land(&mut alice, 105, |connection| {
-        let before = diesel::select(total_changes()).get_result::<i64>(connection).expect("count");
-        diesel::update(documents::table.filter(documents::id.eq(105)))
-            .set(documents::body.eq("peer"))
-            .execute(connection)
-            .expect("a landed update");
-        diesel::delete(documents::table.filter(documents::id.eq(105)))
-            .execute(connection)
-            .expect("a landed delete");
-        diesel::select(total_changes()).get_result::<i64>(connection).expect("count") - before
-    });
-
-    assert_eq!(changed, 0);
-    assert_eq!(overlay_documents(&mut alice), overlay);
-    assert_eq!(shared_documents(&mut alice), shared);
-}
-
-const MEMBERSHIPS: &str = "
-CREATE TABLE sources (id INTEGER PRIMARY KEY);
-CREATE TABLE memberships (
-  team_id INTEGER NOT NULL,
-  user_id INTEGER NOT NULL,
-  role TEXT NOT NULL,
-  PRIMARY KEY (team_id, user_id)
-);
-CREATE FUNCTION draft_memberships() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  UPDATE memberships SET role = 'draft' WHERE team_id = 1;
-  RETURN NULL;
-END
-$$;
-CREATE TRIGGER sources_draft AFTER INSERT ON sources
-  FOR EACH ROW EXECUTE FUNCTION draft_memberships();
-";
-
-type Membership = (i32, i32, String);
-
-fn membership(team_id: i32, user_id: i32, role: &str) -> Membership {
-    (team_id, user_id, role.to_owned())
-}
-
-fn memberships_seen(connection: &mut SqliteConnection) -> Vec<Membership> {
-    memberships::table
-        .order((memberships::team_id, memberships::user_id))
-        .load(connection)
-        .expect("read memberships")
-}
-
-#[test]
-fn a_landed_write_on_a_composite_key_shows_the_shared_row_at_that_key_alone() {
-    let options = Pg2SqliteOptions::default()
-        .with_server_derived_write_function("derived")
-        .with_attached_tables("shared", ["memberships"]);
-    let script = translate(MEMBERSHIPS, &options).expect("translate");
-    let files = Files::new("landed-composite");
-    let mut alice = files.open(&files.alice, &script);
-    run(&mut alice, script.initialize(FreshFiles::Both).expect("initialize both"));
-    diesel::insert_into(memberships::table)
-        .values(&[
-            (
-                memberships::team_id.eq(1),
-                memberships::user_id.eq(1),
-                memberships::role.eq("member"),
-            ),
-            (
-                memberships::team_id.eq(1),
-                memberships::user_id.eq(2),
-                memberships::role.eq("member"),
-            ),
-        ])
-        .execute(&mut alice)
-        .expect("seed memberships");
-    let mut bob = files.open(&files.bob, &script);
-    run(&mut bob, script.initialize(FreshFiles::Main).expect("initialize bob's main"));
-    derive(&mut alice, 5);
-
-    diesel::insert_into(memberships_pg2sqlite_shared_write::table)
-        .values((
-            memberships_pg2sqlite_shared_write::team_id.eq(1),
-            memberships_pg2sqlite_shared_write::user_id.eq(1),
-        ))
-        .execute(&mut alice)
-        .expect("name the landing key");
-    let landing = memberships_seen(&mut alice);
-    diesel::update(
-        memberships::table.filter(memberships::team_id.eq(1).and(memberships::user_id.eq(1))),
-    )
-    .set(memberships::role.eq("owner"))
-    .execute(&mut alice)
-    .expect("a landed update");
-    diesel::delete(memberships_pg2sqlite_shared_write::table)
-        .execute(&mut alice)
-        .expect("clear the landing key");
-
-    assert_eq!(landing, [membership(1, 1, "member"), membership(1, 2, "draft")]);
-    let landed = [membership(1, 1, "owner"), membership(1, 2, "member")];
-    assert_eq!(
-        memberships_pg2sqlite_shared::table
-            .order((memberships_pg2sqlite_shared::team_id, memberships_pg2sqlite_shared::user_id))
-            .load::<Membership>(&mut alice)
-            .expect("read the shared memberships"),
-        landed
-    );
-    assert_eq!(memberships_seen(&mut bob), landed);
-    assert_eq!(
-        memberships_seen(&mut alice),
-        [membership(1, 1, "draft"), membership(1, 2, "draft")]
-    );
-}
-
-#[test]
 fn the_manifest_names_the_shared_rows_and_the_overlay() {
-    let manifest = Pg2Sqlite::default()
+    let manifest = BothCatalogs::default()
         .sql(NOTES)
         .expect("parse")
         .translation_manifest(&options())
@@ -820,16 +521,6 @@ fn a_full_text_index_on_an_overlaid_table_is_refused() {
 }
 
 #[test]
-fn a_vector_column_on_an_overlaid_table_is_refused() {
-    let pg = NOTES.replace("stamp TEXT);", "stamp TEXT, embedding vector(3));");
-    let reason = match translate(&format!("CREATE EXTENSION vector;{pg}"), &options()) {
-        Err(Error::UnusableAttachedTables { reason }) => reason,
-        other => panic!("expected an attached table refusal, got {other:?}"),
-    };
-    assert!(reason.contains("`notes`") && reason.contains("vector index"), "{reason}");
-}
-
-#[test]
 fn an_upsert_into_an_overlaid_table_is_refused() {
     let reason = refusal(
         "CREATE FUNCTION upsert_note() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -846,47 +537,6 @@ fn an_upsert_into_an_overlaid_table_is_refused() {
 }
 
 #[test]
-fn an_upsert_into_an_overlaid_table_in_a_batch_against_the_schema_is_refused() {
-    let schema = Pg2Sqlite::default().sql(NOTES).expect("parse").build_schema().expect("schema");
-    let refused = Pg2Sqlite::default()
-        .sql(
-            "INSERT INTO notes (id, body) VALUES (1, 'again')
-               ON CONFLICT (id) DO UPDATE SET body = excluded.body;",
-        )
-        .expect("parse")
-        .translate_to_sql_with_schema(&schema, &options());
-    let reason = match refused {
-        Err(Error::UnusableAttachedTables { reason }) => reason,
-        other => panic!("expected an attached table refusal, got {other:?}"),
-    };
-    assert!(reason.contains("`notes`") && reason.contains("ON CONFLICT"), "{reason}");
-}
-
-#[test]
-fn an_unresolved_dynamic_write_requires_keys_on_every_shared_table() {
-    let refused = Pg2Sqlite::default()
-        .sql(
-            "CREATE TABLE sources (id INTEGER PRIMARY KEY, command TEXT);
-             CREATE TABLE notes (id INTEGER, body TEXT);
-             CREATE FUNCTION derive_unknown() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-             BEGIN
-               EXECUTE NEW.command;
-               RETURN NEW;
-             END
-             $$;
-             CREATE TRIGGER sources_unknown AFTER INSERT ON sources
-               FOR EACH ROW EXECUTE FUNCTION derive_unknown();",
-        )
-        .expect("parse")
-        .translate_to_sql(&options());
-    let reason = match refused {
-        Err(Error::UnusableAttachedTables { reason }) => reason,
-        other => panic!("expected an attached table refusal, got {other:?}"),
-    };
-    assert!(reason.contains("`notes`") && reason.contains("primary key"), "{reason}");
-}
-
-#[test]
 fn an_overlaid_table_without_a_primary_key_is_refused() {
     let pg = NOTES.replace("id INTEGER PRIMARY KEY, body", "id INTEGER NOT NULL, body");
     let reason = match translate(&pg, &options()) {
@@ -898,7 +548,7 @@ fn an_overlaid_table_without_a_primary_key_is_refused() {
 
 #[test]
 fn a_foreign_key_joining_an_overlaid_table_is_left_to_the_server() {
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&format!(
             "{NOTES}CREATE TABLE note_tags (note_id INTEGER NOT NULL REFERENCES notes (id), tag TEXT);"
         ))

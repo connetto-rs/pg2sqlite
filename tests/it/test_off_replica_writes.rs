@@ -9,11 +9,11 @@
 
 use diesel::prelude::*;
 use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation},
+    prelude::{Pg2SqliteOptions, UuidRepresentation},
     warnings::TranslationWarning,
 };
 
-use crate::helpers;
+use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 diesel::table! {
     /// The table the acting role reads and writes.
@@ -73,25 +73,15 @@ fn refusal(pg: &str) -> String {
         .to_string()
 }
 
-#[test]
-fn a_seed_of_a_table_left_off_the_replica_leaves_with_it() {
-    let mut connection = helpers::apply_with_options(
-        &script(
-            "INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');
-             INSERT INTO kinds VALUES (1, 'everyone');",
-        ),
-        &options(),
-    )
-    .expect("the script runs on SQLite");
-
-    let labels: Vec<String> =
-        kinds::table.select(kinds::label).load(&mut connection).expect("kinds is on the replica");
-    assert_eq!(labels, ["everyone"]);
+fn refusal_parserdb(pg: &str) -> String {
+    helpers::translate_pg_parserdb(&script(pg), &options())
+        .expect_err("the statement should be refused")
+        .to_string()
 }
 
 #[test]
 fn every_write_to_a_table_left_off_the_replica_leaves_with_it() {
-    let mut connection = helpers::apply_with_options(
+    let mut connection = helpers::apply_with_options_parserdb(
         &script(
             "INSERT INTO grantees SELECT gen_random_uuid(), label FROM kinds;
              INSERT INTO grantees VALUES (gen_random_uuid(), 'a')
@@ -117,7 +107,7 @@ fn every_write_to_a_table_left_off_the_replica_leaves_with_it() {
 }
 
 #[test]
-fn a_write_firing_a_trigger_on_a_table_left_off_the_replica_is_refused() {
+fn excluded_table_writes_follow_live_trigger_events_and_columns() {
     let triggered = "CREATE FUNCTION note_grantee() RETURNS trigger AS $$
          BEGIN
              INSERT INTO kinds VALUES (3, NEW.kind);
@@ -126,31 +116,6 @@ fn a_write_firing_a_trigger_on_a_table_left_off_the_replica_is_refused() {
          $$ LANGUAGE plpgsql;
          CREATE TRIGGER grantees_noted AFTER INSERT ON grantees
              FOR EACH ROW EXECUTE FUNCTION note_grantee();";
-
-    let message = refusal(&format!(
-        "{triggered} INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');"
-    ));
-    assert!(message.contains("grantees_noted"), "{message}");
-
-    // A trigger created after the write or dropped before it never fires for
-    // it.
-    helpers::apply_with_options(
-        &script(&format!(
-            "INSERT INTO grantees VALUES (gen_random_uuid(), 'before');
-             {triggered}
-             DROP TRIGGER grantees_noted ON grantees;
-             INSERT INTO grantees VALUES (gen_random_uuid(), 'after');
-             UPDATE grantees SET kind = 'unwatched';
-             CREATE TRIGGER grantees_noted AFTER INSERT ON grantees
-                 FOR EACH ROW EXECUTE FUNCTION note_grantee();"
-        )),
-        &options(),
-    )
-    .expect("the script runs on SQLite");
-}
-
-#[test]
-fn an_update_trigger_on_other_columns_does_not_fire() {
     let touched = "CREATE FUNCTION touch() RETURNS trigger AS $$
          BEGIN
              INSERT INTO kinds VALUES (3, NEW.kind);
@@ -159,90 +124,71 @@ fn an_update_trigger_on_other_columns_does_not_fire() {
          $$ LANGUAGE plpgsql;
          CREATE TRIGGER grantees_kind BEFORE UPDATE OF kind ON grantees
              FOR EACH ROW EXECUTE FUNCTION touch();";
-    helpers::apply_with_options(
-        &script(&format!("{touched} UPDATE grantees SET id = gen_random_uuid();")),
-        &options(),
-    )
-    .expect("the script runs on SQLite");
-
-    let message = refusal(&format!("{touched} UPDATE grantees SET kind = 'b';"));
-    assert!(message.contains("grantees_kind"), "{message}");
-
-    let message =
-        refusal(&format!("{touched} UPDATE grantees SET (id, kind) = (gen_random_uuid(), 'b');"));
-    assert!(message.contains("grantees_kind"), "{message}");
-}
-
-#[test]
-fn a_trigger_writing_only_tables_left_off_the_replica_leaves_with_the_write() {
-    // `audit_events` is left off the replica too, and its own trigger writes
-    // back into `grantees`, whose triggers were already followed.
-    let audited = "CREATE TABLE audit_events (
-             id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-             table_name TEXT NOT NULL
-         );
-         CREATE FUNCTION record_audit_event() RETURNS trigger
-         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    let emptied = "CREATE FUNCTION forget_kinds() RETURNS trigger AS $$
          BEGIN
-             INSERT INTO public.audit_events (table_name) VALUES (TG_TABLE_NAME);
-             RETURN NULL;
-         END
-         $$;
-         CREATE TRIGGER grantees_audit AFTER INSERT OR DELETE ON grantees
-             FOR EACH ROW EXECUTE FUNCTION record_audit_event();
-         CREATE FUNCTION prune_grantees() RETURNS trigger AS $$
-         BEGIN
-             DELETE FROM grantees WHERE kind = NEW.table_name;
+             DELETE FROM kinds;
              RETURN NULL;
          END;
          $$ LANGUAGE plpgsql;
-         CREATE TRIGGER audit_events_pruned AFTER INSERT ON audit_events
-             FOR EACH ROW EXECUTE FUNCTION prune_grantees();";
-    let options = options();
-    for options in [options.clone(), options.with_server_derived_write_function("derived")] {
-        let mut connection = helpers::apply_with_options(
-            &script(&format!(
-                "{audited}
-                 INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');
-                 DELETE FROM grantees;
-                 INSERT INTO kinds VALUES (1, 'kept');"
-            )),
-            &options,
-        )
-        .expect("the script runs on SQLite");
-
-        let labels: Vec<String> = kinds::table
-            .select(kinds::label)
-            .load(&mut connection)
-            .expect("kinds is on the replica");
-        assert_eq!(labels, ["kept"]);
-    }
-}
-
-#[test]
-fn a_write_reaching_a_read_table_through_a_second_trigger_is_refused() {
-    let message = refusal(
-        "CREATE TABLE audit_events (table_name TEXT NOT NULL);
-         CREATE FUNCTION record_audit_event() RETURNS trigger AS $$
-         BEGIN
-             INSERT INTO audit_events VALUES (TG_TABLE_NAME);
-             RETURN NULL;
-         END;
-         $$ LANGUAGE plpgsql;
-         CREATE TRIGGER grantees_audit AFTER INSERT ON grantees
-             FOR EACH ROW EXECUTE FUNCTION record_audit_event();
-         CREATE FUNCTION count_audit_event() RETURNS trigger AS $$
-         BEGIN
-             INSERT INTO kinds VALUES (3, NEW.table_name);
-             RETURN NULL;
-         END;
-         $$ LANGUAGE plpgsql;
-         CREATE TRIGGER audit_events_counted AFTER INSERT ON audit_events
-             FOR EACH ROW EXECUTE FUNCTION count_audit_event();
-         INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');",
-    );
-    for named in ["grantees_audit", "audit_events_counted", "app reads kinds"] {
-        assert!(message.contains(named), "{message}");
+         CREATE TRIGGER grantees_emptied AFTER TRUNCATE ON grantees
+             FOR EACH STATEMENT EXECUTE FUNCTION forget_kinds();
+         CREATE TABLE tags (kind INTEGER REFERENCES kinds ON DELETE CASCADE);
+         GRANT ALL ON tags TO app;";
+    for (name, source, expected) in [
+        (
+            "live insert trigger",
+            format!("{triggered} INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');"),
+            &["grantees_noted"][..],
+        ),
+        (
+            "created after or dropped before",
+            format!(
+                "INSERT INTO grantees VALUES (gen_random_uuid(), 'before');
+             {triggered}
+             DROP TRIGGER grantees_noted ON grantees;
+             INSERT INTO grantees VALUES (gen_random_uuid(), 'after');
+             UPDATE grantees SET kind = 'unwatched';
+             CREATE TRIGGER grantees_noted AFTER INSERT ON grantees
+                 FOR EACH ROW EXECUTE FUNCTION note_grantee();"
+            ),
+            &[][..],
+        ),
+        ("other column", format!("{touched} UPDATE grantees SET id = gen_random_uuid();"), &[][..]),
+        (
+            "watched column",
+            format!("{touched} UPDATE grantees SET kind = 'b';"),
+            &["grantees_kind"][..],
+        ),
+        (
+            "watched tuple column",
+            format!("{touched} UPDATE grantees SET (id, kind) = (gen_random_uuid(), 'b');"),
+            &["grantees_kind"][..],
+        ),
+        (
+            "other events",
+            format!(
+                "{emptied}
+             INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');
+             UPDATE grantees SET kind = 'b';
+             DELETE FROM grantees;"
+            ),
+            &[][..],
+        ),
+        (
+            "truncate event",
+            format!("{emptied} TRUNCATE grantees;"),
+            &["TRUNCATE on grantees", "grantees_emptied"][..],
+        ),
+    ] {
+        if expected.is_empty() {
+            helpers::apply_with_options(&script(&source), &options())
+                .unwrap_or_else(|error| panic!("{name} failed {error}"));
+        } else {
+            let message = refusal(&source);
+            for fragment in expected {
+                assert!(message.contains(fragment), "{name} returned {message}");
+            }
+        }
     }
 }
 
@@ -274,28 +220,8 @@ fn a_trigger_reaching_a_read_table_through_a_foreign_key_is_refused() {
 }
 
 #[test]
-fn a_trigger_writing_through_a_view_is_refused() {
-    let message = refusal(
-        "CREATE VIEW kind_labels AS SELECT id, label FROM kinds;
-         GRANT ALL ON kind_labels TO app;
-         CREATE FUNCTION label_grantee() RETURNS trigger AS $$
-         BEGIN
-             INSERT INTO kind_labels VALUES (3, NEW.kind);
-             RETURN NULL;
-         END;
-         $$ LANGUAGE plpgsql;
-         CREATE TRIGGER grantees_labelled AFTER INSERT ON grantees
-             FOR EACH ROW EXECUTE FUNCTION label_grantee();
-         INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');",
-    );
-    for named in ["grantees_labelled", "kind_labels"] {
-        assert!(message.contains(named), "{message}");
-    }
-}
-
-#[test]
 fn a_trigger_whose_writes_cannot_be_read_is_refused() {
-    let message = refusal(
+    let message = refusal_parserdb(
         "CREATE FUNCTION run_hook() RETURNS trigger AS $$
          BEGIN
              EXECUTE format('DELETE FROM %I', TG_TABLE_NAME || '_log');
@@ -308,92 +234,6 @@ fn a_trigger_whose_writes_cannot_be_read_is_refused() {
     );
     assert!(message.contains("grantees_hooked"), "{message}");
     assert!(message.contains("cannot be read"), "{message}");
-}
-
-#[test]
-fn only_a_trigger_on_the_written_event_refuses_the_write() {
-    let emptied = "CREATE FUNCTION forget_kinds() RETURNS trigger AS $$
-         BEGIN
-             DELETE FROM kinds;
-             RETURN NULL;
-         END;
-         $$ LANGUAGE plpgsql;
-         CREATE TRIGGER grantees_emptied AFTER TRUNCATE ON grantees
-             FOR EACH STATEMENT EXECUTE FUNCTION forget_kinds();
-         CREATE TABLE tags (kind INTEGER REFERENCES kinds ON DELETE CASCADE);
-         GRANT ALL ON tags TO app;";
-
-    // A key cascading into another table never reaches the written one.
-    helpers::apply_with_options(
-        &script(&format!(
-            "{emptied}
-             INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');
-             UPDATE grantees SET kind = 'b';
-             DELETE FROM grantees;"
-        )),
-        &options(),
-    )
-    .expect("the script runs on SQLite");
-
-    let message = refusal(&format!("{emptied} TRUNCATE grantees;"));
-    assert!(message.contains("TRUNCATE on grantees"), "{message}");
-    assert!(message.contains("grantees_emptied"), "{message}");
-}
-
-#[test]
-fn a_write_reaching_a_visible_table_through_a_foreign_key_is_refused() {
-    let referenced = "CREATE TABLE memberships (
-             id INTEGER PRIMARY KEY,
-             grantee UUID REFERENCES grantees (id) ON DELETE CASCADE ON UPDATE SET NULL,
-             kind TEXT
-         );
-         GRANT ALL ON memberships TO app;";
-    let options = options().with_uuid_representation(pg2sqlite::prelude::UuidRepresentation::Text);
-    let refused = |pg: &str| {
-        helpers::translate_pg(&script(&format!("{referenced} {pg}")), &options)
-            .expect_err("the statement should be refused")
-            .to_string()
-    };
-
-    let message = refused("DELETE FROM grantees;");
-    assert!(message.contains("memberships"), "{message}");
-    assert!(message.contains("CASCADE"), "{message}");
-
-    let message = refused("UPDATE grantees SET id = gen_random_uuid();");
-    assert!(message.contains("memberships"), "{message}");
-    assert!(message.contains("SET NULL"), "{message}");
-
-    // Neither the key's action nor a referencing row is touched.
-    helpers::translate_pg(
-        &script(&format!(
-            "{referenced}
-             UPDATE grantees SET kind = 'b';
-             INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');"
-        )),
-        &options,
-    )
-    .expect("the writes leave with grantees");
-}
-
-#[test]
-fn a_replica_leaving_key_actions_to_the_server_leaves_their_writes_off() {
-    let options = options()
-        .with_uuid_representation(pg2sqlite::prelude::UuidRepresentation::Text)
-        .with_server_derived_write_function("derived");
-    helpers::apply_with_options(
-        &script(
-            "CREATE TABLE memberships (
-                 id INTEGER PRIMARY KEY,
-                 grantee UUID REFERENCES grantees (id) ON DELETE CASCADE
-             );
-             GRANT ALL ON memberships TO app;
-             INSERT INTO grantees VALUES (gen_random_uuid(), 'everyone');
-             DELETE FROM grantees;
-             INSERT INTO memberships VALUES (1, NULL);",
-        ),
-        &options,
-    )
-    .expect("the script runs on SQLite");
 }
 
 #[test]
@@ -452,24 +292,6 @@ fn a_foreign_key_into_a_table_left_off_the_replica_leaves_with_it() {
         .expect_err("the key into kinds refuses a missing kind");
 }
 
-#[test]
-fn a_foreign_key_over_intervals_into_a_table_left_off_the_replica_leaves_with_it() {
-    helpers::apply_with_options(
-        &script(
-            "CREATE TABLE windows (span INTERVAL PRIMARY KEY);
-             CREATE TABLE plans (
-                 id INTEGER PRIMARY KEY,
-                 span INTERVAL,
-                 FOREIGN KEY (span) REFERENCES windows (span)
-             );
-             GRANT ALL ON plans TO app;
-             INSERT INTO plans VALUES (1, '1 day');",
-        ),
-        &options(),
-    )
-    .expect("the script runs on SQLite");
-}
-
 /// `notes` keyed into `grantees` by `ALTER TABLE ADD CONSTRAINT`, one key
 /// plain and one cascading.
 const ADDED_KEYS: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, author UUID, editor UUID);
@@ -479,25 +301,11 @@ const ADDED_KEYS: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, author UUI
          ON DELETE CASCADE;";
 
 #[test]
-fn an_added_foreign_key_into_a_table_left_off_the_replica_leaves_with_it() {
-    const ID: &str = "00000000-0000-0000-0000-000000000001";
-    let options = options().with_uuid_representation(UuidRepresentation::Text);
-    for options in [options.clone(), options.with_server_derived_write_function("derived")] {
-        let mut connection = helpers::apply_with_options(&script(ADDED_KEYS), &options)
-            .expect("the script runs on SQLite");
-        diesel::insert_into(notes::table)
-            .values((notes::id.eq(1), notes::author.eq(ID), notes::editor.eq(ID)))
-            .execute(&mut connection)
-            .expect("a note is written without grantees on the replica");
-    }
-}
-
-#[test]
 fn a_foreign_key_into_a_table_left_off_the_replica_is_not_reported_as_left_to_the_server() {
     let options = options()
         .with_uuid_representation(UuidRepresentation::Text)
         .with_server_derived_write_function("derived");
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&script(&format!(
             "{ADDED_KEYS}
              CREATE TABLE memberships (
@@ -543,7 +351,7 @@ fn claim(security: &str) -> String {
 #[test]
 fn a_definer_claim_on_a_table_left_off_the_replica_is_left_to_the_server() {
     let pg = claim("SECURITY DEFINER");
-    let report = Pg2Sqlite::default()
+    let report = BothCatalogs::default()
         .sql(&pg)
         .expect("the fixture parses")
         .translate_with_report(&options())

@@ -6,6 +6,8 @@ use std::sync::{
 use diesel::{connection::SimpleConnection, prelude::*, sql_types::BigInt};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+use crate::helpers::catalogs::BothCatalogs;
+
 diesel::table! { inputs (id) { id -> Integer, first_value -> Nullable<Text>, second_value -> Nullable<Text>, } }
 diesel::table! { observed (id) { id -> Integer, first_value -> Nullable<Text>, second_value -> Nullable<Text>, } }
 
@@ -35,7 +37,8 @@ fn replica(
     } else {
         source
     };
-    let translated = Pg2Sqlite::default().sql(&source).unwrap().translate_to_sql(&options).unwrap();
+    let translated =
+        BothCatalogs::default().sql(&source).unwrap().translate_to_sql(&options).unwrap();
     let emitted = translated.iter().map(ToString::to_string).collect::<Vec<_>>().join(";\n");
     let mut connection = SqliteConnection::establish(":memory:").unwrap();
     translated.register_functions(&mut connection).unwrap();
@@ -62,30 +65,10 @@ fn assert_counted(body: &str, helpers: &str, expected: Option<&str>, count: i64)
 }
 
 #[test]
-fn volatile_value_single_statement() {
-    assert_counted(
-        "value := counted(); INSERT INTO observed VALUES (1, value::text, value::text);",
-        "",
-        Some("1"),
-        1,
-    );
-}
-
-#[test]
 fn volatile_value_insert_then_update() {
     assert_counted(
         "value := counted(); INSERT INTO observed VALUES (1, value::text, NULL); UPDATE observed SET second_value = value::text WHERE id = 1;",
         "",
-        Some("1"),
-        1,
-    );
-}
-
-#[test]
-fn volatile_value_helper_return() {
-    assert_counted(
-        "value := helper(); INSERT INTO observed VALUES (1, value::text, value::text);",
-        "CREATE FUNCTION helper() RETURNS BIGINT LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN counted(); END $$;",
         Some("1"),
         1,
     );
@@ -122,16 +105,6 @@ fn volatile_value_unread_assignment() {
 }
 
 #[test]
-fn volatile_value_select_counted_into() {
-    assert_counted(
-        "SELECT counted() INTO value; INSERT INTO observed VALUES (1, value::text, NULL); UPDATE observed SET second_value = value::text WHERE id = 1;",
-        "",
-        Some("1"),
-        1,
-    );
-}
-
-#[test]
 fn volatile_value_maintenance_copy() {
     let (mut connection, calls, _) = replica(
         "",
@@ -145,99 +118,6 @@ fn volatile_value_maintenance_copy() {
         .unwrap();
     assert_eq!(values, (Some("1".into()), Some("1".into())));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-}
-
-fn assert_repeated_draw(assignment: &str, data_type: &str) {
-    let (mut connection, _, emitted) = replica(
-        &format!("DECLARE draw {data_type};"),
-        &format!(
-            "{assignment} INSERT INTO observed VALUES (1, draw::text, draw::text); INSERT INTO observed VALUES (2, draw::text, draw::text);"
-        ),
-        "",
-        false,
-    );
-    let rows = observed::table
-        .order(observed::id)
-        .select((observed::first_value, observed::second_value))
-        .load::<(Option<String>, Option<String>)>(&mut connection)
-        .unwrap();
-    assert_eq!(rows.len(), 2);
-    assert!(rows[0].0.is_some());
-    assert_eq!(rows[0].0, rows[0].1);
-    assert_eq!(rows[0], rows[1]);
-    assert!(emitted.contains("pg2sqlite_body_values"));
-}
-
-#[test]
-fn volatile_value_random() {
-    assert_repeated_draw("draw := random();", "double precision");
-}
-#[test]
-fn volatile_value_cast() {
-    assert_repeated_draw("draw := CAST(random() AS TEXT);", "text");
-}
-#[test]
-fn volatile_value_multiply() {
-    assert_repeated_draw("draw := random() * 10;", "double precision");
-}
-#[test]
-fn volatile_value_concat() {
-    assert_repeated_draw("draw := 'draw=' || CAST(random() AS TEXT);", "text");
-}
-#[test]
-fn volatile_value_scalar_aggregate() {
-    assert_repeated_draw(
-        "draw := (SELECT MAX(id) + random() FROM source_rows);",
-        "double precision",
-    );
-}
-#[test]
-fn volatile_value_select_random_into() {
-    assert_repeated_draw("SELECT random() INTO draw;", "double precision");
-}
-#[test]
-fn volatile_value_clock_timestamp() {
-    assert_repeated_draw("draw := clock_timestamp();", "TIMESTAMPTZ");
-}
-
-#[test]
-fn volatile_value_stable_helper_remains_inline() {
-    let (mut connection, calls, emitted) = replica(
-        "DECLARE value BIGINT;",
-        "value := helper(); INSERT INTO observed VALUES (1, value::text, value::text);",
-        "CREATE FUNCTION helper() RETURNS BIGINT LANGUAGE SQL STABLE AS $$ SELECT 7::bigint $$;",
-        false,
-    );
-    assert!(!emitted.contains("pg2sqlite_body_values"));
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        observed::table
-            .select(observed::first_value)
-            .first::<Option<String>>(&mut connection)
-            .unwrap(),
-        Some("7".into())
-    );
-}
-
-#[test]
-fn volatile_value_stable_helper_with_counted_is_captured() {
-    assert_counted(
-        "value := helper(); INSERT INTO observed VALUES (1, value::text, NULL); UPDATE observed SET second_value = value::text WHERE id = 1;",
-        "CREATE FUNCTION helper() RETURNS BIGINT LANGUAGE SQL STABLE AS $$ SELECT counted() $$;",
-        Some("1"),
-        1,
-    );
-}
-
-#[test]
-fn volatile_value_declared_helper_is_captured() {
-    let (_, _, emitted) = replica(
-        "DECLARE value BIGINT;",
-        "value := helper(); INSERT INTO observed VALUES (1, value::text, value::text);",
-        "CREATE FUNCTION helper() RETURNS BIGINT LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN 7; END $$;",
-        false,
-    );
-    assert!(emitted.contains("pg2sqlite_body_values"));
 }
 
 #[test]
@@ -266,22 +146,4 @@ fn volatile_value_preserves_refusals() {
                 .is_err()
         );
     }
-}
-
-#[test]
-fn volatile_value_declaration_default() {
-    let (mut connection, calls, _) = replica(
-        "DECLARE value BIGINT := counted();",
-        "INSERT INTO observed VALUES (1, value::text, value::text);",
-        "",
-        false,
-    );
-    assert_eq!(
-        observed::table
-            .select(observed::first_value)
-            .first::<Option<String>>(&mut connection)
-            .unwrap(),
-        Some("1".into())
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

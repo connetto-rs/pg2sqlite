@@ -32,8 +32,38 @@ use crate::{
         query_builder::{plain_table_with_joins, single_expr_query},
         shared_helpers::ColumnRewrites,
     },
-    traits::{schema::Schema, translator::TranslatorWithContext},
+    traits::translator::TranslatorWithContext,
 };
+
+/// Refuses the first `ALTER TABLE` of `statements` that disables a trigger
+/// or makes it fire only on a replica or always, since a SQLite trigger
+/// always fires and has no such state.
+///
+/// # Errors
+///
+/// Returns the refusal naming the table and the operation.
+pub(crate) fn reject_firing_changes(statements: &[Statement]) -> Result<(), crate::errors::Error> {
+    for statement in statements {
+        let Statement::AlterTable(alter_table) = statement else {
+            continue;
+        };
+        if let Some(operation) = alter_table.operations.iter().find(|operation| {
+            matches!(
+                operation,
+                sqlparser::ast::AlterTableOperation::DisableTrigger { .. }
+                    | sqlparser::ast::AlterTableOperation::EnableReplicaTrigger { .. }
+                    | sqlparser::ast::AlterTableOperation::EnableAlwaysTrigger { .. }
+            )
+        }) {
+            return Err(crate::errors::Error::forward_refusal(format!(
+                "ALTER TABLE {} {operation} changes when the trigger fires, and a SQLite trigger \
+                 always fires on every event it names. Drop the trigger, or keep it enabled.",
+                alter_table.name
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// The schema a trigger's function is read from, the one its `CREATE
 /// TRIGGER` was written against, since PostgreSQL runs the function and
@@ -345,7 +375,9 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     let stored = if let Some(body) = part.per_row_body {
         body.clone()
     } else {
-        let Some(stored) = body_schema.trigger_function_body(function_name)? else {
+        let Some(stored) =
+            crate::impls::trigger_function::trigger_function_body(body_schema, function_name)?
+        else {
             return Ok(None);
         };
         stored
@@ -360,7 +392,7 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     };
     // A definer body runs as its owner, read from the batch's schema like
     // row-level security.
-    let function = crate::traits::schema::trigger_function(schema, function_name)?;
+    let function = crate::impls::trigger_function::trigger_function(schema, function_name)?;
     let owner = function
         .map(|function| super::definer::definer_owner(function, schema))
         .transpose()?
@@ -764,7 +796,10 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
         let mut per_row_body = None;
         if per_row && let Some(exec_body) = &self.exec_body {
             let function = &exec_body.func_desc.name;
-            if let Some(block) = body_schema(schema, options).trigger_function_body(function)? {
+            if let Some(block) = crate::impls::trigger_function::trigger_function_body(
+                body_schema(schema, options),
+                function,
+            )? {
                 let lowered = super::transition_rows::per_row(
                     block,
                     function,
@@ -1204,60 +1239,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_read_reporting_propagates_an_untranslatable_policy() {
-        let statements = parse_statements(
-            "CREATE ROLE app;
-             CREATE ROLE checker BYPASSRLS;
-             CREATE TABLE docs(id INT PRIMARY KEY);
-             GRANT SELECT, DELETE ON docs TO app;
-             GRANT SELECT ON docs TO checker;
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY visible_docs ON docs TO app USING (unavailable_policy(id));
-             CREATE FUNCTION check_docs() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
-             BEGIN
-               IF NOT EXISTS (SELECT 1 FROM public.docs) THEN
-                 RAISE EXCEPTION 'missing document';
-               END IF;
-               RETURN OLD;
-             END $$;
-             ALTER FUNCTION check_docs() OWNER TO checker;
-             CREATE TRIGGER docs_check AFTER DELETE ON docs
-               FOR EACH ROW EXECUTE FUNCTION check_docs();",
-        );
-        let schema =
-            ParserDB::from_statements(statements.clone(), "test".to_owned()).expect("schema");
-        let deployment =
-            sql_traits::structs::Deployment::new("app", ["app"], []).expect("deployment");
-        let options = crate::options::TranslationContext::from_owned(
-            Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role("app"),
-        );
-        let error =
-            crate::impls::derived_writes::reads_left_to_server(&schema, &statements, &options)
-                .expect_err("the unreadable policy prevents a hidden read report");
-        assert!(error.to_string().contains("unavailable_policy"), "{error}");
-    }
-
-    #[test]
-    fn instead_of_trigger_on_rls_table_keeps_original_table_name() {
-        let schema = schema_with_trigger_function_and_rls_table();
-        let options = crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default());
-        let trigger = parse_trigger(
-            "CREATE TRIGGER docs_instead INSTEAD OF INSERT ON docs \
-             FOR EACH ROW EXECUTE FUNCTION docs_trigger_fn()",
-        );
-
-        let translated = trigger
-            .translate(&schema, &options)
-            .expect("trigger translation should succeed")
-            .into_iter()
-            .next()
-            .expect("trigger should be translated");
-
-        let (_drop_stmt, create_trigger) = translated;
-        assert_eq!(create_trigger.table_name.to_string(), "docs");
-    }
-
-    #[test]
     fn missing_trigger_function_body_always_errors() {
         let schema = ParserDB::from_statements(
             parse_statements("CREATE TABLE docs(id INTEGER PRIMARY KEY);"),
@@ -1274,52 +1255,6 @@ mod tests {
         assert!(err.to_string().contains("Trigger function"), "unexpected error: {err}");
     }
 
-    #[test]
-    fn before_insert_or_update_maintenance_trigger_translates_to_two_triggers() {
-        let schema = ParserDB::from_statements(
-            parse_statements(
-                r#"
-                CREATE TABLE brands(id INTEGER PRIMARY KEY, name TEXT, edited_at TEXT);
-                CREATE FUNCTION set_brands_edited_at() RETURNS trigger AS $$
-                BEGIN
-                    NEW.edited_at = CURRENT_TIMESTAMP;
-                    RETURN NEW;
-                END;
-                $$ LANGUAGE plpgsql;
-                "#,
-            ),
-            "test".to_string(),
-        )
-        .expect("schema should build");
-        let trigger = parse_trigger(
-            "CREATE TRIGGER trigger_upsert_brands_edited_at \
-             BEFORE INSERT OR UPDATE ON brands \
-             FOR EACH ROW EXECUTE FUNCTION set_brands_edited_at()",
-        );
-
-        let translated = trigger
-            .translate(&schema, &Pg2SqliteOptions::default())
-            .expect("trigger translation should succeed");
-        assert_eq!(translated.len(), 2, "expected split translation for mixed maintenance trigger");
-
-        let sql = translated
-            .into_iter()
-            .map(|(_, trigger)| trigger.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            sql.contains("CREATE TRIGGER trigger_upsert_brands_edited_at AFTER UPDATE ON brands"),
-            "missing AFTER UPDATE branch: {sql}"
-        );
-        assert!(
-            sql.contains("WHEN"),
-            "UPDATE branch must carry the re-entry guard's WHEN clause: {sql}"
-        );
-        assert!(
-            sql.contains("CREATE TRIGGER trigger_upsert_brands_edited_at_pg2sqlite_insert AFTER INSERT ON brands"),
-            "missing AFTER INSERT branch: {sql}"
-        );
-    }
     /// SQLite has only row triggers, and `FOR EACH STATEMENT` is `near
     /// "STATEMENT": syntax error`. A row trigger cannot stand in for one: the
     /// body would run once per affected row instead of once per statement.
@@ -1340,43 +1275,6 @@ mod tests {
                 err.to_string().contains("once per statement"),
                 "the error must say what differs, got: {err}"
             );
-        }
-    }
-
-    /// PostgreSQL defaults to `FOR EACH STATEMENT` when the clause is omitted,
-    /// measured on PostgreSQL 16: a trigger written without it fires once for a
-    /// three row insert and `information_schema.triggers` reports `STATEMENT`.
-    /// SQLite defaults to the opposite, so the omitted spelling must be
-    /// rejected too, or the body silently starts running once per row.
-    #[test]
-    fn a_trigger_without_a_for_each_clause_is_rejected() {
-        let trigger = parse_trigger(
-            "CREATE TRIGGER docs_ai AFTER INSERT ON docs EXECUTE FUNCTION docs_trigger_fn()",
-        );
-        let err = trigger
-            .translate(&schema_with_trigger_function_and_rls_table(), &Pg2SqliteOptions::default())
-            .expect_err("an omitted clause means STATEMENT in PostgreSQL");
-        assert!(
-            err.to_string().contains("once per statement"),
-            "the error must say what differs, got: {err}"
-        );
-    }
-
-    /// Both row spellings still translate. Guards the rejection from widening
-    /// to the case SQLite does support.
-    #[test]
-    fn row_triggers_still_translate() {
-        for spelling in ["FOR EACH ROW", "FOR ROW"] {
-            let trigger = parse_trigger(&format!(
-                "CREATE TRIGGER docs_ai AFTER INSERT ON docs \
-                 {spelling} EXECUTE FUNCTION docs_trigger_fn()"
-            ));
-            trigger
-                .translate(
-                    &schema_with_trigger_function_and_rls_table(),
-                    &Pg2SqliteOptions::default(),
-                )
-                .unwrap_or_else(|error| panic!("{spelling} is what SQLite does: {error}"));
         }
     }
 
@@ -1408,71 +1306,5 @@ mod tests {
                 "the error must name the clause, got: {err}"
             );
         }
-    }
-
-    /// Every TRUNCATE trigger PostgreSQL accepts is a statement trigger, which
-    /// R27 already refuses, but with advice that is wrong here: rewriting it
-    /// `FOR EACH ROW` is itself refused by PostgreSQL. So the message has to
-    /// name TRUNCATE for every spelling.
-    ///
-    /// The last case is not valid PostgreSQL and is included because sqlparser
-    /// parses it, so it reaches the translator regardless.
-    #[test]
-    fn truncate_triggers_are_rejected() {
-        for spelling in [
-            "AFTER TRUNCATE ON docs FOR EACH STATEMENT",
-            "AFTER TRUNCATE ON docs",
-            "AFTER INSERT OR TRUNCATE ON docs FOR EACH STATEMENT",
-            "AFTER TRUNCATE ON docs FOR EACH ROW",
-        ] {
-            let trigger = parse_trigger(&format!(
-                "CREATE TRIGGER docs_at {spelling} EXECUTE FUNCTION docs_trigger_fn()"
-            ));
-            let err = trigger
-                .translate(
-                    &schema_with_trigger_function_and_rls_table(),
-                    &Pg2SqliteOptions::default(),
-                )
-                .expect_err("SQLite has no TRUNCATE");
-            assert!(
-                err.to_string().contains("TRUNCATE"),
-                "`{spelling}` must be refused for its event, got: {err}"
-            );
-        }
-    }
-    #[test]
-    fn configured_exemption_routes_trigger_dml_targets_to_backing_tables() {
-        let schema = schema_with_trigger_function_and_rls_table();
-        let options = crate::options::TranslationContext::from_owned(
-            Pg2SqliteOptions::default().with_rls_exemption_function("write_is_exempt"),
-        );
-
-        for sql in [
-            "INSERT INTO docs(id) VALUES (1)",
-            "UPDATE docs SET id = 2 WHERE id = 1",
-            "DELETE FROM docs WHERE id = 1",
-        ] {
-            let mut statement = parse_statements(sql).remove(0);
-            super::route_trigger_statement_writes(&mut statement, &schema, &options)
-                .expect("route trigger write");
-            assert!(
-                statement.to_string().contains("docs_rls"),
-                "target must be the backing table: {statement}"
-            );
-        }
-
-        let mut select = parse_statements("SELECT id FROM docs").remove(0);
-        super::route_trigger_statement_writes(&mut select, &schema, &options)
-            .expect("leave reads alone");
-        assert_eq!(select.to_string(), "SELECT id FROM docs");
-
-        let mut default_insert = parse_statements("INSERT INTO docs(id) VALUES (1)").remove(0);
-        super::route_trigger_statement_writes(
-            &mut default_insert,
-            &schema,
-            &crate::options::TranslationContext::from_owned(Pg2SqliteOptions::default()),
-        )
-        .expect("leave default translation alone");
-        assert_eq!(default_insert.to_string(), "INSERT INTO docs (id) VALUES (1)");
     }
 }

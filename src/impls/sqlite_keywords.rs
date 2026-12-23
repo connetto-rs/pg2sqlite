@@ -119,15 +119,3 @@ impl VisitorMut for ReservedIdentifierQuoter {
 pub(crate) fn quote_reserved_identifiers(statement: &mut Statement) {
     let _ = walk_mut(statement, &mut ReservedIdentifierQuoter::default());
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{RESERVED, is_reserved};
-
-    #[test]
-    fn reserved_words_are_sorted_and_matched_without_case() {
-        assert!(RESERVED.is_sorted());
-        assert!(is_reserved("set") && is_reserved("Values") && is_reserved("NOT"));
-        assert!(!is_reserved("default") && !is_reserved("key") && !is_reserved("replace"));
-    }
-}

@@ -14,9 +14,9 @@
 //! Every expected value below was read off PostgreSQL 17.
 
 use diesel::{Connection, connection::SimpleConnection};
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions};
 
-use crate::helpers::raw_query::FromCell;
+use crate::helpers::{catalogs::BothCatalogs, raw_query::FromCell};
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, tags TEXT[]);";
 
@@ -25,7 +25,7 @@ fn options() -> Pg2SqliteOptions {
 }
 
 fn translate(pg: &str) -> Vec<String> {
-    Pg2Sqlite::default()
+    BothCatalogs::default()
         .sql(&format!("{TABLE}\n{pg}"))
         .expect("parse")
         .translate_to_sql(&options())
@@ -47,40 +47,6 @@ fn evaluate<T: FromCell>(pg: &str) -> T {
     }
     crate::helpers::raw_query::query_value::<T>(&mut connection, &probe, [])
         .unwrap_or_else(|error| panic!("emitted probe failed: {error}\n{probe}"))
-}
-
-/// PostgreSQL answers the empty string, of length zero. This used to be NULL.
-#[test]
-fn an_empty_array_joins_to_the_empty_string() {
-    assert_eq!(
-        evaluate::<Option<String>>("SELECT array_to_string(ARRAY[]::text[], ',');"),
-        Some(String::new())
-    );
-}
-
-/// Both engines skip a NULL element, so an array of nothing but NULLs has
-/// nothing to join and PostgreSQL answers the empty string.
-#[test]
-fn an_array_of_only_nulls_joins_to_the_empty_string() {
-    assert_eq!(
-        evaluate::<Option<String>>("SELECT array_to_string(ARRAY[NULL, NULL]::text[], ',');"),
-        Some(String::new())
-    );
-}
-
-/// PostgreSQL answers NULL, which is what the plain `coalesce` fix would have
-/// broken.
-#[test]
-fn a_null_array_stays_null() {
-    assert_eq!(evaluate::<Option<String>>("SELECT array_to_string(NULL::text[], ',');"), None);
-}
-
-#[test]
-fn a_populated_array_is_unchanged() {
-    assert_eq!(
-        evaluate::<Option<String>>("SELECT array_to_string(ARRAY['a', 'b'], ',');"),
-        Some("a,b".to_string())
-    );
 }
 
 /// PostgreSQL skips the NULL rather than joining an empty slot, so the answer

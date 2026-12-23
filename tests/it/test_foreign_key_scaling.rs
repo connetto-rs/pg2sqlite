@@ -6,8 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
+
+use crate::helpers::catalogs::BothCatalogs;
 
 /// Each child declares two keys into a parent hiding rows from `app`.
 fn schema(children: usize, children_per_parent: usize) -> String {
@@ -51,7 +53,7 @@ fn options() -> Pg2SqliteOptions {
 fn a_hub_emits_one_merged_trigger_per_event() {
     let children = 35;
     let sql = schema(children, children);
-    let script = Pg2Sqlite::default().sql(&sql).unwrap().translate_to_sql(&options()).unwrap();
+    let script = BothCatalogs::default().sql(&sql).unwrap().translate_to_sql(&options()).unwrap();
     for event in ["update", "delete"] {
         let prefix = format!("CREATE TRIGGER parent_0_pg2sqlite_after_{event} ");
         let mut triggers = script.iter().filter(|statement| statement.starts_with(&prefix));
@@ -68,7 +70,7 @@ fn a_savepoint_separates_parent_trigger_rebuilds() {
     let source =
         schema(2, 2).replace("CREATE TABLE child_1", "SAVEPOINT boundary; CREATE TABLE child_1");
     let sql = format!("BEGIN; {source}RELEASE SAVEPOINT boundary; COMMIT;");
-    let script = Pg2Sqlite::default().sql(&sql).unwrap().translate_to_sql(&options()).unwrap();
+    let script = BothCatalogs::default().sql(&sql).unwrap().translate_to_sql(&options()).unwrap();
     let statements = script.into_vec();
     let boundary =
         statements.iter().position(|statement| statement.starts_with("SAVEPOINT")).unwrap();
@@ -83,7 +85,7 @@ fn a_savepoint_separates_parent_trigger_rebuilds() {
 fn translation_time(children: usize) -> Duration {
     let sql = schema(children, 5);
     let options = options();
-    let translator = Pg2Sqlite::default().sql(&sql).unwrap();
+    let translator = BothCatalogs::default().sql(&sql).unwrap();
     let start = Instant::now();
     translator.translate(&options).unwrap();
     start.elapsed()

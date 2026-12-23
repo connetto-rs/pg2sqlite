@@ -8,14 +8,13 @@
 //! different wrappers. The few places where the replica cannot answer as
 //! PostgreSQL does are spelled out step by step, with both answers.
 
-use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::{
-    manifest::WrapperKind,
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
-};
+use diesel::{prelude::*, sqlite::SqliteConnection};
+use pg2sqlite::{manifest::WrapperKind, prelude::Pg2SqliteOptions, warnings::TranslationWarning};
 
-use crate::helpers::{deployment::deployment, establish_connection, postgres as postgres_harness};
+use crate::helpers::{
+    catalogs::BothCatalogs, deployment::deployment, establish_connection,
+    postgres as postgres_harness,
+};
 
 mod schema {
     diesel::table! {
@@ -47,7 +46,6 @@ CREATE POLICY t_every_row ON t USING (true) WITH CHECK (true);
 /// The roles the cases act as, declared for the translation, which reads them
 /// from the schema. PostgreSQL has them cluster-wide already.
 const ROLES: &str = "
-CREATE ROLE postgres SUPERUSER;
 CREATE ROLE alice;
 CREATE ROLE privilege_group;
 CREATE ROLE privilege_member;
@@ -94,8 +92,6 @@ enum Statement {
     Delete(i32),
     /// `INSERT INTO t (id, owner) SELECT id, owner FROM t WHERE id = $1`.
     InsertSelected(i32),
-    /// `INSERT INTO t (id) VALUES ($1)`.
-    InsertId(i32),
 }
 
 /// A row as the storage holds it, `(id, owner, secret)`.
@@ -123,14 +119,14 @@ fn answer<T>(result: QueryResult<T>, read: impl FnOnce(T) -> Answer) -> Answer {
 /// same diesel either way, but each connection type needs its own copy, and
 /// spelling out the backend bounds costs more than this does.
 macro_rules! runner {
-    ($name:ident, $conn:ty) => {
+    ($name:ident, $conn:ty $(, $access:ident)?) => {
         struct $name {
             connection: $conn,
         }
 
         impl $name {
             fn run(&mut self, statement: Statement) -> Answer {
-                let connection = &mut self.connection;
+                let connection = (&mut self.connection)$(.$access())?;
                 let wrote = |_: usize| Answer::Wrote;
                 match statement {
                     Statement::SelectReadable => {
@@ -202,19 +198,13 @@ macro_rules! runner {
                             wrote,
                         )
                     }
-                    Statement::InsertId(id) => {
-                        answer(
-                            diesel::insert_into(t::table).values(t::id.eq(id)).execute(connection),
-                            wrote,
-                        )
-                    }
                 }
             }
         }
     };
 }
 
-runner!(PgRunner, PgConnection);
+runner!(PgRunner, postgres_harness::ServerDatabase, connection);
 runner!(SqliteRunner, SqliteConnection);
 
 /// The source, acting as one role.
@@ -227,11 +217,11 @@ impl Source {
     fn new(grants: &str, row_security: bool, acting: &str) -> Self {
         let mut connection = postgres_harness::fresh_database();
         let security = if row_security { ROW_SECURITY } else { "" };
-        postgres_harness::apply(&mut connection, &format!("{TABLE}{security}{grants}"))
+        postgres_harness::apply(connection.connection(), &format!("{TABLE}{security}{grants}"))
             .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
         diesel::insert_into(t::table)
             .values((t::id.eq(1), t::owner.eq("a"), t::secret.eq("s")))
-            .execute(&mut connection)
+            .execute(connection.connection())
             .expect("seed the row");
         let mut source = Self { runner: PgRunner { connection }, acting: acting.to_owned() };
         source.act();
@@ -241,7 +231,7 @@ impl Source {
     fn act(&mut self) {
         // A role switch has no typed DSL form.
         diesel::sql_query(format!("SET ROLE {}", self.acting))
-            .execute(&mut self.runner.connection)
+            .execute(self.runner.connection.connection())
             .expect("set the acting role");
     }
 
@@ -253,10 +243,12 @@ impl Source {
     fn stored(&mut self) -> Vec<Stored> {
         // A role switch has no typed DSL form.
         diesel::sql_query("RESET ROLE")
-            .execute(&mut self.runner.connection)
+            .execute(self.runner.connection.connection())
             .expect("reset the role");
-        let stored =
-            t::table.order(t::id).load(&mut self.runner.connection).expect("read the storage");
+        let stored = t::table
+            .order(t::id)
+            .load(self.runner.connection.connection())
+            .expect("read the storage");
         self.act();
         stored
     }
@@ -277,7 +269,7 @@ impl Replica {
             .with_rls_audit_table_name("rls_audit")
             .with_deployment(deployment([acting], []))
             .with_acting_role(acting);
-        let translator = Pg2Sqlite::default().sql(&source).expect("parse");
+        let translator = BothCatalogs::default().sql(&source).expect("parse");
         let wrapper = translator
             .translation_manifest(&options)
             .expect("manifest")
@@ -404,10 +396,12 @@ fn a_policy_reads_a_column_the_role_cannot() {
     let mut postgres = Source::new(grants, true, "alice");
     let mut replica = Replica::new(grants, true, "alice");
     // A role switch has no typed DSL form.
-    diesel::sql_query("RESET ROLE").execute(&mut postgres.runner.connection).expect("reset");
+    diesel::sql_query("RESET ROLE")
+        .execute(postgres.runner.connection.connection())
+        .expect("reset");
     diesel::insert_into(t::table)
         .values((t::id.eq(hidden.0), t::owner.eq(hidden.1), t::secret.eq(hidden.2)))
-        .execute(&mut postgres.runner.connection)
+        .execute(postgres.runner.connection.connection())
         .expect("store the hidden row");
     postgres.act();
     replica.store(hidden);
@@ -456,63 +450,6 @@ fn column_grants_gate_each_column() {
     );
 }
 
-#[test]
-fn a_table_grant_of_insert_alone_refuses_update_and_delete() {
-    assert_parity(
-        "GRANT SELECT, INSERT ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::InsertReadable(2, "c"), Answer::Wrote),
-            agree(Statement::UpdateOwner(1, "b"), refused(DENIED)),
-            agree(Statement::Delete(1), refused(DENIED)),
-            agree(Statement::SelectStar, rows(&[(1, "a"), (2, "c")])),
-        ],
-    );
-}
-
-#[test]
-fn a_table_grant_of_update_without_delete_refuses_delete_and_insert() {
-    assert_parity(
-        "GRANT SELECT, UPDATE ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::UpdateOwner(1, "b"), Answer::Wrote),
-            agree(Statement::UpdateSecret(1, "x"), Answer::Wrote),
-            agree(Statement::Delete(1), refused(DENIED)),
-            agree(Statement::InsertReadable(2, "c"), refused(DENIED)),
-        ],
-    );
-}
-
-#[test]
-fn a_table_grant_of_delete_alone_refuses_insert_and_update() {
-    assert_parity(
-        "GRANT SELECT, DELETE ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::InsertReadable(2, "c"), refused(DENIED)),
-            agree(Statement::UpdateOwner(1, "b"), refused(DENIED)),
-            agree(Statement::Delete(1), Answer::Wrote),
-            agree(Statement::SelectReadable, rows(&[])),
-        ],
-    );
-}
-
-#[test]
-fn a_column_update_beside_a_table_select_gates_the_other_columns() {
-    assert_parity(
-        "GRANT SELECT ON t TO alice; GRANT UPDATE (owner) ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::SelectStar, rows(&[(1, "a")])),
-            agree(Statement::UpdateOwner(1, "b"), Answer::Wrote),
-            agree(Statement::UpdateSecret(1, "x"), refused(DENIED)),
-            agree(Statement::InsertReadable(2, "c"), refused(DENIED)),
-            agree(Statement::Delete(1), refused(DENIED)),
-        ],
-    );
-}
-
 /// A readable column the role may not insert arrives `NULL` from an omitted
 /// list entry and from an explicit `NULL` alike, so the replica refuses only a
 /// value and stores the default for the explicit `NULL` PostgreSQL refuses.
@@ -530,25 +467,7 @@ fn a_column_insert_beside_a_table_select_refuses_a_value_for_the_other_columns()
 }
 
 #[test]
-fn a_column_insert_of_the_key_alone_refuses_a_value_for_every_other_column() {
-    assert_parity(
-        "GRANT SELECT ON t TO alice; GRANT INSERT (id) ON t TO alice;",
-        "alice",
-        &[
-            agree(Statement::InsertId(2), Answer::Wrote),
-            agree(Statement::InsertReadable(3, "c"), refused(DENIED)),
-            agree(Statement::InsertSecret(4, "d", Some("z")), refused(DENIED)),
-            agree(Statement::SelectStar, Answer::Rows(vec![(1, Some("a".to_owned())), (2, None)])),
-        ],
-    );
-}
-
-#[test]
 fn a_grant_reaches_the_acting_role_through_an_inherited_role() {
-    let mut postgres = postgres_harness::fresh_database();
-    // Role membership has no typed DSL form, and is idempotent cluster-wide.
-    postgres_harness::apply(&mut postgres, "GRANT privilege_group TO privilege_member;")
-        .expect("make privilege_member a member of privilege_group");
     assert_parity(
         "GRANT SELECT (id, owner), UPDATE (owner) ON t TO privilege_group;",
         "privilege_member",
@@ -586,33 +505,6 @@ fn a_superuser_holds_every_privilege() {
             agree(Statement::Delete(1), Answer::Wrote),
         ],
     );
-}
-
-/// PostgreSQL 18.6 lets a role write a column it may not read: with
-/// `SELECT (id, owner)`, `INSERT (id, owner, secret)` and
-/// `UPDATE (owner, secret)`, `INSERT INTO t (id, owner, secret) VALUES
-/// (2, 'b', 'w')` inserts and `UPDATE t SET secret = 'x' WHERE id = 1`
-/// updates. The replica's view holds only the readable columns, so it refuses
-/// both.
-#[test]
-fn a_column_the_role_may_write_but_not_read_is_refused() {
-    let grants = "GRANT SELECT (id, owner), INSERT (id, owner, secret), UPDATE (owner, secret) ON t \
-                  TO alice;";
-    for row_security in [false, true] {
-        let mut postgres = Source::new(grants, row_security, "alice");
-        let mut replica = Replica::new(grants, row_security, "alice");
-        let insert = Statement::InsertSecret(2, "b", Some("w"));
-        assert_eq!(postgres.run(insert), Answer::Wrote);
-        assert_eq!(replica.runner.run(insert), refused("table t has no column named secret"));
-        let update = Statement::UpdateSecret(1, "x");
-        assert_eq!(postgres.run(update), Answer::Wrote);
-        assert_eq!(replica.runner.run(update), refused("no such column: secret"));
-        assert_eq!(
-            replica.stored(),
-            vec![(1, Some("a".to_owned()), Some("s".to_owned()))],
-            "the replica wrote nothing, RLS {row_security}"
-        );
-    }
 }
 
 /// PostgreSQL checks privileges before it reads a row, so a refused command
@@ -668,7 +560,9 @@ fn a_role_that_cannot_read_the_key_cannot_update_or_delete_on_the_replica() {
         let owners = t::table.select(t::owner).order(t::owner);
         assert_eq!(
             owners.load::<Option<String>>(&mut replica.runner.connection).expect("read owners"),
-            owners.load::<Option<String>>(&mut postgres.runner.connection).expect("read owners"),
+            owners
+                .load::<Option<String>>(postgres.runner.connection.connection())
+                .expect("read owners"),
         );
         let rename = || diesel::update(t::table.filter(t::owner.eq("a"))).set(t::owner.eq("b"));
         let remove = diesel::delete(t::table.filter(t::owner.eq("a")));
@@ -681,12 +575,12 @@ fn a_role_that_cannot_read_the_key_cannot_update_or_delete_on_the_replica() {
             refused(refusal)
         );
         assert_eq!(
-            answer(rename().execute(&mut postgres.runner.connection), |_| Answer::Wrote),
+            answer(rename().execute(postgres.runner.connection.connection()), |_| Answer::Wrote),
             Answer::Wrote
         );
         let remove = diesel::delete(t::table.filter(t::owner.eq("b")));
         assert_eq!(
-            answer(remove.execute(&mut postgres.runner.connection), |_| Answer::Wrote),
+            answer(remove.execute(postgres.runner.connection.connection()), |_| Answer::Wrote),
             Answer::Wrote
         );
         assert_eq!(

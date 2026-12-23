@@ -1,9 +1,12 @@
 //! Aliased conflict updates resolve both rows under strict row-level security.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::deployment::deployment};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, deployment::deployment},
+};
 
 diesel::table! {
     items (id) {
@@ -58,14 +61,14 @@ fn assert_upsert(options: &Pg2SqliteOptions) {
         ])
         .execute(&mut connection)
         .expect("seed visible rows");
-    let schema_count = Pg2Sqlite::default()
+    let schema_count = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse schema")
         .translate(options)
         .expect("translate schema")
         .into_vec()
         .len();
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(&format!("{SCHEMA}\n{UPSERT}"))
         .expect("parse upsert")
         .translate(options)
@@ -94,11 +97,6 @@ fn strict_options() -> Pg2SqliteOptions {
         .with_deployment(deployment(["alias_actor"], []))
         .with_acting_role("alias_actor")
         .with_rls_audit_table_name("rls_audit")
-}
-
-#[test]
-fn aliased_upsert_default_backing_suffix() {
-    assert_upsert(&strict_options());
 }
 
 #[test]

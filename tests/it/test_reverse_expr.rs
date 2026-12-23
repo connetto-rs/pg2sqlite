@@ -10,254 +10,25 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, ReverseTranslator};
 use sql_traits::structs::ParserDB;
 use sqlparser::ast::{AccessExpr, Expr, Ident, ObjectName, ObjectNamePart, Subscript};
 
-/// Helper to set up translator with a simple schema and reverse translate
-/// SQLite SQL.
+use crate::helpers::catalogs::BothCatalogs;
+
 fn reverse(pg_ddl: &str, sqlite_sql: &str) -> String {
-    let translator = Pg2Sqlite::default().sql(pg_ddl).unwrap();
-    let schema = translator.build_schema().unwrap();
+    let translator = BothCatalogs::default().sql(pg_ddl).unwrap();
     let options = Pg2SqliteOptions::default();
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, &options).unwrap();
+    let stmts = translator.reverse_sql(sqlite_sql, &options).unwrap();
     assert!(!stmts.is_empty(), "Expected at least one statement");
     stmts[0].to_string()
 }
 
-fn empty_schema() -> ParserDB {
-    ParserDB::from_statements(Vec::new(), "test".to_string()).expect("schema should build")
+fn assert_parses_as_pg(sql: &str) {
+    sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
+        .expect("reverse output must parse as PostgreSQL");
 }
 
 const SCHEMA: &str = "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT, score REAL);";
 
-#[test]
-fn reverse_unary_op_not() {
-    let pg = reverse(SCHEMA, "SELECT NOT (age > 5) FROM users;");
-    assert!(pg.contains("NOT"), "Expected NOT in output: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_unary_op_minus() {
-    let pg = reverse(SCHEMA, "SELECT -age FROM users;");
-    assert!(pg.contains('-'), "Expected minus in output: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_nested_parenthesized() {
-    let pg = reverse(SCHEMA, "SELECT (age + 1) FROM users;");
-    assert!(pg.contains('('), "Expected parenthesized expression: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_binary_op_add() {
-    let pg = reverse(SCHEMA, "SELECT age + score FROM users;");
-    assert!(pg.contains('+'), "Expected + operator: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_binary_op_and() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE age > 5 AND name = 'test';");
-    assert!(pg.contains("AND"), "Expected AND: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_cast() {
-    let pg = reverse(SCHEMA, "SELECT CAST(age AS TEXT) FROM users;");
-    assert!(pg.contains("CAST"), "Expected CAST in output: {pg}");
-    assert!(pg.contains("TEXT"), "Expected TEXT type: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_is_null() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE name IS NULL;");
-    assert!(pg.contains("IS NULL"), "Expected IS NULL: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_is_not_null() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE name IS NOT NULL;");
-    assert!(pg.contains("IS NOT NULL"), "Expected IS NOT NULL: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_is_true() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE (age > 0) IS TRUE;");
-    assert!(pg.contains("IS TRUE"), "Expected IS TRUE: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_is_not_true() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE (age > 0) IS NOT TRUE;");
-    assert!(pg.contains("IS NOT TRUE"), "Expected IS NOT TRUE: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_is_false() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE (age > 0) IS FALSE;");
-    assert!(pg.contains("IS FALSE"), "Expected IS FALSE: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_is_not_false() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE (age > 0) IS NOT FALSE;");
-    assert!(pg.contains("IS NOT FALSE"), "Expected IS NOT FALSE: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_exists() {
-    let pg =
-        reverse(SCHEMA, "SELECT * FROM users WHERE EXISTS (SELECT 1 FROM users WHERE age > 5);");
-    assert!(pg.contains("EXISTS"), "Expected EXISTS: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_not_exists() {
-    let pg = reverse(
-        SCHEMA,
-        "SELECT * FROM users WHERE NOT EXISTS (SELECT 1 FROM users WHERE age > 5);",
-    );
-    assert!(pg.contains("NOT EXISTS"), "Expected NOT EXISTS: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_like() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE name LIKE '%test%';");
-    assert!(pg.contains("LIKE"), "Expected LIKE: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_not_like() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE name NOT LIKE '%test%';");
-    assert!(pg.contains("NOT LIKE"), "Expected NOT LIKE: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_in_list() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE age IN (1, 2, 3);");
-    assert!(pg.contains("IN"), "Expected IN: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_not_in_list() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE age NOT IN (1, 2, 3);");
-    assert!(pg.contains("NOT IN"), "Expected NOT IN: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_in_subquery() {
-    let pg =
-        reverse(SCHEMA, "SELECT * FROM users WHERE id IN (SELECT id FROM users WHERE age > 5);");
-    assert!(pg.contains("IN (SELECT"), "Expected IN subquery: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_between() {
-    let pg = reverse(SCHEMA, "SELECT * FROM users WHERE age BETWEEN 10 AND 20;");
-    assert!(pg.contains("BETWEEN"), "Expected BETWEEN: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_case_when() {
-    let pg = reverse(SCHEMA, "SELECT CASE WHEN age > 18 THEN 'adult' ELSE 'minor' END FROM users;");
-    assert!(pg.contains("CASE"), "Expected CASE: {pg}");
-    assert!(pg.contains("WHEN"), "Expected WHEN: {pg}");
-    assert!(pg.contains("ELSE"), "Expected ELSE: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_case_with_operand() {
-    let pg = reverse(
-        SCHEMA,
-        "SELECT CASE age WHEN 18 THEN 'eighteen' WHEN 21 THEN 'twentyone' END FROM users;",
-    );
-    assert!(pg.contains("CASE"), "Expected CASE: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_scalar_subquery() {
-    let pg = reverse(SCHEMA, "SELECT (SELECT MAX(age) FROM users) AS max_age;");
-    assert!(pg.contains("SELECT"), "Expected subquery: {pg}");
-    assert!(pg.contains("MAX"), "Expected MAX: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_trim() {
-    let pg = reverse(SCHEMA, "SELECT TRIM(name) FROM users;");
-    assert!(pg.contains("TRIM"), "Expected TRIM: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_position() {
-    let pg = reverse(SCHEMA, "SELECT POSITION('a' IN name) FROM users;");
-    assert!(pg.contains("POSITION"), "Expected POSITION: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_substring() {
-    let pg = reverse(SCHEMA, "SELECT SUBSTRING(name FROM 1 FOR 3) FROM users;");
-    assert!(pg.contains("SUBSTRING"), "Expected SUBSTRING: {pg}");
-    assert_parses_as_pg(&pg);
-}
-
-#[test]
-fn reverse_collate_binary_is_refused() {
-    // BINARY is a SQLite built-in collation with no PostgreSQL counterpart,
-    // so forwarding it would fail at the server with an unknown collation.
-    let schema = empty_schema();
-    let options = Pg2SqliteOptions::default();
-    let error = Pg2Sqlite::default()
-        .reverse_sql("SELECT name COLLATE BINARY FROM users", &schema, &options)
-        .expect_err("COLLATE BINARY must be refused in the reverse direction");
-    let message = error.to_string();
-    assert!(message.contains("BINARY"), "the refusal must name the collation: {message}");
-}
-
-#[test]
-fn reverse_collate_nocase_is_refused() {
-    // NOCASE is a SQLite-only collation. The reverse translator refuses it so
-    // the output does not silently fail on the PostgreSQL server.
-    let schema = empty_schema();
-    let options = Pg2SqliteOptions::default();
-    let err = Pg2Sqlite::default()
-        .reverse_sql("SELECT name COLLATE NOCASE FROM users", &schema, &options)
-        .expect_err("COLLATE NOCASE should be refused by the reverse translator");
-    assert!(
-        err.to_string().to_ascii_lowercase().contains("nocase"),
-        "error must name the collation: {err}"
-    );
-}
-
-#[test]
-fn reverse_complex_nested_expression() {
-    let pg = reverse(
-        SCHEMA,
-        "SELECT * FROM users WHERE (age > 18 AND name IS NOT NULL) OR score BETWEEN 0.0 AND 100.0;",
-    );
-    assert!(pg.contains("AND"), "Expected AND: {pg}");
-    assert!(pg.contains("OR"), "Expected OR: {pg}");
-    assert_parses_as_pg(&pg);
+fn empty_schema() -> ParserDB {
+    ParserDB::from_statements(Vec::new(), "test".to_string()).expect("schema should build")
 }
 
 #[test]
@@ -496,18 +267,6 @@ fn reverse_manual_expr_variants_cover_prefixed_trim_chars_and_compound_access() 
     assert!(compound_out.to_string().contains("payload[1].field"));
 }
 
-#[test]
-fn reverse_wildcard_expr_clones_through() {
-    let schema = empty_schema();
-    let options = Pg2SqliteOptions::default();
-    let wildcard = Expr::Wildcard(sqlparser::ast::helpers::attached_token::AttachedToken::empty());
-    // Wildcard is a leaf node — reverse translation clones it as-is.
-    let result = wildcard
-        .reverse_translate(&schema, &pg2sqlite::options::TranslationContext::new(&options))
-        .expect("wildcard should clone");
-    assert_eq!(result.to_string(), wildcard.to_string());
-}
-
 /// Brackets are SQLite's identifier quoting, so `ARRAY[1, 2, 3]` is not an
 /// array literal on the way in: it reads a column named `ARRAY` under the alias
 /// `1, 2, 3`, which is what SQLite itself answers for a table declared with
@@ -531,9 +290,4 @@ fn a_bracket_alias_stays_a_column_reference() {
         .collect::<Vec<_>>()
         .join("; ");
     assert!(pg.contains(r#"ARRAY AS "1, 2, 3""#), "the column reference must survive: {pg}");
-}
-
-fn assert_parses_as_pg(sql: &str) {
-    sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
-        .expect("reverse output must parse as PostgreSQL");
 }

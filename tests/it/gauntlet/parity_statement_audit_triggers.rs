@@ -5,9 +5,9 @@
 //! both engines' rows are compared sorted.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{jsonb_functions, postgres as postgres_harness};
+use crate::helpers::{catalogs::BothCatalogs, jsonb_functions, postgres as postgres_harness};
 
 diesel::table! {
     item_copies (namespace_id, id) {
@@ -180,7 +180,7 @@ macro_rules! copies {
 }
 
 fn replica() -> SqliteConnection {
-    let script = Pg2Sqlite::default()
+    let script = BothCatalogs::default()
         .sql(SCHEMA)
         .expect("parse")
         .translate(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))
@@ -200,18 +200,18 @@ fn replica() -> SqliteConnection {
 #[test]
 fn each_changed_key_is_audited_once_as_postgresql_audits_it() {
     let mut postgres = postgres_harness::fresh_database();
-    postgres_harness::apply(&mut postgres, SCHEMA).expect("apply the schema");
+    postgres_harness::apply(postgres.connection(), SCHEMA).expect("apply the schema");
     let mut sqlite = replica();
     for write in WRITES {
-        postgres_harness::apply(&mut postgres, write).expect(write);
+        postgres_harness::apply(postgres.connection(), write).expect(write);
         // The write under test, which runs as the replica's application writes
         // it.
         sqlite.batch_execute(write).unwrap_or_else(|error| panic!("{write}: {error}"));
-        assert_eq!(audit!(&mut sqlite), audit!(&mut postgres), "after {write}");
-        assert_eq!(copies!(&mut sqlite), copies!(&mut postgres), "after {write}");
+        assert_eq!(audit!(&mut sqlite), audit!(postgres.connection()), "after {write}");
+        assert_eq!(copies!(&mut sqlite), copies!(postgres.connection()), "after {write}");
     }
     let operations: Vec<String> =
-        audit!(&mut postgres).into_iter().map(|(operation, ..)| operation).collect();
+        audit!(postgres.connection()).into_iter().map(|(operation, ..)| operation).collect();
     assert_eq!(
         operations,
         [

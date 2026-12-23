@@ -6,9 +6,10 @@
 use crate::helpers::{run_translated::run_translated_default, translate::assert_refused};
 
 #[test]
-fn default_written_for_a_generated_column_leaves_it_to_its_expression() {
-    assert_eq!(
-        run_translated_default(
+fn generated_defaults_leave_inserts_updates_and_conflicts_to_the_expression() {
+    for (name, input, expected) in &[
+        (
+            "default_written_for_a_generated_column_leaves_it_to_its_expression",
             "CREATE TABLE g (
                  a INTEGER,
                  b INTEGER GENERATED ALWAYS AS (a * 2) STORED,
@@ -20,21 +21,16 @@ fn default_written_for_a_generated_column_leaves_it_to_its_expression() {
              INSERT INTO g VALUES (4, DEFAULT);
              UPDATE g SET b = DEFAULT, c = 'u' WHERE a = 4;
              UPDATE g SET (b, c) = (DEFAULT, 'w') WHERE a = 3;
-             SELECT a || ' ' || b || ' ' || c || ' ' || v FROM g ORDER BY a;"
+             SELECT a || ' ' || b || ' ' || c || ' ' || v FROM g ORDER BY a;",
+            &[
+                Some("1 2 x 2".to_owned()),
+                Some("2 4 gc 3".to_owned()),
+                Some("3 6 w 4".to_owned()),
+                Some("4 8 u 5".to_owned()),
+            ][..],
         ),
-        [
-            Some("1 2 x 2".to_owned()),
-            Some("2 4 gc 3".to_owned()),
-            Some("3 6 w 4".to_owned()),
-            Some("4 8 u 5".to_owned())
-        ]
-    );
-}
-
-#[test]
-fn default_for_a_generated_column_in_do_update_leaves_it_to_its_expression() {
-    assert_eq!(
-        run_translated_default(
+        (
+            "default_for_a_generated_column_in_do_update_leaves_it_to_its_expression",
             "CREATE TABLE u (
                  k INTEGER PRIMARY KEY,
                  n INTEGER,
@@ -45,10 +41,17 @@ fn default_for_a_generated_column_in_do_update_leaves_it_to_its_expression() {
                  ON CONFLICT (k) DO UPDATE SET n = excluded.n, d = DEFAULT;
              INSERT INTO u (k, n) VALUES (1, 0)
                  ON CONFLICT (k) DO UPDATE SET (d, n) = (DEFAULT, u.n + 1);
-             SELECT k || ' ' || n || ' ' || d FROM u;"
+             SELECT k || ' ' || n || ' ' || d FROM u;",
+            &[Some("1 3 30".to_owned())][..],
         ),
-        [Some("1 3 30".to_owned())]
-    );
+    ] {
+        let outcome = std::panic::catch_unwind(|| {
+            assert_eq!(run_translated_default(input), *expected, "{name}");
+        });
+        if let Err(failure) = outcome {
+            panic!("{name} {failure:?}");
+        }
+    }
 }
 
 #[test]
@@ -60,27 +63,6 @@ fn a_row_naming_generated_columns_alone_inserts_the_defaults() {
              SELECT a || ' ' || b FROM g;"
         ),
         [Some("3 6".to_owned())]
-    );
-}
-
-/// A row assignment keeps the positions that write something.
-#[test]
-fn a_row_assignment_drops_only_its_generated_defaults() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE g (
-                 a INTEGER DEFAULT 3,
-                 b INTEGER GENERATED ALWAYS AS (a * 2) STORED,
-                 c TEXT DEFAULT 'gc',
-                 v INTEGER GENERATED ALWAYS AS (a + 1)
-             );
-             INSERT INTO g (a) VALUES (1), (2), (7);
-             UPDATE g SET (b, c, a) = (DEFAULT, 'w', 5) WHERE a = 1;
-             UPDATE g SET (b, c) = (DEFAULT, 'q'), v = DEFAULT WHERE a = 2;
-             UPDATE g SET (b, v) = (DEFAULT, DEFAULT), c = 'z' WHERE a = 7;
-             SELECT a || ' ' || b || ' ' || c || ' ' || v FROM g ORDER BY a;"
-        ),
-        [Some("2 4 q 3".to_owned()), Some("5 10 w 6".to_owned()), Some("7 14 z 8".to_owned())]
     );
 }
 

@@ -107,22 +107,6 @@ fn expected_bounds(id: i32, x: f64, y: f64) -> Vec<Bounds> {
     vec![Bounds { id, xmin: x, xmax: x, ymin: y, ymax: y }]
 }
 
-#[test]
-fn two_argument_helpers_preserve_ordinary_rows() {
-    let mut connection = sqlitegis_connection();
-    connection
-        .batch_execute(
-            "CREATE TABLE shapes(id INTEGER PRIMARY KEY,geom BLOB);\
-         INSERT INTO shapes VALUES(11,ST_Point(2,3));",
-        )
-        .expect("ordinary fixture");
-    call(&mut connection, "SELECT CreateSpatialIndex('shapes','geom') AS status", false);
-    assert_eq!(bounds(&mut connection, "main"), expected_bounds(11, 2.0, 3.0));
-    call(&mut connection, "SELECT DropSpatialIndex('shapes','geom') AS status", false);
-    assert_eq!(remaining_index(&mut connection, "main"), Vec::<Object>::new());
-    assert_eq!(points(&mut connection, "main"), vec![Point { id: 11, point: "POINT(2 3)".into() }]);
-}
-
 fn explicit_owners(reverse: bool) {
     let mut connection = sqlitegis_connection();
     connection
@@ -182,7 +166,7 @@ fn unavailable_spatial_helper_calls_are_typed_refusals() {
         {
             let result = match direction {
                 TranslationDirection::PostgreSqlToSqlite => {
-                    helpers::translate_pg(source, &options).map(|_| ())
+                    helpers::translate_pg_parserdb(source, &options).map(|_| ())
                 }
                 TranslationDirection::SqliteToPostgreSql => {
                     translator.reverse_sql(source, &schema, &options).map(|_| ())

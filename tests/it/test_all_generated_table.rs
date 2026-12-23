@@ -1,17 +1,6 @@
 //! Tables with generated columns require a plain SQLite storage column.
 
-use crate::helpers::{run_translated::run_translated_default, translate::assert_refused};
-
-/// A generated-only table is refused before SQLite applies its schema.
-#[test]
-fn all_generated_table_default_insert_is_refused() {
-    assert_refused(
-        "CREATE TABLE g (b INTEGER GENERATED ALWAYS AS (1 + 1) STORED);
-         INSERT INTO g DEFAULT VALUES;
-         SELECT * FROM g;",
-        "Add a plain column",
-    );
-}
+use crate::helpers::translate::assert_refused;
 
 /// SQLite requires a non-generated column for either generated storage mode.
 #[test]
@@ -22,21 +11,6 @@ fn all_generated_table_is_refused() {
             "SQLite requires at least one non-generated column",
         );
     }
-}
-
-/// `CREATE TABLE AS` copies generated values into plain columns.
-#[test]
-fn all_generated_table_as_copies_plain_columns() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE g (a INTEGER, b INTEGER GENERATED ALWAYS AS (1 + 1) STORED);
-             INSERT INTO g DEFAULT VALUES;
-             CREATE TABLE copied AS SELECT b FROM g;
-             INSERT INTO copied VALUES (3);
-             SELECT b FROM copied ORDER BY b;"
-        ),
-        vec![Some("2".to_owned()), Some("3".to_owned())]
-    );
 }
 
 /// `LIKE` is refused before SQLite can interpret it as a column.

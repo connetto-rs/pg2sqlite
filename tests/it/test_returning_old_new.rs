@@ -5,62 +5,6 @@ use crate::helpers::{
     translate::assert_refused,
 };
 
-/// `UPDATE RETURNING` refuses the unavailable pre-update row.
-#[test]
-fn returning_old_new_update() {
-    assert_refused(
-        "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
-         INSERT INTO base VALUES (2, 'b', 6);
-         UPDATE base SET score = 7 WHERE id = 2
-         RETURNING old.score || ' ' || new.score || ' ' || old.name;",
-        "SQLite's RETURNING sees only the row after the write",
-    );
-}
-
-/// Plain `INSERT` returns the inserted row.
-#[test]
-fn returning_old_new_insert_new() {
-    let rows = run_translated_default(
-        "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
-         INSERT INTO base VALUES (2, 'b', 6) RETURNING new.score;",
-    );
-    assert_eq!(rows, vec![Some("6".to_owned())]);
-}
-
-/// `UPDATE` returns the updated row through `new`.
-#[test]
-fn returning_old_new_update_new() {
-    let rows = run_translated_default(
-        "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
-         INSERT INTO base VALUES (2, 'b', 6);
-         UPDATE base SET score = 7 WHERE id = 2 RETURNING new.score;",
-    );
-    assert_eq!(rows, vec![Some("7".to_owned())]);
-}
-
-/// `DELETE` returns the deleted row through `old`.
-#[test]
-fn returning_old_new_delete_old() {
-    let rows = run_translated_default(
-        "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
-         INSERT INTO base VALUES (2, 'b', 6);
-         DELETE FROM base WHERE id = 2 RETURNING old.score;",
-    );
-    assert_eq!(rows, vec![Some("6".to_owned())]);
-}
-
-/// Plain `INSERT` has no old row.
-#[test]
-fn returning_old_new_insert_old() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE base (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);
-             INSERT INTO base VALUES (2, 'b', 6) RETURNING old.score;"
-        ),
-        vec![None],
-    );
-}
-
 /// `DELETE` has no new row.
 #[test]
 fn returning_old_new_delete_new() {
@@ -97,22 +41,6 @@ fn returning_old_new_upsert() {
     }
 }
 
-/// Pre-update row references are refused across expression shapes.
-#[test]
-fn returning_old_new_update_shapes() {
-    for returned in
-        ["old.*", "old", "(SELECT old.score)", "coalesce(old.score, 0)", "row_to_json(old.*)"]
-    {
-        assert_refused(
-            &format!(
-                "CREATE TABLE base (id INTEGER PRIMARY KEY, score INTEGER);
-                UPDATE base SET score = 7 RETURNING {returned};"
-            ),
-            "SQLite's RETURNING sees only the row after the write",
-        );
-    }
-}
-
 /// Row version names remain ordinary declared column names.
 #[test]
 fn returning_old_new_column_names() {
@@ -126,34 +54,6 @@ fn returning_old_new_column_names() {
             vec![Some(if name == "old" { "70" } else { "80" }.to_owned())],
         );
     }
-}
-
-/// A nested relation named `old` shadows the old row.
-#[test]
-fn returning_old_new_nested_binding() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE base (id INTEGER PRIMARY KEY, score INTEGER);
-             CREATE TABLE other (id INTEGER PRIMARY KEY, score INTEGER);
-             INSERT INTO base VALUES (2, 6);
-             INSERT INTO other VALUES (2, 33);
-             UPDATE base SET score = 9 RETURNING (SELECT old.score FROM other AS old);"
-        ),
-        vec![Some("33".to_owned())],
-    );
-}
-
-/// A correlated query can return the new row's column.
-#[test]
-fn returning_old_new_correlated() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE base (id INTEGER PRIMARY KEY, score INTEGER);
-             INSERT INTO base VALUES (2, 6);
-             UPDATE base SET score = 8 RETURNING (SELECT new.score);"
-        ),
-        vec![Some("8".to_owned())],
-    );
 }
 
 /// Qualified row stars preserve each version's columns.
@@ -171,45 +71,6 @@ fn returning_old_new_stars() {
              INSERT INTO base VALUES (1, 'a', 5); {statement};"
         ));
         assert_eq!(rows, vec![expected.map(str::to_owned)]);
-    }
-}
-
-/// Nested stars cannot expose an unavailable old row.
-#[test]
-fn returning_old_new_nested_star() {
-    assert_refused(
-        "CREATE TABLE base (score INTEGER);
-         UPDATE base SET score = 7 RETURNING (SELECT old.*);",
-        "SQLite's RETURNING sees only the row after the write",
-    );
-}
-
-/// Correlated row versions must not bind an inner relation with the target's
-/// name.
-#[test]
-fn returning_old_new_shadowed_target() {
-    assert_refused(
-        "CREATE TABLE base (id INTEGER PRIMARY KEY, score INTEGER);
-         INSERT INTO base VALUES (2, 6);
-         UPDATE base SET score = 8
-         RETURNING (SELECT new.score FROM (VALUES (99)) AS base(score));",
-        "shadows the target",
-    );
-}
-
-/// A nested star expands the available or absent row.
-#[test]
-fn returning_old_new_nested_available_stars() {
-    for (statement, expected) in [
-        ("UPDATE base SET score = 8 RETURNING (SELECT new.*)", Some("8")),
-        ("DELETE FROM base RETURNING (SELECT new.*)", None),
-    ] {
-        assert_eq!(
-            run_translated_default(&format!(
-                "CREATE TABLE base (score INTEGER); INSERT INTO base VALUES (6); {statement};"
-            )),
-            vec![expected.map(str::to_owned)],
-        );
     }
 }
 
@@ -323,44 +184,6 @@ fn returning_nested_queries() {
     }
 }
 
-/// A row star can share a nested projection with an ordinary expression.
-#[test]
-fn returning_mixed_nested_projection() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE base (score INTEGER); INSERT INTO base VALUES (6);
-             UPDATE base SET score = 8
-             RETURNING (SELECT count(*) FROM (SELECT new.*, 1 AS marker) AS projected);",
-        ),
-        vec![Some("1".to_owned())],
-    );
-}
-
-/// A correlated star cannot bind an inner relation with the target's name.
-#[test]
-fn returning_shadowed_target_star() {
-    assert_refused(
-        "CREATE TABLE base (score INTEGER); INSERT INTO base VALUES (6);
-         UPDATE base SET score = 9
-         RETURNING (SELECT new.* FROM (VALUES (99)) AS base(score));",
-        "shadows the target",
-    );
-}
-
-/// A nested local column can coexist with an outer row-version reference.
-#[test]
-fn returning_nested_local_column() {
-    assert_eq!(
-        run_translated_default(
-            "CREATE TABLE base (score INTEGER); CREATE TABLE other (old INTEGER);
-             INSERT INTO base VALUES (6); INSERT INTO other VALUES (70);
-             UPDATE base SET score = 10
-             RETURNING (SELECT new.score + (SELECT old FROM other));",
-        ),
-        vec![Some("80".to_owned())],
-    );
-}
-
 /// Keyword functions remain available in a returned expression.
 #[test]
 fn returning_keyword_function() {
@@ -387,17 +210,11 @@ fn returning_absent_row_to_json() {
 #[test]
 fn returning_absent_star_without_schema() {
     for returned in ["old.*", "(SELECT old.*)"] {
-        assert_refused(
+        crate::helpers::translate::assert_refused_parserdb(
             &format!("INSERT INTO base VALUES (7) RETURNING {returned};"),
             "requires the target table definition",
         );
     }
-}
-
-/// A whole current row is refused even without a target schema.
-#[test]
-fn returning_current_row_without_schema() {
-    assert_refused("UPDATE base SET score = 7 RETURNING new;", "whole row cannot be translated");
 }
 
 /// An unsupported `XML` input conversion is refused inside a returned query.

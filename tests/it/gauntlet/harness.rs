@@ -8,12 +8,11 @@ use alloc::sync::Arc;
 use std::sync::Mutex;
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
-use postgres_harness::{FIXTURES, apply, fixture_source, fresh_database, read_every_table};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Script, SessionVariableMapping, UuidRepresentation};
 use sql_traits::structs::{Deployment, RowField, SessionSetting, SettingValue};
 use sqlparser::ast::{DataType, Statement};
 
-use crate::helpers::postgres as postgres_harness;
+use crate::helpers::catalogs::BothCatalogs;
 
 /// The caller a replica's `app_user_id` reads, `''` standing for none.
 pub type Caller = Arc<Mutex<&'static str>>;
@@ -109,11 +108,20 @@ pub fn caller_replica(
     caller: &Caller,
     seed: impl FnOnce(&mut SqliteConnection),
 ) -> SqliteConnection {
-    let translated = Pg2Sqlite::default()
+    let translated = BothCatalogs::default()
         .sql(document)
         .expect("parse")
         .translate(&caller_options())
         .unwrap_or_else(|error| panic!("pg2sqlite refused the document: {error}"));
+    caller_replica_from_script(translated, caller, seed)
+}
+
+/// The replica of `translated`, whose `app.user_id` reads `caller`.
+pub fn caller_replica_from_script(
+    translated: Script,
+    caller: &Caller,
+    seed: impl FnOnce(&mut SqliteConnection),
+) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
     let read = Arc::clone(caller);
@@ -131,49 +139,30 @@ pub fn caller_replica(
 pub fn assert_caller_parity(
     cases: &[(&str, &str)],
     callers: &[&'static str],
-    source: impl Fn(&str) -> PgConnection,
+    source: impl Fn(&str) -> crate::helpers::postgres::ServerDatabase,
     replica: impl Fn(&str, &Caller) -> SqliteConnection,
     read_source: impl Fn(&mut PgConnection) -> Vec<String>,
     read_replica: impl Fn(&mut SqliteConnection) -> Vec<String>,
 ) {
     for (case, predicate) in cases {
         let mut source = source(predicate);
-        let current = Arc::new(Mutex::new(postgres_harness::DEFAULT_SESSION_USER));
+        let current = Arc::new(Mutex::new(crate::helpers::postgres::DEFAULT_SESSION_USER));
         let mut replica = replica(predicate, &current);
         assert_eq!(
             read_replica(&mut replica),
-            read_source(&mut source),
+            read_source(source.connection()),
             "{case} before any caller"
         );
         let mut kept_any = false;
         for caller in callers {
             diesel::select(set_config("app.user_id", caller, false))
-                .execute(&mut source)
+                .execute(source.connection())
                 .expect("set app.user_id");
             *current.lock().expect("the caller lock") = caller;
-            let expected = read_source(&mut source);
+            let expected = read_source(source.connection());
             kept_any |= !expected.is_empty();
             assert_eq!(read_replica(&mut replica), expected, "{case} as {caller:?}");
         }
         assert!(kept_any, "{case} keeps no row for any caller, which measures nothing");
-    }
-}
-
-/// One fixture that needs a session variable, one that needs a role the
-/// prelude creates, and one that composes on another. Between them they cover
-/// everything the harness has to supply.
-#[test]
-fn the_harness_supplies_what_the_fixtures_assume() {
-    for name in ["rls_basic.sql", "rls_all_policy.sql", "rls_grants.sql"] {
-        let fixture = FIXTURES
-            .iter()
-            .find(|candidate| candidate.name == name)
-            .unwrap_or_else(|| panic!("{name} is not in the inventory"));
-
-        let mut connection = fresh_database();
-        apply(&mut connection, &fixture_source(fixture))
-            .unwrap_or_else(|error| panic!("{name} did not apply: {error}"));
-        read_every_table(&mut connection, "app")
-            .unwrap_or_else(|error| panic!("{name} applied but could not be read: {error}"));
     }
 }

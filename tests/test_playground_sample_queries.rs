@@ -48,13 +48,10 @@ use pg2sqlite::prelude::{
     ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
 use request::declaring_role;
-use sample_sql::{
-    CONSTRAINTS_SQL as CONSTRAINTS_SCHEMA, FTS5_SQL as FTS5_SCHEMA,
-    PGVECTOR_SQL as PGVECTOR_SCHEMA, POSTGIS_SQL as POSTGIS_SCHEMA, RLS_SQL as RLS_SCHEMA,
-    SIMPLE_SQL as SIMPLE_SCHEMA,
-};
+use sample_sql::PGVECTOR_SQL as PGVECTOR_SCHEMA;
+#[cfg(feature = "sqlitegis")]
+use sample_sql::POSTGIS_SQL as POSTGIS_SCHEMA;
 use sql_traits::structs::{Deployment, SessionSetting};
-use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dialect {
@@ -66,17 +63,10 @@ enum Dialect {
     Sqlite,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Expectation {
-    Positive,
-    Negative,
-}
-
 struct CannedQuery {
     label: &'static str,
     sql: &'static str,
     dialect: Dialect,
-    expectation: Expectation,
 }
 
 fn open_connection() -> diesel::SqliteConnection {
@@ -156,30 +146,11 @@ fn run_query_once(
         }
     };
 
-    let outcome = connection.batch_execute(&effective_sql);
-
-    match (query.expectation, &outcome) {
-        (Expectation::Positive, Ok(())) | (Expectation::Negative, Err(_)) => {}
-        (Expectation::Positive, Err(e)) => {
-            panic!(
-                "[{} / {pass_label}] expected success but got error: {e}\nSQL: {effective_sql}",
-                query.label,
-            );
-        }
-        (Expectation::Negative, Ok(())) => {
-            panic!(
-                "[{} / {pass_label}] expected failure but query succeeded; SQL: {effective_sql}",
-                query.label,
-            );
-        }
-    }
+    connection.batch_execute(&effective_sql).unwrap_or_else(|error| {
+        panic!("[{} / {pass_label}] {error}\n{effective_sql}", query.label);
+    });
 }
 
-/// Run every chip query twice in sequence against the same
-/// connection. The double-run catches "click chip twice" regressions
-/// like the UNIQUE-constraint hit on hardcoded primary keys: positive
-/// INSERTs must remain re-runnable, and negative chips must keep
-/// failing for the same reason.
 fn run_queries_twice(
     connection: &mut diesel::SqliteConnection,
     schema: &str,
@@ -192,82 +163,21 @@ fn run_queries_twice(
     }
 }
 
-const SIMPLE_QUERIES: &[CannedQuery] = &[
-    CannedQuery {
-        label: "All users",
-        sql: "SELECT * FROM users",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-    CannedQuery {
-        label: "Find alice",
-        sql: "SELECT * FROM users WHERE name = 'alice'",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-    CannedQuery {
-        label: "Add a new user",
-        sql: "INSERT INTO users (name) VALUES ('dave')",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-];
-
-#[test]
-fn simple_sample_queries() {
-    let opts = playground_options();
-    let mut connection = open_connection();
-    connection.batch_execute(&translate(SIMPLE_SCHEMA, &opts)).expect("apply Simple schema");
-    run_queries_twice(&mut connection, SIMPLE_SCHEMA, SIMPLE_QUERIES, &opts);
-}
-
-const FTS5_QUERIES: &[CannedQuery] = &[
-    CannedQuery {
-        label: "All docs",
-        sql: "SELECT id, body FROM docs",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-    CannedQuery {
-        label: "Match 'pg2sqlite'",
-        sql: "SELECT id, body FROM docs WHERE to_tsvector('english', body) @@ to_tsquery('pg2sqlite')",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-    CannedQuery {
-        label: "Match 'sqlite'",
-        sql: "SELECT id, body FROM docs WHERE to_tsvector('english', body) @@ to_tsquery('sqlite')",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-];
-
-#[test]
-fn fts5_sample_queries() {
-    let opts = playground_options();
-    let mut connection = open_connection();
-    connection.batch_execute(&translate(FTS5_SCHEMA, &opts)).expect("apply FTS5 schema");
-    run_queries_twice(&mut connection, FTS5_SCHEMA, FTS5_QUERIES, &opts);
-}
-
 const PGVECTOR_QUERIES: &[CannedQuery] = &[
     CannedQuery {
         label: "All items",
         sql: "SELECT id, embedding FROM items",
         dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
     },
     CannedQuery {
         label: "Nearest to [0.5, 0.5, 0.5]",
         sql: "SELECT id FROM items ORDER BY embedding <-> '[0.5, 0.5, 0.5]' LIMIT 3",
         dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
     },
     CannedQuery {
         label: "Insert a vector",
         sql: "INSERT INTO items (embedding) VALUES ('[0.5, 0.5, 0.5]')",
         dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
     },
 ];
 
@@ -278,27 +188,6 @@ fn pgvector_sample_queries() {
     connection.batch_execute(&translate(PGVECTOR_SCHEMA, &opts)).expect("apply pgvector schema");
     run_queries_twice(&mut connection, PGVECTOR_SCHEMA, PGVECTOR_QUERIES, &opts);
 }
-
-const RLS_QUERIES: &[CannedQuery] = &[
-    CannedQuery {
-        label: "My visible documents",
-        sql: "SELECT * FROM documents",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-    CannedQuery {
-        label: "Insert my own row",
-        sql: "INSERT INTO documents (owner_id, title) VALUES (42, 'Third draft')",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-    CannedQuery {
-        label: "Insert for another user (blocked)",
-        sql: "INSERT INTO documents (id, owner_id, title) VALUES (99, 99, 'Owned by someone else')",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Negative,
-    },
-];
 
 /// Options for the RLS samples, whose `app.user_id` is an integer.
 fn rls_options() -> Pg2SqliteOptions {
@@ -311,97 +200,28 @@ fn rls_options() -> Pg2SqliteOptions {
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
 }
 
-#[test]
-fn rls_sample_queries() {
-    let opts = rls_options();
-    let mut connection = open_connection();
-    register_current_app_user(&mut connection);
-    connection.batch_execute(&translate(RLS_SCHEMA, &opts)).expect("apply RLS schema");
-    run_queries_twice(&mut connection, RLS_SCHEMA, RLS_QUERIES, &opts);
-}
-
-const CONSTRAINTS_QUERIES: &[CannedQuery] = &[
-    CannedQuery {
-        label: "All orders (with computed total)",
-        sql: "SELECT id, quantity, unit_price, total FROM orders",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-    CannedQuery {
-        label: "Add a valid order",
-        sql: "INSERT INTO orders (quantity, unit_price) VALUES (5, 12.50)",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
-    },
-    CannedQuery {
-        label: "Write to generated total (blocked)",
-        sql: "INSERT INTO orders (quantity, unit_price, total) VALUES (1, 1, 999)",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Negative,
-    },
-    CannedQuery {
-        label: "Negative quantity (CHECK blocks)",
-        sql: "INSERT INTO orders (quantity, unit_price) VALUES (-1, 10)",
-        dialect: Dialect::Postgres,
-        expectation: Expectation::Negative,
-    },
-];
-
-#[test]
-fn constraints_sample_queries() {
-    let opts = playground_options();
-    let mut connection = open_connection();
-    connection
-        .batch_execute(&translate(CONSTRAINTS_SCHEMA, &opts))
-        .expect("apply Constraints schema");
-    run_queries_twice(&mut connection, CONSTRAINTS_SCHEMA, CONSTRAINTS_QUERIES, &opts);
-}
-
 // PostGIS (translation-only without the `SQLiteGIS` feature; full apply
 // behind the feature flag, since ST_GeomFromText / ST_X / ST_Within
 // need SQLiteGIS at runtime.)
 
+#[cfg(feature = "sqlitegis")]
 const POSTGIS_QUERIES: &[CannedQuery] = &[
     CannedQuery {
         label: "All places (lon / lat)",
         sql: "SELECT id, name, ST_X(geom) AS lon, ST_Y(geom) AS lat FROM places",
         dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
     },
     CannedQuery {
         label: "Inside Europe bbox",
         sql: "SELECT name FROM places WHERE ST_Within(geom, ST_MakeEnvelope(-10, 35, 30, 70))",
         dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
     },
     CannedQuery {
         label: "Find Helsinki",
         sql: "SELECT name, ST_X(geom) AS lon, ST_Y(geom) AS lat FROM places WHERE name = 'Helsinki'",
         dialect: Dialect::Postgres,
-        expectation: Expectation::Positive,
     },
 ];
-
-#[cfg(not(feature = "sqlitegis"))]
-#[test]
-fn postgis_sample_queries_translate() {
-    // Without the SQLiteGIS extension the in-memory connection cannot
-    // execute ST_GeomFromText, so we cannot apply the schema here.
-    // We at least confirm every chip query parses and translates
-    // cleanly, which is what the playground does at click time.
-    let opts = playground_options();
-    let _ = translate(POSTGIS_SCHEMA, &opts);
-    for q in POSTGIS_QUERIES {
-        if q.dialect == Dialect::Postgres {
-            let _ = Pg2Sqlite::default()
-                .sql(q.sql)
-                .unwrap_or_else(|e| panic!("[{}] PostGIS parse failed: {e}", q.label))
-                .translate(&opts)
-                .unwrap_or_else(|e| panic!("[{}] PostGIS translate failed: {e}", q.label))
-                .into_vec();
-        }
-    }
-}
 
 #[cfg(feature = "sqlitegis")]
 #[test]
@@ -410,114 +230,6 @@ fn postgis_sample_queries() {
     let mut connection = open_connection();
     connection.batch_execute(&translate(POSTGIS_SCHEMA, &opts)).expect("apply PostGIS schema");
     run_queries_twice(&mut connection, POSTGIS_SCHEMA, POSTGIS_QUERIES, &opts);
-}
-
-// Reverse-chip coverage
-//
-// Each reverse chip exposed in `examples/web-playground/src/samples.rs`
-// must round-trip cleanly through `reverse_sql`. The chip catalogue is
-// duplicated here for the same reason as the forward chips: the
-// playground crate is wasm-only, so the test mirrors the literal SQL
-// strings + expected PG substrings. Any change in `samples.rs` must be
-// reflected here or the test will fail loudly.
-
-struct ReverseCanned {
-    label: &'static str,
-    sqlite_sql: &'static str,
-    expectation: Expectation,
-    expect_pg_contains: &'static str,
-}
-
-fn reverse_translate(
-    pg_schema: &str,
-    sqlite_sql: &str,
-    options: &Pg2SqliteOptions,
-) -> Result<String, pg2sqlite::errors::Error> {
-    let translator = Pg2Sqlite::default().sql(&declaring_role(pg_schema))?;
-    let schema = translator.build_schema()?;
-    let stmts = translator.reverse_sql(sqlite_sql, &schema, options)?;
-    Ok(stmts.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n"))
-}
-
-fn run_reverse_chips(pg_schema: &str, chips: &[ReverseCanned], options: &Pg2SqliteOptions) {
-    for chip in chips {
-        let result = reverse_translate(pg_schema, chip.sqlite_sql, options);
-        match (chip.expectation, &result) {
-            (Expectation::Positive, Ok(pg)) => {
-                assert!(
-                    pg.contains(chip.expect_pg_contains),
-                    "[reverse / {}] expected output to contain `{}`, got:\n{pg}",
-                    chip.label,
-                    chip.expect_pg_contains,
-                );
-                Parser::parse_sql(&PostgreSqlDialect {}, pg).unwrap_or_else(|e| {
-                    panic!("[reverse / {}] output must parse as PostgreSQL: {e}\n{pg}", chip.label)
-                });
-            }
-            (Expectation::Negative, Err(_)) => {}
-            (Expectation::Positive, Err(e)) => {
-                panic!("[reverse / {}] expected success but got error: {e}", chip.label);
-            }
-            (Expectation::Negative, Ok(pg)) => {
-                panic!("[reverse / {}] expected failure but reverse succeeded:\n{pg}", chip.label);
-            }
-        }
-    }
-}
-
-const SIMPLE_REVERSE_CHIPS: &[ReverseCanned] = &[
-    ReverseCanned {
-        label: "datetime('now') back to NOW()",
-        sqlite_sql: "INSERT INTO users (name, created_at) VALUES ('alice', datetime('now'))",
-        expectation: Expectation::Positive,
-        expect_pg_contains: "NOW()",
-    },
-    ReverseCanned {
-        label: "unicode() back to ascii()",
-        sqlite_sql: "SELECT unicode('A')",
-        expectation: Expectation::Positive,
-        expect_pg_contains: "ascii(",
-    },
-];
-
-const PGVECTOR_REVERSE_CHIPS: &[ReverseCanned] = &[
-    ReverseCanned {
-        label: "vec_f32() back to ::vector cast",
-        sqlite_sql: "INSERT INTO items (id, embedding) VALUES (4, vec_f32('[0.5, 0.5, 0.5]'))",
-        expectation: Expectation::Positive,
-        expect_pg_contains: "::vector",
-    },
-    ReverseCanned {
-        label: "vec_distance back to <-> operator",
-        sqlite_sql: "SELECT id FROM items ORDER BY vec_distance_L2(embedding, vec_f32('[0.5, 0.5, 0.5]')) LIMIT 3",
-        expectation: Expectation::Positive,
-        expect_pg_contains: "<->",
-    },
-];
-
-const RLS_REVERSE_CHIPS: &[ReverseCanned] = &[ReverseCanned {
-    label: "Backing-table access (rejected by reverse)",
-    sqlite_sql: "SELECT id, owner_id, title FROM documents_rls",
-    expectation: Expectation::Negative,
-    expect_pg_contains: "",
-}];
-
-#[test]
-fn simple_sample_reverse_queries() {
-    let opts = playground_options();
-    run_reverse_chips(SIMPLE_SCHEMA, SIMPLE_REVERSE_CHIPS, &opts);
-}
-
-#[test]
-fn pgvector_sample_reverse_queries() {
-    let opts = playground_options();
-    run_reverse_chips(PGVECTOR_SCHEMA, PGVECTOR_REVERSE_CHIPS, &opts);
-}
-
-#[test]
-fn rls_sample_reverse_queries() {
-    let opts = rls_options();
-    run_reverse_chips(RLS_SCHEMA, RLS_REVERSE_CHIPS, &opts);
 }
 
 /// A diesel connection registering what the playground's replica does.

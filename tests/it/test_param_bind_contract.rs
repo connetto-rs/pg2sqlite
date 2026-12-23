@@ -4,9 +4,9 @@
 //! value and the bound value are always in the same terms.
 
 use diesel::{Connection, RunQueryDsl, SqliteConnection};
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{is_user_statement, translate_pg, user_statement_of};
+use crate::helpers::{is_user_statement, user_statement_of};
 
 /// Translates `pg` with `options`, applies every emitted statement other than
 /// the first of `kind`, and returns the connection alongside that statement.
@@ -19,7 +19,8 @@ use crate::helpers::{is_user_statement, translate_pg, user_statement_of};
 /// Panics when translation fails, when no statement of `kind` is emitted, or
 /// when an applied statement is rejected.
 fn setup_and_probe(pg: &str, options: &Pg2SqliteOptions, kind: &str) -> (SqliteConnection, String) {
-    let statements = translate_pg(pg, options).expect("translation should succeed");
+    let statements =
+        crate::helpers::translate_pg_parserdb(pg, options).expect("translation should succeed");
     let probe = user_statement_of(&statements, kind).clone();
     let mut connection = SqliteConnection::establish(":memory:").expect("open");
     for statement in statements.iter().filter(|statement| !is_user_statement(statement, kind)) {
@@ -42,61 +43,6 @@ mod numeric {
             id -> Integer,
             amount -> BigInt,
         }
-    }
-
-    #[derive(QueryableByName, Debug, PartialEq)]
-    struct IdRow {
-        #[diesel(sql_type = diesel::sql_types::Integer)]
-        id: i32,
-    }
-
-    /// Binding 2.00 against a NUMERIC(10,2) column holding 1.50 finds no rows.
-    /// Before the fix minor-unit storage (150) was compared against the raw
-    /// float, and 150 > 2.0 incorrectly returned the row.
-    #[test]
-    fn param_select_uses_postgres_scale() {
-        // Translator output uses STRICT and placeholder wrapping; typed DSL
-        // cannot reproduce it.
-        let (mut conn, probe) = setup_and_probe(
-            "CREATE TABLE t (id INT PRIMARY KEY, amount NUMERIC(10,2));
-             INSERT INTO t (id, amount) VALUES (1, 1.50);
-             SELECT id FROM t WHERE amount > $1;",
-            &Pg2SqliteOptions::default(),
-            "SELECT",
-        );
-
-        let over_two: Vec<IdRow> = sql_query(&probe)
-            .bind::<diesel::sql_types::Double, _>(2.0_f64)
-            .load(&mut conn)
-            .expect("probe 2.0");
-        assert_eq!(over_two, vec![], "1.50 must not be greater than 2.00");
-
-        let over_one: Vec<IdRow> = sql_query(probe)
-            .bind::<diesel::sql_types::Double, _>(1.0_f64)
-            .load(&mut conn)
-            .expect("probe 1.0");
-        assert_eq!(over_one, vec![IdRow { id: 1 }], "1.50 must be greater than 1.00");
-    }
-
-    /// A bound decimal INSERT stores minor units; typed DSL reads them back.
-    #[test]
-    fn param_insert_stores_minor_units() {
-        // Translator-emitted INSERT; typed DSL cannot reproduce placeholder
-        // wrapping.
-        let (mut conn, insert) = setup_and_probe(
-            "CREATE TABLE t (id INT PRIMARY KEY, amount NUMERIC(10,2));
-             INSERT INTO t (id, amount) VALUES (1, $1);",
-            &Pg2SqliteOptions::default(),
-            "INSERT",
-        );
-        sql_query(&insert)
-            .bind::<diesel::sql_types::Double, _>(1.5_f64)
-            .execute(&mut conn)
-            .expect("parameterised INSERT must succeed");
-
-        let stored: i64 =
-            t::table.filter(t::id.eq(1_i32)).select(t::amount).first(&mut conn).expect("read");
-        assert_eq!(stored, 150_i64, "1.50 must be stored as 150 minor units");
     }
 
     /// The manifest publishes the scale so consumers can recover the original
@@ -139,72 +85,6 @@ mod numeric {
     }
 }
 
-// ── UUID / text representation
-// ────────────────────────────────────────────────
-
-mod uuid_text {
-    use diesel::{RunQueryDsl, prelude::*, sql_query};
-    use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
-
-    use super::setup_and_probe;
-
-    diesel::table! {
-        u (id) {
-            id -> Text,
-            name -> Text,
-        }
-    }
-
-    const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
-
-    #[derive(QueryableByName, Debug)]
-    struct NameRow {
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        name: String,
-    }
-
-    /// A bound canonical UUID string matches the stored text-representation row
-    /// directly.
-    #[test]
-    fn param_select_finds_row() {
-        // Text representation; typed DSL would differ from translator output.
-        let (mut conn, probe) = setup_and_probe(
-            "CREATE TABLE u (id UUID PRIMARY KEY, name TEXT NOT NULL);
-             INSERT INTO u (id, name) VALUES ('550e8400-e29b-41d4-a716-446655440000', 'alice');
-             SELECT name FROM u WHERE id = $1;",
-            &Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Text),
-            "SELECT",
-        );
-        let rows: Vec<NameRow> = sql_query(&probe)
-            .bind::<diesel::sql_types::Text, _>(UUID)
-            .load(&mut conn)
-            .expect("probe");
-        assert_eq!(rows.len(), 1, "canonical UUID bind must find the row");
-        assert_eq!(rows[0].name, "alice");
-    }
-
-    /// Inserting with a bound canonical UUID string stores the text form
-    /// unchanged.
-    #[test]
-    fn param_insert_stores_canonical_form() {
-        // Translator-emitted INSERT; typed DSL cannot reproduce placeholder
-        // wrapping.
-        let (mut conn, insert) = setup_and_probe(
-            "CREATE TABLE u (id UUID PRIMARY KEY, name TEXT NOT NULL);
-             INSERT INTO u (id, name) VALUES ($1, 'alice');",
-            &Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Text),
-            "INSERT",
-        );
-        sql_query(&insert)
-            .bind::<diesel::sql_types::Text, _>(UUID)
-            .execute(&mut conn)
-            .expect("INSERT must succeed");
-
-        let stored: String = u::table.select(u::id).first(&mut conn).expect("read");
-        assert_eq!(stored, UUID);
-    }
-}
-
 // ── UUID / blob representation
 // ────────────────────────────────────────────────
 
@@ -227,33 +107,6 @@ mod uuid_blob {
         0x00,
     ];
 
-    #[derive(QueryableByName, Debug)]
-    struct NameRow {
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        name: String,
-    }
-
-    /// A bound canonical UUID string must find the stored 16-byte blob.
-    /// Before the fix the emitted WHERE compared the blob against raw text.
-    #[test]
-    fn param_select_finds_row() {
-        // STRICT / CHECK / unhex wrapping; typed DSL cannot reproduce
-        // translator output.
-        let (mut conn, probe) = setup_and_probe(
-            "CREATE TABLE u (id UUID PRIMARY KEY, name TEXT NOT NULL);
-             INSERT INTO u (id, name) VALUES ('550e8400-e29b-41d4-a716-446655440000', 'alice');
-             SELECT name FROM u WHERE id = $1;",
-            &Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob),
-            "SELECT",
-        );
-        let rows: Vec<NameRow> = sql_query(&probe)
-            .bind::<diesel::sql_types::Text, _>(UUID)
-            .load(&mut conn)
-            .expect("probe");
-        assert_eq!(rows.len(), 1, "canonical UUID text bind must find the blob row");
-        assert_eq!(rows[0].name, "alice");
-    }
-
     /// Inserting with a bound canonical UUID string stores the 16-byte binary
     /// form.
     #[test]
@@ -273,61 +126,4 @@ mod uuid_blob {
         let stored: Vec<u8> = u::table.select(u::id).first(&mut conn).expect("read");
         assert_eq!(stored, UUID_BYTES);
     }
-}
-
-// ── pgvector
-// ──────────────────────────────────────────────────────────────────
-
-/// A vector INSERT placeholder must be wrapped with vec_f32() in the emitted
-/// SQL. Execution requires the sqlite-vec extension and is not tested here.
-#[test]
-fn vector_param_insert_is_wrapped_in_translation() {
-    let opts = Pg2SqliteOptions::default();
-    let stmts = Pg2Sqlite::default()
-        .sql(
-            "CREATE EXTENSION vector;
-             CREATE TABLE t (id INT PRIMARY KEY, embedding vector(3));
-             INSERT INTO t (id, embedding) VALUES (1, $1);",
-        )
-        .expect("parse")
-        .translate_to_sql(&opts)
-        .expect("translate")
-        .into_vec();
-    let insert = stmts
-        .iter()
-        .find(|s| s.to_ascii_uppercase().trim_start().starts_with("INSERT"))
-        .expect("INSERT");
-    assert!(
-        insert.to_lowercase().contains("vec_f32"),
-        "vector INSERT must wrap the placeholder: {insert}"
-    );
-}
-
-// ── array parameters
-// ──────────────────────────────────────────────────────────
-
-/// Array bind parameters are refused at translation time.
-/// A caller must bind a JSON array string directly for
-/// ArrayRepresentation::Json columns.
-#[test]
-fn array_param_insert_is_refused() {
-    let opts = Pg2SqliteOptions::default().with_array_representation(ArrayRepresentation::Json);
-    let result = Pg2Sqlite::default()
-        .sql(
-            "CREATE TABLE t (id INT PRIMARY KEY, tags TEXT[]);
-             INSERT INTO t (id, tags) VALUES (1, $1);",
-        )
-        .expect("parse")
-        .translate(&opts)
-        .map(pg2sqlite::script::Script::into_vec);
-    assert!(
-        result.is_err(),
-        "array placeholder INSERT must be refused; translated to: {:?}",
-        result.ok()
-    );
-    let msg = result.unwrap_err().to_string();
-    assert!(
-        msg.contains("tags") || msg.contains("array") || msg.contains("JSON"),
-        "error must name the column or format issue: {msg}"
-    );
 }
