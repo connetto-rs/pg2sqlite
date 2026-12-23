@@ -1248,7 +1248,8 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
         // RETURNING: refuse when a database-filled column would come back NULL
         // from the view row.
         if let Some(items) = &returning
-            && let Some(column) = database_filled_column(items, table, schema, options, emit)?
+            && let Some(column) =
+                database_filled_column(items, (source, insert), table, schema, options, emit)?
         {
             return Err(crate::errors::Error::forward_refusal(format!(
                 "RETURNING reads {column} back from a view over {}, and a view row holds only what \
@@ -1554,15 +1555,49 @@ pub(crate) fn backing_table_name<DB: sql_traits::traits::DatabaseLike>(
     sqlparser::ast::ObjectName(parts)
 }
 
+/// Whether `written`, an insert as written, gives `column` a value in every
+/// row. `named` is the same insert with the columns an omitted list fills
+/// named. A `NULL` literal counts as none, since the view's trigger puts the
+/// column's default in its place.
+///
+/// # Errors
+///
+/// Propagates a schema lookup failure.
+fn writes_every_row<DB: sql_traits::traits::DatabaseLike>(
+    (written, named): (&Insert, &Insert),
+    column: &str,
+    table: &ParserTable<DB>,
+    schema: &DB,
+) -> Result<bool, crate::errors::Error> {
+    let position = |insert: &Insert| -> Result<Option<usize>, crate::errors::Error> {
+        Ok(insert_column_names(insert, table, schema)?
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(column)))
+    };
+    let Some(source) = written.source.as_deref() else { return Ok(false) };
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return Ok(position(named)?.is_some());
+    };
+    Ok(position(written)?.is_some_and(|index| {
+        values
+            .rows
+            .iter()
+            .all(|row| row.content.get(index).is_some_and(|value| !is_drawn_value(value)))
+    }))
+}
+
 /// The first returned column whose value the database supplies rather than the
-/// caller: a declared default, a generated column, or the integer primary key
-/// SQLite assigns. Those are exactly the columns a view cannot answer for.
+/// caller: a generated column, or one with a declared default or the integer
+/// primary key SQLite assigns, unless the insert writes it in every row
+/// ([`writes_every_row`]). Those are exactly the columns a view cannot answer
+/// for.
 ///
 /// # Errors
 ///
 /// Propagates a schema lookup failure.
 fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
     returning: &[SelectItem],
+    inserts: (&Insert, &Insert),
     table: &<DB as sql_traits::traits::DatabaseLike>::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -1593,9 +1628,10 @@ fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
         let Some(column) = table.column(&name, schema, COLUMN_LOOKUP_CASE)? else {
             continue;
         };
-        let filled = column.default_expression().is_some()
-            || column.generation_expression().is_some()
-            || is_generated_primary_key(table, &name, schema, options, emit)?;
+        let filled = column.generation_expression().is_some()
+            || ((column.default_expression().is_some()
+                || is_generated_primary_key(table, &name, schema, options, emit)?)
+                && !writes_every_row(inserts, &name, table, schema)?);
         if filled {
             return Ok(Some(name));
         }

@@ -168,6 +168,87 @@ fn monitor_mode_refuses_returning_the_assigned_key() {
     );
 }
 
+const TAG_SCHEMA: &str = "\
+CREATE TABLE tags (
+    id INT PRIMARY KEY,
+    label TEXT DEFAULT 'none',
+    twice INT GENERATED ALWAYS AS (id * 2) STORED
+);
+ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+CREATE POLICY every ON tags USING (true);
+";
+
+/// A view row holds each value the insert writes, so `RETURNING` answers the
+/// key and a defaulted column from it, as PostgreSQL does.
+#[test]
+fn monitor_mode_returns_the_columns_the_insert_writes() {
+    let opts = monitor_opts();
+    for (insert, expected) in [
+        ("INSERT INTO tags (id, label) VALUES (1, 'a') RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags (label, id) VALUES ('a', 1) RETURNING id, label", vec![(1, "a")]),
+        (
+            "INSERT INTO tags (id, label) VALUES (1, 'a'), (2, 'b') RETURNING id, label",
+            vec![(1, "a"), (2, "b")],
+        ),
+        ("INSERT INTO tags VALUES (1, 'a') RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags VALUES (1, 'a', DEFAULT) RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags (id, label) SELECT 1, 'a' RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags SELECT 1, 'a' RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags (id, label) VALUES (1, DEFAULT) RETURNING id, 'x'", vec![(1, "x")]),
+    ] {
+        let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+        connection.batch_execute(&translate(TAG_SCHEMA, &opts)).expect("apply schema");
+        let sql = translate_query_tail(insert, TAG_SCHEMA, &opts);
+        let returned: Vec<(i64, String)> =
+            crate::helpers::raw_query::query(&mut connection, sql.trim_end_matches(';'), [])
+                .unwrap_or_else(|error| panic!("{insert}: {error}"))
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect();
+        let expected: Vec<(i64, String)> =
+            expected.into_iter().map(|(id, label)| (id, label.to_owned())).collect();
+        assert_eq!(returned, expected, "{insert}");
+        let stored: Vec<i64> = crate::helpers::raw_query::query(
+            &mut connection,
+            "SELECT id FROM tags ORDER BY id",
+            [],
+        )
+        .expect("read the stored rows")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+        let ids: Vec<i64> = expected.iter().map(|(id, _)| *id).collect();
+        assert_eq!(stored, ids, "{insert}");
+    }
+}
+
+/// The view fills in no column the insert leaves to the database in some row,
+/// and a `NULL` reaching it takes the column's default.
+#[test]
+fn monitor_mode_refuses_returning_a_column_the_database_fills() {
+    for (insert, column) in [
+        ("INSERT INTO tags (label) VALUES ('a') RETURNING id", "id"),
+        ("INSERT INTO tags (label) SELECT 'a' RETURNING id", "id"),
+        ("INSERT INTO tags (id, label) VALUES (NULL, 'a') RETURNING id", "id"),
+        ("INSERT INTO tags (id) VALUES (1) RETURNING id, label", "label"),
+        ("INSERT INTO tags VALUES (1) RETURNING label", "label"),
+        ("INSERT INTO tags (id, label) VALUES (1, DEFAULT) RETURNING label", "label"),
+        ("INSERT INTO tags (id, label) VALUES (1, 'a'), (2, DEFAULT) RETURNING label", "label"),
+        ("INSERT INTO tags (id, label) VALUES (1, NULL) RETURNING label", "label"),
+        ("INSERT INTO tags (id, label) VALUES (1, 'a') RETURNING *", "twice"),
+        ("INSERT INTO tags VALUES (1, 'a', DEFAULT) RETURNING twice", "twice"),
+        ("INSERT INTO tags DEFAULT VALUES RETURNING label", "label"),
+    ] {
+        let error = Pg2Sqlite::default()
+            .sql(&format!("{TAG_SCHEMA}{insert}"))
+            .expect("parse")
+            .translate(&monitor_opts())
+            .expect_err(insert)
+            .to_string();
+        assert!(error.contains(&format!("RETURNING reads {column} back")), "{insert}: {error}");
+    }
+}
+
 // --- M1: strict-mode backing-table INSERT guard mis-combines policies --------
 
 mod m1_tests {
