@@ -2002,6 +2002,11 @@ impl Pg2SqliteOptions {
     /// call of a connection. SQLite refuses it in a view or a trigger under
     /// `PRAGMA trusted_schema = OFF` unless it is registered as innocuous.
     ///
+    /// The acting roles share one time zone, so roles whose settings give
+    /// them different ones are refused, whether or not a statement reads it.
+    /// So is an index or a generated column calling the function, which
+    /// SQLite computes alike for every connection.
+    ///
     /// The translation is refused where the acting roles need different SQL,
     /// as when their grants on a table or the policies binding them differ,
     /// and with [`with_acting_role`](Self::with_acting_role), which names one

@@ -802,6 +802,7 @@ fn backed<DB: sql_traits::traits::DatabaseLike>(
         if let ControlFlow::Break(error) = outcome {
             return Err(error);
         }
+        super::create_view::read_refused_views_in_statement(statement, schema, options)?;
     }
     Ok((statements, guarded))
 }

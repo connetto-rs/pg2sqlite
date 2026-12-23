@@ -256,6 +256,11 @@ impl RoleTable {
         self.columns.iter().filter(|column| column.select).map(|column| column.name.as_str())
     }
 
+    /// The columns the role may not `SELECT`, in declaration order.
+    pub(crate) fn unreadable(&self) -> impl Iterator<Item = &str> {
+        self.columns.iter().filter(|column| !column.select).map(|column| column.name.as_str())
+    }
+
     /// The columns the role may `SELECT` but not `UPDATE`, which a view's
     /// `UPDATE OF` gate names.
     pub(crate) fn readable_not_updatable(&self) -> impl Iterator<Item = &str> {

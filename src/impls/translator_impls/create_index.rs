@@ -30,6 +30,7 @@ use crate::{
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
+        session_variable::reject_runtime_role,
         shared_helpers::{ColumnReferences, extract_columns_from_expr},
         translator_impls::{
             data_type::is_string_type,
@@ -803,6 +804,8 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
             .as_ref()
             .map(|predicate| predicate.translate_with_warnings(schema, options, emit))
             .transpose()?;
+        reject_runtime_role(&columns, &format_args!("The expression of index {name}"), options)?;
+        reject_runtime_role(&predicate, &format_args!("The predicate of index {name}"), options)?;
         unqualify_own_columns(&mut columns, &self.table_name);
         unqualify_own_columns(&mut predicate, &self.table_name);
 

@@ -10,7 +10,7 @@
 //! the replica answers it with, or is refused when the replica has no faithful
 //! answer.
 
-use core::fmt;
+use core::{fmt, ops::ControlFlow};
 
 use sql_traits::{
     structs::{
@@ -18,7 +18,7 @@ use sql_traits::{
         SettingPresence, SettingValue,
     },
     traits::DatabaseLike,
-    utils::walk::walk_mut,
+    utils::walk::{Walk, walk_expressions, walk_mut},
 };
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg,
@@ -191,6 +191,36 @@ pub(crate) fn runtime_role_beside(function: &str, role: &str) -> Error {
     ))
 }
 
+/// Refuses the translated `node`, which `place` names, when it calls the
+/// runtime role function, since SQLite takes no function answering
+/// differently from one connection to the next in an index or a generated
+/// column.
+pub(crate) fn reject_runtime_role<N: Walk>(
+    node: &N,
+    place: &dyn fmt::Display,
+    options: &Pg2SqliteOptions,
+) -> Result<(), Error> {
+    let Some(role_function) = options.get_runtime_role_function() else { return Ok(()) };
+    let calls = walk_expressions(node, |expr| {
+        match expr {
+            Expr::Function(call)
+                if function_name_lower(&call.name).eq_ignore_ascii_case(role_function) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    });
+    if calls.is_break() {
+        return Err(Error::forward_refusal(format!(
+            "{place} reads the acting role, which {role_function}() answers for each connection, \
+             and SQLite computes an index and a generated column alike for every connection. \
+             Store the role in a column, or check it in a policy or a trigger."
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses a deployment naming a role `schema` does not declare, the login
 /// role first.
 fn resolve_roles<DB: sql_traits::traits::DatabaseLike>(
@@ -218,6 +248,22 @@ pub(crate) fn declared_roles<'s, DB: sql_traits::traits::DatabaseLike>(
     let deployment = deployment(options, &"with_runtime_role_function(...)")?;
     resolve_roles(deployment, schema)?;
     Ok(deployment.acting_roles().filter_map(|role| schema.role(role)).collect())
+}
+
+/// Every acting role the replica serves, the ones a runtime role function
+/// answers or the one the options name, none without either.
+///
+/// # Errors
+///
+/// As [`declared_roles`] and [`acting_role`].
+pub(crate) fn served_roles<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Vec<&'s <DB as DatabaseLike>::Role>, Error> {
+    if options.get_runtime_role_function().is_some() {
+        return declared_roles(schema, options);
+    }
+    Ok(acting_role(schema, options)?.into_iter().collect())
 }
 
 /// The acting role this translation runs as, declared in `schema`.

@@ -14,7 +14,7 @@
 
 use core::ops::ControlFlow;
 
-use pg2sqlite_runtime::write_guard::{WriteCommand, permission_denied};
+use pg2sqlite_runtime::{statement_refusals::Command, write_guard::permission_denied};
 use sql_traits::{
     structs::{
         ColumnBinding, ColumnScope, ExpressionContext, ExpressionScope, IdentifierCase,
@@ -348,12 +348,10 @@ enum Checked<'s, DB: sql_traits::traits::DatabaseLike> {
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Checked<'_, DB> {
-    /// PostgreSQL's `42501` message when `role` lacks what the write needs,
-    /// `acting` being the acting role.
+    /// PostgreSQL's `42501` message when `role` lacks what the write needs.
     fn refusal(
         &self,
         role: &Role<DB>,
-        acting: &Role<DB>,
         schema: &DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<String>, Error> {
@@ -366,14 +364,10 @@ impl<DB: sql_traits::traits::DatabaseLike> Checked<'_, DB> {
                     |position| held.update.on_column(position),
                     held.delete,
                 ))
-                .then(|| format!("permission denied for view {}", view.stored_view_name()))
+                .then(|| view_permission_denied(*view))
             }
             Self::Table(table, needs) => {
-                let held = if core::ptr::eq(role, acting) {
-                    RoleTable::acting(*table, schema, options)?
-                } else {
-                    RoleTable::kept(*table, role, schema, options)?
-                };
+                let held = RoleTable::kept(*table, role, schema, options)?;
                 (!needs.held_by(
                     |column| held.inserts(column),
                     held.inserts_any(),
@@ -384,6 +378,34 @@ impl<DB: sql_traits::traits::DatabaseLike> Checked<'_, DB> {
             }
         })
     }
+}
+
+/// PostgreSQL's refusal of a role lacking a privilege on `view`.
+pub(crate) fn view_permission_denied<V: ViewLike>(view: &V) -> String {
+    format!("permission denied for view {}", view.stored_view_name())
+}
+
+/// The output columns of `view` that `role` may not `SELECT`, `None` alone
+/// when it may select none.
+///
+/// # Errors
+///
+/// Returns the lookup errors reading the view runs into.
+pub(crate) fn unreadable_columns<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    role: &Role<DB>,
+    schema: &DB,
+) -> Result<Vec<Option<String>>, Error> {
+    let select = view.privileges(role, schema)?.select;
+    if !select.on_any_column() {
+        return Ok(vec![None]);
+    }
+    Ok(output_names(view, schema)?
+        .into_iter()
+        .enumerate()
+        .filter(|(position, name)| name.is_some() && !select.on_column(*position))
+        .map(|(_, name)| name)
+        .collect())
 }
 
 /// PostgreSQL's `42501` message refusing `statement`, a write of the acting
@@ -403,10 +425,11 @@ pub(crate) fn unheld_view_privilege<DB: sql_traits::traits::DatabaseLike>(
     let Some(needs) = view_needs(statement, &output_names(view, schema)?) else {
         return Ok(None);
     };
-    view_refusal(view, event, needs, schema, options)
+    let Some(acting) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+    view_refusal(view, acting, event, needs, schema, options)
 }
 
-/// What the acting role may not write through `view`, each command it may
+/// What `acting` may not write through `view`, each command it may
 /// not run as a whole and each output column it may not update, with
 /// PostgreSQL's `42501` message, as [`view_refusal`] answers each. An insert
 /// is listed only when it is refused whichever columns it fills.
@@ -416,25 +439,26 @@ pub(crate) fn unheld_view_privilege<DB: sql_traits::traits::DatabaseLike>(
 /// Returns the lookup errors resolving the views runs into.
 pub(crate) fn view_write_refusals<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
+    acting: &Role<DB>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
-) -> Result<Vec<(WriteCommand, Option<String>, String)>, Error> {
+) -> Result<Vec<(Command, Option<String>, String)>, Error> {
     let none =
         || Needs { insert: Vec::new(), insert_any: false, update: Vec::new(), delete: false };
     let mut refusals = Vec::new();
     for (event, command, needs) in [
-        (Event::Insert, WriteCommand::Insert, Needs { insert_any: true, ..none() }),
-        (Event::Delete, WriteCommand::Delete, Needs { delete: true, ..none() }),
+        (Event::Insert, Command::Insert, Needs { insert_any: true, ..none() }),
+        (Event::Delete, Command::Delete, Needs { delete: true, ..none() }),
     ] {
-        if let Some(message) = view_refusal(view, event, needs, schema, options)? {
+        if let Some(message) = view_refusal(view, acting, event, needs, schema, options)? {
             refusals.push((command, None, message));
         }
     }
     for (position, name) in output_names(view, schema)?.into_iter().enumerate() {
         let Some(name) = name else { continue };
         let needs = Needs { update: vec![position], ..none() };
-        if let Some(message) = view_refusal(view, Event::Update, needs, schema, options)? {
-            refusals.push((WriteCommand::Update, Some(name), message));
+        if let Some(message) = view_refusal(view, acting, Event::Update, needs, schema, options)? {
+            refusals.push((Command::Update, Some(name), message));
         }
     }
     Ok(refusals)
@@ -443,23 +467,22 @@ pub(crate) fn view_write_refusals<DB: sql_traits::traits::DatabaseLike>(
 /// PostgreSQL's `42501` message refusing a write of `event` on `view` that
 /// needs `needs` on it, for a privilege lacking on the view or on a relation
 /// the write lands on through it, which PostgreSQL makes before reading a
-/// row. The acting role needs the privileges on the view, and each view's
-/// owner, or the role writing a `security_invoker` view, needs them on the
-/// relation that view writes. `None` where no acting role is named, where the
-/// view's writes land past the replica, and where the rewrite refuses the
-/// write first.
+/// row. `acting` needs the privileges on the view, and each view's owner, or
+/// the role writing a `security_invoker` view, needs them on the relation
+/// that view writes. `None` where the view's writes land past the replica,
+/// and where the rewrite refuses the write first.
 ///
 /// # Errors
 ///
 /// Returns the lookup errors resolving the views runs into.
 fn view_refusal<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
+    acting: &Role<DB>,
     event: Event,
     needs: Needs<usize>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    let Some(acting) = session_variable::acting_role(schema, options)? else { return Ok(None) };
     if super::view_table::writes_past_replica(view, schema, options)? {
         return Ok(None);
     }
@@ -516,7 +539,7 @@ fn view_refusal<DB: sql_traits::traits::DatabaseLike>(
         }
     }
     for (role, relation) in &checked {
-        if let Some(refusal) = relation.refusal(*role, acting, schema, options)? {
+        if let Some(refusal) = relation.refusal(*role, schema, options)? {
             return Ok(Some(refusal));
         }
     }

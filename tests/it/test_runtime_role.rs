@@ -330,7 +330,7 @@ fn a_policy_naming_every_role_binds_them_alike() {
 }
 
 #[test]
-fn roles_in_different_time_zones_are_refused_where_the_zone_is_read() {
+fn roles_in_different_time_zones_are_refused() {
     const ZONES: &str = "
         ALTER ROLE alice SET TimeZone = 'Europe/Rome';
         ALTER ROLE bob SET TimeZone = 'Asia/Tokyo';
@@ -342,17 +342,155 @@ fn roles_in_different_time_zones_are_refused_where_the_zone_is_read() {
             .expect("PostgreSQL accepts UTC")
             .with_acting_role_settings(),
     );
-    batch(ZONES).translate(&zoned).unwrap_or_else(|error| panic!("no zone is read, {error}"));
-    let error = refusal(
-        &format!(
-            "{ZONES}
-             CREATE VIEW recent AS
-               SELECT id FROM events WHERE happened > '2024-06-01 00:00'::timestamptz;
-             GRANT SELECT ON recent TO alice, bob;"
-        ),
-        &zoned,
+    let recent = format!(
+        "{ZONES}
+         CREATE VIEW recent AS
+           SELECT id FROM events WHERE happened > '2024-06-01 00:00'::timestamptz;
+         GRANT SELECT ON recent TO alice, bob;"
     );
-    assert!(error.contains("The acting roles 'alice' and 'bob' translate differently"), "{error}");
+    for sql in [ZONES, &recent] {
+        let error = refusal(sql, &zoned);
+        assert!(
+            error.contains(
+                "'alice' and 'bob' run in different time zones, 'Europe/Rome' and 'Asia/Tokyo'"
+            ),
+            "{error}"
+        );
+        let manifest = batch(sql).translation_manifest(&zoned).expect_err("the zones differ");
+        assert_eq!(manifest.to_string(), error);
+    }
+    // PostgreSQL applies no setting of a role reached through `SET ROLE`.
+    let unapplied = options().with_deployment(
+        served_roles().with_default_time_zone("UTC").expect("PostgreSQL accepts UTC"),
+    );
+    batch(&recent).translate(&unapplied).unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn zones_keeping_one_offset_are_shared() {
+    let script = batch(
+        "ALTER ROLE alice SET TimeZone = 'Etc/UTC';
+         CREATE TABLE events (id INT PRIMARY KEY, happened TIMESTAMPTZ NOT NULL);
+         CREATE VIEW recent AS
+           SELECT id FROM events WHERE happened > '2024-06-01 00:00'::timestamptz;
+         GRANT SELECT ON events, recent TO alice, bob;",
+    )
+    .translate(
+        &options().with_deployment(
+            served_roles()
+                .with_default_time_zone("UTC")
+                .expect("PostgreSQL accepts UTC")
+                .with_acting_role_settings(),
+        ),
+    );
+    script.unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn a_zone_beside_an_undeclared_default_is_refused() {
+    let error = refusal(
+        "ALTER ROLE alice SET TimeZone = 'Europe/Rome';
+         CREATE TABLE tags (id INT PRIMARY KEY);
+         GRANT SELECT ON tags TO alice, bob;",
+        &options().with_deployment(served_roles().with_acting_role_settings()),
+    );
+    assert!(
+        error.contains(
+            "'alice' and 'bob' run in different time zones, 'Europe/Rome' and one that does not \
+             resolve"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_expression_translated_on_its_own_reads_the_zone_the_acting_roles_share() {
+    let read = |settings: &str| {
+        let deployment = served_roles()
+            .with_default_time_zone("UTC")
+            .expect("PostgreSQL accepts UTC")
+            .with_acting_role_settings();
+        let schema = batch(settings).batch().build_schema().expect("schema");
+        Parser::new(&PostgreSqlDialect {})
+            .try_with_sql("'2024-06-01 00:00'::timestamptz")
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("parse")
+            .translate(&schema, &options().with_deployment(deployment))
+            .map(|expression| expression.to_string())
+    };
+    let shared = read(
+        "ALTER ROLE gateway SET TimeZone = 'Asia/Tokyo';
+         ALTER ROLE alice SET TimeZone = 'Europe/Rome';
+         ALTER ROLE bob SET TimeZone = 'Europe/Rome';",
+    )
+    .expect("one zone");
+    assert_eq!(shared, "'2024-05-31 22:00:00.000000+00:00'");
+
+    let error = read("ALTER ROLE bob SET TimeZone = 'Europe/Rome';").expect_err("two zones");
+    assert!(error.to_string().contains("run in different time zones"), "{error}");
+}
+
+#[test]
+fn an_index_and_a_generated_column_calling_the_function_are_refused() {
+    const ROLE: &str = "
+        CREATE FUNCTION request_role() RETURNS text LANGUAGE plpgsql IMMUTABLE
+          AS $$ BEGIN RETURN 'alice'; END $$;
+        GRANT EXECUTE ON FUNCTION request_role() TO alice, bob;";
+    for (sql, place) in [
+        (
+            "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+             CREATE INDEX labelled ON tags ((label || request_role()));",
+            "The expression of index labelled",
+        ),
+        (
+            "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+             CREATE UNIQUE INDEX own ON tags (label) WHERE label = request_role();",
+            "The predicate of index own",
+        ),
+        (
+            "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT,
+               own BOOLEAN GENERATED ALWAYS AS (label = request_role()) STORED);",
+            "The generated column own",
+        ),
+    ] {
+        let error =
+            refusal(&format!("{ROLE}{sql} GRANT SELECT ON tags TO alice, bob;"), &options());
+        assert!(error.contains(place) && error.contains("request_role()"), "{error}");
+    }
+}
+
+#[test]
+fn a_role_keyword_in_an_index_is_refused() {
+    // PostgreSQL refuses these itself, since the keyword is not immutable.
+    for (index, place) in [
+        ("((label = current_user))", "The expression of index own"),
+        ("(id) WHERE label = current_user", "The predicate of index own"),
+    ] {
+        let error = Pg2Sqlite::default()
+            .sql(&format!(
+                "{ROLES} CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+                 GRANT SELECT ON tags TO alice, bob; CREATE INDEX own ON tags {index};"
+            ))
+            .expect("parse")
+            .translate(&options())
+            .expect_err("SQLite computes it alike for every connection");
+        assert!(error.to_string().contains(place), "{error}");
+    }
+}
+
+#[test]
+fn a_check_reads_the_role_of_the_writing_connection() {
+    let mut connection = replica(
+        "CREATE TABLE marks (id INT PRIMARY KEY, author TEXT CHECK (author = current_user));
+         GRANT SELECT, INSERT ON marks TO alice, bob;",
+    );
+    for (id, role, other) in [(1, "alice", "bob"), (2, "bob", "alice")] {
+        act_as(Some(role));
+        execute(&mut connection, &format!("INSERT INTO marks VALUES ({id}, '{role}')"), [])
+            .unwrap_or_else(|error| panic!("{role}: {error}"));
+        execute(&mut connection, &format!("INSERT INTO marks VALUES (9, '{other}')"), [])
+            .expect_err("the mark of another role");
+    }
 }
 
 #[test]
