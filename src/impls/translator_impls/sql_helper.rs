@@ -1749,6 +1749,7 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
         };
         if let Some(owner) = owner {
             read_backing_tables(helper, &mut translated, owner, schema, &body_options)?;
+            super::create_view::read_refused_views(&mut translated, schema, &body_options)?;
         }
         Ok((translated, slot))
     }

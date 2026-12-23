@@ -250,6 +250,22 @@ pub(crate) fn declared_roles<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(deployment.acting_roles().filter_map(|role| schema.role(role)).collect())
 }
 
+/// Every acting role the replica serves, the ones a runtime role function
+/// answers or the one the options name, none without either.
+///
+/// # Errors
+///
+/// As [`declared_roles`] and [`acting_role`].
+pub(crate) fn served_roles<'s, DB: sql_traits::traits::DatabaseLike>(
+    schema: &'s DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Vec<&'s <DB as DatabaseLike>::Role>, Error> {
+    if options.get_runtime_role_function().is_some() {
+        return declared_roles(schema, options);
+    }
+    Ok(acting_role(schema, options)?.into_iter().collect())
+}
+
 /// The acting role this translation runs as, declared in `schema`.
 pub(crate) fn acting_role<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
