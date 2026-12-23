@@ -2468,32 +2468,36 @@ fn alias_quantifier_projection(query: &mut Query) -> Result<(), crate::errors::E
     Ok(())
 }
 
-/// `EXISTS`/`NOT EXISTS` over the quantifier subquery, aliased so the compared
-/// item has a name the predicate can reference.
-fn build_exists_over_subquery(
-    translated_left: &Expr,
+/// `left <op> ANY (rows)` as `1 IN (SELECT left <op> item FROM rows)`, and
+/// `left <op> ALL (rows)` as `0 NOT IN` the same.
+///
+/// `IN` answers `NULL` when no value matches and one is `NULL`, which is when
+/// PostgreSQL answers `NULL` for the quantified comparison.
+fn quantified_over_subquery(
+    translated_left: Expr,
     compare_op: &BinaryOperator,
     mut translated_subquery: Query,
-    negate_comparison: bool,
-    negate_exists: bool,
+    quantifier: Quantifier,
 ) -> Result<Expr, crate::errors::Error> {
     alias_quantifier_projection(&mut translated_subquery)?;
 
     let derived_alias = Ident::new(QUANTIFIER_ALIAS);
     let item_ref =
         Expr::CompoundIdentifier(vec![derived_alias.clone(), Ident::new(QUANTIFIER_ITEM_ALIAS)]);
-    let mut comparison = Expr::BinaryOp {
-        left: Box::new(translated_left.clone()),
+    let comparison = Expr::BinaryOp {
+        left: Box::new(translated_left),
         op: compare_op.clone(),
         right: Box::new(item_ref),
     };
-    if negate_comparison {
-        comparison = not_predicate(comparison);
-    }
+    let (sought, negated) = match quantifier {
+        Quantifier::Any => (1, false),
+        Quantifier::All => (0, true),
+    };
 
-    Ok(Expr::Exists {
-        subquery: Box::new(single_expr_query(
-            integer_literal(1),
+    Ok(Expr::In {
+        expr: Box::new(integer_literal(sought)),
+        target: InTarget::Subquery(Box::new(single_expr_query(
+            comparison,
             from_relation(TableFactor::Derived {
                 lateral: false,
                 subquery: Box::new(translated_subquery),
@@ -2505,9 +2509,10 @@ fn build_exists_over_subquery(
                 }),
                 sample: None,
             }),
-            Some(comparison),
-        )),
-        negated: negate_exists,
+            None,
+        ))),
+        negated,
+        global: false,
     })
 }
 
@@ -2516,8 +2521,8 @@ fn build_exists_over_subquery(
 ///
 /// An element-wise operand folds into an `OR` chain for `ANY` and an `AND`
 /// chain for `ALL`, with the empty operand collapsing to the quantifier's
-/// identity. A subquery becomes an `EXISTS`. Anything else is an array value
-/// and goes through `json_each`.
+/// identity. A subquery goes through [`quantified_over_subquery`]. Anything
+/// else is an array value and goes through `json_each`.
 fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     compare_op: &BinaryOperator,
@@ -2527,18 +2532,13 @@ fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
-    let (fold_op, empty_value, negate) = match quantifier {
-        Quantifier::Any => (BinaryOperator::Or, false, false),
-        Quantifier::All => (BinaryOperator::And, true, true),
-    };
-
     if let Expr::Subquery(q) = right {
         let rows = Box::new(q.translate_with_warnings(schema, options, emit)?);
         let rows = widened_rows(left, q, rows, schema, options)?;
         let typed = crate::impls::scope_context::typed_beside_rows(left, q, schema, options);
         let translated_left =
             typed.as_ref().unwrap_or(left).translate_with_warnings(schema, options, emit)?;
-        return build_exists_over_subquery(&translated_left, compare_op, *rows, negate, negate);
+        return quantified_over_subquery(translated_left, compare_op, *rows, quantifier);
     }
     let translated_left = left.translate_with_warnings(schema, options, emit)?;
     if let Some(elements) = quantifier_elements(right) {
@@ -2552,6 +2552,10 @@ fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
                 })
             })
             .collect::<Result<Vec<_>, crate::errors::Error>>()?;
+        let (fold_op, empty_value) = match quantifier {
+            Quantifier::Any => (BinaryOperator::Or, false),
+            Quantifier::All => (BinaryOperator::And, true),
+        };
         return Ok(fold_predicates(predicates, &fold_op, empty_value));
     }
 
