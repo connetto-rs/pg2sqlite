@@ -73,9 +73,8 @@ impl Record {
     /// runs ahead of the first index after the last source that may change a
     /// relation or a grant at which no transaction `dispositions` bound is
     /// open, so the script's own rollback cannot discard it. It is written by
-    /// no statement when no acting role is named, or when `sources` change no
-    /// relation or grant of an existing database, which keeps its record as
-    /// it was.
+    /// no statement when no acting role is named, or on an existing database,
+    /// whose relations and grants `sources` may not change.
     ///
     /// # Errors
     ///
@@ -87,6 +86,9 @@ impl Record {
         on_existing_database: bool,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
+        if on_existing_database {
+            return Ok(Self { at: 0, roles: None });
+        }
         let last_change = sources.iter().rposition(may_change_relations_or_grants);
         let at = last_change.map_or(0, |last| {
             let outline = Outline::new(sources, dispositions);
@@ -95,7 +97,7 @@ impl Record {
                 .unwrap_or(sources.len())
         });
         let served = session_variable::served_roles(schema, options)?;
-        if (on_existing_database && last_change.is_none()) || served.is_empty() {
+        if served.is_empty() {
             return Ok(Self { at, roles: None });
         }
         let mut roles = Vec::with_capacity(served.len());
@@ -163,15 +165,6 @@ impl Record {
             }
         }
         Ok(refusals)
-    }
-
-    /// The relations the record names.
-    pub(crate) fn relations(&self) -> impl Iterator<Item = &str> {
-        self.roles
-            .iter()
-            .flatten()
-            .flat_map(|(_, refusals)| refusals)
-            .map(|refusal| refusal.relation.as_str())
     }
 
     /// The statements writing the record, with each relation in the database

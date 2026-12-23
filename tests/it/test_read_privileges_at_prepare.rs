@@ -348,6 +348,34 @@ fn a_checked_view_writes_through_a_view_the_role_may_not_read() {
 }
 
 #[test]
+fn a_checked_view_over_a_security_invoker_view_keeps_its_conditions() {
+    let mut connection = replica(
+        "CREATE TABLE lots (id INT PRIMARY KEY, amount INT NOT NULL);
+         GRANT SELECT, INSERT ON lots TO reader, partial, blind, keeper;
+         CREATE VIEW positive WITH (security_invoker = true) AS
+           SELECT id, amount FROM lots WHERE amount > 0;
+         GRANT SELECT, INSERT ON positive TO keeper;
+         CREATE VIEW small WITH (check_option = cascaded) AS
+           SELECT id, amount FROM positive WHERE amount < 10;
+         ALTER VIEW small OWNER TO keeper;
+         GRANT SELECT, INSERT ON small TO reader, partial, blind;",
+    );
+    act_as(&mut connection, "blind");
+    connection.batch_execute("INSERT INTO small (id, amount) VALUES (1, 5)").expect("a shown row");
+    for amount in [0, 10] {
+        let error = connection
+            .batch_execute(&format!("INSERT INTO small (id, amount) VALUES (2, {amount})"))
+            .expect_err("a row the views would not show")
+            .to_string();
+        assert_eq!(
+            postgres_error(&error).expect("a refusal").sqlstate(),
+            pg::WITH_CHECK_OPTION_VIOLATION,
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn a_role_the_deployment_does_not_declare_loads_no_authorizer() {
     let mut connection = replica("");
     for role in ["gateway", "keeper", "Reader", ""] {
