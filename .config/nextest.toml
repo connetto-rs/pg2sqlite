@@ -1,0 +1,12 @@
+# The tests that take the longest start first, so none of them runs on alone
+# after the rest of its shard has finished.
+[[profile.default.overrides]]
+filter = '''
+test(=test_unprepared_programs::a_merged_slot_trigger_past_a_thousand_cursors_prepares)
+| test(=test_foreign_key_scaling::translation_time_grows_about_linearly_with_foreign_keys)
+| test(=test_postgres_gauntlet::parity_timestamptz_reads::the_local_fields_answer_on_the_zones_calendar)
+| test(=test_postgres_gauntlet::parity_helper_conditions::every_helper_condition_keeps_the_rows_postgresql_keeps)
+| test(=test_postgres_gauntlet::source::corpus_verdict_classification)
+| test(=test_on_server::stored_expressions::policy_operator_precedence_matches_postgres)
+'''
+priority = 100
