@@ -11,10 +11,13 @@ use pg2sqlite::prelude::{
 use sql_traits::structs::Deployment;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers::{
-    self,
-    catalogs::{BothCatalogs, on_server},
-    raw_query::{execute, query_value},
+use crate::{
+    helpers::{
+        self,
+        catalogs::{BothCatalogs, on_server},
+        raw_query::{execute, query_value},
+    },
+    support::transaction::transaction,
 };
 
 diesel::define_sql_function! {
@@ -405,6 +408,43 @@ CREATE TABLE tags (id INT PRIMARY KEY, label TEXT NOT NULL CHECK (length(label) 
 GRANT SELECT, INSERT, UPDATE ON tags TO alice;
 GRANT SELECT (id), INSERT, UPDATE ON tags TO bob;";
 
+/// `users`, whose handles `alice` alone reads, and `posts` referencing them
+/// by `key`.
+fn authored(key: &str) -> String {
+    format!(
+        "CREATE TABLE users (id INT PRIMARY KEY, handle TEXT UNIQUE);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON users TO alice;
+         GRANT SELECT (id) ON users TO bob;
+         CREATE TABLE posts (id INT PRIMARY KEY, author TEXT REFERENCES users (handle) {key});
+         GRANT SELECT, INSERT, UPDATE, DELETE ON posts TO alice, bob;"
+    )
+}
+
+/// `users`, whose rows `alice` alone reads in full, and `posts` referencing
+/// them.
+const FOLLOWED: &str = "
+CREATE TABLE users (id INT PRIMARY KEY, handle TEXT UNIQUE);
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY every ON users TO alice USING (true);
+CREATE POLICY own ON users TO bob USING (handle = 'bob');
+GRANT SELECT, INSERT, UPDATE, DELETE ON users TO alice, bob;
+CREATE TABLE posts (id INT PRIMARY KEY, author TEXT REFERENCES users (handle));
+GRANT SELECT, INSERT, UPDATE, DELETE ON posts TO alice, bob;";
+
+/// [`FOLLOWED`] with the rows `bob` misses kept from him by a restrictive
+/// policy.
+const RESTRICTED: &str = "
+CREATE TABLE users (id INT PRIMARY KEY, handle TEXT UNIQUE);
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY every ON users TO alice, bob USING (true);
+CREATE POLICY own ON users AS RESTRICTIVE TO bob USING (handle = 'bob');
+GRANT SELECT, INSERT, UPDATE, DELETE ON users TO alice, bob;
+CREATE TABLE posts (id INT PRIMARY KEY, author TEXT REFERENCES users (handle));
+GRANT SELECT, INSERT, UPDATE, DELETE ON posts TO alice, bob;";
+
+const NO_AUTHOR: &str = "23503: insert or update on table \"posts\" violates foreign key \
+                         constraint \"posts_author_fkey\"";
+
 /// The error `sql` fails with, run as `role`.
 fn failure(connection: &mut SqliteConnection, role: Option<&str>, sql: &str) -> String {
     act_as(role);
@@ -512,21 +552,12 @@ fn a_table_no_role_reads_is_created_empty() {
 }
 
 #[test]
-fn a_key_judging_what_one_role_reads_is_refused() {
+fn a_unique_key_judging_what_one_role_reads_is_refused() {
     let coded = |key: &str| {
         format!(
             "CREATE TABLE coded (id INT PRIMARY KEY, code TEXT, slug TEXT{key}
              GRANT SELECT ON coded TO alice;
              GRANT SELECT (id, slug) ON coded TO bob;"
-        )
-    };
-    let users = |grants: &str| {
-        format!(
-            "CREATE TABLE users (id INT PRIMARY KEY, handle TEXT UNIQUE);
-             CREATE TABLE posts (id INT PRIMARY KEY, author TEXT REFERENCES users (handle));
-             GRANT SELECT ON users TO alice;
-             GRANT SELECT ON posts TO alice, bob;
-             {grants}"
         )
     };
     for (sql, key) in [
@@ -543,8 +574,6 @@ fn a_key_judging_what_one_role_reads_is_refused() {
             coded("); CREATE UNIQUE INDEX one ON coded (code) NULLS NOT DISTINCT;"),
             "A unique index of coded",
         ),
-        (users("GRANT SELECT (id) ON users TO bob;"), "A foreign key of posts"),
-        (users(""), "A foreign key of posts"),
     ] {
         let refused = refusal(&sql, &options());
         assert!(refused.contains(key), "{sql}: {refused}");
@@ -555,9 +584,167 @@ fn a_key_judging_what_one_role_reads_is_refused() {
     batch(&coded(", UNIQUE (code));"))
         .translate(&options())
         .unwrap_or_else(|error| panic!("{error}"));
-    batch(&users("GRANT SELECT (id) ON users TO bob;"))
-        .translate(&options().with_foreign_keys_omitted())
-        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn a_key_binds_the_roles_holding_what_it_references() {
+    let written = |key: &str| authored("").replace("author TEXT REFERENCES users (handle) )", key);
+    let of_the_table = written("author TEXT, FOREIGN KEY (author) REFERENCES users (handle))");
+    let added = format!(
+        "{} ALTER TABLE posts ADD FOREIGN KEY (author) REFERENCES users (handle);",
+        written("author TEXT)")
+    );
+    for source in [authored(""), of_the_table, added, FOLLOWED.to_owned(), RESTRICTED.to_owned()] {
+        let options = options().with_delivery_function("write_is_exempt");
+        let mut connection = replica_with(&source, &options);
+        act_as(Some("alice"));
+        deliver(&mut connection, "INSERT INTO users_rls (id, handle) VALUES (1, 'ann')");
+        for (id, role) in [(1, Some("alice")), (2, None)] {
+            let absent =
+                failure(&mut connection, role, "INSERT INTO posts (id, author) VALUES (9, 'zoe')");
+            assert!(absent.contains(NO_AUTHOR), "{role:?}: {absent}");
+            execute(
+                &mut connection,
+                &format!("INSERT INTO posts (id, author) VALUES ({id}, 'ann'), ({id}0, NULL)"),
+                [],
+            )
+            .expect("an author held and none");
+            let moved =
+                failure(&mut connection, role, "UPDATE posts SET author = 'zoe' WHERE id = 1");
+            assert!(moved.contains(NO_AUTHOR), "{role:?}: {moved}");
+            let upserted = failure(
+                &mut connection,
+                role,
+                "INSERT INTO posts (id, author) VALUES (1, 'ann') \
+                 ON CONFLICT (id) DO UPDATE SET author = 'zoe'",
+            );
+            assert!(upserted.contains(NO_AUTHOR), "{role:?}: {upserted}");
+        }
+        deliver(&mut connection, "INSERT INTO posts (id, author) VALUES (3, 'zoe')");
+        act_as(Some("bob"));
+        execute(&mut connection, "INSERT INTO posts (id, author) VALUES (4, 'yan')", [])
+            .expect("the server checks the author bob cannot read");
+        execute(&mut connection, "UPDATE posts SET author = 'xia' WHERE id = 4", [])
+            .expect("the server checks the author bob cannot read");
+        let referenced = failure(&mut connection, Some("alice"), "DELETE FROM users WHERE id = 1");
+        assert!(referenced.contains("23503: update or delete on table \"users\""), "{referenced}");
+    }
+}
+
+#[test]
+fn a_key_cascades_to_the_rows_it_checks() {
+    let mut connection = replica(&authored("ON UPDATE CASCADE ON DELETE SET NULL"));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO users (id, handle) VALUES (1, 'ann')", []).expect("user");
+    execute(&mut connection, "INSERT INTO posts (id, author) VALUES (1, 'ann')", []).expect("post");
+    execute(&mut connection, "UPDATE users SET handle = 'eve'", []).expect("rename");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM posts WHERE author = 'eve'"), 1);
+    execute(&mut connection, "DELETE FROM users", []).expect("delete");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM posts WHERE author IS NULL"), 1);
+}
+
+#[test]
+fn a_deferred_key_is_checked_at_commit_for_the_roles_holding_its_rows() {
+    let source = authored("DEFERRABLE INITIALLY DEFERRED");
+    let mut connection = replica(&source);
+    let script = batch(&source).translate_to_sql(&options()).expect("translate");
+    let post = "INSERT INTO posts (id, author) VALUES (1, 'ann');";
+    for role in [Some("alice"), None] {
+        act_as(role);
+        let error = transaction(&mut connection, &script.before_commit, post)
+            .expect_err("no such author at commit");
+        assert!(error.to_string().contains(NO_AUTHOR), "{role:?}: {error}");
+        transaction(
+            &mut connection,
+            &script.before_commit,
+            &format!("{post} UPDATE posts SET author = NULL; DELETE FROM posts;"),
+        )
+        .expect("no post left to check");
+    }
+    act_as(Some("alice"));
+    transaction(
+        &mut connection,
+        &script.before_commit,
+        &format!("{post} INSERT INTO users (id, handle) VALUES (1, 'ann');"),
+    )
+    .expect("the author is written before the commit");
+    act_as(Some("bob"));
+    transaction(
+        &mut connection,
+        &script.before_commit,
+        "INSERT INTO posts (id, author) VALUES (2, 'zoe');",
+    )
+    .expect("the server checks the author bob cannot read");
+}
+
+#[test]
+fn a_key_judges_the_value_a_before_trigger_fills() {
+    let source = format!(
+        "{}
+         CREATE FUNCTION sign() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.author := 'ann'; RETURN NEW; END $$;
+         CREATE TRIGGER sign BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION sign();",
+        authored("")
+    );
+    let mut connection = replica(&source);
+    act_as(Some("alice"));
+    let absent =
+        failure(&mut connection, Some("alice"), "INSERT INTO posts (id, author) VALUES (1, 'zoe')");
+    assert!(absent.contains(NO_AUTHOR), "{absent}");
+    execute(&mut connection, "INSERT INTO users (id, handle) VALUES (1, 'ann')", []).expect("user");
+    execute(&mut connection, "INSERT INTO posts (id, author) VALUES (1, 'zoe')", [])
+        .expect("the trigger signs the post");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM posts WHERE author = 'ann'"), 1);
+}
+
+#[test]
+fn a_mixed_key_into_its_own_table_is_left_to_the_server() {
+    let mut connection = replica(
+        "CREATE TABLE replies (id INT PRIMARY KEY, slug TEXT UNIQUE,
+                               parent TEXT REFERENCES replies (slug));
+         GRANT SELECT, INSERT, UPDATE, DELETE ON replies TO alice;
+         GRANT SELECT (id, parent), INSERT ON replies TO bob;",
+    );
+    act_as(Some("alice"));
+    execute(
+        &mut connection,
+        "INSERT INTO replies (id, slug, parent) VALUES (2, 'b', 'a'), (1, 'a', NULL)",
+        [],
+    )
+    .expect("a reply ahead of its parent");
+    let referenced = failure(&mut connection, Some("alice"), "DELETE FROM replies WHERE id = 1");
+    assert!(referenced.contains("23503"), "{referenced}");
+}
+
+#[test]
+fn an_omitted_key_checks_no_role() {
+    let mut connection = replica_with(&authored(""), &options().with_foreign_keys_omitted());
+    for (id, role) in [(1, "alice"), (2, "bob")] {
+        act_as(Some(role));
+        execute(
+            &mut connection,
+            &format!("INSERT INTO posts (id, author) VALUES ({id}, 'zoe')"),
+            [],
+        )
+        .expect("the server checks the author");
+    }
+}
+
+#[test]
+fn a_key_over_columns_hidden_from_different_roles_is_left_to_the_server() {
+    let mut connection = replica(
+        "CREATE TABLE halves (id INT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b));
+         GRANT SELECT (id, a) ON halves TO alice;
+         GRANT SELECT (id, b) ON halves TO bob;
+         CREATE TABLE wholes (id INT PRIMARY KEY, a TEXT, b TEXT,
+                              FOREIGN KEY (a, b) REFERENCES halves (a, b));
+         GRANT SELECT, INSERT ON wholes TO alice, bob;",
+    );
+    for (id, role) in [(1, "alice"), (2, "bob")] {
+        act_as(Some(role));
+        execute(&mut connection, &format!("INSERT INTO wholes VALUES ({id}, 'p', 'q')"), [])
+            .expect("the server checks the half the role cannot read");
+    }
 }
 
 #[test]

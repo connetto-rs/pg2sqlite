@@ -20,9 +20,7 @@
 
 use alloc::borrow::Cow;
 
-use sql_traits::traits::{
-    CheckConstraintLike, ColumnLike, ForeignKeyLike, IndexLike, RoleLike, TableLike,
-};
+use sql_traits::traits::{CheckConstraintLike, ColumnLike, IndexLike, RoleLike, TableLike};
 use sqlparser::ast::{
     BinaryOperator, ColumnDef, ColumnOption, CreateTable, Expr, Ident, NullsDistinctOption,
     ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod, UniqueConstraint, Value,
@@ -137,11 +135,10 @@ pub(crate) fn check_generated_columns<DB: sql_traits::traits::DatabaseLike>(
     Ok(())
 }
 
-/// Refuses a key judging what some acting roles alone may read, for a
-/// translation serving every one of them. A foreign key referencing such a
-/// column, or a table some role may not read, checks rows that role's replica
-/// lacks. A unique key encoding its `NULL`s, over an expression or with a
-/// predicate collides on the `NULL`s delivered to that role.
+/// Refuses a unique key encoding its `NULL`s, over an expression or with a
+/// predicate, which judges a column some acting roles alone may read, for a
+/// translation serving every one of them. The rows delivered to the others hold
+/// `NULL` there and collide.
 ///
 /// # Errors
 ///
@@ -153,12 +150,11 @@ pub(crate) fn check_keys<DB: sql_traits::traits::DatabaseLike>(
     if options.get_runtime_role_function().is_none() {
         return Ok(());
     }
-    let refuse = |key: &str, table: &DB::Table, judged: &str| {
+    let refuse = |key: &str, table: &DB::Table| {
         Err(Error::forward_refusal(format!(
-            "A {key} of {} judges {judged} that some acting roles may read and others \
-             may not, and one translation serving every acting role holds one key for them all. \
-             Grant them the same SELECT, or translate for each role with \
-             translate_with_manifest_as(...).",
+            "A {key} of {} judges columns that some acting roles may read and others may not, and \
+             one translation serving every acting role holds one key for them all. Grant them the \
+             same SELECT, or translate for each role with translate_with_manifest_as(...).",
             table.table_name()
         )))
     };
@@ -183,7 +179,7 @@ pub(crate) fn check_keys<DB: sql_traits::traits::DatabaseLike>(
         };
         for index in table.indices(schema)?.filter(|index| index.is_unique()) {
             if judges(index, !index.nulls_distinct())? {
-                return refuse("unique index", table, "columns");
+                return refuse("unique index", table);
             }
         }
         for key in table.unique_indices(schema)?.filter(|key| !key.nulls_distinct()) {
@@ -191,24 +187,7 @@ pub(crate) fn check_keys<DB: sql_traits::traits::DatabaseLike>(
             let mut refused =
                 columns.iter().filter_map(|column| withheld.refused_reading(column.expression()));
             if refused.any(|refused| splits(&refused)) {
-                return refuse("unique key", table, "columns");
-            }
-        }
-        if options.is_foreign_keys_omitted() {
-            continue;
-        }
-        for key in table.foreign_keys(schema)? {
-            let parent = key.referenced_table(schema)?;
-            let grants = held_on(parent)?;
-            let refused = Withheld::of(parent, schema, &grants)?
-                .refused_among(key.referenced_column_names())
-                .map_or_else(
-                    || grants.reading_none(),
-                    |refused| refused.union(&grants.reading_none()),
-                );
-            if splits(&refused) {
-                let referenced = format!("rows or columns of {}", parent.table_name());
-                return refuse("foreign key", table, &referenced);
+                return refuse("unique key", table);
             }
         }
     }

@@ -57,6 +57,15 @@
 //! then holds at commit the rows PostgreSQL holds after its actions, which its
 //! deferred checks read.
 //!
+//! Under
+//! [`with_runtime_role_function`](crate::options::Pg2SqliteOptions::with_runtime_role_function)
+//! one replica layout serves roles that hold every referenced row and roles
+//! that do not. A key between two tables then keeps its referencing check as
+//! triggers on the referencing table, which skip the roles named as not
+//! holding every row and column it references. A key into its own table leaves
+//! that check to the server for every role, since a row trigger would refuse a
+//! statement writing a row ahead of the one it references.
+//!
 //! A key also runs its check or action as a trigger where SQLite's own key
 //! would run it out of PostgreSQL's order with the referenced table's other
 //! triggers, as [`firing_order`] decides.
@@ -70,7 +79,7 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        AlterTable, AlterTableOperation, ColumnDef, ColumnOption, DeferrableInitial,
+        AlterTable, AlterTableOperation, ColumnDef, ColumnOption, DeferrableInitial, Expr,
         ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, ReferentialAction, Statement,
         TableConstraint, TriggerEvent, TriggerPeriod,
     },
@@ -94,6 +103,7 @@ use crate::{
         privileges::{
             RoleTable, has_backing_table, names_table_with_backing, references_table_with_backing,
         },
+        role_set::{RoleSet, role_case},
         session_variable,
         translator_impls::{
             column_option::parenthesize_default,
@@ -102,7 +112,7 @@ use crate::{
             generated_update::update_of,
             off_replica::OffReplica,
             overlay,
-            rls::{delivery_condition_expr, hiding_policies},
+            rls::{delivery_condition_expr, hiding_policies, roles_missing_rows},
             withheld::Withheld,
         },
     },
@@ -149,20 +159,138 @@ pub(crate) fn hidden_rows<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(hiding_policies(table, schema, options)?.map(|policies| (table, policies)))
 }
 
-/// Whether a key referencing `target` emits no SQLite foreign key, since that
-/// table is left off the replica or a policy may hide its rows from the acting
-/// role.
+/// A key whose referenced rows some acting role may not hold in full, which
+/// SQLite therefore keeps no foreign key for.
+struct UnheldKey<'s, DB: sql_traits::traits::DatabaseLike> {
+    /// The referenced table.
+    parent: &'s DB::Table,
+    /// The `SELECT` policies that may hide its rows, `None` when the roles
+    /// lack `SELECT` alone.
+    policies: Option<Rc<[String]>>,
+    /// The roles whose replica may lack a row or a column the key references.
+    lifted: RoleSet,
+}
+
+impl<'s, DB: sql_traits::traits::DatabaseLike> UnheldKey<'s, DB> {
+    /// The key referencing the columns `referenced` of `target`, or its
+    /// primary key when they are none. `None` when every acting role holds
+    /// what it references, and when no acting role is named, the replica
+    /// leaves every foreign key to the server, `target` names no table or the
+    /// table is left off the replica.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`hidden_rows`] does.
+    fn of<'name>(
+        target: &ObjectName,
+        referenced: impl Iterator<Item = (&'name str, bool)>,
+        schema: &'s DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Option<Self>, Error> {
+        if options.get_runtime_role_function().is_none() {
+            return Ok(hidden_rows(target, schema, options)?.map(|(parent, policies)| {
+                Self { parent, policies: Some(policies), lifted: RoleSet::single(true) }
+            }));
+        }
+        if options.is_foreign_keys_omitted()
+            || session_variable::acting_role(schema, options)?.is_none()
+        {
+            return Ok(None);
+        }
+        let Some(parent) = resolve_key_parent(schema, target)? else { return Ok(None) };
+        if OffReplica::of_table(parent, schema, options)?.is_some() {
+            return Ok(None);
+        }
+        let grants = RoleTable::acting(parent, schema, options)?;
+        let mut lifted = grants.reading_none();
+        if let Some(refused) = Withheld::of(parent, schema, &grants)?.refused_among(referenced) {
+            lifted = lifted.union(&refused);
+        }
+        if let Some(missing) = roles_missing_rows(parent, schema, options)? {
+            lifted = lifted.union(&missing);
+        }
+        if lifted.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self { parent, policies: hiding_policies(parent, schema, options)?, lifted }))
+    }
+
+    /// Whether triggers on `child`, the referencing table, check the key for
+    /// the roles holding what it references.
+    fn is_checked(&self, child: &DB::Table, options: &TranslationContext<'_, DB>) -> bool {
+        !self.lifted.is_every()
+            && stored_table_name(child) != stored_table_name(self.parent)
+            && !overlay::is_overlaid(child, options)
+            && !overlay::is_overlaid(self.parent, options)
+    }
+
+    /// What reports the check of the key `name` left to the server.
+    fn warning(
+        self,
+        name: &str,
+        names: &Names,
+        options: &TranslationContext<'_, DB>,
+    ) -> TranslationWarning {
+        if let Some(policies) = self.policies {
+            return TranslationWarning::HiddenReferencedRows {
+                name: name.to_owned(),
+                table: names.child.clone(),
+                referenced: names.parent.clone(),
+                policies: policies.to_vec(),
+            };
+        }
+        let roles: Vec<&str> = options
+            .get_deployment()
+            .into_iter()
+            .flat_map(|deployment| {
+                self.lifted.held().filter_map(|position| deployment.acting_roles().nth(position))
+            })
+            .collect();
+        TranslationWarning::LeftToServer {
+            construct: "FOREIGN KEY".to_owned(),
+            name: name.to_owned(),
+            table: names.child.clone(),
+            reason: format!(
+                "it references columns of {} that {} cannot read",
+                names.parent,
+                roles.join(", ")
+            ),
+        }
+    }
+}
+
+/// Whether a key referencing the columns `referenced` of `target` emits no
+/// SQLite foreign key, since that table is left off the replica or some acting
+/// role may not hold every row and column the key references.
 ///
 /// # Errors
 ///
 /// Fails as [`hidden_rows`] does.
-pub(crate) fn no_sqlite_key<DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn no_sqlite_key<'name, DB: sql_traits::traits::DatabaseLike>(
     target: &ObjectName,
+    referenced: impl Iterator<Item = (&'name str, bool)>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     Ok(OffReplica::referenced_by(target, schema, options)?.is_some()
-        || hidden_rows(target, schema, options)?.is_some())
+        || UnheldKey::of(target, referenced, schema, options)?.is_some())
+}
+
+/// Whether the replica checks that a row of `child` has the row it references
+/// in `target`, a table it holds, for some acting role.
+///
+/// # Errors
+///
+/// Fails as [`hidden_rows`] does.
+pub(crate) fn checks_referencing_rows<'name, DB: sql_traits::traits::DatabaseLike>(
+    child: &DB::Table,
+    target: &ObjectName,
+    referenced: impl Iterator<Item = (&'name str, bool)>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    Ok(UnheldKey::of(target, referenced, schema, options)?
+        .is_none_or(|key| key.is_checked(child, options)))
 }
 
 /// Whether the replica guards the writes reaching `table`, as it does for a
@@ -698,8 +826,8 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Key<'s, DB> {
         Names { child, parent, base }
     }
 
-    /// Whether the replica keeps no half of the key, since it references a
-    /// column the acting role cannot read.
+    /// Whether the replica keeps no half of the key, since no acting role
+    /// reads every column it references.
     fn references_withheld(
         &self,
         schema: &DB,
@@ -969,6 +1097,11 @@ impl Names {
     fn deferred_check(&self, events: Vec<DeferredEvent>) -> DeferredTrigger {
         DeferredTrigger::of_queued(plain_name(&self.base), &self.parent, events)
     }
+
+    /// What the triggers checking the referencing rows are named after.
+    fn referencing(&self) -> String {
+        format!("{}_check", self.base)
+    }
 }
 
 /// What a referenced-side trigger answers to.
@@ -1012,9 +1145,11 @@ pub(crate) fn writes_rows(action: ReferentialAction) -> bool {
 
 /// The statements keeping the referenced sides of the keys the table `table`
 /// names holds as the statement declaring them is written, every key or the
-/// last `added`, each reported as a
-/// [`TranslationWarning::HiddenReferencedRows`] when a policy may hide its
-/// referenced rows from the acting role.
+/// last `added`, with the referencing checks SQLite keeps no key for. Each is
+/// reported as a [`TranslationWarning::HiddenReferencedRows`] when a policy
+/// may hide its referenced rows from an acting role, and as a
+/// [`TranslationWarning::LeftToServer`] when some roles alone cannot read a
+/// column it references.
 ///
 /// # Errors
 ///
@@ -1034,14 +1169,105 @@ pub(crate) fn declared<DB: sql_traits::traits::DatabaseLike>(
     let mut statements = Vec::new();
     for key in &keys[skipped..] {
         statements.extend(referenced_side(key, written, schema, options, emit)?);
+        statements.extend(referencing_side(key, written, schema, options)?);
     }
     statements.extend(body_statement_keys::declared(table, added, schema, options)?);
     Ok(statements)
 }
 
+/// The triggers on the referencing table refusing a row whose referenced row
+/// the replica does not hold, for every role but the ones that may not hold
+/// it, its columns read from `written` and its rows held or not as `schema`
+/// has them. None when SQLite keeps the key or the check is the server's
+/// alone.
+///
+/// An `INITIALLY DEFERRED` key queues the check for the commit. The referenced
+/// row is missing only while a referencing row still holds the key, since a
+/// `BEFORE` trigger the replica runs after the write may have replaced it.
+fn referencing_side<DB: sql_traits::traits::DatabaseLike>(
+    key: &Key<'_, DB>,
+    written: &DB,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Vec<Statement>, Error> {
+    let unheld = UnheldKey::of(
+        &target_object_name(&key.constraint.referenced_table_name()),
+        key.constraint.referenced_column_names(),
+        schema,
+        options,
+    )?;
+    let Some(unheld) = unheld.filter(|unheld| unheld.is_checked(key.table, options)) else {
+        return Ok(Vec::new());
+    };
+    let parts = Parts::of(key, written, written, true, options)?;
+    let names = key.names();
+    let queues = key.constraint.deferral(schema) == ConstraintDeferral::InitiallyDeferred;
+    let missing = parts.missing_referenced();
+    let mut body = raise(&format!(
+        "{}insert or update on table \"{}\" violates foreign key constraint \"{}\"",
+        message_prefix(sqlstate::pg::FOREIGN_KEY_VIOLATION),
+        names.child,
+        key.name(),
+    ));
+    if queues {
+        body = format!("{body} WHERE {missing}");
+    }
+    let columns: Vec<Ident> = parts.names.iter().map(|name| quoted_ident(name)).collect();
+    let assigned = update_of(&columns, key.table, written, options)?.unwrap_or(columns);
+    let mut events = Vec::with_capacity(2);
+    for (kind, event) in [
+        (DeferredEvent::Insert, TriggerEvent::Insert),
+        (DeferredEvent::Update, TriggerEvent::Update(assigned)),
+    ] {
+        let mut conditions: Vec<String> = delivery_condition_expr(None, options)
+            .map(|guard| guard.to_string())
+            .into_iter()
+            .collect();
+        conditions.extend(parts.columns.iter().map(|column| format!("NEW.{column} IS NOT NULL")));
+        if kind == DeferredEvent::Update {
+            let moved: Vec<String> = parts
+                .columns
+                .iter()
+                .map(|column| format!("OLD.{column} IS NOT NEW.{column}"))
+                .collect();
+            conditions.push(format!("({})", moved.join(" OR ")));
+        }
+        if !queues {
+            conditions.push(missing.clone());
+        }
+        let condition: Expr = sqlite(&conditions.join(" AND "), |parser| parser.parse_expr())?;
+        events.push(QueuedEvent {
+            table: sqlite(&parts.referencing, |parser| parser.parse_object_name(false))?,
+            kind,
+            event,
+            condition: Some(role_case(&unheld.lifted, false, condition, options)),
+            body: sqlite(&body, |parser| parser.parse_statements())?,
+        });
+    }
+    let base = names.referencing();
+    if queues {
+        return deferred_constraint::queued(&plain_name(&base), events);
+    }
+    Ok(events
+        .into_iter()
+        .map(|QueuedEvent { table, kind, event, condition, body }| {
+            let suffix = if kind == DeferredEvent::Insert { "insert" } else { "update" };
+            ast_builder::trigger(
+                plain_name(&format!("{base}_{suffix}")),
+                table,
+                TriggerPeriod::After,
+                event,
+                true,
+                condition,
+                body,
+            )
+        })
+        .collect())
+}
+
 /// The statements keeping the referenced side of `key`, its columns read from
-/// `written` and its rows hidden or not as `schema` holds them, every action
-/// for a key into rows a policy may hide, the actions writing rows
+/// `written` and its rows held or not as `schema` has them, every action for a
+/// key into rows some acting role may not hold, the actions writing rows
 /// [`runs_actions`] runs as triggers and what runs in PostgreSQL's order for
 /// any other.
 fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
@@ -1051,22 +1277,21 @@ fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    let hidden =
-        hidden_rows(&target_object_name(&key.constraint.referenced_table_name()), schema, options)?;
-    let hides = hidden.is_some();
+    let unheld = UnheldKey::of(
+        &target_object_name(&key.constraint.referenced_table_name()),
+        key.constraint.referenced_column_names(),
+        schema,
+        options,
+    )?;
+    let hides = unheld.is_some();
     let (runs, past_guards) = key.action_triggers(schema, options)?;
     let ordered = if hides { [false; 2] } else { key.ordered(schema, options)? };
     if (!hides && !runs && !ordered.contains(&true)) || key.references_withheld(schema, options)? {
         return Ok(Vec::new());
     }
     let names = key.names();
-    if let Some((_, policies)) = hidden {
-        emit(TranslationWarning::HiddenReferencedRows {
-            name: key.name().to_owned(),
-            table: names.child.clone(),
-            referenced: names.parent.clone(),
-            policies: policies.to_vec(),
-        });
+    if let Some(unheld) = unheld {
+        emit(unheld.warning(key.name(), &names, options));
     }
     refuse_cycle(key, hides, past_guards, schema, options)?;
     let parent_backed = hides
@@ -1388,19 +1613,33 @@ pub(crate) fn deferred_checks<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Vec<DeferredTrigger>, Error> {
     let mut checks = Vec::new();
     for key in Key::of(table, schema, options)? {
-        let events = key.queued_events(schema);
-        if events.is_empty()
-            || hidden_rows(
-                &target_object_name(&key.constraint.referenced_table_name()),
-                schema,
-                options,
-            )?
-            .is_none()
-            || key.references_withheld(schema, options)?
-        {
+        if key.constraint.deferral(schema) != ConstraintDeferral::InitiallyDeferred {
             continue;
         }
-        checks.push(key.names().deferred_check(events));
+        let Some(unheld) = UnheldKey::of(
+            &target_object_name(&key.constraint.referenced_table_name()),
+            key.constraint.referenced_column_names(),
+            schema,
+            options,
+        )?
+        else {
+            continue;
+        };
+        if key.references_withheld(schema, options)? {
+            continue;
+        }
+        let names = key.names();
+        let events = key.queued_events(schema);
+        if !events.is_empty() {
+            checks.push(names.deferred_check(events));
+        }
+        if unheld.is_checked(table, options) {
+            checks.push(DeferredTrigger::of_queued(
+                plain_name(&names.referencing()),
+                &names.child,
+                vec![DeferredEvent::Insert, DeferredEvent::Update],
+            ));
+        }
     }
     Ok(checks)
 }
@@ -1512,6 +1751,29 @@ impl Parts {
             .map(|(column, referenced)| format!("{column} = OLD.{referenced}"))
             .collect::<Vec<_>>()
             .join(" AND ")
+    }
+
+    /// Whether no referenced row holds the key of the referencing row `NEW`
+    /// while a referencing row does.
+    fn missing_referenced(&self) -> String {
+        let referenced = self
+            .referenced_columns
+            .iter()
+            .zip(&self.columns)
+            .map(|(referenced, column)| format!("{referenced} = NEW.{column}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let referencing = self
+            .columns
+            .iter()
+            .map(|column| format!("{column} = NEW.{column}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        format!(
+            "NOT EXISTS (SELECT 1 FROM {} WHERE {referenced}) AND EXISTS (SELECT 1 FROM {} WHERE \
+             {referencing})",
+            self.referenced, self.referencing
+        )
     }
 
     /// Whether a referencing row remains, and, `again`, no referenced row

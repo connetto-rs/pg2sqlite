@@ -2185,6 +2185,46 @@ fn read_hiding_policies<DB: sql_traits::traits::DatabaseLike>(
     Ok(Some(names))
 }
 
+/// The acting roles the `SELECT` policies of `table` may hide a row from,
+/// `None` when every role reads every row, as [`hiding_policies`] answers.
+///
+/// # Errors
+///
+/// Fails as [`rls_read_predicate`] does.
+pub(crate) fn roles_missing_rows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<RoleSet>, Error> {
+    if !table.has_row_level_security(schema)? {
+        return Ok(None);
+    }
+    let options = &options.declaring();
+    let rows = row_security(table, schema, RowStatement::Select, options)?;
+    let Some(gate) = rows.gate(GatedCommand::Select, RowVersion::Existing) else {
+        return Ok(None);
+    };
+    let passes_every_row = |term: &GateTerm<'_, DB>| {
+        let bindings =
+            PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None };
+        translated_term(term, bindings, options, table, schema, &mut |_| {})
+            .map(|condition| constant_truth(&condition) == Some(true))
+    };
+    let mut admitted = gate.held().complement();
+    for term in gate.permissive() {
+        if passes_every_row(term)? {
+            admitted = admitted.union(term.bound());
+        }
+    }
+    let mut missing = admitted.complement();
+    for term in gate.restrictive() {
+        if !passes_every_row(term)? {
+            missing = missing.union(term.bound());
+        }
+    }
+    Ok((!missing.is_none()).then_some(missing))
+}
+
 /// A clause of a policy the replica enforces.
 pub(crate) struct EnforcedClause<'s> {
     /// The policy's name.

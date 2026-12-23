@@ -1008,8 +1008,14 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
                 options,
                 emit,
             )?
-            || hidden_referenced_rows::hidden_rows(&key.foreign_table, schema, options)?
-                .is_some()
+            || hidden_referenced_rows::no_sqlite_key(
+                &key.foreign_table,
+                key.referred_columns
+                    .iter()
+                    .map(|column| (column.value.as_str(), column.quote_style.is_some())),
+                schema,
+                options,
+            )?
             || added_key_check_left_to_server(key, &alter_table.name, schema, options, emit)? =>
         {
             Ok(None)

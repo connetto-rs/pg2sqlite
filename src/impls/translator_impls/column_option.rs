@@ -199,9 +199,12 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                     return Err(match_partial_not_supported_error());
                 }
                 // A key into a table left off the replica leaves with it, and
-                // a key into rows the acting role may not read leaves its
-                // referencing check to the server.
-                if no_sqlite_key(&key.foreign_table, schema, options)? {
+                // a key into rows some acting role may not read leaves its
+                // referencing check to triggers or the server.
+                let referenced = referred_columns
+                    .iter()
+                    .map(|column| (column.value.as_str(), column.quote_style.is_some()));
+                if no_sqlite_key(&key.foreign_table, referenced, schema, options)? {
                     return Ok(None);
                 }
                 let updated_foreign_table = sqlite_referenced_table(schema, key, options)?;
