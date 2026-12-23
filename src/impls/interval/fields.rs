@@ -34,8 +34,7 @@ use crate::{
         shared_helpers::{declared_type_matches, numeric_scale},
         temporal_arithmetic::{TemporalKind, temporal_kind_of},
         translator_impls::expr::{
-            ZonedCalendar, shifted_by_modifiers, shifted_interval_target, shifted_time_of_day,
-            zoned_calendar,
+            calendar_offset, shifted_by_modifiers, shifted_interval_target, shifted_time_of_day,
         },
     },
     options::TranslationContext,
@@ -322,9 +321,9 @@ fn shifted_target<DB: sql_traits::traits::DatabaseLike>(
         return Err(no_subquery_refusal());
     }
     let operation = format!("{left} {op} {right}");
-    let calendar = zoned_calendar(target, Some(kind), true, &operation, schema, options)?;
+    let offset = calendar_offset(target, Some(kind), true, &operation, schema, options)?;
     let translated_target = target.translate_with_warnings(schema, options, emit)?;
-    let body = field_shift_body(kind, calendar, negate);
+    let body = field_shift_body(kind, offset, negate);
     // An infinite target shifted by a finite interval stays the same infinity.
     let body = if matches!(kind, TemporalKind::Time { .. }) {
         body
@@ -354,9 +353,9 @@ fn shifted_target<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The shifted value of `tv.tg`, of temporal type `kind`, by the interval
-/// fields `fr.m`, `fr.d` and `fr.u`, subtracted when `negate`, on
-/// `calendar`.
-fn field_shift_body(kind: TemporalKind, calendar: ZonedCalendar<'_>, negate: bool) -> Expr {
+/// fields `fr.m`, `fr.d` and `fr.u`, subtracted when `negate`, on the clock
+/// `offset` seconds east of UTC.
+fn field_shift_body(kind: TemporalKind, offset: i32, negate: bool) -> Expr {
     let field = |name: &str| Expr::CompoundIdentifier(vec![Ident::new("fr"), Ident::new(name)]);
     let signed = |expr: Expr| {
         if negate {
@@ -418,28 +417,16 @@ fn field_shift_body(kind: TemporalKind, calendar: ZonedCalendar<'_>, negate: boo
             ),
             printf("%+.6f seconds", fraction),
         ];
-        match calendar {
-            ZonedCalendar::Clock(offset) => {
-                let on_clock = |seconds: i32| {
-                    (offset != 0)
-                        .then(|| string_literal(&format!("{:+} seconds", i64::from(seconds))))
-                };
-                let modifiers: Vec<Expr> = on_clock(offset)
-                    .into_iter()
-                    .chain(calendar_modifiers)
-                    .chain(on_clock(-offset))
-                    .chain(time_modifiers)
-                    .collect();
-                shifted_by_modifiers(target_ref, &modifiers)
-            }
-            ZonedCalendar::Registered(clock) => {
-                let mut local = vec![clock.local_clock(target_ref)];
-                local.extend(calendar_modifiers);
-                local.push(string_literal("subsec"));
-                let instant = clock.instant(simple_function_expr("datetime", local, None));
-                shifted_by_modifiers(instant, &time_modifiers)
-            }
-        }
+        let on_clock = |seconds: i32| {
+            (offset != 0).then(|| string_literal(&format!("{:+} seconds", i64::from(seconds))))
+        };
+        let modifiers: Vec<Expr> = on_clock(offset)
+            .into_iter()
+            .chain(calendar_modifiers)
+            .chain(on_clock(-offset))
+            .chain(time_modifiers)
+            .collect();
+        shifted_by_modifiers(target_ref, &modifiers)
     }
 }
 

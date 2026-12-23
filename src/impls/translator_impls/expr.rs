@@ -77,7 +77,7 @@ use crate::{
             vector::{UnstoredVector, is_vector_data_type},
         },
         type_kind::TypeKind,
-        zone_clock::{RegisteredClock, ZoneClock, zone_clock},
+        zone_clock::fixed_zone_offset,
     },
     traits::translator::TranslatorWithContext,
 };
@@ -3270,7 +3270,7 @@ pub(crate) fn shifted_interval_target<DB: sql_traits::traits::DatabaseLike>(
     }
     // PostgreSQL refuses the interval's negation and a year past its range
     // in every zone, so those refusals come before the zone's.
-    let calendar_modifiers = shift.calendar_modifiers()?;
+    shift.calendar_modifiers()?;
     let operation = format!("{left} {op} {right}");
     let target = left.translate_with_warnings(schema, options, emit)?;
     if let Some(literal) = single_quoted_literal(&target)
@@ -3281,7 +3281,7 @@ pub(crate) fn shifted_interval_target<DB: sql_traits::traits::DatabaseLike>(
             &operation, year,
         ));
     }
-    let calendar = zoned_calendar(left, kind, shift.moves_calendar(), &operation, schema, options)?;
+    let offset = calendar_offset(left, kind, shift.moves_calendar(), &operation, schema, options)?;
     // An infinity shifted by a finite interval stays the same infinity.
     crate::impls::temporal_infinity::guard(
         &operation,
@@ -3291,44 +3291,19 @@ pub(crate) fn shifted_interval_target<DB: sql_traits::traits::DatabaseLike>(
         schema,
         options,
         |target| {
-            Ok(match calendar {
-                ZonedCalendar::Clock(offset) => {
-                    let modifiers: Vec<Expr> = shift
-                        .modifiers_on_clock(offset)?
-                        .iter()
-                        .map(|modifier| string_literal(modifier))
-                        .collect();
-                    shifted_by_modifiers(target, &modifiers)
-                }
-                ZonedCalendar::Registered(clock) => {
-                    let literals = |modifiers: Vec<String>| -> Vec<Expr> {
-                        modifiers.iter().map(|modifier| string_literal(modifier)).collect()
-                    };
-                    let mut local = vec![clock.local_clock(target)];
-                    local.extend(literals(calendar_modifiers));
-                    local.push(string_literal("subsec"));
-                    let instant = clock.instant(simple_function_expr("datetime", local, None));
-                    shifted_by_modifiers(instant, &literals(shift.time_modifiers()?))
-                }
-            })
+            let modifiers: Vec<Expr> = shift
+                .modifiers_on_clock(offset)?
+                .iter()
+                .map(|modifier| string_literal(modifier))
+                .collect();
+            Ok(shifted_by_modifiers(target, &modifiers))
         },
     )
 }
 
-/// How the months and days of an interval reach a date or timestamp.
-#[derive(Clone, Copy)]
-pub(crate) enum ZonedCalendar<'o> {
-    /// SQLite's date modifiers on the clock this many seconds east of UTC,
-    /// zero for a date, a `timestamp`, and a `timestamptz` in UTC.
-    Clock(i32),
-    /// The wall clock of a zone whose UTC offset changes, through the
-    /// functions the replica registers.
-    Registered(RegisteredClock<'o>),
-}
-
-/// The calendar PostgreSQL adds the months and days of an interval to
-/// `target` on, `kind` being its temporal type and `operation` the arithmetic
-/// as written.
+/// The seconds east of UTC of the clock PostgreSQL adds the months and days of
+/// an interval to `target` on, zero for a date and a `timestamp`, `kind` being
+/// its temporal type and `operation` the arithmetic as written.
 ///
 /// A `timestamptz` counts them on the request's zone, and so does an operand
 /// whose type is not settled, which could be one. An interval without months
@@ -3336,26 +3311,25 @@ pub(crate) enum ZonedCalendar<'o> {
 ///
 /// # Errors
 ///
-/// Refuses a zone that does not resolve, a zone whose offset changes when no
-/// functions are registered for it, and an operand whose type is not settled
-/// outside UTC.
-pub(crate) fn zoned_calendar<'o, DB: sql_traits::traits::DatabaseLike>(
+/// Refuses a zone that does not resolve, a zone whose offset changes, and an
+/// operand whose type is not settled outside UTC.
+pub(crate) fn calendar_offset<DB: sql_traits::traits::DatabaseLike>(
     target: &Expr,
     kind: Option<TemporalKind>,
     moves_calendar: bool,
     operation: &str,
     schema: &DB,
-    options: &'o crate::options::TranslationContext<'_, DB>,
-) -> Result<ZonedCalendar<'o>, crate::errors::Error> {
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<i32, crate::errors::Error> {
     match kind {
-        _ if !moves_calendar => return Ok(ZonedCalendar::Clock(0)),
+        _ if !moves_calendar => return Ok(0),
         Some(TemporalKind::Date | TemporalKind::Timestamp | TemporalKind::Time { .. }) => {
-            return Ok(ZonedCalendar::Clock(0));
+            return Ok(0);
         }
         Some(TemporalKind::TimestampTz) => {}
         None => {
             return match options.request_zone(schema) {
-                Ok(RequestZone::Fixed(0)) => Ok(ZonedCalendar::Clock(0)),
+                Ok(RequestZone::Fixed(0)) => Ok(0),
                 Ok(_) | Err(_) => {
                     Err(crate::errors::Error::forward_refusal(format!(
                         "`{operation}` adds days or months to an operand whose type this \
@@ -3369,10 +3343,7 @@ pub(crate) fn zoned_calendar<'o, DB: sql_traits::traits::DatabaseLike>(
             };
         }
     }
-    Ok(match zone_clock(operation, "add days or months on the calendar of", schema, options)? {
-        ZoneClock::Offset(offset) => ZonedCalendar::Clock(offset),
-        ZoneClock::Registered(clock) => ZonedCalendar::Registered(clock),
-    })
+    fixed_zone_offset(operation, "add days or months on the calendar of", schema, options)
 }
 
 /// The display spelling of a comparison operator, in PostgreSQL's spelling.
@@ -4525,7 +4496,7 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                             translated
                         };
                         let Some(zoned) = zoned else { return Ok(local) };
-                        if zoned.instant_reads_twice() && !is_replayable(side, options) {
+                        if !is_replayable(side, options) {
                             return Err(reject_duplicated_operand(&operation, side));
                         }
                         Ok(zoned.instant(local))

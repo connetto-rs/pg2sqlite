@@ -25,7 +25,7 @@ use crate::{
     },
     traits::{
         ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, RegexFunctions,
-        SessionVariableMapping, TimeZoneFunctions, UuidRepresentation,
+        SessionVariableMapping, UuidRepresentation,
     },
     warnings::DeclaredObject,
 };
@@ -95,10 +95,6 @@ pub struct Pg2SqliteOptions {
     /// `unhex(replace(literal, '-', ''))` inline" (pure SQLite, no UDF
     /// setup). Set via `with_uuid_text_to_blob_function_name`.
     uuid_text_to_blob_function_name: Option<String>,
-    /// The host-registered SQLite functions that read a zone whose UTC offset
-    /// changes. `None` refuses what needs one. Set via
-    /// `with_time_zone_functions`.
-    time_zone_functions: Option<TimeZoneFunctions>,
     /// The host-registered SQLite functions and collation that canonicalise,
     /// read as text and compare `jsonb`. `None` refuses what needs any of
     /// them. Set via `with_jsonb_functions`.
@@ -183,7 +179,6 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             uuid_function_name: Option::<String>::arbitrary(u)?,
             uuid_v7_function_name: Option::<String>::arbitrary(u)?,
             uuid_text_to_blob_function_name: Option::<String>::arbitrary(u)?,
-            time_zone_functions: Option::<TimeZoneFunctions>::arbitrary(u)?,
             jsonb_functions: Option::<JsonbFunctions>::arbitrary(u)?,
             case_fold_functions: Option::<CaseFoldFunctions>::arbitrary(u)?,
             regex_functions: Option::<RegexFunctions>::arbitrary(u)?,
@@ -220,7 +215,6 @@ impl Default for Pg2SqliteOptions {
             uuid_function_name: None,
             uuid_v7_function_name: None,
             uuid_text_to_blob_function_name: None,
-            time_zone_functions: None,
             jsonb_functions: None,
             case_fold_functions: None,
             regex_functions: None,
@@ -1844,31 +1838,6 @@ impl Pg2SqliteOptions {
     /// Returns the configured UUID text to blob function name.
     pub fn get_uuid_text_to_blob_function_name(&self) -> Option<&str> {
         self.uuid_text_to_blob_function_name.as_deref()
-    }
-
-    #[must_use]
-    /// Sets the functions that read a zone whose UTC offset changes.
-    ///
-    /// PostgreSQL turns an instant into a wall clock and back, and adds the
-    /// months and days of an interval to a `timestamptz`, in the request's
-    /// `TimeZone`, which the deployment passed with
-    /// [`with_deployment`](Self::with_deployment) resolves, for the acting
-    /// role named with [`with_acting_role`](Self::with_acting_role) or,
-    /// without one, as the connection has it before any `SET ROLE`. In UTC
-    /// and in a zone of one fixed offset the translation computes all of it
-    /// with SQLite's own date functions. A zone whose offset changes, such as
-    /// `Europe/Rome`, needs these two functions, and what reads that zone is
-    /// refused without them. [`TimeZoneFunctions`] states what each one
-    /// answers.
-    pub fn with_time_zone_functions(mut self, functions: TimeZoneFunctions) -> Self {
-        self.time_zone_functions = Some(functions);
-        self
-    }
-
-    #[must_use]
-    /// Returns the configured zone functions.
-    pub fn get_time_zone_functions(&self) -> Option<&TimeZoneFunctions> {
-        self.time_zone_functions.as_ref()
     }
 
     #[must_use]

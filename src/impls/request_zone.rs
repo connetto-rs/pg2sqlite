@@ -5,7 +5,7 @@
 //! `with_acting_role` settle the zone, through the role settings the schema
 //! declares and the deployment's server default. The replica computes that
 //! calendar with SQLite's date modifiers when the zone keeps one offset, and
-//! through the function the application registers when the offset changes.
+//! the translation refuses it when the offset changes.
 
 use sql_traits::errors::DeploymentError;
 

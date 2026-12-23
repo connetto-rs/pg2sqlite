@@ -112,7 +112,7 @@ pub(crate) fn translate_temporal_kind_cast<DB: sql_traits::traits::DatabaseLike>
         | (Timestamp { zoned: false, .. }, Timestamp { zoned: false, .. }) => return Ok(None),
         (Timestamp { zoned: true, .. }, Timestamp { zoned: false, .. } | Date) => {
             let zoned = zoned()?;
-            if zoned.instant_reads_twice() && !is_replayable(written, options) {
+            if !is_replayable(written, options) {
                 return Err(reject_duplicated_operand(operation, written));
             }
             infinite(InfiniteAnswer::Same, &|operand| {
@@ -131,7 +131,10 @@ pub(crate) fn translate_temporal_kind_cast<DB: sql_traits::traits::DatabaseLike>
         }
         (Time { zoned: false, .. }, Time { zoned: true, .. }) => wall_time(operand, options)?,
         (Time { zoned: true, .. }, Time { zoned: false, .. }) => {
-            concat(operand.clone(), crate::impls::zone_clock::offset_now(zoned()?))
+            concat(
+                operand.clone(),
+                string_literal(&zoned()?.offset(crate::impls::zone_clock::OffsetForm::Stored)),
+            )
         }
         (Time { .. }, Date) => {
             return Err(kind_cast_refusal(source, target, "a date holds no time of day"));

@@ -7,19 +7,13 @@
 //! replica holds it in UTC, so both answers are read back into instants and
 //! compared, and PostgreSQL's own text is checked against what 18.6 answered
 //! when the case was written.
-//!
-//! A zone with transitions needs the two SQLite functions the application
-//! registers, [`zone_functions::register`], backed by sql-values.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
-use super::timestamptz_harness::{
-    Events, GRANT, ROLES, TABLE, instant, options, select, sqlite_query, zoned,
-};
-use crate::helpers::{catalogs::CLUSTER_ROLES, zone_functions};
+use super::timestamptz_harness::{Events, refusal, zoned};
 
-/// `at` is 2026-10-25 12:00 in Rome, on the day its clocks go back.
+/// The instant `at` holds.
 const AT: &str = "2026-10-25 11:00:00+00";
 
 /// The text the replica holds for [`AT`].
@@ -30,37 +24,6 @@ const EVENTS: Events = Events::new(AT, AT_STORED);
 #[test]
 fn calendar_intervals_follow_the_configured_zone() {
     for (zone, expression, expected) in &[
-        (
-            "Europe/Rome",
-            "timestamptz '2026-10-25 12:00+01' - interval '1 day'",
-            "2026-10-24 12:00:00+02",
-        ),
-        (
-            "Europe/Rome",
-            "timestamptz '2026-03-31 12:00+02' - interval '1 month'",
-            "2026-02-28 12:00:00+01",
-        ),
-        (
-            "Europe/Rome",
-            "timestamptz '2026-03-28 12:00+01' + interval '1 day'",
-            "2026-03-29 12:00:00+02",
-        ),
-        (
-            "Europe/Rome",
-            "timestamptz '2026-10-24 23:30+02' + interval '1 day 1 hour'",
-            "2026-10-26 00:30:00+01",
-        ),
-        ("Europe/Rome", "at - interval '1 day'", "2026-10-24 12:00:00+02"),
-        ("Europe/Rome", "interval '1 month' + at", "2026-11-25 12:00:00+01"),
-        ("Europe/Rome", "at - span", "2026-10-24 12:00:00+02"),
-        ("Europe/Rome", "at - 2 * interval '1 day'", "2026-10-23 12:00:00+02"),
-        ("Europe/Rome", "coalesce(at, now()) - interval '1 day'", "2026-10-24 12:00:00+02"),
-        ("Europe/Rome", "to_timestamp(1792926000) - interval '1 day'", "2026-10-24 12:00:00+02"),
-        (
-            "Europe/Rome",
-            "CASE WHEN id = 1 THEN at END - interval '1 day'",
-            "2026-10-24 12:00:00+02",
-        ),
         (
             "+05:30",
             "timestamptz '2026-03-31 02:00+00' - interval '1 month'",
@@ -84,11 +47,54 @@ fn calendar_intervals_follow_the_configured_zone() {
         ),
         ("interval '+05:30'", "at - span", "2026-10-24 16:30:00+05:30"),
     ] {
-        let options = if *zone == "Europe/Rome" { options(zone) } else { zoned(zone) };
+        let options = zoned(zone);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             EVENTS.assert_parity(zone, &format!("({expression})::timestamptz"), &options, expected);
         }))
         .unwrap_or_else(|_| panic!("{zone} {expression}"));
+    }
+}
+
+/// What needs the wall clock of a zone whose offset changes is refused.
+#[test]
+fn a_zone_whose_offset_changes_is_refused() {
+    let options = zoned("Europe/Rome");
+    for expression in [
+        "at::date",
+        "at::timestamp",
+        "at::time",
+        "at::timetz",
+        "at::text",
+        "extract(hour from at)",
+        "extract(timezone from at)",
+        "date_part('day', at)",
+        "to_char(at, 'YYYY-MM-DD HH24:MI:SS')",
+        "to_char(at, 'OF')",
+        "to_char(at, 'TZ')",
+        "to_char(date '2026-10-24', 'HH24 OF')",
+        "date_trunc('day', at)",
+        "localtimestamp",
+        "localtime",
+        "current_date",
+        "current_time",
+        "ts::timestamptz",
+        "date '2026-10-25'::timestamptz",
+        "time '12:00'::timetz",
+        "timetz '12:00'",
+        "ts < at",
+        "at - interval '1 day'",
+        "interval '1 month' + at",
+        "at - 2 * interval '1 day'",
+        "at - span",
+        "coalesce(at, now()) - interval '1 day'",
+        "to_timestamp(1792926000) - interval '1 day'",
+    ] {
+        let error = refusal(expression, &options);
+        assert!(
+            error.contains("'Europe/Rome', whose UTC offset changes")
+                && error.contains("Set the request's zone to UTC or to a fixed offset"),
+            "{expression}: {error}"
+        );
     }
 }
 
@@ -110,7 +116,7 @@ fn an_interval_without_months_or_days_needs_no_zone() {
 fn the_role_settings_choose_the_zone() {
     let roles = "CREATE ROLE app; \
                  ALTER ROLE postgres SET timezone = '+05:30'; \
-                 ALTER ROLE app SET timezone = 'Europe/Rome';";
+                 ALTER ROLE app SET timezone = '+02';";
     let deployment = || {
         Deployment::new("postgres", ["app"], [])
             .and_then(|deployment| deployment.with_default_time_zone("UTC"))
@@ -126,64 +132,12 @@ fn the_role_settings_choose_the_zone() {
     );
     let acting = Pg2SqliteOptions::default()
         .with_deployment(deployment().with_acting_role_settings())
-        .with_acting_role("app")
-        .with_time_zone_functions(zone_functions::functions());
+        .with_acting_role("app");
     EVENTS.assert_parity_with(
         roles,
-        "Europe/Rome",
-        "at - interval '1 day'",
+        "+02",
+        "timestamptz '2026-03-30 23:00+00' - interval '1 month'",
         &acting,
-        "2026-10-24 12:00:00+02",
+        "2026-02-28 01:00:00+02",
     );
-}
-
-/// A call to a zone function reverses to `AT TIME ZONE` in the zone it names,
-/// which PostgreSQL answers alike in a session of another zone, here UTC. The
-/// wall clock 02:30 on 2026-10-25 happens twice in Rome, and both engines
-/// take the second, after the clocks go back.
-#[test]
-fn a_zone_function_reverses_to_at_time_zone() {
-    let options = options("Europe/Rome");
-    let schema = Pg2Sqlite::default()
-        .sql(&format!("{CLUSTER_ROLES}{ROLES}{TABLE}{GRANT}"))
-        .and_then(|source| source.build_schema())
-        .expect("build the schema");
-    let mut replica = EVENTS.replica(ROLES, &options);
-    for (call, expected) in [
-        (format!("{}(at, 'Europe/Rome')", zone_functions::LOCAL_CLOCK), "2026-10-25 12:00:00"),
-        (
-            format!("{}('2026-10-25 02:30:00', 'Europe/Rome')", zone_functions::INSTANT),
-            "2026-10-25 01:30:00+00",
-        ),
-    ] {
-        let query = select(&call);
-        let reversed = Pg2Sqlite::default()
-            .reverse_sql(&query, &schema, &options)
-            .unwrap_or_else(|error| panic!("pg2sqlite refused to reverse {query}: {error}"))
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ");
-        let source = EVENTS.postgres_query("UTC", &reversed);
-        assert_eq!(source, expected, "PostgreSQL under UTC: {reversed}");
-        let answer = sqlite_query(&mut replica, &query);
-        assert_eq!(instant(&answer), instant(&source), "{query} reversed to {reversed}");
-    }
-}
-
-#[test]
-fn a_zone_function_call_without_a_literal_zone_is_refused_in_reverse() {
-    let options = options("Europe/Rome");
-    let schema = Pg2Sqlite::default()
-        .sql(&format!("{CLUSTER_ROLES}{ROLES}{TABLE}{GRANT}"))
-        .and_then(|source| source.build_schema())
-        .expect("build the schema");
-    let error = Pg2Sqlite::default()
-        .reverse_sql(
-            &select(&format!("{}(at, span)", zone_functions::LOCAL_CLOCK)),
-            &schema,
-            &options,
-        )
-        .expect_err("the zone is not a literal");
-    assert!(error.to_string().contains("with_time_zone_functions"), "{error}");
 }

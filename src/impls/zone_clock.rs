@@ -4,10 +4,8 @@
 //! `timestamp::timestamptz`.
 //!
 //! In UTC and in a zone of one fixed offset SQLite's date functions compute
-//! both, shifting by the offset. A zone whose offset changes takes the two
-//! functions the replica registers, named with `with_time_zone_functions`,
-//! since SQLite's own `localtime` and `utc` modifiers read the host
-//! process's zone.
+//! both, shifting by the offset. A zone whose offset changes is refused, since
+//! SQLite's own `localtime` and `utc` modifiers read the host process's zone.
 
 use sql_values::postgres::ExtractField;
 use sqlparser::ast::{BinaryOperator, Expr};
@@ -20,7 +18,7 @@ use crate::{
     impls::{
         datetime_helpers::{
             SqliteDatePart, build_strftime_call, canonical_timestamptz_text, local_timestamp_text,
-            pg_to_char_format_to_strftime, split_at_offset_codes, time_of_day, to_char_zone_codes,
+            pg_to_char_format_to_strftime, time_of_day, to_char_zone_codes,
             to_char_zone_codes_to_literals,
         },
         expr_helpers::{case_when, concat, is_null},
@@ -31,113 +29,36 @@ use crate::{
         temporal_infinity::{InfiniteAnswer, guard},
     },
     options::TranslationContext,
-    traits::{TimeZoneFunctions, translator::TranslatorWithContext},
+    traits::translator::TranslatorWithContext,
     warnings::WarningSink,
 };
-
-/// The request's zone, as the replica turns instants into its wall clock and
-/// back.
-#[derive(Clone, Copy)]
-pub(crate) enum ZoneClock<'o> {
-    /// One offset forever, in seconds east of UTC, UTC itself at zero.
-    Offset(i32),
-    /// A zone whose offset changes, through the registered functions.
-    Registered(RegisteredClock<'o>),
-}
-
-/// A zone whose UTC offset changes, read through the functions the replica
-/// registers for it.
-#[derive(Clone, Copy)]
-pub(crate) struct RegisteredClock<'o> {
-    functions: &'o TimeZoneFunctions,
-    zone: &'o str,
-}
-
-impl RegisteredClock<'_> {
-    /// `local_clock(instant, 'zone')`, the zone's wall clock at `instant`.
-    pub(crate) fn local_clock(&self, instant: Expr) -> Expr {
-        simple_function_expr(
-            &self.functions.local_clock,
-            vec![instant, string_literal(self.zone)],
-            None,
-        )
-    }
-
-    /// `instant(local, 'zone')`, the instant the zone's wall clock `local`
-    /// names.
-    pub(crate) fn instant(&self, local: Expr) -> Expr {
-        simple_function_expr(&self.functions.instant, vec![local, string_literal(self.zone)], None)
-    }
-}
-
-impl ZoneClock<'_> {
-    /// The zone's wall clock at the instant the replica's text `instant`
-    /// holds, `YYYY-MM-DD HH:MM:SS` and the fraction it carries.
-    ///
-    /// The offset forms read `instant` twice, so the caller refuses an
-    /// operand that cannot be replayed.
-    pub(crate) fn local(&self, instant: Expr) -> Expr {
-        match self {
-            Self::Offset(offset) => {
-                local_timestamp_text(instant, shift_modifier(*offset).as_deref())
-            }
-            Self::Registered(clock) => clock.local_clock(instant),
-        }
-    }
-
-    /// The canonical `timestamptz` text of the instant the wall clock `local`
-    /// names, a gap or a repeated clock resolved as PostgreSQL resolves it.
-    ///
-    /// The offset forms read `local` twice, so the caller refuses an operand
-    /// that cannot be replayed.
-    pub(crate) fn instant(&self, local: Expr) -> Expr {
-        match self {
-            Self::Offset(offset) => {
-                canonical_timestamptz_text(local, shift_modifier(-*offset).as_deref())
-            }
-            Self::Registered(clock) => clock.instant(local),
-        }
-    }
-
-    /// Whether [`local`](Self::local) and [`instant`](Self::instant) read
-    /// their operand more than once.
-    pub(crate) const fn reads_twice(&self) -> bool {
-        matches!(self, Self::Offset(_))
-    }
-}
 
 /// The SQLite modifier moving a clock by `offset` seconds, none for zero.
 pub(crate) fn shift_modifier(offset: i32) -> Option<String> {
     (offset != 0).then(|| format!("{:+} seconds", i64::from(offset)))
 }
 
-/// The request's zone for `operation`, which needs it to `need`, as in
-/// "read the wall clock of" or "add days or months on the calendar of".
+/// The UTC offset in seconds of the request's zone for `operation`, which
+/// needs the zone to `need`, as in "read the wall clock of" or "add days or
+/// months on the calendar of".
 ///
 /// # Errors
 ///
-/// Refuses a zone that does not resolve, and a zone whose offset changes
-/// when no zone functions are named.
-pub(crate) fn zone_clock<'o, DB: sql_traits::traits::DatabaseLike>(
+/// Refuses a zone that does not resolve, and a zone whose offset changes.
+pub(crate) fn fixed_zone_offset<DB: sql_traits::traits::DatabaseLike>(
     operation: &str,
     need: &str,
     schema: &DB,
-    options: &'o TranslationContext<'_, DB>,
-) -> Result<ZoneClock<'o>, Error> {
+    options: &TranslationContext<'_, DB>,
+) -> Result<i32, Error> {
     match options.request_zone(schema) {
-        Ok(RequestZone::Fixed(offset)) => Ok(ZoneClock::Offset(*offset)),
+        Ok(RequestZone::Fixed(offset)) => Ok(*offset),
         Ok(RequestZone::Changing(zone)) => {
-            match options.get_time_zone_functions() {
-                Some(functions) => Ok(ZoneClock::Registered(RegisteredClock { functions, zone })),
-                None => {
-                    Err(Error::forward_refusal(format!(
-                        "`{operation}` needs to {need} the request's TimeZone '{zone}', whose \
-                         UTC offset changes, and SQLite's date functions know no zone. Register \
-                         the SQLite functions turning an instant into the zone's wall clock and \
-                         back, and name them with `with_time_zone_functions(...)`."
-                    )))
-                }
-            }
+            Err(Error::forward_refusal(format!(
+                "`{operation}` needs to {need} the request's TimeZone '{zone}', whose UTC offset \
+                 changes, and SQLite's date functions know no zone. Set the request's zone to \
+                 UTC or to a fixed offset."
+            )))
         }
         Err(unavailable) => Err(unavailable.refusal(operation, need)),
     }
@@ -146,59 +67,54 @@ pub(crate) fn zone_clock<'o, DB: sql_traits::traits::DatabaseLike>(
 /// A read of a `timestamptz`, which PostgreSQL answers from the request's
 /// zone.
 #[derive(Clone, Copy)]
-pub(crate) enum ZonedWallClock<'o> {
+pub(crate) enum ZonedWallClock {
     /// The request's zone is UTC, and the replica's stored text is the zone's
     /// wall clock text.
     Utc,
-    /// A zone whose wall clock differs from the replica's stored text.
-    Zone(ZoneClock<'o>),
+    /// A zone of one fixed offset, in seconds east of UTC.
+    Offset(i32),
 }
 
-impl ZonedWallClock<'_> {
+impl ZonedWallClock {
     /// The zone's wall clock of the instant the replica's text `instant`
     /// holds, which in UTC is the text itself.
-    pub(crate) fn local(&self, instant: Expr) -> Expr {
+    ///
+    /// Outside UTC the form reads `instant` twice, so the caller refuses an
+    /// operand that cannot be replayed.
+    pub(crate) fn local(self, instant: Expr) -> Expr {
         match self {
             Self::Utc => instant,
-            Self::Zone(clock) => clock.local(instant),
+            Self::Offset(offset) => {
+                local_timestamp_text(instant, shift_modifier(offset).as_deref())
+            }
         }
     }
 
     /// The canonical `timestamptz` text of the instant the zone's wall clock
     /// `local` names.
-    pub(crate) fn instant(&self, local: Expr) -> Expr {
-        match self {
-            Self::Utc => canonical_timestamptz_text(local, None),
-            Self::Zone(clock) => clock.instant(local),
-        }
+    ///
+    /// The form reads `local` twice, so the caller refuses an operand that
+    /// cannot be replayed.
+    pub(crate) fn instant(self, local: Expr) -> Expr {
+        canonical_timestamptz_text(local, shift_modifier(-self.seconds()).as_deref())
     }
 
     /// Whether [`local`](Self::local) reads its operand more than once.
-    pub(crate) const fn local_reads_twice(&self) -> bool {
-        matches!(self, Self::Zone(ZoneClock::Offset(_)))
+    pub(crate) const fn local_reads_twice(self) -> bool {
+        matches!(self, Self::Offset(_))
     }
 
-    /// Whether [`instant`](Self::instant) reads its operand more than once.
-    pub(crate) const fn instant_reads_twice(&self) -> bool {
-        !matches!(self, Self::Zone(ZoneClock::Registered(_)))
-    }
-
-    /// The zone's UTC offset in seconds when it never changes.
-    pub(crate) const fn fixed_offset(&self) -> Option<i32> {
+    /// The zone's UTC offset in seconds.
+    const fn seconds(self) -> i32 {
         match self {
-            Self::Utc => Some(0),
-            Self::Zone(ZoneClock::Offset(offset)) => Some(*offset),
-            Self::Zone(ZoneClock::Registered(_)) => None,
+            Self::Utc => 0,
+            Self::Offset(offset) => offset,
         }
     }
 
-    /// The zone's UTC offset at `instant`, whose wall clock there is `local`,
-    /// printed in `form`.
-    pub(crate) fn offset(&self, local: Expr, instant: Expr, form: OffsetForm) -> Expr {
-        match self.fixed_offset() {
-            Some(offset) => string_literal(&offset_text(offset, form)),
-            None => printed_offset(&offset_seconds(local, instant), form),
-        }
+    /// The zone's UTC offset printed in `form`.
+    pub(crate) fn offset(self, form: OffsetForm) -> String {
+        offset_text(self.seconds(), form)
     }
 }
 
@@ -207,17 +123,17 @@ impl ZonedWallClock<'_> {
 ///
 /// # Errors
 ///
-/// As [`zone_clock`].
-pub(crate) fn zoned_wall_clock<'o, DB: sql_traits::traits::DatabaseLike>(
+/// As [`fixed_zone_offset`].
+pub(crate) fn zoned_wall_clock<DB: sql_traits::traits::DatabaseLike>(
     operation: &str,
     need: &str,
     schema: &DB,
-    options: &'o TranslationContext<'_, DB>,
-) -> Result<ZonedWallClock<'o>, Error> {
-    zone_clock(operation, need, schema, options).map(|clock| {
-        match clock {
-            ZoneClock::Offset(0) => ZonedWallClock::Utc,
-            other => ZonedWallClock::Zone(other),
+    options: &TranslationContext<'_, DB>,
+) -> Result<ZonedWallClock, Error> {
+    fixed_zone_offset(operation, need, schema, options).map(|offset| {
+        match offset {
+            0 => ZonedWallClock::Utc,
+            offset => ZonedWallClock::Offset(offset),
         }
     })
 }
@@ -274,14 +190,14 @@ fn may_hold_an_instant(expr: &Expr) -> bool {
 ///
 /// # Errors
 ///
-/// As [`zone_clock`].
-pub(crate) fn conversion_wall_clock<'o, DB: sql_traits::traits::DatabaseLike>(
+/// As [`fixed_zone_offset`].
+pub(crate) fn conversion_wall_clock<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     source: Option<crate::impls::timezone::TimestampAwareness>,
     operation: &str,
     schema: &DB,
-    options: &'o TranslationContext<'_, DB>,
-) -> Result<Option<ZonedWallClock<'o>>, Error> {
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<ZonedWallClock>, Error> {
     use crate::impls::{temporal_literals::TemporalLiteralKind, timezone::TimestampAwareness};
     let into_instant = matches!(kind, TemporalLiteralKind::Timestamp { zoned: true, .. });
     let need = match source {
@@ -290,13 +206,6 @@ pub(crate) fn conversion_wall_clock<'o, DB: sql_traits::traits::DatabaseLike>(
         _ => return Ok(None),
     };
     zoned_wall_clock(operation, need, schema, options).map(Some)
-}
-
-/// The `±HH:MM` offset the zone has now, which a time of day written without
-/// one takes.
-pub(crate) fn offset_now(zoned: ZonedWallClock<'_>) -> Expr {
-    let now = simple_function_expr("datetime", vec![string_literal("now")], None);
-    zoned.offset(zoned.local(now.clone()), now, OffsetForm::Stored)
 }
 
 /// How a UTC offset prints.
@@ -331,75 +240,8 @@ fn unixepoch(value: Expr) -> Expr {
 /// The UTC offset in seconds of the instant the replica's text `instant`
 /// holds, the difference of the zone's wall clock and the instant, both read
 /// as instants.
-pub(crate) fn offset_seconds(local: Expr, instant: Expr) -> Expr {
+fn offset_seconds(local: Expr, instant: Expr) -> Expr {
     bin(unixepoch(local), BinaryOperator::Minus, unixepoch(instant))
-}
-
-/// `printf('%02d', ABS(offset) / 3600)`, the hours of the UTC offset in
-/// seconds `offset` holds.
-fn offset_hours(offset: &Expr) -> Expr {
-    simple_function_expr(
-        "printf",
-        vec![
-            string_literal("%02d"),
-            bin(
-                simple_function_expr("ABS", vec![offset.clone()], None),
-                BinaryOperator::Divide,
-                integer_literal(3600),
-            ),
-        ],
-        None,
-    )
-}
-
-/// `printf('%02d', ABS(offset) / 60 % 60)`, the minutes of the UTC offset in
-/// seconds `offset` holds.
-fn offset_minutes(offset: &Expr) -> Expr {
-    simple_function_expr(
-        "printf",
-        vec![
-            string_literal("%02d"),
-            bin(
-                bin(
-                    simple_function_expr("ABS", vec![offset.clone()], None),
-                    BinaryOperator::Divide,
-                    integer_literal(60),
-                ),
-                BinaryOperator::Modulo,
-                integer_literal(60),
-            ),
-        ],
-        None,
-    )
-}
-
-/// '+' or '-', the sign of the UTC offset in seconds `offset` holds.
-fn offset_sign(offset: &Expr) -> Expr {
-    case_when(
-        bin(offset.clone(), BinaryOperator::GtEq, integer_literal(0)),
-        string_literal("+"),
-        Some(string_literal("-")),
-    )
-}
-
-/// The UTC offset in seconds of `offset`, printed in `form`.
-pub(crate) fn printed_offset(offset: &Expr, form: OffsetForm) -> Expr {
-    let compact = concat(offset_sign(offset), offset_hours(offset));
-    let with_minutes = concat(compact.clone(), concat(string_literal(":"), offset_minutes(offset)));
-    match form {
-        OffsetForm::Stored => with_minutes,
-        OffsetForm::Printed => {
-            case_when(
-                bin(
-                    bin(offset.clone(), BinaryOperator::Modulo, integer_literal(3600)),
-                    BinaryOperator::Eq,
-                    integer_literal(0),
-                ),
-                compact,
-                Some(with_minutes),
-            )
-        }
-    }
 }
 
 /// PostgreSQL's output form of the `timestamptz` the replica's text
@@ -411,7 +253,7 @@ pub(crate) fn printed_offset(offset: &Expr, form: OffsetForm) -> Expr {
 /// Refuses an operand the wall clock would read twice that cannot be
 /// replayed.
 pub(crate) fn timestamptz_text_form<DB: sql_traits::traits::DatabaseLike>(
-    zoned: ZonedWallClock<'_>,
+    zoned: ZonedWallClock,
     instant: Expr,
     written: &Expr,
     operation: &str,
@@ -419,16 +261,11 @@ pub(crate) fn timestamptz_text_form<DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
     guard(operation, written, instant, InfiniteAnswer::Same, schema, options, |instant| {
-        let local = match zoned {
-            ZonedWallClock::Utc => local_timestamp_text(instant.clone(), None),
-            ZonedWallClock::Zone(clock) => {
-                if clock.reads_twice() && !is_replayable(written, options) {
-                    return Err(reject_duplicated_operand(operation, written));
-                }
-                clock.local(instant.clone())
-            }
-        };
-        Ok(concat(local.clone(), zoned.offset(local, instant, OffsetForm::Printed)))
+        if zoned.local_reads_twice() && !is_replayable(written, options) {
+            return Err(reject_duplicated_operand(operation, written));
+        }
+        let local = local_timestamp_text(instant, shift_modifier(zoned.seconds()).as_deref());
+        Ok(concat(local, string_literal(&zoned.offset(OffsetForm::Printed))))
     })
 }
 
@@ -563,18 +400,6 @@ pub(crate) fn zoned_offset_of<DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// The text `OF` prints in a `to_char` format.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one value lives on the stack per call, and boxing it would allocate"
-)]
-enum PrintedOffset {
-    /// A constant the operand's type or the zone settles.
-    Constant(String),
-    /// The offset of each instant, in a zone that changes it.
-    PerInstant(Expr),
-}
-
 /// `to_char(expr, format)`, `operation` being the call as written.
 ///
 /// PostgreSQL reads a `timestamptz` in the request's zone and a `date` as the
@@ -619,28 +444,16 @@ pub(crate) fn zoned_to_char<DB: sql_traits::traits::DatabaseLike>(
     let print = |translated: Expr| -> Result<Expr, Error> {
         let instant_read = kind == Some(TemporalKind::TimestampTz) && (wall_clock || has_zone_code);
         let midnight_read = kind == Some(TemporalKind::Date) && has_zone_code;
-        let (local, offset, tz) = if instant_read || midnight_read {
+        let (local, of, tz) = if instant_read || midnight_read {
             let zoned = zoned_wall_clock(operation, "read the wall clock of", schema, options)?;
-            let local =
-                if midnight_read { translated.clone() } else { zoned.local(translated.clone()) };
-            let offset = if let Some(offset) = zoned.fixed_offset() {
-                PrintedOffset::Constant(offset_text(offset, OffsetForm::Printed))
-            } else {
-                let instant =
-                    if midnight_read { zoned.instant(local.clone()) } else { translated.clone() };
-                PrintedOffset::PerInstant(zoned.offset(local.clone(), instant, OffsetForm::Printed))
-            };
-            let reads_twice = match offset {
-                PrintedOffset::Constant(_) => instant_read && zoned.local_reads_twice(),
-                PrintedOffset::PerInstant(_) => saw_of,
-            };
-            if reads_twice && !is_replayable(expr, options) {
+            if instant_read && zoned.local_reads_twice() && !is_replayable(expr, options) {
                 return Err(reject_duplicated_operand(operation, expr));
             }
+            let local = if midnight_read { translated } else { zoned.local(translated) };
             let tz = match zoned {
                 _ if !saw_tz => String::new(),
                 ZonedWallClock::Utc => "UTC".to_string(),
-                ZonedWallClock::Zone(_) => {
+                ZonedWallClock::Offset(_) => {
                     return Err(Error::forward_refusal(format!(
                         "`{operation}` asks for the zone's name with TZ, which PostgreSQL answers \
                      from its tzdata tables, or the zone's POSIX name, or nothing for a fixed \
@@ -649,7 +462,7 @@ pub(crate) fn zoned_to_char<DB: sql_traits::traits::DatabaseLike>(
                     )));
                 }
             };
-            (local, offset, tz)
+            (local, zoned.offset(OffsetForm::Printed), tz)
         } else if kind.is_none() && saw_tz {
             return Err(Error::forward_refusal(format!(
                 "`{operation}` asks for the zone's name, which PostgreSQL answers from the operand's \
@@ -660,32 +473,14 @@ pub(crate) fn zoned_to_char<DB: sql_traits::traits::DatabaseLike>(
         } else {
             // A timestamp prints `+00` and no zone name in every zone, and an
             // unsettled type is read in UTC, where every type prints `+00`.
-            (translated, PrintedOffset::Constant("+00".to_string()), String::new())
+            (translated, "+00".to_string(), String::new())
         };
-        let strftime = |format: &str, of: &str| -> Result<Expr, Error> {
-            let mapped = if has_zone_code {
-                pg_to_char_format_to_strftime(&to_char_zone_codes_to_literals(format, of, &tz)?)?
-            } else {
-                pg_to_char_format_to_strftime(format)?
-            };
-            Ok(build_strftime_call(&mapped, local.clone()))
+        let mapped = if has_zone_code {
+            pg_to_char_format_to_strftime(&to_char_zone_codes_to_literals(format, &of, &tz)?)?
+        } else {
+            pg_to_char_format_to_strftime(format)?
         };
-        let offset = match offset {
-            PrintedOffset::Constant(text) => return strftime(format, &text),
-            PrintedOffset::PerInstant(offset) => offset,
-        };
-        let mut printed: Option<Expr> = None;
-        for (index, segment) in split_at_offset_codes(format)?.into_iter().enumerate() {
-            let offset = (index > 0).then(|| offset.clone());
-            let segment = (!segment.is_empty()).then(|| strftime(segment, "")).transpose()?;
-            for part in offset.into_iter().chain(segment) {
-                printed = Some(match printed {
-                    Some(before) => concat(before, part),
-                    None => part,
-                });
-            }
-        }
-        Ok(printed.expect("a format holding OF prints the offset"))
+        Ok(build_strftime_call(&mapped, local))
     };
     match answer {
         Some(answer) => guard(operation, expr, translated, answer, schema, options, print),
@@ -743,12 +538,11 @@ pub(crate) fn local_clock_clock<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Expr, Error> {
     let zoned = zoned_wall_clock(which.name(), "read the wall clock of", schema, options)?;
     let now_of = |function: &str| simple_function_expr(function, vec![string_literal("now")], None);
-    let now = now_of("datetime");
-    let local = zoned.local(now.clone());
+    let local = zoned.local(now_of("datetime"));
     let time = match zoned {
         // SQLite's own clock reads UTC.
         ZonedWallClock::Utc => now_of("time"),
-        ZonedWallClock::Zone(_) => time_of_day(local.clone()),
+        ZonedWallClock::Offset(_) => time_of_day(local.clone()),
     };
     Ok(match (which, zoned) {
         (LocalClock::Time, _) => time,
@@ -770,7 +564,7 @@ pub(crate) fn local_clock_clock<DB: sql_traits::traits::DatabaseLike>(
         (LocalClock::Timestamp, _) => local,
         (LocalClock::Date, _) => simple_function_expr("date", vec![local], None),
         (LocalClock::TimeWithZone, _) => {
-            concat(time, zoned.offset(local, now, OffsetForm::Printed))
+            concat(time, string_literal(&zoned.offset(OffsetForm::Printed)))
         }
     })
 }

@@ -1338,9 +1338,6 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
     options.get_uuid_function_name().is_some_and(matches)
         || options.get_uuid_v7_function_name().is_some_and(matches)
         || options.get_uuid_text_to_blob_function_name().is_some_and(matches)
-        || options
-            .get_time_zone_functions()
-            .is_some_and(|functions| matches(&functions.local_clock) || matches(&functions.instant))
         || options.get_session_variables().iter().any(|m| matches(&m.sqlite_function))
         || options
             .get_case_fold_functions()
@@ -2022,11 +2019,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     |translated_ts| {
                         let wall_clock = match zoned {
                             Some(zoned) => {
-                                let reads_twice =
-                                    matches!(field_str.as_str(), "quarter" | "quarters")
-                                        || zoned.local_reads_twice()
-                                        || zoned.instant_reads_twice();
-                                if reads_twice && !is_replayable(ts_expr, options) {
+                                if !is_replayable(ts_expr, options) {
                                     return Err(reject_duplicated_operand(&operation, ts_expr));
                                 }
                                 zoned.local(translated_ts)
