@@ -110,6 +110,28 @@ fn a_replaced_function_runs_its_new_body() {
     assert_eq!(audited(&mut connection), []);
 }
 
+/// A replaced function reaches what its new body names, so a relation created
+/// afterwards resolves in it, whatever its earlier body reached.
+#[test]
+fn a_relation_only_the_new_body_names_resolves_once_created() {
+    let schema = with_body(COPY_BODY)
+        + "CREATE TABLE apart (id INTEGER PRIMARY KEY);"
+        + &format!(
+            "CREATE OR REPLACE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               {INTO_LATER}
+               RETURN NEW;
+             END $$;"
+        );
+    let insert = "INSERT INTO docs (id, owner) VALUES (1, 'alice')";
+    assert_refused(
+        run(&mut replica(&schema), insert),
+        pg::UNDEFINED_TABLE,
+        r#"relation "later" does not exist"#,
+    );
+    run(&mut replica(&(schema + "CREATE TABLE later (id INTEGER);")), insert).unwrap();
+}
+
 /// `CREATE OR REPLACE` giving the trigger's function a body that notes `note`.
 fn noting(note: &str) -> String {
     format!(

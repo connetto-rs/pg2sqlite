@@ -20,20 +20,44 @@ use super::{
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
-    errors::Error, impls::trigger_function::trigger_function, warnings::TranslationWarning,
+    errors::Error,
+    impls::{batch_cache::address, trigger_function::trigger_function},
+    warnings::TranslationWarning,
 };
 
 /// Translates a statement as the batch stands on one side of an event.
 pub(crate) type Translate<'t> =
     dyn FnMut(&Statement, &mut dyn FnMut(TranslationWarning)) -> Result<Vec<Statement>, Error> + 't;
 
-/// What [`body_reach`] answered for each function a trigger runs, on the
-/// schema before an event and on the schema after it, and how the event
-/// changes the tables exempting each owner a definer body runs as.
-#[derive(Default)]
+/// What [`body_reach`] answered on one schema for each function a trigger
+/// runs.
 struct Reached {
-    bodies: [BTreeMap<ObjectName, Option<BodyReach>>; 2],
-    owners: BTreeMap<String, ExemptionChange>,
+    /// The address of the schema, which the batch's snapshots hold alive.
+    schema: usize,
+    bodies: BTreeMap<ObjectName, Option<BodyReach>>,
+}
+
+/// What [`body_reach`] answered on the two schemas of the last event, the
+/// one after an event often being the one before the next.
+#[derive(Default)]
+struct KeptReaches(Vec<Reached>);
+
+impl KeptReaches {
+    /// Keeps the answers on `schemas` alone, the addresses of an event's two.
+    fn keep_for(&mut self, schemas: [usize; 2]) {
+        self.0.retain(|reached| schemas.contains(&reached.schema));
+        for schema in schemas {
+            if !self.0.iter().any(|reached| reached.schema == schema) {
+                self.0.push(Reached { schema, bodies: BTreeMap::new() });
+            }
+        }
+    }
+
+    /// The answers on the schema at `schema`, one of those kept for.
+    fn on(&mut self, schema: usize) -> &mut BTreeMap<ObjectName, Option<BodyReach>> {
+        let reached = self.0.iter_mut().find(|reached| reached.schema == schema);
+        &mut reached.expect("the event's schemas are kept for").bodies
+    }
 }
 
 /// One live trigger.
@@ -198,13 +222,15 @@ impl Touched {
 
     /// Whether `trigger`'s translation reads what this changes, its body read
     /// from `before` and from `after`, `bodies` holding what each body read
-    /// before names and `reached` what each function and owner reached across
-    /// this event.
+    /// before names, `kept` what each function reached on either schema
+    /// and `owners` how this event changes the tables exempting each owner a
+    /// definer body runs as.
     fn reaches<DB: sql_traits::traits::DatabaseLike>(
         &self,
         trigger: &CreateTrigger,
         (before, after): (&DB, &DB),
-        (bodies, reached): (&mut ReadBodies, &mut Reached),
+        (bodies, kept): (&mut ReadBodies, &mut KeptReaches),
+        owners: &mut BTreeMap<String, ExemptionChange>,
     ) -> Result<bool, Error> {
         if self.body_keys {
             return Ok(true);
@@ -219,8 +245,8 @@ impl Touched {
         }
         let Some(exec_body) = &trigger.exec_body else { return Ok(false) };
         let function = &exec_body.func_desc.name;
-        let Reached { bodies: side_reaches, owners } = reached;
-        for (schema, reached) in [before, after].into_iter().zip(side_reaches.iter_mut()) {
+        for schema in [before, after] {
+            let reached = kept.on(address(schema));
             if !reached.contains_key(function) {
                 let declared = trigger_function(schema, function)?;
                 let reach = body_reach(function, declared, schema, bodies);
@@ -254,6 +280,7 @@ impl Touched {
 pub(crate) struct TriggerFollower {
     live: Vec<Followed>,
     bodies: ReadBodies,
+    reaches: KeptReaches,
     /// Whether body statements checked captured keys when the live triggers
     /// were last translated.
     checked: Option<bool>,
@@ -324,7 +351,8 @@ impl TriggerFollower {
         let Some(mut touched) = Touched::of(event) else { return Ok(Vec::new()) };
         touched.body_keys = self.checks_move(captures);
         let mut reemissions = Vec::new();
-        let mut reached = Reached::default();
+        self.reaches.keep_for([address(before), address(after)]);
+        let mut owners = BTreeMap::new();
         for followed in &mut self.live {
             let replaced = match event {
                 Statement::CreateTrigger(trigger) => {
@@ -344,7 +372,8 @@ impl TriggerFollower {
             if !touched.reaches(
                 &followed.create,
                 (before, after),
-                (&mut self.bodies, &mut reached),
+                (&mut self.bodies, &mut self.reaches),
+                &mut owners,
             )? {
                 continue;
             }
