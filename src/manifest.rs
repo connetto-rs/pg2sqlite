@@ -105,6 +105,40 @@ pub struct TableManifestEntry {
     /// How each column is physically represented, one entry per column in
     /// declaration order.
     pub columns: Vec<ColumnManifestEntry>,
+    /// What each acting role the translation serves holds on the table, empty
+    /// when it names none.
+    pub permissions: Vec<RolePermissions>,
+}
+
+/// The privileges one acting role holds on a table or a view, as PostgreSQL's
+/// grants give them. Row-level security and the rules a view is written
+/// through may refuse more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolePermissions {
+    /// The acting role.
+    pub role: String,
+    /// The columns it may `SELECT`, in declaration order.
+    pub select: Vec<String>,
+    /// The columns it may `INSERT` into, in declaration order.
+    pub insert: Vec<String>,
+    /// The columns it may `UPDATE`, in declaration order.
+    pub update: Vec<String>,
+    /// Whether it holds `DELETE`.
+    pub delete: bool,
+    /// Whether it holds `TRUNCATE`.
+    pub truncate: bool,
+}
+
+/// One view the replica holds as a view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewManifestEntry {
+    /// The view name in the source (PostgreSQL) schema.
+    pub name: String,
+    /// Where the view lives.
+    pub placement: Placement,
+    /// What each acting role the translation serves holds on the view, empty
+    /// when it names none.
+    pub permissions: Vec<RolePermissions>,
 }
 
 /// How one column is physically represented.
@@ -173,6 +207,8 @@ pub struct TranslationManifest {
     /// One entry per source table the acting role may read, then one per
     /// view held as a table.
     pub tables: Vec<TableManifestEntry>,
+    /// One entry per source view the replica holds as a view.
+    pub views: Vec<ViewManifestEntry>,
     /// The tables the script leaves in the replica for its own bookkeeping,
     /// in the order the script creates them.
     pub helpers: Vec<HelperTable>,

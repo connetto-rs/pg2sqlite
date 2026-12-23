@@ -4,7 +4,10 @@
 use core::cell::{Cell, RefCell};
 
 use diesel::SqliteConnection;
-use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, Script, Translator};
+use pg2sqlite::prelude::{
+    Error, Pg2Sqlite, Pg2SqliteOptions, Placement, RolePermissions, Script, TranslationManifest,
+    Translator,
+};
 use sql_traits::structs::Deployment;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
@@ -279,20 +282,67 @@ fn the_manifest_is_the_one_each_role_gets() {
     let sql = format!(
         "{NOTES} CREATE TABLE tags (id INT PRIMARY KEY); GRANT SELECT ON tags TO alice, bob;"
     );
-    let (_, together) = batch(&sql).translate_with_manifest(&options()).expect("translates");
+    let (_, mut together) = batch(&sql).translate_with_manifest(&options()).expect("translates");
     assert_eq!(batch(&sql).translation_manifest(&options()).expect("a manifest"), together);
+    let clear_permissions = |manifest: &mut TranslationManifest| {
+        manifest.tables.iter_mut().for_each(|table| table.permissions.clear());
+    };
+    clear_permissions(&mut together);
     for role in ["alice", "bob"] {
         let alone = Pg2SqliteOptions::default()
             .with_deployment(served_roles())
             .with_acting_role(role)
             .with_rls_audit_table_name("rls_audit")
             .with_rls_exemption_function("write_is_exempt");
-        assert_eq!(
-            batch(&sql).translation_manifest(&alone).expect("a manifest"),
-            together,
-            "{role}"
-        );
+        let mut alone = batch(&sql).translation_manifest(&alone).expect("a manifest");
+        clear_permissions(&mut alone);
+        assert_eq!(alone, together, "{role}");
     }
+}
+
+#[test]
+fn the_manifest_lists_what_each_role_holds() {
+    let source = "CREATE TABLE coded (id INT PRIMARY KEY, code TEXT, slug TEXT);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON coded TO alice;
+         GRANT SELECT, INSERT (id, slug) ON coded TO bob;
+         CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+         GRANT SELECT ON tags TO alice, bob;
+         CREATE VIEW shown AS SELECT id, label FROM tags;
+         GRANT SELECT, UPDATE (label) ON shown TO alice;
+         GRANT SELECT (id), DELETE ON shown TO bob;";
+    let manifest = batch(source).translation_manifest(&options()).expect("a manifest");
+    let held = |role: &str, [select, insert, update]: [&[&str]; 3], delete| {
+        let names = |columns: &[&str]| columns.iter().map(ToString::to_string).collect();
+        RolePermissions {
+            role: role.to_owned(),
+            select: names(select),
+            insert: names(insert),
+            update: names(update),
+            delete,
+            truncate: false,
+        }
+    };
+    let table = |name: &str| {
+        manifest.tables.iter().find(|table| table.logical == name).expect("the table is listed")
+    };
+    let every: &[&str] = &["id", "code", "slug"];
+    let coded = table("coded");
+    assert_eq!(
+        coded.permissions,
+        [
+            held("alice", [every, every, every], true),
+            held("bob", [every, &["id", "slug"], &[]], false)
+        ]
+    );
+    let [shown] = manifest.views.as_slice() else { panic!("one view: {:?}", manifest.views) };
+    assert_eq!((shown.name.as_str(), shown.placement), ("shown", Placement::Main));
+    assert_eq!(
+        shown.permissions,
+        [
+            held("alice", [&["id", "label"], &[], &["label"]], false),
+            held("bob", [&["id"], &[], &[]], true)
+        ]
+    );
 }
 
 #[test]

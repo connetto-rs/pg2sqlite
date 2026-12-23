@@ -3,7 +3,8 @@
 
 use dioxus::prelude::*;
 use pg2sqlite::manifest::{
-    ColumnStorage, HelperKind, Placement, TableManifestEntry, VectorElement, WrapperKind,
+    ColumnStorage, HelperKind, Placement, RolePermissions, TableManifestEntry, VectorElement,
+    ViewManifestEntry, WrapperKind,
 };
 
 use crate::{
@@ -28,6 +29,9 @@ pub fn ManifestPanel() -> Element {
             }
             for entry in manifest.tables.iter() {
                 {manifest_table(entry)}
+            }
+            for view in manifest.views.iter() {
+                {manifest_view(view)}
             }
             if !manifest.helpers.is_empty() {
                 section { class: "manifest-table",
@@ -77,7 +81,50 @@ fn manifest_table(entry: &TableManifestEntry) -> Element {
                     }
                 }
             }
+            {role_permissions(&entry.permissions)}
         }
+    }
+}
+
+fn manifest_view(entry: &ViewManifestEntry) -> Element {
+    rsx! {
+        section { key: "{entry.name}", class: "manifest-table",
+            h3 {
+                code { "{entry.name}" }
+                "{placement_label(entry.placement)}"
+                span { class: "manifest-wrapper", "view" }
+            }
+            {role_permissions(&entry.permissions)}
+        }
+    }
+}
+
+/// What each acting role holds on a table or a view, nothing without one.
+fn role_permissions(permissions: &[RolePermissions]) -> Element {
+    rsx! {
+        for held in permissions {
+            p { key: "{held.role}", class: "field-help",
+                code { "{held.role}" }
+                " {permissions_label(held)}"
+            }
+        }
+    }
+}
+
+fn permissions_label(held: &RolePermissions) -> String {
+    let on_columns = [("SELECT", &held.select), ("INSERT", &held.insert), ("UPDATE", &held.update)]
+        .into_iter()
+        .filter(|(_, columns)| !columns.is_empty())
+        .map(|(privilege, columns)| format!("{privilege} ({})", columns.join(", ")));
+    let on_all = [("DELETE", held.delete), ("TRUNCATE", held.truncate)]
+        .into_iter()
+        .filter(|(_, holds)| *holds)
+        .map(|(privilege, _)| privilege.to_owned());
+    let held: Vec<String> = on_columns.chain(on_all).collect();
+    if held.is_empty() {
+        "holds no privilege".to_owned()
+    } else {
+        format!("holds {}", held.join(", "))
     }
 }
 

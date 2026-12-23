@@ -2573,10 +2573,12 @@ impl Pg2Sqlite {
 
     /// The tables the translation under `options` emits: one
     /// [`TableManifestEntry`](crate::manifest::TableManifestEntry) per
-    /// source table, mapping its logical name to the physical table, and one
-    /// [`HelperTable`](crate::manifest::HelperTable) per table the
-    /// translation adds for itself. A role-configured `options` omits the
-    /// source tables the role cannot SELECT.
+    /// source table, mapping its logical name to the physical table, one
+    /// [`ViewManifestEntry`](crate::manifest::ViewManifestEntry) per view, and
+    /// one [`HelperTable`](crate::manifest::HelperTable) per table the
+    /// translation adds for itself. Tables and views list what each acting
+    /// role `options` translate for holds on them. `options` naming one acting
+    /// role omit the source tables the role cannot SELECT.
     ///
     /// # Errors
     ///
@@ -2663,6 +2665,7 @@ impl Pg2Sqlite {
                 .tables
                 .iter()
                 .map(|table| format!("{table:?}"))
+                .chain(manifest.views.iter().map(|view| format!("{view:?}")))
                 .chain(manifest.helpers.iter().map(|helper| format!("{helper:?}")))
                 .collect()
         })
@@ -2775,14 +2778,18 @@ impl Pg2Sqlite {
                 shared_write,
                 wrapper,
                 columns,
+                permissions: crate::impls::privileges::RoleTable::permissions(
+                    table, schema, context,
+                )?,
             });
         }
 
-        entries.extend(crate::impls::translator_impls::view_table::manifest_entries(
+        let (view_tables, views) = crate::impls::translator_impls::view_table::manifest_entries(
             schema,
             options,
             |name| placed.home(name),
-        )?);
+        )?;
+        entries.extend(view_tables);
 
         let helpers = crate::impls::helper_tables::listed(
             core::iter::once(prelude)
@@ -2792,7 +2799,7 @@ impl Pg2Sqlite {
             schema,
             context,
         )?;
-        Ok(TranslationManifest { tables: entries, helpers })
+        Ok(TranslationManifest { tables: entries, views, helpers })
     }
 
     /// Reverse translates a single SQLite DML statement to PostgreSQL, with

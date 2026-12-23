@@ -49,7 +49,8 @@ pub mod prelude {
         initialization::{InitializationError, InitializationPlan},
         manifest::{
             ColumnManifestEntry, ColumnStorage, HelperKind, HelperTable, Placement,
-            TableManifestEntry, TranslationManifest, VectorElement, WrapperKind,
+            RolePermissions, TableManifestEntry, TranslationManifest, VectorElement,
+            ViewManifestEntry, WrapperKind,
         },
         options::{AttachedTables, Pg2SqliteOptions, TranslationContext},
         pg2sqlite::Pg2Sqlite,
