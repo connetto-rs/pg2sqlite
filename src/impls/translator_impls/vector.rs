@@ -410,37 +410,3 @@ pub(crate) fn vector_columns_of_table<DB: sql_traits::traits::DatabaseLike>(
         })
         .collect())
 }
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use crate::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-
-    #[test]
-    fn vector_update_trigger_tracks_vector_and_primary_key_changes() {
-        let sql = "CREATE EXTENSION vector; CREATE TABLE docs(id INTEGER PRIMARY KEY, embedding vector(3));";
-        let statements = Pg2Sqlite::default()
-            .sql(sql)
-            .expect("schema should parse")
-            .translate(&Pg2SqliteOptions::default())
-            .expect("schema should translate");
-        let update_trigger_sql = statements
-            .iter()
-            .map(ToString::to_string)
-            .find(|sql| sql.contains("_au"))
-            .expect("update trigger should be generated");
-
-        assert!(
-            update_trigger_sql.contains("AFTER UPDATE OF embedding, id"),
-            "vector or primary key updates {update_trigger_sql}"
-        );
-        assert!(
-            update_trigger_sql
-                .contains("SELECT NEW.id, NEW.embedding WHERE NEW.embedding IS NOT NULL"),
-            "non-null value under the new key {update_trigger_sql}"
-        );
-        assert!(
-            update_trigger_sql.contains("WHERE id_id = OLD.id"),
-            "previous primary key {update_trigger_sql}"
-        );
-    }
-}

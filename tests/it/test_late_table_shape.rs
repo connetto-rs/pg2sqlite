@@ -9,7 +9,10 @@ use std::sync::Arc;
 use diesel::{Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
 use pg2sqlite::prelude::{Pg2SqliteOptions, Script};
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
+use crate::helpers::{
+    catalogs::{BothCatalogs, translate_on_server},
+    deployment::deployment,
+};
 
 diesel::table! {
     sqlite_master (name) {
@@ -244,8 +247,10 @@ CREATE ROLE app NOLOGIN;
 CREATE TABLE embeddings (id SERIAL PRIMARY KEY, embedding vector(3));
 GRANT SELECT, INSERT ON embeddings TO app;
 ";
-    let script =
-        |sql: &str| -> Vec<String> { translated(sql).iter().map(ToString::to_string).collect() };
+    let script = |sql: &str| -> Vec<String> {
+        let script = translate_on_server(sql, &options()).expect("translates");
+        script.iter().map(ToString::to_string).collect()
+    };
     let companion = |statement: &String| statement.contains("embeddings_embedding_vec");
     let granted = script(embeddings);
     assert!(granted.iter().any(companion), "{granted:#?}");

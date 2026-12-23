@@ -10,7 +10,7 @@ use diesel::prelude::*;
 use helpers::establish_connection;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{helpers, helpers::catalogs::translate_on_server};
 
 // Schema definitions for test tables
 //
@@ -73,7 +73,7 @@ fn test_vec0_sync_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = establish_connection();
     let fixture = include_str!("../fixtures/vector_rls.sql");
     let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit".to_string());
-    let translated = BothCatalogs::default().sql(fixture)?.translate(&options)?.into_vec();
+    let translated = translate_on_server(fixture, &options)?.into_vec();
 
     // Execute translated SQL
     for stmt in &translated {

@@ -568,23 +568,6 @@ pub fn translate_default_joined_parserdb(pg: &str) -> Result<String, String> {
     translate_default_statements_parserdb(pg).map(|stmts| stmts.join("\n"))
 }
 
-/// Translates `pg` with default options and returns the emitted statements
-/// joined with newlines, or the translation error message when translation
-/// is refused.
-#[allow(dead_code, reason = "used by the sqlite_vec test binary alone")]
-pub fn translate_default_or_err(pg: &str) -> String {
-    match BothCatalogs::default()
-        .sql(pg)
-        .unwrap()
-        .translate(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))
-    {
-        Err(e) => e.to_string(),
-        Ok(script) => {
-            script.into_vec().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
-        }
-    }
-}
-
 /// Translates `{prefix}\n{pg}` with default options and returns the emitted
 /// statements.
 pub fn translate_prefixed(prefix: &str, pg: &str) -> Result<Vec<String>, String> {

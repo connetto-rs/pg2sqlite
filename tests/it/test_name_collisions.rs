@@ -14,7 +14,10 @@
 
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::catalogs::{BothCatalogs, translate_on_server},
+};
 
 fn translate_err(sql: &str) -> String {
     BothCatalogs::default()
@@ -100,16 +103,14 @@ fn vec0_collision_names_vec0_artifact_not_rls() {
     // items_embedding_vec is the vec0 virtual table the translator generates
     // for items.embedding vector(3). A user-declared table with the same name
     // collides in SQLite's flat object namespace.
-    let error = BothCatalogs::default()
-        .sql(
-            "CREATE EXTENSION vector;
-             CREATE TABLE items (id INT PRIMARY KEY, embedding vector(3));
-             CREATE TABLE items_embedding_vec (id INT PRIMARY KEY);",
-        )
-        .expect("parse")
-        .translate_to_sql(&Pg2SqliteOptions::default())
-        .expect_err("vec0 name collision must be refused")
-        .to_string();
+    let error = translate_on_server(
+        "CREATE EXTENSION vector;
+         CREATE TABLE items (id INT PRIMARY KEY, embedding vector(3));
+         CREATE TABLE items_embedding_vec (id INT PRIMARY KEY);",
+        &Pg2SqliteOptions::default(),
+    )
+    .expect_err("vec0 name collision must be refused")
+    .to_string();
     assert!(
         !error.contains("RLS"),
         "vec0 collision must not mention RLS; the artifact is a vec0 table, got: {error}"
