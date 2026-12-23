@@ -17,18 +17,18 @@ use sql_traits::{
 use sql_values::postgres::{CastValue, PgNumeric, PgValue, number_constant};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, CastKind, ColumnOption, Cte, CteAsMaterialized,
-    DataType, Expr, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, FromTable, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
-    GroupByExpr, HavingBound, Ident, InTarget, Join, JoinConstraint, JoinOperator, LimitClause,
-    ListAggOnOverflow, Measure, NamedWindowDefinition, NamedWindowExpr, ObjectName, ObjectNamePart,
-    OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource, Query, Select, SelectItem,
-    SetExpr, SetOperator, SetQuantifier, Setting, Statement, SymbolDefinition, TableAlias,
-    TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample, TableSampleBucket,
-    TableSampleKind, TableSampleQuantity, TableVersion, TableWithJoins, UnaryOperator,
-    UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor, WildcardAdditionalOptions,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, With, WithFill,
-    XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause, XmlTableColumn,
-    XmlTableColumnOption, helpers::attached_token::AttachedToken,
+    DataType, ExactNumberInfo, Expr, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, FromTable,
+    Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList,
+    FunctionArguments, GroupByExpr, HavingBound, Ident, InTarget, Join, JoinConstraint,
+    JoinOperator, LimitClause, ListAggOnOverflow, Measure, NamedWindowDefinition, NamedWindowExpr,
+    ObjectName, ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource,
+    Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Setting, Statement,
+    SymbolDefinition, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample,
+    TableSampleBucket, TableSampleKind, TableSampleQuantity, TableVersion, TableWithJoins,
+    UnaryOperator, UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor,
+    WildcardAdditionalOptions, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec,
+    WindowType, With, WithFill, XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause,
+    XmlTableColumn, XmlTableColumnOption, helpers::attached_token::AttachedToken,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -1401,12 +1401,23 @@ pub(crate) fn numeric_scale<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<u32>, crate::errors::Error> {
-    let evaluation = crate::impls::scope_context::expression_evaluation(expr, schema, options)?;
-    Ok(match evaluation.numeric_scale_range().high {
-        core::ops::Bound::Included(scale) => Some(scale),
-        core::ops::Bound::Excluded(scale) => scale.checked_sub(1),
-        core::ops::Bound::Unbounded => None,
-    })
+    let read = |expr: &Expr| -> Result<Option<u32>, crate::errors::Error> {
+        let evaluation = crate::impls::scope_context::expression_evaluation(expr, schema, options)?;
+        Ok(match evaluation.numeric_scale_range().high {
+            core::ops::Bound::Included(scale) => Some(scale),
+            core::ops::Bound::Excluded(scale) => scale.checked_sub(1),
+            core::ops::Bound::Unbounded => None,
+        })
+    };
+    let scale = read(expr)?;
+    if scale.is_some() {
+        return Ok(scale);
+    }
+    // A quoted number leaves the construct holding it without a scale.
+    match crate::impls::scope_context::typed_in_arithmetic(expr, schema, options) {
+        Some(typed) => read(&typed),
+        None => Ok(None),
+    }
 }
 
 /// The minor-unit storage scale, leaving plain decimal expressions unscaled.
@@ -1455,7 +1466,7 @@ pub(crate) fn scale_of<DB: sql_traits::traits::DatabaseLike>(
             };
             declared.ok().flatten().unwrap_or(false)
         }
-        _ => true,
+        _ => numeric_literal_value(expr).is_none(),
     };
     stored.then_some(scale)
 }
@@ -1598,9 +1609,13 @@ pub(crate) fn rescale_minor_units(value: Expr, from: u32, to: u32) -> Expr {
     }))
 }
 
-/// Reads a numeric token or quoted numeric input.
+/// Reads a numeric token or quoted numeric input, written as a `numeric` of no
+/// declared scale or on its own.
 pub(crate) fn numeric_literal_value(expr: &Expr) -> Option<PgNumeric> {
     let (negated, value) = match unnest(expr) {
+        Expr::Cast { data_type: DataType::Numeric(ExactNumberInfo::None), expr, .. } => {
+            return numeric_literal_value(expr);
+        }
         Expr::Value(value) => (false, &value.value),
         Expr::UnaryOp { op: op @ (UnaryOperator::Minus | UnaryOperator::Plus), expr } => {
             match unnest(expr) {

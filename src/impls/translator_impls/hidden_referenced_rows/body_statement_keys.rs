@@ -281,8 +281,6 @@ struct Capture {
     table: ObjectName,
     /// Where the key sits among the keys its table declares.
     position: usize,
-    /// The table the key references.
-    referenced_table: ObjectName,
     temporary: bool,
     name: String,
     names: Names,
@@ -344,7 +342,6 @@ impl Capture {
         let capture = Self {
             table: stored_table_name(key.table),
             position,
-            referenced_table: stored_table_name(parent),
             temporary: key.table.is_temporary(),
             name: key.name().to_owned(),
             names,
@@ -788,21 +785,24 @@ impl Captures {
         Ok(Self(captures))
     }
 
+    /// Whether no key is captured, so no body statement checks one.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// The captures of the keys `table` declares.
     fn of_table<'c, T: TableLike>(&'c self, table: &'c T) -> impl Iterator<Item = &'c Capture> {
         let table = stored_table_name(table);
         self.0.iter().filter(move |capture| capture.table == table)
     }
 
-    /// The tables carrying an object of a capture one of `self` and `other`
-    /// keeps and the other does not.
+    /// The tables declaring the key of a capture one of `self` and `other`
+    /// keeps and the other does not, whose translation creates its objects.
     pub(crate) fn moved<'c>(&'c self, other: &'c Self) -> impl Iterator<Item = &'c ObjectName> {
         let only = |kept: &'c Self, other: &'c Self| {
             kept.0.iter().filter(move |capture| !other.0.contains(capture))
         };
-        only(self, other)
-            .chain(only(other, self))
-            .flat_map(|capture| [&capture.table, &capture.referenced_table])
+        only(self, other).chain(only(other, self)).map(|capture| &capture.table)
     }
 }
 
@@ -834,7 +834,7 @@ pub(crate) fn checks<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
-    if Captures::of(schema, options)?.0.is_empty() {
+    if Captures::of(schema, options)?.is_empty() {
         return Ok(Vec::new());
     }
     sqlite(&format!("INSERT INTO {CHECKS} (frame) VALUES ({});", active_frame()), |parser| {
