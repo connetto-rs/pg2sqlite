@@ -18,9 +18,8 @@ libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 pg2sqlite = { path = "..", features = ["arbitrary"] }
 arbitrary = { version = "1", features = ["derive"] }
 # Needed so the reverse fuzz target can name `ParserDB` in the static
-# context type. Track the same `main` branch pg2sqlite does: no lockfile is
-# committed, so both copies resolve to the same current commit on a fresh
-# build and the trait bounds line up.
+# context type. Track the same `main` branch pg2sqlite does, so the lockfile
+# holds one copy and the trait bounds line up.
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["std"] }
 # Direct dep so the round-trip harness can name `Statement` for its
 # render helper. Routed through the `[patch.crates-io]` block at the

@@ -1,11 +1,7 @@
 name: Upstream Heads
 
-# The committed lockfile pins `sql-traits` and `sqlparser` to exact revisions,
-# but a consumer resolving the named branches gets their current heads and
-# therefore different code. This job builds what such a consumer would build,
-# so an upstream change that breaks the next consumer resolution fails here
-# rather than downstream. The schedule catches upstream drift while this
-# repository is quiet.
+# Builds against the upstream branch heads a consumer resolves, which the committed lockfile holds back.
+# Red on `CATALOG_ROWS_FORMAT_VERSION` means the next relock must regenerate `benches/catalog/tables.postcard.lz4`.
 
 on:
   schedule:
@@ -48,7 +44,7 @@ jobs:
       # Only the runner's working copy of the lockfile moves. The committed
       # pins stay authoritative for every other job.
       - name: Move the git pins to their branch heads
-        run: cargo update -p sql-traits -p sqlparser
+        run: cargo update -p sql-traits -p sqlparser -p pg_diesel
 
       - name: Build the consumer resolution
         run: cargo check --all-targets --all-features
