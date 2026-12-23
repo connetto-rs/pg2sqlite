@@ -2,8 +2,8 @@
 //! the `TableConstraint` type.
 
 use sqlparser::ast::{
-    BinaryOperator, ConstraintReferenceMatchKind, Expr, Ident, IndexColumn, NullsDistinctOption,
-    TableConstraint,
+    BinaryOperator, ConstraintReferenceMatchKind, Expr, ForeignKeyConstraint, Ident, IndexColumn,
+    NullsDistinctOption, TableConstraint,
 };
 
 #[cfg(not(feature = "std"))]
@@ -26,8 +26,8 @@ use crate::{
 /// to several: a composite `MATCH FULL` foreign key needs a CHECK beside
 /// it because SQLite ignores the MATCH clause. A foreign key into a table left
 /// off the replica leaves with that table and keeps only its CHECK, as does
-/// one into rows the acting role may not read, whose referencing check the
-/// replica leaves to the server.
+/// one into rows some acting role may not read, whose referencing check goes
+/// to triggers or the server.
 impl crate::traits::translator::TranslatorWithContext for TableConstraint {
     type SQLiteEntry = Vec<TableConstraint>;
 
@@ -42,29 +42,7 @@ impl crate::traits::translator::TranslatorWithContext for TableConstraint {
                 translate_check_constraint(check_constraint, schema, options, emit)
             }
             Self::ForeignKey(fk_constraint) => {
-                if no_sqlite_key(&fk_constraint.foreign_table, schema, options)? {
-                    return Ok(match_full_guard(fk_constraint)?.into_iter().collect());
-                }
-                let mut updated_fk = fk_constraint.clone();
-                updated_fk.foreign_table = sqlite_referenced_table(schema, fk_constraint, options)?;
-
-                updated_fk.on_delete = fk_constraint
-                    .on_delete
-                    .map(|a| a.translate_with_warnings(schema, options, emit))
-                    .transpose()?;
-                updated_fk.on_update = fk_constraint
-                    .on_update
-                    .map(|a| a.translate_with_warnings(schema, options, emit))
-                    .transpose()?;
-
-                updated_fk.characteristics = fk_constraint
-                    .characteristics
-                    .map(|c| c.translate_with_warnings(schema, options, emit))
-                    .transpose()?;
-
-                let mut constraints = vec![Self::ForeignKey(updated_fk)];
-                constraints.extend(match_full_guard(fk_constraint)?);
-                Ok(constraints)
+                translate_foreign_key(fk_constraint, schema, options, emit)
             }
             Self::PrimaryKey(pk_constraint) => {
                 let mut updated_pk = pk_constraint.clone();
@@ -149,6 +127,39 @@ impl crate::traits::translator::TranslatorWithContext for TableConstraint {
             }
         }
     }
+}
+
+/// The constraints holding `key`, its `CHECK` alone when no SQLite key does.
+fn translate_foreign_key<DB: sql_traits::traits::DatabaseLike>(
+    key: &ForeignKeyConstraint,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
+) -> Result<Vec<TableConstraint>, crate::errors::Error> {
+    let referenced = key
+        .referred_columns
+        .iter()
+        .map(|column| (column.value.as_str(), column.quote_style.is_some()));
+    if no_sqlite_key(&key.foreign_table, referenced, schema, options)? {
+        return Ok(match_full_guard(key)?.into_iter().collect());
+    }
+    let mut updated = key.clone();
+    updated.foreign_table = sqlite_referenced_table(schema, key, options)?;
+    updated.on_delete = key
+        .on_delete
+        .map(|action| action.translate_with_warnings(schema, options, emit))
+        .transpose()?;
+    updated.on_update = key
+        .on_update
+        .map(|action| action.translate_with_warnings(schema, options, emit))
+        .transpose()?;
+    updated.characteristics = key
+        .characteristics
+        .map(|characteristics| characteristics.translate_with_warnings(schema, options, emit))
+        .transpose()?;
+    let mut constraints = vec![TableConstraint::ForeignKey(updated)];
+    constraints.extend(match_full_guard(key)?);
+    Ok(constraints)
 }
 
 /// The refusal of the exclusion constraint `exclude`.

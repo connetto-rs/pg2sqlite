@@ -32,7 +32,7 @@ use crate::{
     impls::{
         object_name::{last_ident, last_ident_value_or_display},
         translator_impls::{
-            hidden_referenced_rows::{no_sqlite_key, runs_actions},
+            hidden_referenced_rows::{checks_referencing_rows, runs_actions},
             off_replica::OffReplica,
             plpgsql::{expand_relation, fold},
             rls::{EnforcedClause, enforced_policy_clauses},
@@ -436,9 +436,10 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
             definer: None,
             decides: true,
         }];
-        // A key into rows the acting role may not read keeps only its
+        // A key into rows no acting role reads in full keeps only its
         // referenced side, which reads the referencing rows.
-        if !no_sqlite_key(&target, schema, options)? {
+        if checks_referencing_rows(table, &target, key.referenced_column_names(), schema, options)?
+        {
             reads.push(Read {
                 relation: key.referenced_table(schema)?.stored_table_name().into_owned(),
                 columns: Columns::Named(

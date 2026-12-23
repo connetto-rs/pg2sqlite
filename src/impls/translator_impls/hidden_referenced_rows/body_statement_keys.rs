@@ -747,15 +747,27 @@ impl Captures {
         let cache = options.batch_cache();
         let held = cache.borrow().holds(replica);
         let mut no_key = |key: &super::ForeignKey<DB>| {
-            let name = super::super::trigger_slots::table_key(&target_object_name(
+            let table = super::super::trigger_slots::table_key(&target_object_name(
                 &key.referenced_table_name(),
             ));
+            // The columns decide only where the acting roles read different
+            // ones.
+            let columns = if options.get_runtime_role_function().is_some() {
+                key.referenced_column_names().map(|(name, _)| name.to_owned()).collect()
+            } else {
+                Vec::new()
+            };
+            let name = (table, columns);
             let kept = held.then(|| cache.borrow().body_captures.no_key(replica, batch, &name));
             if let Some(Some(answer)) = kept {
                 return Ok(answer);
             }
-            let answer =
-                no_sqlite_key(&target_object_name(&key.referenced_table_name()), schema, options)?;
+            let answer = no_sqlite_key(
+                &target_object_name(&key.referenced_table_name()),
+                key.referenced_column_names(),
+                schema,
+                options,
+            )?;
             if held {
                 cache.borrow_mut().body_captures.keep_no_key(replica, batch, name, answer);
             }

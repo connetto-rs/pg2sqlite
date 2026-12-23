@@ -340,9 +340,13 @@ pub(crate) struct BodyCaptures {
 /// leaves when they were decided.
 type KeptCaptures = (Rc<BTreeSet<String>>, Vec<TableTrigger>, Rc<Captures>);
 
-/// Whether SQLite keeps no key into each table a key is bound to, with the
+/// Whether SQLite keeps no key into each target a key is bound to, with the
 /// triggers the batch leaves when it was answered.
-type NoKeys = (Vec<TableTrigger>, BTreeMap<TableKey, bool>);
+type NoKeys = (Vec<TableTrigger>, BTreeMap<KeyTarget, bool>);
+
+/// The table a key references, with the columns it names where they decide
+/// whether SQLite keeps it.
+pub(crate) type KeyTarget = (TableKey, Vec<String>);
 
 /// A body, by the replica's address, the address of the function declaring
 /// it when the replica has one, and its folded name.
@@ -379,36 +383,36 @@ impl BodyCaptures {
         self.written_by.insert(body, written);
     }
 
-    /// Whether SQLite keeps no key into `table` in the replica at `replica`
+    /// Whether SQLite keeps no key into `target` in the replica at `replica`
     /// with the batch leaving `batch`, when kept.
     pub(crate) fn no_key(
         &self,
         replica: usize,
         batch: &[TableTrigger],
-        table: &TableKey,
+        target: &KeyTarget,
     ) -> Option<bool> {
         self.no_keys
             .get(&replica)?
             .iter()
             .find(|(kept, _)| kept.as_slice() == batch)?
             .1
-            .get(table)
+            .get(target)
             .copied()
     }
 
-    /// Keeps whether SQLite keeps no key into `table`.
+    /// Keeps whether SQLite keeps no key into `target`.
     pub(crate) fn keep_no_key(
         &mut self,
         replica: usize,
         batch: &[TableTrigger],
-        table: TableKey,
+        target: KeyTarget,
         answer: bool,
     ) {
         let kept = self.no_keys.entry(replica).or_default();
         if let Some((_, tables)) = kept.iter_mut().find(|(kept, _)| kept.as_slice() == batch) {
-            tables.insert(table, answer);
+            tables.insert(target, answer);
         } else {
-            kept.push((batch.to_vec(), BTreeMap::from([(table, answer)])));
+            kept.push((batch.to_vec(), BTreeMap::from([(target, answer)])));
         }
     }
 
