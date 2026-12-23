@@ -22,13 +22,43 @@ impl Catalog for ParserDB {}
 impl Catalog for pg_diesel::PgDieselDatabase {}
 
 pub(crate) mod sealed {
-    /// Keeps [`Catalog`](super::Catalog) to the catalogs of this crate.
-    pub trait Sealed {}
+    use crate::{
+        errors::Error, options::Pg2SqliteOptions, pg2sqlite::Pg2Sqlite, warnings::TranslationReport,
+    };
 
-    impl Sealed for sql_traits::structs::ParserDB {}
+    /// Keeps [`Catalog`](super::Catalog) to the catalogs of this crate.
+    pub trait Sealed: Sized {
+        /// The translation of `batch`, whose statements query and write the
+        /// rows of this catalog.
+        fn translate_batch(
+            &self,
+            batch: &Pg2Sqlite,
+            options: &Pg2SqliteOptions,
+        ) -> Result<TranslationReport, Error>;
+    }
+
+    impl Sealed for sql_traits::structs::ParserDB {
+        fn translate_batch(
+            &self,
+            batch: &Pg2Sqlite,
+            options: &Pg2SqliteOptions,
+        ) -> Result<TranslationReport, Error> {
+            batch.translate_with_report_over(options, Some(self), Pg2Sqlite::local(Some(self)))
+        }
+    }
 
     #[cfg(feature = "postgres")]
-    impl Sealed for pg_diesel::PgDieselDatabase {}
+    impl Sealed for pg_diesel::PgDieselDatabase {
+        fn translate_batch(
+            &self,
+            batch: &Pg2Sqlite,
+            options: &Pg2SqliteOptions,
+        ) -> Result<TranslationReport, Error> {
+            batch.translate_with_report_over(options, Some(self), |_| {
+                Ok(crate::postgres::HeldCatalog(self))
+            })
+        }
+    }
 }
 
 /// The state of a catalog the batch's statements are applied to one at a
@@ -47,12 +77,9 @@ pub(crate) trait Ingestion: Sized {
     /// The catalog this state reads as.
     fn snapshot(&mut self) -> Result<Self::Catalog, Error>;
 
-    /// The catalog this state finishes as, rolling back a transaction left
-    /// open.
-    fn finish(self) -> Result<Self::Catalog, Error>;
-
-    /// Whether finishing rolls back a transaction left open.
-    fn rolls_back_on_finish(&self) -> bool;
+    /// The catalog after rolling back a transaction left open, `None` when
+    /// none is and the last snapshot still holds.
+    fn finish(self) -> Result<Option<Self::Catalog>, Error>;
 }
 
 /// Applies statements to `schema` when one is given, resuming the session
@@ -104,11 +131,7 @@ impl Ingestion for ParserDBIngestor {
         Ok(ParserDBIngestor::snapshot(self))
     }
 
-    fn finish(self) -> Result<ParserDB, Error> {
-        Ok(ParserDBIngestor::finish(self))
-    }
-
-    fn rolls_back_on_finish(&self) -> bool {
-        ParserDBIngestor::rolls_back_on_finish(self)
+    fn finish(self) -> Result<Option<ParserDB>, Error> {
+        Ok(self.rolls_back_on_finish().then(|| ParserDBIngestor::finish(self)))
     }
 }

@@ -19,6 +19,7 @@ use sqlparser::ast::{Ident, Statement, Value};
 use crate::{
     catalog::Ingestion,
     errors::Error,
+    impls::translator_impls::statement::sets_search_path,
     manifest::TranslationManifest,
     options::Pg2SqliteOptions,
     pg2sqlite::{Pg2Sqlite, SourceStatement},
@@ -92,7 +93,7 @@ impl OnServer<'_, '_, '_> {
     /// catalog fails, or if translation fails.
     pub fn translate(self, options: &Pg2SqliteOptions) -> Result<Script, Error> {
         let Self { batch, server } = self;
-        batch.translate_over(options, None, |options| ServerIngestor::open(server, options))
+        batch.translate_over(options, |options| ServerIngestor::open(server, options))
     }
 
     /// What [`Pg2Sqlite::translate_with_report`] answers.
@@ -300,6 +301,35 @@ fn execute(
     }
 }
 
+/// A server catalog held in memory, over which a batch queries and writes rows
+/// with no server to run on.
+pub(crate) struct HeldCatalog<'c>(pub(crate) &'c PgDieselDatabase);
+
+impl Ingestion for HeldCatalog<'_> {
+    type Catalog = PgDieselDatabase;
+
+    fn applies(statement: &Statement) -> bool {
+        sets_search_path(statement)
+    }
+
+    fn apply(self, statement: SourceStatement<'_>) -> Result<(Self, Option<Ident>), Error> {
+        Err(Error::forward_refusal(format!(
+            "`{}` is refused. `SET search_path` takes effect on a server alone, and a catalog \
+             read from one resolves names on the search path it was read under. Qualify the \
+             names, or read the catalog under that path.",
+            statement.text()
+        )))
+    }
+
+    fn snapshot(&mut self) -> Result<PgDieselDatabase, Error> {
+        Ok(self.0.clone())
+    }
+
+    fn finish(self) -> Result<Option<PgDieselDatabase>, Error> {
+        Ok(None)
+    }
+}
+
 /// The batch running on a server, statement by statement.
 ///
 /// Dropping it rolls back a transaction block the batch left open.
@@ -395,16 +425,13 @@ impl Ingestion for ServerIngestor<'_> {
         database.map_err(|error: PgDatabaseBuildError| Error::ServerRead(Box::new(error)))
     }
 
-    fn finish(mut self) -> Result<PgDieselDatabase, Error> {
+    fn finish(mut self) -> Result<Option<PgDieselDatabase>, Error> {
         if self.open {
             AnsiTransactionManager::rollback_transaction(self.connection)
                 .map_err(|error| Error::Server(Box::new(error)))?;
             self.open = false;
+            return self.snapshot().map(Some);
         }
-        self.snapshot()
-    }
-
-    fn rolls_back_on_finish(&self) -> bool {
-        self.open
+        Ok(None)
     }
 }

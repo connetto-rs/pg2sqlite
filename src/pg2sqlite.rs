@@ -667,11 +667,7 @@ fn finished_schema<I: Ingestion>(
     input: I,
     snapshots: &Snapshots<I::Catalog>,
 ) -> Result<Rc<I::Catalog>, crate::errors::Error> {
-    Ok(if input.rolls_back_on_finish() {
-        Rc::new(input.finish()?)
-    } else {
-        Rc::clone(&snapshots.schema)
-    })
+    Ok(input.finish()?.map_or_else(|| Rc::clone(&snapshots.schema), Rc::new))
 }
 
 /// The schemas before and after statement `index`.
@@ -1601,7 +1597,7 @@ impl Pg2Sqlite {
 
     /// What a local translation applies the batch's statements to, starting
     /// from `initial_schema` when one is given.
-    fn local(
+    pub(crate) fn local(
         initial_schema: Option<&ParserDB>,
     ) -> impl FnOnce(
         &Pg2SqliteOptions,
@@ -2187,18 +2183,17 @@ impl Pg2Sqlite {
     /// assert_eq!(script.files.len(), 1);
     /// ```
     pub fn translate(&self, options: &Pg2SqliteOptions) -> Result<Script, crate::errors::Error> {
-        self.translate_over(options, None, Self::local(None))
+        self.translate_over(options, Self::local(None))
     }
 
-    /// The script the batch translates to under `options` from
-    /// `initial_schema`, applying it to what `open` answers.
+    /// The script the batch translates to under `options`, applying it to
+    /// what `open` answers.
     pub(crate) fn translate_over<I: Ingestion>(
         &self,
         options: &Pg2SqliteOptions,
-        initial_schema: Option<&I::Catalog>,
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
     ) -> Result<Script, crate::errors::Error> {
-        Ok(self.prepare_translation(options, initial_schema, open, |_| Ok(()))?.0.script)
+        Ok(self.prepare_translation(options, None, open, |_| Ok(()))?.0.script)
     }
 
     /// The script and warnings the batch translates to under `options` from
@@ -2241,16 +2236,21 @@ impl Pg2Sqlite {
     /// other selections, since a fresh file would lack every object of
     /// `schema`.
     ///
+    /// `schema` is a [`ParserDB`] or, with the `postgres` feature, the
+    /// catalog `pg_diesel` read from a server, which translates with no
+    /// connection and resolves names on the search path it was read under.
+    ///
     /// # Errors
     ///
-    /// Returns an error if a statement may change `schema`, or if translation
+    /// Returns an error if a statement may change `schema`, if one sets the
+    /// `search_path` over a catalog read from a server, or if translation
     /// fails.
-    pub fn translate_with_schema(
+    pub fn translate_with_schema<DB: crate::catalog::Catalog>(
         &self,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Result<Script, crate::errors::Error> {
-        self.translate_over(options, Some(schema), Self::local(Some(schema)))
+        Ok(self.translate_with_report_and_schema(schema, options)?.script)
     }
 
     /// Translates the loaded PostgreSQL statements to SQLite and returns
@@ -2387,12 +2387,12 @@ impl Pg2Sqlite {
     /// # Errors
     ///
     /// Returns an error if schema ingestion or translation fails.
-    pub fn translate_with_report_and_schema(
+    pub fn translate_with_report_and_schema<DB: crate::catalog::Catalog>(
         &self,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Result<crate::warnings::TranslationReport, crate::errors::Error> {
-        self.translate_with_report_over(options, Some(schema), Self::local(Some(schema)))
+        schema.translate_batch(self, options)
     }
 
     /// Translates to a [`Script`] of SQL strings.
@@ -2438,9 +2438,9 @@ impl Pg2Sqlite {
     /// # Errors
     ///
     /// Returns an error if schema ingestion or translation fails.
-    pub fn translate_to_sql_with_schema(
+    pub fn translate_to_sql_with_schema<DB: crate::catalog::Catalog>(
         &self,
-        schema: &ParserDB,
+        schema: &DB,
         options: &Pg2SqliteOptions,
     ) -> Result<Script<String>, crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
