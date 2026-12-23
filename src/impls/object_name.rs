@@ -411,31 +411,28 @@ fn normalize_relation_name_for_sqlite<DB: sql_traits::traits::DatabaseLike>(
     if (parts.explicit_schema.is_some() || permanent_declaration)
         && let Some(identifier) = parts.object_part.as_ident()
         && (schema.tables().any(|table| {
-            table.is_temporary()
-                && identifiers_match(
-                    table.table_name(),
-                    table.table_name_is_quoted(),
-                    &identifier.value,
-                    identifier.quote_style.is_some(),
-                )
+            identifiers_match(
+                table.table_name(),
+                table.table_name_is_quoted(),
+                &identifier.value,
+                identifier.quote_style.is_some(),
+            ) && table.is_temporary()
         }) || schema.views().any(|view| {
-            view.is_temporary()
-                && identifiers_match(
-                    view.view_name(),
-                    view.view_name_is_quoted(),
+            identifiers_match(
+                view.view_name(),
+                view.view_name_is_quoted(),
+                &identifier.value,
+                identifier.quote_style.is_some(),
+            ) && view.is_temporary()
+        }) || schema.indexes().any(|index| {
+            index.name().is_some_and(|name| {
+                identifiers_match(
+                    name,
+                    index.name_is_quoted(),
                     &identifier.value,
                     identifier.quote_style.is_some(),
                 )
-        }) || schema.indexes().any(|index| {
-            sql_traits::traits::TableIndexLike::table(index, schema).is_temporary()
-                && index.name().is_some_and(|name| {
-                    identifiers_match(
-                        name,
-                        index.name_is_quoted(),
-                        &identifier.value,
-                        identifier.quote_style.is_some(),
-                    )
-                })
+            }) && sql_traits::traits::TableIndexLike::table(index, schema).is_temporary()
         }))
     {
         return Ok(ObjectName(vec![
