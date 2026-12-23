@@ -372,6 +372,7 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
         .flatten()
         .collect();
 
+    reject_role_reading_generation(&column.name, &translated_options, options)?;
     translated_options.extend(jsonb_collation(column, table, schema, options)?);
 
     for bound in declared_bound_checks(column, schema, options)? {
@@ -394,6 +395,25 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
         data_type: column.data_type.translate_with_warnings(schema, options, emit)?,
         options: translated_options,
     })
+}
+
+/// Refuses the generated column `name`, whose translated options are
+/// `translated`, when its expression calls the runtime role function.
+fn reject_role_reading_generation(
+    name: &Ident,
+    translated: &[ColumnOptionDef],
+    options: &crate::options::Pg2SqliteOptions,
+) -> Result<(), crate::errors::Error> {
+    for option in translated {
+        if let ColumnOption::Generated { generation_expr: Some(expr), .. } = &option.option {
+            crate::impls::session_variable::reject_runtime_role(
+                expr,
+                &format_args!("The generated column {name}"),
+                options,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// A temporal column's translated `DEFAULT` in the text the column holds,
