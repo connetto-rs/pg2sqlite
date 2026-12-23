@@ -1,6 +1,7 @@
-//! The serialized catalog the benches translate over, checked against a server.
+//! The serialized catalogs the benches and the fuzz targets read, checked
+//! against a server.
 
-use std::io::Write as _;
+use std::{io::Write as _, path::Path};
 
 use pg_diesel::PgDieselDatabase;
 use sql_traits::{
@@ -9,12 +10,9 @@ use sql_traits::{
 };
 
 use crate::{
-    bench_catalog::held_catalog,
+    committed_catalog::held_catalog,
     helpers::postgres::{ServerDatabase, apply},
 };
-
-/// The tables the committed catalog holds.
-const TABLES_SQL: &str = include_str!("../../benches/catalog/tables.sql");
 
 /// The name and fingerprint of every table of `database`, in name order.
 fn tables(database: &PgDieselDatabase) -> Vec<(&str, SchemaFingerprint)> {
@@ -28,15 +26,16 @@ fn tables(database: &PgDieselDatabase) -> Vec<(&str, SchemaFingerprint)> {
     tables
 }
 
-/// Run with `PG2SQLITE_WRITE_CATALOG=1` to write the committed file again
-/// after `benches/catalog/tables.sql` or `pg_diesel`'s row format changes.
-#[test]
-fn the_committed_bench_catalog_holds_the_tables_its_sql_creates() {
+/// Asserts that the catalog at `path` holds the tables `sql` creates.
+///
+/// Run with `PG2SQLITE_WRITE_CATALOG=1` to write the file again after `sql` or
+/// `pg_diesel`'s row format changes.
+fn assert_committed(path: &str, sql: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
     let mut database = ServerDatabase::empty();
-    apply(database.connection(), TABLES_SQL).expect("the tables");
+    apply(database.connection(), sql).expect("the tables");
     let rows = database.catalog_rows(["public"]);
     if std::env::var_os("PG2SQLITE_WRITE_CATALOG").is_some() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/catalog/tables.postcard.lz4");
         let mut encoder = lz4::EncoderBuilder::new()
             .build(std::fs::File::create(path).expect("a writable file"))
             .expect("an encoder");
@@ -47,5 +46,22 @@ fn the_committed_bench_catalog_holds_the_tables_its_sql_creates() {
         return;
     }
     let served = PgDieselDatabase::try_from(rows).expect("the catalog assembles");
-    assert_eq!(tables(&held_catalog()), tables(&served));
+    let committed = std::fs::read(path).expect("a committed file");
+    assert_eq!(tables(&held_catalog(&committed)), tables(&served));
+}
+
+#[test]
+fn the_committed_bench_catalog_holds_the_tables_its_sql_creates() {
+    assert_committed(
+        "benches/catalog/tables.postcard.lz4",
+        include_str!("../../benches/catalog/tables.sql"),
+    );
+}
+
+#[test]
+fn the_committed_fuzz_catalog_holds_the_tables_its_sql_creates() {
+    assert_committed(
+        "fuzz/catalog/schema.postcard.lz4",
+        include_str!("../../fuzz/catalog/schema.sql"),
+    );
 }

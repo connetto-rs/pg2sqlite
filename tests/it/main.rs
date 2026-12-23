@@ -12,7 +12,7 @@ mod sample_sql;
 mod support;
 
 #[path = "../../benches/catalog/mod.rs"]
-mod bench_catalog;
+mod committed_catalog;
 mod test_advisory_xact_lock;
 mod test_aggregate_ordered_set;
 mod test_aggregate_under_condition;
@@ -29,7 +29,6 @@ mod test_ast_recursion;
 mod test_at_time_zone;
 mod test_attached_derived_overlay;
 mod test_attached_tables;
-mod test_bench_catalog;
 mod test_bind_once_operands;
 mod test_body_statement_keys;
 mod test_boolean_cast;
@@ -47,6 +46,7 @@ mod test_clock_checks;
 mod test_collate_translation;
 mod test_column_options;
 mod test_column_scope_typing;
+mod test_committed_catalogs;
 mod test_concat_generated;
 mod test_condition_injection;
 mod test_connection_replay;

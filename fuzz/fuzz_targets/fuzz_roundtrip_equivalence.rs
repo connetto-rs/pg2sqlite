@@ -19,55 +19,23 @@
 //! equivalent" - the translator output is itself the canonical form
 //! the test is anchoring on.
 //!
-//! The reverse step uses the four-table fixture from `fuzz_reverse_translation`.
-//! Seeds in `fuzz/seeds/fuzz_roundtrip_equivalence/` exercise DML against that schema.
+//! The reverse step reads the server catalog `fuzz_reverse_translation` does.
+//! Seeds in `fuzz/seeds/fuzz_roundtrip_equivalence/` exercise DML against that
+//! schema.
 
 #![no_main]
+
+#[path = "../../benches/catalog/mod.rs"]
+mod catalog;
 
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
+use pg_diesel::PgDieselDatabase;
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-const SCHEMA_SQL: &str = r#"
-    CREATE EXTENSION vector;
-
-    CREATE TABLE users (
-        id INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT,
-        created_at TIMESTAMP DEFAULT NOW(),
-        data JSONB
-    );
-
-    CREATE TABLE posts (
-        id INTEGER PRIMARY KEY,
-        user_id INTEGER REFERENCES users(id),
-        title TEXT NOT NULL,
-        body TEXT,
-        published BOOLEAN DEFAULT FALSE
-    );
-
-    CREATE TABLE tags (
-        post_id INTEGER,
-        tag_id INTEGER,
-        PRIMARY KEY (post_id, tag_id)
-    );
-
-    CREATE TABLE items (
-        id UUID PRIMARY KEY,
-        embedding vector(128),
-        metadata JSONB
-    );
-"#;
-
-type Schema = sql_traits::structs::ParserDB;
-
-static SCHEMA: LazyLock<(Pg2Sqlite, Schema)> = LazyLock::new(|| {
-    let translator = Pg2Sqlite::default().sql(SCHEMA_SQL).expect("schema parse");
-    let schema = translator.build_schema().expect("schema build");
-    (translator, schema)
-});
+static SCHEMA: LazyLock<PgDieselDatabase> =
+    LazyLock::new(|| catalog::held_catalog(include_bytes!("../catalog/schema.postcard.lz4")));
 
 #[derive(Debug, arbitrary::Arbitrary)]
 struct FuzzInput {
@@ -80,7 +48,6 @@ fuzz_target!(|input: FuzzInput| {
         return;
     }
 
-    let (reverse_translator, schema) = &*SCHEMA;
     let pg1 = &input.sql;
     let options = &input.options;
 
@@ -96,7 +63,7 @@ fuzz_target!(|input: FuzzInput| {
     // Reverse: SQLite1 -> PG2 (uses the same options as forward so a
     // divergence is a real disagreement between the two translators,
     // not an artifact of two different option sets).
-    let Ok(pg2_stmts) = reverse_translator.reverse_sql(&sqlite1, schema, options) else {
+    let Ok(pg2_stmts) = Pg2Sqlite::default().reverse_sql(&sqlite1, &*SCHEMA, options) else {
         return;
     };
     let pg2 = render(&pg2_stmts);

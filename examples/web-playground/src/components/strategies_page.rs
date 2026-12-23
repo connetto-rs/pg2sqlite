@@ -11,12 +11,11 @@ use dioxus_code::{
 use dioxus_free_icons::{
     Icon,
     icons::fa_solid_icons::{
-        FaArrowsRotate, FaAsterisk, FaBan, FaBolt, FaBrain, FaCalendarDays, FaCheck,
-        FaCircleHalfStroke, FaCode, FaCoins, FaFingerprint, FaFont, FaGears, FaHourglass,
-        FaInfinity, FaKey, FaLayerGroup, FaLink, FaListOl, FaLock, FaMagnifyingGlass,
-        FaMapLocationDot, FaPlay, FaPlug, FaPuzzlePiece, FaShapes, FaShieldHalved, FaSitemap,
-        FaSquareRootVariable, FaTableCellsLarge, FaTerminal, FaTextHeight, FaUserLock,
-        FaUserShield,
+        FaArrowsRotate, FaAsterisk, FaBan, FaBolt, FaCalendarDays, FaCheck, FaCircleHalfStroke,
+        FaCode, FaCoins, FaFingerprint, FaFont, FaGears, FaHourglass, FaInfinity, FaKey,
+        FaLayerGroup, FaLink, FaListOl, FaLock, FaMagnifyingGlass, FaMapLocationDot, FaPlay,
+        FaPlug, FaPuzzlePiece, FaShapes, FaShieldHalved, FaSitemap, FaSquareRootVariable,
+        FaTableCellsLarge, FaTerminal, FaTextHeight, FaUserLock, FaUserShield,
     },
 };
 use gloo_timers::future::TimeoutFuture;
@@ -345,7 +344,6 @@ pub fn GlyphIcon(glyph: Glyph, size: u32) -> Element {
         Glyph::MagnifyingGlass => {
             rsx! { Icon { width: size, height: size, icon: FaMagnifyingGlass } }
         }
-        Glyph::Brain => rsx! { Icon { width: size, height: size, icon: FaBrain } },
         Glyph::MapLocationDot => {
             rsx! { Icon { width: size, height: size, icon: FaMapLocationDot } }
         }

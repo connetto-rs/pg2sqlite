@@ -1,7 +1,7 @@
 //! The query chips of the examples that carry them.
 
 use crate::{
-    sample_sql::{CONSTRAINTS_SQL, FTS5_SQL, PGVECTOR_SQL, POSTGIS_SQL, RLS_SQL, SIMPLE_SQL},
+    sample_sql::{CONSTRAINTS_SQL, FTS5_SQL, POSTGIS_SQL, RLS_SQL, SIMPLE_SQL},
     state::QueryDialect,
 };
 
@@ -83,31 +83,6 @@ const FTS5_QUERIES: &[SampleQuery] = &[
     SampleQuery {
         label: "Match 'sqlite'",
         sql: "SELECT id, body FROM docs WHERE to_tsvector('english', body) @@ to_tsquery('sqlite')",
-        dialect: QueryDialect::Postgres,
-        kind: SampleQueryKind::Positive,
-    },
-];
-
-const PGVECTOR_QUERIES: &[SampleQuery] = &[
-    SampleQuery {
-        label: "All items",
-        sql: "SELECT id, embedding FROM items",
-        dialect: QueryDialect::Postgres,
-        kind: SampleQueryKind::Positive,
-    },
-    SampleQuery {
-        label: "Nearest to [0.5, 0.5, 0.5]",
-        sql: "SELECT id FROM items ORDER BY embedding <-> '[0.5, 0.5, 0.5]' LIMIT 3",
-        dialect: QueryDialect::Postgres,
-        kind: SampleQueryKind::Positive,
-    },
-    SampleQuery {
-        label: "Insert a vector",
-        // Omit `id` so SQLite auto-assigns the integer primary key.
-        // A hardcoded id would trip the UNIQUE constraint the second
-        // time the user clicks this chip. The auto-assigned rowid keeps
-        // the chip re-runnable.
-        sql: "INSERT INTO items (embedding) VALUES ('[0.5, 0.5, 0.5]')",
         dialect: QueryDialect::Postgres,
         kind: SampleQueryKind::Positive,
     },
@@ -203,21 +178,6 @@ const SIMPLE_REVERSE_QUERIES: &[ReverseSampleQuery] = &[
     },
 ];
 
-const PGVECTOR_REVERSE_QUERIES: &[ReverseSampleQuery] = &[
-    ReverseSampleQuery {
-        label: "vec_f32() back to ::vector cast",
-        sql: "INSERT INTO items (id, embedding) VALUES (4, vec_f32('[0.5, 0.5, 0.5]'))",
-        kind: SampleQueryKind::Positive,
-        expect_pg_contains: "::vector",
-    },
-    ReverseSampleQuery {
-        label: "vec_distance back to <-> operator",
-        sql: "SELECT id FROM items ORDER BY vec_distance_L2(embedding, vec_f32('[0.5, 0.5, 0.5]')) LIMIT 3",
-        kind: SampleQueryKind::Positive,
-        expect_pg_contains: "<->",
-    },
-];
-
 const RLS_REVERSE_QUERIES: &[ReverseSampleQuery] = &[
     // Negative chip: the reverse translator rejects `_rls`-suffixed
     // backing-table names.
@@ -233,11 +193,6 @@ const RLS_REVERSE_QUERIES: &[ReverseSampleQuery] = &[
 const SAMPLES: &[Sample] = &[
     Sample { sql: SIMPLE_SQL, queries: SIMPLE_QUERIES, reverse_queries: SIMPLE_REVERSE_QUERIES },
     Sample { sql: FTS5_SQL, queries: FTS5_QUERIES, reverse_queries: &[] },
-    Sample {
-        sql: PGVECTOR_SQL,
-        queries: PGVECTOR_QUERIES,
-        reverse_queries: PGVECTOR_REVERSE_QUERIES,
-    },
     Sample { sql: POSTGIS_SQL, queries: POSTGIS_QUERIES, reverse_queries: &[] },
     Sample { sql: RLS_SQL, queries: RLS_QUERIES, reverse_queries: RLS_REVERSE_QUERIES },
     Sample { sql: CONSTRAINTS_SQL, queries: CONSTRAINTS_QUERIES, reverse_queries: &[] },

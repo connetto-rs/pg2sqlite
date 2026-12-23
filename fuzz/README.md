@@ -4,7 +4,7 @@ Four `libFuzzer` targets run via [cargo-fuzz](https://github.com/rust-fuzz/cargo
 
 - `fuzz_sql_translation` feeds the SQL through `Pg2Sqlite::sql().translate()`.
 - `fuzz_translate_apply` translates the SQL and applies the result to an in-memory SQLite database, failing on a syntax-class SQLite error.
-- `fuzz_reverse_translation` feeds the SQL through `reverse_sql()` against a fixed schema (users, posts, tags, items, covering JSONB, UUID, and vector(128)) and requires the output to parse as PostgreSQL. The schema is parsed once on first iteration via `LazyLock` so each step only pays for `reverse_sql` itself.
+- `fuzz_reverse_translation` feeds the SQL through `reverse_sql()` against a fixed schema (users, posts, tags, items, covering JSONB, UUID, and vector(128)) and requires the output to parse as PostgreSQL. The schema is `fuzz/catalog/schema.postcard.lz4`, the catalog a PostgreSQL 18 server answers after running `fuzz/catalog/schema.sql`, which `tests/it/test_committed_catalogs.rs` checks and writes again.
 - `fuzz_roundtrip_equivalence` translates forward, reverses against the same schema, translates forward again, and requires both SQLite renders to match.
 
 The parse-only targets cap the SQL at 500 bytes, the apply and round-trip targets at 1024.

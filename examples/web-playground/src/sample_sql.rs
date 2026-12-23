@@ -25,20 +25,6 @@ INSERT INTO docs (id, body) VALUES
     (3, 'FTS5 supports MATCH queries with ranking');
 ";
 
-pub const PGVECTOR_SQL: &str = "\
-CREATE EXTENSION vector;
-
-CREATE TABLE items (
-    id INTEGER PRIMARY KEY,
-    embedding vector(3)
-);
-
-INSERT INTO items (id, embedding) VALUES
-    (1, '[0.10, 0.20, 0.30]'),
-    (2, '[0.40, 0.50, 0.60]'),
-    (3, '[0.70, 0.80, 0.90]');
-";
-
 pub const POSTGIS_SQL: &str = "\
 CREATE TABLE places (
     id INTEGER PRIMARY KEY,
