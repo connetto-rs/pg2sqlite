@@ -271,6 +271,53 @@ fn a_definer_body_reads_as_its_owner_what_the_role_may_not() {
 }
 
 #[test]
+fn a_definer_trigger_writes_a_view_the_role_may_not_read() {
+    let mut connection = replica(
+        "CREATE TABLE edits (id INT PRIMARY KEY, body TEXT);
+         GRANT SELECT, INSERT ON edits TO reader, partial, blind;
+         CREATE FUNCTION apply_edit() RETURNS trigger
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+         BEGIN
+           UPDATE public.entry_view SET body = NEW.body WHERE id = NEW.id;
+           RETURN NULL;
+         END
+         $$;
+         ALTER FUNCTION apply_edit() OWNER TO keeper;
+         CREATE TRIGGER edits_applied AFTER INSERT ON edits
+           FOR EACH ROW EXECUTE FUNCTION apply_edit();",
+    );
+    connection
+        .batch_execute("INSERT INTO entries (id, body, hidden) VALUES (1, 'b', 'h'), (2, 'b', 'h')")
+        .expect("seed");
+    let edit = |connection: &mut SqliteConnection, id: i32| {
+        act_as(connection, "blind");
+        connection
+            .batch_execute(&format!("INSERT INTO edits (id, body) VALUES ({id}, 'edited')"))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let edited: i64 = query_value(
+            connection,
+            &format!("SELECT count(*) FROM entries WHERE id = {id} AND body = 'edited'"),
+            [],
+        )
+        .expect("a count");
+        assert_eq!(edited, 1, "entry {id}");
+    };
+    edit(&mut connection, 1);
+
+    // A session's own trigger may share the name of one of the replica's.
+    connection.remove_authorizer();
+    let triggers: String = query_value(
+        &mut connection,
+        "SELECT group_concat(format('CREATE TEMP TRIGGER \"%w\" AFTER DELETE ON main.edits \
+         BEGIN SELECT 1; END;', name), ' ') FROM main.sqlite_schema WHERE type = 'trigger'",
+        [],
+    )
+    .expect("the replica's triggers");
+    connection.batch_execute(&triggers).expect("a trigger of the same name in `temp`");
+    edit(&mut connection, 2);
+}
+
+#[test]
 fn a_function_reads_with_the_rights_it_runs_with() {
     let mut connection = replica(
         "CREATE FUNCTION total() RETURNS BIGINT LANGUAGE sql STABLE
