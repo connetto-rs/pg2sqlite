@@ -5,7 +5,7 @@
 //! can delegate the mechanical child-traversal to one of these functions.
 
 use sqlparser::ast::{
-    CaseWhen, Expr, InTarget, IsNotNullSyntax, IsNullSyntax, JsonPathElem,
+    BinaryOperator, CaseWhen, Expr, InTarget, IsNotNullSyntax, IsNullSyntax, JsonPathElem,
     helpers::attached_token::AttachedToken,
 };
 
@@ -29,6 +29,20 @@ pub(crate) fn map_expr_children(expr: &Expr, f: &impl Fn(&Expr) -> Expr) -> Expr
         Ok(rebuilt) => rebuilt,
         Err(never) => match never {},
     }
+}
+
+/// Whether `op` compares its operands for equality or order.
+#[must_use]
+pub(crate) fn is_comparison(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    )
 }
 
 /// Runs `make` in its own frame.

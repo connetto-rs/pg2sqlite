@@ -38,9 +38,10 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        expr_helpers::map_expr_children,
+        expr_helpers::{is_comparison, map_expr_children},
         expression_type::{
-            UNKNOWN, argument_type_names, call_type_name, parse_type_name, type_name,
+            UNKNOWN, argument_type_names, call_type_name, parse_type_name, query_output_type_name,
+            type_name,
         },
         function_helpers::{plain_catalog_function_args, query_projection, string_literal_text},
         query_builder::make_query,
@@ -400,6 +401,11 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
     /// by field.
     fn compared(&mut self, subject: &'e Expr, others: &[&'e Expr]) {
         if let Expr::Tuple(fields) = unnest(subject) {
+            if let [other] = others
+                && let Expr::Subquery(query) = unnest(other)
+            {
+                return self.beside_rows(subject, query);
+            }
             for (position, field) in fields.iter().enumerate() {
                 let beside: Vec<&Expr> = others
                     .iter()
@@ -431,6 +437,24 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
         }
     }
 
+    /// Reads `subject` compared with the rows of `query`, a row field by
+    /// field.
+    fn beside_rows(&mut self, subject: &'e Expr, query: &Query) {
+        let fields = match unnest(subject) {
+            Expr::Tuple(fields) => fields.as_slice(),
+            _ => core::slice::from_ref(subject),
+        };
+        for (position, field) in fields.iter().enumerate() {
+            if self.is_untyped(field)
+                && let Ok(Some(name)) =
+                    query_output_type_name(query, position, self.schema, self.options)
+                && let Some(ty) = parse_type_name(&name).as_ref().and_then(builtin_type)
+            {
+                self.settle(core::iter::once(field), ty.pg_type());
+            }
+        }
+    }
+
     /// Reads `operands` brought to the one type PostgreSQL joins them into.
     fn joined(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
         if !operands.clone().any(|operand| self.is_untyped(operand)) {
@@ -451,22 +475,24 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
     /// Reads the operands `node` compares or joins.
     fn read(&mut self, node: &'e Expr) {
         match node {
-            Expr::BinaryOp {
-                left,
-                op:
-                    BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq,
-                right,
+            Expr::BinaryOp { left, op, right } if is_comparison(op) => {
+                self.compared(left, &[&**right]);
             }
-            | Expr::IsDistinctFrom(left, right)
-            | Expr::IsNotDistinctFrom(left, right) => self.compared(left, &[&**right]),
+            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                self.compared(left, &[&**right]);
+            }
             Expr::Between { expr, low, high, .. } => self.compared(expr, &[&**low, &**high]),
             Expr::In { expr, target: InTarget::List(list), .. } => {
                 self.compared(expr, &list.iter().collect::<Vec<_>>());
+            }
+            Expr::AnyOp { left, compare_op, right, .. }
+            | Expr::AllOp { left, compare_op, right }
+                if is_comparison(compare_op) =>
+            {
+                if let Expr::Array(array) = unnest(right) {
+                    self.joined(array.elem.iter());
+                    self.compared(left, &array.elem.iter().collect::<Vec<_>>());
+                }
             }
             Expr::Case { operand, conditions, else_result, .. } => {
                 if let Some(operand) = operand {
@@ -499,7 +525,7 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
     fn written(&self, operand: &Expr) -> Expr {
         match self.typed.iter().find(|(typed, _)| core::ptr::eq(*typed, operand)) {
             Some((_, data_type)) => typed_operand(operand, data_type),
-            None if matches!(operand, Expr::Tuple(_) | Expr::Nested(_)) => {
+            None if matches!(operand, Expr::Tuple(_) | Expr::Nested(_) | Expr::Array(_)) => {
                 map_expr_children(operand, &|child| self.written(child))
             }
             None => operand.clone(),
@@ -538,6 +564,23 @@ pub(crate) fn typed_beside_operands<DB: sql_traits::traits::DatabaseLike>(
     operands.read(node);
     (!operands.typed.is_empty())
         .then(|| map_expr_children(node, &|operand| operands.written(operand)))
+}
+
+/// `subject`, compared with the rows of `query`, with each bare string literal
+/// and bound parameter in it typed as [`typed_beside_operands`] types one.
+/// `None` when `subject` holds none.
+///
+/// The scope of `query` is found by the node itself, so the comparison is not
+/// rebuilt around a copy of it.
+pub(crate) fn typed_beside_rows<DB: sql_traits::traits::DatabaseLike>(
+    subject: &Expr,
+    query: &Query,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<Expr> {
+    let mut operands = OperandTypes { schema, options, typed: Vec::new() };
+    operands.beside_rows(subject, query);
+    (!operands.typed.is_empty()).then(|| operands.written(subject))
 }
 
 /// Normalizes literal casts in the expression's own scope.

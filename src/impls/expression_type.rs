@@ -27,8 +27,7 @@ use crate::{
         function_helpers::positional_arity,
         object_name::last_ident,
         shared_helpers::{
-            ColumnDeclaration, Combination, combined_in_scope, first_query_output,
-            function_arg_expr,
+            ColumnDeclaration, Combination, combined_in_scope, function_arg_expr, query_output,
         },
         translator_impls::postgis,
     },
@@ -95,7 +94,7 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
                 conditions.iter().map(|when| &when.result).chain(else_result.as_deref()).collect();
             common_type(results, schema, options)?.map(Cow::Owned)
         }
-        Expr::Subquery(query) => query_output_type_name(query, schema, options)?.map(Cow::Owned),
+        Expr::Subquery(query) => query_output_type_name(query, 0, schema, options)?.map(Cow::Owned),
         _ => {
             combined_in_scope(
                 expr,
@@ -134,19 +133,21 @@ fn json_operator_type<DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// The PostgreSQL type name of the one column `query` answers, or [`None`]
-/// when nothing the statement writes decides it.
+/// The PostgreSQL type name of the column `query` answers at `position`, or
+/// [`None`] when nothing the statement writes decides it.
 ///
 /// # Errors
 ///
 /// As [`type_name`].
 pub(crate) fn query_output_type_name<DB: sql_traits::traits::DatabaseLike>(
     query: &sqlparser::ast::Query,
+    position: usize,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    first_query_output(
+    query_output(
         query,
+        position,
         schema,
         options,
         |column| Some(declared_type_name(column, schema)),

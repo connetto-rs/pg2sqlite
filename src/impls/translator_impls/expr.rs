@@ -2137,7 +2137,11 @@ fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
         return Ok(membership);
     }
     if let Some(membership) = membership_subquery(right, schema, options, emit)? {
-        let translated_left = left.translate_with_warnings(schema, options, emit)?;
+        let typed = collected.and_then(|query| {
+            crate::impls::scope_context::typed_beside_rows(left, query, schema, options)
+        });
+        let translated_left =
+            typed.as_ref().unwrap_or(left).translate_with_warnings(schema, options, emit)?;
         let query = match membership {
             Membership::Helper(set) => set,
             Membership::Subquery(query) => {
@@ -2246,7 +2250,7 @@ fn membership_subquery<'e, DB: sql_traits::traits::DatabaseLike>(
     if !collected {
         return Ok(Some(Membership::Subquery(query)));
     }
-    let output = crate::impls::expression_type::query_output_type_name(query, schema, options)?;
+    let output = crate::impls::expression_type::query_output_type_name(query, 0, schema, options)?;
     const UNNEST: &str = "unnest it in the subquery's FROM clause, \
                           `x = ANY (SELECT e FROM t, unnest(t.col) AS e)`";
     let (column, fix) = match output.as_deref() {
@@ -5424,16 +5428,19 @@ impl TranslateUnfinished for Expr {
                 )? {
                     return Ok(membership);
                 }
-                match helper_membership(subquery, schema, options, emit)? {
-                    Some(set) => {
-                        Expr::In {
-                            expr: Box::new(operand.translate_with_warnings(schema, options, emit)?),
-                            target: InTarget::Subquery(Box::new(set)),
-                            negated: *negated,
-                            global: *global,
-                        }
-                    }
-                    None => translate_expr_recursive::<Forward, DB>(self, schema, options, emit)?,
+                let rows = match helper_membership(subquery, schema, options, emit)? {
+                    Some(set) => set,
+                    None => subquery.translate_with_warnings(schema, options, emit)?,
+                };
+                let typed = crate::impls::scope_context::typed_beside_rows(
+                    operand, subquery, schema, options,
+                );
+                let operand = typed.as_ref().unwrap_or(operand);
+                Expr::In {
+                    expr: Box::new(operand.translate_with_warnings(schema, options, emit)?),
+                    target: InTarget::Subquery(Box::new(rows)),
+                    negated: *negated,
+                    global: *global,
                 }
             }
             Expr::In { target: InTarget::Table { .. }, .. } => {

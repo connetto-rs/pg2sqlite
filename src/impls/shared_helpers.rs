@@ -920,12 +920,13 @@ pub(crate) fn query_outputs<T, DB: sql_traits::traits::DatabaseLike>(
     Ok(Some(read))
 }
 
-/// Reads the first output column of `query`, the value a scalar subquery
-/// answers, or [`None`] when the statement records no scope for it or that
+/// Reads the output column of `query` at `position`, or [`None`] when the
+/// statement records no scope for it, a `*` hides which output that is, or the
 /// output has no inspectable definition. `combine` settles the arms of a set
 /// operation and the rows of a `VALUES` list, as [`combined_in_scope`] does.
-pub(crate) fn first_query_output<T, DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn query_output<T, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
+    position: usize,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
@@ -937,9 +938,12 @@ pub(crate) fn first_query_output<T, DB: sql_traits::traits::DatabaseLike>(
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, Error> {
     with_output_scope(query, schema, options, |scope| {
-        let Some(QueryOutput::Column { definition, .. }) =
-            scope.and_then(|scope| scope.outputs().next())
-        else {
+        let output = scope
+            .iter()
+            .flat_map(ColumnQueryScope::outputs)
+            .take_while(|output| matches!(output, QueryOutput::Column { .. }))
+            .nth(position);
+        let Some(QueryOutput::Column { definition, .. }) = output else {
             return Ok(None);
         };
         let value = evaluate_definition(

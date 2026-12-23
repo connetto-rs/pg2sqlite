@@ -81,6 +81,18 @@ const LITERALS: &[(&str, &[i32])] = &[
     ("CASE d WHEN '2026-1-2' THEN true WHEN ts THEN false END", &[1]),
     ("(id, d) IN ((1, '2026-1-2'), (9, tsn))", &[1]),
     ("id = 3 AND COALESCE(d, ts, '2026-1-2') = '2026-1-2'", &[3]),
+    // The rows of a subquery and the elements of an array.
+    ("'2026-1-2' IN (SELECT d FROM seen)", &[1, 2, 3]),
+    ("(id, '2026-1-2') IN (SELECT id, d FROM seen)", &[1]),
+    ("'2026-1-2' NOT IN (SELECT d FROM seen WHERE d IS NOT NULL)", &[]),
+    ("'2026-1-2' IN (SELECT d FROM seen UNION SELECT NULL)", &[1, 2, 3]),
+    ("'2026-1-2' IN (SELECT COALESCE(d, '2026-1-9') FROM seen)", &[1, 2, 3]),
+    ("'2026-1-2' = ANY (SELECT d FROM seen)", &[1, 2, 3]),
+    ("'2026-1-2' <> ALL (SELECT d FROM seen WHERE id = 1)", &[]),
+    ("('2026-1-2', id) = (SELECT d, seen.id FROM seen WHERE seen.id = 1)", &[1]),
+    ("'2026-1-2' = ANY (ARRAY(SELECT d FROM seen))", &[1, 2, 3]),
+    ("'2026-1-2' = ANY (ARRAY[d])", &[1]),
+    ("d = ANY (ARRAY['2026-1-2'::date, '2026-1-9'])", &[1]),
 ];
 
 /// The conditions reading `$1`, bound to [`OWNER`], each with the rows it
@@ -98,7 +110,24 @@ const PARAMETERS: &[(&str, &[i32])] = &[
     ("COALESCE(owner, $1) = $1", &[1, 3]),
     ("(id, owner) IN ((1, $1), (2, $1))", &[1]),
     ("COALESCE(owner, '00000000-0000-0000-0000-000000000000') = $1::uuid", &[1]),
+    ("$1 IN (SELECT owner FROM seen)", &[1, 2, 3]),
+    ("$1 NOT IN (SELECT owner FROM seen WHERE id = 1)", &[]),
+    ("(id, $1) IN (SELECT id, owner FROM seen)", &[1]),
+    ("$1 = ANY (SELECT owner FROM seen)", &[1, 2, 3]),
+    ("$1 = ANY (ARRAY(SELECT owner FROM seen))", &[1, 2, 3]),
+    ("owner = ANY (ARRAY[$1])", &[1]),
+    ("owner <> ALL (ARRAY[$1])", &[2]),
+    ("COALESCE(owner, $1) = ANY (ARRAY[$1])", &[1, 3]),
+    ("$1 = ANY (ARRAY[owner])", &[1]),
 ];
+
+/// The table the subqueries of the conditions read.
+fn lookup() -> String {
+    format!(
+        "CREATE TABLE seen {COLUMNS}; GRANT SELECT, INSERT ON seen TO app;
+         INSERT INTO seen VALUES {ROWS};"
+    )
+}
 
 /// The replica holding `batch` as translated over the server's catalog.
 fn apply_on_server(batch: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
@@ -117,8 +146,10 @@ fn apply_on_server(batch: &str, options: &Pg2SqliteOptions) -> SqliteConnection 
 /// The conditions a query answers other rows for, `$1` bound to [`OWNER`],
 /// each translated alike over both catalogs.
 fn misread_by_queries(conditions: &[(&str, &[i32])]) -> Vec<String> {
-    let batch =
-        deployment::utc_script(&format!("CREATE TABLE t {COLUMNS}; INSERT INTO t VALUES {ROWS};"));
+    let batch = deployment::utc_script(&format!(
+        "{} CREATE TABLE t {COLUMNS}; INSERT INTO t VALUES {ROWS};",
+        lookup()
+    ));
     let mut server = ServerDatabase::empty();
     server
         .connection()
@@ -179,7 +210,7 @@ fn a_query_compares_a_bound_uuid_in_the_stored_form() {
 
 #[test]
 fn a_policy_compares_a_literal_in_the_stored_form() {
-    let mut batch = String::new();
+    let mut batch = lookup();
     for (table, (condition, _)) in LITERALS.iter().enumerate() {
         write!(
             batch,
