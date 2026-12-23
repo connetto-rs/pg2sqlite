@@ -70,9 +70,29 @@ mod schema {
             code -> Nullable<Text>,
         }
     }
+    diesel::table! {
+        coded (id) {
+            id -> Integer,
+            slug -> Nullable<Text>,
+            code -> Nullable<Text>,
+        }
+    }
+    diesel::table! {
+        /// The table behind the `coded` view on the SQLite side.
+        coded_rls (id) {
+            id -> Integer,
+            slug -> Nullable<Text>,
+            code -> Nullable<Text>,
+        }
+    }
+    diesel::table! {
+        asked (id) {
+            id -> Integer,
+        }
+    }
 }
 
-use schema::{codes, codes_rls, docs, docs_rls, notes, notes_rls, uses};
+use schema::{asked, coded, coded_rls, codes, codes_rls, docs, docs_rls, notes, notes_rls, uses};
 
 const TABLES: &str = "
 CREATE TABLE docs (
@@ -101,6 +121,11 @@ CREATE TABLE codes (id INTEGER PRIMARY KEY, label TEXT, code TEXT UNIQUE);
 CREATE TABLE uses (id INTEGER PRIMARY KEY, code TEXT REFERENCES codes (code));
 GRANT SELECT (id, label) ON codes TO alice;
 GRANT SELECT ON uses TO alice;
+";
+
+const CODED: &str = "
+CREATE TABLE coded (id INTEGER PRIMARY KEY, slug TEXT, code TEXT);
+GRANT SELECT (id, slug), INSERT (id, slug) ON coded TO alice;
 ";
 
 #[declare_sql_function]
@@ -351,4 +376,94 @@ fn a_replica_stores_rows_referencing_a_withheld_column() {
         expected
     );
     assert_eq!(uses.load::<(i32, Option<String>)>(&mut replica).expect("read uses"), expected);
+}
+
+#[test]
+fn a_replica_stores_rows_a_unique_index_over_a_withheld_column_would_refuse() {
+    for index in [
+        "ON coded (coalesce(code, ''))",
+        "ON coded (slug) WHERE code IS NULL",
+        "ON coded (id, (code IS NULL)) WHERE slug = 's'",
+        "ON coded ((slug || 'x'), coalesce(code, ''))",
+        "ON coded (coalesce(code, '')) NULLS NOT DISTINCT",
+        "ON coded (slug) NULLS NOT DISTINCT WHERE code IS NULL",
+    ] {
+        let tables = format!("{CODED} CREATE UNIQUE INDEX judged {index};");
+        let mut postgres = postgres_harness::fresh_database();
+        postgres_harness::apply(postgres.connection(), &tables)
+            .unwrap_or_else(|error| panic!("PostgreSQL refused {index}: {error}"));
+        diesel::insert_into(coded::table)
+            .values(&vec![
+                (coded::id.eq(1), coded::slug.eq("s"), coded::code.eq("x")),
+                (coded::id.eq(2), coded::slug.eq("s"), coded::code.eq("y")),
+            ])
+            .execute(postgres.connection())
+            .expect("store the rows");
+        // A role switch has no typed DSL form.
+        diesel::sql_query("SET ROLE alice").execute(postgres.connection()).expect("act as alice");
+
+        let (mut replica, exempt, _) = translated(&tables);
+        exempt.store(true, Ordering::Relaxed);
+        for id in [1, 2] {
+            diesel::insert_into(coded_rls::table)
+                .values((coded_rls::id.eq(id), coded_rls::slug.eq("s")))
+                .execute(&mut replica)
+                .unwrap_or_else(|error| panic!("{index} refused row {id}: {error}"));
+        }
+        exempt.store(false, Ordering::Relaxed);
+
+        let readable = coded::table.select((coded::id, coded::slug)).order(coded::id);
+        let expected = vec![(1, Some("s".to_owned())), (2, Some("s".to_owned()))];
+        assert_eq!(
+            readable.load::<(i32, Option<String>)>(postgres.connection()).expect("read"),
+            expected
+        );
+        assert_eq!(readable.load::<(i32, Option<String>)>(&mut replica).expect("read"), expected);
+    }
+}
+
+#[test]
+fn a_replica_keeps_a_unique_index_over_readable_columns() {
+    let (mut replica, exempt, _) = translated(&format!(
+        "{CODED} CREATE UNIQUE INDEX judged ON coded (coalesce(slug, '')) WHERE id > 0;"
+    ));
+    exempt.store(true, Ordering::Relaxed);
+    let mut store = |id: i32| {
+        diesel::insert_into(coded_rls::table)
+            .values((coded_rls::id.eq(id), coded_rls::slug.eq("s")))
+            .execute(&mut replica)
+    };
+    store(1).expect("the first slug");
+    let error = store(2).expect_err("the slug is taken").to_string();
+    exempt.store(false, Ordering::Relaxed);
+    assert!(error.contains("UNIQUE constraint failed"), "{error}");
+}
+
+#[test]
+fn an_owners_upsert_names_a_unique_index_over_a_withheld_column() {
+    for action in ["DO NOTHING", "DO UPDATE SET slug = 'z'"] {
+        let (mut replica, ..) = translated(&format!(
+            "{CODED}
+             CREATE UNIQUE INDEX judged ON coded (slug) WHERE code IS NULL;
+             CREATE TABLE asked (id INTEGER PRIMARY KEY);
+             GRANT SELECT, INSERT ON asked TO alice;
+             CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+             BEGIN
+                 INSERT INTO coded (id, slug) VALUES (NEW.id, 's')
+                     ON CONFLICT (slug) WHERE code IS NULL {action};
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER keep AFTER INSERT ON asked FOR EACH ROW EXECUTE FUNCTION keep();"
+        ));
+        diesel::insert_into(asked::table)
+            .values(asked::id.eq(1))
+            .execute(&mut replica)
+            .unwrap_or_else(|error| panic!("{action}: {error}"));
+        let kept = coded_rls::table.select((coded_rls::id, coded_rls::slug));
+        assert_eq!(
+            kept.load::<(i32, Option<String>)>(&mut replica).expect("read"),
+            [(1, Some("s".to_owned()))],
+            "{action}"
+        );
+    }
 }

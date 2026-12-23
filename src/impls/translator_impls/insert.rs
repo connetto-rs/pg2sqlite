@@ -27,7 +27,7 @@ use crate::impls::{
     },
     translator_impls::{
         rls,
-        unbound_rows::{Marker, markers},
+        unbound_rows::{UnboundPart, markers},
         withheld::Withheld,
     },
 };
@@ -651,7 +651,7 @@ fn rewrite_conflict_interval_columns<DB: sql_traits::traits::DatabaseLike>(
 /// target predicate implies, while SQLite compares the two expressions
 /// structurally. Implication is read as conjunct containment, so the emitted
 /// predicate is the index's own and SQLite picks the same index. The target
-/// ends in the index's [`Marker`] when it has one.
+/// ends in the index's [`UnboundPart`] when it has one.
 fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
     columns: &[sqlparser::ast::Ident],
     predicate: &sqlparser::ast::Expr,
@@ -703,15 +703,14 @@ fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
     match arbiter {
         Some(index_predicate) => {
             let withheld = Withheld::of_table(resolved_table, schema, options)?;
-            let marker = Marker::of_key(
+            let end = UnboundPart::of_key(
                 core::iter::empty(),
                 Some(&index_predicate),
                 false,
                 &withheld,
                 options,
             );
-            let columns =
-                columns.iter().cloned().chain(marker.map(|marker| marker.ident())).collect();
+            let columns = columns.iter().cloned().chain(end.map(|end| end.target())).collect();
             Ok(Some(sqlparser::ast::ConflictTarget::Columns {
                 columns,
                 predicate: Some(index_predicate),
