@@ -1,6 +1,6 @@
-//! A policy comparing a computed value with a string literal holds for the rows
-//! and callers PostgreSQL holds it for, the literal written with its cast or
-//! bare.
+//! A policy or a query comparing a computed value with a string literal holds
+//! for the rows and callers PostgreSQL holds it for, the literal written with
+//! its cast or bare.
 
 use std::fmt::Write as _;
 
@@ -10,7 +10,7 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresent
 use crate::helpers::{
     apply_translated_ddl,
     deployment::{caller, deployment},
-    set_session_user_id,
+    establish_connection, set_session_user_id, translate_statements,
 };
 
 const ALLOWED: &str = "f7d8be13-2a72-5104-bd02-7a5964737a91";
@@ -89,6 +89,37 @@ fn a_policy_compares_the_caller_with_a_uuid_literal_as_stored() {
             };
             if !as_expected {
                 wrong.push(format!("{condition} for {user}: {written:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_query_compares_the_caller_with_a_uuid_literal_as_stored() {
+    let conditions = conditions();
+    let mut batch = "CREATE ROLE member; CREATE TABLE notes (id INT PRIMARY KEY); \
+                     GRANT SELECT, INSERT ON notes TO member; INSERT INTO notes VALUES (1);"
+        .to_owned();
+    for (condition, ..) in &conditions {
+        write!(batch, "SELECT id FROM notes WHERE {condition};").expect("a string takes any text");
+    }
+    let statements =
+        translate_statements(&batch, &options()).unwrap_or_else(|error| panic!("{error}"));
+    let (schema, queries) = statements.split_at(statements.len() - conditions.len());
+    let mut connection = establish_connection();
+    for statement in schema {
+        diesel::sql_query(statement.to_string()).execute(&mut connection).expect("the batch runs");
+    }
+    let mut wrong = Vec::new();
+    for (query, (condition, allowed, other)) in queries.iter().zip(&conditions) {
+        for (user, expected) in [(OTHER, *other), (ALLOWED, *allowed)] {
+            set_session_user_id(&user.parse().expect("a uuid"));
+            let rows: Vec<Id> = diesel::sql_query(query.to_string())
+                .load(&mut connection)
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            if rows.iter().any(|row| row.id == 1) != expected {
+                wrong.push(format!("{condition} for {user}: {query}"));
             }
         }
     }
