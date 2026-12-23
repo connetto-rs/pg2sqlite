@@ -1,14 +1,13 @@
 name: Upstream Heads
 
-# Builds against the upstream branch heads a consumer resolves, which the committed lockfile holds back.
-# Red on `CATALOG_ROWS_FORMAT_VERSION` means the next relock must regenerate `benches/catalog/tables.postcard.lz4`.
+# Warns on `main` what the next relock must handle, by building against the upstream heads the lockfile holds back.
+# Red on `CATALOG_ROWS_FORMAT_VERSION` means that relock must regenerate `benches/catalog/tables.postcard.lz4`.
 
 on:
   schedule:
     - cron: "37 5 * * *" # Run daily
   push:
     branches: [main]
-  pull_request:
 
 env:
   CARGO_TERM_COLOR: always
