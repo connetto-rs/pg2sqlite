@@ -53,6 +53,11 @@ impl RoleSet {
         !self.0.iter().any(|held| *held)
     }
 
+    /// Whether the role at `position` is held.
+    pub(crate) fn holds(&self, position: usize) -> bool {
+        self.0.get(position).copied().unwrap_or(false)
+    }
+
     /// The position of each role held.
     pub(crate) fn held(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().filter(|(_, held)| **held).map(|(position, _)| position)

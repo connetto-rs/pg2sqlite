@@ -8,6 +8,7 @@ use pg2sqlite::prelude::{
     Error, Pg2Sqlite, Pg2SqliteOptions, Placement, RolePermissions, Script, TranslationManifest,
     Translator,
 };
+use pg2sqlite_runtime::statement_refusals::Authorizer;
 use sql_traits::structs::Deployment;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
@@ -104,6 +105,15 @@ pub(crate) fn hosting(script: &Script) -> SqliteConnection {
 /// Makes the connections of this thread act as `role`.
 pub(crate) fn act_as(role: Option<&str>) {
     ROLE.set(role.map(str::to_owned));
+}
+
+/// Makes `connection` act as `role` under the authorizer of its refusals.
+pub(crate) fn authorize(connection: &mut SqliteConnection, role: &str) -> Authorizer {
+    act_as(Some(role));
+    connection.remove_authorizer();
+    let authorizer = Authorizer::load(connection, role).expect("a declared role");
+    authorizer.install(connection);
+    authorizer
 }
 
 /// Runs `sql` as a delivery the policies do not bind.
@@ -1104,7 +1114,7 @@ fn a_statement_translated_on_its_own_is_refused() {
 }
 
 #[test]
-fn a_view_only_one_role_reads_is_refused() {
+fn a_view_only_one_role_reads_is_delivered_to_it() {
     let sql = "CREATE ROLE mover;
          CREATE TABLE resources (id INT PRIMARY KEY, parent_id INT NOT NULL);
          ALTER TABLE resources OWNER TO mover;
@@ -1114,12 +1124,17 @@ fn a_view_only_one_role_reads_is_refused() {
     batch(&shared).translate(&options()).unwrap_or_else(|error| panic!("{error}"));
 
     let split = format!("{sql} GRANT SELECT ON resource_moves TO alice;");
-    let script = refusal(&split, &options());
-    assert!(script.contains("'alice' and 'bob' translate differently"), "{script}");
-    let manifest =
-        batch(&split).translation_manifest(&options()).expect_err("the views differ").to_string();
-    assert!(manifest.contains("'alice' and 'bob' translate differently"), "{manifest}");
-    assert!(manifest.contains("resource_moves"), "{manifest}");
+    let mut connection = replica(&split);
+    deliver(&mut connection, "INSERT INTO resource_moves (id, parent_id) VALUES (1, 4)");
+    act_as(Some("alice"));
+    assert_eq!(count(&mut connection, "SELECT parent_id FROM resource_moves"), 4);
+    let authorizer = authorize(&mut connection, "bob");
+    let error = execute(&mut connection, "SELECT parent_id FROM resource_moves", [])
+        .expect_err("bob holds no privilege on the view");
+    let denied = authorizer.refusal(&error).expect("a recorded refusal");
+    assert!(denied.contains("permission denied for view resource_moves"), "{denied}");
+    let manifest = batch(&split).translation_manifest(&options()).expect("the manifest");
+    assert!(manifest.tables.iter().any(|entry| entry.logical == "resource_moves"));
 }
 
 #[test]

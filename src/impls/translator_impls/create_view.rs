@@ -8,7 +8,7 @@ use sql_traits::{
     errors::LookupError,
     prelude::SqlparserDialect,
     structs::{IdentifierCase, TargetName, View, WrittenRelation},
-    traits::{DatabaseLike, Relation, TableLike, ViewLike},
+    traits::{DatabaseLike, Relation, RoleLike, TableLike, ViewLike},
     utils::walk::{Walk, WalkMut, walk_mut},
 };
 use sqlparser::ast::{
@@ -20,7 +20,7 @@ use sqlparser::ast::{
 
 use super::{
     cte::unused_cte_name,
-    view_table::ViewForm,
+    view_table::ViewShape,
     view_writes::{output_names, resolve_view, unreadable_columns},
 };
 #[cfg(not(feature = "std"))]
@@ -248,7 +248,8 @@ fn checked_rows<DB: sql_traits::traits::DatabaseLike>(
 ///
 /// # Errors
 ///
-/// Fails as translating the view does.
+/// Fails as translating the view does, and refuses a view held as a table
+/// alone for the acting roles a runtime role function answers.
 fn refused_view_rows<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     temporary: bool,
@@ -260,7 +261,21 @@ fn refused_view_rows<DB: sql_traits::traits::DatabaseLike>(
     }
     for role in served_roles(schema, options)? {
         if !unreadable_columns(view, role, schema)?.is_empty() {
-            let rows = view_rows(view, temporary, schema, &options.declaring(), false)?;
+            let declaring = options.declaring();
+            if options.get_runtime_role_function().is_some()
+                && let ViewShape::Table(_) = ViewShape::of(view, schema, &declaring)?
+            {
+                return Err(Error::forward_refusal(format!(
+                    "a body running with its owner's rights reads view {name}, which the replica \
+                     holds as a table of the rows the server delivers, and the acting role '{}' \
+                     may not SELECT every column of it. SQLite would refuse that role the body \
+                     too. Grant SELECT on {name} to every acting role, or have the body read \
+                     what {name} reads.",
+                    role.name(),
+                    name = view.stored_view_name()
+                )));
+            }
+            let rows = view_rows(view, temporary, schema, &declaring, false)?;
             return Ok(rows.map(Box::new));
         }
     }
@@ -354,9 +369,11 @@ fn view_rows<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     checked: bool,
 ) -> Result<Option<Query>, Error> {
-    if ViewForm::of(view, schema, options)? != ViewForm::View {
-        return Ok(None);
-    }
+    let split = match ViewShape::of(view, schema, options)? {
+        ViewShape::View => None,
+        ViewShape::Split(roles) => Some(roles),
+        ViewShape::Table(_) | ViewShape::Off => return Ok(None),
+    };
     let name = view.view_name();
     let source = Source {
         name: &name,
@@ -366,9 +383,14 @@ fn view_rows<DB: sql_traits::traits::DatabaseLike>(
         security_invoker: view.is_security_invoker(),
         security_barrier: view.is_security_barrier(),
     };
-    let body = body(&source, schema, options, checked, &mut |_| {})?;
+    let computing = split.as_ref().map(|roles| roles.computing(options));
+    let mut body =
+        body(&source, schema, computing.as_ref().unwrap_or(options), checked, &mut |_| {})?;
     if checked && !body.unfiltered {
         return Ok(None);
+    }
+    if let Some(roles) = split {
+        body.query = roles.rows(view, body.query, schema, options)?;
     }
     let Some(columns) = output_names(view, schema)?.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);

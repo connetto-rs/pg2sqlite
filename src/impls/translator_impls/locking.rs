@@ -32,7 +32,7 @@ use crate::{
             Forward,
             cte::fenced,
             rls::{locking_read_rows, owner_lock_narrows},
-            view_table::ViewForm,
+            view_table::ViewShape,
         },
     },
     options::TranslationContext,
@@ -241,7 +241,7 @@ fn refuse_narrowed_owner_lock<DB: sql_traits::traits::DatabaseLike>(
     let Some(owner) = view.owner(schema)?.and_then(|name| schema.role(name)) else {
         return Ok(());
     };
-    if ViewForm::of(view, schema, options)? != ViewForm::View {
+    if matches!(ViewShape::of(view, schema, options)?, ViewShape::Table(_) | ViewShape::Off) {
         return Ok(());
     }
     for table in reached(locked_relations(view.definition(), None, true), schema, options)? {

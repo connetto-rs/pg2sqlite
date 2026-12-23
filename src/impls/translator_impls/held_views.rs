@@ -89,8 +89,9 @@ pub(crate) fn hold_forward_views(
             else {
                 continue;
             };
-            let declared = declaration(&declarations, index, &view_key)
-                .expect("a generated view stands for a declared table");
+            // A view the source declares may stand before a table of rows
+            // delivered for it. It reads what the source created before it.
+            let Some(declared) = declaration(&declarations, index, &view_key) else { continue };
             let naming = naming.get_or_insert_with(|| NamingUnits::of(translated));
             let mut emitted = core::mem::take(&mut translated[index]);
             let tail = emitted.split_off(end);

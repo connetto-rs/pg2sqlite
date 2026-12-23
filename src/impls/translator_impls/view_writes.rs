@@ -491,7 +491,7 @@ fn view_refusal<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    if super::view_table::writes_past_replica(view, schema, options)? {
+    if super::view_table::writes_past_replica_as(view, acting, schema, options)? {
         return Ok(None);
     }
     // The rewrite refuses a view it cannot write through before any

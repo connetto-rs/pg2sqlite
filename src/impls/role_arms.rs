@@ -2,8 +2,9 @@
 //! the SQL choosing among them on a connection.
 
 use sqlparser::ast::{
-    CaseWhen, Expr, Ident, LimitClause, Query, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    TableAlias, TableFactor, WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
+    CaseWhen, Expr, Ident, LimitClause, Query, Select, SelectItem, SetExpr, SetOperator,
+    SetQuantifier, TableAlias, TableFactor, WildcardAdditionalOptions,
+    helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -220,46 +221,84 @@ pub(crate) fn united<DB: sql_traits::traits::DatabaseLike>(
             }
         }
     }
-    let mut selects = read.into_iter().map(|(roles, mut query)| {
-        let (limit, offset, limit_by) = limit_parts(query.limit_clause.take());
-        let mut conditions = core::mem::take(&mut refusals);
-        conditions.extend(role_test(&roles, options).map(|condition| {
-            // A negative `LIMIT` reads every row.
-            CaseWhen { condition, result: limit.unwrap_or_else(|| integer_literal(-1)) }
-        }));
-        query.limit_clause = Some(LimitClause::LimitOffset {
-            limit: Some(Expr::Case {
-                case_token: AttachedToken::empty(),
-                end_token: AttachedToken::empty(),
-                operand: None,
-                conditions,
-                else_result: Some(Box::new(integer_literal(0))),
-            }),
-            offset,
-            limit_by,
-        });
-        let rows = TableFactor::Derived {
-            lateral: false,
-            subquery: Box::new(query),
-            alias: Some(TableAlias {
-                explicit: true,
-                name: Ident::new("pg2sqlite_arm"),
-                columns: Vec::new(),
-                at: None,
-            }),
-            sample: None,
-        };
-        let every = SelectItem::Wildcard(WildcardAdditionalOptions::default());
-        SetExpr::Select(Box::new(make_simple_select(vec![every], from_relation(rows), None)))
-    });
+    let mut selects = read
+        .into_iter()
+        .map(|(roles, query)| limited_to(&roles, query, core::mem::take(&mut refusals), options));
     let first = selects.next().expect("one set of roles gets an answer");
-    let body = selects.fold(first, |left, right| {
-        SetExpr::SetOperation {
-            op: SetOperator::Union,
-            set_quantifier: SetQuantifier::All,
-            left: Box::new(left),
-            right: Box::new(right),
-        }
+    make_query(None, selects.fold(first, union_all))
+}
+
+/// The rows of `query` for `roles` and none for the others, whose queries a
+/// `LIMIT` of none leaves unrun, once `refusals`, met first, let the role
+/// through.
+fn limited_to<DB: sql_traits::traits::DatabaseLike>(
+    roles: &RoleSet,
+    mut query: Query,
+    refusals: Vec<CaseWhen>,
+    options: &TranslationContext<'_, DB>,
+) -> SetExpr {
+    let (limit, offset, limit_by) = limit_parts(query.limit_clause.take());
+    let mut conditions = refusals;
+    conditions.extend(role_test(roles, options).map(|condition| {
+        // A negative `LIMIT` reads every row.
+        CaseWhen { condition, result: limit.unwrap_or_else(|| integer_literal(-1)) }
+    }));
+    query.limit_clause = Some(LimitClause::LimitOffset {
+        limit: Some(Expr::Case {
+            case_token: AttachedToken::empty(),
+            end_token: AttachedToken::empty(),
+            operand: None,
+            conditions,
+            else_result: Some(Box::new(integer_literal(0))),
+        }),
+        offset,
+        limit_by,
     });
-    make_query(None, body)
+    SetExpr::Select(Box::new(select_all(query, None)))
+}
+
+/// Every row of `query` that `selection` admits.
+fn select_all(query: Query, selection: Option<Expr>) -> Select {
+    let rows = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: Ident::new("pg2sqlite_arm"),
+            columns: Vec::new(),
+            at: None,
+        }),
+        sample: None,
+    };
+    let every = SelectItem::Wildcard(WildcardAdditionalOptions::default());
+    make_simple_select(vec![every], from_relation(rows), selection)
+}
+
+fn union_all(left: SetExpr, right: SetExpr) -> SetExpr {
+    SetExpr::SetOperation {
+        op: SetOperator::Union,
+        set_quantifier: SetQuantifier::All,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+/// The query reading `stored`, a select of a table's columns, for its roles
+/// and `computed` for its own, the first naming the columns. Each passes the
+/// conditions of the statement reading it on to its relations, unless
+/// `alone` says `computed` may fail on the rows of a role that is not its
+/// own, which a `LIMIT` leaves unread.
+pub(crate) fn split<DB: sql_traits::traits::DatabaseLike>(
+    (stored_for, mut stored): (&RoleSet, Select),
+    (computed_for, computed): (&RoleSet, Query),
+    alone: bool,
+    options: &TranslationContext<'_, DB>,
+) -> Query {
+    stored.selection = role_test(stored_for, options);
+    let computed = if alone {
+        limited_to(computed_for, computed, Vec::new(), options)
+    } else {
+        SetExpr::Select(Box::new(select_all(computed, role_test(computed_for, options))))
+    };
+    make_query(None, union_all(SetExpr::Select(Box::new(stored)), computed))
 }

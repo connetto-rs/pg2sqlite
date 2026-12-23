@@ -34,7 +34,7 @@ use crate::{
                 NAME_LENGTH, generated_key_column, generated_text_column, non_empty_at_most, one_of,
             },
             statement::is_data_movement_statement,
-            view_table::{self, ViewForm},
+            view_table::{self, ViewShape},
             view_writes,
         },
     },
@@ -156,7 +156,7 @@ impl Record {
         }
         for view in schema.views().filter(|view| !view.is_temporary()) {
             let relation = relation_name(&view_table::sqlite_name(view, schema)?);
-            if ViewForm::of(view, schema, options)? != ViewForm::Off {
+            if ViewShape::of(view, schema, options)? != ViewShape::Off {
                 for column in view_writes::unreadable_columns(view, role, schema)? {
                     refusals.push(Refusal {
                         relation: relation.clone(),

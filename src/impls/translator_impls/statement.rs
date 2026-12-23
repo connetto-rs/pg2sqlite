@@ -80,7 +80,8 @@ use crate::{
             },
             unfired::is_unfired,
             vector::{generate_vec0_statements, has_vector_columns},
-            view_table::{self, ViewForm, ViewTable},
+            view_table::{self, ViewShape, ViewTable},
+            view_triggers::{DeliveredRows, view_triggers},
         },
     },
     traits::translator::TranslatorWithContext,
@@ -334,8 +335,8 @@ fn reject_unsupported_statement(statement: &Statement, reason: &str) -> Error {
 /// Emits a view definition, preceded by `DROP VIEW IF EXISTS` when it replaces
 /// one, since SQLite has no `CREATE OR REPLACE VIEW`, and followed by the
 /// triggers writing through it. A view the replica holds as a table emits
-/// that table, replacing the one a replaced view held, and a view it leaves
-/// off emits nothing.
+/// that table, replacing the one a replaced view held, a view it holds as both
+/// the table ahead of the view, and a view it leaves off emits nothing.
 fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
     create_view: &CreateView,
     schema: &DB,
@@ -343,14 +344,15 @@ fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let declared = super::create_view::declared_view(schema, create_view)?;
-    let form = match declared {
-        Some(view) => ViewForm::of(view, schema, options)?,
-        None => ViewForm::View,
+    let shape = match declared {
+        Some(view) => ViewShape::of(view, schema, options)?,
+        None => ViewShape::View,
     };
     let mut statements: Vec<Statement> = Vec::new();
-    match (form, declared) {
-        (ViewForm::Off, _) => return Ok(statements),
-        (ViewForm::Table, Some(view)) => {
+    let mut split = None;
+    match (shape, declared) {
+        (ViewShape::Off, _) => return Ok(statements),
+        (ViewShape::Table(roles), Some(view)) => {
             let sqlite_name = view_table::sqlite_name(view, schema)?;
             if create_view.or_replace {
                 statements.push(ast_builder::drop_table(sqlite_name.clone(), true));
@@ -358,19 +360,49 @@ fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
             statements.extend(ViewTable::of(view, schema)?.statements(
                 view,
                 &sqlite_name,
+                (&roles, false),
                 schema,
                 options,
                 emit,
             )?);
             return Ok(statements);
         }
-        (ViewForm::View | ViewForm::Table, _) => {}
+        (ViewShape::Split(roles), Some(view)) => {
+            split = Some((roles, view, view_table::delivered_name(view, schema, options)?));
+        }
+        (ViewShape::View | ViewShape::Table(_) | ViewShape::Split(_), _) => {}
     }
     if create_view.or_replace {
         statements
             .push(ast_builder::drop_view(sqlite_unqualified_object_name(&create_view.name), true));
+        if let Some((_, _, name)) = &split {
+            statements.push(ast_builder::drop_table(name.clone(), true));
+        }
     }
-    let translated = create_view.translate_with_warnings(schema, options, emit)?;
+    let computing = split.as_ref().map(|(roles, ..)| roles.computing(options));
+    let options = computing.as_ref().unwrap_or(options);
+    let mut translated = create_view.translate_with_warnings(schema, options, emit)?;
+    let mut delivered = None;
+    if let Some((roles, view, name)) = &split {
+        let rows = core::mem::replace(&mut *translated.query, ast_builder::values(Vec::new()));
+        *translated.query = roles.rows(*view, rows, schema, options)?;
+        let table = ViewTable::of(*view, schema)?;
+        let split = (&roles.delivered, true);
+        let made = table.statements(*view, name, split, schema, options, emit)?;
+        let columns = made.iter().find_map(|statement| {
+            match statement {
+                Statement::CreateTable(created) => Some(created.columns.clone()),
+                _ => None,
+            }
+        });
+        delivered = Some(DeliveredRows {
+            roles,
+            name,
+            columns: columns.unwrap_or(table.columns),
+            key: table.key,
+        });
+        statements.extend(made);
+    }
     let triggers = match declared {
         Some(view) => {
             let checked = if view.check_option().is_some() {
@@ -378,10 +410,11 @@ fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
             } else {
                 None
             };
-            super::view_triggers::view_triggers(
+            view_triggers(
                 view,
                 &translated.name,
                 checked.as_ref(),
+                delivered.as_ref(),
                 schema,
                 options,
                 emit,
@@ -2102,14 +2135,14 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
             Self::CreateTrigger(create_trigger) => {
                 match written_trigger_relation(create_trigger, schema) {
                     Ok(TriggerRelation::View(view)) => {
-                        match ViewForm::of(view, schema, options)? {
-                            ViewForm::Off => return Ok(Vec::new()),
-                            ViewForm::Table => {
+                        match ViewShape::of(view, schema, options)? {
+                            ViewShape::Off => return Ok(Vec::new()),
+                            ViewShape::Table(_) | ViewShape::Split(_) => {
                                 return Err(Error::forward_refusal(format!(
                                     "trigger {} is an INSTEAD OF trigger on view {}, which the \
-                                     replica holds as a table of the rows the server delivers, \
-                                     since the view reads a table off the acting role's replica \
-                                     with its owner's rights. A trigger on that table would also \
+                                     replica holds as a table of the rows the server delivers an \
+                                     acting role, since the view reads a table that role does \
+                                     not receive with its owner's rights. A trigger on that table would also \
                                      run on the rows the server delivers. Grant the role a \
                                      privilege on the tables the view reads, or leave the \
                                      trigger to the server.",
@@ -2117,7 +2150,7 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                                     view.stored_view_name()
                                 )));
                             }
-                            ViewForm::View => {}
+                            ViewShape::View => {}
                         }
                     }
                     _ => {

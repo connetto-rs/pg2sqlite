@@ -368,6 +368,9 @@ mod with_diesel {
         /// The view being updated or deleted from, when the role may not read
         /// some column of it.
         written: Option<Written>,
+        /// Whether a trigger holds the query being judged, the queries of the
+        /// views it reads included.
+        in_trigger: bool,
     }
 
     /// A view an `UPDATE` or a `DELETE` writes.
@@ -420,25 +423,24 @@ mod with_diesel {
         #[must_use]
         pub fn decide(&self, context: &AuthorizerContext<'_>) -> AuthorizerDecision {
             let mut judged = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(message) = self.judge(context, &mut judged.written) else {
+            let Some(message) = self.judge(context, &mut judged) else {
                 return AuthorizerDecision::Allow;
             };
             judged.refused = Some(message.to_owned());
             AuthorizerDecision::Deny
         }
 
-        /// The message refusing `context`, `written` being the view the
-        /// statement was writing before it.
-        fn judge(
-            &self,
-            context: &AuthorizerContext<'_>,
-            written: &mut Option<Written>,
-        ) -> Option<&str> {
+        /// The message refusing `context`, `judged` being what the ones before
+        /// it left.
+        fn judge(&self, context: &AuthorizerContext<'_>, judged: &mut Judged) -> Option<&str> {
             let (relation, database, accessor, command, column) = match *context {
-                AuthorizerContext::Read(read) => return self.judge_read(read, written),
+                AuthorizerContext::Read(read) => return self.judge_read(read, judged),
                 AuthorizerContext::Select(authorizer::Select { accessor, .. }) => {
-                    if accessor.is_none_or(|accessor| self.refusals.trigger(accessor).is_ok()) {
-                        *written = None;
+                    let by_trigger =
+                        accessor.map(|accessor| self.refusals.trigger(accessor).is_ok());
+                    if by_trigger != Some(false) {
+                        judged.written = None;
+                        judged.in_trigger = by_trigger.is_some();
                     }
                     return None;
                 }
@@ -458,14 +460,15 @@ mod with_diesel {
                 _ => return None,
             };
             let relation = relation?;
-            *written = (command != Command::Insert && self.refusals.unreadable(relation).is_some())
-                .then(|| {
-                    Written {
-                        view: relation.to_owned(),
-                        by_trigger: accessor.is_some(),
-                        read: Vec::new(),
-                    }
-                });
+            judged.written = (command != Command::Insert
+                && self.refusals.unreadable(relation).is_some())
+            .then(|| {
+                Written {
+                    view: relation.to_owned(),
+                    by_trigger: accessor.is_some(),
+                    read: Vec::new(),
+                }
+            });
             if accessor.is_some() {
                 return None;
             }
@@ -476,13 +479,9 @@ mod with_diesel {
         /// under the view's name, a column a view's own body reads under that
         /// view as the accessor, and the columns `written` hands its triggers
         /// under its own name as the accessor.
-        fn judge_read(
-            &self,
-            read: authorizer::Read<'_>,
-            written: &mut Option<Written>,
-        ) -> Option<&str> {
+        fn judge_read(&self, read: authorizer::Read<'_>, judged: &mut Judged) -> Option<&str> {
             let relation = read.table?;
-            let writing = written.as_mut().filter(|written| {
+            let writing = judged.written.as_mut().filter(|written| {
                 read.accessor.is_some_and(|accessor| caseless(accessor, &written.view).is_eq())
             });
             if let Some(message) = read.database.and_then(|database| {
@@ -511,7 +510,7 @@ mod with_diesel {
                 written.read.push(column.to_owned());
                 return None;
             }
-            if writing.is_some() {
+            if writing.is_some() || judged.in_trigger {
                 return None;
             }
             self.refusals
