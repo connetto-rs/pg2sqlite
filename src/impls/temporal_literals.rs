@@ -26,6 +26,16 @@ impl TemporalLiteralKind {
             Self::Time { precision, .. } | Self::Timestamp { precision, .. } => precision,
         }
     }
+
+    /// The kind without its precision, as PostgreSQL compares it.
+    #[must_use]
+    pub(crate) const fn unrounded(self) -> Self {
+        match self {
+            Self::Date => Self::Date,
+            Self::Time { zoned, .. } => Self::Time { zoned, precision: None },
+            Self::Timestamp { zoned, .. } => Self::Timestamp { zoned, precision: None },
+        }
+    }
 }
 
 /// The temporal literal kind of a type of `kind`.

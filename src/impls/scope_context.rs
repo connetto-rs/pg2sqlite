@@ -19,8 +19,8 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArguments, InTarget, Interval, Query, Select, SetExpr, Value, ValueWithSpan,
+        BinaryOperator, CastKind, DataType, Expr, Function, InTarget, Interval, Query, Select,
+        SetExpr, Value, ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
 };
@@ -38,6 +38,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        expr_helpers::map_expr_children,
         expression_type::{
             UNKNOWN, argument_type_names, call_type_name, parse_type_name, type_name,
         },
@@ -46,13 +47,14 @@ use crate::{
         server_settings::readable_by_every_role,
         session_variable::{self, SessionRead},
         shared_helpers::{
-            declared_in_scope, function_arg_expr, referenced_column_name, scalar_query_declared,
-            scope_declines_column, variable_declaration,
+            declared_in_scope, function_arg_expr, is_bound_parameter, referenced_column_name,
+            scalar_query_declared, scope_declines_column, variable_declaration,
         },
         translator_impls::{
             array::WholeRow,
             sql_helper::{declared_helper, never_raises},
             trigger_slots::folded_ident,
+            uuid::is_blob_uuid_representation,
         },
     },
     options::TranslationContext,
@@ -332,163 +334,213 @@ pub(crate) fn typed_literal_operands<DB: sql_traits::traits::DatabaseLike>(
     )))
 }
 
-/// Whether `operand` is a string literal, parenthesized or not.
-fn is_string_literal(operand: &Expr) -> bool {
-    matches!(unnest(operand), Expr::Value(value) if string_literal_text(&value.value).is_some())
+/// The literals and bound parameters PostgreSQL reads as the type of the
+/// operands beside them, where the replica stores that type as something other
+/// than the text written.
+struct OperandTypes<'e, 's, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
+    schema: &'s DB,
+    options: &'o TranslationContext<'c, DB>,
+    /// Each such operand with the type PostgreSQL reads it as.
+    typed: Vec<(&'e Expr, DataType)>,
 }
 
-/// The one type the operands beside the bare string literals of `operands`
-/// have, where SQLite stores it as something other than its text. `None` when
-/// no operand is such a literal.
-fn type_beside_literals<'e, DB: sql_traits::traits::DatabaseLike>(
-    operands: impl Iterator<Item = &'e Expr> + Clone,
-    schema: &DB,
-    options: &TranslationContext<'_, DB>,
-) -> Option<DataType> {
-    if !operands.clone().any(is_string_literal) {
-        return None;
+impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> {
+    /// Whether `operand` is a string literal, or a parameter of no declared
+    /// type, parenthesized or not.
+    fn is_untyped(&self, operand: &Expr) -> bool {
+        matches!(unnest(operand), Expr::Value(value)
+            if string_literal_text(&value.value).is_some()
+                || (matches!(value.value, Value::Placeholder(_))
+                    && self.options.parameter_type(&value.value).is_none()))
     }
-    let context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
-    let mut types = operands.filter(|operand| !is_string_literal(operand)).filter_map(|operand| {
-        let ty = expression_type(operand, schema, options).ok().flatten()?;
-        let builtin = ty.base(&context).builtin()?.pg_type();
-        (builtin != BuiltinType::Unknown).then_some(builtin)
-    });
-    let settled = types.next()?;
-    if !matches!(settled, BuiltinType::Uuid | BuiltinType::Boolean | BuiltinType::Bytea)
-        || types.any(|ty| ty != settled)
-    {
-        return None;
-    }
-    parse_type_name(&settled.to_string())
-}
 
-/// Types `operand` as `data_type` when it is a bare string literal.
-fn type_literal(operand: &mut Expr, data_type: &DataType) {
-    let Expr::Value(value) = unnest(operand) else { return };
-    let Some(text) = string_literal_text(&value.value) else { return };
-    // PostgreSQL stores a boolean literal as the constant it reads.
-    let boolean = matches!(data_type, DataType::Boolean).then(|| parse_bool(text)).flatten();
-    *operand = match boolean {
-        Some(boolean) => Expr::Value(Value::Boolean(boolean).with_empty_span()),
-        None => {
-            Expr::Cast {
-                kind: CastKind::DoubleColon,
-                expr: Box::new(Expr::Value(value.clone())),
-                data_type: data_type.clone(),
-                format: None,
+    /// The built-in type of `operand`, read under its domain and without its
+    /// modifier, `None` where the scope does not settle it.
+    fn type_of(&self, operand: &Expr) -> Option<BuiltinType> {
+        let Self { schema, options, .. } = *self;
+        let context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
+        let read = |operand: &Expr| {
+            let ty = expression_type(operand, schema, options).ok().flatten()?;
+            let builtin = ty.base(&context).builtin()?.pg_type();
+            (builtin != BuiltinType::Unknown).then_some(builtin)
+        };
+        // An untyped parameter leaves the construct holding it without a type.
+        read(operand).or_else(|| read(&typed_beside_operands(operand, schema, options)?))
+    }
+
+    /// Types each untyped operand of `operands` as `ty`, a parameter only
+    /// where it converts what the caller binds.
+    fn settle(&mut self, operands: impl Iterator<Item = &'e Expr>, ty: BuiltinType) {
+        if !matches!(
+            ty,
+            BuiltinType::Uuid
+                | BuiltinType::Boolean
+                | BuiltinType::Bytea
+                | BuiltinType::Date
+                | BuiltinType::Time(_)
+                | BuiltinType::TimeTz(_)
+                | BuiltinType::Timestamp(_)
+                | BuiltinType::TimestampTz(_)
+        ) {
+            return;
+        }
+        let Some(data_type) = parse_type_name(&ty.to_string()) else { return };
+        let converts_parameters =
+            ty == BuiltinType::Uuid && is_blob_uuid_representation(self.options);
+        for operand in operands {
+            if self.is_untyped(operand)
+                && (converts_parameters || !is_bound_parameter(unnest(operand)))
+            {
+                self.typed.push((operand, data_type.clone()));
             }
         }
-    };
+    }
+
+    /// Reads `subject` compared with each of `others` on its own, a row field
+    /// by field.
+    fn compared(&mut self, subject: &'e Expr, others: &[&'e Expr]) {
+        if let Expr::Tuple(fields) = unnest(subject) {
+            for (position, field) in fields.iter().enumerate() {
+                let beside: Vec<&Expr> = others
+                    .iter()
+                    .filter_map(|other| {
+                        let Expr::Tuple(others) = unnest(other) else { return None };
+                        (others.len() == fields.len()).then(|| &others[position])
+                    })
+                    .collect();
+                self.compared(field, &beside);
+            }
+            return;
+        }
+        if !self.is_untyped(subject) {
+            if others.iter().any(|other| self.is_untyped(other))
+                && let Some(ty) = self.type_of(subject)
+            {
+                self.settle(others.iter().copied(), ty);
+            }
+            return;
+        }
+        let mut types = others
+            .iter()
+            .filter(|other| !self.is_untyped(other))
+            .filter_map(|other| self.type_of(other));
+        if let Some(ty) = types.next()
+            && types.all(|other| other == ty)
+        {
+            self.settle(core::iter::once(subject).chain(others.iter().copied()), ty);
+        }
+    }
+
+    /// Reads `operands` brought to the one type PostgreSQL joins them into.
+    fn joined(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
+        if !operands.clone().any(|operand| self.is_untyped(operand)) {
+            return;
+        }
+        let names: Vec<String> = operands
+            .clone()
+            .filter(|operand| !self.is_untyped(operand))
+            .filter_map(|operand| Some(self.type_of(operand)?.to_string()))
+            .collect();
+        let names: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+        if let Some(ty) = self
+            .schema
+            .common_type_name(&names)
+            .and_then(|name| builtin_type(&parse_type_name(&name)?))
+        {
+            self.settle(operands, ty.pg_type());
+        }
+    }
+
+    /// Reads the operands `node` compares or joins.
+    fn read(&mut self, node: &'e Expr) {
+        match node {
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                right,
+            }
+            | Expr::IsDistinctFrom(left, right)
+            | Expr::IsNotDistinctFrom(left, right) => self.compared(left, &[&**right]),
+            Expr::Between { expr, low, high, .. } => self.compared(expr, &[&**low, &**high]),
+            Expr::In { expr, target: InTarget::List(list), .. } => {
+                self.compared(expr, &list.iter().collect::<Vec<_>>());
+            }
+            Expr::Case { operand, conditions, else_result, .. } => {
+                if let Some(operand) = operand {
+                    let compared: Vec<&Expr> =
+                        conditions.iter().map(|arm| &arm.condition).collect();
+                    self.compared(operand, &compared);
+                }
+                self.joined(conditions.iter().map(|arm| &arm.result).chain(else_result.as_deref()));
+            }
+            Expr::Function(call) => {
+                if let Some(arguments) = plain_catalog_function_args(call, "nullif") {
+                    if let [left, right] = arguments.args.as_slice()
+                        && let Some((left, right)) =
+                            function_arg_expr(left).zip(function_arg_expr(right))
+                    {
+                        self.compared(left, &[right]);
+                    }
+                } else if let Some(arguments) = ["coalesce", "greatest", "least"]
+                    .into_iter()
+                    .find_map(|name| plain_catalog_function_args(call, name))
+                {
+                    self.joined(arguments.args.iter().filter_map(function_arg_expr));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `operand` with the types read written on the operands in it.
+    fn written(&self, operand: &Expr) -> Expr {
+        match self.typed.iter().find(|(typed, _)| core::ptr::eq(*typed, operand)) {
+            Some((_, data_type)) => typed_operand(operand, data_type),
+            None if matches!(operand, Expr::Tuple(_) | Expr::Nested(_)) => {
+                map_expr_children(operand, &|child| self.written(child))
+            }
+            None => operand.clone(),
+        }
+    }
 }
 
-/// `node` with each bare string literal PostgreSQL reads as the type of the
-/// operands beside it typed as that type, where SQLite stores the type as
-/// something other than the text. `None` when `node` holds no such literal.
+/// `operand`, a string literal or a parameter, typed as `data_type`.
+fn typed_operand(operand: &Expr, data_type: &DataType) -> Expr {
+    // PostgreSQL stores a boolean literal as the constant it reads.
+    if matches!(data_type, DataType::Boolean)
+        && let Expr::Value(value) = unnest(operand)
+        && let Some(boolean) = string_literal_text(&value.value).and_then(parse_bool)
+    {
+        return Expr::Value(Value::Boolean(boolean).with_empty_span());
+    }
+    Expr::Cast {
+        kind: CastKind::DoubleColon,
+        expr: Box::new(unnest(operand).clone()),
+        data_type: data_type.clone(),
+        format: None,
+    }
+}
+
+/// `node` with each bare string literal and bound parameter PostgreSQL reads
+/// as the type of the operands beside it typed as that type, where the replica
+/// stores the type as something other than the text. `None` when `node` holds
+/// none.
+#[cfg_attr(feature = "std", recursive::recursive)]
 pub(crate) fn typed_beside_operands<DB: sql_traits::traits::DatabaseLike>(
     node: &Expr,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Option<Expr> {
-    match node {
-        Expr::BinaryOp {
-            left,
-            op:
-                BinaryOperator::Eq
-                | BinaryOperator::NotEq
-                | BinaryOperator::Lt
-                | BinaryOperator::LtEq
-                | BinaryOperator::Gt
-                | BinaryOperator::GtEq,
-            right,
-        }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            let data_type = type_beside_literals([&**left, &**right].into_iter(), schema, options)?;
-            let mut typed = node.clone();
-            if let Expr::BinaryOp { left, right, .. }
-            | Expr::IsDistinctFrom(left, right)
-            | Expr::IsNotDistinctFrom(left, right) = &mut typed
-            {
-                type_literal(left, &data_type);
-                type_literal(right, &data_type);
-            }
-            Some(typed)
-        }
-        Expr::Between { expr, low, high, .. } => {
-            let data_type =
-                type_beside_literals([&**expr, &**low, &**high].into_iter(), schema, options)?;
-            let mut typed = node.clone();
-            if let Expr::Between { expr, low, high, .. } = &mut typed {
-                for operand in [expr, low, high] {
-                    type_literal(operand, &data_type);
-                }
-            }
-            Some(typed)
-        }
-        Expr::In { expr, target: InTarget::List(list), .. } => {
-            let operands = core::iter::once(&**expr).chain(list);
-            let data_type = type_beside_literals(operands, schema, options)?;
-            let mut typed = node.clone();
-            if let Expr::In { expr, target: InTarget::List(list), .. } = &mut typed {
-                for operand in core::iter::once(&mut **expr).chain(list) {
-                    type_literal(operand, &data_type);
-                }
-            }
-            Some(typed)
-        }
-        Expr::Case { operand, conditions, else_result, .. } => {
-            let compared = operand.as_deref().and_then(|operand| {
-                let operands =
-                    core::iter::once(operand).chain(conditions.iter().map(|arm| &arm.condition));
-                type_beside_literals(operands, schema, options)
-            });
-            let results = conditions.iter().map(|arm| &arm.result).chain(else_result.as_deref());
-            let answered = type_beside_literals(results, schema, options);
-            if compared.is_none() && answered.is_none() {
-                return None;
-            }
-            let mut typed = node.clone();
-            if let Expr::Case { operand, conditions, else_result, .. } = &mut typed {
-                if let Some(data_type) = &compared {
-                    for operand in operand
-                        .as_deref_mut()
-                        .into_iter()
-                        .chain(conditions.iter_mut().map(|arm| &mut arm.condition))
-                    {
-                        type_literal(operand, data_type);
-                    }
-                }
-                if let Some(data_type) = &answered {
-                    for result in conditions
-                        .iter_mut()
-                        .map(|arm| &mut arm.result)
-                        .chain(else_result.as_deref_mut())
-                    {
-                        type_literal(result, data_type);
-                    }
-                }
-            }
-            Some(typed)
-        }
-        Expr::Function(call) => {
-            let arguments = ["coalesce", "greatest", "least", "nullif"]
-                .into_iter()
-                .find_map(|name| plain_catalog_function_args(call, name))?;
-            let operands = arguments.args.iter().filter_map(function_arg_expr);
-            let data_type = type_beside_literals(operands, schema, options)?;
-            let mut typed = call.clone();
-            if let FunctionArguments::List(list) = &mut typed.args {
-                for argument in &mut list.args {
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(operand)) = argument {
-                        type_literal(operand, &data_type);
-                    }
-                }
-            }
-            Some(Expr::Function(typed))
-        }
-        _ => None,
-    }
+    let mut operands = OperandTypes { schema, options, typed: Vec::new() };
+    operands.read(node);
+    (!operands.typed.is_empty())
+        .then(|| map_expr_children(node, &|operand| operands.written(operand)))
 }
 
 /// Normalizes literal casts in the expression's own scope.
