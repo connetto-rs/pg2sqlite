@@ -20,7 +20,6 @@ use sqlparser::ast::{
 use sqlparser_expr_eval::syntax::unnest;
 
 use super::{
-    off_replica::OffReplica,
     query::is_aggregate_expression,
     view_outputs::pin_outputs,
     view_triggers::{Runner, runner, table_guards, undrawn_outputs},
@@ -37,6 +36,7 @@ use crate::{
             last_ident_value_or_display, normalize_declared_relation_name_for_sqlite,
             resolve_translation_table, sqlite_unqualified_object_name, written_ident,
         },
+        privileges::RoleTable,
         scoped_relations::relation_occurrences,
         session_variable,
         shared_helpers::column_storage,
@@ -162,7 +162,11 @@ fn reads_past<DB: sql_traits::traits::DatabaseLike>(
     tables_past: bool,
 ) -> Result<bool, Error> {
     for name in relation_occurrences(view.definition()) {
-        if OffReplica::of(&name, schema, options)?.is_some() {
+        // Each role's pass answers for what that role reads.
+        if let Some(role) = session_variable::acting_role(schema, options)?
+            && let Some(table) = resolve_translation_table(schema, &name)?
+            && !RoleTable::in_batch(table, Some(role), schema, options)?.reads_any()
+        {
             return Ok(true);
         }
         if let Some(inner) = resolve_view(&name, schema)? {

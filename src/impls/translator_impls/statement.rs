@@ -536,7 +536,11 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
 
     let grants = RoleTable::acting(table, schema, options)?;
     if !grants.reads_any() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(if options.get_runtime_role_function().is_some() {
+            super::rls::unread_table(table, schema, options, &grants)?
+        } else {
+            Vec::new()
+        }));
     }
 
     let row_security = table.has_row_level_security(schema)?;
@@ -547,9 +551,9 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
         let view_statements = generate_view_statements(table, schema, options, &grants, emit)?;
         let withheld = super::withheld::Withheld::of(table, schema, &grants)?;
         let statements = build_create_table_statements(
-            &withheld.release(create_table),
+            &withheld.release(create_table, options),
             schema,
-            options,
+            &options.with_withheld(&withheld),
             Some(view_statements),
             emit,
         )?;
@@ -782,15 +786,15 @@ fn role_access_for_object_name<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<RoleTableAccess, Error> {
-    let Some(role) = crate::impls::session_variable::acting_role(schema, options)? else {
+    if crate::impls::session_variable::acting_role(schema, options)?.is_none() {
         return Ok(RoleTableAccess::Allow);
-    };
+    }
 
     let Some(table) = resolve_translation_table(schema, table_name)? else {
         return Err(Error::TableNotFoundInSchema { table_name: table_name.to_string() });
     };
 
-    if RoleTable::in_batch(table, Some(role), schema, options)?.reads_any() {
+    if RoleTable::acting(table, schema, options)?.reads_any() {
         Ok(RoleTableAccess::Allow)
     } else {
         Ok(RoleTableAccess::Deny)
@@ -956,11 +960,11 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
             // No key columns, since SQLite cannot add a primary key with ALTER
             // TABLE.
             let mut added = translate_column_def(
-                &withheld.release_column(column_def),
+                &withheld.release_column(column_def, options),
                 &alter_table.name,
                 &[],
                 schema,
-                options,
+                &options.with_withheld(&withheld),
                 emit,
             )?;
             unqualify_own_columns(&mut added, &alter_table.name);

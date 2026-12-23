@@ -11,7 +11,7 @@ use crate::impls::{
     shared_helpers::match_partial_not_supported_error,
     translator_impls::{
         clock_check::refuse_clock_check, expr::sqlite_collation,
-        hidden_referenced_rows::no_sqlite_key,
+        hidden_referenced_rows::no_sqlite_key, withheld::binding_readers,
     },
 };
 #[cfg(not(feature = "std"))]
@@ -105,7 +105,7 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                         .translate_with_warnings(schema, &options, emit)
                         .and_then(|condition| {
                             refuse_clock_check(&check.expr, &condition)?;
-                            Ok(condition)
+                            Ok(binding_readers(&check.expr, condition, &options))
                         });
                 match translated {
                     Ok(condition) => {

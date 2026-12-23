@@ -14,7 +14,7 @@ pub(crate) mod statement_refusals;
 
 use alloc::rc::Rc;
 
-pub(crate) use needs::{Checked, unheld_table};
+pub(crate) use needs::{Checked, columns_read, unheld_table};
 use sql_traits::traits::{ColumnLike, DatabaseLike, RoleLike, SequenceLike, TableLike};
 use sqlparser::ast::{ForeignKeyConstraint, ObjectName};
 
@@ -35,13 +35,11 @@ use crate::{
     options::TranslationContext,
 };
 
-/// The privileges held on one column, each write by the roles holding it.
+/// The privileges held on one column, each by the roles holding it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ColumnGrant {
     name: String,
-    /// Whether some role holds `SELECT`, which every acting role one
-    /// translation serves holds alike.
-    select: bool,
+    select: RoleSet,
     insert: RoleSet,
     update: RoleSet,
 }
@@ -70,6 +68,9 @@ pub(crate) struct RoleTable {
     undrawn: Vec<UndrawnDefault>,
     /// Whether a role's grants need a view over a backing table.
     needs_view: bool,
+    /// Whether the view shows every column whoever reads it, as the one
+    /// layout serving every acting role does.
+    full_width: bool,
 }
 
 impl RoleTable {
@@ -90,7 +91,7 @@ impl RoleTable {
                 .map(|column| {
                     ColumnGrant {
                         name: column.column_name().to_string(),
-                        select: true,
+                        select: RoleSet::single(true),
                         insert: RoleSet::single(true),
                         update: RoleSet::single(true),
                     }
@@ -102,6 +103,7 @@ impl RoleTable {
                 truncate: RoleSet::single(true),
                 undrawn: Vec::new(),
                 needs_view: false,
+                full_width: false,
             });
         };
         let held = table.privileges(role, schema)?;
@@ -110,7 +112,7 @@ impl RoleTable {
             .map(|column| {
                 ColumnGrant {
                     name: column.column_name().to_string(),
-                    select: held.select.on_column(column),
+                    select: RoleSet::single(held.select.on_column(column)),
                     insert: RoleSet::single(held.insert.on_column(column)),
                     update: RoleSet::single(held.update.on_column(column)),
                 }
@@ -132,10 +134,10 @@ impl RoleTable {
         }
         // A plain table can neither hide a column nor tell an insert supplying
         // one apart from its default.
-        let reads_all = columns.iter().all(|column| column.select);
+        let reads_all = columns.iter().all(|column| column.select.is_every());
         let inserts_any = columns.iter().any(|column| column.insert.is_every());
         let inserts_all = columns.iter().all(|column| column.insert.is_every());
-        let needs_view = columns.iter().any(|column| column.select)
+        let needs_view = columns.iter().any(|column| column.select.is_every())
             && (!reads_all || (inserts_any && !(inserts_all && undrawn.is_empty())));
         Ok(Self {
             columns,
@@ -143,14 +145,17 @@ impl RoleTable {
             truncate: RoleSet::single(held.truncate),
             undrawn,
             needs_view,
+            full_width: false,
         })
     }
 
     /// What the roles holding `tables`, each what one role holds on the same
-    /// table, hold together, in that order.
+    /// table, hold together, in that order. A table some role may not read in
+    /// full takes a view, so what reads it with its owner's rights names the
+    /// backing table.
     fn merged(tables: &[Rc<Self>]) -> Self {
         let first = &tables[0];
-        let columns = first
+        let columns: Vec<ColumnGrant> = first
             .columns
             .iter()
             .enumerate()
@@ -158,7 +163,7 @@ impl RoleTable {
                 let of_each = || tables.iter().map(|table| &table.columns[position]);
                 ColumnGrant {
                     name: column.name.clone(),
-                    select: of_each().any(|column| column.select),
+                    select: RoleSet::of(of_each().map(|column| column.select.is_every())),
                     insert: RoleSet::of(of_each().map(|column| column.insert.is_every())),
                     update: RoleSet::of(of_each().map(|column| column.update.is_every())),
                 }
@@ -181,12 +186,15 @@ impl RoleTable {
                 undrawn[listed].refused.insert(role);
             }
         }
+        let needs_view = columns.iter().any(|column| !column.select.is_every())
+            || tables.iter().any(|table| table.needs_view);
         Self {
             columns,
             delete: RoleSet::of(tables.iter().map(|table| table.delete.is_every())),
             truncate: RoleSet::of(tables.iter().map(|table| table.truncate.is_every())),
             undrawn,
-            needs_view: tables.iter().any(|table| table.needs_view),
+            needs_view,
+            full_width: true,
         }
     }
 
@@ -246,9 +254,23 @@ impl RoleTable {
         options: &TranslationContext<'_, DB>,
     ) -> Result<Rc<Self>, Error> {
         let roles = session_variable::checked_roles(schema, options)?;
-        if let [] | [_] = roles.as_slice() {
+        if options.get_runtime_role_function().is_none() || roles.is_empty() {
             return Self::in_batch(table, roles.first().copied(), schema, options);
         }
+        Self::of_roles(table, roles, schema, options)
+    }
+
+    /// What `roles` hold together on `table`, in their order.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a lookup failure.
+    pub(crate) fn of_roles<'db, DB: sql_traits::traits::DatabaseLike>(
+        table: &'db DB::Table,
+        roles: Vec<&'db <DB as DatabaseLike>::Role>,
+        schema: &'db DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Rc<Self>, Error> {
         let mut held = Vec::with_capacity(roles.len());
         for role in roles {
             held.push(Self::kept(table, role, schema, options)?);
@@ -272,18 +294,18 @@ impl RoleTable {
             .into_iter()
             .map(|role| {
                 let held = Self::kept(table, role, schema, options)?;
-                let columns = |privilege: fn(&ColumnGrant) -> bool| {
+                let columns = |privilege: fn(&ColumnGrant) -> &RoleSet| {
                     held.columns
                         .iter()
-                        .filter(|column| privilege(column))
+                        .filter(|column| privilege(column).is_every())
                         .map(|column| column.name.clone())
                         .collect()
                 };
                 Ok(RolePermissions {
                     role: role.name().to_owned(),
-                    select: columns(|column| column.select),
-                    insert: columns(|column| column.insert.is_every()),
-                    update: columns(|column| column.update.is_every()),
+                    select: columns(|column| &column.select),
+                    insert: columns(|column| &column.insert),
+                    update: columns(|column| &column.update),
                     delete: held.delete.is_every(),
                     truncate: held.truncate.is_every(),
                 })
@@ -295,20 +317,52 @@ impl RoleTable {
         self.columns.iter().find(|column| column.name.eq_ignore_ascii_case(name))
     }
 
-    /// Whether the role may `SELECT` some column, which is what brings the
-    /// table into the replica.
+    /// Whether some role may `SELECT` some column, which is what brings rows
+    /// of the table into the replica.
     pub(crate) fn reads_any(&self) -> bool {
-        self.columns.iter().any(|column| column.select)
+        self.columns.iter().any(|column| !column.select.is_none())
     }
 
-    /// Whether the role may `SELECT` every column, as a wildcard reads them.
+    /// Whether some role may `SELECT` each column, as a wildcard reads them.
     pub(crate) fn reads_all(&self) -> bool {
-        self.columns.iter().all(|column| column.select)
+        self.columns.iter().all(|column| !column.select.is_none())
     }
 
-    /// Whether the role may `SELECT` `column`.
+    /// Whether some role may `SELECT` `column`.
     pub(crate) fn reads(&self, column: &str) -> bool {
-        self.column(column).is_some_and(|column| column.select)
+        self.column(column).is_some_and(|column| !column.select.is_none())
+    }
+
+    /// The roles that may not `SELECT` `column`, which the table declares.
+    pub(crate) fn select_refused_on(&self, column: &str) -> RoleSet {
+        self.column(column)
+            .map_or_else(|| self.delete.none_of(), |column| column.select.complement())
+    }
+
+    /// The roles that may `SELECT` no column.
+    pub(crate) fn reading_none(&self) -> RoleSet {
+        self.columns
+            .iter()
+            .fold(self.delete.none_of(), |reading, column| reading.union(&column.select))
+            .complement()
+    }
+
+    /// Whether the relation holding the table's name shows `column`.
+    pub(crate) fn shows(&self, column: &str) -> bool {
+        self.column(column).is_some_and(|column| self.shows_grant(column))
+    }
+
+    fn shows_grant(&self, column: &ColumnGrant) -> bool {
+        self.full_width || !column.select.is_none()
+    }
+
+    /// The columns the relation holding the table's name shows, in
+    /// declaration order.
+    pub(crate) fn shown(&self) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .filter(|column| self.shows_grant(column))
+            .map(|column| column.name.as_str())
     }
 
     /// Whether some role may `INSERT` into `column`.
@@ -418,20 +472,18 @@ impl RoleTable {
             .map(|undrawn| (undrawn.column.as_str(), undrawn.sequence.as_str(), &undrawn.refused))
     }
 
-    /// The columns the role may `SELECT`, in declaration order.
-    pub(crate) fn readable(&self) -> impl Iterator<Item = &str> {
-        self.columns.iter().filter(|column| column.select).map(|column| column.name.as_str())
-    }
-
-    /// The columns the role may not `SELECT`, in declaration order.
+    /// The columns no role may `SELECT`, in declaration order.
     pub(crate) fn unreadable(&self) -> impl Iterator<Item = &str> {
-        self.columns.iter().filter(|column| !column.select).map(|column| column.name.as_str())
+        self.columns
+            .iter()
+            .filter(|column| column.select.is_none())
+            .map(|column| column.name.as_str())
     }
 
-    /// The columns the roles may `SELECT` that some role may not `UPDATE`,
-    /// which a view's `UPDATE OF` gate names, under the roles refused each.
-    pub(crate) fn readable_not_updatable(&self) -> Vec<(RoleSet, Vec<&str>)> {
-        self.not_updatable_of(|column| column.select)
+    /// The columns the view shows that some role may not `UPDATE`, which its
+    /// `UPDATE OF` gate names, under the roles refused each.
+    pub(crate) fn shown_not_updatable(&self) -> Vec<(RoleSet, Vec<&str>)> {
+        self.not_updatable_of(|column| self.shows_grant(column))
     }
 
     /// The columns some role may not `UPDATE`, which a plain table's

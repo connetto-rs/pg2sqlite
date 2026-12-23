@@ -13,7 +13,7 @@ use pg2sqlite_runtime::{
     statement_refusals::{Command, TABLE},
     write_guard::permission_denied,
 };
-use sql_traits::traits::{DatabaseLike, RoleLike, TableLike, ViewLike};
+use sql_traits::traits::{ColumnLike, DatabaseLike, RoleLike, TableLike, ViewLike};
 use sqlparser::ast::{ColumnOption, Expr, Ident, ObjectName, SqliteTableOption, Statement, Value};
 use sqlstate::pg;
 
@@ -115,7 +115,8 @@ impl Record {
     ) -> Result<Vec<Refusal>, Error> {
         let mut refusals = Vec::new();
         for table in schema.tables().filter(|table| !table.is_temporary()) {
-            if OffReplica::of_table(table, schema, options)?.is_some() {
+            let every_column = options.get_runtime_role_function().is_some();
+            if !every_column && OffReplica::of_table(table, schema, options)?.is_some() {
                 continue;
             }
             let relation = relation_name(&normalize_declared_relation_name_for_sqlite(
@@ -133,6 +134,10 @@ impl Record {
                     message: message.clone(),
                 });
             };
+            // A read of no column, as `count(*)`, needs `SELECT` on one.
+            if !grants.reads_any() {
+                refuse(Command::Select, None);
+            }
             for column in grants.unreadable() {
                 refuse(Command::Select, Some(column));
             }
@@ -142,8 +147,11 @@ impl Record {
             if !grants.deletes() {
                 refuse(Command::Delete, None);
             }
-            for column in grants.readable().filter(|column| !grants.updates(column)) {
-                refuse(Command::Update, Some(column));
+            for column in table.columns(schema)? {
+                let column = column.column_name();
+                if (every_column || grants.reads(column)) && !grants.updates(column) {
+                    refuse(Command::Update, Some(column));
+                }
             }
         }
         for view in schema.views().filter(|view| !view.is_temporary()) {

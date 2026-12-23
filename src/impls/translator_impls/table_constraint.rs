@@ -177,7 +177,11 @@ fn translate_check_constraint<DB: sql_traits::traits::DatabaseLike>(
             .translate_with_warnings(schema, &options, emit)
             .and_then(|translated_expr| {
                 refuse_clock_check(&check_constraint.expr, &translated_expr)?;
-                Ok(translated_expr)
+                Ok(super::withheld::binding_readers(
+                    &check_constraint.expr,
+                    translated_expr,
+                    &options,
+                ))
             });
     match translated {
         Ok(translated_expr) => {
