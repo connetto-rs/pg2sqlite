@@ -49,7 +49,10 @@ pub enum WrapperKind {
     /// writes PostgreSQL refuses through the view. A table whose key draws
     /// from a sequence the role may not advance is `WITHOUT ROWID`, so the
     /// client's insert leaving the key out is refused rather than assigned
-    /// one.
+    /// one. Where another acting role computes the view on the replica, the
+    /// physical table carries the configured suffix, and a SQLite view with
+    /// `INSTEAD OF` triggers under the logical name reads and writes it for
+    /// the roles the entry's permissions name alone.
     ViewTable,
 }
 
@@ -145,7 +148,8 @@ pub struct ViewManifestEntry {
     /// Where the view lives.
     pub placement: Placement,
     /// What each acting role the translation serves holds on the view, empty
-    /// when it names none.
+    /// when it names none. A role whose rows a [`WrapperKind::ViewTable`]
+    /// table under the same logical name holds is listed there instead.
     pub permissions: Vec<RolePermissions>,
 }
 

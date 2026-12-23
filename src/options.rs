@@ -958,14 +958,19 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// The same context settling role-dependent answers for `role`, or for the
     /// role in force when it is `None`.
     pub(crate) fn settled_for(&self, role: Option<&str>) -> TranslationContext<'_, DB> {
+        let mut context = self.with_role_in_force(role);
+        context.settled |= role.is_some();
+        context
+    }
+
+    /// The same context with `role` in force, or the role in force already
+    /// when it is `None`, still answering for every role served.
+    pub(crate) fn with_role_in_force(&self, role: Option<&str>) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
-        if let Some(role) = role {
-            fields.settled = true;
-            if self.role_in_force() != Some(role) {
-                fields.options = Cow::Owned(self.options.as_ref().clone().in_pass_as(role));
-                // They answer for the role in force alone.
-                fields.helper_sets = None;
-            }
+        if let Some(role) = role.filter(|role| self.role_in_force() != Some(*role)) {
+            fields.options = Cow::Owned(self.options.as_ref().clone().in_pass_as(role));
+            // They answer for the role in force alone.
+            fields.helper_sets = None;
         }
         fields.into_context(self.scope, self.outer)
     }

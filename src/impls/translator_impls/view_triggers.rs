@@ -13,8 +13,9 @@ use sql_traits::{
     utils::walk::walk_mut,
 };
 use sqlparser::ast::{
-    BinaryOperator, Cte, Expr, Ident, ObjectName, Query, Statement, TableAlias,
-    TableAliasColumnDef, TriggerEvent, TriggerPeriod, With, helpers::attached_token::AttachedToken,
+    Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, Cte, Expr, Ident,
+    ObjectName, Query, Statement, TableAlias, TableAliasColumnDef, TriggerEvent, TriggerPeriod,
+    With, helpers::attached_token::AttachedToken,
 };
 use sqlstate::pg;
 
@@ -22,6 +23,7 @@ use super::{
     cte::unused_cte_name,
     definer,
     plpgsql::{PlPgSqlTranslator, TriggerFacts},
+    view_table::{SplitRoles, ViewShape, writes_past_replica},
     view_writes::{instead_of_takes, output_names, rewritten_base, written_relation},
 };
 #[cfg(not(feature = "std"))]
@@ -36,7 +38,7 @@ use crate::{
         object_name::{diagnostic_relation_target, lookup_target},
         privileges::RoleTable,
         query_builder::{from_relation, plain_table_factor, single_expr_query},
-        role_set::{RoleSet, for_roles},
+        role_set::{RoleSet, for_roles, role_test},
         session_variable,
         translator_impls::rls::{delivery_condition_expr, numbered, write_guard_condition_expr},
     },
@@ -123,13 +125,29 @@ struct Written<'s, DB: sql_traits::traits::DatabaseLike> {
     event: Event,
     /// `INSTEAD OF` on a view, `BEFORE` on the table holding one.
     period: TriggerPeriod,
+    /// What the names of the triggers start with.
+    prefix: &'s str,
+}
+
+/// The table holding the rows the server delivers some of the acting roles,
+/// behind a view computing its rows for the others.
+pub(super) struct DeliveredRows<'s> {
+    pub(super) roles: &'s SplitRoles,
+    pub(super) name: &'s ObjectName,
+    /// The table's columns as SQLite declares them, one per output of the
+    /// view.
+    pub(super) columns: Vec<ColumnDef>,
+    /// The positions of its key among them.
+    pub(super) key: Vec<usize>,
 }
 
 /// The `INSTEAD OF` triggers making the view `sqlite_name` writable on the
 /// replica as PostgreSQL makes `view` writable, one set per command
 /// PostgreSQL rewrites onto the relation the view reads, or refusing each
 /// command on a view that is not automatically updatable. The check option
-/// reads a new row back through `checked` where it is given.
+/// reads a new row back through `checked` where it is given. A role the
+/// server delivers the view's rows writes the table `delivered` names, whose
+/// guards then apply, and any other the relation the view reads.
 ///
 /// # Errors
 ///
@@ -142,6 +160,7 @@ pub(crate) fn view_triggers<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     sqlite_name: &ObjectName,
     checked: Option<&Query>,
+    delivered: Option<&DeliveredRows<'_>>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
@@ -161,6 +180,7 @@ pub(crate) fn view_triggers<DB: sql_traits::traits::DatabaseLike>(
     }
     let runner = runner(view, schema, options)?;
     let caller = caller_privileges(view, names.len(), schema, options)?;
+    let prefix = view.stored_view_name();
     let mut triggers = Vec::new();
     for event in [Event::Insert, Event::Update, Event::Delete] {
         let Some(base) = rewritten_base(view, event, schema, options)? else { continue };
@@ -179,8 +199,9 @@ pub(crate) fn view_triggers<DB: sql_traits::traits::DatabaseLike>(
             relation,
             event,
             period: TriggerPeriod::InsteadOf,
+            prefix: &prefix,
         };
-        triggers.extend(written.triggers(&runner, &caller, schema, options, emit)?);
+        triggers.extend(written.triggers(&runner, &caller, delivered, schema, options, emit)?);
     }
     Ok(triggers)
 }
@@ -205,7 +226,11 @@ fn not_updatable<DB: sql_traits::traits::DatabaseLike>(
                 view.stored_view_name()
             );
             ast_builder::trigger(
-                ObjectName::from(vec![quoted(&trigger_name(view, event, "not_updatable"))]),
+                ObjectName::from(vec![quoted(&trigger_name(
+                    &view.stored_view_name(),
+                    event,
+                    "not_updatable",
+                ))]),
                 sqlite_name.clone(),
                 TriggerPeriod::InsteadOf,
                 command_event(event, Vec::new()),
@@ -222,7 +247,9 @@ fn not_updatable<DB: sql_traits::traits::DatabaseLike>(
 /// each command's in the reverse of the order PostgreSQL refuses them. The
 /// rows the server delivers pass the check option and the refusals of what
 /// the view cannot write, and a write the RLS exemption function exempts
-/// passes the privilege refusals. `names` are the view's output columns.
+/// passes the privilege refusals. `names` are the view's output columns. A
+/// client writes the table through the view where the two are `split`, and
+/// the view's triggers hold it to its grants on the view.
 ///
 /// # Errors
 ///
@@ -233,11 +260,18 @@ pub(super) fn table_guards<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     sqlite_name: &ObjectName,
     names: &[String],
+    split: bool,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let runner = runner(view, schema, options)?;
-    let caller = caller_privileges(view, names.len(), schema, options)?;
+    let mut guarded = view.stored_view_name().into_owned();
+    let caller = if split {
+        guarded.push_str(options.get_rls_table_suffix());
+        Vec::new()
+    } else {
+        caller_privileges(view, names.len(), schema, options)?
+    };
     let delivered = delivery_condition_expr(None, options);
     let mut triggers = Vec::new();
     for event in [Event::Insert, Event::Update, Event::Delete] {
@@ -249,7 +283,7 @@ pub(super) fn table_guards<DB: sql_traits::traits::DatabaseLike>(
                 view.stored_view_name()
             );
             triggers.push(ast_builder::trigger(
-                ObjectName::from(vec![quoted(&trigger_name(view, event, "not_updatable"))]),
+                ObjectName::from(vec![quoted(&trigger_name(&guarded, event, "not_updatable"))]),
                 sqlite_name.clone(),
                 TriggerPeriod::Before,
                 command_event(event, Vec::new()),
@@ -274,6 +308,7 @@ pub(super) fn table_guards<DB: sql_traits::traits::DatabaseLike>(
             relation,
             event,
             period: TriggerPeriod::Before,
+            prefix: &guarded,
         };
         if event != Event::Delete
             && let Some(condition) = written.row_condition(schema)?
@@ -286,8 +321,9 @@ pub(super) fn table_guards<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// What only the view's trigger applies to a write of `event` through
-/// `view`, of any command when `None`: the check option, the owner's rights
-/// or the caller's missing grant of a view on the way, with that view. `None`
+/// `view`, of any command when `None`: the rows it holds for some of the
+/// roles alone, the check option, the owner's rights or the caller's missing
+/// grant of a view on the way, with that view. `None`
 /// when the static rewrite does as well and for a view whose writes land past
 /// the relations the replica holds as PostgreSQL holds them.
 ///
@@ -300,7 +336,10 @@ pub(super) fn trigger_reason<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<(&'static str, &'s DB::View)>, Error> {
-    if super::view_table::writes_past_replica(view, schema, options)? {
+    if let ViewShape::Split(_) = ViewShape::of(view, schema, options)? {
+        return Ok(Some(("the rows each acting role reads", view)));
+    }
+    if writes_past_replica(view, schema, options)? {
         return Ok(None);
     }
     let roles = session_variable::checked_roles(schema, options)?;
@@ -510,13 +549,35 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
         &self,
         runner: &Runner<'_, DB>,
         caller: &[(RoleSet, Held)],
+        delivered: Option<&DeliveredRows<'_>>,
         schema: &DB,
         options: &TranslationContext<'_, DB>,
         emit: crate::warnings::WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
         let mut triggers = Vec::new();
-        if let Some(body) = self.body(runner, schema, options, emit)? {
-            triggers.push(self.trigger("", Vec::new(), body));
+        let body = if delivered.is_some() && writes_past_replica(self.view, schema, options)? {
+            let message = format!(
+                "{}cannot {} view \"{}\" on the replica, which holds no relation the write lands on",
+                message_prefix(pg::FEATURE_NOT_SUPPORTED),
+                verb(self.event),
+                self.view.stored_view_name()
+            );
+            Some(vec![ast_builder::raise_statement("ABORT", Some(&message), None)])
+        } else {
+            self.body(runner, schema, options, emit)?
+        };
+        if let Some(body) = body {
+            let computing = delivered.and_then(|rows| role_test(&rows.roles.viewed, options));
+            triggers.push(self.trigger("", Vec::new(), computing, body));
+        }
+        if let Some(rows) = delivered {
+            let held = self
+                .running_privileges(runner, schema)?
+                .unwrap_or_else(|| Held::all(self.outputs.len()));
+            if let Some(write) = self.write_delivered(rows, &held) {
+                let receiving = role_test(&rows.roles.delivered, options);
+                triggers.push(self.trigger("delivered", Vec::new(), receiving, vec![write]));
+            }
         }
         triggers.extend(self.refusals(runner, caller, schema, options, None)?);
         Ok(triggers)
@@ -632,23 +693,107 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
                 )
             })
             .collect();
-        Ok((!raises.is_empty()).then(|| self.trigger("sequence", Vec::new(), raises)))
+        Ok((!raises.is_empty()).then(|| self.trigger("sequence", Vec::new(), None, raises)))
+    }
+
+    /// The write of the command on the table holding the rows the server
+    /// delivers, of every column the view passes through that `held` lets the
+    /// role the write runs as write, `None` for none. An insert leaving a
+    /// column out takes its default.
+    fn write_delivered(&self, rows: &DeliveredRows<'_>, held: &Held) -> Option<Statement> {
+        let column = |position: usize| rows.columns[position].name.clone();
+        let written: Vec<usize> = (0..self.outputs.len())
+            .filter(|position| {
+                self.outputs[*position].written.is_some() && held.holds(self.event, *position)
+            })
+            .collect();
+        if self.event != Event::Delete && written.is_empty() {
+            return None;
+        }
+        let keyed = || {
+            rows.key
+                .iter()
+                .map(|position| {
+                    Expr::IsNotDistinctFrom(
+                        Box::new(Expr::Identifier(column(*position))),
+                        Box::new(new_column("OLD", &self.outputs[*position].name)),
+                    )
+                })
+                .reduce(|left, right| {
+                    Expr::BinaryOp {
+                        left: Box::new(left),
+                        op: BinaryOperator::And,
+                        right: Box::new(right),
+                    }
+                })
+        };
+        let named = |position: usize| ObjectName::from(vec![column(position)]);
+        let value = |position: usize| new_column("NEW", &self.outputs[position].name);
+        Some(match self.event {
+            Event::Insert => {
+                let values = written
+                    .iter()
+                    .map(|position| {
+                        let default = rows.columns[*position].options.iter().find_map(|option| {
+                            match &option.option {
+                                ColumnOption::Default(default) => Some(default.clone()),
+                                _ => None,
+                            }
+                        });
+                        match default {
+                            Some(default) => {
+                                simple_function_expr(
+                                    "COALESCE",
+                                    vec![value(*position), default],
+                                    None,
+                                )
+                            }
+                            None => value(*position),
+                        }
+                    })
+                    .collect();
+                ast_builder::insert(
+                    rows.name.clone(),
+                    written.iter().map(|position| named(*position)).collect(),
+                    ast_builder::values(vec![values]),
+                )
+            }
+            Event::Update => {
+                let assignments = written
+                    .iter()
+                    .map(|position| {
+                        Assignment {
+                            target: AssignmentTarget::ColumnName(named(*position)),
+                            value: value(*position),
+                        }
+                    })
+                    .collect();
+                ast_builder::update(rows.name.clone(), assignments, keyed())
+            }
+            Event::Delete | Event::Truncate => ast_builder::delete(rows.name.clone(), keyed()),
+        })
     }
 
     /// The trigger of the command named `suffix` after the view, firing for
-    /// an update of `columns` or of any column when empty, running
-    /// `statements`.
-    fn trigger(&self, suffix: &str, columns: Vec<Ident>, statements: Vec<Statement>) -> Statement {
+    /// an update of `columns` or of any column when empty, where `condition`
+    /// holds, running `statements`.
+    fn trigger(
+        &self,
+        suffix: &str,
+        columns: Vec<Ident>,
+        condition: Option<Expr>,
+        statements: Vec<Statement>,
+    ) -> Statement {
         ast_builder::trigger(
             ObjectName::from(vec![Ident::with_quote(
                 '"',
-                trigger_name(self.view, self.event, suffix),
+                trigger_name(self.prefix, self.event, suffix),
             )]),
             self.sqlite_name.clone(),
             self.period,
             self.trigger_event(columns),
             true,
-            None,
+            condition,
             statements,
         )
     }
@@ -780,6 +925,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
         self.trigger(
             "check",
             Vec::new(),
+            None,
             vec![ast_builder::raise_statement(
                 "ABORT",
                 Some(&message),
@@ -840,14 +986,15 @@ impl sqlparser::ast::VisitorMut for PreOrderReplacements {
     }
 }
 
-/// The name of the generated trigger of `event` on `view` named `suffix`.
-fn trigger_name<T: ViewLike>(view: &T, event: Event, suffix: &str) -> String {
+/// The name of the generated trigger of `event` on the relation named
+/// `prefix`, named `suffix`.
+fn trigger_name(prefix: &str, event: Event, suffix: &str) -> String {
     let event = match event {
         Event::Insert => "insert",
         Event::Update => "update",
         Event::Delete | Event::Truncate => "delete",
     };
-    let mut name = format!("{}_view_{event}", view.stored_view_name());
+    let mut name = format!("{prefix}_view_{event}");
     if !suffix.is_empty() {
         name.push('_');
         name.push_str(suffix);
@@ -875,6 +1022,7 @@ pub(crate) fn superseded<DB: sql_traits::traits::DatabaseLike>(
     };
     let width = output_names(view, schema)?.len();
     let served = session_variable::served_roles(schema, options)?.len();
+    let prefix = view.stored_view_name();
     let suffixes = ["", "owner_grant", "grant", "not_updatable", "sequence"]
         .into_iter()
         .map(String::from)
@@ -887,7 +1035,7 @@ pub(crate) fn superseded<DB: sql_traits::traits::DatabaseLike>(
                 if_exists: true,
                 trigger_name: ObjectName::from(vec![Ident::with_quote(
                     '"',
-                    trigger_name(view, event, &suffix),
+                    trigger_name(&prefix, event, &suffix),
                 )]),
                 table_name: None,
                 option: None,
@@ -922,7 +1070,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
             )]
         };
         if whole {
-            return Some(self.trigger(suffix, Vec::new(), raise(None)));
+            return Some(self.trigger(suffix, Vec::new(), None, raise(None)));
         }
         if positions.is_empty() || self.event == Event::Delete {
             return None;
@@ -933,7 +1081,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
                     .iter()
                     .map(|position| quoted(&self.outputs[*position].name))
                     .collect();
-                self.trigger(suffix, columns, raise(None))
+                self.trigger(suffix, columns, None, raise(None))
             }
             Event::Insert | Event::Delete | Event::Truncate => {
                 let supplied = positions
@@ -949,6 +1097,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
                 self.trigger(
                     suffix,
                     Vec::new(),
+                    None,
                     raise(supplied.map(|supplied| Expr::Nested(Box::new(supplied)))),
                 )
             }
