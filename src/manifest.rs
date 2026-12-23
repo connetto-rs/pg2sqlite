@@ -238,7 +238,7 @@ pub enum HelperKind {
     /// The keys one translated body statement writes, held until the foreign
     /// key checks that statement owns run.
     ReferencedKeyRecords,
-    /// The writes the acting role may not run, which the runtime's
+    /// The writes and reads each acting role may not run, which the runtime's
     /// authorizer refuses.
     StatementRefusals,
     /// The row-security audit table named with

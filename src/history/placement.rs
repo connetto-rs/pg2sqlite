@@ -152,20 +152,17 @@ impl Placed {
 ///
 /// With attached tables, a batch translated against `earlier`, the schema the
 /// database holds before it, places each earlier table and view the batch
-/// reaches or `reached` names where an earlier translation put it.
-pub(crate) fn place<'r, DB: sql_traits::traits::DatabaseLike>(
+/// reaches where an earlier translation put it.
+pub(crate) fn place<DB: sql_traits::traits::DatabaseLike>(
     sources: &[Statement],
     emitted: &mut [Vec<Statement>],
     schema: &DB,
     earlier: Option<&DB>,
-    reached: impl IntoIterator<Item = &'r str>,
     options: &Pg2SqliteOptions,
 ) -> Result<Placed, Error> {
     let attached = options.get_attached_tables();
     let rebuilt = match (attached, earlier) {
-        (Some(_), Some(earlier)) => {
-            rebuilt_earlier(earlier, (sources, &*emitted), reached, options)?
-        }
+        (Some(_), Some(earlier)) => rebuilt_earlier(earlier, (sources, &*emitted), options)?,
         _ => Vec::new(),
     };
     let units: Vec<(&Statement, &[Statement])> = rebuilt
@@ -246,20 +243,19 @@ fn layout<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The translations of the views and the tables a view stands for that
-/// `earlier` holds and a statement of `sources` or `emitted` or `reached`
-/// names, and of those the views they emit read in turn. A name the batch
+/// `earlier` holds and a statement of `sources` or `emitted` names, and of
+/// those the views they emit read in turn. A name the batch
 /// creates or alters is left to the batch.
 ///
 /// A view an earlier translation emitted reads what its translation against
 /// `earlier` reads, which tells whether it lives in `temp`.
-fn rebuilt_earlier<'r, DB: sql_traits::traits::DatabaseLike>(
+fn rebuilt_earlier<DB: sql_traits::traits::DatabaseLike>(
     earlier: &DB,
     (sources, emitted): (&[Statement], &[Vec<Statement>]),
-    reached: impl IntoIterator<Item = &'r str>,
     options: &Pg2SqliteOptions,
 ) -> Result<Vec<(Statement, Vec<Statement>)>, Error> {
     let mut done = BTreeSet::new();
-    let mut pending: Vec<String> = reached.into_iter().map(key).collect();
+    let mut pending = Vec::new();
     for statement in sources {
         add_reached_names(statement, &mut pending);
     }

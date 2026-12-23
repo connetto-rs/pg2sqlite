@@ -2165,7 +2165,6 @@ impl Pg2Sqlite {
             &mut statements,
             &*schema,
             initial_schema,
-            record.relations(),
             options,
         )?;
         let read = read(&PlacedBatch {
@@ -2685,14 +2684,8 @@ impl Pg2Sqlite {
             )?;
         *shared = context.batch_cache().borrow_mut().take_role_independent();
         context.batch_cache().borrow_mut().forget();
-        let placed = crate::history::placement::place(
-            &sources,
-            &mut statements,
-            &*schema,
-            None,
-            [],
-            &context,
-        )?;
+        let placed =
+            crate::history::placement::place(&sources, &mut statements, &*schema, None, &context)?;
         Self::manifest(&PlacedBatch {
             schema: &*schema,
             sources: &sources,

@@ -1,5 +1,5 @@
-//! The record of the writes the acting role may not run, which the replica's
-//! SQLite authorizer refuses before any row, as PostgreSQL does.
+//! The record of the writes and reads each acting role may not run, which the
+//! replica's SQLite authorizer refuses before any row, as PostgreSQL does.
 //!
 //! The record lives in the replica's own database, in
 //! [`pg2sqlite_runtime::statement_refusals::TABLE`], so a deployment shipping
@@ -10,10 +10,10 @@
 //! relation is written as PostgreSQL writes it.
 
 use pg2sqlite_runtime::{
-    statement_refusals::TABLE,
-    write_guard::{WriteCommand, permission_denied},
+    statement_refusals::{Command, TABLE},
+    write_guard::permission_denied,
 };
-use sql_traits::traits::{TableLike, ViewLike};
+use sql_traits::traits::{DatabaseLike, RoleLike, TableLike, ViewLike};
 use sqlparser::ast::{ColumnOption, Expr, Ident, ObjectName, SqliteTableOption, Statement, Value};
 use sqlstate::pg;
 
@@ -34,7 +34,8 @@ use crate::{
                 NAME_LENGTH, generated_key_column, generated_text_column, non_empty_at_most, one_of,
             },
             statement::is_data_movement_statement,
-            view_table, view_writes,
+            view_table::{self, ViewForm},
+            view_writes,
         },
     },
     options::TranslationContext,
@@ -42,35 +43,38 @@ use crate::{
 };
 
 /// The record's columns, in the order a row lists them.
-const COLUMNS: [&str; 5] = ["database_name", "relation", "command", "column_name", "message"];
+const COLUMNS: [&str; 6] =
+    ["role", "database_name", "relation", "command", "column_name", "message"];
 
-/// The record of what the acting role may not write on each relation of the
-/// schema a translation leaves, before the translation places the relations.
+/// The record of what each acting role may not write or read on each relation
+/// of the schema a translation leaves, before the translation places the
+/// relations.
 pub(crate) struct Record {
     /// The index of the source the record's statements run ahead of.
     at: usize,
-    /// Each refusal, `None` when the translation leaves the record as it was.
-    refusals: Option<Vec<Refusal>>,
+    /// What each role is refused, `None` when the translation leaves the
+    /// record as it was.
+    roles: Option<Vec<(String, Vec<Refusal>)>>,
 }
 
 /// One recorded refusal of `command` on `relation`, of `column` for an
-/// `UPDATE`.
+/// `UPDATE`, and for a `SELECT` of one column alone.
 struct Refusal {
     relation: String,
-    command: WriteCommand,
+    command: Command,
     column: Option<String>,
     message: String,
 }
 
 impl Record {
-    /// The record of what the acting role may not write on each relation of
-    /// `schema` a client writes, the schema translating `sources` leaves. It
+    /// The record of what each acting role `options` translate for may not
+    /// write or read on each relation of `schema`, the schema translating
+    /// `sources` leaves, which every pass over the roles writes alike. It
     /// runs ahead of the first index after the last source that may change a
     /// relation or a grant at which no transaction `dispositions` bound is
     /// open, so the script's own rollback cannot discard it. It is written by
-    /// no statement when no acting role is named, or when `sources` change no
-    /// relation or grant of an existing database, which keeps its record as
-    /// it was.
+    /// no statement when no acting role is named, or on an existing database,
+    /// whose relations and grants `sources` may not change.
     ///
     /// # Errors
     ///
@@ -82,6 +86,9 @@ impl Record {
         on_existing_database: bool,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
+        if on_existing_database {
+            return Ok(Self { at: 0, roles: None });
+        }
         let last_change = sources.iter().rposition(may_change_relations_or_grants);
         let at = last_change.map_or(0, |last| {
             let outline = Outline::new(sources, dispositions);
@@ -89,11 +96,23 @@ impl Record {
                 .find(|&index| !outline.open_before(index))
                 .unwrap_or(sources.len())
         });
-        if (on_existing_database && last_change.is_none())
-            || session_variable::acting_role(schema, options)?.is_none()
-        {
-            return Ok(Self { at, refusals: None });
+        let served = session_variable::served_roles(schema, options)?;
+        if served.is_empty() {
+            return Ok(Self { at, roles: None });
         }
+        let mut roles = Vec::with_capacity(served.len());
+        for role in served {
+            roles.push((role.name().to_owned(), Self::refusals(role, schema, options)?));
+        }
+        Ok(Self { at, roles: Some(roles) })
+    }
+
+    /// What `role` may not write or read on each relation of `schema`.
+    fn refusals<DB: DatabaseLike>(
+        role: &DB::Role,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Vec<Refusal>, Error> {
         let mut refusals = Vec::new();
         for table in schema.tables().filter(|table| !table.is_temporary()) {
             if OffReplica::of_table(table, schema, options)?.is_some() {
@@ -105,7 +124,7 @@ impl Record {
                 false,
             )?);
             let message = permission_denied(table.table_name());
-            let grants = RoleTable::acting(table, schema, options)?;
+            let grants = RoleTable::kept(table, role, schema, options)?;
             let mut refuse = |command, column: Option<&str>| {
                 refusals.push(Refusal {
                     relation: relation.clone(),
@@ -114,58 +133,73 @@ impl Record {
                     message: message.clone(),
                 });
             };
+            for column in grants.unreadable() {
+                refuse(Command::Select, Some(column));
+            }
             if !grants.inserts_any() {
-                refuse(WriteCommand::Insert, None);
+                refuse(Command::Insert, None);
             }
             if !grants.deletes() {
-                refuse(WriteCommand::Delete, None);
+                refuse(Command::Delete, None);
             }
             for column in grants.readable().filter(|column| !grants.updates(column)) {
-                refuse(WriteCommand::Update, Some(column));
+                refuse(Command::Update, Some(column));
             }
         }
         for view in schema.views().filter(|view| !view.is_temporary()) {
             let relation = relation_name(&view_table::sqlite_name(view, schema)?);
+            if ViewForm::of(view, schema, options)? != ViewForm::Off {
+                for column in view_writes::unreadable_columns(view, role, schema)? {
+                    refusals.push(Refusal {
+                        relation: relation.clone(),
+                        command: Command::Select,
+                        column,
+                        message: view_writes::view_permission_denied(view),
+                    });
+                }
+            }
             for (command, column, message) in
-                view_writes::view_write_refusals(view, schema, options)?
+                view_writes::view_write_refusals(view, role, schema, options)?
             {
                 refusals.push(Refusal { relation: relation.clone(), command, column, message });
             }
         }
-        Ok(Self { at, refusals: Some(refusals) })
-    }
-
-    /// The relations the record names.
-    pub(crate) fn relations(&self) -> impl Iterator<Item = &str> {
-        self.refusals.iter().flatten().map(|refusal| refusal.relation.as_str())
+        Ok(refusals)
     }
 
     /// The statements writing the record, with each relation in the database
     /// `placed` puts it in, and the index of the source they run ahead of.
     pub(crate) fn into_statements(self, placed: &Placed) -> (usize, Vec<Statement>) {
-        let Some(refusals) = self.refusals else { return (self.at, Vec::new()) };
-        let mut statements = vec![table(), ast_builder::delete(record_name(), None)];
-        if !refusals.is_empty() {
-            statements.push(ast_builder::insert(
+        let Some(roles) = self.roles else { return (self.at, Vec::new()) };
+        let mut rows = Vec::new();
+        for (role, refusals) in roles {
+            let named = |cells: [Expr; 5]| {
+                core::iter::once(text(role.clone())).chain(cells).collect::<Vec<_>>()
+            };
+            rows.push(named(core::array::from_fn(|_| Expr::value(Value::Null))));
+            rows.extend(refusals.into_iter().map(|refusal| named(refusal.cells(placed))));
+        }
+        let statements = vec![
+            table(),
+            ast_builder::delete(record_name(), None),
+            ast_builder::insert(
                 record_name(),
                 COLUMNS
                     .into_iter()
                     .map(|column| ObjectName::from(vec![Ident::new(column)]))
                     .collect(),
-                ast_builder::values(
-                    refusals.into_iter().map(|refusal| refusal.row(placed)).collect(),
-                ),
-            ));
-        }
+                ast_builder::values(rows),
+            ),
+        ];
         (self.at, statements)
     }
 }
 
 impl Refusal {
-    /// The record's row, in the database `placed` puts the relation in.
-    fn row(self, placed: &Placed) -> Vec<Expr> {
-        let text = |text: String| Expr::value(Value::SingleQuotedString(text));
-        vec![
+    /// The record's row past its role, in the database `placed` puts the
+    /// relation in.
+    fn cells(self, placed: &Placed) -> [Expr; 5] {
+        [
             text(placed.database(&self.relation).to_owned()),
             text(self.relation),
             text(self.command.keyword().to_owned()),
@@ -173,6 +207,10 @@ impl Refusal {
             text(format!("{}{}", message_prefix(pg::INSUFFICIENT_PRIVILEGE), self.message)),
         ]
     }
+}
+
+fn text(text: String) -> Expr {
+    Expr::value(Value::SingleQuotedString(text))
 }
 
 /// The relation the replica names `name`, without its qualifier.
@@ -248,7 +286,7 @@ fn record_name() -> ObjectName {
 /// refusal naming a relation and a column.
 const TEXT_LENGTH: i64 = 4096;
 
-/// The table holding the record under the acting role `schema` and `options`
+/// The table holding the record under the acting roles `schema` and `options`
 /// name, with the label naming it in a collision, `None` without one.
 ///
 /// # Errors
@@ -261,22 +299,24 @@ pub(crate) fn table_for<DB: sql_traits::traits::DatabaseLike>(
     Ok(session_variable::acting_role(schema, options)?.map(|_| ("statement refusals", table())))
 }
 
-/// The table holding the record, the column `NULL` where the command names
-/// none.
+/// The table holding the record. A row naming its role alone says the record
+/// covers that role, and one naming no column is a command that names none or
+/// a relation whose every column is refused.
 fn table() -> Statement {
-    let commands = [WriteCommand::Insert, WriteCommand::Update, WriteCommand::Delete]
-        .map(WriteCommand::keyword);
-    let mut column_name =
-        generated_text_column("column_name", non_empty_at_most("column_name", NAME_LENGTH));
-    column_name.options.retain(|option| option.option != ColumnOption::NotNull);
+    let nullable = |name, check| {
+        let mut column = generated_text_column(name, check);
+        column.options.retain(|option| option.option != ColumnOption::NotNull);
+        column
+    };
     let mut table = ast_builder::blank_create_table(record_name());
     table.columns = vec![
         generated_key_column(),
-        generated_text_column("database_name", non_empty_at_most("database_name", TEXT_LENGTH)),
-        generated_text_column("relation", non_empty_at_most("relation", NAME_LENGTH)),
-        generated_text_column("command", one_of("command", &commands)),
-        column_name,
-        generated_text_column("message", non_empty_at_most("message", TEXT_LENGTH)),
+        generated_text_column("role", non_empty_at_most("role", NAME_LENGTH)),
+        nullable("database_name", non_empty_at_most("database_name", TEXT_LENGTH)),
+        nullable("relation", non_empty_at_most("relation", NAME_LENGTH)),
+        nullable("command", one_of("command", &Command::ALL.map(Command::keyword))),
+        nullable("column_name", non_empty_at_most("column_name", NAME_LENGTH)),
+        nullable("message", non_empty_at_most("message", TEXT_LENGTH)),
     ];
     table.if_not_exists = true;
     table.sqlite_table_options.options = vec![SqliteTableOption::Strict];
