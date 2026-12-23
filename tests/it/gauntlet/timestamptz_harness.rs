@@ -55,7 +55,7 @@ impl Events {
 
     /// What PostgreSQL answers for the one-value `query` under `zone` once
     /// `statements` ran over the row.
-    fn postgres_query_after(&self, zone: &str, statements: &str, query: &str) -> String {
+    pub(super) fn postgres_query_after(&self, zone: &str, statements: &str, query: &str) -> String {
         let at = self.at;
         let mut connection = postgres_harness::fresh_database_in_zone(zone);
         postgres_harness::apply(
