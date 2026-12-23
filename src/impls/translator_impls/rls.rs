@@ -2677,31 +2677,34 @@ fn permission_gate(
     )
 }
 
-/// Refuses an insert supplying a column the role may not insert into, which
-/// is every insert when it may insert into none. A view hands the trigger an
+/// Refuses an insert supplying a column a role may not insert into, which is
+/// every insert when it may insert into none. A view hands the trigger an
 /// omitted column as `NULL`, so only a value tells a supplied column apart.
 fn insert_permission_gate(
     columns: &[TriggerColumn],
     table_name: &str,
     grants: &RoleTable,
     options: &Pg2SqliteOptions,
-) -> Option<Statement> {
-    if !grants.inserts_any() {
-        return Some(permission_gate(table_name, None, options));
-    }
-    columns
-        .iter()
-        .filter(|column| column.is_forwarded() && !grants.inserts(&column.name))
-        .map(|column| is_not_null(prefixed_column_expr("NEW", &column.name)))
-        .reduce(|left, right| {
-            Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::Or, right: Box::new(right) }
-        })
-        .map(|supplied| {
-            permission_gate(table_name, Some(Expr::Nested(Box::new(supplied))), options)
-        })
+) -> Vec<Statement> {
+    let refused = grants.insert_refused();
+    let supplied = by_roles(columns.iter().filter(|column| column.is_forwarded()).map(|column| {
+        (
+            grants.insert_refused_on(&column.name).without(&refused),
+            is_not_null(prefixed_column_expr("NEW", &column.name)),
+        )
+    }));
+    (!refused.is_none())
+        .then(|| permission_gate(table_name, for_roles(&refused, None, options), options))
+        .into_iter()
+        .chain(supplied.into_iter().map(|(roles, supplied)| {
+            let supplied = joined(supplied, &BinaryOperator::Or)
+                .map(|supplied| Expr::Nested(Box::new(supplied)));
+            permission_gate(table_name, for_roles(&roles, supplied, options), options)
+        }))
+        .collect()
 }
 
-/// Refuses an insert drawing a default from a sequence the role may not
+/// Refuses an insert drawing a default from a sequence a role may not
 /// advance. A view hands the trigger an omitted column as `NULL`, so a key
 /// left `NULL` draws, and a column the view does not hold always does.
 fn sequence_draw_gates<'a>(
@@ -2709,7 +2712,7 @@ fn sequence_draw_gates<'a>(
     grants: &'a RoleTable,
     options: &'a Pg2SqliteOptions,
 ) -> impl Iterator<Item = Statement> + 'a {
-    grants.undrawn_defaults().map(move |(column, sequence)| {
+    grants.undrawn_defaults().map(move |(column, sequence, refused)| {
         let drawn = columns
             .iter()
             .find(|candidate| {
@@ -2719,7 +2722,7 @@ fn sequence_draw_gates<'a>(
         ast_builder::raise_statement(
             "ABORT",
             Some(&sequence_permission_denied(sequence)),
-            write_guard_condition_expr(drawn, options),
+            write_guard_condition_expr(for_roles(refused, drawn, options), options),
         )
     })
 }
@@ -3404,8 +3407,14 @@ fn view_trigger(
     )
 }
 
-/// The forwarding `INSTEAD OF UPDATE` trigger, then the one refusing an
-/// assignment to a column the role may not update, which SQLite fires first
+/// `name` for the first of the triggers refusing one write to different roles,
+/// at `index`, and `name` numbered for each later one.
+pub(super) fn numbered(name: String, index: usize) -> String {
+    if index == 0 { name } else { format!("{name}_{}", index + 1) }
+}
+
+/// The forwarding `INSTEAD OF UPDATE` trigger, then the ones refusing an
+/// assignment to a column a role may not update, which SQLite fires first
 /// since it fires the newest trigger first, as PostgreSQL checks privileges
 /// before policies.
 fn generate_update_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
@@ -3436,13 +3445,12 @@ fn generate_update_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         )
     };
     let mut triggers = vec![main];
-    let unwritable: Vec<Ident> = grants.readable_not_updatable().map(quoted_ident).collect();
-    if !unwritable.is_empty() {
+    for (index, (roles, unwritable)) in grants.readable_not_updatable().into_iter().enumerate() {
         triggers.push(view_trigger(
-            &format!("{table_name}_update_grant_trigger"),
+            &numbered(format!("{table_name}_update_grant_trigger"), index),
             table_name,
-            TriggerEvent::Update(unwritable),
-            vec![permission_gate(table_name, None, options)],
+            TriggerEvent::Update(unwritable.into_iter().map(quoted_ident).collect()),
+            vec![permission_gate(table_name, for_roles(&roles, None, options), options)],
         ));
     }
     Ok(triggers)
@@ -3536,8 +3544,9 @@ fn generate_delete_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     let ctx = RlsTriggerContext::new(table, options);
     let table_name = ctx.table_name;
     // PostgreSQL checks privileges before policies.
-    let mut body: Vec<Statement> = (!grants.deletes())
-        .then(|| permission_gate(table_name, None, options))
+    let refused = grants.delete_refused();
+    let mut body: Vec<Statement> = (!refused.is_none())
+        .then(|| permission_gate(table_name, for_roles(&refused, None, options), options))
         .into_iter()
         .collect();
     if let Some(column) = unreadable_key_column(table, schema, grants)? {
@@ -3723,10 +3732,10 @@ fn forwarding_view_triggers<DB: sql_traits::traits::DatabaseLike>(
     ])
 }
 
-/// The guards refusing every write that reaches the backing table of a table
-/// the acting role only reads, unless it is exempt, a definer body runs it,
-/// whose writes are held to its owner's privileges, or a foreign key action or
-/// a `TRUNCATE` runs it.
+/// The guards refusing every write of `readers`, the roles only reading a
+/// table, that reaches its backing table, unless it is exempt, a definer body
+/// runs it, whose writes are held to its owner's privileges, or a foreign key
+/// action or a `TRUNCATE` runs it.
 ///
 /// # Errors
 ///
@@ -3735,12 +3744,15 @@ fn generate_readonly_backing_guard_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
+    readers: &RoleSet,
 ) -> Result<Vec<Statement>, Error> {
-    if options.get_rls_exemption_function().is_none() {
+    if readers.is_none() || options.get_rls_exemption_function().is_none() {
         return Ok(Vec::new());
     }
     let ctx = RlsTriggerContext::new(table, options);
-    let condition = write_guard_condition_expr(None, options);
+    // The guards holding the other roles to the policies keep the plain name.
+    let guard = if readers.is_every() { "check" } else { "read_only_check" };
+    let condition = write_guard_condition_expr(for_roles(readers, None, options), options);
     let message = read_only(ctx.table_name);
     let owners = super::definer::and_system_frames(
         super::definer::definer_owners(schema, options)?,
@@ -3756,7 +3768,7 @@ fn generate_readonly_backing_guard_sql<DB: sql_traits::traits::DatabaseLike>(
     .into_iter()
     .map(|(verb, event)| {
         backing_abort_trigger(
-            &format!("{}_{}_check", ctx.inner_table_name, verb),
+            &format!("{}_{verb}_{guard}", ctx.inner_table_name),
             &ctx.inner_table_name,
             event,
             condition.clone(),
@@ -3817,10 +3829,11 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         emit,
     )?);
 
-    if grants.is_read_only() {
+    let readers = grants.read_only_roles();
+    if readers.is_every() {
         statements
             .extend(generate_readonly_view_trigger_sql(table, schema, options, grants, emit)?);
-        statements.extend(generate_readonly_backing_guard_sql(table, schema, options)?);
+        statements.extend(generate_readonly_backing_guard_sql(table, schema, options, &readers)?);
     } else {
         if let Some(column) = &unreadable_key
             && (grants.updates_any() || grants.deletes())
@@ -3843,6 +3856,7 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         if let Some(check) = generate_delete_check_trigger_sql(table, schema, options, emit)? {
             statements.push(check);
         }
+        statements.extend(generate_readonly_backing_guard_sql(table, schema, options, &readers)?);
 
         statements.extend(generate_update_trigger_sql(table, schema, options, grants, emit)?);
         statements.push(generate_delete_trigger_sql(table, schema, options, grants, emit)?);

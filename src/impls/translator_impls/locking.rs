@@ -7,6 +7,7 @@
 //! `USING` clauses of its `UPDATE` policies both admit. A view reading as its
 //! invoker hands the lock to the tables it reads.
 
+use pg2sqlite_runtime::write_guard::permission_denied;
 use sql_traits::{
     structs::{IdentifierCase, TargetName},
     traits::{DatabaseLike, RoleLike, TableLike, ViewLike},
@@ -24,6 +25,7 @@ use crate::{
         column_access::denied,
         object_name::{last_ident, resolve_translation_table, same_identifier},
         privileges::RoleTable,
+        role_set::Refusals,
         session_variable,
         shared_helpers::{renamed_derived_factor, renamed_relation_factor},
         translator_impls::{
@@ -169,7 +171,8 @@ fn reached<'s, DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// Refuses a lock on a table the acting role may not update, as PostgreSQL
-/// refuses `permission denied for table` before reading a row.
+/// refuses `permission denied for table` before reading a row, or returns
+/// that refusal for the roles it holds for where some role may update each.
 ///
 /// The tables a locked subquery reads are checked when it is translated. A
 /// body running as its `SECURITY DEFINER` owner is not checked, since the
@@ -183,18 +186,25 @@ pub(crate) fn check_update_privilege<DB: sql_traits::traits::DatabaseLike>(
     locked: &[&TableFactor],
     schema: &DB,
     options: &TranslationContext<'_, DB>,
-) -> Result<(), Error> {
+) -> Result<Refusals, Error> {
+    let mut refusals = Vec::new();
     if options.running_as().is_some() {
-        return Ok(());
+        return Ok(refusals);
     }
-    let role = session_variable::acting_role(schema, options)?;
+    // A query locking nothing is refused outside a batch too, since what it
+    // may read depends on the role.
+    session_variable::acting_role(schema, options)?;
     let tables = locked.iter().filter(|factor| matches!(factor, TableFactor::Table { .. }));
     for table in reached(tables.copied().collect(), schema, options)? {
-        if !RoleTable::of(table, role, schema)?.updates_any() {
+        let refused = RoleTable::acting(table, schema, options)?.update_refused();
+        if refused.is_every() {
             return Err(denied(table));
         }
+        if !refused.is_none() {
+            refusals.push((refused, permission_denied(table.table_name())));
+        }
     }
-    Ok(())
+    Ok(refusals)
 }
 
 /// The view `name` resolves to on the search path.

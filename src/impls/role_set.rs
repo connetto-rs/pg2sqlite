@@ -2,16 +2,16 @@
 //! condition telling them apart on a connection.
 
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, Expr, Value, helpers::attached_token::AttachedToken,
+    BinaryOperator, CaseWhen, Expr, LimitClause, Value, helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
     impls::{
-        function_helpers::{simple_function_expr, string_literal},
+        function_helpers::{integer_literal, simple_function_expr, string_literal},
         query_builder::single_expr_query,
-        translator_impls::expr::raised_error,
+        translator_impls::{expr::raised_error, query::limit_parts},
     },
     options::Pg2SqliteOptions,
 };
@@ -23,6 +23,11 @@ use crate::{
 pub(crate) struct RoleSet(Vec<bool>);
 
 impl RoleSet {
+    /// The set of the one role a translation serves, holding it when `held`.
+    pub(crate) fn single(held: bool) -> Self {
+        Self(vec![held])
+    }
+
     /// The set holding none of `served` roles.
     pub(crate) fn empty(served: usize) -> Self {
         Self(vec![false; served])
@@ -75,10 +80,13 @@ impl RoleSet {
 }
 
 /// `items` gathered under the equal sets of roles they are paired with, in
-/// the order each set first comes.
+/// the order each set first comes, leaving out those paired with no role.
 pub(crate) fn by_roles<T>(items: impl IntoIterator<Item = (RoleSet, T)>) -> Vec<(RoleSet, Vec<T>)> {
     let mut gathered: Vec<(RoleSet, Vec<T>)> = Vec::new();
     for (roles, item) in items {
+        if roles.is_none() {
+            continue;
+        }
         match gathered.iter_mut().find(|(listed, _)| *listed == roles) {
             Some((_, listed)) => listed.push(item),
             None => gathered.push((roles, vec![item])),
@@ -148,8 +156,44 @@ pub(crate) fn for_roles(
     condition: Option<Expr>,
     options: &Pg2SqliteOptions,
 ) -> Option<Expr> {
+    if roles.is_every() {
+        return condition;
+    }
     match (role_test(roles, options), condition) {
         (Some(test), Some(condition)) => Some(both(test, condition)),
         (test, condition) => test.or(condition),
     }
+}
+
+/// What a statement refuses roles for before it reads a row, the message each
+/// set of roles gets.
+pub(crate) type Refusals = Vec<(RoleSet, String)>;
+
+/// `clause`, a translated `LIMIT` and `OFFSET` or none, failing the statement
+/// with the message `refused` gives a role before its first row. SQLite
+/// evaluates a `LIMIT` once, ahead of the rows and over an empty relation too.
+pub(crate) fn refusing_limit(
+    refused: &Refusals,
+    clause: Option<LimitClause>,
+    options: &Pg2SqliteOptions,
+) -> Option<LimitClause> {
+    let conditions: Vec<CaseWhen> = refused
+        .iter()
+        .filter_map(|(roles, message)| {
+            Some(CaseWhen { condition: role_test(roles, options)?, result: raised_error(message) })
+        })
+        .collect();
+    if conditions.is_empty() {
+        return clause;
+    }
+    let (limit, offset, limit_by) = limit_parts(clause);
+    let limit = Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions,
+        // A negative `LIMIT` reads every row.
+        else_result: Some(Box::new(limit.unwrap_or_else(|| integer_literal(-1)))),
+    };
+    Some(LimitClause::LimitOffset { limit: Some(limit), offset, limit_by })
 }
