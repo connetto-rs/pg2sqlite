@@ -84,10 +84,11 @@ pub(crate) fn binding_readers<DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
-/// Refuses a generated column SQLite would compute from an input some acting
-/// role cannot read, for a translation serving every one of them. A row
-/// delivered to that role holds `NULL` in the input, so the column would come
-/// out wrong where the role reads it, and collide where a unique key holds it.
+/// Refuses a generated column SQLite would compute from an input an acting
+/// role the replica serves cannot read. A row delivered to that role holds
+/// `NULL` in the input, so the column would come out wrong where the role
+/// reads it. Under a runtime role function it is refused too where a unique
+/// key holds it, in which such rows could collide.
 ///
 /// # Errors
 ///
@@ -98,6 +99,10 @@ pub(crate) fn check_generated_columns<DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
     let roles = session_variable::served_roles(schema, options)?;
+    if roles.is_empty() {
+        return Ok(());
+    }
+    let refuses_keyed = options.get_runtime_role_function().is_some();
     for table in schema.tables() {
         for column in table.columns(schema)? {
             let Some(expression) = column.generation_expression() else { continue };
@@ -105,7 +110,8 @@ pub(crate) fn check_generated_columns<DB: sql_traits::traits::DatabaseLike>(
             let key: Vec<Ident> =
                 table.primary_key_columns(schema)?.map(declared_column_ident).collect();
             let is_key = |ident: &Ident| key.iter().any(|key| same_identifier(key, ident));
-            let keyed = is_key(&generated) || in_unique_key(&generated, table, schema)?;
+            let keyed =
+                refuses_keyed && (is_key(&generated) || in_unique_key(&generated, table, schema)?);
             for &role in &roles {
                 let grants = RoleTable::kept(table, role, schema, options)?;
                 if !grants.reads_any() || !(keyed || grants.reads(column.column_name())) {
@@ -125,8 +131,7 @@ pub(crate) fn check_generated_columns<DB: sql_traits::traits::DatabaseLike>(
                         "SQLite computes the generated column {generated} of {table} from \
                          {inputs}, which the acting role '{role}' may not read, so a row delivered \
                          to it holds NULL there and a wrong {generated}. Add GRANT SELECT \
-                         ({inputs}) ON {table} TO {role}, or translate for each role with \
-                         translate_with_manifest_as(...)."
+                         ({inputs}) ON {table} TO {role}."
                     )));
                 }
             }
