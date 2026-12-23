@@ -66,6 +66,7 @@ pub(crate) mod trigger_row;
 pub(crate) mod trigger_slots;
 pub(crate) mod truncation;
 pub(crate) mod unfired;
+pub(crate) mod unfired_versions;
 pub(crate) mod update;
 pub(crate) mod uuid;
 pub mod vector;

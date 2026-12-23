@@ -121,7 +121,7 @@ type ForeignKey<DB> = <DB as DatabaseLike>::ForeignKey;
 const MARKER: &str = "_pg2sqlite_key";
 
 /// A table with the names of the policies that may hide its rows.
-type HiddenRows<'s, DB> = (&'s <DB as sql_traits::traits::DatabaseLike>::Table, Vec<String>);
+type HiddenRows<'s, DB> = (&'s <DB as sql_traits::traits::DatabaseLike>::Table, Rc<[String]>);
 
 /// The policies on the table `target` names that may hide its rows from
 /// the acting role, with the table, or `None` when no acting role is named,
@@ -1068,7 +1068,7 @@ fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
             name: key.name().to_owned(),
             table: names.child.clone(),
             referenced: names.parent.clone(),
-            policies,
+            policies: policies.to_vec(),
         });
     }
     refuse_cycle(key, hides, past_guards, schema, options)?;

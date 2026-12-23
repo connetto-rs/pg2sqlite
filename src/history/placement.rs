@@ -430,7 +430,7 @@ fn unit_files(
 }
 
 /// Whether `source` is a transaction control statement.
-fn is_transaction_control(statement: &Statement) -> bool {
+pub(crate) fn is_transaction_control(statement: &Statement) -> bool {
     matches!(
         statement,
         Statement::StartTransaction { .. }

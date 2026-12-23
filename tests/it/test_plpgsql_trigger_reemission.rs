@@ -109,3 +109,72 @@ fn a_replaced_function_runs_its_new_body() {
     );
     assert_eq!(audited(&mut connection), []);
 }
+
+/// `CREATE OR REPLACE` giving the trigger's function a body that notes `note`.
+fn noting(note: &str) -> String {
+    format!(
+        "CREATE OR REPLACE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO audit (id, note) VALUES (NEW.id, '{note}');
+           RETURN NEW;
+         END $$;"
+    )
+}
+
+/// How often the script of `source` creates and drops the trigger `audit`.
+fn creations_and_drops(source: &str) -> (usize, usize) {
+    let script = BothCatalogs::default()
+        .sql(source)
+        .unwrap()
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .unwrap_or_else(|error| panic!("{error}"))
+        .into_vec();
+    let starting = |prefix: &str| {
+        script
+            .iter()
+            .filter(|statement| {
+                statement.starts_with(prefix)
+                    && statement.split_whitespace().any(|word| word.trim_matches('"') == "audit")
+            })
+            .count()
+    };
+    (starting("CREATE TRIGGER"), starting("DROP TRIGGER"))
+}
+
+/// A version of a trigger replaced before a statement could fire it stays out
+/// of the script.
+#[test]
+fn only_the_last_of_the_versions_nothing_fires_is_created() {
+    let schema = with_body(COPY_BODY)
+        + &noting("first")
+        + "CREATE TABLE apart (id INTEGER PRIMARY KEY);
+           CREATE INDEX apart_docs ON docs (owner);"
+        + &noting("second");
+    assert_eq!(creations_and_drops(&schema), (1, 0));
+    let mut connection = replica(&schema);
+    run(&mut connection, "INSERT INTO docs (id, owner) VALUES (1, 'alice')").unwrap();
+    assert_eq!(audited(&mut connection), [(1, Some("second".to_owned()))]);
+}
+
+/// A row the batch writes runs the version in force at that point.
+#[test]
+fn a_seed_runs_the_version_in_force() {
+    let schema = with_body(COPY_BODY)
+        + &noting("first")
+        + "INSERT INTO docs (id, owner) VALUES (1, 'alice');"
+        + &noting("second")
+        + "INSERT INTO docs (id, owner) VALUES (2, 'bob');";
+    assert_eq!(creations_and_drops(&schema), (2, 1));
+    assert_eq!(
+        audited(&mut replica(&schema)),
+        [(1, Some("first".to_owned())), (2, Some("second".to_owned()))]
+    );
+}
+
+/// A transaction can be undone past the drop of a version created before it,
+/// so that version stays.
+#[test]
+fn a_version_created_before_a_transaction_stays() {
+    let schema = with_body(COPY_BODY) + "BEGIN;" + &noting("first") + "COMMIT;";
+    assert_eq!(creations_and_drops(&schema), (2, 1));
+}
