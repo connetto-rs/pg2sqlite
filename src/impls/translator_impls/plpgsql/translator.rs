@@ -44,6 +44,7 @@ use crate::{
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
+        role_set::role_test,
         shared_helpers::{minor_unit_scale, scale_decimal_literal, scale_of},
         translator_impls::{
             condition_injection::inject_condition_into_dml_statement,
@@ -607,7 +608,27 @@ impl PlPgSqlTranslator {
         }
     }
 
+    /// Translates `stmt`, a write the server alone makes for some roles
+    /// running under a test for the others.
     fn translate_statement<DB: sql_traits::traits::DatabaseLike>(
+        stmt: &Statement,
+        scope: &mut BodyScope,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Vec<Statement>, Error> {
+        let test = off_replica::writing_roles(stmt, schema, options)?
+            .and_then(|roles| role_test(&roles, options));
+        let Some(test) = test else {
+            return Self::translate_unguarded(stmt, scope, schema, options, emit);
+        };
+        scope.push_condition(test);
+        let translated = Self::translate_unguarded(stmt, scope, schema, options, emit);
+        scope.pop_condition();
+        translated
+    }
+
+    fn translate_unguarded<DB: sql_traits::traits::DatabaseLike>(
         stmt: &Statement,
         scope: &mut BodyScope,
         schema: &DB,
@@ -771,6 +792,15 @@ impl PlPgSqlTranslator {
                 "FOUND after `{stmt}` reports whether it touched a row of {}, which the replica \
                  leaves off with the write, since the acting role reads no row of it. A SECURITY \
                  DEFINER body deciding on the write leaves its trigger to the server.",
+                last_ident_value_or_display(table)
+            )));
+        }
+        if let Some((table, _)) = off_replica::row_write(stmt)
+            && off_replica::writing_roles(stmt, schema, options)?.is_some()
+        {
+            return Ok(Some(format!(
+                "FOUND after `{stmt}` reports whether it touched a row of {}, of which some \
+                 acting role reads no row, so that the server alone makes the write for it.",
                 last_ident_value_or_display(table)
             )));
         }

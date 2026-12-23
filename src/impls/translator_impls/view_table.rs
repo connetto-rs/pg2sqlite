@@ -42,7 +42,7 @@ use crate::{
         },
         privileges::RoleTable,
         query_builder::{from_relation, make_simple_select, plain_table_factor},
-        role_arms::{self, first_role},
+        role_arms,
         role_set::RoleSet,
         scoped_relations::relation_occurrences,
         session_variable,
@@ -135,14 +135,7 @@ impl SplitRoles {
         &self,
         options: &'o TranslationContext<'_, DB>,
     ) -> TranslationContext<'o, DB> {
-        let in_force = options.role_in_force().filter(|role| {
-            options.get_deployment().is_some_and(|deployment| {
-                let mut viewed = self.viewed.held();
-                let position = deployment.acting_roles().position(|acting| acting == *role);
-                viewed.any(|held| Some(held) == position)
-            })
-        });
-        options.with_role_in_force(in_force.or_else(|| first_role(&self.viewed, options)))
+        role_arms::in_force_among(&self.viewed, options)
     }
 
     /// The rows the view named `view` shows each role, `computed` for the

@@ -49,6 +49,8 @@ pub(crate) fn per_role<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
     emit: WarningSink<'_>,
     mut answer: impl FnMut(&TranslationContext<'_, DB>, WarningSink<'_>) -> Result<T, Error>,
 ) -> Result<Arms<T>, Error> {
+    // A role a trigger does not fire for never reaches its body.
+    let asked = asked.or_else(|| options.firing_roles().filter(|_| !options.is_settled()));
     let served = options.get_runtime_role_function().and_then(|_| options.get_deployment());
     let Some(deployment) = served.filter(|_| asked.is_some() || !options.is_settled()) else {
         let roles = asked.cloned().unwrap_or_else(|| RoleSet::single(true));
@@ -118,6 +120,33 @@ pub(crate) fn first_role<'o, DB: sql_traits::traits::DatabaseLike>(
 ) -> Option<&'o str> {
     options.get_runtime_role_function()?;
     options.get_deployment()?.acting_roles().nth(roles.held().next()?)
+}
+
+/// `options` with a role of `roles` in force, the one already in force where
+/// it is one, so that the pass of every role translates what `roles` alone
+/// run.
+pub(crate) fn in_force_among<'o, DB: sql_traits::traits::DatabaseLike>(
+    roles: &RoleSet,
+    options: &'o TranslationContext<'_, DB>,
+) -> TranslationContext<'o, DB> {
+    let role = if options.position_in_force().is_some_and(|position| roles.holds(position)) {
+        None
+    } else {
+        first_role(roles, options)
+    };
+    options.with_role_in_force(role)
+}
+
+/// What `translate` answers of a trigger the replica leaves to the server
+/// for `left`, in a context firing it for the other roles alone.
+pub(crate) fn firing_besides<T, DB: sql_traits::traits::DatabaseLike>(
+    left: Option<&RoleSet>,
+    options: &TranslationContext<'_, DB>,
+    translate: impl FnOnce(&TranslationContext<'_, DB>) -> T,
+) -> T {
+    let Some(left) = left else { return translate(options) };
+    let firing = left.complement();
+    translate(&in_force_among(&firing, options).firing_for(Some(&firing)))
 }
 
 /// The answer of `arms` where every role asked gets the same one, and `arms`

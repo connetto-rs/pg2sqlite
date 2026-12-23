@@ -69,7 +69,7 @@ fn written_by<DB: sql_traits::traits::DatabaseLike>(
 /// sets only while the cache holds `schema`.
 ///
 /// The live bodies are those of the live triggers and of the definer functions
-/// the acting role may execute, every definer function when the translation
+/// some acting role may execute, every definer function when the translation
 /// names no acting role. A call made outside a body needs the acting role's
 /// `EXECUTE`, and the bodies a body calls count with it.
 fn observed<DB: sql_traits::traits::DatabaseLike>(
@@ -102,18 +102,22 @@ fn observed<DB: sql_traits::traits::DatabaseLike>(
             include(function, crate::impls::trigger_function::trigger_function(schema, function)?);
         }
     }
-    let mut acting = None;
+    let mut served = None;
     for function in schema.functions() {
         if definer::returns_trigger(function, schema)
             || definer::definer_owner(function, schema)?.is_none()
         {
             continue;
         }
-        let role = match acting {
-            Some(role) => role,
-            None => *acting.insert(crate::impls::session_variable::acting_role(schema, options)?),
+        let roles = match &served {
+            Some(roles) => roles,
+            None => served.insert(crate::impls::session_variable::checked_roles(schema, options)?),
         };
-        if role.map_or(Ok(true), |role| function.can_execute(role, schema))? {
+        let mut called = roles.is_empty();
+        for role in roles {
+            called = called || function.can_execute(*role, schema)?;
+        }
+        if called {
             include(&target_object_name(&function.target_name()), Some(function));
         }
     }

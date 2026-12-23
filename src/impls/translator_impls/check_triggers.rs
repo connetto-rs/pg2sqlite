@@ -21,7 +21,7 @@
 //! writes, which [`reentry`](super::reentry) marks, so it judges each row
 //! once, after the last of them.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, collections::BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::{
@@ -40,12 +40,15 @@ use crate::{
         ast_builder,
         object_name::{last_ident_value_or_display, quoted_ident, resolve_declared_table},
         query_builder::{from_relation, plain_table_factor, single_expr_query},
+        role_arms::{self, Arm},
+        role_set::{RoleSet, for_roles},
         translator_impls::{
             clock_check::split_clock_checks,
             reentry::{marker_table, unmarked},
             replica_filled::Filled,
             rls::delivery_condition_expr,
             server_filled,
+            trigger_slots::TableKey,
         },
     },
     options::TranslationContext,
@@ -55,6 +58,7 @@ const VERB_INSERT: &str = "insert";
 const VERB_UPDATE: &str = "update";
 
 /// The writes of one kind a constraint is enforced on.
+#[derive(PartialEq)]
 pub(crate) enum Enforced {
     /// None of them.
     Never,
@@ -66,7 +70,7 @@ pub(crate) enum Enforced {
 }
 
 /// The row a constraint is judged on.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Judged {
     /// The row the statement writes, before it is stored.
     Written,
@@ -76,6 +80,7 @@ pub(crate) enum Judged {
 }
 
 /// A constraint of the table enforced by triggers.
+#[derive(PartialEq)]
 pub(crate) struct TriggerConstraint {
     /// The constraint's name as PostgreSQL names it, which names its
     /// triggers.
@@ -123,8 +128,12 @@ pub(crate) struct TriggerConstraints {
     /// The table's marker table, holding the rows its filling triggers write.
     marker: ObjectName,
     identity: &'static str,
-    constraints: Vec<TriggerConstraint>,
+    /// Each constraint with the roles it holds, `None` for every role.
+    constraints: Vec<HeldConstraint>,
 }
+
+/// A constraint with the roles it holds, `None` for every role.
+type HeldConstraint = (Option<RoleSet>, TriggerConstraint);
 
 /// Takes out of `create_table` the constraints the replica enforces with
 /// triggers or leaves to the server, answering the definition the table is
@@ -151,6 +160,79 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
         || last_ident_value_or_display(&create_table.name),
         |stored| stored.stored_table_name().into_owned(),
     );
+    let (table, constraints) = if options.splits_trigger_of(&TableKey::from(create_table)) {
+        split_per_role(create_table, (stored, &relation), (schema, written), options, emit)?
+    } else {
+        let (table, constraints) =
+            split_alike(create_table, (stored, &relation), (schema, written), options, emit)?;
+        (table, constraints.into_iter().map(|constraint| (None, constraint)).collect())
+    };
+    let marker = marker_table(&create_table.name);
+    let identity =
+        if constraints.iter().any(|(_, constraint)| matches!(constraint.judged, Judged::Stored)) {
+            super::reentry::row_identity(&create_table.name, schema)?
+        } else {
+            "rowid"
+        };
+    Ok((table, TriggerConstraints { relation, marker, identity, constraints }))
+}
+
+/// [`split_alike`] for each role served, a constraint the roles judge alike
+/// held once.
+///
+/// # Errors
+///
+/// Fails as [`split_alike`] does, and refuses roles leaving the table itself
+/// different constraints.
+fn split_per_role<'t, DB: sql_traits::traits::DatabaseLike>(
+    create_table: &'t CreateTable,
+    (stored, relation): (Option<&DB::Table>, &str),
+    schemas: (&DB, &DB),
+    options: &TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<(Cow<'t, CreateTable>, Vec<HeldConstraint>), Error> {
+    let arms = role_arms::per_role(None, options, emit, |options, emit| {
+        split_alike(create_table, (stored, relation), schemas, options, emit)
+    })?;
+    let mut kept: Option<Cow<'t, CreateTable>> = None;
+    let mut constraints: Vec<HeldConstraint> = Vec::new();
+    for (roles, arm) in arms {
+        let (table, enforced) = match arm {
+            Arm::Answer(answer) => answer,
+            Arm::Denied(message) => return Err(Error::forward_refusal(message)),
+        };
+        if kept.as_ref().is_some_and(|kept| *kept != table) {
+            return Err(Error::forward_refusal(format!(
+                "A trigger the replica runs for some acting roles and leaves to the server for \
+                 others fills a column of {relation}, and the constraints reading it leave the \
+                 table for some of those roles alone, while the roles share the table. Translate \
+                 for each role with translate_with_manifest_as(...)."
+            )));
+        }
+        kept = Some(table);
+        for constraint in enforced {
+            match constraints.iter_mut().find(|(_, held)| *held == constraint) {
+                Some((held, _)) => *held = held.as_ref().map(|held| held.union(&roles)),
+                None => constraints.push((Some(roles.clone()), constraint)),
+            }
+        }
+    }
+    Ok((kept.unwrap_or(Cow::Borrowed(create_table)), constraints))
+}
+
+/// The definition `create_table` is created from and the constraints
+/// triggers enforce, as the role in force has them.
+///
+/// # Errors
+///
+/// Fails as [`split`] does.
+fn split_alike<'t, DB: sql_traits::traits::DatabaseLike>(
+    create_table: &'t CreateTable,
+    (stored, relation): (Option<&DB::Table>, &str),
+    (schema, written): (&DB, &DB),
+    options: &TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<(Cow<'t, CreateTable>, Vec<TriggerConstraint>), Error> {
     let checks = stored.map(|table| table.check_constraints(written)).transpose()?;
     let mut named = Vec::new();
     for check in checks.into_iter().flatten() {
@@ -162,7 +244,7 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     let mut checks: Vec<_> = named.into_iter().map(|(_, check)| Some(check)).collect();
     let (table, mut constraints) = server_filled::split(
         create_table,
-        (stored, &relation),
+        (stored, relation),
         &mut checks,
         (schema, written),
         options,
@@ -179,17 +261,10 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
         }
     }
     let (table, stored_checks) = then(table, |table| {
-        filled.split(table, (stored, &relation), &mut checks, written, options, emit)
+        filled.split(table, (stored, relation), &mut checks, written, options, emit)
     })?;
     constraints.extend(stored_checks);
-    let marker = marker_table(&create_table.name);
-    let identity =
-        if constraints.iter().any(|constraint| matches!(constraint.judged, Judged::Stored)) {
-            super::reentry::row_identity(&create_table.name, schema)?
-        } else {
-            "rowid"
-        };
-    Ok((table, TriggerConstraints { relation, marker, identity, constraints }))
+    Ok((table, constraints))
 }
 
 /// What `split` answers for `table`, the table still borrowed when `split`
@@ -283,8 +358,8 @@ impl TriggerConstraints {
     pub(crate) fn judged_stored(&self) -> Option<&str> {
         self.constraints
             .iter()
-            .find(|constraint| matches!(constraint.judged, Judged::Stored))
-            .map(|constraint| constraint.name.as_str())
+            .find(|(_, constraint)| matches!(constraint.judged, Judged::Stored))
+            .map(|(_, constraint)| constraint.name.as_str())
     }
 
     /// The triggers enforcing each constraint on the emitted `table`, created
@@ -297,7 +372,7 @@ impl TriggerConstraints {
         options: &TranslationContext<'_, DB>,
     ) -> Vec<Statement> {
         let Self { relation, marker, identity, mut constraints } = self;
-        constraints.sort_by(|first, second| {
+        constraints.sort_by(|(_, first), (_, second)| {
             first
                 .is_check
                 .then_some(first.name.as_str())
@@ -306,11 +381,20 @@ impl TriggerConstraints {
         if !oldest_first {
             constraints.reverse();
         }
+        let mut named = BTreeSet::new();
         constraints
             .into_iter()
-            .flat_map(|constraint| {
+            .flat_map(|(roles, constraint)| {
                 let TriggerConstraint { name, message, broken, insert, update, judged, .. } =
                     constraint;
+                // Roles judging one constraint differently each get triggers.
+                let mut unique = name.clone();
+                let mut count = 1;
+                while !named.insert(unique.clone()) {
+                    count += 1;
+                    unique = format!("{name}_{count}");
+                }
+                let name = unique;
                 let (period, broken) = match judged {
                     Judged::Written => (TriggerPeriod::Before, broken),
                     Judged::Stored => {
@@ -329,6 +413,10 @@ impl TriggerConstraints {
                             || broken.clone(),
                             |condition| and(broken.clone(), condition.clone()),
                         );
+                        let broken = match &roles {
+                            Some(roles) => for_roles(roles, Some(broken), options),
+                            None => Some(broken),
+                        };
                         ast_builder::trigger(
                             ObjectName::from(vec![quoted_ident(&trigger_name(
                                 &relation, &name, verb,
@@ -337,7 +425,7 @@ impl TriggerConstraints {
                             period,
                             event,
                             true,
-                            delivery_condition_expr(Some(broken), options),
+                            delivery_condition_expr(broken, options),
                             vec![ast_builder::raise_statement("ABORT", Some(&message), None)],
                         )
                     })

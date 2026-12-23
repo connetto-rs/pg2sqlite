@@ -37,6 +37,8 @@ use crate::{
     impls::{
         batch_cache,
         object_name::{last_ident_value_or_display, resolve_key_parent, resolve_translation_table},
+        privileges::RoleTable,
+        role_set::RoleSet,
         session_variable::acting_role_and_deployment,
         translator_impls::{
             hidden_referenced_rows::runs_actions, off_replica::OffReplica, overlay,
@@ -220,9 +222,75 @@ pub(crate) fn function_writes<DB: sql_traits::traits::DatabaseLike>(
     Ok(chain.unreadable.is_none().then(|| chain.written.clone()))
 }
 
-/// Why the replica leaves `trigger` to the server, or `None` when it keeps
-/// it: what a statement its function chain runs finds decides a branch, a
-/// raise, an assigned or returned value, or `FOUND`, and the statement
+/// The roles the replica leaves a trigger to the server for.
+pub(crate) struct LeftToServer {
+    pub(crate) roles: RoleSet,
+    /// Why, naming the roles where the replica runs the trigger for others or
+    /// leaves it for several reasons.
+    pub(crate) reason: String,
+}
+
+/// The roles served the replica leaves `trigger` to the server for, as
+/// [`definer_hidden_read`] answers for each, or `None` when it runs it for
+/// all of them.
+///
+/// # Errors
+///
+/// Fails as [`definer_hidden_read`] does.
+pub(crate) fn left_to_server<'s, DB: sql_traits::traits::DatabaseLike>(
+    trigger: batch_cache::HeldTrigger<'s, DB>,
+    function: impl FnOnce() -> Result<Option<&'s DB::Function>, Error>,
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<LeftToServer>, Error> {
+    let timing = match trigger {
+        batch_cache::HeldTrigger::Written(trigger) => trigger.timing(),
+        batch_cache::HeldTrigger::Stored(trigger) => trigger.timing(),
+    };
+    if matches!(timing, Some(TriggerPeriod::InsteadOf))
+        || !schema.functions().any(|function| function.security_mode() == FunctionSecurity::Definer)
+    {
+        return Ok(None);
+    }
+    let Some((_, deployment)) = acting_role_and_deployment(schema, options)? else {
+        return Ok(None);
+    };
+    let Some(run) = trigger_chain(function()?, schema, options)? else { return Ok(None) };
+    if options.get_runtime_role_function().is_none() {
+        let reason = definer_hidden_read(trigger, &run, schema, options)?;
+        return Ok(reason.map(|reason| LeftToServer { roles: RoleSet::single(true), reason }));
+    }
+    let mut roles = RoleSet::empty(deployment.acting_roles().count());
+    let mut reasons: Vec<(String, Vec<&str>)> = Vec::new();
+    for (position, role) in deployment.acting_roles().enumerate() {
+        let acting = options.with_role_in_force(Some(role));
+        let Some(reason) = definer_hidden_read(trigger, &run, schema, &acting)? else { continue };
+        roles.insert(position);
+        match reasons.iter_mut().find(|(known, _)| *known == reason) {
+            Some((_, named)) => named.push(role),
+            None => reasons.push((reason, vec![role])),
+        }
+    }
+    let reason = match reasons.as_slice() {
+        [] => return Ok(None),
+        [(reason, _)] if roles.is_every() => reason.clone(),
+        reasons => {
+            reasons
+                .iter()
+                .map(|(reason, named)| {
+                    format!("for the acting role '{}', {reason}", named.join("', '"))
+                })
+                .collect::<Vec<_>>()
+                .join(", and ")
+        }
+    };
+    Ok(Some(LeftToServer { roles, reason }))
+}
+
+/// Why the replica leaves `trigger`, whose function runs `chain`, to the
+/// server for the role in force, or `None` when it keeps it: what a
+/// statement its function chain runs finds decides a branch, a raise, an
+/// assigned or returned value, or `FOUND`, and the statement
 /// reads, as the owner of a `SECURITY DEFINER` function in the chain, a
 /// table the replica leaves off, or a table the replica holds whose policies
 /// may hide rows from the acting role, reaching rows those policies may
@@ -253,42 +321,33 @@ pub(crate) fn function_writes<DB: sql_traits::traits::DatabaseLike>(
 ///
 /// # Errors
 ///
-/// Fails as [`chain::read`], [`OffReplica::of`], [`hiding_policies`]
-/// and [`TriggerLike::unconfined_definer_read`] do.
-pub(crate) fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
+/// Fails as [`OffReplica::of`], [`hiding_policies`] and
+/// [`TriggerLike::unconfined_definer_read`] do.
+fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
     trigger: batch_cache::HeldTrigger<'s, DB>,
-    function: impl FnOnce() -> Result<Option<&'s DB::Function>, Error>,
+    (function, chain): &(&'s DB::Function, Rc<chain::Chain>),
     schema: &'s DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    let timing = match trigger {
-        batch_cache::HeldTrigger::Written(trigger) => trigger.timing(),
-        batch_cache::HeldTrigger::Stored(trigger) => trigger.timing(),
-    };
-    if matches!(timing, Some(TriggerPeriod::InsteadOf))
-        || !schema.functions().any(|function| function.security_mode() == FunctionSecurity::Definer)
-    {
-        return Ok(None);
-    }
     let Some((role, deployment)) = acting_role_and_deployment(schema, options)? else {
         return Ok(None);
     };
-    let function = function()?;
-    let Some((_, chain)) = trigger_chain(function, schema, options)? else { return Ok(None) };
-    if let Some(reason) = decides_off_replica(&chain, schema, options)? {
+    if let Some(reason) = decides_off_replica(chain, schema, role, options)? {
         return Ok(Some(reason));
     }
-    if !decides_on_hidden_rows(&chain, schema, options)? {
+    if !decides_on_hidden_rows(chain, schema, options)? {
         return Ok(None);
     }
     let address = batch_cache::address(schema);
-    if let Some(kept) = options.batch_cache().borrow().unconfined_definer_reads.of(address, trigger)
+    let named = options.role_in_force().unwrap_or_default();
+    if let Some(kept) =
+        options.batch_cache().borrow().unconfined_definer_reads.of(address, named, trigger)
     {
         return Ok(kept.clone());
     }
     let facts = match trigger {
         batch_cache::HeldTrigger::Written(trigger) => {
-            crate::impls::written_trigger::written_facts(trigger, function, schema)
+            crate::impls::written_trigger::written_facts(trigger, Some(*function), schema)
         }
         batch_cache::HeldTrigger::Stored(trigger) => trigger.facts(schema),
     };
@@ -303,21 +362,22 @@ pub(crate) fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
         .map(unconfined_reason);
     let mut cache = options.batch_cache().borrow_mut();
     if cache.holds(address) {
-        cache.unconfined_definer_reads.keep(address, trigger, unconfined.clone());
+        cache.unconfined_definer_reads.keep(address, named, trigger, unconfined.clone());
     }
     Ok(unconfined)
 }
 
 /// Why the replica leaves a trigger running `chain` to the server when a
 /// deciding read of it, made as the owner of a `SECURITY DEFINER` function,
-/// reads a table left off the replica, which holds none of its rows.
+/// reads a table the role in force reads no row of.
 ///
 /// # Errors
 ///
-/// Fails as [`OffReplica::of`] does.
+/// Propagates a lookup failure.
 fn decides_off_replica<DB: sql_traits::traits::DatabaseLike>(
     chain: &chain::Chain,
     schema: &DB,
+    role: &DB::Role,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
     for read in chain.reads.iter().filter(|read| read.decides) {
@@ -328,14 +388,19 @@ fn decides_off_replica<DB: sql_traits::traits::DatabaseLike>(
         else {
             continue;
         };
-        if OffReplica::of_table(table, schema, options)?.is_none() {
+        if RoleTable::in_batch(table, Some(role), schema, options)?.reads_any() {
             continue;
         }
         let through: Vec<&str> = read.through.iter().map(String::as_str).collect();
+        let held = if OffReplica::of_table(table, schema, options)?.is_some() {
+            "the replica leaves off"
+        } else {
+            "the replica holds for other roles"
+        };
         let table = table.table_name();
         return Ok(Some(format!(
             "{} decides on what it reads of {table} as the owner of SECURITY DEFINER {definer}(), \
-             while the acting role reads no row of {table}, which the replica leaves off",
+             while the acting role reads no row of {table}, which {held}",
             called_through(&through)
         )));
     }
@@ -505,8 +570,8 @@ pub(crate) fn replica_filled<'o, DB: sql_traits::traits::DatabaseLike>(
 
 /// The `BEFORE` row triggers the batch leaves on the table `key` names that
 /// assign fields of `NEW`, those the replica leaves to the server when
-/// `left_out` and those it runs otherwise. One the acting role never fires is
-/// neither.
+/// `left_out` and those it runs otherwise, for the role in force. One the
+/// acting role never fires is neither.
 ///
 /// # Errors
 ///
@@ -527,11 +592,9 @@ pub(crate) fn fillers<'o, DB: sql_traits::traits::DatabaseLike>(
             || trigger.period != Some(TriggerPeriod::Before)
             || !trigger.row_level
             || !writes_row
-            || match options.left_out_trigger(&trigger.name, &trigger.table, &trigger.folded_name) {
-                None => left_out,
-                Some(LeftOut::ToServer) => !left_out,
-                Some(LeftOut::Unfired) => true,
-            }
+            || options.left_out_trigger(&trigger.name, &trigger.table, &trigger.folded_name)
+                == Some(LeftOut::Unfired)
+            || options.leaves_to_server_in_force(&trigger.name) != left_out
         {
             continue;
         }

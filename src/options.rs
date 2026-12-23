@@ -16,6 +16,7 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         request_zone::{RequestZone, ZoneUnavailable},
+        role_set::RoleSet,
         translator_impls::{
             array::WholeRow,
             helper_answers::HelperSets,
@@ -263,9 +264,10 @@ pub(crate) struct PrewalkCatalogs {
     fts_indexes: Vec<(String, String)>,
     declared_object_names: Vec<String>,
     trigger_function_names: Vec<String>,
-    /// The names of the triggers the replica leaves to the server, which
-    /// never reach SQLite.
-    left_out_trigger_names: Vec<String>,
+    /// The names of the triggers the replica leaves to the server, each with
+    /// the roles it does so for. One left for every role never reaches
+    /// SQLite.
+    left_out_triggers: Vec<(String, RoleSet)>,
     /// The triggers, by table and folded name, the acting role fires in no
     /// schema of the batch holding them.
     unfired_triggers: BTreeSet<(TableKey, String)>,
@@ -453,6 +455,9 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// give it, which `NEW` and `OLD` read whole.
     trigger_rows: Option<TriggerRows<'a, DB>>,
     trigger_catalog: Option<&'a [TableTrigger]>,
+    /// The roles the trigger being translated fires for, where the replica
+    /// leaves it to the server for the others.
+    firing_roles: Option<&'a RoleSet>,
     /// The addresses of the `FROM` items of the query being translated that
     /// a row-locking clause covers, which PostgreSQL filters by the `UPDATE`
     /// policies as well. Only a node of that query matches one, so a context
@@ -555,6 +560,7 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     inlined_body: Option<&'a InlinedBody<'a, DB>>,
     trigger_rows: Option<TriggerRows<'a, DB>>,
     trigger_catalog: Option<&'a [TableTrigger]>,
+    firing_roles: Option<&'a RoleSet>,
     locked: &'a [usize],
     locks_whole_query: bool,
     declaration: Option<Declaration<'a, DB>>,
@@ -583,6 +589,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             inlined_body: context.inlined_body,
             trigger_rows: context.trigger_rows,
             trigger_catalog: context.trigger_catalog,
+            firing_roles: context.firing_roles,
             locked: context.locked,
             locks_whole_query: context.locks_whole_query,
             declaration: context.declaration,
@@ -619,6 +626,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             inlined_body: self.inlined_body,
             trigger_rows: self.trigger_rows,
             trigger_catalog: self.trigger_catalog,
+            firing_roles: self.firing_roles,
             locked: self.locked,
             locks_whole_query: self.locks_whole_query,
             declaration: self.declaration,
@@ -654,6 +662,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             inlined_body: None,
             trigger_rows: None,
             trigger_catalog: None,
+            firing_roles: None,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
@@ -947,6 +956,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.running_as = None;
         fields.inlined_body = None;
         fields.trigger_rows = None;
+        fields.firing_roles = None;
         fields.locked = &[];
         fields.locks_whole_query = false;
         fields.declaration = None;
@@ -1071,6 +1081,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             inlined_body: self.inlined_body,
             trigger_rows: None,
             trigger_catalog: None,
+            firing_roles: self.firing_roles,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
@@ -1423,9 +1434,60 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.catalogs.shared_slot_triggers.contains(key)
     }
 
-    /// Registers `name` as a trigger the replica leaves to the server.
-    pub(crate) fn add_left_out_trigger_name(&mut self, name: &str) {
-        self.catalogs.to_mut().left_out_trigger_names.push(name.to_owned());
+    /// Registers `name` as a trigger the replica leaves to the server for
+    /// `roles`.
+    pub(crate) fn add_left_out_trigger(&mut self, name: String, roles: RoleSet) {
+        self.catalogs.to_mut().left_out_triggers.push((name, roles));
+    }
+
+    /// Whether the replica leaves the trigger `name` to the server for every
+    /// role.
+    fn leaves_to_server(&self, name: &str) -> bool {
+        self.catalogs.left_out_triggers.iter().any(|(left, roles)| left == name && roles.is_every())
+    }
+
+    /// Whether the replica leaves the trigger `name` to the server for the
+    /// role in force.
+    pub(crate) fn leaves_to_server_in_force(&self, name: &str) -> bool {
+        let position = self.position_in_force();
+        self.catalogs.left_out_triggers.iter().any(|(left, roles)| {
+            left == name && position.is_some_and(|position| roles.holds(position))
+        })
+    }
+
+    /// Whether the replica leaves a trigger on the table `key` names to the
+    /// server for some of the roles served and runs it for the others.
+    pub(crate) fn splits_trigger_of(&self, key: &TableKey) -> bool {
+        self.batch_triggers().iter().any(|trigger| {
+            trigger.table == *key
+                && !self.leaves_to_server(&trigger.name)
+                && self.catalogs.left_out_triggers.iter().any(|(left, _)| *left == trigger.name)
+        })
+    }
+
+    /// The position of the role in force among the ones the translation
+    /// serves, `None` where none is.
+    pub(crate) fn position_in_force(&self) -> Option<usize> {
+        let role = self.role_in_force()?;
+        if self.get_runtime_role_function().is_none() {
+            return Some(0);
+        }
+        self.get_deployment()?.acting_roles().position(|acting| acting == role)
+    }
+
+    /// The same context translating a trigger that fires for `roles` alone,
+    /// or for every role when it is `None`.
+    pub(crate) fn firing_for<'s>(
+        &'s self,
+        roles: Option<&'s RoleSet>,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.firing_roles = roles;
+        fields.into_context(self.scope, self.outer)
+    }
+
+    pub(crate) const fn firing_roles(&self) -> Option<&'a RoleSet> {
+        self.firing_roles
     }
 
     /// Registers the triggers the acting role never fires, `always` those it
@@ -1459,8 +1521,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
 
     /// Why the replica leaves the trigger `name` on `table` off, as
     /// [`Self::is_left_out_trigger`] reads its arguments, to the server where
-    /// it does so for any schema of the batch, and since the acting role
-    /// never fires it where it fires it in no schema holding it.
+    /// it does so for every role in any schema of the batch, and since the
+    /// acting role never fires it where it fires it in no schema holding it.
     #[must_use]
     pub(crate) fn left_out_trigger(
         &self,
@@ -1469,7 +1531,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         folded: &str,
     ) -> Option<LeftOut> {
         let catalogs = &self.catalogs;
-        if catalogs.left_out_trigger_names.iter().any(|left| left == name) {
+        if self.leaves_to_server(name) {
             Some(LeftOut::ToServer)
         } else if catalogs.unfired_triggers.iter().any(|(on, held)| on == table && held == folded) {
             Some(LeftOut::Unfired)
@@ -1489,7 +1551,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     ) -> bool {
         let as_written = crate::impls::object_name::last_ident_value_or_display(name);
         let folded = crate::impls::translator_impls::trigger_slots::folded(name);
-        self.catalogs.left_out_trigger_names.contains(&as_written)
+        self.leaves_to_server(&as_written)
             || self
                 .catalogs
                 .ever_unfired_triggers
@@ -1760,6 +1822,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             inlined_body: None,
             trigger_rows: None,
             trigger_catalog: None,
+            firing_roles: None,
             locked: &[],
             locks_whole_query: false,
             declaration: None,

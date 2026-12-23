@@ -105,6 +105,7 @@ impl BatchCache {
             chains: core::mem::take(&mut self.chains),
             role_tables: core::mem::take(&mut self.role_tables),
             row_answers: core::mem::take(&mut self.row_answers),
+            unconfined_definer_reads: core::mem::take(&mut self.unconfined_definer_reads),
             keys: core::mem::take(&mut self.keys),
             key_indexes: core::mem::take(&mut self.key_indexes),
             key_classes: core::mem::take(&mut self.key_classes),
@@ -119,6 +120,7 @@ impl BatchCache {
         self.chains = kept.chains;
         self.role_tables = kept.role_tables;
         self.row_answers = kept.row_answers;
+        self.unconfined_definer_reads = kept.unconfined_definer_reads;
         self.keys = kept.keys;
         self.key_indexes = kept.key_indexes;
         self.key_classes = kept.key_classes;
@@ -133,6 +135,7 @@ pub(crate) struct RoleIndependent {
     chains: Chains,
     role_tables: RoleTables,
     row_answers: RowAnswers,
+    unconfined_definer_reads: UnconfinedDefinerReads,
     keys: KeptKeys,
     key_indexes: KeyIndexes,
     key_classes: KeyClasses,
@@ -478,10 +481,10 @@ impl BodyCaptures {
 /// Why each trigger's confined definer read proof leaves it to the server,
 /// or `None` where the proof keeps it, by the address of the schema it was
 /// proved against and the trigger, as written or by the address of the one
-/// the schema stores. Past the trigger and the schema, the proof reads only
-/// the acting role and the deployment the batch's options name.
+/// the schema stores, and by the acting role. Past those, the proof reads
+/// only the deployment the batch's options name.
 #[derive(Default, Clone)]
-pub(crate) struct UnconfinedDefinerReads(BTreeMap<usize, HeldReads>);
+pub(crate) struct UnconfinedDefinerReads(BTreeMap<(usize, String), HeldReads>);
 
 /// The reads [`UnconfinedDefinerReads`] keeps against one schema.
 #[derive(Default, Clone)]
@@ -508,27 +511,29 @@ impl<DB: sql_traits::traits::DatabaseLike> Clone for HeldTrigger<'_, DB> {
 impl<DB: sql_traits::traits::DatabaseLike> Copy for HeldTrigger<'_, DB> {}
 
 impl UnconfinedDefinerReads {
-    /// What is kept for `trigger` against `schema`.
+    /// What is kept for `trigger` against `schema` acting as `role`.
     pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
         &self,
         schema: usize,
+        role: &str,
         trigger: HeldTrigger<'_, DB>,
     ) -> Option<&Option<String>> {
-        let held = self.0.get(&schema)?;
+        let held = self.0.get(&(schema, role.to_owned()))?;
         match trigger {
             HeldTrigger::Written(trigger) => held.written.get(trigger),
             HeldTrigger::Stored(trigger) => held.stored.get(&address(trigger)),
         }
     }
 
-    /// Keeps `unconfined` for `trigger` against `schema`.
+    /// Keeps `unconfined` for `trigger` against `schema` acting as `role`.
     pub(crate) fn keep<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         schema: usize,
+        role: &str,
         trigger: HeldTrigger<'_, DB>,
         unconfined: Option<String>,
     ) {
-        let held = self.0.entry(schema).or_default();
+        let held = self.0.entry((schema, role.to_owned())).or_default();
         match trigger {
             HeldTrigger::Written(trigger) => held.written.insert(trigger.clone(), unconfined),
             HeldTrigger::Stored(trigger) => held.stored.insert(address(trigger), unconfined),

@@ -30,6 +30,7 @@ use crate::{
         },
         privileges::names_table_with_backing,
         query_builder::{plain_table_with_joins, single_expr_query},
+        role_set::for_roles,
         shared_helpers::ColumnRewrites,
     },
     traits::translator::TranslatorWithContext,
@@ -953,6 +954,10 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             .as_ref()
             .map(|cond| cond.translate_with_warnings(schema, options, emit))
             .transpose()?;
+        let translated_cond = match options.firing_roles() {
+            Some(roles) => for_roles(roles, translated_cond, options),
+            None => translated_cond,
+        };
         let marker = super::reentry::marker_table(&source_table_name);
         let identity = if is_maintenance_trigger
             || (plain && events.iter().any(|event| matches!(event, TriggerEvent::Update(_))))
