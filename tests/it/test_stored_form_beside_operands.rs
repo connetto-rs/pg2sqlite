@@ -1,0 +1,238 @@
+//! A literal or a bound parameter beside a computed operand, or inside a row,
+//! is compared in the form the replica stores, so a query and a policy answer
+//! the rows PostgreSQL 18 answers.
+
+use std::fmt::Write as _;
+
+use diesel::{RunQueryDsl, SqliteConnection, connection::SimpleConnection, sql_types::Text};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
+
+use crate::helpers::{
+    apply_translated_ddl, apply_translated_ddl_parserdb, catalogs::translate_on_server, deployment,
+    establish_connection, postgres::ServerDatabase, run_translated::run_translated_utc,
+};
+
+const OWNER: &str = "f7d8be13-2a72-5104-bd02-7a5964737a91";
+
+const COLUMNS: &str = "(id INT PRIMARY KEY, ts TIMESTAMPTZ, tsn TIMESTAMP, d DATE, tm TIME, \
+                       owner UUID, flag BOOLEAN)";
+
+const ROWS: &str = "
+ (1, '2026-01-02 00:00:00+00', '2026-01-02 00:00:00', '2026-01-02', '10:00:00',
+  'f7d8be13-2a72-5104-bd02-7a5964737a91', true),
+ (2, '2026-01-03 00:00:00+00', '2026-01-03 00:00:00', '2026-01-03', '11:00:00',
+  'f7d8be13-2a72-5104-bd02-7a5964737a92', false),
+ (3, NULL, NULL, NULL, NULL, NULL, NULL)";
+
+#[derive(diesel::QueryableByName)]
+struct Id {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    id: i32,
+}
+
+fn ids(rows: Vec<Id>) -> Vec<i32> {
+    rows.into_iter().map(|row| row.id).collect()
+}
+
+fn options() -> Pg2SqliteOptions {
+    deployment::utc_request().with_uuid_representation(UuidRepresentation::Blob)
+}
+
+/// The conditions written with literals alone, each with the rows it holds
+/// for.
+const LITERALS: &[(&str, &[i32])] = &[
+    ("COALESCE(ts, '2026-01-02 02:00:00+02') = '2026-01-02 00:00:00+00'", &[1, 3]),
+    (
+        "COALESCE(ts, '2026-01-02 02:00:00+02'::timestamptz) = '2026-01-02 00:00:00+00'::timestamptz",
+        &[1, 3],
+    ),
+    ("COALESCE(tsn, '2026-1-2') = '2026-01-02 00:00:00'", &[1, 3]),
+    ("COALESCE(d, '2026-1-2') = '2026-01-02'", &[1, 3]),
+    ("COALESCE(tm, '10:00') = '10:00:00'", &[1, 3]),
+    (
+        "CASE WHEN id = 3 THEN '2026-01-02 02:00:00+02' ELSE ts END = '2026-01-02 00:00:00+00'",
+        &[1, 3],
+    ),
+    ("CASE WHEN id = 3 THEN '2026-1-2' ELSE d END = '2026-01-02'", &[1, 3]),
+    ("CASE d WHEN '2026-1-2' THEN true ELSE false END", &[1]),
+    ("CASE ts WHEN '2026-01-02 02:00:00+02' THEN true ELSE false END", &[1]),
+    ("CASE ts WHEN '2026-01-02 02:00:00+02'::timestamptz THEN true ELSE false END", &[1]),
+    ("NULLIF(ts, '2026-01-02 02:00:00+02') IS NULL", &[1, 3]),
+    ("NULLIF(ts, '2026-01-02 02:00:00+02'::timestamptz) IS NULL", &[1, 3]),
+    ("GREATEST(d, '2026-1-2') = '2026-01-02'", &[1, 3]),
+    ("(id, owner) = (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')", &[1]),
+    (
+        "(id, owner) IN ((1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91'))",
+        &[1],
+    ),
+    ("(id, d) = (1, '2026-1-2')", &[1]),
+    ("(id, ts) = (1, '2026-01-02 02:00:00+02')", &[1]),
+    ("(id, flag) = (1, 'true')", &[1]),
+    // The same operands in the other constructs giving a literal its type.
+    ("LEAST(d, '2026-1-2') = '2026-01-02'", &[1, 2, 3]),
+    ("COALESCE(d, '2026-1-2') BETWEEN '2026-1-1' AND '2026-1-2'", &[1, 3]),
+    ("COALESCE(d, '2026-1-2') IN ('2026-1-2', '2026-1-9')", &[1, 3]),
+    ("COALESCE(d, '2026-1-2') IS DISTINCT FROM '2026-1-2'", &[2]),
+    ("COALESCE(ts, '2026-1-2') = '2026-1-2'", &[1, 3]),
+    ("(id, d) <> (1, '2026-1-2')", &[2, 3]),
+    ("(1, '2026-1-2') = (id, d)", &[1]),
+    ("(id, COALESCE(d, '2026-1-2')) IN ((1, '2026-1-2'), (3, '2026-1-2'))", &[1, 3]),
+    // Each comparison settles its own literal.
+    ("CASE d WHEN '2026-1-2' THEN true WHEN ts THEN false END", &[1]),
+    ("(id, d) IN ((1, '2026-1-2'), (9, tsn))", &[1]),
+    ("id = 3 AND COALESCE(d, ts, '2026-1-2') = '2026-1-2'", &[3]),
+];
+
+/// The conditions reading `$1`, bound to [`OWNER`], each with the rows it
+/// holds for.
+const PARAMETERS: &[(&str, &[i32])] = &[
+    ("COALESCE(owner, '00000000-0000-0000-0000-000000000000'::uuid) = $1", &[1]),
+    ("COALESCE(owner, '00000000-0000-0000-0000-000000000000'::uuid) <> $1", &[2, 3]),
+    ("COALESCE(owner, '00000000-0000-0000-0000-000000000000'::uuid) IN ($1)", &[1]),
+    ("COALESCE(owner, $1) = 'f7d8be13-2a72-5104-bd02-7a5964737a91'::uuid", &[1, 3]),
+    ("NULLIF(owner, $1) IS NULL", &[1, 3]),
+    ("CASE WHEN id > 0 THEN owner END = $1", &[1]),
+    ("(SELECT owner) = $1", &[1]),
+    ("(id, owner) = (1, $1)", &[1]),
+    ("owner = $1", &[1]),
+    ("COALESCE(owner, $1) = $1", &[1, 3]),
+    ("(id, owner) IN ((1, $1), (2, $1))", &[1]),
+    ("COALESCE(owner, '00000000-0000-0000-0000-000000000000') = $1::uuid", &[1]),
+];
+
+/// The replica holding `batch` as translated over the server's catalog.
+fn apply_on_server(batch: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
+    let script = translate_on_server(batch, options).expect("translate");
+    let mut replica = establish_connection();
+    script.register_functions(&mut replica).expect("the helpers register");
+    for statement in script.iter() {
+        // Emitted DDL is not expressible via the typed DSL.
+        diesel::sql_query(statement.to_string())
+            .execute(&mut replica)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    replica
+}
+
+/// The conditions a query answers other rows for, `$1` bound to [`OWNER`],
+/// each translated alike over both catalogs.
+fn misread_by_queries(conditions: &[(&str, &[i32])]) -> Vec<String> {
+    let batch =
+        deployment::utc_script(&format!("CREATE TABLE t {COLUMNS}; INSERT INTO t VALUES {ROWS};"));
+    let mut server = ServerDatabase::empty();
+    server
+        .connection()
+        .batch_execute(&format!("SET TimeZone = 'UTC'; {batch}"))
+        .expect("PostgreSQL takes the batch");
+    let read_catalog = server.catalog(["public"]);
+    let parsed = Pg2Sqlite::default().sql(&batch).expect("parse").build_schema().expect("a schema");
+    let mut replica = apply_translated_ddl(&batch, &options());
+    let mut misread = Vec::new();
+    for (index, (condition, expected)) in conditions.iter().enumerate() {
+        let query = format!("SELECT id FROM t WHERE {condition} ORDER BY id");
+        let (parameter, argument) = if condition.contains("$1") {
+            ("(uuid)", format!("('{OWNER}')"))
+        } else {
+            ("", String::new())
+        };
+        server
+            .connection()
+            .batch_execute(&format!("PREPARE q{index}{parameter} AS {query}"))
+            .unwrap_or_else(|error| panic!("{condition}: {error}"));
+        let on_server = ids(diesel::sql_query(format!("EXECUTE q{index}{argument}"))
+            .load(server.connection())
+            .unwrap_or_else(|error| panic!("{condition}: {error}")));
+        assert_eq!(on_server, *expected, "PostgreSQL answers {condition}");
+        let source = Pg2Sqlite::default().sql(&query).expect("parse");
+        let translated =
+            source.translate_to_sql_with_schema(&parsed, &options()).expect("translate");
+        assert_eq!(
+            source.translate_to_sql_with_schema(&read_catalog, &options()).expect("translate"),
+            translated,
+            "the catalogs translate {condition} differently"
+        );
+        let translated = translated.into_vec().pop().expect("a query");
+        let on_replica = if parameter.is_empty() {
+            diesel::sql_query(&translated).load(&mut replica)
+        } else {
+            diesel::sql_query(&translated).bind::<Text, _>(OWNER).load(&mut replica)
+        };
+        let on_replica = ids(on_replica.unwrap_or_else(|error| panic!("{translated}: {error}")));
+        if on_replica != *expected {
+            misread.push(format!("{condition}: {on_replica:?}, not {expected:?}\n  {translated}"));
+        }
+    }
+    misread
+}
+
+#[test]
+fn a_query_compares_a_literal_in_the_stored_form() {
+    let misread = misread_by_queries(LITERALS);
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
+fn a_query_compares_a_bound_uuid_in_the_stored_form() {
+    let misread = misread_by_queries(PARAMETERS);
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
+fn a_policy_compares_a_literal_in_the_stored_form() {
+    let mut batch = String::new();
+    for (table, (condition, _)) in LITERALS.iter().enumerate() {
+        write!(
+            batch,
+            "CREATE TABLE t{table} {COLUMNS};
+             GRANT SELECT, INSERT ON t{table} TO app;
+             INSERT INTO t{table} VALUES {ROWS};
+             ALTER TABLE t{table} ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY writable ON t{table} FOR INSERT TO app WITH CHECK (true);
+             CREATE POLICY readable ON t{table} FOR SELECT TO app USING ({condition});"
+        )
+        .expect("a string takes any text");
+    }
+    let batch = deployment::utc_script(&batch);
+    let mut server = ServerDatabase::empty();
+    server
+        .connection()
+        .batch_execute(&format!("SET TimeZone = 'UTC'; {batch} SET ROLE app;"))
+        .expect("PostgreSQL takes the batch");
+    let options = options().with_acting_role("app").with_rls_audit_table_name("rls_audit");
+    // PostgreSQL stores a comparison of rows as one of their fields, so the
+    // two catalogs translate it to different SQL answering the same rows.
+    let mut replicas = [
+        ("ParserDB", apply_translated_ddl_parserdb(&batch, &options)),
+        ("the server", apply_on_server(&batch, &options)),
+    ];
+    let mut misread = Vec::new();
+    for (table, (condition, expected)) in LITERALS.iter().enumerate() {
+        let query = format!("SELECT id FROM t{table} ORDER BY id");
+        let on_server =
+            ids(diesel::sql_query(&query).load(server.connection()).expect("PostgreSQL reads"));
+        assert_eq!(on_server, *expected, "PostgreSQL answers {condition}");
+        for (catalog, replica) in &mut replicas {
+            let on_replica = ids(diesel::sql_query(&query).load(replica).expect("the view reads"));
+            if on_replica != *expected {
+                misread
+                    .push(format!("{condition} over {catalog}: {on_replica:?}, not {expected:?}"));
+            }
+        }
+    }
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
+fn a_date_beside_an_instant_keeps_the_time_of_day() {
+    for (condition, expected) in [
+        ("today IN (now())", "0"),
+        ("today BETWEEN now() AND now()", "0"),
+        ("today IS DISTINCT FROM now()", "1"),
+    ] {
+        let rows = run_translated_utc(&format!(
+            "CREATE TABLE days (today DATE); INSERT INTO days VALUES (CURRENT_DATE);
+             SELECT {condition} FROM days;"
+        ));
+        assert_eq!(rows, [Some(expected.to_owned())], "{condition}");
+    }
+}
