@@ -933,6 +933,15 @@ struct PreparedStatements<'a, DB: crate::catalog::Catalog> {
     client_functions: Vec<HelperFunction>,
 }
 
+/// A role and what the translation acting as it answers.
+pub(crate) type RoleTranslation<'r> = (
+    &'r str,
+    Result<
+        (crate::warnings::TranslationReport, crate::manifest::TranslationManifest),
+        crate::errors::Error,
+    >,
+);
+
 /// Each statement's emitted statements and the warnings the translation
 /// raised.
 type TranslatedUnits = (Vec<Vec<Statement>>, Vec<crate::warnings::TranslationWarning>);
@@ -2435,6 +2444,24 @@ impl Pg2Sqlite {
         Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
         crate::errors::Error,
     > {
+        self.translate_each_role_over(options, roles, open, |_, translations| {
+            translations.map(|(_, translation)| translation).collect()
+        })
+    }
+
+    /// What `collect` answers from the catalog the batch ends at and the
+    /// translation acting as each of `roles`, made as `collect` asks for it,
+    /// applying the batch once to what `open` answers.
+    pub(crate) fn translate_each_role_over<'r, T, I: Ingestion>(
+        &self,
+        options: &Pg2SqliteOptions,
+        roles: impl IntoIterator<Item = &'r str>,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
+        collect: impl FnOnce(
+            &Rc<I::Catalog>,
+            &mut dyn Iterator<Item = RoleTranslation<'r>>,
+        ) -> Result<T, crate::errors::Error>,
+    ) -> Result<T, crate::errors::Error> {
         let mut roles = roles.into_iter().peekable();
         if let (Some(function), Some(role)) = (options.get_runtime_role_function(), roles.peek()) {
             return Err(crate::impls::session_variable::runtime_role_beside(function, role));
@@ -2452,7 +2479,7 @@ impl Pg2Sqlite {
                         Self::translate_schema(prepared, None, shared, Self::manifest)?;
                     Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
                 },
-                |translations| translations.map(|(_, translation)| translation).collect(),
+                |translations| collect(&prepared.schema, translations),
             )
         })
     }

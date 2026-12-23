@@ -125,8 +125,9 @@ arbitrary = ["dep:arbitrary", "pg2sqlite-runtime/arbitrary"]
 # `JsonbFunctions::register`, `CaseFoldFunctions::register` and `Script::register_functions` on a diesel `SqliteConnection`.
 diesel = ["dep:diesel", "pg2sqlite-runtime/diesel"]
 # `parity::replay`, answering rls-parity's row-level security cases, which
-# sql-traits ships behind `parity-fixtures`, on the SQLite replica.
-parity = ["std", "diesel", "sql-traits/parity-fixtures"]
+# sql-traits ships behind `parity-fixtures`, on the SQLite replica translated
+# over the PostgreSQL server the case's schema runs on.
+parity = ["diesel", "postgres", "sql-traits/parity-fixtures"]
 # `Pg2Sqlite::on_server`, translating a batch over the catalog of the
 # PostgreSQL server it runs on.
 postgres = ["std", "dep:pg_diesel", "dep:diesel", "diesel/postgres"]

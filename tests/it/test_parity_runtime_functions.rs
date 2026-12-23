@@ -2,10 +2,12 @@
 //! name, so a schema reading `lower`, `upper` or `~` loads.
 
 use pg2sqlite::{
-    parity::{Probe, case_options, replay},
+    parity::{Probe, case_options},
     prelude::{CaseFoldFunctions, Pg2SqliteOptions, RegexFunctions},
 };
 use sql_traits::parity::{Answer, Case};
+
+use crate::helpers::parity::replay;
 
 /// A table whose `CHECK` constraint reads `check`, seeded with one row.
 fn checked_case(check: &str) -> Case {

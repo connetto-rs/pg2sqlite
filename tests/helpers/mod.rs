@@ -5,6 +5,7 @@ pub mod catalogs;
 pub mod deployment;
 pub mod emitted_corpus;
 pub mod jsonb_functions;
+pub mod parity;
 pub mod postgres;
 pub mod raising;
 pub mod raw_query;
