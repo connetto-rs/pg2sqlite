@@ -95,7 +95,7 @@ pub(crate) fn resolve<DB: sql_traits::traits::DatabaseLike>(
     let zone = deployment
         .resolve(schema)
         .and_then(|resolved| {
-            match options.get_acting_role() {
+            match options.role_in_force() {
                 Some(acting_role) => resolved.time_zone(acting_role),
                 None => resolved.login_time_zone(),
             }

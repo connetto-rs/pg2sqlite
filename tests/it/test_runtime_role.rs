@@ -1,0 +1,456 @@
+//! One translation serving every acting role of the deployment, the role read
+//! from a function each connection registers.
+
+use core::cell::{Cell, RefCell};
+
+use diesel::SqliteConnection;
+use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, Script, Translator};
+use sql_traits::structs::Deployment;
+use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+use crate::helpers::{
+    self,
+    catalogs::{BothCatalogs, on_server},
+    raw_query::{execute, query_value},
+};
+
+diesel::define_sql_function! {
+    /// The role the connection acts as.
+    fn request_role() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
+
+diesel::define_sql_function! {
+    /// Whether the current write is exempt from the policies.
+    fn write_is_exempt() -> diesel::sql_types::Bool;
+}
+
+thread_local! {
+    static ROLE: RefCell<Option<String>> = const { RefCell::new(None) };
+    static EXEMPT: Cell<bool> = const { Cell::new(false) };
+}
+
+const ROLES: &str = "CREATE ROLE gateway; CREATE ROLE alice; CREATE ROLE bob;";
+
+const NOTES: &str = "
+CREATE TABLE notes (id INT PRIMARY KEY, author TEXT NOT NULL, body TEXT NOT NULL);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY notes_own ON notes USING (author = current_user) WITH CHECK (author = current_user);
+GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO alice, bob;";
+
+/// A deployment logging in as `gateway` and acting as `alice` or `bob`.
+fn served_roles() -> Deployment {
+    Deployment::new("gateway", ["alice", "bob"], []).expect("a valid deployment")
+}
+
+fn options() -> Pg2SqliteOptions {
+    Pg2SqliteOptions::default()
+        .with_deployment(served_roles())
+        .with_runtime_role_function("request_role")
+        .with_rls_audit_table_name("rls_audit")
+        .with_rls_exemption_function("write_is_exempt")
+}
+
+/// The batch declaring the roles and running `sql`.
+fn batch(sql: &str) -> BothCatalogs {
+    BothCatalogs::default().sql(ROLES).and_then(|batch| batch.sql(sql)).expect("parse")
+}
+
+/// The refusal translating `sql` raises over both catalogs.
+fn refusal(sql: &str, options: &Pg2SqliteOptions) -> String {
+    match batch(sql).translate(options) {
+        Ok(script) => panic!("translated to {}", joined(&script)),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn joined(script: &Script) -> String {
+    script.iter().map(ToString::to_string).collect::<Vec<_>>().join(";\n")
+}
+
+/// A replica of `sql`, whose connection answers its role from [`act_as`].
+fn replica(sql: &str) -> SqliteConnection {
+    let script = batch(sql).translate(&options()).unwrap_or_else(|error| panic!("{error}"));
+    let mut connection = helpers::establish_connection();
+    request_role_utils::register_nondeterministic_impl(&mut connection, || {
+        ROLE.with_borrow(Clone::clone)
+    })
+    .expect("register request_role");
+    write_is_exempt_utils::register_nondeterministic_impl(&mut connection, || EXEMPT.get())
+        .expect("register write_is_exempt");
+    for statement in script.iter() {
+        let statement = statement.to_string();
+        execute(&mut connection, &statement, [])
+            .unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    connection
+}
+
+/// Makes the connections of this thread act as `role`.
+fn act_as(role: Option<&str>) {
+    ROLE.set(role.map(str::to_owned));
+}
+
+/// Runs `sql` as a delivery the policies do not bind.
+fn deliver(connection: &mut SqliteConnection, sql: &str) {
+    EXEMPT.set(true);
+    let written = execute(connection, sql, []);
+    EXEMPT.set(false);
+    written.unwrap_or_else(|error| panic!("{error}\n{sql}"));
+}
+
+fn count(connection: &mut SqliteConnection, sql: &str) -> i64 {
+    query_value(connection, sql, []).unwrap_or_else(|error| panic!("{error}\n{sql}"))
+}
+
+/// A replica of [`NOTES`] holding a note of each acting role and one of a role
+/// the deployment does not declare.
+fn notes() -> SqliteConnection {
+    let mut connection = replica(NOTES);
+    act_as(Some("alice"));
+    deliver(
+        &mut connection,
+        "INSERT INTO notes_rls (id, author, body) \
+         VALUES (1, 'alice', 'a'), (2, 'bob', 'b'), (3, 'mallory', 'm')",
+    );
+    connection
+}
+
+#[test]
+fn one_script_serves_every_acting_role() {
+    let mut connection = notes();
+    for (role, own, other, new) in [("alice", 1, 2, 10), ("bob", 2, 1, 11)] {
+        act_as(Some(role));
+        assert_eq!(count(&mut connection, "SELECT count(*) FROM notes"), 1, "{role}");
+        assert_eq!(count(&mut connection, "SELECT id FROM notes"), own, "{role}");
+        execute(&mut connection, "UPDATE notes SET body = 'by ' || author", []).expect("update");
+        execute(&mut connection, &format!("DELETE FROM notes WHERE id = {other}"), [])
+            .expect("the delete skips the row the policy hides");
+        execute(
+            &mut connection,
+            &format!("INSERT INTO notes (id, author, body) VALUES ({new}, '{role}', 'n')"),
+            [],
+        )
+        .expect("a note of its own");
+        let error = execute(
+            &mut connection,
+            "INSERT INTO notes (id, author, body) VALUES (20, 'mallory', 'n')",
+            [],
+        )
+        .expect_err("a note of another author");
+        assert!(error.to_string().contains("row-level security"), "{role}: {error}");
+    }
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM notes_rls"), 5);
+    assert_eq!(
+        count(&mut connection, "SELECT count(*) FROM notes_rls WHERE body = 'by ' || author"),
+        2
+    );
+}
+
+#[test]
+fn an_unknown_role_reads_and_writes_nothing() {
+    let mut connection = notes();
+    for role in [Some("mallory"), Some("gateway"), Some("ALICE"), Some(""), None] {
+        act_as(role);
+        for statement in [
+            "SELECT count(*) FROM notes",
+            "UPDATE notes SET body = 'taken'",
+            "DELETE FROM notes",
+            "INSERT INTO notes (id, author, body) VALUES (30, 'mallory', 'n')",
+        ] {
+            let error = query_value::<i64>(&mut connection, statement, [])
+                .expect_err("an unknown role is refused");
+            assert!(
+                error.to_string().contains("request_role() answers no acting role"),
+                "{role:?} running {statement}: {error}"
+            );
+        }
+    }
+    assert_eq!(
+        count(&mut connection, "SELECT count(*) FROM notes_rls WHERE length(body) = 1"),
+        3,
+        "no write went through"
+    );
+}
+
+#[test]
+fn a_negated_policy_hides_every_row_from_an_unknown_role() {
+    let mut connection = replica(
+        "CREATE TABLE reviews (id INT PRIMARY KEY, author TEXT);
+         ALTER TABLE reviews ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY others ON reviews USING (author IS DISTINCT FROM current_user);
+         GRANT SELECT ON reviews TO alice, bob;",
+    );
+    act_as(Some("alice"));
+    deliver(
+        &mut connection,
+        "INSERT INTO reviews_rls (id, author) VALUES (1, 'alice'), (2, 'bob')",
+    );
+    assert_eq!(count(&mut connection, "SELECT id FROM reviews"), 2);
+    act_as(None);
+    query_value::<i64>(&mut connection, "SELECT id FROM reviews", [])
+        .expect_err("a connection answering no role is refused");
+}
+
+#[test]
+fn every_spelling_of_the_acting_role_reads_the_function() {
+    let mut connection = replica(
+        "CREATE TABLE marks (id INT PRIMARY KEY);
+         GRANT SELECT ON marks TO alice, bob;
+         CREATE VIEW readings AS SELECT current_user::text AS a, current_role::text AS b,
+           user::text AS c, current_setting('role') AS d, session_user::text AS e;
+         GRANT SELECT ON readings TO alice, bob;",
+    );
+    for role in ["alice", "bob"] {
+        act_as(Some(role));
+        for column in ["a", "b", "c", "d"] {
+            let read: String =
+                query_value(&mut connection, &format!("SELECT {column} FROM readings"), [])
+                    .unwrap_or_else(|error| panic!("{column}: {error}"));
+            assert_eq!(read, role, "{column}");
+        }
+        let login: String =
+            query_value(&mut connection, "SELECT e FROM readings", []).expect("the login role");
+        assert_eq!(login, "gateway");
+    }
+}
+
+#[test]
+fn a_definer_body_reads_its_owner_and_the_selected_role() {
+    let mut connection = replica(
+        "CREATE ROLE keeper;
+         CREATE TABLE posts (id INT PRIMARY KEY, author TEXT NOT NULL);
+         CREATE TABLE audit (post INT PRIMARY KEY, actor TEXT NOT NULL, requester TEXT NOT NULL);
+         CREATE FUNCTION audit_post() RETURNS trigger
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+         BEGIN
+           INSERT INTO public.audit VALUES (NEW.id, current_user, current_setting('role'));
+           RETURN NULL;
+         END
+         $$;
+         ALTER FUNCTION audit_post() OWNER TO keeper;
+         CREATE TRIGGER posts_audited AFTER INSERT ON posts
+           FOR EACH ROW EXECUTE FUNCTION audit_post();
+         CREATE FUNCTION requester() RETURNS text LANGUAGE sql STABLE SECURITY DEFINER
+           SET search_path = '' AS $$ SELECT current_setting('role') $$;
+         ALTER TABLE posts ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON posts USING (author = requester());
+         GRANT INSERT ON audit TO keeper;
+         GRANT SELECT, INSERT ON posts TO alice, bob;
+         GRANT SELECT ON audit TO alice, bob;",
+    );
+    for (id, role) in [(1, "alice"), (2, "bob")] {
+        act_as(Some(role));
+        execute(
+            &mut connection,
+            &format!("INSERT INTO posts (id, author) VALUES ({id}, '{role}')"),
+            [],
+        )
+        .unwrap_or_else(|error| panic!("{role}: {error}"));
+        assert_eq!(count(&mut connection, "SELECT id FROM posts"), id, "{role}");
+        let audited: String = query_value(
+            &mut connection,
+            &format!("SELECT actor || ' for ' || requester FROM audit WHERE post = {id}"),
+            [],
+        )
+        .expect("the audited post");
+        assert_eq!(audited, format!("keeper for {role}"));
+    }
+}
+
+#[test]
+fn statements_over_a_schema_read_the_function() {
+    let schema = batch(NOTES).batch().build_schema().expect("schema");
+    let script = Pg2Sqlite::default()
+        .sql("INSERT INTO notes VALUES (1, current_user, 'n'); SELECT id FROM notes;")
+        .expect("parse")
+        .translate_with_schema(&schema, &options())
+        .expect("translates");
+    let sql = joined(&script);
+    assert!(sql.contains("request_role()"), "{sql}");
+}
+
+#[test]
+fn the_manifest_is_the_one_each_role_gets() {
+    let sql = format!(
+        "{NOTES} CREATE TABLE tags (id INT PRIMARY KEY); GRANT SELECT ON tags TO alice, bob;"
+    );
+    let (_, together) = batch(&sql).translate_with_manifest(&options()).expect("translates");
+    assert_eq!(batch(&sql).translation_manifest(&options()).expect("a manifest"), together);
+    for role in ["alice", "bob"] {
+        let alone = Pg2SqliteOptions::default()
+            .with_deployment(served_roles())
+            .with_acting_role(role)
+            .with_rls_audit_table_name("rls_audit")
+            .with_rls_exemption_function("write_is_exempt");
+        assert_eq!(
+            batch(&sql).translation_manifest(&alone).expect("a manifest"),
+            together,
+            "{role}"
+        );
+    }
+}
+
+#[test]
+fn roles_holding_different_grants_are_refused() {
+    let error = refusal(
+        "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+         GRANT SELECT ON tags TO alice;
+         GRANT SELECT (id) ON tags TO bob;",
+        &options(),
+    );
+    assert!(error.contains("'alice' and 'bob' hold different grants on table 'tags'"), "{error}");
+}
+
+#[test]
+fn roles_bound_by_different_policies_are_refused() {
+    let error = refusal(
+        "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY everything ON tags TO alice USING (true);
+         CREATE POLICY labelled ON tags TO bob USING (label IS NOT NULL);
+         GRANT SELECT ON tags TO alice, bob;",
+        &options(),
+    );
+    assert!(
+        error.contains("'alice' and 'bob' are bound by different policies on table 'tags'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_policy_naming_every_role_binds_them_alike() {
+    batch(
+        "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY labelled ON tags TO bob, alice USING (label IS NOT NULL);
+         GRANT SELECT ON tags TO alice, bob;",
+    )
+    .translate(&options())
+    .unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn roles_in_different_time_zones_are_refused_where_the_zone_is_read() {
+    const ZONES: &str = "
+        ALTER ROLE alice SET TimeZone = 'Europe/Rome';
+        ALTER ROLE bob SET TimeZone = 'Asia/Tokyo';
+        CREATE TABLE events (id INT PRIMARY KEY, happened TIMESTAMPTZ NOT NULL);
+        GRANT SELECT ON events TO alice, bob;";
+    let zoned = options().with_deployment(
+        served_roles()
+            .with_default_time_zone("UTC")
+            .expect("PostgreSQL accepts UTC")
+            .with_acting_role_settings(),
+    );
+    batch(ZONES).translate(&zoned).unwrap_or_else(|error| panic!("no zone is read, {error}"));
+    let error = refusal(
+        &format!(
+            "{ZONES}
+             CREATE VIEW recent AS
+               SELECT id FROM events WHERE happened > '2024-06-01 00:00'::timestamptz;
+             GRANT SELECT ON recent TO alice, bob;"
+        ),
+        &zoned,
+    );
+    assert!(error.contains("The acting roles 'alice' and 'bob' translate differently"), "{error}");
+}
+
+#[test]
+fn a_runtime_role_beside_one_acting_role_is_refused() {
+    let error = refusal(NOTES, &options().with_acting_role("alice"));
+    assert!(error.contains("Name either the function or the role"), "{error}");
+
+    let parsed = Pg2Sqlite::default().sql(ROLES).and_then(|batch| batch.sql(NOTES)).expect("parse");
+    let local = parsed.translate_with_manifest_as(&options(), ["alice"]).expect_err("refused");
+    let served =
+        on_server(&parsed, |server| server.translate_with_manifest_as(&options(), ["alice"]))
+            .expect_err("refused");
+    assert!(local.to_string().contains("Name either the function or the role"), "{local}");
+    assert_eq!(local.to_string(), served.to_string());
+}
+
+#[test]
+fn a_runtime_role_needs_a_deployment() {
+    let error = batch(NOTES)
+        .translate(&Pg2SqliteOptions::default().with_runtime_role_function("request_role"))
+        .expect_err("no deployment declares the roles");
+    assert!(
+        matches!(&error, Error::DeploymentRequired { reading } if reading.contains("request_role")),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_acting_role_the_schema_does_not_declare_is_refused() {
+    let deployment =
+        Deployment::new("gateway", ["alice", "carol"], []).expect("a valid deployment");
+    let error =
+        batch(NOTES).translate(&options().with_deployment(deployment)).expect_err("no role carol");
+    assert!(matches!(&error, Error::DeploymentRoleNotDeclared { .. }), "{error}");
+}
+
+#[test]
+fn the_selected_role_is_refused_when_requests_may_act_as_the_login_role() {
+    let deployment = Deployment::new("alice", ["alice", "bob"], []).expect("a valid deployment");
+    let error = refusal(
+        "CREATE VIEW selected AS SELECT current_setting('role') AS role;
+         GRANT SELECT ON selected TO alice, bob;",
+        &options().with_deployment(deployment),
+    );
+    assert!(error.contains("SET ROLE"), "{error}");
+}
+
+#[test]
+fn a_statement_translated_on_its_own_is_refused() {
+    let schema = batch(NOTES).batch().build_schema().expect("schema");
+    for sql in ["SELECT current_user", "SELECT id FROM notes", "DELETE FROM notes"] {
+        let statement = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("parse").remove(0);
+        let error =
+            statement.translate(&schema, &options()).expect_err("no batch checks the roles");
+        assert!(error.to_string().contains("translate_with_schema"), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn a_view_only_one_role_reads_is_refused() {
+    let sql = "CREATE ROLE mover;
+         CREATE TABLE resources (id INT PRIMARY KEY, parent_id INT NOT NULL);
+         ALTER TABLE resources OWNER TO mover;
+         CREATE VIEW resource_moves AS SELECT id, parent_id FROM resources WHERE parent_id > 0;
+         ALTER VIEW resource_moves OWNER TO mover;";
+    let shared = format!("{sql} GRANT SELECT ON resource_moves TO alice, bob;");
+    batch(&shared).translate(&options()).unwrap_or_else(|error| panic!("{error}"));
+
+    let split = format!("{sql} GRANT SELECT ON resource_moves TO alice;");
+    let script = refusal(&split, &options());
+    assert!(script.contains("'alice' and 'bob' translate differently"), "{script}");
+    let manifest =
+        batch(&split).translation_manifest(&options()).expect_err("the views differ").to_string();
+    assert!(manifest.contains("'alice' and 'bob' translate differently"), "{manifest}");
+    assert!(manifest.contains("resource_moves"), "{manifest}");
+}
+
+#[test]
+fn a_written_call_of_the_function_may_repeat() {
+    let mut connection = replica(NOTES);
+    let schema = batch(NOTES).batch().build_schema().expect("schema");
+    act_as(Some("alice"));
+    let script = Pg2Sqlite::default()
+        .sql("SELECT right(request_role(), -1);")
+        .expect("parse")
+        .translate_with_schema(&schema, &options())
+        .unwrap_or_else(|error| panic!("{error}"));
+    let query = script.iter().last().expect("the query").to_string();
+    let read: String = query_value(&mut connection, &query, []).expect("a row");
+    assert_eq!(read, "lice");
+}
+
+/// Options drawn at random carry no deployment, which the function needs.
+#[cfg(feature = "arbitrary")]
+#[test]
+fn random_options_name_no_runtime_role_function() {
+    use arbitrary::{Arbitrary, Unstructured};
+
+    let options = Pg2SqliteOptions::arbitrary(&mut Unstructured::new(&[1; 512])).expect("options");
+    assert_eq!(options.get_runtime_role_function(), None);
+}

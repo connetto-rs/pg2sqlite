@@ -146,7 +146,13 @@ impl<DB: sql_traits::traits::DatabaseLike> ReplayCheck<'_, '_, DB> {
                 | session_variable::SessionRead::LoginRole => true,
             }
         });
-        if session || session_variable::mapping_for_function(&name, self.options).is_some() {
+        if session
+            || session_variable::mapping_for_function(&name, self.options).is_some()
+            || self
+                .options
+                .get_runtime_role_function()
+                .is_some_and(|role| role.eq_ignore_ascii_case(&name))
+        {
             return true;
         }
         if is_volatile_call(&name, self.options) {

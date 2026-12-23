@@ -6,7 +6,10 @@ use alloc::{
     rc::Rc,
 };
 
-use sql_traits::{errors::ReturnedValuesError, structs::ReturnedValue};
+use sql_traits::{
+    errors::ReturnedValuesError,
+    structs::{ReturnedValue, RowStatement},
+};
 use sqlparser::ast::{CreateTrigger, ObjectName};
 
 #[cfg(not(feature = "std"))]
@@ -15,6 +18,7 @@ use crate::{
     impls::{
         derived_writes::Chains,
         privileges::RoleTable,
+        row_answers::RowAnswer,
         translator_impls::{
             HelperQueries,
             hidden_referenced_rows::{
@@ -54,6 +58,8 @@ pub(crate) struct BatchCache {
     pub(crate) chains: Chains,
     /// What each role holds on each table.
     pub(crate) role_tables: RoleTables,
+    /// What row-level security applies to each table for each role.
+    pub(crate) row_answers: RowAnswers,
     /// The triggers the acting role never fires, by the address of the
     /// schema.
     pub(crate) unfired_triggers: BTreeMap<usize, Rc<Unfired>>,
@@ -93,6 +99,7 @@ impl BatchCache {
             never_raises: core::mem::take(&mut self.never_raises),
             chains: core::mem::take(&mut self.chains),
             role_tables: core::mem::take(&mut self.role_tables),
+            row_answers: core::mem::take(&mut self.row_answers),
             keys: core::mem::take(&mut self.keys),
             key_indexes: core::mem::take(&mut self.key_indexes),
             key_classes: core::mem::take(&mut self.key_classes),
@@ -106,6 +113,7 @@ impl BatchCache {
         self.never_raises = kept.never_raises;
         self.chains = kept.chains;
         self.role_tables = kept.role_tables;
+        self.row_answers = kept.row_answers;
         self.keys = kept.keys;
         self.key_indexes = kept.key_indexes;
         self.key_classes = kept.key_classes;
@@ -119,6 +127,7 @@ pub(crate) struct RoleIndependent {
     never_raises: NeverRaises,
     chains: Chains,
     role_tables: RoleTables,
+    row_answers: RowAnswers,
     keys: KeptKeys,
     key_indexes: KeyIndexes,
     key_classes: KeyClasses,
@@ -179,6 +188,33 @@ impl RoleTables {
     /// `schema`.
     pub(crate) fn keep(&mut self, schema: usize, table: usize, role: usize, held: Rc<RoleTable>) {
         self.0.insert((schema, table, role), held);
+    }
+}
+
+/// The addresses of the schema, the table and the role a row-level security
+/// answer is kept for, no role for a caller holding none.
+type RowAnswerKey = (usize, usize, Option<usize>);
+
+/// What row-level security applies to each table for each role, by statement
+/// shape.
+#[derive(Default, Clone)]
+pub(crate) struct RowAnswers(BTreeMap<RowAnswerKey, Vec<(RowStatement, Rc<RowAnswer>)>>);
+
+impl RowAnswers {
+    /// What is kept for `statement` at `at`.
+    pub(crate) fn of(&self, at: RowAnswerKey, statement: RowStatement) -> Option<Rc<RowAnswer>> {
+        let (_, answer) = self.0.get(&at)?.iter().find(|(kept, _)| *kept == statement)?;
+        Some(Rc::clone(answer))
+    }
+
+    /// Keeps `answer` for `statement` at `at`.
+    pub(crate) fn keep(
+        &mut self,
+        at: RowAnswerKey,
+        statement: RowStatement,
+        answer: Rc<RowAnswer>,
+    ) {
+        self.0.entry(at).or_default().push((statement, answer));
     }
 }
 

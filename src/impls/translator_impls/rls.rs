@@ -22,8 +22,8 @@ use pg2sqlite_runtime::write_guard::{
 use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{
-        ActingRole, ExpressionContext, ExpressionScope, GateTerm, GatedCommand, IdentifierCase,
-        RowGate, RowSecurity, RowStatement, RowVersion, TargetName,
+        ActingRole, ExpressionContext, ExpressionScope, GatedCommand, IdentifierCase, RowSecurity,
+        RowStatement, RowVersion, TargetName,
     },
     traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike},
     utils::walk::{walk_expressions, walk_mut},
@@ -61,6 +61,7 @@ use crate::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         replay::{is_replayable, reject_duplicated_operand},
+        row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, settled_rows},
         session_variable,
         session_variable::SessionRead,
         shared_helpers::{
@@ -497,10 +498,6 @@ fn constant_truth(expr: &Expr) -> Option<bool> {
     }
 }
 
-/// The policies one row version passes, as `sql-traits` settles them for the
-/// acting role.
-type PolicyGate<'s, DB> = RowGate<'s, <DB as DatabaseLike>::Policy>;
-
 /// How a policy set constrains rows once permissive and restrictive policies
 /// are combined.
 enum PolicyPredicate {
@@ -517,7 +514,7 @@ enum PolicyPredicate {
 ///
 /// Fails as `decided_condition` does.
 fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
-    term: &GateTerm<'db, DB::Policy>,
+    term: &GateTerm<'db, DB>,
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -527,7 +524,7 @@ fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
     let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
     let scoped = declared.with_pseudo_row_scope(&scope);
     let expression = crate::impls::scope_context::bare_literals(
-        term.expression().expression().clone(),
+        term.expression().clone(),
         Some(&sqlparser::ast::DataType::Boolean),
         schema,
         &scoped,
@@ -681,7 +678,7 @@ fn combine_policy_predicates<DB: sql_traits::traits::DatabaseLike>(
 ///
 /// Fails as [`decided_term`] and [`qualify_row_columns`] do.
 fn row_term<DB: sql_traits::traits::DatabaseLike>(
-    term: &GateTerm<'_, DB::Policy>,
+    term: &GateTerm<'_, DB>,
     prefix: Option<&str>,
     options: &crate::options::TranslationContext<'_, DB>,
     table: &DB::Table,
@@ -1009,35 +1006,6 @@ fn build_row_identity_clause(columns: &[String], pk_columns: &[String]) -> Expr 
         .expect("a table has at least one identity column")
 }
 
-/// What row-level security applies to one statement shape, for the acting
-/// role.
-enum Rows<'s, DB: DatabaseLike> {
-    /// The role is exempt, so every row passes.
-    Exempt,
-    /// The gates a row passes.
-    Gated(Vec<PolicyGate<'s, DB>>),
-}
-
-impl<'s, DB: DatabaseLike> Rows<'s, DB> {
-    /// The gate `command`'s policies put on `row`, or `None` where the role is
-    /// exempt or the statement puts no such gate.
-    fn gate(&self, command: GatedCommand, row: RowVersion) -> Option<&PolicyGate<'s, DB>> {
-        match self {
-            Self::Exempt => None,
-            Self::Gated(gates) => {
-                gates.iter().find(|gate| gate.command() == command && gate.row() == row)
-            }
-        }
-    }
-
-    /// Whether no policy at all gates `command`'s `row`, which PostgreSQL
-    /// reports as the command having no policy.
-    fn has_no_policy(&self, command: GatedCommand, row: RowVersion) -> bool {
-        self.gate(command, row)
-            .is_some_and(|gate| gate.permissive().is_empty() && gate.restrictive().is_empty())
-    }
-}
-
 /// Who this translation runs as: the deployment acting role it names, or a
 /// caller holding none.
 ///
@@ -1067,23 +1035,31 @@ fn row_security<'s, DB: sql_traits::traits::DatabaseLike>(
     table: &'s DB::Table,
     schema: &'s DB,
     statement: RowStatement,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<Rows<'s, DB>, Error> {
-    settled_rows(table, schema, statement, acting_role(schema, options)?)
+    settled_rows(table, schema, statement, acting_role(schema, options)?, options)
 }
 
-/// What row-level security applies to `statement` on `table` for `role`.
-fn settled_rows<'s, DB: sql_traits::traits::DatabaseLike>(
+/// What `sql-traits` answers for `statement` on `table` for `role`.
+///
+/// # Errors
+///
+/// Refuses policies PostgreSQL cannot settle for `role` or finds recursive,
+/// and propagates a lookup failure.
+pub(crate) fn row_security_for<'s, DB: sql_traits::traits::DatabaseLike>(
     table: &'s DB::Table,
     schema: &'s DB,
     statement: RowStatement,
     role: ActingRole<'s, <DB as DatabaseLike>::Role>,
-) -> Result<Rows<'s, DB>, Error> {
+) -> Result<RowAnswer, Error> {
     let answer = table.row_security(statement, role, schema);
     let refusal = |reason: String| Err(Error::forward_refusal(reason));
     match answer {
-        Ok(RowSecurity::Exempt(_)) => Ok(Rows::Exempt),
-        Ok(RowSecurity::Gated(gates)) => Ok(Rows::Gated(gates)),
+        Ok(RowSecurity::Exempt(_)) => Ok(RowAnswer::Exempt),
+        Ok(RowSecurity::Gated(gates)) => {
+            let policies: Vec<_> = table.policies(schema)?.collect();
+            Ok(RowAnswer::gated(&gates, &policies))
+        }
         Ok(RowSecurity::InfiniteRecursion { relation }) => {
             refusal(format!(
                 "the policies on '{}' expand back into '{relation}' while its own policies are \
@@ -1136,7 +1112,7 @@ fn write_trigger_prologue<'s, DB: sql_traits::traits::DatabaseLike>(
     table: &'s DB::Table,
     schema: &'s DB,
     statement: RowStatement,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(RlsTriggerContext<'s>, Rows<'s, DB>), Error> {
     Ok((RlsTriggerContext::new(table, options), row_security(table, schema, statement, options)?))
 }
@@ -2111,7 +2087,7 @@ pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
         for gate in &gates {
             for term in gate.permissive().iter().chain(gate.restrictive()) {
                 let (policy, stored) = (term.policy().name(), gate.row() != RowVersion::Inserted);
-                let clause = (policy, term.expression().expression(), stored);
+                let clause = (policy, term.expression(), stored);
                 if !seen.contains(&clause) {
                     seen.push(clause);
                     let condition = decided_term(term, table, schema, options)?;
@@ -2202,7 +2178,8 @@ pub(crate) fn owner_read_rows<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Query>, Error> {
-    let rows = settled_rows(table, schema, RowStatement::Select, ActingRole::Declared(owner))?;
+    let owner = ActingRole::Declared(owner);
+    let rows = settled_rows(table, schema, RowStatement::Select, owner, options)?;
     if matches!(rows, Rows::Exempt) {
         return Ok(None);
     }
@@ -2265,7 +2242,8 @@ impl<DB: sql_traits::traits::DatabaseLike> OwnerWrite<'_, DB> {
             Event::Update => RowStatement::Update { reads: true },
             Event::Delete | Event::Truncate => RowStatement::Delete { reads: true },
         };
-        let rows = settled_rows(self.table, schema, statement, ActingRole::Declared(self.owner))?;
+        let owner = ActingRole::Declared(self.owner);
+        let rows = settled_rows(self.table, schema, statement, owner, options)?;
         let mut combine = |command, row| {
             combine_policy_predicates(
                 rows.gate(command, row),
@@ -2432,8 +2410,10 @@ pub(crate) fn binds_owner<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     owner: &<DB as DatabaseLike>::Role,
     schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    let rows = settled_rows(table, schema, RowStatement::Select, ActingRole::Declared(owner))?;
+    let owner = ActingRole::Declared(owner);
+    let rows = settled_rows(table, schema, RowStatement::Select, owner, options)?;
     Ok(!matches!(rows, Rows::Exempt))
 }
 
@@ -2450,8 +2430,8 @@ pub(crate) fn owner_lock_narrows<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    let rows =
-        settled_rows(table, schema, RowStatement::SelectLocking, ActingRole::Declared(owner))?;
+    let owner = ActingRole::Declared(owner);
+    let rows = settled_rows(table, schema, RowStatement::SelectLocking, owner, options)?;
     if matches!(rows, Rows::Exempt) {
         return Ok(false);
     }

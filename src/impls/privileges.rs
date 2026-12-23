@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// The privileges the acting role holds on one column.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ColumnGrant {
     name: String,
     select: bool,
@@ -44,7 +44,7 @@ struct ColumnGrant {
 
 /// A column whose default draws from a sequence the acting role may not
 /// advance, holding neither `USAGE` nor `UPDATE` on it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct UndrawnDefault {
     column: String,
     sequence: String,
@@ -52,7 +52,7 @@ struct UndrawnDefault {
 
 /// What the acting role may do with one table, as PostgreSQL's privilege
 /// checks answer for each command and column.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RoleTable {
     /// Every column in declaration order.
     columns: Vec<ColumnGrant>,

@@ -92,7 +92,7 @@ impl ViewForm {
                 || privileges.insert.on_any_column()
                 || privileges.update.on_any_column()
                 || privileges.delete)
-            && policies_bind(view, owner, schema)?
+            && policies_bind(view, owner, schema, options)?
         {
             return Ok(Self::Off);
         }
@@ -105,11 +105,12 @@ fn policies_bind<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     owner: &<DB as DatabaseLike>::Role,
     schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     for name in relation_occurrences(view.definition()) {
         if let Some(table) = resolve_translation_table(schema, &name)?
             && table.has_row_level_security(schema)?
-            && super::rls::binds_owner(table, owner, schema)?
+            && super::rls::binds_owner(table, owner, schema, options)?
         {
             return Ok(true);
         }

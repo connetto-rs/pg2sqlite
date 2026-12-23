@@ -1342,6 +1342,7 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
             .get_time_zone_functions()
             .is_some_and(|functions| matches(&functions.local_clock) || matches(&functions.instant))
         || options.get_session_variables().iter().any(|m| matches(&m.sqlite_function))
+        || options.get_runtime_role_function().is_some_and(matches)
         || options
             .get_case_fold_functions()
             .is_some_and(|functions| matches(&functions.lower) || matches(&functions.upper))
