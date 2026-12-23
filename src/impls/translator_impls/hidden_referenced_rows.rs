@@ -179,10 +179,7 @@ fn guards_writes<DB: sql_traits::traits::DatabaseLike>(
     if has_backing_table(table, schema, options)? {
         return Ok(true);
     }
-    Ok(match session_variable::acting_role(schema, options)? {
-        Some(role) => !RoleTable::kept(table, role, schema, options)?.writes_everything(),
-        None => false,
-    })
+    Ok(!RoleTable::acting(table, schema, options)?.writes_everything())
 }
 
 /// Whether `actions`, which `child` declares, write rows past the

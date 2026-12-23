@@ -2019,12 +2019,12 @@ impl Pg2SqliteOptions {
     /// So is an index or a generated column calling the function, which
     /// SQLite computes alike for every connection.
     ///
-    /// Where the policies binding the acting roles to a table differ, each
-    /// policy asks the function which role it holds. The translation is
-    /// refused where the acting roles need different SQL, as when their grants
-    /// on a table differ, and with
-    /// [`with_acting_role`](Self::with_acting_role), which names one role. A
-    /// query or a write translated on its own through
+    /// Where the policies binding the acting roles or their write privileges
+    /// on a table differ, the policy or the refusal asks the function which
+    /// role it holds. The translation is refused where the acting roles need
+    /// different SQL, as when they may read different columns of a table, and
+    /// with [`with_acting_role`](Self::with_acting_role), which names one
+    /// role. A query or a write translated on its own through
     /// [`Translator`](crate::traits::Translator) is refused, since what it
     /// may touch depends on the acting role.
     pub fn with_runtime_role_function(mut self, name: impl Into<String>) -> Self {

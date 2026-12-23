@@ -64,6 +64,7 @@ use crate::{
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
         query_builder::plain_table_with_joins,
         refused_changes::{drop_or_rename, drop_or_rename_refusal},
+        role_set::for_roles,
         translator_impls::{
             check_triggers,
             column::translate_column_def,
@@ -166,7 +167,7 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
         )?);
         return Ok(());
     }
-    statements.extend(super::view_triggers::superseded(create_trigger, schema)?);
+    statements.extend(super::view_triggers::superseded(create_trigger, schema, options)?);
     for (maybe_drop_trigger, translated_trigger) in
         create_trigger.translate_with_warnings(schema, options, emit)?
     {
@@ -526,14 +527,14 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Vec<Statement>>, Error> {
-    let Some(role) = crate::impls::session_variable::acting_role(schema, options)? else {
+    if crate::impls::session_variable::acting_role(schema, options)?.is_none() {
         return Ok(None);
-    };
+    }
     let Some(table) = resolve_declared_table_in(schema, options, create_table)? else {
         return Ok(None);
     };
 
-    let grants = RoleTable::in_batch(table, Some(role), schema, options)?;
+    let grants = RoleTable::acting(table, schema, options)?;
     if !grants.reads_any() {
         return Ok(Some(Vec::new()));
     }
@@ -695,32 +696,37 @@ fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
     } else {
         pg2sqlite_runtime::write_guard::permission_denied(&table_ident)
     };
-    let condition = super::definer::unless_running(
-        write_guard_condition_expr(None, options),
-        &super::definer::and_system_frames(
-            super::definer::definer_owners(schema, options)?,
-            table,
-            schema,
-            options,
-        )?,
+    let definers = super::definer::definer_owners(schema, options)?;
+    let owners = super::definer::and_system_frames(definers, table, schema, options)?;
+    let never_updating = grants.update_refused();
+    // The columns the roles updating some column may not, a role updating none
+    // being refused whatever it assigns.
+    let updates = core::iter::once((never_updating.clone(), Vec::new())).chain(
+        grants
+            .not_updatable()
+            .into_iter()
+            .map(|(roles, columns)| (roles.without(&never_updating), columns)),
     );
-    let unwritable: Vec<Ident> = grants.not_updatable().map(quoted_ident).collect();
-    let update = if !grants.updates_any() {
-        Some(TriggerEvent::Update(Vec::new()))
-    } else if unwritable.is_empty() {
-        None
-    } else {
-        Some(TriggerEvent::Update(unwritable))
-    };
-    let denied = [
-        ("insert", (!grants.inserts_any()).then_some(TriggerEvent::Insert)),
-        ("update", update),
-        ("delete", (!grants.deletes()).then_some(TriggerEvent::Delete)),
-    ];
+    let updates = updates
+        .filter(|(roles, _)| !roles.is_none())
+        .map(|(roles, columns)| {
+            (roles, TriggerEvent::Update(columns.into_iter().map(quoted_ident).collect()))
+        })
+        .enumerate()
+        .map(|(index, (roles, event))| ("update", index, roles, event));
+    let denied = core::iter::once(("insert", 0, grants.insert_refused(), TriggerEvent::Insert))
+        .chain(updates)
+        .chain([("delete", 0, grants.delete_refused(), TriggerEvent::Delete)]);
 
-    for (verb, event) in denied {
-        let Some(event) = event else { continue };
-        let trigger_name = format!("{table_ident}{marker}_{verb}");
+    for (verb, index, roles, event) in denied {
+        if roles.is_none() {
+            continue;
+        }
+        let condition = super::definer::unless_running(
+            write_guard_condition_expr(for_roles(&roles, None, options), options),
+            &owners,
+        );
+        let trigger_name = super::rls::numbered(format!("{table_ident}{marker}_{verb}"), index);
         reject_reserved_name_collision(options, &table_ident, &trigger_name)?;
         statements.push(ast_builder::trigger(
             name(&trigger_name),
@@ -728,7 +734,7 @@ fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
             TriggerPeriod::Before,
             event,
             false,
-            condition.clone(),
+            condition,
             vec![ast_builder::raise_statement("ABORT", Some(&message), None)],
         ));
     }
@@ -1113,8 +1119,9 @@ pub(crate) fn truncation<'s, DB: sql_traits::traits::DatabaseLike>(
         });
     }
 
-    let mut statements = Vec::with_capacity(targets.len());
-    let mut seen = false;
+    // PostgreSQL checks every target before it empties one.
+    let mut statements = truncate_role_refusals(&targets, schema, options)?;
+    let mut seen = !statements.is_empty();
     for TruncateTarget { target, table, .. } in emptying_order(targets, schema)? {
         if let Some(table) = table {
             seen = seen || sees_truncation(table, schema, options)?;
@@ -1261,6 +1268,36 @@ fn truncate_refusal<'s, DB: sql_traits::traits::DatabaseLike>(
         }
     }
     Ok(None)
+}
+
+/// The statements refusing a `TRUNCATE` of `targets` to the roles holding no
+/// `TRUNCATE` on one of them, where another role the translation serves holds
+/// it.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+fn truncate_role_refusals<DB: sql_traits::traits::DatabaseLike>(
+    targets: &[TruncateTarget<'_, '_, DB>],
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<Statement>, Error> {
+    let mut refusals = Vec::new();
+    if options.running_as().is_some() {
+        return Ok(refusals);
+    }
+    for target in targets.iter().filter(|target| !target.leaves) {
+        let Some(table) = target.table else { continue };
+        let refused = RoleTable::acting(table, schema, options)?.truncate_refused();
+        if !refused.is_none() {
+            refusals.push(ast_builder::raise_statement(
+                "ABORT",
+                Some(&pg2sqlite_runtime::write_guard::permission_denied(table.table_name())),
+                for_roles(&refused, None, options),
+            ));
+        }
+    }
+    Ok(refusals)
 }
 
 /// The targets staying on the replica, ordered so each table is emptied after

@@ -1,4 +1,4 @@
-//! The triggers the acting role can never fire, which the replica leaves off.
+//! The triggers no acting role can ever fire, which the replica leaves off.
 //!
 //! A trigger fires on the replica for a write the acting role makes. That is
 //! a write it holds the privilege for on the trigger's table, or one a
@@ -57,8 +57,8 @@ impl Unfired {
     }
 }
 
-/// The triggers of `schema` the acting role never fires, none when no acting
-/// role is named, kept in the batch cache.
+/// The triggers of `schema` no acting role the translation serves ever fires,
+/// none when no acting role is named, kept in the batch cache.
 ///
 /// # Errors
 ///
@@ -68,14 +68,18 @@ pub(crate) fn unfired<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Rc<Unfired>, Error> {
-    let Some(role) = session_variable::acting_role(schema, options)? else {
-        return Ok(Rc::default());
-    };
+    let roles = session_variable::checked_roles(schema, options)?;
+    let Some((first, others)) = roles.split_first() else { return Ok(Rc::default()) };
     let at = address(schema);
     if let Some(kept) = options.batch_cache().borrow().unfired_triggers.get(&at) {
         return Ok(Rc::clone(kept));
     }
-    let unfired = Rc::new(read(schema, role, options)?);
+    let mut unfired = read(schema, first, options)?;
+    for role in others {
+        let Unfired(also) = read(schema, role, options)?;
+        unfired.0.retain(|trigger| also.contains(trigger));
+    }
+    let unfired = Rc::new(unfired);
     let mut cache = options.batch_cache().borrow_mut();
     if cache.holds(at) {
         cache.unfired_triggers.insert(at, Rc::clone(&unfired));

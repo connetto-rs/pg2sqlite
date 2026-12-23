@@ -18,6 +18,7 @@ use crate::impls::{
         normalize_schema_qualified_object_name_for_sqlite, quoted_ident, resolve_translation_table,
     },
     privileges::RoleTable,
+    role_set::{Refusals, refusing_limit},
     shared_helpers::{
         ColumnReferences, ColumnRewrites, carries_default_keyword, declares_always_identity,
         extract_columns_from_expr, is_default_keyword, is_generated_expression_column,
@@ -88,6 +89,38 @@ fn insert_target_scope_query<DB: sql_traits::traits::DatabaseLike>(
     Ok(None)
 }
 
+/// Refuses the `INSERT` clauses the parser reads that belong to neither
+/// PostgreSQL nor SQLite.
+fn refuse_foreign_spellings(insert: &Insert) -> Result<(), crate::errors::Error> {
+    // Databricks SQL the parser reads in every dialect. Translating it would
+    // silently turn name-matched columns into positional ones.
+    if insert.by_name {
+        return Err(crate::errors::Error::forward_refusal(
+            "BY NAME is Databricks SQL, and neither PostgreSQL nor SQLite parses the clause. \
+             List the target columns and match the source to them by position.",
+        ));
+    }
+
+    // Hive and Databricks. PostgreSQL answers a syntax error at `OVERWRITE`,
+    // and carrying the flag would emit it into SQLite too.
+    if insert.overwrite {
+        return Err(crate::errors::Error::forward_refusal(
+            "INSERT OVERWRITE is Hive and Databricks SQL, and neither PostgreSQL nor SQLite \
+             parses it. Truncate the table and insert, or stage into a new table and swap.",
+        ));
+    }
+
+    // MySQL and Hive spelling. PostgreSQL answers a syntax error at the
+    // keyword, so refusing here beats emitting SQL neither engine runs.
+    if insert.has_table_keyword {
+        return Err(crate::errors::Error::forward_refusal(
+            "INSERT INTO TABLE is MySQL and Hive SQL; PostgreSQL and SQLite both write \
+             INSERT INTO <table> without the keyword.",
+        ));
+    }
+    Ok(())
+}
+
 impl crate::traits::translator::TranslatorWithContext for Insert {
     type SQLiteEntry = Insert;
 
@@ -97,33 +130,7 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
         options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
-        // Databricks SQL, parseable in every dialect since upstream #2403;
-        // translation would silently turn name-matched columns into
-        // positional ones.
-        if self.by_name {
-            return Err(crate::errors::Error::forward_refusal(
-                "BY NAME is Databricks SQL, and neither PostgreSQL nor SQLite parses the clause. \
-                 List the target columns and match the source to them by position.",
-            ));
-        }
-
-        // Hive and Databricks; PostgreSQL answers a syntax error at
-        // OVERWRITE, and carrying the flag would emit it into SQLite too.
-        if self.overwrite {
-            return Err(crate::errors::Error::forward_refusal(
-                "INSERT OVERWRITE is Hive and Databricks SQL, and neither PostgreSQL nor SQLite \
-                 parses it. Truncate the table and insert, or stage into a new table and swap.",
-            ));
-        }
-
-        // MySQL and Hive spelling; PostgreSQL answers a syntax error at the
-        // keyword, so refusing here beats emitting SQL neither engine runs.
-        if self.has_table_keyword {
-            return Err(crate::errors::Error::forward_refusal(
-                "INSERT INTO TABLE is MySQL and Hive SQL; PostgreSQL and SQLite both write \
-                 INSERT INTO <table> without the keyword.",
-            ));
-        }
+        refuse_foreign_spellings(self)?;
 
         // A write to an automatically updatable view is PostgreSQL's write to
         // the relation the view reads.
@@ -175,7 +182,7 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             .transpose()?
             .map(Box::new);
         let mut insert = Insert { source, ..prepared };
-        let mut target = rewrite_rls_view_insert(&mut insert, schema, options, emit)?;
+        let (mut target, refused) = rewrite_rls_view_insert(&mut insert, schema, options, emit)?;
         let returning_target = match (&insert.table, &insert.table_alias) {
             (TableObject::TableName(name), Some(alias)) => Some((&alias.alias, name)),
             _ => None,
@@ -224,6 +231,7 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
         if matches!(insert.on, Some(sqlparser::ast::OnInsert::OnConflict(_))) {
             disambiguate_upsert_source(&mut insert);
         }
+        refuse_roles(&mut insert, &refused, options)?;
 
         // SQLite has no schemas, and a qualified name on a write inside a
         // trigger body is a parse error at CREATE TRIGGER, so the emitted
@@ -1180,13 +1188,14 @@ pub(crate) fn for_each_insert_position<Column>(
 /// with `RETURNING` or `ON CONFLICT`, to the backing table, or a targetless
 /// `ON CONFLICT DO NOTHING` to the view skipping conflicts, under strict
 /// validation, whose backing guards keep the policies, and refuses it
-/// otherwise.
+/// otherwise. Returns the refusals the insert sent to the backing table has to
+/// make for some of the roles the translation serves.
 fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
     schema: &'schema DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
-) -> Result<ResolvedInsertTarget<'schema, DB>, crate::errors::Error> {
+) -> Result<(ResolvedInsertTarget<'schema, DB>, Refusals), crate::errors::Error> {
     let target = ResolvedInsertTarget::new(&insert.table, schema);
     // INSERT OR IGNORE / OR REPLACE use insert.or, not insert.on; they are
     // accepted by SQLite on a view and must not be redirected here.
@@ -1194,24 +1203,22 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
     let returning = insert.returning.clone();
 
     if returning.is_none() && !has_on_conflict {
-        return Ok(target);
+        return Ok((target, Vec::new()));
     }
 
-    let TableObject::TableName(table_name) = insert.table.clone() else { return Ok(target) };
-    let table_name = &table_name;
-    let Some(table) = target.optional() else {
-        return Ok(target);
+    let (TableObject::TableName(table_name), Some(table)) =
+        (&insert.table.clone(), target.optional())
+    else {
+        return Ok((target, Vec::new()));
     };
-    let Some(last) = last_ident(table_name) else { return Ok(target) };
-    let Ok(true) = rls::table_has_backing(&last.value, schema, options) else {
-        return Ok(target);
-    };
+    let Some(last) = last_ident(table_name) else { return Ok((target, Vec::new())) };
     // A definer body writes the backing table of a table exempting its owner,
     // and SQLite takes `RETURNING` and `ON CONFLICT` there.
-    if options.running_as().is_some_and(|owner| {
+    let past_the_view = options.running_as().is_some_and(|owner| {
         owner.declared().is_none_or(|role| super::definer::exempts(table, role, schema))
-    }) {
-        return Ok(target);
+    });
+    if past_the_view || !matches!(rls::table_has_backing(&last.value, schema, options), Ok(true)) {
+        return Ok((target, Vec::new()));
     }
 
     if !options.is_strict_rls_validation() {
@@ -1238,7 +1245,7 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
                 last.value
             )));
         }
-        return Ok(target);
+        return Ok((target, Vec::new()));
     }
 
     // PostgreSQL holds no SELECT policy to a targetless DO NOTHING, which the
@@ -1253,15 +1260,46 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
         insert.table = TableObject::TableName(ObjectName::from(vec![quoted_ident(
             &rls::conflict_skipping_view(table.table_name()),
         )]));
-        return Ok(target);
+        return Ok((target, Vec::new()));
     }
 
     // The backing guards keep the policies, and the view's grant checks run
     // here.
     let backing = backing_table_name(table_name, options);
-    gate_backing_redirect(insert, table, schema, options)?;
+    let refused = gate_backing_redirect(insert, table, schema, options)?;
     insert.table = TableObject::TableName(backing);
-    Ok(target)
+    Ok((target, refused))
+}
+
+/// Has `insert`, a translated one, fail for the roles `refused` names, before
+/// its source gives a row.
+///
+/// # Errors
+///
+/// Refuses an insert of `DEFAULT VALUES`, whose source takes no `LIMIT`.
+fn refuse_roles(
+    insert: &mut Insert,
+    refused: &Refusals,
+    options: &crate::options::Pg2SqliteOptions,
+) -> Result<(), crate::errors::Error> {
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let Some(source) = insert.source.as_deref_mut() else {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "INSERT INTO {} DEFAULT VALUES goes straight to the backing table under strict \
+             validation, and the acting roles hold different privileges there, which SQLite \
+             cannot check in a statement without a source. Name the columns and write DEFAULT \
+             for each.",
+            insert.table
+        )));
+    };
+    if matches!(*source.body, SetExpr::Values(_)) {
+        let rows = core::mem::replace(source, crate::impls::ast_builder::values(Vec::new()));
+        *source.body = crate::impls::shared_helpers::select_over(Box::new(rows));
+    }
+    source.limit_clause = refusing_limit(refused, source.limit_clause.take(), options);
+    Ok(())
 }
 
 /// Holds an insert redirected past the view to what the view allows, the
@@ -1271,13 +1309,14 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
 /// # Errors
 ///
 /// Refuses a column the view does not show, with SQLite's message, and a
-/// column or command the role holds no privilege for, with PostgreSQL's.
+/// column or command no role holds the privilege for, with PostgreSQL's. The
+/// refusals holding for some roles alone are returned.
 fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
     table: &ParserTable<DB>,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<(), crate::errors::Error> {
+) -> Result<Refusals, crate::errors::Error> {
     let grants = RoleTable::acting(table, schema, options)?;
     let table_name = table.table_name();
     let denied = || crate::errors::Error::forward_refusal(permission_denied(table_name));
@@ -1286,7 +1325,8 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
             "table {table_name} has no column named {column}"
         ))
     };
-    if !grants.inserts_any() {
+    let mut refused = grants.insert_refused();
+    if refused.is_every() {
         return Err(denied());
     }
     let readable: Vec<String> = grants.readable().map(str::to_owned).collect();
@@ -1310,7 +1350,8 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
         if !grants.reads(name) {
             return Err(hidden(name));
         }
-        if !grants.inserts(name) {
+        refused = refused.union(&grants.insert_refused_on(name));
+        if refused.is_every() {
             return Err(denied());
         }
     }
@@ -1332,14 +1373,18 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
                 if !grants.reads(&name) {
                     return Err(hidden(&name));
                 }
-                if !grants.updates(&name) {
+                refused = refused.union(&grants.update_refused_on(&name));
+                if refused.is_every() {
                     return Err(denied());
                 }
             }
         }
     }
 
-    refuse_undrawn_defaults(insert, &targets, &grants)?;
+    let mut refusals = undrawn_defaults(insert, &targets, &grants)?;
+    if !refused.is_none() {
+        refusals.insert(0, (refused, permission_denied(table_name)));
+    }
 
     if let Some(items) = &mut insert.returning {
         let mut narrowed_items = Vec::with_capacity(items.len());
@@ -1367,26 +1412,28 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
         }
         *items = narrowed_items;
     }
-    Ok(())
+    Ok(refusals)
 }
 
 /// Refuses an insert drawing a default from a sequence the acting role may
-/// not advance, by leaving its column out of `targets` or writing `DEFAULT` or
+/// not advance, or returns that refusal for the roles it holds for. It draws
+/// one by leaving its column out of `targets` or writing `DEFAULT` or
 /// `NULL` into it, which the rowid alias the key becomes fills in alike.
 ///
 /// PostgreSQL draws a default as it builds each row, past every privilege
 /// check. An `INSERT ... SELECT` leaving the column out is refused whatever it
 /// selects, where PostgreSQL draws nothing for a query returning no row.
-fn refuse_undrawn_defaults(
+fn undrawn_defaults(
     insert: &Insert,
     targets: &[String],
     grants: &RoleTable,
-) -> Result<(), crate::errors::Error> {
+) -> Result<Refusals, crate::errors::Error> {
+    let mut refusals = Vec::new();
     let values = match insert.source.as_deref().map(|source| source.body.as_ref()) {
         Some(SetExpr::Values(values)) => Some(values),
         _ => None,
     };
-    for (column, sequence) in grants.undrawn_defaults() {
+    for (column, sequence, refused) in grants.undrawn_defaults() {
         let written = targets
             .iter()
             .position(|name| name.eq_ignore_ascii_case(column))
@@ -1398,13 +1445,16 @@ fn refuse_undrawn_defaults(
                         .any(|row| row.content.get(index).is_some_and(is_drawn_value))
                 })
             });
-        if !written {
-            return Err(crate::errors::Error::forward_refusal(sequence_permission_denied(
-                sequence,
-            )));
+        if written {
+            continue;
         }
+        let message = sequence_permission_denied(sequence);
+        if refused.is_every() {
+            return Err(crate::errors::Error::forward_refusal(message));
+        }
+        refusals.push((refused.clone(), message));
     }
-    Ok(())
+    Ok(refusals)
 }
 
 /// Whether `value` leaves a rowid alias to fill itself in, the `DEFAULT`

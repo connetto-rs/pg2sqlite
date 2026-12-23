@@ -299,10 +299,22 @@ impl ViewTable {
         options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
-        let undrawn_key: Vec<usize> = undrawn_outputs(view, schema, options)?
-            .into_iter()
-            .filter_map(|(position, _)| position.filter(|position| self.key.contains(position)))
-            .collect();
+        let mut undrawn_key: Vec<usize> = Vec::new();
+        for (position, sequence, refused) in undrawn_outputs(view, schema, options)? {
+            let Some(position) = position.filter(|position| self.key.contains(position)) else {
+                continue;
+            };
+            // SQLite draws the key of every connection or of none.
+            if !refused.is_every() {
+                return Err(Error::forward_refusal(format!(
+                    "view {} is a table on the replica, whose key draws from sequence {sequence}, \
+                     which only some of the acting roles may advance. Grant USAGE on it to every \
+                     acting role or to none.",
+                    view.stored_view_name()
+                )));
+            }
+            undrawn_key.push(position);
+        }
         let mut create = blank_create_table(sqlite_name.clone());
         create.columns.clone_from(&self.columns);
         for position in &undrawn_key {

@@ -2715,8 +2715,8 @@ impl Pg2Sqlite {
         let mut entries = Vec::new();
         for table in schema.tables() {
             let grants = match role {
-                Some(role) => {
-                    Some(crate::impls::privileges::RoleTable::of(table, Some(role), schema)?)
+                Some(_) => {
+                    Some(crate::impls::privileges::RoleTable::acting(table, schema, context)?)
                 }
                 None => None,
             };

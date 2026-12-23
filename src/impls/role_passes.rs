@@ -11,8 +11,8 @@ use crate::{
     options::TranslationContext,
 };
 
-/// Refuses a table of `schema` on which two acting roles hold different
-/// grants.
+/// Refuses a table of `schema` of which two acting roles may read different
+/// columns.
 ///
 /// # Errors
 ///
@@ -27,11 +27,12 @@ pub(crate) fn check_tables<DB: DatabaseLike>(
     for table in schema.tables() {
         let held = RoleTable::kept(table, *first, schema, options)?;
         for other in others {
-            if RoleTable::kept(table, *other, schema, options)? != held {
+            if !RoleTable::kept(table, *other, schema, options)?.readable().eq(held.readable()) {
                 return Err(Error::forward_refusal(format!(
-                    "The acting roles '{}' and '{}' hold different grants on table '{}', and one \
-                     translation serving every acting role holds them to the same ones. Translate \
-                     for each role with translate_with_manifest_as(...).",
+                    "The acting roles '{}' and '{}' hold different grants on table '{}', reading \
+                     different columns of it, and one translation serving every acting role holds \
+                     them to the same ones. Translate for each role with \
+                     translate_with_manifest_as(...).",
                     first.name(),
                     other.name(),
                     table.table_name()

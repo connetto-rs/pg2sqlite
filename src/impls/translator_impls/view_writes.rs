@@ -303,6 +303,7 @@ fn landing<'s, DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The privileges a write needs on one relation, by the columns it names.
+#[derive(Clone)]
 struct Needs<C> {
     /// The columns an insert fills.
     insert: Vec<C>,
@@ -409,8 +410,9 @@ pub(crate) fn unreadable_columns<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// PostgreSQL's `42501` message refusing `statement`, a write of the acting
-/// role naming a view, as [`view_refusal`] answers it. `None` where the
-/// statement names no view, or a column the view does not have.
+/// role naming a view, as [`view_refusal`] answers it. `None` where the view's
+/// triggers refuse it to some of the roles the translation serves, and where
+/// the statement names no view, or a column the view does not have.
 ///
 /// # Errors
 ///
@@ -425,8 +427,14 @@ pub(crate) fn unheld_view_privilege<DB: sql_traits::traits::DatabaseLike>(
     let Some(needs) = view_needs(statement, &output_names(view, schema)?) else {
         return Ok(None);
     };
-    let Some(acting) = session_variable::acting_role(schema, options)? else { return Ok(None) };
-    view_refusal(view, acting, event, needs, schema, options)
+    let mut first = None;
+    for role in session_variable::checked_roles(schema, options)? {
+        match view_refusal(view, role, event, needs.clone(), schema, options)? {
+            Some(message) => first = first.or(Some(message)),
+            None => return Ok(None),
+        }
+    }
+    Ok(first)
 }
 
 /// What `acting` may not write through `view`, each command it may
