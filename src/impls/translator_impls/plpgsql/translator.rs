@@ -3582,10 +3582,7 @@ impl Visitor for VolatileCounter<'_> {
 /// reader or `RAISE` itself fails, an operator such as `->` that parses JSON,
 /// and a table-valued function in a `FROM` clause. The one call that cannot
 /// is a generator given no input: `random()` and the UUID functions.
-fn may_raise<N: Walk, DB: sql_traits::traits::DatabaseLike>(
-    node: &N,
-    options: &crate::options::TranslationContext<'_, DB>,
-) -> bool {
+pub(crate) fn may_raise<N: Walk>(node: &N, options: &crate::options::Pg2SqliteOptions) -> bool {
     let generators =
         [Some("random"), options.get_uuid_function_name(), options.get_uuid_v7_function_name()];
     walk(node, &mut RaisingSearch { generators }).is_break()

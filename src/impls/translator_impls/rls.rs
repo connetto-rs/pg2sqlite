@@ -62,7 +62,7 @@ use crate::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         replay::{is_replayable, reject_duplicated_operand},
-        role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test},
+        role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test, unless_roles},
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
         session_variable,
         session_variable::SessionRead,
@@ -608,20 +608,28 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
     if denied.is_every() {
         return Ok((PolicyPredicate::DenyAll, Some(denied)));
     }
+    // PostgreSQL drops the terms of a gate one of them decides, so a term that
+    // may fail is evaluated for the roles left alone.
+    for (bound, term) in &mut permissive {
+        if super::plpgsql::may_raise(&*term, options) {
+            *bound = bound.without(&open).without(&closed);
+        }
+    }
+    for (bound, term) in &mut restrictive {
+        if super::plpgsql::may_raise(&*term, options) {
+            *bound = bound.without(&closed);
+        }
+    }
     let restrictive: Vec<Expr> = by_roles(restrictive)
         .into_iter()
         .flat_map(|(bound, terms)| {
-            match role_test(&bound.complement(), options) {
-                Some(unbound) if !bound.is_every() => {
-                    let held = joined(terms, &BinaryOperator::And);
-                    vec![Expr::Nested(Box::new(Expr::BinaryOp {
-                        left: Box::new(unbound),
-                        op: BinaryOperator::Or,
-                        right: Box::new(held.expect("a set of roles is listed with a term")),
-                    }))]
-                }
-                _ => terms,
+            if bound.is_every() {
+                return terms;
             }
+            joined(terms, &BinaryOperator::And)
+                .map(|held| unless_roles(&bound, held, options))
+                .into_iter()
+                .collect()
         })
         .chain((!closed.is_none()).then(|| role_test(&closed.complement(), options)).flatten())
         .collect();

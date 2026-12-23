@@ -132,6 +132,30 @@ fn each_role_reads_through_the_policies_binding_it() {
     }
 }
 
+/// PostgreSQL never evaluates a policy for a role it does not bind, so one
+/// failing on a row fails the statements of the roles it binds alone.
+#[test]
+fn a_policy_failing_on_a_row_fails_the_roles_it_binds_alone() {
+    for policies in [
+        "CREATE POLICY every ON tags TO alice USING (id = 1);
+         CREATE POLICY own ON tags TO bob USING (label::json -> 'k' IS NOT NULL);",
+        "CREATE POLICY every ON tags USING (id < 3);
+         CREATE POLICY held ON tags AS RESTRICTIVE TO bob USING (label::json -> 'k' IS NOT NULL);",
+        "ALTER ROLE alice BYPASSRLS;
+         CREATE POLICY own ON tags USING (label::json -> 'k' IS NOT NULL);",
+        "CREATE POLICY every ON tags TO alice USING (true);
+         CREATE POLICY own ON tags USING (label::json -> 'k' IS NOT NULL);",
+    ] {
+        let mut connection = tags(policies);
+        act_as(Some("alice"));
+        query_value::<i64>(&mut connection, "SELECT count(*) FROM tags", [])
+            .unwrap_or_else(|error| panic!("{policies}: {error}"));
+        runs(&mut connection, "UPDATE tags SET label = 'x' WHERE id = 2");
+        act_as(Some("bob"));
+        fails(&mut connection, "SELECT id FROM tags", "JSON");
+    }
+}
+
 #[test]
 fn an_exempt_role_passes_every_row_beside_a_bound_one() {
     for exemption in ["ALTER TABLE tags OWNER TO alice;", "ALTER ROLE alice BYPASSRLS;"] {
