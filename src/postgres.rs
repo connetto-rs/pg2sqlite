@@ -438,12 +438,12 @@ impl Ingestion for ServerIngestor<'_> {
 
     fn snapshot(&mut self) -> Result<PgDieselDatabase, Error> {
         let Self { connection, database, schemas, open, shared } = self;
-        let read = |connection: &mut PgConnection| {
+        let mut read = |connection: &mut PgConnection| {
             PgDieselDatabaseBuilder::default()
                 .connection(connection)
                 .catalog(&*database)
                 .schemas(schemas.iter())
-                .fetch()
+                .fetch_shared(shared)
         };
         let rows = if *open {
             read(connection)
@@ -467,8 +467,14 @@ impl Ingestion for ServerIngestor<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, ptr};
+    use alloc::sync::Arc;
+    use core::{
+        ptr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use std::env;
 
+    use diesel::{Connection, connection::InstrumentationEvent};
     use pg_diesel::{model_metadata::PgTable, test_support::Pool};
     use sql_traits::traits::{DatabaseLike, TableLike};
 
@@ -504,6 +510,36 @@ mod tests {
             table(database, "altered").columns(database).expect("the table is held").count()
         };
         assert_eq!((columns(&first), columns(&second)), (1, 2));
+    }
+
+    #[test]
+    fn a_snapshot_reads_unchanged_built_in_rows_once() {
+        let pool = Pool::from_env(env::temp_dir()).expect("the pool opens");
+        let lease = pool.lease().expect("a cluster is leased");
+        let database = lease.create_database().expect("a database is created");
+        let mut connection = database.connect().expect("the database accepts a connection");
+        let mut server = Server::new(&mut connection, ["public"]);
+        let mut ingestor = ServerIngestor::open(&mut server, &Pg2SqliteOptions::default())
+            .expect("the batch starts");
+        ingestor.snapshot().expect("the first snapshot is read");
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&queries);
+        ingestor.connection.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+            if matches!(event, InstrumentationEvent::StartQuery { .. }) {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        ingestor.snapshot().expect("the second snapshot is read");
+        let beside_held = queries.swap(0, Ordering::Relaxed);
+        ingestor.shared = PgSharedObjects::default();
+        ingestor.snapshot().expect("the third snapshot is read");
+        let beside_none = queries.load(Ordering::Relaxed);
+
+        assert!(
+            beside_held < beside_none,
+            "{beside_held} queries, {beside_none} without held rows"
+        );
     }
 
     #[test]
