@@ -2071,6 +2071,7 @@ impl Pg2Sqlite {
             return pass(prepared, shared);
         }
         let options = &prepared.options;
+        crate::impls::request_zone::check_shared(&*prepared.schema, options)?;
         let context = prepared.context(options);
         context.batch_cache().borrow_mut().adopt(core::mem::take(shared));
         context.batch_cache().borrow_mut().keep_for([&*prepared.schema]);
