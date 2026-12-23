@@ -2,10 +2,12 @@
 //! does, past the guards of a table the acting role only reads.
 
 use pg2sqlite::{
-    parity::{Probe, case_options, replay},
+    parity::{Probe, case_options},
     prelude::Pg2SqliteOptions,
 };
 use sql_traits::parity::{Answer, Case};
+
+use crate::helpers::parity::replay;
 
 /// A schema inserting a row into a table its only caller may only read.
 fn read_only_case() -> Case {

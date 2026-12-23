@@ -200,6 +200,7 @@ mod test_own_tables_sqlippy;
 mod test_owner_run_calls;
 mod test_param_bind_contract;
 mod test_parity_fixtures;
+mod test_parity_replay;
 mod test_parity_runtime_functions;
 mod test_parity_schema_rows;
 mod test_per_row_checks;

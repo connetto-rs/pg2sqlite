@@ -2,33 +2,18 @@
 //! replica, so each answer can be judged against PostgreSQL's recorded one
 //! with [`Fixture::judge`](sql_traits::parity::Fixture::judge).
 //!
-//! [`replay`] translates one replica per acting role the case's callers name,
-//! seeds it as the table owner, and answers every probe on the replica of its
-//! caller's acting role. It needs no PostgreSQL.
+//! [`replay`] needs a PostgreSQL 18 server. It runs the case's schema on an
+//! empty database there, translates one replica per acting role the case's
+//! callers name over the catalog the server answers, seeds each as the table
+//! owner, and answers every probe on the replica of its caller's acting role.
 //!
-//! ```
-//! use pg2sqlite::parity::{ParityError, Probe, case_options, replay};
-//! use sql_traits::parity::{Engine, fixtures};
-//!
-//! let fixture = fixtures()
-//!     .find_map(|fixture| fixture.ok().filter(|fixture| fixture.case.name == "delete_own_rows"))
-//!     .expect("the case is embedded");
-//! let probes: Vec<Probe<'_>> = fixture
-//!     .recorded
-//!     .answer
-//!     .iter()
-//!     .map(|recorded| {
-//!         Probe { caller: &recorded.caller, row: &recorded.row, statement: &recorded.statement }
-//!     })
-//!     .collect();
-//! let replay = replay(&fixture.case, &case_options(&fixture.case)?, &probes)?;
-//! let discrepancies = fixture.judge(Engine::Sqlite, replay.refusal.as_deref(), &replay.answers);
-//! assert!(discrepancies.is_empty(), "{discrepancies:?}");
-//! # Ok::<(), ParityError>(())
-//! ```
+//! `tests/it/test_parity_fixtures.rs` replays every embedded fixture on a
+//! leased cluster and judges its answers.
 
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    rc::Rc,
     sync::Arc,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -42,17 +27,19 @@ use diesel::{
     sql_types::{Binary, Bool, Nullable, Text},
     sqlite::{Sqlite, SqliteFunctionBehavior, SqliteType, SqliteValue},
 };
+use pg_diesel::PgDieselDatabase;
 use pg2sqlite_runtime::statement_refusals::Authorizer;
 use sql_traits::{
     errors::DeploymentError,
     parity::{Answer, Case, EngineAnswer, Table, identifier, text_of},
-    structs::{ParserDB, WrittenRelation},
-    traits::{ColumnLike, TableLike, TriggerLike, ViewLike},
+    structs::WrittenRelation,
+    traits::{TableLike, TriggerLike, ViewLike},
 };
 use sqlparser::ast::{Ident, ObjectName, Statement, TableObject, TriggerPeriod};
 
 use crate::{
     impls::translator_impls::view_writes::{output_names, resolve_view},
+    postgres::Server,
     prelude::*,
 };
 
@@ -102,8 +89,14 @@ pub enum ParityError {
         #[source]
         source: DieselError,
     },
-    /// pg2sqlite translated the schema and then failed to describe it,
-    /// refused the seed, or has no stored form for a caller's setting.
+    /// The PostgreSQL server fails other than by refusing a statement of the
+    /// schema.
+    #[error("Cannot run the schema on the PostgreSQL server")]
+    Server(#[source] Box<Error>),
+    /// pg2sqlite refuses the seed.
+    #[error("Cannot translate the seed")]
+    Seed(#[source] Box<Error>),
+    /// pg2sqlite has no stored form for a caller's setting.
     #[error("Cannot build the replica of {role}")]
     Translation {
         /// The acting role.
@@ -198,6 +191,10 @@ pub fn case_options(case: &Case) -> Result<Pg2SqliteOptions, ParityError> {
 /// being the options the schema and seed translate under before the acting
 /// role is chosen.
 ///
+/// The schema runs once on `server`, whose database is empty and whose
+/// cluster holds none of the roles the schema creates. The caller drops what
+/// it leaves there.
+///
 /// A read answers [`Answer::Visible`] or [`Answer::Hidden`] for the row, a
 /// write [`Answer::Changed`], [`Answer::Skipped`] or [`Answer::Rejected`]
 /// with the SQLSTATE that aborted it, [`Answer::Refused`] when pg2sqlite
@@ -207,18 +204,17 @@ pub fn case_options(case: &Case) -> Result<Pg2SqliteOptions, ParityError> {
 ///
 /// # Errors
 ///
-/// Returns a [`ParityError`] when a replica cannot be built or seeded, a
-/// probe names an undeclared caller or table, or a write applies through a
-/// measured view whose key the replica cannot trace to a published table.
+/// Returns a [`ParityError`] when the server fails, a replica cannot be built
+/// or seeded, a probe names an undeclared caller or table, or a write applies
+/// through a measured view whose key the replica cannot trace to a published
+/// table.
 pub fn replay(
     case: &Case,
     owner: &Pg2SqliteOptions,
     probes: &[Probe<'_>],
+    server: &mut Server<'_>,
 ) -> Result<Replay, ParityError> {
-    let mut replicas = BTreeMap::new();
-    for role in case.config.acting_roles() {
-        replicas.insert(role, Replica::create(case, owner, role)?);
-    }
+    let mut replicas = replicas(case, owner, server)?;
     let refusals: Vec<String> = replicas
         .iter()
         .filter_map(|(role, replica)| {
@@ -265,6 +261,59 @@ pub fn replay(
         });
     }
     Ok(Replay { refusal: (!refusals.is_empty()).then(|| refusals.join("\n")), answers })
+}
+
+/// The replica of each acting role `case` names, its schema run on `server`.
+fn replicas<'c>(
+    case: &'c Case,
+    owner: &Pg2SqliteOptions,
+    server: &mut Server<'_>,
+) -> Result<BTreeMap<&'c str, Prepared<Replica>>, ParityError> {
+    let roles = case.config.acting_roles();
+    let translated = Pg2Sqlite::default().sql(&case.schema).and_then(|batch| {
+        batch.on_server(server).translate_each_role(owner, roles.iter().copied())
+    });
+    let (schema, translations) = match translated {
+        Ok(translated) => translated,
+        Err(error @ (Error::Server(_) | Error::ServerRead(_))) => {
+            return Err(ParityError::Server(Box::new(error)));
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            return Ok(roles
+                .into_iter()
+                .map(|role| (role, Prepared::Refused(reason.clone())))
+                .collect());
+        }
+    };
+    // The construct refusing every role may refuse the seed as well.
+    let seed = if translations.iter().any(|(_, translation)| translation.is_ok()) {
+        Pg2Sqlite::default()
+            .sql(&case.seed)
+            .and_then(|seed| seed.translate_with_schema(&*schema, owner))
+            .map_err(|source| ParityError::Seed(Box::new(source)))?
+            .into_vec()
+    } else {
+        Vec::new()
+    };
+    translations
+        .into_iter()
+        .map(|(role, translation)| {
+            let replica = match translation {
+                Ok((report, manifest)) => {
+                    Prepared::Ready(Replica::create(
+                        case,
+                        owner,
+                        role,
+                        (report.script, manifest.tables),
+                        (&schema, &seed),
+                    )?)
+                }
+                Err(error) => Prepared::Refused(error.to_string()),
+            };
+            Ok((role, replica))
+        })
+        .collect()
 }
 
 /// A replica pg2sqlite built, or why it refused to.
@@ -378,7 +427,7 @@ impl ToSql<Text, Sqlite> for Stored {
 /// the replica runs it once per setting.
 fn stored_settings(
     connection: &mut SqliteConnection,
-    schema: &ParserDB,
+    schema: &PgDieselDatabase,
     owner: &Pg2SqliteOptions,
     settings: &BTreeMap<String, String>,
     role: &str,
@@ -432,7 +481,7 @@ struct KeyRow {
 struct Replica {
     connection: SqliteConnection,
     session: Arc<Session>,
-    schema: ParserDB,
+    schema: Rc<PgDieselDatabase>,
     options: Pg2SqliteOptions,
     /// How the replica stores each published table, read to spell its keys as
     /// text.
@@ -446,37 +495,23 @@ struct Replica {
 }
 
 impl Replica {
-    /// Load the script emitted for `role` and seed its published physical
+    /// Load the `script` emitted for `role`, which stores the tables of
+    /// `manifest`, and apply the translated `seed` to its published physical
     /// tables as the table owner, as PostgreSQL loads the seed.
     fn create(
         case: &Case,
         owner: &Pg2SqliteOptions,
         role: &str,
-    ) -> Result<Prepared<Self>, ParityError> {
-        let options = owner.clone().with_acting_role(role);
-        let translator = match Pg2Sqlite::default().sql(&case.schema) {
-            Ok(translator) => translator,
-            Err(error) => return Ok(Prepared::Refused(error.to_string())),
-        };
-        let script = match translator.translate(&options) {
-            Ok(script) => script,
-            Err(error) => return Ok(Prepared::Refused(error.to_string())),
-        };
-        let failed =
-            |source| ParityError::Translation { role: role.to_owned(), source: Box::new(source) };
-        let manifest = translator.translation_manifest(&options).map_err(failed)?.tables;
-        let schema = translator.build_schema().map_err(failed)?;
-        let seed = Pg2Sqlite::default()
-            .sql(&case.seed)
-            .and_then(|seed| seed.translate_with_schema(&schema, owner))
-            .map_err(failed)?;
+        (script, manifest): (Script, Vec<TableManifestEntry>),
+        (schema, seed): (&Rc<PgDieselDatabase>, &[Statement]),
+    ) -> Result<Self, ParityError> {
         let mut connection = SqliteConnection::establish(":memory:")
             .map_err(|source| ParityError::Connection { role: role.to_owned(), source })?;
         let callers = case
             .config
             .callers
             .iter()
-            .map(|caller| stored_settings(&mut connection, &schema, owner, &caller.settings, role))
+            .map(|caller| stored_settings(&mut connection, schema, owner, &caller.settings, role))
             .collect::<Result<_, _>>()?;
         let session = Arc::new(Session {
             callers,
@@ -499,8 +534,9 @@ impl Replica {
                 .map_err(database(format!("Applying {statement}")))?;
         }
         session.delivering.store(true, Ordering::Relaxed);
-        for mut statement in seed.into_vec() {
-            if let Statement::Insert(insert) = &mut statement {
+        for statement in seed {
+            let mut statement = Cow::Borrowed(statement);
+            if let Statement::Insert(insert) = &*statement {
                 let TableObject::TableName(name) = &insert.table else {
                     return Err(ParityError::SeedTarget(statement.to_string()));
                 };
@@ -510,10 +546,12 @@ impl Replica {
                 else {
                     continue;
                 };
+                let mut insert = insert.clone();
                 insert.table = TableObject::TableName(ObjectName::from(vec![Ident::with_quote(
                     '"',
                     &entry.physical,
                 )]));
+                statement = Cow::Owned(Statement::Insert(insert));
             }
             // Seed statements describe runtime fixture schemas and retain
             // translated value conversions.
@@ -523,20 +561,20 @@ impl Replica {
         }
         session.delivering.store(false, Ordering::Relaxed);
         session.exempt.store(false, Ordering::Relaxed);
-        let untraced = track_changes(&mut connection, &case.config.tables, &schema, &manifest)
+        let untraced = track_changes(&mut connection, &case.config.tables, schema, &manifest)
             .map_err(database("Tracking the changed rows".to_owned()))?;
         let authorizer = Authorizer::load(&mut connection)
             .map_err(database("Reading the recorded refusals".to_owned()))?;
         authorizer.install(&mut connection);
-        Ok(Prepared::Ready(Self {
+        Ok(Self {
             connection,
             session,
-            schema,
-            options,
+            schema: Rc::clone(schema),
+            options: owner.clone().with_acting_role(role),
             manifest,
             untraced,
             authorizer,
-        }))
+        })
     }
 
     /// Run pg2sqlite's own translation of `statement` with the caller's session
@@ -554,7 +592,7 @@ impl Replica {
             Err(error) => return Ok(Measured::Refused(error.to_string())),
         };
         let reads = matches!(source.statements(), [Statement::Query(_)]);
-        let translated = match source.translate_with_schema(&self.schema, &self.options) {
+        let translated = match source.translate_with_schema(&*self.schema, &self.options) {
             Ok(script) => {
                 match script.register_functions(&mut self.connection) {
                     Ok(()) => script.into_vec(),
@@ -758,7 +796,7 @@ struct Landing<'m, 'n> {
 /// the write lands on.
 fn landing<'m, 'n>(
     table: &'n Table,
-    schema: &'n ParserDB,
+    schema: &'n PgDieselDatabase,
     manifest: &'m [TableManifestEntry],
 ) -> Result<Option<Landing<'m, 'n>>, UntracedKey> {
     let published = |name: &str| manifest.iter().find(|entry| entry.logical == name);
@@ -827,7 +865,7 @@ fn landing<'m, 'n>(
 fn track_changes(
     connection: &mut SqliteConnection,
     tables: &[Table],
-    schema: &ParserDB,
+    schema: &PgDieselDatabase,
     manifest: &[TableManifestEntry],
 ) -> QueryResult<BTreeMap<String, UntracedKey>> {
     connection.batch_execute(
@@ -883,410 +921,4 @@ fn replica_text(entry: Option<&TableManifestEntry>, qualifier: &str, column: &st
         .map(|(start, length)| format!("substr({hex}, {start}, {length})"))
         .collect();
     format!("lower({})", groups.join(" || '-' || "))
-}
-
-#[cfg(test)]
-mod tests {
-    use sql_traits::parity::{Shape, fixtures};
-
-    use super::*;
-
-    /// The embedded case named `name`.
-    fn case(name: &str) -> Case {
-        fixtures()
-            .map(|fixture| fixture.expect("every embedded case reads").case)
-            .find(|case| case.name == name)
-            .expect("the case is embedded")
-    }
-
-    /// A probe naming a caller or a table the case does not declare is refused
-    /// before any answer, and a schema pg2sqlite refuses answers every probe
-    /// with its reason.
-    #[test]
-    fn probes_resolve_against_the_case() {
-        let mut case = case("grant_without_update");
-        let owner = case_options(&case).expect("the case has a deployment");
-        let probe = |caller, row| Probe { caller, row, statement: r#"SELECT "id" FROM "docs""# };
-        assert!(matches!(
-            replay(&case, &owner, &[probe("nobody", "docs:1")]),
-            Err(ParityError::UnknownCaller(caller)) if caller == "nobody"
-        ));
-        assert!(matches!(
-            replay(&case, &owner, &[probe("alice", "nodocs:1")]),
-            Err(ParityError::UnknownTable(row)) if row == "nodocs:1"
-        ));
-        case.schema = "INVALID SQL".into();
-        let replay = replay(&case, &owner, &[probe("alice", "docs:1")]).expect("replays");
-        let refusal = replay.refusal.expect("the schema is refused");
-        assert!(refusal.starts_with("app_reader: "), "{refusal}");
-        assert!(matches!(&replay.answers[0].answer, Answer::Refused(_)));
-    }
-
-    /// The caller and row of every row the case's callers see on its one
-    /// table, three rows keyed 1 to 3, the replica refusing no acting role.
-    fn visible_rows(case: &Case) -> Vec<(String, String)> {
-        let table = &case.config.tables[0];
-        let statement = table.statement(Shape::Select);
-        let rows: Vec<String> = (1..=3).map(|key| format!("{}:{key}", table.name)).collect();
-        let probes: Vec<Probe<'_>> = case
-            .config
-            .callers
-            .iter()
-            .flat_map(|caller| {
-                rows.iter().map(|row| Probe { caller: &caller.name, row, statement: &statement })
-            })
-            .collect();
-        let owner = case_options(case).expect("the case has a deployment");
-        let replay = replay(case, &owner, &probes).expect("replays");
-        assert_eq!(replay.refusal, None);
-        replay
-            .answers
-            .into_iter()
-            .filter(|answer| answer.answer == Answer::Visible)
-            .map(|answer| (answer.caller, answer.row))
-            .collect()
-    }
-
-    /// Every setting the case declares is answered in its declared type, so
-    /// a `uuid` setting beside the text caller matches a blob-stored `uuid`
-    /// column and each caller sees the rows PostgreSQL shows it.
-    #[test]
-    fn every_declared_setting_is_answered() {
-        let case = Case::parse(
-            "uuid_setting_beside_text_caller",
-            "CREATE ROLE r0 NOLOGIN;
-             CREATE ROLE r1 NOLOGIN;
-             CREATE TABLE t0 (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, c0 UUID);
-             ALTER TABLE t0 ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT ON t0 TO r0;
-             GRANT SELECT ON t0 TO r1;
-             CREATE POLICY p0 ON t0 USING (
-                 (c0 = current_setting('app.user_uuid', true)::uuid)
-                 OR (owner = current_setting('app.user_id', true))
-             );",
-            "INSERT INTO t0 (id, owner, c0) VALUES
-                 (1, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002'),
-                 (2, '00000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000003'),
-                 (3, '00000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-000000000001');",
-            r#"
-            [[settings]]
-            name = "app.user_id"
-            value = { caller = "text" }
-
-            [[settings]]
-            name = "app.user_uuid"
-            value = { caller = "uuid" }
-
-            [[settings]]
-            name = "app.subjects"
-            value = { set = { element = "text", packing = { delimited = "," } } }
-
-            [[tables]]
-            name = "t0"
-            key = ["id"]
-            columns = ["id", "owner", "c0"]
-
-            [[callers]]
-            name = "c0"
-            role = "r0"
-            settings = { "app.user_id" = "00000000-0000-0000-0000-000000000001", "app.user_uuid" = "00000000-0000-0000-0000-000000000001", "app.subjects" = "" }
-
-            [[callers]]
-            name = "c1"
-            role = "r1"
-            settings = { "app.user_id" = "00000000-0000-0000-0000-000000000002", "app.user_uuid" = "00000000-0000-0000-0000-000000000002", "app.subjects" = "red" }
-            "#,
-        )
-        .expect("the case reads");
-        assert_eq!(
-            visible_rows(&case),
-            [
-                ("c0".into(), "t0:1".into()),
-                ("c0".into(), "t0:3".into()),
-                ("c1".into(), "t0:1".into())
-            ]
-        );
-    }
-
-    /// An uncast read of a `uuid` caller answers its text, as PostgreSQL
-    /// does, so a text column holding the hyphenated uuid matches it and an
-    /// empty setting matches the empty text.
-    #[test]
-    fn an_uncast_uuid_caller_read_answers_its_text() {
-        let case = Case::parse(
-            "uncast_uuid_caller",
-            "CREATE ROLE r0 NOLOGIN;
-             CREATE TABLE plain (id INTEGER PRIMARY KEY, owner TEXT);
-             ALTER TABLE plain ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT ON plain TO r0;
-             CREATE POLICY p0 ON plain USING (owner = current_setting('app.user_id', true));",
-            "INSERT INTO plain (id, owner) VALUES
-               (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
-               (2, '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42'),
-               (3, '');",
-            r#"
-            [[settings]]
-            name = "app.user_id"
-            value = { caller = "uuid" }
-            may_be_unset = true
-            absent_value = ""
-
-            [[tables]]
-            name = "plain"
-            key = ["id"]
-            columns = ["id"]
-
-            [[callers]]
-            name = "owner"
-            role = "r0"
-            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91" }
-
-            [[callers]]
-            name = "nobody"
-            role = "r0"
-            settings = { "app.user_id" = "" }
-            "#,
-        )
-        .expect("the case reads");
-        assert_eq!(
-            visible_rows(&case),
-            [("owner".into(), "plain:1".into()), ("nobody".into(), "plain:3".into())]
-        );
-    }
-
-    /// An uncast read of an integer setting, a boolean setting and a `uuid`
-    /// field of a JSON setting answers the text PostgreSQL answers for each.
-    #[test]
-    fn uncast_reads_of_other_declared_types_answer_their_text() {
-        let case = Case::parse(
-            "uncast_typed_settings",
-            "CREATE ROLE r0 NOLOGIN;
-             CREATE TABLE t0 (id INTEGER PRIMARY KEY, level TEXT, flag TEXT, sub TEXT);
-             ALTER TABLE t0 ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT ON t0 TO r0;
-             CREATE POLICY p0 ON t0 USING (
-               level = current_setting('app.level', true)
-               AND flag = current_setting('app.flag', true)
-               AND sub = current_setting('app.claims', true)::jsonb ->> 'sub');",
-            "INSERT INTO t0 (id, level, flag, sub) VALUES
-               (1, '7', 'true', 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
-               (2, '7', 'false', 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
-               (3, '7', 'true', '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42');",
-            r#"
-            [[settings]]
-            name = "app.level"
-            value = { scalar = "integer" }
-
-            [[settings]]
-            name = "app.flag"
-            value = { scalar = "boolean" }
-
-            [[settings]]
-            name = "app.claims"
-            json = [{ path = ["sub"], value = { caller = "uuid" } }]
-
-            [[tables]]
-            name = "t0"
-            key = ["id"]
-            columns = ["id"]
-
-            [[callers]]
-            name = "c0"
-            role = "r0"
-            settings = { "app.level" = "7", "app.flag" = "true", "app.claims" = '{"sub": "f7d8be13-2a72-5104-bd02-7a5964737a91"}' }
-            "#,
-        )
-        .expect("the case reads");
-        assert_eq!(visible_rows(&case), [("c0".into(), "t0:1".into())]);
-    }
-
-    /// One policy reading a `uuid` caller uncast over a text column and as
-    /// `NULLIF(<setting>, '')::uuid` over a `uuid` column answers the text in
-    /// the first and the stored bytes in the second.
-    #[test]
-    fn an_uncast_read_beside_a_nullif_uuid_read_keeps_each_form() {
-        let case = Case::parse(
-            "uncast_beside_nullif_uuid",
-            "CREATE ROLE r0 NOLOGIN;
-             CREATE TABLE docs (id INTEGER PRIMARY KEY, owner TEXT, uid UUID);
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT ON docs TO r0;
-             CREATE POLICY p0 ON docs USING (
-               owner = current_setting('app.user_id', true)
-               AND uid = NULLIF(current_setting('app.user_id', true), '')::uuid);",
-            "INSERT INTO docs (id, owner, uid) VALUES
-               (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'f7d8be13-2a72-5104-bd02-7a5964737a91'),
-               (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91', '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42'),
-               (3, '0b5f3c1e-9d64-4a8e-b2c7-5e1f0a9d3b42', 'f7d8be13-2a72-5104-bd02-7a5964737a91');",
-            r#"
-            [[settings]]
-            name = "app.user_id"
-            value = { caller = "uuid" }
-            may_be_unset = true
-            absent_value = ""
-
-            [[tables]]
-            name = "docs"
-            key = ["id"]
-            columns = ["id"]
-
-            [[callers]]
-            name = "owner"
-            role = "r0"
-            settings = { "app.user_id" = "f7d8be13-2a72-5104-bd02-7a5964737a91" }
-
-            [[callers]]
-            name = "nobody"
-            role = "r0"
-            settings = { "app.user_id" = "" }
-            "#,
-        )
-        .expect("the case reads");
-        assert_eq!(visible_rows(&case), [("owner".into(), "docs:1".into())]);
-    }
-
-    /// The answers of `app`, acting as `app_user` on the replica of `schema`,
-    /// to each row and statement of `probes`, `resource_moves` measured with
-    /// `key` over the rows of `resources` keyed 1 to 3.
-    fn view_writes(
-        schema: &str,
-        key: &str,
-        probes: &[(&str, &str)],
-    ) -> Result<Vec<Answer>, ParityError> {
-        let case = Case::parse(
-            "view_writes",
-            format!(
-                "CREATE ROLE app_user NOLOGIN;
-                 CREATE TABLE resources (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL);
-                 {schema}"
-            ),
-            "INSERT INTO resources (id, parent_id) VALUES (1, 1), (2, 2), (3, 3);",
-            format!(
-                r#"
-                [[tables]]
-                name = "resource_moves"
-                key = ["{key}"]
-                columns = ["{key}", "parent_id"]
-
-                [[callers]]
-                name = "app"
-                role = "app_user"
-                settings = {{ "app.user_id" = "1", "app.subjects" = "" }}
-                "#
-            ),
-        )
-        .expect("the case reads");
-        let owner = case_options(&case).expect("the case has a deployment");
-        let probes: Vec<Probe<'_>> = probes
-            .iter()
-            .map(|&(row, statement)| Probe { caller: "app", row, statement })
-            .collect();
-        let replay = replay(&case, &owner, &probes)?;
-        assert_eq!(replay.refusal, None);
-        Ok(replay.answers.into_iter().map(|answer| answer.answer).collect())
-    }
-
-    const MOVE_ONE: &str = r#"UPDATE "resource_moves" SET "parent_id" = 2 WHERE "id" = 1"#;
-
-    const OWNER_RIGHTS: &str = "CREATE ROLE authz_writer NOLOGIN BYPASSRLS;
-         ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
-         GRANT SELECT ON resources TO app_user;
-         GRANT SELECT, UPDATE (parent_id) ON resources TO authz_writer;
-         CREATE POLICY resources_select ON resources FOR SELECT TO app_user USING (parent_id > 0);
-         CREATE VIEW resource_moves WITH (check_option = cascaded) AS
-             SELECT id, parent_id, id + 10 AS code FROM resources WHERE parent_id > 0;
-         ALTER VIEW resource_moves OWNER TO authz_writer;
-         GRANT SELECT, UPDATE (parent_id) ON resource_moves TO app_user;";
-
-    const NESTED: &str = "CREATE VIEW resource_parents AS SELECT parent_id, id FROM resources;
-         CREATE VIEW resource_moves AS
-             SELECT id + 10 AS code, parent_id, id FROM resource_parents WHERE parent_id > 0;
-         GRANT SELECT, UPDATE ON resources, resource_parents, resource_moves TO app_user;";
-
-    /// A write through a measured view changes the rows of the table it
-    /// lands on, named under the view's key, through every view it reads,
-    /// leaves the rows it does not reach skipped, and a row the view's check
-    /// option refuses rejected.
-    #[test]
-    fn a_write_through_a_view_changes_its_rows() {
-        let check_option = r#"UPDATE "resource_moves" SET "parent_id" = 0 WHERE "id" = 2"#;
-        let probes = [
-            ("resource_moves:1", MOVE_ONE),
-            ("resource_moves:2", MOVE_ONE),
-            ("resource_moves:2", check_option),
-        ];
-        assert_eq!(
-            view_writes(OWNER_RIGHTS, "id", &probes).expect("replays"),
-            [Answer::Changed, Answer::Skipped, Answer::Rejected("44000".into())]
-        );
-        assert_eq!(
-            view_writes(NESTED, "id", &probes[..2]).expect("replays"),
-            [Answer::Changed, Answer::Skipped]
-        );
-    }
-
-    /// A write applied through a measured view whose key the replica cannot
-    /// trace to a column of the table the write lands on names no rows, so
-    /// the replay refuses it with the reason, and a write through such a view
-    /// that SQLite refuses answers that refusal.
-    #[test]
-    fn an_untraced_view_key_cannot_measure_writes() {
-        let probe = [("resource_moves:1", MOVE_ONE)];
-        let untraced = |schema: &str, key: &str| {
-            match view_writes(schema, key, &probe) {
-                Err(ParityError::UntracedView { view, reason }) if view == "resource_moves" => {
-                    reason.to_string()
-                }
-                other => panic!("{other:?}"),
-            }
-        };
-        assert_eq!(untraced(OWNER_RIGHTS, "code"), "key column code computes its value");
-        assert_eq!(untraced(NESTED, "code"), "key column code computes its value");
-        assert_eq!(untraced(NESTED, "nope"), "the view outputs no column nope");
-        let distinct = "CREATE VIEW resource_moves AS SELECT DISTINCT id, parent_id FROM resources;
-             GRANT SELECT, UPDATE ON resources, resource_moves TO app_user;";
-        assert_eq!(
-            untraced(
-                &format!(
-                    "{distinct}
-                     CREATE FUNCTION move_resource() RETURNS trigger LANGUAGE plpgsql AS $$
-                     BEGIN
-                         UPDATE resources SET parent_id = NEW.parent_id WHERE id = OLD.id;
-                         RETURN NEW;
-                     END $$;
-                     CREATE TRIGGER resource_moves_update INSTEAD OF UPDATE ON resource_moves
-                         FOR EACH ROW EXECUTE FUNCTION move_resource();"
-                ),
-                "id"
-            ),
-            "an INSTEAD OF trigger takes the write for view resource_moves"
-        );
-        assert!(matches!(
-            view_writes(distinct, "id", &probe).as_deref(),
-            Ok([Answer::Rejected(sqlstate)]) if sqlstate == "55000"
-        ));
-    }
-
-    /// A replica storing UUIDs as text mints them as text.
-    #[test]
-    fn a_text_replica_mints_hyphenated_uuids() {
-        mod text {
-            #[diesel::declare_sql_function]
-            extern "SQL" {
-                fn uuidv4() -> diesel::sql_types::Text;
-            }
-        }
-        let case = case("grant_without_update");
-        let owner = case_options(&case)
-            .expect("the case has a deployment")
-            .with_uuid_representation(UuidRepresentation::Text);
-        let role = &case.config.callers[0].role;
-        let Ok(Prepared::Ready(mut replica)) = Replica::create(&case, &owner, role) else {
-            panic!("ownership fixture must translate");
-        };
-        let minted = diesel::select(text::uuidv4())
-            .get_result::<String>(&mut replica.connection)
-            .expect("uuidv4 mints");
-        assert_eq!(minted, "00000000-0000-4000-8000-000000000001");
-    }
 }
