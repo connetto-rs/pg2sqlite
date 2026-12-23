@@ -139,7 +139,7 @@ const fn helper_label(kind: HelperKind) -> &'static str {
         HelperKind::FullTextIndex => "FTS5 full-text index",
         HelperKind::VectorIndex => "sqlite-vec vector index",
         HelperKind::ReferencedKeyRecords => "keys awaiting a body's foreign key checks",
-        HelperKind::StatementRefusals => "writes the acting role may not run",
+        HelperKind::StatementRefusals => "writes and reads each acting role may not run",
         HelperKind::RowSecurityAudit => "row-level security audit log",
     }
 }
