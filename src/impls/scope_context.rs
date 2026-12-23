@@ -19,8 +19,8 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, CastKind, DataType, Expr, Function, InTarget, Interval, Query, Select,
-        SetExpr, Value, ValueWithSpan,
+        BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr, Function, InTarget, Interval,
+        Query, Select, SetExpr, UnaryOperator, Value, ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
 };
@@ -43,17 +43,21 @@ use crate::{
             UNKNOWN, argument_type_names, call_type_name, parse_type_name, query_output_type_name,
             type_name,
         },
-        function_helpers::{plain_catalog_function_args, query_projection, string_literal_text},
+        function_helpers::{
+            number_literal, plain_catalog_function_args, query_projection, string_literal_text,
+        },
         query_builder::make_query,
         server_settings::readable_by_every_role,
         session_variable::{self, SessionRead},
         shared_helpers::{
-            declared_in_scope, function_arg_expr, is_bound_parameter, referenced_column_name,
-            scalar_query_declared, scope_declines_column, variable_declaration,
+            declared_in_scope, function_arg_expr, is_bound_parameter, minor_unit_scale,
+            numeric_literal_value, numeric_scale, query_output, referenced_column_name,
+            scalar_query_declared, scale_of, scope_declines_column, variable_declaration,
         },
         temporal_literals::TemporalLiteralKind,
         translator_impls::{
             array::WholeRow,
+            data_type::MAX_NUMERIC_PRECISION,
             sql_helper::{declared_helper, never_raises},
             trigger_slots::folded_ident,
             uuid::is_blob_uuid_representation,
@@ -338,7 +342,8 @@ pub(crate) fn typed_literal_operands<DB: sql_traits::traits::DatabaseLike>(
 
 /// The operands PostgreSQL reads as the type of the operands beside them, where
 /// the replica stores that type as something other than the text at hand: a
-/// literal, a bound parameter, and a date or timestamp beside a wider one.
+/// literal, a bound parameter, a date or timestamp beside a wider one, and a
+/// number beside one held in minor units.
 struct OperandTypes<'e, 's, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
     schema: &'s DB,
     options: &'o TranslationContext<'c, DB>,
@@ -384,6 +389,7 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
                 | BuiltinType::TimeTz(_)
                 | BuiltinType::Timestamp(_)
                 | BuiltinType::TimestampTz(_)
+                | BuiltinType::Numeric(_)
         ) {
             return;
         }
@@ -433,6 +439,102 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
         self.typed.extend(temporal.into_iter().map(|(operand, _)| (operand, data_type.clone())));
     }
 
+    /// Types each number of `operands` at the finest scale among them, where
+    /// one of them is held in minor units.
+    fn scaled(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
+        let mut numeric = false;
+        for operand in operands.clone() {
+            if is_null_literal(operand) || is_bound_parameter(unnest(operand)) {
+                continue;
+            }
+            let Some(ty) = self.settled_type(operand).filter(|ty| is_number(*ty)) else { return };
+            numeric |= matches!(ty, BuiltinType::Numeric(_));
+        }
+        if !numeric {
+            return;
+        }
+        let numbers: Vec<(&Expr, Option<NumberForm>)> = operands
+            .filter(|operand| !is_null_literal(operand))
+            .map(|operand| (operand, NumberForm::of(operand, self.schema, self.options)))
+            .collect();
+        let forms = || numbers.iter().filter_map(|(_, form)| *form);
+        if !forms().any(NumberForm::is_minor_units) {
+            return;
+        }
+        let scale = forms().map(|form| form.places).max().unwrap_or(0);
+        self.typed.extend(
+            numbers
+                .iter()
+                .filter(|(_, form)| form.and_then(|form| form.held) != Some(scale))
+                .map(|(operand, _)| (*operand, numeric_of_scale(scale))),
+        );
+    }
+
+    /// The form of `field`, that of the rows of `query` at `position` it is
+    /// compared with, and the scale both are compared at. `None` where neither
+    /// is held in minor units.
+    ///
+    /// # Errors
+    ///
+    /// Refuses rows of no single form beside a field held in minor units.
+    fn scale_beside_rows(
+        &self,
+        field: &Expr,
+        query: &Query,
+        position: usize,
+    ) -> Result<Option<(Option<NumberForm>, NumberForm, u32)>, Error> {
+        let Self { schema, options, .. } = *self;
+        let field_type = if self.is_untyped(field) {
+            None
+        } else {
+            let Some(ty) = self.type_of(field).filter(|ty| is_number(*ty)) else {
+                return Ok(None);
+            };
+            Some(ty)
+        };
+        let Some(rows_type) =
+            query_output_type(query, position, schema, options).filter(|ty| is_number(*ty))
+        else {
+            return Ok(None);
+        };
+        if ![field_type, Some(rows_type)]
+            .into_iter()
+            .flatten()
+            .any(|ty| matches!(ty, BuiltinType::Numeric(_)))
+        {
+            return Ok(None);
+        }
+        let form = NumberForm::of(field, schema, options);
+        let rows = query_output(
+            query,
+            position,
+            schema,
+            options,
+            |column| {
+                let scale = minor_unit_scale(column.data_type(), schema).unwrap_or(0);
+                Some(NumberForm { held: Some(scale), places: scale })
+            },
+            |expression, schema, options| Ok(NumberForm::of(expression, schema, options)),
+            &|_, arms: Vec<Option<NumberForm>>| {
+                let mut arms = arms.into_iter();
+                let first = arms.next()??;
+                arms.try_fold(first, |form, arm| form.beside(arm?))
+            },
+        )?;
+        let Some(rows) = rows else {
+            if form.is_some_and(NumberForm::is_minor_units) {
+                return Err(Error::forward_refusal(format!(
+                    "`{field}` is held as an INTEGER of minor units, and the scale of the rows of \
+                     ({query}) it is compared with is not settled. Cast the column the subquery \
+                     answers to a declared NUMERIC."
+                )));
+            }
+            return Ok(None);
+        };
+        Ok((rows.is_minor_units() || form.is_some_and(NumberForm::is_minor_units))
+            .then(|| (form, rows, form.map_or(0, |form| form.places).max(rows.places))))
+    }
+
     /// Reads `subject` compared with each of `others` on its own, a row field
     /// by field.
     fn compared(&mut self, subject: &'e Expr, others: &[&'e Expr]) {
@@ -455,7 +557,9 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
             return;
         }
         self.settled(subject, others);
-        self.widened(core::iter::once(subject).chain(others.iter().copied()));
+        let operands = core::iter::once(subject).chain(others.iter().copied());
+        self.widened(operands.clone());
+        self.scaled(operands);
     }
 
     /// Types each untyped operand among `subject` and `others` as the operand
@@ -499,6 +603,12 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
             {
                 self.typed.push((field, data_type));
             }
+            // The rows' own conversion raises the refusal.
+            if let Ok(Some((form, _, scale))) = self.scale_beside_rows(field, query, position)
+                && form.and_then(|form| form.held) != Some(scale)
+            {
+                self.typed.push((field, numeric_of_scale(scale)));
+            }
         }
     }
 
@@ -533,7 +643,8 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
                 if matches!(unnest(left), Expr::Tuple(_)) {
                     self.compared(left, &[&**right]);
                 } else {
-                    // The operator's own translation widens a date.
+                    // The operator's own translation widens a date and
+                    // scales a number.
                     self.settled(left, &[&**right]);
                 }
             }
@@ -611,41 +722,150 @@ fn query_output_type<DB: sql_traits::traits::DatabaseLike>(
     Some(builtin_type(&parse_type_name(&name)?)?.pg_type())
 }
 
-/// For each field of `subject`, compared with the rows of `query`, the kind
-/// the rows hold and the wider one the field has, where PostgreSQL converts the
-/// rows to compare them. `None` when it converts none.
-pub(crate) fn narrower_rows<DB: sql_traits::traits::DatabaseLike>(
+/// How the replica holds a number.
+#[derive(Clone, Copy)]
+struct NumberForm {
+    /// The scale of the integer it is held as, `None` for a plain decimal.
+    held: Option<u32>,
+    /// The most decimal places it has.
+    places: u32,
+}
+
+impl NumberForm {
+    /// The form of `expr`, `None` where the statement does not settle it.
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        expr: &Expr,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Option<Self> {
+        if let Some(number) = numeric_literal_value(expr) {
+            let places = number.to_string().split_once('.').map_or(0, |(_, places)| places.len());
+            return Some(Self { held: None, places: u32::try_from(places).ok()? });
+        }
+        let held = scale_of(expr, schema, options);
+        let places = match held {
+            Some(scale) => scale,
+            None => numeric_scale(expr, schema, options).ok().flatten()?,
+        };
+        Some(Self { held, places })
+    }
+
+    /// Whether the replica holds other digits than PostgreSQL shows.
+    fn is_minor_units(self) -> bool {
+        self.held.is_some_and(|scale| scale > 0)
+    }
+
+    /// The one form of a column answering both `self` and `other`.
+    fn beside(self, other: Self) -> Option<Self> {
+        let held = if self.held == other.held {
+            self.held
+        } else if self.is_minor_units() || other.is_minor_units() {
+            return None;
+        } else {
+            None
+        };
+        Some(Self { held, places: self.places.max(other.places) })
+    }
+}
+
+/// Whether a value of `ty` compares with a `numeric` as one.
+fn is_number(ty: BuiltinType) -> bool {
+    matches!(
+        ty,
+        BuiltinType::Smallint
+            | BuiltinType::Integer
+            | BuiltinType::Bigint
+            | BuiltinType::Numeric(_)
+    )
+}
+
+/// Whether `operand` is `NULL`, or `NULL::numeric` as PostgreSQL's catalog
+/// writes it, parenthesized or not.
+pub(crate) fn is_null_literal(operand: &Expr) -> bool {
+    match unnest(operand) {
+        Expr::Value(value) => value.value == Value::Null,
+        Expr::Cast { data_type: DataType::Numeric(ExactNumberInfo::None), expr, .. } => {
+            is_null_literal(expr)
+        }
+        _ => false,
+    }
+}
+
+/// The widest `numeric` of `scale` the replica holds.
+fn numeric_of_scale(scale: u32) -> DataType {
+    DataType::Numeric(ExactNumberInfo::PrecisionAndScale(MAX_NUMERIC_PRECISION, i64::from(scale)))
+}
+
+/// What brings a column of a subquery to the type of the field it is compared
+/// with.
+pub(crate) enum RowConversion {
+    /// A date or timestamp to the wider kind of the field.
+    Temporal { held: TemporalLiteralKind, wider: TemporalLiteralKind },
+    /// A number to minor units of `scale`, from those of `held` or from a plain
+    /// decimal.
+    MinorUnits { held: Option<u32>, scale: u32 },
+}
+
+/// For each field of `subject`, compared with the rows of `query`, the
+/// conversion PostgreSQL's comparison applies to the rows. `None` when it
+/// converts none.
+///
+/// # Errors
+///
+/// Refuses rows of no settled scale beside a number held in minor units.
+pub(crate) fn converted_rows<DB: sql_traits::traits::DatabaseLike>(
     subject: &Expr,
     query: &Query,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
-) -> Option<Vec<Option<(TemporalLiteralKind, TemporalLiteralKind)>>> {
+) -> Result<Option<Vec<Option<RowConversion>>>, Error> {
     let operands = OperandTypes { schema, options, typed: Vec::new() };
     let fields = match unnest(subject) {
         Expr::Tuple(fields) => fields.as_slice(),
         _ => core::slice::from_ref(subject),
     };
-    let kinds: Vec<_> = fields
+    let temporal = |position: usize, field: &Expr| {
+        let wider = TemporalLiteralKind::of_builtin(operands.type_of(field)?)?;
+        let held = query_output_type(query, position, schema, options)?;
+        let held = TemporalLiteralKind::of_builtin(held)?;
+        held.widens_to(wider).then_some(RowConversion::Temporal { held, wider })
+    };
+    let conversions = fields
         .iter()
         .enumerate()
         .map(|(position, field)| {
-            let field = TemporalLiteralKind::of_builtin(operands.type_of(field)?)?;
-            let rows = query_output_type(query, position, schema, options)?;
-            let rows = TemporalLiteralKind::of_builtin(rows)?;
-            rows.widens_to(field).then_some((rows, field))
+            if let Some(conversion) = temporal(position, field) {
+                return Ok(Some(conversion));
+            }
+            Ok(operands.scale_beside_rows(field, query, position)?.and_then(|(_, rows, scale)| {
+                (rows.held != Some(scale))
+                    .then_some(RowConversion::MinorUnits { held: rows.held, scale })
+            }))
         })
-        .collect();
-    kinds.iter().any(Option::is_some).then_some(kinds)
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(conversions.iter().any(Option::is_some).then_some(conversions))
 }
 
 /// `operand` typed as `data_type`.
-fn typed_operand(operand: &Expr, data_type: &DataType) -> Expr {
+pub(crate) fn typed_operand(operand: &Expr, data_type: &DataType) -> Expr {
     // PostgreSQL stores a boolean literal as the constant it reads.
     if matches!(data_type, DataType::Boolean)
         && let Expr::Value(value) = unnest(operand)
         && let Some(boolean) = string_literal_text(&value.value).and_then(parse_bool)
     {
         return Expr::Value(Value::Boolean(boolean).with_empty_span());
+    }
+    if matches!(data_type, DataType::Numeric(ExactNumberInfo::None))
+        && let Some(number) = numeric_literal_value(operand)
+        && !number.is_nan()
+        && !number.is_infinite()
+    {
+        let digits = number_literal(&number.clone().abs().to_string());
+        return if number.is_negative() {
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(digits) }
+        } else {
+            digits
+        };
     }
     Expr::Cast {
         kind: CastKind::DoubleColon,
@@ -667,6 +887,47 @@ pub(crate) fn typed_beside_operands<DB: sql_traits::traits::DatabaseLike>(
     operands.read(node);
     (!operands.typed.is_empty())
         .then(|| map_expr_children(node, &|operand| operands.written(operand)))
+}
+
+/// `expression` with each call and `CASE` its arithmetic is over typed as
+/// [`typed_beside_operands`] types it. `None` when it holds none.
+#[cfg_attr(feature = "std", recursive::recursive)]
+pub(crate) fn typed_in_arithmetic<DB: sql_traits::traits::DatabaseLike>(
+    expression: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<Expr> {
+    match unnest(expression) {
+        call @ (Expr::Case { .. } | Expr::Function(_)) => {
+            typed_beside_operands(call, schema, options)
+        }
+        Expr::UnaryOp { op: op @ (UnaryOperator::Minus | UnaryOperator::Plus), expr } => {
+            let expr = Box::new(typed_in_arithmetic(expr, schema, options)?);
+            Some(Expr::UnaryOp { op: *op, expr })
+        }
+        Expr::BinaryOp {
+            left,
+            op:
+                op @ (BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo),
+            right,
+        } => {
+            let typed = [left, right].map(|operand| typed_in_arithmetic(operand, schema, options));
+            if typed.iter().all(Option::is_none) {
+                return None;
+            }
+            let [typed_left, typed_right] = typed;
+            Some(Expr::BinaryOp {
+                left: typed_left.map_or_else(|| left.clone(), Box::new),
+                op: op.clone(),
+                right: typed_right.map_or_else(|| right.clone(), Box::new),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// `subject`, compared with the rows of `query`, with each operand in it typed
