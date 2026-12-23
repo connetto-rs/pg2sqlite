@@ -12,6 +12,7 @@ use translate_helpers::translate_default as translate;
 use crate::{
     helpers,
     helpers::{catalogs::BothCatalogs, translate as translate_helpers},
+    support,
 };
 
 #[test]
@@ -20,13 +21,15 @@ fn hamming_distance_operator() {
         CREATE EXTENSION vector;
         CREATE TABLE items (
             id INT PRIMARY KEY,
-            bits VECTOR(384)
+            bits bit(8),
+            other bit(8)
         );
-        SELECT * FROM items ORDER BY bits <~> '[1,0,1]'::vector;
+        SELECT * FROM items ORDER BY bits <~> other;
     ";
-    let output = translate_helpers::translate_default_parserdb(sql);
+    let statements = translate_helpers::translate_default_on_server(sql).expect("translate");
+    let output = statements.join("\n");
     assert!(output.contains("vec_distance_hamming"), "Expected vec_distance_hamming: {output}");
-    execute_emitted_parserdb(sql);
+    support::apply_vec_statements(&statements);
 }
 
 #[test]
@@ -130,25 +133,8 @@ fn execute_emitted(sql: &str) {
     execute_emitted_with_options(sql, &Pg2SqliteOptions::default());
 }
 
-fn execute_emitted_parserdb(sql: &str) {
-    execute_emitted_with_options_parserdb(sql, &Pg2SqliteOptions::default());
-}
-
 fn execute_emitted_with_options(sql: &str, options: &Pg2SqliteOptions) {
     let script = helpers::translate_script(sql, options).expect("translation should succeed");
-    helpers::register_sqlite_vec();
-    let mut connection = helpers::establish_connection();
-    script.register_functions(&mut connection).expect("register helper functions");
-    for statement in script.iter() {
-        connection
-            .batch_execute(&format!("{statement};"))
-            .unwrap_or_else(|error| panic!("emitted statement failed: {error}\n{statement}"));
-    }
-}
-
-fn execute_emitted_with_options_parserdb(sql: &str, options: &Pg2SqliteOptions) {
-    let script =
-        helpers::translate_script_parserdb(sql, options).expect("translation should succeed");
     helpers::register_sqlite_vec();
     let mut connection = helpers::establish_connection();
     script.register_functions(&mut connection).expect("register helper functions");

@@ -125,13 +125,14 @@ fn a_schema_qualified_call_is_refused_for_want_of_syntax() {
 
 #[test]
 fn a_quoted_type_name_quoting_leaves_alone_still_maps() {
-    let emitted = translate(
+    let emitted = helpers::catalogs::translate_on_server(
         r#"CREATE EXTENSION vector; CREATE TABLE t (id INT PRIMARY KEY, v "vector"(3));"#,
         &Pg2SqliteOptions::default(),
     )
-    .expect(r#""vector" names the pgvector type"#);
+    .expect(r#""vector" names the pgvector type"#)
+    .into_vec();
     assert!(
-        emitted[2].contains("v BLOB"),
+        emitted[2].to_string().contains("v BLOB"),
         "the column should still store the vector as a blob, got: {emitted:?}"
     );
 }

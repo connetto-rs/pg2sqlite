@@ -2,7 +2,8 @@ use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection}
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
 
 use crate::helpers::{
-    catalogs::BothCatalogs,
+    catalogs::{BothCatalogs, translate_on_server},
+    postgres::ServerDatabase,
     raw_query::{self, Cell, Param},
 };
 
@@ -20,14 +21,9 @@ fn uuid_text_opts() -> Pg2SqliteOptions {
 
 /// Opens a vector-enabled connection with `schema` and `seed` applied.
 fn vec_setup(opt: &Pg2SqliteOptions, schema: &str, seed: &str) -> SqliteConnection {
-    let stmts = Pg2Sqlite::default()
-        .sql(&format!("{schema}{seed}"))
-        .expect("parse")
-        .translate_to_sql(opt)
-        .expect("translate")
-        .into_vec();
+    let stmts = translate_on_server(&format!("{schema}{seed}"), opt).expect("translate");
     let mut connection = helpers::vec_connection();
-    for s in &stmts {
+    for s in stmts.iter() {
         connection.batch_execute(&format!("{s};")).unwrap_or_else(|e| panic!("setup: {e}\n{s}"));
     }
     connection
@@ -186,7 +182,16 @@ fn vector_param_comparison_finds_row() {
 
     let mut connection = vec_setup(&opt, schema, seed);
 
-    let q = translate_query_parserdb(schema, "SELECT id FROM vecs WHERE emb = $1;", &opt);
+    let mut database = ServerDatabase::empty();
+    database.connection().batch_execute(schema).expect("the server takes the schema");
+    let q = Pg2Sqlite::default()
+        .sql("SELECT id FROM vecs WHERE emb = $1;")
+        .expect("parse")
+        .translate_to_sql_with_schema(&database.catalog(["public"]), &opt)
+        .expect("translate")
+        .into_vec()
+        .pop()
+        .expect("at least one translated statement");
     // $1 carries the PostgreSQL vector text; the translator wraps it with
     // vec_f32.
     let rows = run_with(&mut connection, &q, crate::params!["[1.0,2.0,3.0]"]);
