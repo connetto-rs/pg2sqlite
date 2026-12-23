@@ -3513,7 +3513,7 @@ fn is_document_merge<DB: sql_traits::traits::DatabaseLike>(
 
 /// Translate a binary operation expression.
 #[allow(clippy::too_many_lines)]
-fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
+pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,

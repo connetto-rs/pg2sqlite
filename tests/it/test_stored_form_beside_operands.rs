@@ -292,6 +292,39 @@ fn a_policy_compares_operands_in_the_stored_form() {
     assert!(misread.is_empty(), "{}", misread.join("\n"));
 }
 
+#[derive(diesel::QueryableByName)]
+struct Answer {
+    #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
+    answer: Option<String>,
+}
+
+#[test]
+fn nullif_answers_its_first_operand_in_its_own_type() {
+    let table = "CREATE TABLE days (d DATE, tsn TIMESTAMP);
+                 INSERT INTO days VALUES ('2026-01-02', '2026-01-02 00:00:00');";
+    let mut server = ServerDatabase::empty();
+    server
+        .connection()
+        .batch_execute(&format!("SET TimeZone = 'UTC'; {table}"))
+        .expect("PostgreSQL takes the batch");
+    for (value, expected) in [
+        ("NULLIF(d, tsn)", None),
+        ("NULLIF(d, '2026-01-09'::timestamp)", Some("2026-01-02")),
+        ("NULLIF(d, '2026-01-09'::timestamptz)", Some("2026-01-02")),
+        ("NULLIF(tsn, '2026-01-09'::timestamptz)", Some("2026-01-02 00:00:00")),
+        ("NULLIF(tsn, '2026-01-09'::date)", Some("2026-01-02 00:00:00")),
+        ("NULLIF(tsn, d)", None),
+    ] {
+        let on_server: Answer =
+            diesel::sql_query(format!("SELECT ({value})::text AS answer FROM days"))
+                .get_result(server.connection())
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+        assert_eq!(on_server.answer.as_deref(), expected, "PostgreSQL answers {value}");
+        let on_replica = run_translated_utc(&format!("{table} SELECT {value} FROM days;"));
+        assert_eq!(on_replica, [expected.map(str::to_owned)], "{value}");
+    }
+}
+
 #[test]
 fn a_date_beside_an_instant_keeps_the_time_of_day() {
     for (condition, expected) in [

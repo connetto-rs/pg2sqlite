@@ -567,7 +567,8 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
                         && let Some((left, right)) =
                             function_arg_expr(left).zip(function_arg_expr(right))
                     {
-                        self.compared(left, &[right]);
+                        // The call answers its first operand unconverted.
+                        self.settled(left, &[right]);
                     }
                 } else if let Some(arguments) = ["coalesce", "greatest", "least"]
                     .into_iter()
