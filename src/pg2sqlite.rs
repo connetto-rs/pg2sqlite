@@ -1074,12 +1074,10 @@ impl Trackers {
         let target_context = at.context.with_body_key_schema(binding);
         let held_captures = Captures::of(before, &held_context)?;
         let captures = Captures::of(shape, &target_context)?;
-        let mut touched = table_shape::Touched::default();
-        touched.captures_moved(held_captures.moved(&captures));
         let (mut reshaped, tables) = {
             table_shape::reshaped(
                 (before, shape),
-                &touched,
+                held_captures.moved(&captures),
                 boundary,
                 &mut |statement, schema, side| {
                     let mut warnings = Vec::new();
@@ -1212,7 +1210,7 @@ fn translate_followed<DB: crate::catalog::Catalog>(
             let reemissions = follower.reemissions(
                 statement,
                 (before.binding, after.binding),
-                (&captures(before)?, &checked),
+                (&*captures(before)?, &checked),
                 &mut |source, sink| Trackers::translate(source, after, sink),
             )?;
             (reemissions, Some(checked))

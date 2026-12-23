@@ -15,14 +15,14 @@ use crate::helpers::{
 const OWNER: &str = "f7d8be13-2a72-5104-bd02-7a5964737a91";
 
 const COLUMNS: &str = "(id INT PRIMARY KEY, ts TIMESTAMPTZ, tsn TIMESTAMP, d DATE, tm TIME, \
-                       owner UUID, flag BOOLEAN)";
+                       owner UUID, flag BOOLEAN, n NUMERIC(6, 2))";
 
 const ROWS: &str = "
  (1, '2026-01-02 00:00:00+00', '2026-01-02 00:00:00', '2026-01-02', '10:00:00',
-  'f7d8be13-2a72-5104-bd02-7a5964737a91', true),
+  'f7d8be13-2a72-5104-bd02-7a5964737a91', true, 1.5),
  (2, '2026-01-03 00:00:00+00', '2026-01-03 00:00:00', '2026-01-03', '11:00:00',
-  'f7d8be13-2a72-5104-bd02-7a5964737a92', false),
- (3, NULL, NULL, NULL, NULL, NULL, NULL)";
+  'f7d8be13-2a72-5104-bd02-7a5964737a92', false, 2.25),
+ (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL)";
 
 #[derive(diesel::QueryableByName)]
 struct Id {
@@ -152,6 +152,66 @@ const MIXED_KINDS: &[(&str, &[i32])] = &[
     ("COALESCE(d, tsn, '2026-1-2') = '2026-1-2'", &[1, 3]),
     ("d IN (tsn, '2026-1-3')", &[1, 2]),
     ("d = ANY (ARRAY[d, ts])", &[1, 2]),
+    ("d < ANY (SELECT tsn FROM seen)", &[1]),
+    ("CASE WHEN id = 1 THEN '10:00:00+00'::timetz END IN ('10:00:00+00')", &[1]),
+    ("tsn <= ALL (SELECT d FROM seen WHERE id = 1) AND tsn IS NOT NULL", &[1]),
+];
+
+const NUMBERS: &[(&str, &[i32])] = &[
+    ("n = 1.5", &[1]),
+    ("(id, n) = (1, 1.5)", &[1]),
+    ("(id, n) <> (1, 1.5)", &[2, 3]),
+    ("(n, d) = (1.5, '2026-1-2')", &[1]),
+    ("(n, 1) IN ((1.5, 1))", &[1]),
+    ("(id, n) = (1, '1.5')", &[1]),
+    ("(1, 1.5) = (id, n)", &[1]),
+    ("CASE n WHEN 1.5 THEN true END", &[1]),
+    ("CASE n WHEN '1.5' THEN true END", &[1]),
+    ("CASE 1.5 WHEN n THEN true END", &[1]),
+    ("CASE WHEN id = 3 THEN 1.5 ELSE n END = 1.5", &[1, 3]),
+    ("CASE WHEN id = 3 THEN '1.5' ELSE n END = 1.5", &[1, 3]),
+    ("COALESCE(n, 1.5) = 1.5", &[1, 3]),
+    ("COALESCE(n, '1.5') = '1.5'", &[1, 3]),
+    ("GREATEST(n, '2') = 2", &[1, 3]),
+    ("GREATEST(n, 2) = 2", &[1, 3]),
+    ("NULLIF(n, 1.5) IS NULL", &[1, 3]),
+    ("NULLIF(n, '1.5') IS NULL", &[1, 3]),
+    ("n IN (1.5, 3)", &[1]),
+    ("n IN ('1.5')", &[1]),
+    ("n BETWEEN 1 AND '2'", &[1]),
+    ("n IS DISTINCT FROM 1.5", &[2, 3]),
+    ("n = ANY (ARRAY[1.5])", &[1]),
+    ("1.5 = ANY (ARRAY[n])", &[1]),
+    ("1.5 IN (SELECT n FROM seen)", &[1, 2, 3]),
+    ("(id, 1.5) IN (SELECT id, n FROM seen)", &[1]),
+    ("(n, id) = (SELECT 1.5, 1)", &[1]),
+    ("n = (SELECT 1.5)", &[1]),
+    (
+        "n IN (1.5, (SELECT x.m FROM (SELECT id AS k, n AS m FROM seen) AS x WHERE x.k = id))",
+        &[1, 2],
+    ),
+    ("(id, 1.5) = (SELECT s.id, s.n FROM seen AS s WHERE s.id = 1)", &[1]),
+    ("n = 0.5 * id + 1.0", &[1]),
+    ("n IN (SELECT 1.5)", &[1]),
+    ("n NOT IN (SELECT 1.5)", &[2]),
+    ("n > ANY (SELECT 1.5)", &[2]),
+    ("n < ALL (SELECT 2.0) AND n IS NOT NULL", &[1]),
+    ("id * 1.5 IN (SELECT n FROM seen)", &[1]),
+    ("n IN (1.555, 2.250)", &[2]),
+    ("n = ANY (ARRAY[1.555, 2.25])", &[2]),
+    ("(id, n) IN ((1, 1.5), (2, 2.255))", &[1]),
+    ("NULLIF(n, 1.555) = 1.5", &[1]),
+    ("NULLIF(n, '1.555') = 1.5", &[1]),
+    ("NULLIF(1.5, n) IS NULL", &[1]),
+    ("COALESCE(n, '1.5') * 2 = 3", &[1, 3]),
+    ("COALESCE(n, '-1.5') = -1.5", &[3]),
+    ("(id, n) = (2, 2.250)", &[2]),
+    ("(id, n) = (1, NULL)", &[]),
+    ("n IN (1.5, NULL)", &[1]),
+    ("-COALESCE(n, '1.5') = -1.5", &[1, 3]),
+    ("COALESCE(n, '1.5') + 1 = 2.5", &[1, 3]),
+    ("n * 2 IN (SELECT id FROM seen)", &[1]),
+    ("n IN (SELECT 1 UNION ALL SELECT 1.5)", &[1]),
 ];
 
 /// The table the subqueries of the conditions read.
@@ -208,8 +268,13 @@ fn misread_by_queries(conditions: &[(&str, &[i32])]) -> Vec<String> {
             .unwrap_or_else(|error| panic!("{condition}: {error}")));
         assert_eq!(on_server, *expected, "PostgreSQL answers {condition}");
         let source = Pg2Sqlite::default().sql(&query).expect("parse");
-        let translated =
-            source.translate_to_sql_with_schema(&parsed, &options()).expect("translate");
+        let translated = match source.translate_to_sql_with_schema(&parsed, &options()) {
+            Ok(translated) => translated,
+            Err(refusal) => {
+                misread.push(format!("{condition}: {refusal}"));
+                continue;
+            }
+        };
         assert_eq!(
             source.translate_to_sql_with_schema(&read_catalog, &options()).expect("translate"),
             translated,
@@ -248,9 +313,80 @@ fn a_query_compares_dates_and_timestamps_in_the_wider_type() {
 }
 
 #[test]
+fn a_query_compares_numbers_in_minor_units() {
+    let misread = misread_by_queries(NUMBERS);
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
+fn numbers_of_no_common_scale_are_refused() {
+    let batch = format!("{} CREATE TABLE t {COLUMNS};", lookup());
+    let schema = Pg2Sqlite::default().sql(&batch).expect("parse").build_schema().expect("a schema");
+    for (condition, refusal) in [
+        ("n IN (SELECT 1.5 UNION ALL SELECT n FROM seen)", "is not settled"),
+        ("n = (SELECT 1.0000000000000000001)", "at scale 19"),
+        ("(id, n) = (1, 1.0000000000000000001)", "NUMERIC(18,19)"),
+        ("(id, n) = (1, 'NaN')", "NUMERIC"),
+    ] {
+        let error = Pg2Sqlite::default()
+            .sql(&format!("SELECT id FROM t WHERE {condition}"))
+            .expect("parse")
+            .translate_to_sql_with_schema(&schema, &options())
+            .expect_err(condition)
+            .to_string();
+        assert!(error.contains(refusal), "{condition}: {error}");
+    }
+}
+
+#[test]
+fn a_query_compares_a_bound_number_in_minor_units() {
+    let batch = format!("CREATE TABLE t {COLUMNS}; INSERT INTO t VALUES {ROWS};");
+    let mut server = ServerDatabase::empty();
+    server
+        .connection()
+        .batch_execute(&format!("SET TimeZone = 'UTC'; {batch}"))
+        .expect("PostgreSQL takes the batch");
+    let batch = deployment::utc_script(&batch);
+    let schema = Pg2Sqlite::default().sql(&batch).expect("parse").build_schema().expect("a schema");
+    let mut replica = apply_translated_ddl(&batch, &options());
+    for (index, (condition, expected)) in [
+        ("(id, n) = (1, $1)", vec![1]),
+        ("CASE n WHEN $1 THEN true END", vec![1]),
+        ("n = ANY (ARRAY[$1, 9.5])", vec![1]),
+        ("n IN ($1, 2.250)", vec![1, 2]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let query = format!("SELECT id FROM t WHERE {condition} ORDER BY id");
+        server
+            .connection()
+            .batch_execute(&format!("PREPARE q{index}(numeric) AS {query}"))
+            .unwrap_or_else(|error| panic!("{condition}: {error}"));
+        let on_server = ids(diesel::sql_query(format!("EXECUTE q{index}(1.5)"))
+            .load(server.connection())
+            .expect("PostgreSQL reads"));
+        assert_eq!(on_server, expected, "PostgreSQL answers {condition}");
+        let translated = Pg2Sqlite::default()
+            .sql(&query)
+            .expect("parse")
+            .translate_to_sql_with_schema(&schema, &options())
+            .unwrap_or_else(|error| panic!("{condition}: {error}"))
+            .into_vec()
+            .pop()
+            .expect("a query");
+        let on_replica = ids(diesel::sql_query(&translated)
+            .bind::<diesel::sql_types::Double, _>(1.5)
+            .load(&mut replica)
+            .unwrap_or_else(|error| panic!("{translated}: {error}")));
+        assert_eq!(on_replica, expected, "{condition}\n  {translated}");
+    }
+}
+
+#[test]
 fn a_policy_compares_operands_in_the_stored_form() {
     let mut batch = lookup();
-    for (table, (condition, _)) in LITERALS.iter().chain(MIXED_KINDS).enumerate() {
+    for (table, (condition, _)) in LITERALS.iter().chain(MIXED_KINDS).chain(NUMBERS).enumerate() {
         write!(
             batch,
             "CREATE TABLE t{table} {COLUMNS};
@@ -276,7 +412,9 @@ fn a_policy_compares_operands_in_the_stored_form() {
         ("the server", apply_on_server(&batch, &options)),
     ];
     let mut misread = Vec::new();
-    for (table, (condition, expected)) in LITERALS.iter().chain(MIXED_KINDS).enumerate() {
+    for (table, (condition, expected)) in
+        LITERALS.iter().chain(MIXED_KINDS).chain(NUMBERS).enumerate()
+    {
         let query = format!("SELECT id FROM t{table} ORDER BY id");
         let on_server =
             ids(diesel::sql_query(&query).load(server.connection()).expect("PostgreSQL reads"));

@@ -31,7 +31,10 @@
 //! frame is the innermost, and a row trigger a truncation could fire holds
 //! only outside one.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use core::ops::ControlFlow;
 
 use sql_traits::{
@@ -53,7 +56,8 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        ast_builder, batch_cache,
+        ast_builder,
+        batch_cache::{self, BodyWrites},
         function_helpers::{integer_literal, simple_function_expr, string_literal},
         object_name::{
             append_suffix, resolve_translation_table, stored_table_name, target_object_name,
@@ -566,11 +570,81 @@ pub(crate) fn owners_reaching<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<ActionOwner<'s, DB>>, Error> {
+    let writes = body_writes(schema, options)?;
+    let leads_to_table = |start: BTreeSet<&str>| {
+        let mut pending: Vec<&str> = start.iter().copied().collect();
+        let mut reached = start;
+        while let Some(written) = pending.pop() {
+            for (on, leads) in &writes.fired {
+                if on != written {
+                    continue;
+                }
+                let Some(leads) = leads else { return true };
+                for next in leads {
+                    if reached.insert(next) {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        reached.contains(table)
+    };
+    let mut owners: Vec<ActionOwner<'_, DB>> = Vec::new();
+    let mut definers = writes.definers.iter();
+    for function in schema.functions() {
+        let Some(owner) = definer_owner(function, schema)? else { continue };
+        let written = definers.next().expect("every definer function has its writes");
+        if owners.iter().any(|listed| listed.name() == owner.name()) {
+            continue;
+        }
+        let reaches = written
+            .as_ref()
+            .is_none_or(|written| leads_to_table(written.iter().map(String::as_str).collect()));
+        if reaches {
+            owners.push(ActionOwner::Declared(owner));
+        }
+    }
+    for (child, owner) in action_owned_tables(schema, options)? {
+        if owners.iter().any(|listed| listed.name() == owner.name()) {
+            continue;
+        }
+        let child = folded(&stored_table_name(child));
+        let mut start = BTreeSet::new();
+        let mut unread = false;
+        for (on, leads) in &writes.fired {
+            match leads {
+                Some(leads) if *on == child => start.extend(leads.iter().map(String::as_str)),
+                None if *on == child => unread = true,
+                _ => {}
+            }
+        }
+        if unread || leads_to_table(start) {
+            owners.push(owner);
+        }
+    }
+    owners.sort_unstable_by(|left, right| left.name().cmp(right.name()));
+    Ok(owners)
+}
+
+/// What the bodies of `schema` write, kept in the batch cache since every
+/// trigger of the batch asks it.
+///
+/// # Errors
+///
+/// Propagates a lookup failure, and refuses a definer function whose owner
+/// the schema never declares.
+fn body_writes<DB: sql_traits::traits::DatabaseLike>(
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Rc<BodyWrites>, Error> {
+    let address = batch_cache::address(schema);
+    let triggers = options.batch_triggers();
+    if let Some(kept) = options.batch_cache().borrow().body_writes.of(address, triggers) {
+        return Ok(Rc::clone(kept));
+    }
     let mut bodies = ReadBodies::default();
-    // The tables each invoker trigger the batch leaves on a table leads its
-    // writes to, `None` for a body whose writes cannot be read.
-    let mut fired: Vec<(String, Option<BTreeSet<String>>)> = Vec::new();
-    for trigger in options.batch_triggers() {
+    let mut writes = BodyWrites::default();
+    for trigger in triggers {
         if trigger.period == Some(sqlparser::ast::TriggerPeriod::InsteadOf) {
             continue;
         }
@@ -583,65 +657,23 @@ pub(crate) fn owners_reaching<'s, DB: sql_traits::traits::DatabaseLike>(
         }
         let written =
             body_reach(function, declared, schema, &mut bodies).map(|reach| reach.written);
-        fired.push((trigger.table.name.clone(), written));
+        writes.fired.push((trigger.table.name.clone(), written));
     }
-    let leads_to_table = |start: BTreeSet<String>| {
-        let mut reached = start;
-        let mut pending: Vec<String> = reached.iter().cloned().collect();
-        while let Some(written) = pending.pop() {
-            for (on, leads) in &fired {
-                if *on != written {
-                    continue;
-                }
-                let Some(leads) = leads else { return true };
-                for next in leads {
-                    if reached.insert(next.clone()) {
-                        pending.push(next.clone());
-                    }
-                }
-            }
-        }
-        reached.contains(table)
-    };
-    let mut owners: Vec<ActionOwner<'_, DB>> = Vec::new();
     for function in schema.functions() {
-        let Some(owner) = definer_owner(function, schema)? else { continue };
-        if owners.iter().any(|listed| listed.name() == owner.name()) {
+        if definer_owner(function, schema)?.is_none() {
             continue;
         }
-        let reaches = match body_reach(
-            &target_object_name(&function.target_name()),
-            Some(function),
-            schema,
-            &mut bodies,
-        ) {
-            Some(reach) => leads_to_table(reach.written),
-            None => true,
-        };
-        if reaches {
-            owners.push(ActionOwner::Declared(owner));
-        }
+        let name = target_object_name(&function.target_name());
+        let written =
+            body_reach(&name, Some(function), schema, &mut bodies).map(|reach| reach.written);
+        writes.definers.push(written);
     }
-    for (child, owner) in action_owned_tables(schema, options)? {
-        if owners.iter().any(|listed| listed.name() == owner.name()) {
-            continue;
-        }
-        let child = folded(&stored_table_name(child));
-        let mut start = BTreeSet::new();
-        let mut unread = false;
-        for (on, leads) in &fired {
-            match leads {
-                Some(leads) if *on == child => start.extend(leads.iter().cloned()),
-                None if *on == child => unread = true,
-                _ => {}
-            }
-        }
-        if unread || leads_to_table(start) {
-            owners.push(owner);
-        }
+    let writes = Rc::new(writes);
+    let mut cache = options.batch_cache().borrow_mut();
+    if cache.holds(address) {
+        cache.body_writes.keep(address, triggers, Rc::clone(&writes));
     }
-    owners.sort_unstable_by(|left, right| left.name().cmp(right.name()));
-    Ok(owners)
+    Ok(writes)
 }
 
 /// Whether `function` is a trigger function.

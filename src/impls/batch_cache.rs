@@ -43,6 +43,8 @@ pub(crate) struct BatchCache {
     pub(crate) helper_queries: HelperQueries,
     /// Whether each table receives foreign key actions past its guards.
     pub(crate) key_action_receivers: KeyActionReceivers,
+    /// What the bodies of each schema write.
+    pub(crate) body_writes: KeptBodyWrites,
     /// The classes of the keys schemas bind bodies against.
     pub(crate) key_classes: KeyClasses,
     /// The captures each state of the replica keeps for body statements.
@@ -314,6 +316,45 @@ impl KeyActionReceivers {
             Some((_, _, receivers)) => receivers.extend(learned),
             None => self.0.push((schema, triggers.to_vec(), learned)),
         }
+    }
+}
+
+/// The tables, folded, a body writes, `None` for a body whose writes cannot
+/// be read.
+type Written = Option<BTreeSet<String>>;
+
+/// What the bodies of a schema write.
+#[derive(Default)]
+pub(crate) struct BodyWrites {
+    /// The table of each trigger of the batch running an invoker function,
+    /// with what that function writes.
+    pub(crate) fired: Vec<(String, Written)>,
+    /// What each definer function writes, in the schema's order of them.
+    pub(crate) definers: Vec<Written>,
+}
+
+/// What the bodies of each schema write, by the address of the schema and
+/// the batch's triggers.
+#[derive(Default, Clone)]
+pub(crate) struct KeptBodyWrites(Vec<(usize, Vec<TableTrigger>, Rc<BodyWrites>)>);
+
+impl KeptBodyWrites {
+    /// What is kept against `schema` and `triggers`.
+    pub(crate) fn of(&self, schema: usize, triggers: &[TableTrigger]) -> Option<&Rc<BodyWrites>> {
+        self.0
+            .iter()
+            .find(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
+            .map(|(_, _, writes)| writes)
+    }
+
+    /// Keeps `writes` against `schema` and `triggers`.
+    pub(crate) fn keep(
+        &mut self,
+        schema: usize,
+        triggers: &[TableTrigger],
+        writes: Rc<BodyWrites>,
+    ) {
+        self.0.push((schema, triggers.to_vec(), writes));
     }
 }
 

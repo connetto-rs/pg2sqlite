@@ -3,10 +3,7 @@
 //! exempting the owner a definer body runs as alters, since PostgreSQL
 //! resolves a trigger body where it runs.
 
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use sqlparser::ast::{
     AlterFunction, AlterFunctionOperation, AlterFunctionSignature, AlterRoleOperation,
@@ -76,8 +73,8 @@ struct Touched {
     /// How it can change which tables' row-level security exempts a role,
     /// which decides whether a `SECURITY DEFINER` body runs as its owner.
     exemptions: Option<Exemptions>,
-    /// Whether the captures body statements keep move, which every body
-    /// statement's checks read.
+    /// Whether body statements start or stop checking captured keys, which
+    /// every body writing a table reads.
     body_keys: bool,
 }
 
@@ -257,19 +254,19 @@ impl Touched {
 pub(crate) struct TriggerFollower {
     live: Vec<Followed>,
     bodies: ReadBodies,
-    /// The captures body statements kept when the live triggers were last
-    /// translated.
-    captures: Option<Rc<Captures>>,
+    /// Whether body statements checked captured keys when the live triggers
+    /// were last translated.
+    checked: Option<bool>,
 }
 
 impl TriggerFollower {
-    /// Whether the captures body statements keep move from `before`, unless
-    /// the live triggers were translated since, to `after`, which they are
-    /// then translated with.
-    fn captures_move(&mut self, (before, after): (&Rc<Captures>, &Rc<Captures>)) -> bool {
-        let held = self.captures.replace(Rc::clone(after));
-        let held = held.as_ref().unwrap_or(before);
-        !Rc::ptr_eq(held, after) && **held != **after
+    /// Whether body statements start or stop checking captured keys from
+    /// `before`, unless the live triggers were translated since, to `after`,
+    /// which they are then translated with. A body statement runs the same
+    /// check whichever keys are captured, and slot merging records them.
+    fn checks_move(&mut self, (before, after): (&Captures, &Captures)) -> bool {
+        let after = !after.is_empty();
+        self.checked.replace(after).unwrap_or(!before.is_empty()) != after
     }
 
     /// Whether no trigger is live.
@@ -321,11 +318,11 @@ impl TriggerFollower {
         &mut self,
         event: &Statement,
         (before, after): (&DB, &DB),
-        captures: (&Rc<Captures>, &Rc<Captures>),
+        captures: (&Captures, &Captures),
         translate_after: &mut Translate<'_>,
     ) -> Result<Vec<Reemission>, Error> {
         let Some(mut touched) = Touched::of(event) else { return Ok(Vec::new()) };
-        touched.body_keys = self.captures_move(captures);
+        touched.body_keys = self.checks_move(captures);
         let mut reemissions = Vec::new();
         let mut reached = Reached::default();
         for followed in &mut self.live {
@@ -357,9 +354,9 @@ impl TriggerFollower {
     }
 
     /// The live triggers on `tables`, each of `flipped` by its table and
-    /// folded name, or every live trigger when the `captures` body statements
-    /// keep move, whose translation changes as those tables take a new
-    /// replica shape.
+    /// folded name, or every live trigger when body statements start or stop
+    /// checking `captures`, whose translation changes as those tables take a
+    /// new replica shape.
     ///
     /// # Errors
     ///
@@ -367,10 +364,10 @@ impl TriggerFollower {
     pub(crate) fn reshaped(
         &mut self,
         (tables, flipped): (&[ObjectName], &BTreeSet<&(TableKey, String)>),
-        captures: (&Rc<Captures>, &Rc<Captures>),
+        captures: (&Captures, &Captures),
         translate_after: &mut Translate<'_>,
     ) -> Result<Vec<Reemission>, Error> {
-        let every = self.captures_move(captures);
+        let every = self.checks_move(captures);
         let tables: BTreeSet<TableKey> = tables.iter().map(table_key).collect();
         let mut reemissions = Vec::new();
         for followed in &mut self.live {
