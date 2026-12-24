@@ -20,7 +20,6 @@
 //! * `unnest` translates only over a self-contained array. PostgreSQL reads
 //!   `FROM t, unnest(t.col)` as an implicit LATERAL, which SQLite has no
 //!   equivalent for.
-//! * `a && b` yields false where PostgreSQL yields NULL for a NULL operand.
 //! * An element stored as a BLOB is refused, because SQLite's JSON functions
 //!   take no BLOB argument. The element's type is read from a column, a cast, a
 //!   literal, a call, a `CASE` or a scalar subquery, so a call to a function
@@ -51,7 +50,7 @@ use crate::{
             from_relation, make_query, make_simple_select, single_expr_query, table_function_factor,
         },
         replay::{is_replayable, reject_duplicated_operand},
-        translator_impls::definer_helper::helper_rows,
+        translator_impls::{check_triggers::and, definer_helper::helper_rows},
     },
     prelude::Pg2SqliteOptions,
     traits::{ArrayRepresentation, translator::TranslatorWithContext},
@@ -204,6 +203,32 @@ fn json_each_column(name: &str) -> Expr {
     Expr::Identifier(Ident::new(name))
 }
 
+/// Adds `operand` to the columns [`bound_operands`] takes, and answers how it
+/// is read from there.
+fn bind_operand(operand: Expr, bound: &mut Vec<SelectItem>) -> Expr {
+    let column = format!("{OPERAND_COLUMN}_{}", bound.len());
+    bound.push(aliased(operand, &column));
+    Expr::CompoundIdentifier(vec![Ident::new(OPERANDS_ALIAS), Ident::new(column)])
+}
+
+/// The one-row derived table [`OPERANDS_ALIAS`] holding `bound`.
+fn bound_operands(bound: Vec<SelectItem>) -> TableFactor {
+    TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(make_query(
+            None,
+            SetExpr::Select(Box::new(make_simple_select(bound, Vec::new(), None))),
+        )),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: Ident::new(OPERANDS_ALIAS),
+            columns: Vec::new(),
+            at: None,
+        }),
+        sample: None,
+    }
+}
+
 /// The `FROM` of a walk over `array` reading `operands`, and what each operand
 /// is read as there.
 ///
@@ -221,28 +246,11 @@ fn json_each_beside<const N: usize>(
         if !references_a_column(&operand) {
             return operand;
         }
-        let column = format!("{OPERAND_COLUMN}_{}", bound.len());
-        let read =
-            Expr::CompoundIdentifier(vec![Ident::new(OPERANDS_ALIAS), Ident::new(column.as_str())]);
-        bound.push(aliased(operand, &column));
-        read
+        bind_operand(operand, &mut bound)
     });
     let mut from = Vec::with_capacity(2);
     if !bound.is_empty() {
-        from.extend(from_relation(TableFactor::Derived {
-            lateral: false,
-            subquery: Box::new(make_query(
-                None,
-                SetExpr::Select(Box::new(make_simple_select(bound, Vec::new(), None))),
-            )),
-            alias: Some(TableAlias {
-                explicit: true,
-                name: Ident::new(OPERANDS_ALIAS),
-                columns: Vec::new(),
-                at: None,
-            }),
-            sample: None,
-        }));
+        from.extend(from_relation(bound_operands(bound)));
     }
     from.extend(from_relation(json_each_factor(array)));
     (from, read)
@@ -254,34 +262,70 @@ fn scalar_subquery(projection: Expr, from: Vec<TableWithJoins>, selection: Optio
     Expr::Subquery(Box::new(single_expr_query(projection, from, selection)))
 }
 
-/// `a && b`, PostgreSQL's array overlap, as
-/// `EXISTS (SELECT 1 FROM json_each(a) WHERE value IN (SELECT value FROM
-/// json_each(b)))`, `b` bound beside the outer walk.
-///
-/// The inner `value` resolves to the inner `json_each` and the outer one to the
-/// outer, so the two sides really are compared, verified by executing a
-/// disjoint pair and getting false. An empty array yields no rows, so `EXISTS`
-/// is false, which matches PostgreSQL.
-///
-/// A NULL operand yields false where PostgreSQL yields NULL. See the
-/// divergence list in the module header.
-pub(crate) fn array_overlap(left: Expr, right: Expr) -> Expr {
-    let (from, [right]) = json_each_beside(left, [right]);
-    let shares_an_element = Expr::In {
+/// `NULL` when either of two arrays is, and otherwise what `compare` answers
+/// for them, each array evaluated once.
+fn unless_either_is_null(
+    left: Expr,
+    right: Expr,
+    compare: impl FnOnce(Expr, Expr) -> Expr,
+) -> Expr {
+    let mut bound = Vec::with_capacity(2);
+    let left = bind_operand(left, &mut bound);
+    let right = bind_operand(right, &mut bound);
+    let both_held = and(is_not_null(left.clone()), is_not_null(right.clone()));
+    scalar_subquery(
+        case_when(both_held, compare(left, right), None),
+        from_relation(bound_operands(bound)),
+        None,
+    )
+}
+
+/// `value IN (SELECT value FROM json_each(<array>))`, the inner `value` being
+/// the inner walk's and the outer one the enclosing walk's.
+fn element_is_in(array: Expr) -> Expr {
+    Expr::In {
         expr: Box::new(json_each_column(VALUE_COLUMN)),
         target: InTarget::Subquery(Box::new(single_expr_query(
             json_each_column(VALUE_COLUMN),
-            from_relation(json_each_factor(right)),
+            from_relation(json_each_factor(array)),
             None,
         ))),
         negated: false,
         global: false,
-    };
-
-    Expr::Exists {
-        subquery: Box::new(single_expr_query(integer_literal(1), from, Some(shares_an_element))),
-        negated: false,
     }
+}
+
+/// `a && b`, whether some element of `a` is in `b`.
+pub(crate) fn array_overlap(left: Expr, right: Expr) -> Expr {
+    unless_either_is_null(left, right, |left, right| {
+        Expr::Exists {
+            subquery: Box::new(single_expr_query(
+                integer_literal(1),
+                from_relation(json_each_factor(left)),
+                Some(element_is_in(right)),
+            )),
+            negated: false,
+        }
+    })
+}
+
+/// `haystack @> needle`, whether no element of `needle` is missing from
+/// `haystack`.
+///
+/// PostgreSQL finds a `NULL` element in no array, so an element whose search
+/// answers `NULL` is missing too.
+pub(crate) fn array_containment(haystack: Expr, needle: Expr) -> Expr {
+    unless_either_is_null(haystack, needle, |haystack, needle| {
+        let missing = Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(element_is_in(haystack)))));
+        Expr::Exists {
+            subquery: Box::new(single_expr_query(
+                integer_literal(1),
+                from_relation(json_each_factor(needle)),
+                Some(missing),
+            )),
+            negated: true,
+        }
+    })
 }
 
 /// `subject LIKE ANY (array)`, see [`quantified_answer`].
