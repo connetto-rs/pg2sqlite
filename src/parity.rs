@@ -3,9 +3,10 @@
 //! with [`Fixture::judge`](sql_traits::parity::Fixture::judge).
 //!
 //! [`replay`] needs a PostgreSQL 18 server. It runs the case's schema on an
-//! empty database there, translates one replica per acting role the case's
-//! callers name over the catalog the server answers, seeds each as the table
-//! owner, and answers every probe on the replica of its caller's acting role.
+//! empty database there, translates it once over the catalog the server
+//! answers, loads the script on one replica per acting role the case's callers
+//! name, seeds each as the table owner, and answers every probe on the replica
+//! of its caller's acting role.
 //!
 //! `tests/it/test_parity_fixtures.rs` replays every embedded fixture on a
 //! leased cluster and judges its answers.
@@ -58,8 +59,7 @@ pub struct Probe<'a> {
 /// The replica's run of a case.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Replay {
-    /// Why pg2sqlite refuses the schema, one line per acting role whose
-    /// translation it refuses, `None` when it translates every one.
+    /// Why pg2sqlite refuses the schema, `None` when it translates it.
     pub refusal: Option<String>,
     /// One answer per probe, in the probes' order.
     pub answers: Vec<EngineAnswer>,
@@ -152,13 +152,13 @@ pub enum UntracedKey {
     Lookup(#[from] Box<Error>),
 }
 
-/// The options a case translates its replica under before choosing its acting
-/// role: the case's deployment, UUIDs stored as blobs and minted by `uuidv4`,
-/// the `rls_audit` table, `connetto_write_exempt` marking the schema's and the
-/// seed's writes as the owner's, `connetto_delivering` marking the seed as the
-/// server's rows, the `jsonb` functions, and every setting the deployment
-/// declares answered by `case_setting_N`, `N` counting the declarations from
-/// zero.
+/// The options a case translates its replica under: the case's deployment,
+/// `case_acting_role` answering the role a connection acts as, UUIDs stored as
+/// blobs and minted by `uuidv4`, the `rls_audit` table, `connetto_write_exempt`
+/// marking the schema's and the seed's writes as the owner's,
+/// `connetto_delivering` marking the seed as the server's rows, the `jsonb`
+/// functions, and every setting the deployment declares answered by
+/// `case_setting_N`, `N` counting the declarations from zero.
 ///
 /// # Errors
 ///
@@ -167,6 +167,7 @@ pub fn case_options(case: &Case) -> Result<Pg2SqliteOptions, ParityError> {
     let deployment = case.config.deployment()?;
     let options = deployment.settings().iter().enumerate().fold(
         Pg2SqliteOptions::default()
+            .with_runtime_role_function("case_acting_role")
             .with_uuid_representation(UuidRepresentation::Blob)
             .with_uuid_function_name("uuidv4")
             .with_rls_audit_table_name("rls_audit".to_owned())
@@ -188,8 +189,9 @@ pub fn case_options(case: &Case) -> Result<Pg2SqliteOptions, ParityError> {
 }
 
 /// Answer every probe on the replica of its caller's acting role, `owner`
-/// being the options the schema and seed translate under before the acting
-/// role is chosen.
+/// being the options the schema and the probes translate under, whose runtime
+/// role function each replica answers with its role. The seed translates as
+/// the tables' owner.
 ///
 /// The schema runs once on `server`, whose database is empty and whose
 /// cluster holds none of the roles the schema creates. The caller drops what
@@ -198,32 +200,23 @@ pub fn case_options(case: &Case) -> Result<Pg2SqliteOptions, ParityError> {
 /// A read answers [`Answer::Visible`] or [`Answer::Hidden`] for the row, a
 /// write [`Answer::Changed`], [`Answer::Skipped`] or [`Answer::Rejected`]
 /// with the SQLSTATE that aborted it, [`Answer::Refused`] when pg2sqlite
-/// refuses the statement or the schema of the caller's acting role, and
-/// [`Answer::Error`] when SQLite fails to run it. A write runs in a savepoint
-/// that is rolled back, so every probe sees the seeded rows.
+/// refuses the statement or the schema, and [`Answer::Error`] when SQLite fails
+/// to run it. A write runs in a savepoint that is rolled back, so every probe
+/// sees the seeded rows.
 ///
 /// # Errors
 ///
 /// Returns a [`ParityError`] when the server fails, a replica cannot be built
-/// or seeded, a probe names an undeclared caller or table, or a write applies
-/// through a measured view whose key the replica cannot trace to a published
-/// table.
+/// or seeded, as when `owner` names no runtime role function, a probe names an
+/// undeclared caller or table, or a write applies through a measured view whose
+/// key the replica cannot trace to a published table.
 pub fn replay(
     case: &Case,
     owner: &Pg2SqliteOptions,
     probes: &[Probe<'_>],
     server: &mut Server<'_>,
 ) -> Result<Replay, ParityError> {
-    let mut replicas = replicas(case, owner, server)?;
-    let refusals: Vec<String> = replicas
-        .iter()
-        .filter_map(|(role, replica)| {
-            match replica {
-                Prepared::Ready(_) => None,
-                Prepared::Refused(reason) => Some(format!("{role}: {reason}")),
-            }
-        })
-        .collect();
+    let mut prepared = replicas(case, owner, server)?;
     let mut measured = BTreeMap::new();
     let mut answers = Vec::with_capacity(probes.len());
     for probe in probes {
@@ -238,12 +231,12 @@ pub fn replay(
             .split_once(':')
             .and_then(|(table, key)| Some((case.table(table)?, key)))
             .ok_or_else(|| ParityError::UnknownTable(probe.row.to_owned()))?;
-        let replica = replicas
-            .get_mut(case.config.callers[caller].role.as_str())
-            .expect("every caller's role is an acting role, so it has a replica");
-        let answer = match replica {
+        let answer = match &mut prepared {
             Prepared::Refused(reason) => Answer::Refused(reason.clone()),
-            Prepared::Ready(replica) => {
+            Prepared::Ready(replicas) => {
+                let replica = replicas
+                    .get_mut(case.config.callers[caller].role.as_str())
+                    .expect("every caller's role is an acting role, so it has a replica");
                 match measured.entry((caller, table.name.as_str(), probe.statement)) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
@@ -260,65 +253,52 @@ pub fn replay(
             answer,
         });
     }
-    Ok(Replay { refusal: (!refusals.is_empty()).then(|| refusals.join("\n")), answers })
+    let refusal = match prepared {
+        Prepared::Ready(_) => None,
+        Prepared::Refused(reason) => Some(reason),
+    };
+    Ok(Replay { refusal, answers })
 }
 
-/// The replica of each acting role `case` names, its schema run on `server`.
+/// The replica of each acting role `case` names, all loading the one script
+/// its schema, run on `server`, translates to.
 fn replicas<'c>(
     case: &'c Case,
     owner: &Pg2SqliteOptions,
     server: &mut Server<'_>,
-) -> Result<BTreeMap<&'c str, Prepared<Replica>>, ParityError> {
-    let roles = case.config.acting_roles();
-    let translated = Pg2Sqlite::default().sql(&case.schema).and_then(|batch| {
-        batch.on_server(server).translate_each_role(owner, roles.iter().copied())
-    });
-    let (schema, translations) = match translated {
+) -> Result<Prepared<'c>, ParityError> {
+    let translated = Pg2Sqlite::default()
+        .sql(&case.schema)
+        .and_then(|batch| batch.on_server(server).translate_with_catalog(owner));
+    let (schema, report, manifest) = match translated {
         Ok(translated) => translated,
         Err(error @ (Error::Server(_) | Error::ServerRead(_))) => {
             return Err(ParityError::Server(Box::new(error)));
         }
-        Err(error) => {
-            let reason = error.to_string();
-            return Ok(roles
-                .into_iter()
-                .map(|role| (role, Prepared::Refused(reason.clone())))
-                .collect());
-        }
+        Err(error) => return Ok(Prepared::Refused(error.to_string())),
     };
-    // The construct refusing every role may refuse the seed as well.
-    let seed = if translations.iter().any(|(_, translation)| translation.is_ok()) {
-        Pg2Sqlite::default()
-            .sql(&case.seed)
-            .and_then(|seed| seed.translate_with_schema(&*schema, owner))
-            .map_err(|source| ParityError::Seed(Box::new(source)))?
-            .into_vec()
-    } else {
-        Vec::new()
-    };
-    translations
-        .into_iter()
-        .map(|(role, translation)| {
-            let replica = match translation {
-                Ok((report, manifest)) => {
-                    Prepared::Ready(Replica::create(
-                        case,
-                        owner,
-                        role,
-                        (report.script, manifest.tables),
-                        (&schema, &seed),
-                    )?)
-                }
-                Err(error) => Prepared::Refused(error.to_string()),
-            };
-            Ok((role, replica))
+    let seed = Pg2Sqlite::default()
+        .sql(&case.seed)
+        .and_then(|seed| {
+            seed.translate_with_schema(&*schema, &owner.clone().without_runtime_role_function())
         })
-        .collect()
+        .map_err(|source| ParityError::Seed(Box::new(source)))?
+        .into_vec();
+    let manifest: Rc<[TableManifestEntry]> = manifest.tables.into();
+    case.config
+        .acting_roles()
+        .into_iter()
+        .map(|role| {
+            Replica::create(case, owner, role, (&report.script, &manifest), (&schema, &seed))
+                .map(|replica| (role, replica))
+        })
+        .collect::<Result<_, _>>()
+        .map(Prepared::Ready)
 }
 
-/// A replica pg2sqlite built, or why it refused to.
-enum Prepared<T> {
-    Ready(T),
+/// The replica of each acting role, or why pg2sqlite refused the schema.
+enum Prepared<'c> {
+    Ready(BTreeMap<&'c str, Replica>),
     Refused(String),
 }
 
@@ -479,13 +459,15 @@ struct KeyRow {
 }
 
 struct Replica {
+    /// The acting role the connection answers for.
+    role: String,
     connection: SqliteConnection,
     session: Arc<Session>,
     schema: Rc<PgDieselDatabase>,
     options: Pg2SqliteOptions,
     /// How the replica stores each published table, read to spell its keys as
     /// text.
-    manifest: Vec<TableManifestEntry>,
+    manifest: Rc<[TableManifestEntry]>,
     /// Why the key of each measured view a write cannot be traced through
     /// reaches no column of the table the write lands on.
     untraced: BTreeMap<String, UntracedKey>,
@@ -495,14 +477,14 @@ struct Replica {
 }
 
 impl Replica {
-    /// Load the `script` emitted for `role`, which stores the tables of
-    /// `manifest`, and apply the translated `seed` to its published physical
-    /// tables as the table owner, as PostgreSQL loads the seed.
+    /// Load `script`, which stores the tables of `manifest`, on a connection
+    /// acting as `role`, and apply the translated `seed` to its published
+    /// physical tables as the table owner, as PostgreSQL loads the seed.
     fn create(
         case: &Case,
         owner: &Pg2SqliteOptions,
         role: &str,
-        (script, manifest): (Script, Vec<TableManifestEntry>),
+        (script, manifest): (&Script, &Rc<[TableManifestEntry]>),
         (schema, seed): (&Rc<PgDieselDatabase>, &[Statement]),
     ) -> Result<Self, ParityError> {
         let mut connection = SqliteConnection::establish(":memory:")
@@ -523,7 +505,7 @@ impl Replica {
         let database = |action: String| {
             move |source| ParityError::Database { role: role.to_owned(), action, source }
         };
-        register_functions(&mut connection, owner, &session)
+        register_functions(&mut connection, owner, role, &session)
             .map_err(database("Registering the replica functions".to_owned()))?;
         script
             .register_functions(&mut connection)
@@ -561,17 +543,18 @@ impl Replica {
         }
         session.delivering.store(false, Ordering::Relaxed);
         session.exempt.store(false, Ordering::Relaxed);
-        let untraced = track_changes(&mut connection, &case.config.tables, schema, &manifest)
+        let untraced = track_changes(&mut connection, &case.config.tables, schema, manifest)
             .map_err(database("Tracking the changed rows".to_owned()))?;
         let authorizer = Authorizer::load(&mut connection, role)
             .map_err(database("Reading the recorded refusals".to_owned()))?;
         authorizer.install(&mut connection);
         Ok(Self {
+            role: role.to_owned(),
             connection,
             session,
             schema: Rc::clone(schema),
-            options: owner.clone().with_acting_role(role),
-            manifest,
+            options: owner.clone(),
+            manifest: Rc::clone(manifest),
             untraced,
             authorizer,
         })
@@ -598,7 +581,7 @@ impl Replica {
                     Ok(()) => script.into_vec(),
                     Err(source) => {
                         return Err(ParityError::Database {
-                            role: self.options.get_acting_role().unwrap_or_default().to_owned(),
+                            role: self.role.clone(),
                             action: format!("Registering the helper functions of {statement}"),
                             source,
                         });
@@ -640,11 +623,10 @@ impl Replica {
     /// Run the translated write in a savepoint that is rolled back, collecting
     /// the keys of the rows of `table` it wrote.
     fn write(&mut self, table: &Table, translated: &[Statement]) -> Result<Measured, ParityError> {
-        let Self { connection, options, untraced, authorizer, .. } = self;
-        let role = options.get_acting_role().unwrap_or_default();
+        let Self { role, connection, untraced, authorizer, .. } = self;
         let database = |action: &str| {
-            let action = action.to_owned();
-            move |source| ParityError::Database { role: role.to_owned(), action, source }
+            let (role, action) = (role.clone(), action.to_owned());
+            move |source| ParityError::Database { role, action, source }
         };
         connection.batch_execute("SAVEPOINT probe").map_err(database("Opening a savepoint"))?;
         let measured = (|| {
@@ -687,16 +669,23 @@ impl Replica {
     }
 }
 
-/// Register on `connection` the functions `options` name: each session
-/// variable's function answering the current caller's setting as the replica
-/// stores it, the RLS exemption and the delivery function, the UUID minter,
-/// the `jsonb` functions and collation, the case folds and the regex matcher.
+/// Register on `connection` the functions `options` name: the runtime role
+/// function answering `role`, each session variable's function answering the
+/// current caller's setting as the replica stores it, the RLS exemption and the
+/// delivery function, the UUID minter, the `jsonb` functions and collation, the
+/// case folds and the regex matcher.
 fn register_functions(
     connection: &mut SqliteConnection,
     options: &Pg2SqliteOptions,
+    role: &str,
     session: &Arc<Session>,
 ) -> QueryResult<()> {
     let volatile = SqliteFunctionBehavior::empty();
+    if let Some(name) = options.get_runtime_role_function() {
+        let role = role.to_owned();
+        connection
+            .register_noarg_sql_function::<Text, _, _>(name, volatile, move || role.clone())?;
+    }
     for mapping in options.get_session_variables() {
         let session = Arc::clone(session);
         let setting = mapping.setting.clone();

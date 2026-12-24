@@ -109,9 +109,9 @@ pub enum Preset {
     /// The defaults plus `app.user_id` read through `current_app_user()` and
     /// the `rls_violations` audit table.
     SessionUser,
-    /// The defaults, acting as the playground role, whose grants decide what
-    /// reaches the replica.
-    ActingRole,
+    /// The defaults plus `acting_role()` answering the playground role, whose
+    /// grants decide what the replica reads and writes.
+    RoleFunction,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -303,9 +303,9 @@ SELECT id FROM posts WHERE 'rust' = ANY (tags);
         group: Group::Security,
         glyph: Glyph::UserShield,
         title: "Grants",
-        reason: "The replica acts as `app`, which may read `id` and `name` and insert. The table moves to `salaries_rls`, the view under the original name has only the readable columns, and triggers refuse the writes `app` holds no privilege for.",
+        reason: "`acting_role()` answers `app`, which may read `id` and `name` and insert. The table moves to `salaries_rls`, and triggers on the view under the original name refuse the writes `app` holds no privilege for. `pg2sqlite_statement_refusals` lists what `app` may not read or write, which the authorizer of `pg2sqlite-runtime` refuses before any row.",
         difference: Some(
-            "`SELECT *` returns the readable columns where PostgreSQL refuses the query.",
+            "Without the authorizer, `amount` reads as stored, `NULL` in a row the server delivers.",
         ),
         registration: None,
         sql: "CREATE ROLE app;
@@ -320,7 +320,7 @@ CREATE TABLE salaries (
 ALTER TABLE salaries OWNER TO payroll;
 GRANT SELECT (id, name), INSERT ON salaries TO app;
 ",
-        preset: Preset::ActingRole,
+        preset: Preset::RoleFunction,
         outcome: Outcome::Translates,
     },
     Strategy {

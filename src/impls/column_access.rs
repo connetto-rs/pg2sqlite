@@ -143,6 +143,10 @@ pub(crate) fn resolve_columns<DB: sql_traits::traits::DatabaseLike>(
         }
     }
     let unheld = unheld_write(statement, &written, &mut grants)?;
+    // A translation serving every acting role keeps each column of a table.
+    if options.get_runtime_role_function().is_some() {
+        return Ok(Resolved { ambiguous: None, unheld });
+    }
     for target in &written {
         if grants.of(target.table)?.reads(target.column) {
             continue;

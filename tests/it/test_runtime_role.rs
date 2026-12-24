@@ -3,7 +3,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use diesel::SqliteConnection;
+use diesel::{SqliteConnection, connection::SimpleConnection};
 use pg2sqlite::prelude::{
     Error, Pg2Sqlite, Pg2SqliteOptions, Placement, RolePermissions, Script, TranslationManifest,
     Translator,
@@ -547,6 +547,37 @@ fn an_unsupported_check_of_a_hidden_column_is_dropped_when_asked() {
     act_as(Some("alice"));
     execute(&mut connection, "INSERT INTO sized (id, body) VALUES (1, 'a')", [])
         .expect("the server checks the size");
+}
+
+#[test]
+fn a_column_no_role_reads_is_written_by_the_roles_granted_it() {
+    let sql = "CREATE TABLE sealed (id INT PRIMARY KEY, code TEXT);
+         GRANT SELECT (id), INSERT, UPDATE (code) ON sealed TO alice;
+         GRANT SELECT (id) ON sealed TO bob;";
+    let schema = batch(sql).batch().build_schema().expect("schema");
+    let mut connection = replica(sql);
+    for (statement, code) in [
+        ("INSERT INTO sealed (id, code) VALUES (1, 'a')", "a"),
+        ("UPDATE sealed SET code = 'b' WHERE id = 1", "b"),
+    ] {
+        let script = Pg2Sqlite::default()
+            .sql(statement)
+            .expect("parse")
+            .translate_with_schema(&schema, &options())
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        let translated = joined(&script);
+        let bob = authorize(&mut connection, "bob");
+        let error =
+            connection.batch_execute(&translated).expect_err("bob holds no privilege on code");
+        let refused = bob.refusal(&error).unwrap_or_else(|| panic!("{statement}: {error}"));
+        assert!(refused.contains("42501"), "{statement}: {refused}");
+        authorize(&mut connection, "alice");
+        connection.batch_execute(&translated).unwrap_or_else(|error| panic!("{error}"));
+        connection.remove_authorizer();
+        let stored = query_value::<String>(&mut connection, "SELECT code FROM sealed_rls", [])
+            .expect("the row alice wrote");
+        assert_eq!(stored, code, "{statement}");
+    }
 }
 
 #[test]

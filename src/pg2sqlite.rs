@@ -2445,6 +2445,28 @@ impl Pg2Sqlite {
         })
     }
 
+    /// The catalog the batch ends at beside what
+    /// [`translate_with_manifest`](Self::translate_with_manifest) answers,
+    /// applying the batch to what `open` answers.
+    #[cfg(feature = "parity")]
+    pub(crate) fn translate_with_catalog_over<I: Ingestion>(
+        &self,
+        options: &Pg2SqliteOptions,
+        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
+    ) -> Result<
+        (Rc<I::Catalog>, crate::warnings::TranslationReport, crate::manifest::TranslationManifest),
+        crate::errors::Error,
+    > {
+        crate::impls::stack_headroom::on_deep_stack(|| {
+            let mut shared = RoleIndependent::default();
+            let prepared = self.prepare_schema(options, None, open, &mut shared)?;
+            let catalog = Rc::clone(&prepared.schema);
+            let (PreparedTranslation { script, warnings }, manifest) =
+                Self::translate_schema(prepared, None, &mut shared, Self::manifest)?;
+            Ok((catalog, crate::warnings::TranslationReport { script, warnings }, manifest))
+        })
+    }
+
     /// Translates against a complete starting `schema` and returns the script
     /// with its warnings.
     ///

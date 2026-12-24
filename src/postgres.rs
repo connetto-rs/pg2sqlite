@@ -18,8 +18,6 @@ use pg_diesel::{
 use sql_traits::structs::Deployment;
 use sqlparser::ast::{Ident, Statement, Value};
 
-#[cfg(feature = "parity")]
-use crate::pg2sqlite::RoleTranslation;
 use crate::{
     catalog::Ingestion,
     errors::Error,
@@ -148,26 +146,20 @@ impl OnServer<'_, '_, '_> {
         })
     }
 
-    /// The catalog the batch ends at and the translation acting as each of
-    /// `roles`, one role's refusal leaving the others' translations.
+    /// The catalog the batch ends at beside what
+    /// [`Self::translate_with_manifest`] answers.
     ///
     /// # Errors
     ///
     /// Returns an error if the server refuses a statement, if reading its
-    /// catalog fails, or if the batch is refused whatever the acting role.
+    /// catalog fails, or if translation fails.
     #[cfg(feature = "parity")]
-    pub(crate) fn translate_each_role<'r>(
+    pub(crate) fn translate_with_catalog(
         self,
         options: &Pg2SqliteOptions,
-        roles: impl IntoIterator<Item = &'r str>,
-    ) -> Result<(Rc<PgDieselDatabase>, Vec<RoleTranslation<'r>>), Error> {
+    ) -> Result<(Rc<PgDieselDatabase>, TranslationReport, TranslationManifest), Error> {
         let Self { batch, server } = self;
-        batch.translate_each_role_over(
-            options,
-            roles,
-            |options| ServerIngestor::open(server, options),
-            |catalog, translations| Ok((Rc::clone(catalog), translations.collect())),
-        )
+        batch.translate_with_catalog_over(options, |options| ServerIngestor::open(server, options))
     }
 
     /// What [`Pg2Sqlite::translate_to_sql`] answers.

@@ -2259,6 +2259,14 @@ impl Pg2SqliteOptions {
         self.runtime_role_function.as_deref()
     }
 
+    /// These options translating for the schema's owner, whom no grant or
+    /// policy of an acting role binds.
+    #[cfg(feature = "parity")]
+    pub(crate) fn without_runtime_role_function(mut self) -> Self {
+        self.runtime_role_function = None;
+        self
+    }
+
     /// These options settling, in a translation serving every acting role,
     /// for `role`.
     pub(crate) fn settled_as(mut self, role: &str) -> Self {
