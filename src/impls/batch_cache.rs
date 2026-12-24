@@ -287,17 +287,17 @@ impl KeyIndexes {
 /// Results by the address of the schema and the batch's triggers they were
 /// worked out against.
 #[derive(Default, Clone)]
-pub(crate) struct KeptByTriggers<V>(Vec<(usize, Vec<TableTrigger>, V)>);
+pub(crate) struct KeptByTriggers<V>(Vec<(usize, Vec<Rc<TableTrigger>>, V)>);
 
 impl<V> KeptByTriggers<V> {
-    fn position(&self, schema: usize, triggers: &[TableTrigger]) -> Option<usize> {
+    fn position(&self, schema: usize, triggers: &[Rc<TableTrigger>]) -> Option<usize> {
         self.0
             .iter()
             .position(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
     }
 
     /// What is kept against `schema` and `triggers`.
-    pub(crate) fn of(&self, schema: usize, triggers: &[TableTrigger]) -> Option<&V> {
+    pub(crate) fn of(&self, schema: usize, triggers: &[Rc<TableTrigger>]) -> Option<&V> {
         self.position(schema, triggers).map(|position| &self.0[position].2)
     }
 }
@@ -311,7 +311,7 @@ impl KeyActionReceivers {
     pub(crate) fn extend(
         &mut self,
         schema: usize,
-        triggers: &[TableTrigger],
+        triggers: &[Rc<TableTrigger>],
         learned: BTreeMap<TableKey, bool>,
     ) {
         match self.position(schema, triggers) {
@@ -343,7 +343,7 @@ impl KeptBodyWrites {
     pub(crate) fn keep(
         &mut self,
         schema: usize,
-        triggers: &[TableTrigger],
+        triggers: &[Rc<TableTrigger>],
         writes: Rc<BodyWrites>,
     ) {
         self.0.push((schema, triggers.to_vec(), writes));
@@ -371,11 +371,11 @@ pub(crate) struct BodyCaptures {
 
 /// Captures with the tables live bodies write and the triggers the batch
 /// leaves when they were decided.
-type KeptCaptures = (Rc<BTreeSet<String>>, Vec<TableTrigger>, Rc<Captures>);
+type KeptCaptures = (Rc<BTreeSet<String>>, Vec<Rc<TableTrigger>>, Rc<Captures>);
 
 /// Whether SQLite keeps no key into each target a key is bound to, with the
 /// triggers the batch leaves when it was answered.
-type NoKeys = (Vec<TableTrigger>, BTreeMap<KeyTarget, bool>);
+type NoKeys = (Vec<Rc<TableTrigger>>, BTreeMap<KeyTarget, bool>);
 
 /// The table a key references, with the columns it names where they decide
 /// whether SQLite keeps it.
@@ -421,7 +421,7 @@ impl BodyCaptures {
     pub(crate) fn no_key(
         &self,
         replica: usize,
-        batch: &[TableTrigger],
+        batch: &[Rc<TableTrigger>],
         target: &KeyTarget,
     ) -> Option<bool> {
         self.no_keys
@@ -437,7 +437,7 @@ impl BodyCaptures {
     pub(crate) fn keep_no_key(
         &mut self,
         replica: usize,
-        batch: &[TableTrigger],
+        batch: &[Rc<TableTrigger>],
         target: KeyTarget,
         answer: bool,
     ) {
@@ -455,7 +455,7 @@ impl BodyCaptures {
         &self,
         state: (usize, usize),
         observed: &BTreeSet<String>,
-        batch: &[TableTrigger],
+        batch: &[Rc<TableTrigger>],
     ) -> Option<Rc<Captures>> {
         self.captures
             .get(&state)?
@@ -471,7 +471,7 @@ impl BodyCaptures {
         &mut self,
         state: (usize, usize),
         observed: Rc<BTreeSet<String>>,
-        batch: &[TableTrigger],
+        batch: &[Rc<TableTrigger>],
         captures: Rc<Captures>,
     ) {
         self.captures.entry(state).or_default().push((observed, batch.to_vec(), captures));

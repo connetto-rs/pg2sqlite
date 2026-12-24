@@ -1,6 +1,6 @@
 //! Submodule defining a struct providing options for the translation.
 
-use alloc::{borrow::Cow, collections::BTreeSet};
+use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 use sql_traits::{
     structs::{
@@ -292,12 +292,12 @@ pub(crate) struct PrewalkCatalogs {
     /// The triggers each table carries after the statements translated so
     /// far, which a write left off the replica with its table reads to find
     /// one PostgreSQL fires for it.
-    table_triggers: Vec<TableTrigger>,
+    table_triggers: Vec<Rc<TableTrigger>>,
     /// The triggers each table carries once the batch's statements have run,
     /// which decide how a foreign key action writing the table runs and whom
     /// the triggers it fires run as, since SQLite fixes a key's actions with
     /// its table.
-    batch_triggers: Vec<TableTrigger>,
+    batch_triggers: Vec<Rc<TableTrigger>>,
     /// Every trigger a schema of the batch holds, those of the schema it
     /// starts from and each version of one the batch creates, on the table
     /// it is created on.
@@ -317,6 +317,9 @@ pub(crate) struct PrewalkCatalogs {
 }
 
 /// A trigger on a table or a view.
+///
+/// The lists kept across a batch share each trigger, so comparing two of them
+/// reads a trigger's fields only where they hold different ones.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TableTrigger {
     /// The trigger's name as written.
@@ -454,7 +457,7 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// The table of the row trigger being translated and the rows its events
     /// give it, which `NEW` and `OLD` read whole.
     trigger_rows: Option<TriggerRows<'a, DB>>,
-    trigger_catalog: Option<&'a [TableTrigger]>,
+    trigger_catalog: Option<&'a [Rc<TableTrigger>]>,
     /// The roles the trigger being translated fires for, where the replica
     /// leaves it to the server for the others.
     firing_roles: Option<&'a RoleSet>,
@@ -559,7 +562,7 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     dispatcher_owner: Option<crate::impls::translator_impls::definer::DispatcherOwner<'a, DB>>,
     inlined_body: Option<&'a InlinedBody<'a, DB>>,
     trigger_rows: Option<TriggerRows<'a, DB>>,
-    trigger_catalog: Option<&'a [TableTrigger]>,
+    trigger_catalog: Option<&'a [Rc<TableTrigger>]>,
     firing_roles: Option<&'a RoleSet>,
     locked: &'a [usize],
     locks_whole_query: bool,
@@ -1583,7 +1586,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         follow_table_triggers(&mut self.catalogs.to_mut().table_triggers, statement);
     }
 
-    pub(crate) fn seed_table_triggers(&mut self, schema: Option<&DB>) -> Vec<TableTrigger> {
+    pub(crate) fn seed_table_triggers(&mut self, schema: Option<&DB>) -> Vec<Rc<TableTrigger>> {
         if let Some(schema) = schema {
             for trigger in schema.triggers() {
                 register_table_trigger(
@@ -1600,7 +1603,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn settle_batch_triggers(
         &mut self,
         statements: &[sqlparser::ast::Statement],
-        seeded: &[TableTrigger],
+        seeded: &[Rc<TableTrigger>],
     ) {
         let mut triggers = seeded.to_vec();
         for statement in statements {
@@ -1638,20 +1641,20 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     }
 
     /// The triggers each table carries once the batch has run.
-    pub(crate) fn batch_triggers(&self) -> &[TableTrigger] {
+    pub(crate) fn batch_triggers(&self) -> &[Rc<TableTrigger>] {
         &self.catalogs.batch_triggers
     }
 
     pub(crate) fn with_table_triggers<'s>(
         &'s self,
-        triggers: &'s [TableTrigger],
+        triggers: &'s [Rc<TableTrigger>],
     ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.trigger_catalog = Some(triggers);
         fields.into_context(self.scope, self.outer)
     }
 
-    pub(crate) fn live_table_triggers(&self) -> &[TableTrigger] {
+    pub(crate) fn live_table_triggers(&self) -> &[Rc<TableTrigger>] {
         self.trigger_catalog.unwrap_or(&self.catalogs.table_triggers)
     }
 
@@ -1660,7 +1663,10 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         table: &T,
     ) -> impl Iterator<Item = &'s TableTrigger> {
         let key = TableKey::from(table);
-        self.live_table_triggers().iter().filter(move |trigger| trigger.table == key)
+        self.live_table_triggers()
+            .iter()
+            .map(|trigger| &**trigger)
+            .filter(move |trigger| trigger.table == key)
     }
 
     /// The triggers `table` carries that fire on an event `fires` accepts,
@@ -1672,7 +1678,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         table: TableKey,
         fires: impl Fn(&sqlparser::ast::TriggerEvent) -> bool,
     ) -> impl Iterator<Item = &TableTrigger> {
-        self.catalogs.table_triggers.iter().filter(move |trigger| {
+        self.catalogs.table_triggers.iter().map(|trigger| &**trigger).filter(move |trigger| {
             trigger.table == table
                 && trigger.events.iter().any(&fires)
                 && self.left_out_trigger(&trigger.name, &trigger.table, &trigger.folded_name)
@@ -1844,7 +1850,7 @@ impl<DB: sql_traits::traits::DatabaseLike> core::ops::Deref for TranslationConte
 
 /// Follows in `triggers` the triggers `statement` creates or drops.
 pub(crate) fn follow_table_triggers(
-    triggers: &mut Vec<TableTrigger>,
+    triggers: &mut Vec<Rc<TableTrigger>>,
     statement: &sqlparser::ast::Statement,
 ) {
     use sqlparser::ast::Statement;
@@ -1868,11 +1874,11 @@ pub(crate) fn follow_table_triggers(
 }
 
 /// Records `trigger` in `triggers`, in place of one of its name on its table.
-fn register_table_trigger(triggers: &mut Vec<TableTrigger>, registered: TableTrigger) {
+fn register_table_trigger(triggers: &mut Vec<Rc<TableTrigger>>, registered: TableTrigger) {
     triggers.retain(|kept| {
         kept.table != registered.table || !kept.name.eq_ignore_ascii_case(&registered.name)
     });
-    triggers.push(registered);
+    triggers.push(Rc::new(registered));
 }
 
 /// What `trigger` keeps of the trigger it creates.

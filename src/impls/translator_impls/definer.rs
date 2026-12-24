@@ -187,7 +187,7 @@ pub(crate) fn invoker_triggers<'o, DB: sql_traits::traits::DatabaseLike>(
     options: &'o crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<&'o crate::options::TableTrigger>, Error> {
     let key = super::trigger_slots::TableKey::from(table);
-    let mut triggers = Vec::new();
+    let mut triggers: Vec<&crate::options::TableTrigger> = Vec::new();
     for trigger in options.batch_triggers() {
         if trigger.table != key || !trigger.row_level {
             continue;
