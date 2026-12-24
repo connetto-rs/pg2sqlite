@@ -44,7 +44,8 @@ use crate::{
             type_name,
         },
         function_helpers::{
-            number_literal, plain_catalog_function_args, query_projection, string_literal_text,
+            number_literal, plain_catalog_function_args, query_projection, string_literal,
+            string_literal_text,
         },
         query_builder::make_query,
         server_settings::readable_by_every_role,
@@ -1071,6 +1072,15 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
         // it.
         let answer =
             session_variable::translate_session_read(&read, self.scope.schema, self.scope.options);
+        // What is translated for one role is run by that role alone.
+        let settled = self.scope.options.role_in_force().filter(|_| {
+            self.scope.options.is_settled()
+                && matches!(read, SessionRead::ActingRole(_) | SessionRead::SelectedRole)
+        });
+        let answer = match (answer, settled) {
+            (Ok(Expr::Case { .. }), Some(role)) => Ok(string_literal(role)),
+            (answer, _) => answer,
+        };
         let Ok(Expr::Value(answer)) = answer else {
             return match read {
                 // A runtime role function answers one role a connection.

@@ -254,6 +254,28 @@ fn a_view_reading_a_set_helper_fails_the_role_lacking_execute() {
     }
 }
 
+/// `bob`'s replica holds no `allowed` row, and the branch reading it is one
+/// PostgreSQL never runs for him.
+#[test]
+fn a_branch_the_role_rules_out_is_never_read_for_it() {
+    for role in ["current_user", "current_setting('role')"] {
+        let mut connection = tags(&format!(
+            "CREATE ROLE keeper;
+             CREATE SCHEMA authz;
+             CREATE TABLE allowed (id INT PRIMARY KEY);
+             GRANT SELECT ON allowed TO alice, keeper;
+             CREATE FUNCTION authz.is_allowed(n INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+                 SECURITY DEFINER AS $$ SELECT EXISTS (SELECT 1 FROM allowed WHERE id = n) $$;
+             ALTER FUNCTION authz.is_allowed(INT) OWNER TO keeper;
+             CREATE POLICY own ON tags USING (
+                 CASE WHEN {role} = 'alice' THEN authz.is_allowed(id) ELSE id = 1 END);"
+        ));
+        deliver(&mut connection, "INSERT INTO allowed (id) VALUES (3)");
+        assert_eq!(seen(&mut connection, "alice").as_deref(), Ok("3"), "{role}");
+        assert_eq!(seen(&mut connection, "bob").as_deref(), Ok("1"), "{role}");
+    }
+}
+
 /// The branch stays in the script for `bob`, so what it cannot translate is
 /// refused at translation, ahead of `bob` meeting it.
 #[test]
