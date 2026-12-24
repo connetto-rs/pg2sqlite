@@ -163,6 +163,10 @@ fn stale_reads<DB: sql_traits::traits::DatabaseLike>(
     let readers = readers(schema, triggers, options)?;
     let mut warnings = Vec::new();
     for write in &omitted {
+        let mut held = BTreeSet::new();
+        for table in schema.tables().filter(|table| table.stored_table_name() == write.relation) {
+            held.extend(table.columns(schema)?.map(ColumnLike::stored_column_name));
+        }
         for reader in &readers {
             if let (Some(left), Some(run)) = (&write.roles, &reader.roles)
                 && !left.meets(run)
@@ -176,7 +180,7 @@ fn stale_reads<DB: sql_traits::traits::DatabaseLike>(
                 read.relation == write.relation && write.changes.meets(&read.columns)
             }) {
                 through.get_or_insert(&read.through);
-                let shared = write.changes.shared_with(&read.columns);
+                let shared = write.changes.shared_with(&read.columns, &held);
                 whole |= shared.is_empty();
                 columns.extend(shared);
             }
