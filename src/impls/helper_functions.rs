@@ -7,7 +7,7 @@
 use core::ops::ControlFlow;
 
 use sql_traits::utils::walk::{Walk, walk_relations};
-use sqlparser::ast::{Query, Statement};
+use sqlparser::ast::{Cte, Expr, Query, Statement};
 
 use super::emitted_namespace::key;
 #[cfg(not(feature = "std"))]
@@ -22,17 +22,43 @@ pub(crate) fn called<'s>(
 ) -> Vec<bool> {
     let keys: Vec<String> =
         functions.iter().map(|function| function.name.to_ascii_lowercase()).collect();
-    let mut reached = vec![false; functions.len()];
     let mut read = Vec::new();
     for statement in statements {
         relations(statement, &mut read);
     }
+    reached(&keys, |position| &functions[position].body, read)
+}
+
+/// The items of `ctes` that `predicates` read, directly or through another
+/// item.
+pub(crate) fn read_items<'e>(
+    ctes: Vec<Cte>,
+    predicates: impl IntoIterator<Item = &'e Expr>,
+) -> Vec<Cte> {
+    let keys: Vec<String> =
+        ctes.iter().map(|cte| cte.alias.name.value.to_ascii_lowercase()).collect();
+    let mut read = Vec::new();
+    for predicate in predicates {
+        relations(predicate, &mut read);
+    }
+    let reached = reached(&keys, |position| &*ctes[position].query, read);
+    ctes.into_iter().zip(reached).filter(|(_, reached)| *reached).map(|(cte, _)| cte).collect()
+}
+
+/// Whether each relation named by `keys` is among those `read`, or read by
+/// the `body` of one that is.
+fn reached<'b, B: Walk + 'b>(
+    keys: &[String],
+    body: impl Fn(usize) -> &'b B,
+    mut read: Vec<String>,
+) -> Vec<bool> {
+    let mut reached = vec![false; keys.len()];
     while let Some(name) = read.pop() {
         if let Some(position) = keys.iter().position(|key| *key == name)
             && !reached[position]
         {
             reached[position] = true;
-            relations(&functions[position].body, &mut read);
+            relations(body(position), &mut read);
         }
     }
     reached
@@ -63,7 +89,7 @@ pub(crate) fn reads(functions: &[HelperFunction], query: &Query, tables: &[Strin
 }
 
 /// Adds to `read` the key of every relation `node` reads.
-fn relations<N: Walk>(node: &N, read: &mut Vec<String>) {
+pub(crate) fn relations<N: Walk>(node: &N, read: &mut Vec<String>) {
     let _: ControlFlow<()> = walk_relations(node, |name| {
         read.push(key(name));
         ControlFlow::Continue(())

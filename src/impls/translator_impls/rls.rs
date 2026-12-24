@@ -31,13 +31,13 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
-        CreateTable, CreateTrigger, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArgumentClause, FunctionArgumentList, FunctionArguments, FunctionDesc, HavingBound,
-        Ident, InTarget, JoinConstraint, JoinOperator, ListAggOnOverflow, ObjectName,
-        ObjectNamePart, OnConflict, OnConflictAction, OnInsert, Query, SelectItem, SetExpr,
-        SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, TriggerEvent,
-        TriggerExecBody, TriggerExecBodyType, TriggerObject, TriggerObjectKind, TriggerPeriod,
-        UnaryOperator, Value, ValueWithSpan, VisitorMut, WindowType,
+        CreateTable, CreateTrigger, Cte, CteAsMaterialized, DataType, Expr, Function, FunctionArg,
+        FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
+        FunctionDesc, HavingBound, Ident, InTarget, JoinConstraint, JoinOperator,
+        ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction, OnInsert,
+        Query, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor,
+        TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject, TriggerObjectKind,
+        TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut, WindowType,
     },
     tokenizer::{Token, Word},
 };
@@ -55,6 +55,7 @@ use crate::{
         function_helpers::{
             integer_literal, scalar_subquery_projection, simple_function_expr, string_literal,
         },
+        helper_functions::read_items,
         object_name::{
             append_suffix, last_ident, quote_identifier, quoted_ident, stored_table_name,
         },
@@ -75,6 +76,7 @@ use crate::{
             check_triggers::{Judged, and, breaks_stored},
             column::declared_default,
             data_type::translate_data_type,
+            definer_helper::{SharedSets, with_item},
             reentry::MaintainedEvent,
             replica_filled::{filled_on, moved_row, numbered_key},
         },
@@ -1053,6 +1055,8 @@ struct WriteGuard {
     /// The `SELECT` policies an UPDATE reading a column, or an INSERT reading
     /// its row back, holds the new row to.
     read_back: Option<PolicyPredicate>,
+    /// The `WITH` items the predicates on the stored row read.
+    items: Vec<Cte>,
 }
 
 /// Refuses a volatile default of a column the `INSERT` check `gate` reads,
@@ -1271,8 +1275,14 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
         Some(gate) => Some(combine(Some(gate), "NEW", &subs)?.0),
         None => None,
     };
-    Ok(WriteGuard { columns, using, denied, visible, check, read_back })
+    Ok(WriteGuard { columns, using, denied, visible, check, read_back, items: Vec::new() })
 }
+
+/// The `WITH` item of a guard judging the stored row that holds its table's
+/// [`unwritten_rows`].
+const UNWRITTEN: &str = "pg2sqlite_unwritten";
+/// The one that holds those of them the table's view shows.
+const SHOWN: &str = "pg2sqlite_shown";
 
 /// The rows `backing`, the backing table of `table`, held before the write of
 /// the judged row, which PostgreSQL's policies read while the replica has
@@ -1318,10 +1328,10 @@ fn unwritten_rows<DB: sql_traits::traits::DatabaseLike>(
     Ok(make_query(None, rows))
 }
 
-/// Reads `rows` wherever a predicate reads `relation`.
+/// Reads the `WITH` item `item` wherever a predicate reads `relation`.
 struct ReadInstead {
     relation: Ident,
-    rows: Query,
+    item: Ident,
 }
 
 impl VisitorMut for ReadInstead {
@@ -1332,7 +1342,7 @@ impl VisitorMut for ReadInstead {
             && last_ident(name)
                 .is_some_and(|named| named.value.eq_ignore_ascii_case(&self.relation.value))
         {
-            let alias = alias.take().unwrap_or_else(|| {
+            alias.get_or_insert_with(|| {
                 TableAlias {
                     explicit: true,
                     name: self.relation.clone(),
@@ -1340,12 +1350,7 @@ impl VisitorMut for ReadInstead {
                     at: None,
                 }
             });
-            *factor = TableFactor::Derived {
-                lateral: false,
-                subquery: Box::new(self.rows.clone()),
-                alias: Some(alias),
-                sample: None,
-            };
+            *name = ObjectName::from(vec![self.item.clone()]);
         }
         ControlFlow::Continue(())
     }
@@ -1419,32 +1424,48 @@ fn build_backing_guard<DB: sql_traits::traits::DatabaseLike>(
             "a row-level security policy reading a column a trigger fills",
         ));
     }
-    // Helpers reading the table are written in place, where the rewrite reaches
-    // the relations they read.
+    // Helpers reading the table are items of the guard's `WITH`, where the
+    // rewrite reaches the relations they read.
     let ctx = RlsTriggerContext::new(table, options);
     let relations = [ctx.table_name, &ctx.inner_table_name]
         .map(|name| emitted_namespace::key(&generated_object_name(name)));
-    let in_place = options.with_inserting_into(&relations);
+    let shared = SharedSets::default();
+    let judging = options.with_judging(&relations, &shared);
     let stored = (kind, Judged::Stored);
     let WriteGuard { mut check, mut read_back, .. } =
-        build_write_guard(rows, stored, table, schema, &in_place, None, emit)?;
-    let mut unwritten = ReadInstead {
-        relation: quoted_ident(&ctx.inner_table_name),
-        rows: unwritten_rows(&ctx.inner_table_name, kind, table, schema)?,
-    };
-    let shown = rls_read_predicate(table, schema, &in_place, &mut |_| {})?;
-    let shown = acting_read_filter(shown, table, schema, &in_place)?;
+        build_write_guard(rows, stored, table, schema, &judging, None, emit)?;
+    let shown = rls_read_predicate(table, schema, &judging, &mut |_| {})?;
+    let shown = acting_read_filter(shown, table, schema, &judging)?;
     let grants = RoleTable::acting(table, schema, options)?;
-    let mut shown = backing_rows(&ctx, &grants, shown);
-    let _: ControlFlow<()> = walk_mut(&mut shown, &mut unwritten);
-    let mut view = ReadInstead { relation: quoted_ident(ctx.table_name), rows: shown };
+    // SQLite reads an item it does not materialize through the table's indexes.
+    let through_indexes = Some(CteAsMaterialized::NotMaterialized);
+    let shown =
+        with_item(Ident::new(SHOWN), &[], backing_rows(&ctx, &grants, shown), through_indexes);
+    let mut unwritten =
+        ReadInstead { relation: quoted_ident(&ctx.inner_table_name), item: Ident::new(UNWRITTEN) };
+    let mut view = ReadInstead { relation: quoted_ident(ctx.table_name), item: Ident::new(SHOWN) };
+    let mut items = shared.into_items();
+    items.push(shown);
+    for item in &mut items {
+        let _: ControlFlow<()> = walk_mut(&mut item.query, &mut unwritten);
+        let _: ControlFlow<()> = walk_mut(&mut item.query, &mut view);
+    }
     for predicate in core::iter::once(&mut check).chain(&mut read_back) {
         if let PolicyPredicate::Expr(predicate) = predicate {
             let _: ControlFlow<()> = walk_mut(predicate.as_mut(), &mut unwritten);
             let _: ControlFlow<()> = walk_mut(predicate.as_mut(), &mut view);
         }
     }
-    let guard = WriteGuard { check, read_back, ..guard };
+    let rows = unwritten_rows(&ctx.inner_table_name, kind, table, schema)?;
+    items.insert(0, with_item(Ident::new(UNWRITTEN), &[], rows, through_indexes));
+    let predicates = core::iter::once(&check).chain(&read_back).filter_map(|predicate| {
+        match predicate {
+            PolicyPredicate::Expr(predicate) => Some(&**predicate),
+            PolicyPredicate::AllowAll | PolicyPredicate::DenyAll => None,
+        }
+    });
+    let items = read_items(items, predicates);
+    let guard = WriteGuard { check, read_back, items, ..guard };
     Ok((guard, Judged::Stored))
 }
 
@@ -3638,14 +3659,15 @@ fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         write_trigger_prologue(table, schema, RowStatement::Insert { returning: marks }, options)?;
     let marker = super::reentry::forward_marker_table(&stored_table_name(table));
     let no_policies = rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted);
-    let (failing, judged, message) = if no_policies {
-        (Violation::Every, Judged::Written, no_policy(WriteCommand::Insert, ctx.table_name))
+    let (failing, items, judged, message) = if no_policies {
+        let message = no_policy(WriteCommand::Insert, ctx.table_name);
+        (Violation::Every, Vec::new(), Judged::Written, message)
     } else {
-        let (WriteGuard { check, read_back, .. }, judged) =
+        let (WriteGuard { check, read_back, items, .. }, judged) =
             build_backing_guard(&rows, GuardKind::Insert, table, schema, options, emit)?;
         let unforwarded = violation(read_back)
             .restricted_to(marks.then(|| super::reentry::not_forwarding(&marker)));
-        (violation([check]).or(unforwarded), judged, RLS_VIOLATION.to_string())
+        (violation([check]).or(unforwarded), items, judged, RLS_VIOLATION.to_string())
     };
     let condition = match failing {
         Violation::Every => Some(write_guard_condition_expr(None, options)),
@@ -3657,6 +3679,7 @@ fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
                     breaks_stored(
                         &generated_object_name(&ctx.inner_table_name),
                         *rows,
+                        items,
                         super::reentry::row_identity(&stored_table_name(table), schema)?,
                     )
                 }
@@ -3775,15 +3798,22 @@ fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     // Triggers cannot tell a blind write from one reading a column.
     let (ctx, rows) =
         write_trigger_prologue(table, schema, RowStatement::Update { reads: true }, options)?;
-    let (using, visible, check, read_back, judged) = if rows
+    let (using, visible, check, read_back, items, judged) = if rows
         .has_no_policy(GatedCommand::Update, RowVersion::Existing)
         && rows.has_no_policy(GatedCommand::Update, RowVersion::Updated)
     {
-        (PolicyPredicate::DenyAll, None, PolicyPredicate::DenyAll, None, Judged::Written)
+        (
+            PolicyPredicate::DenyAll,
+            None,
+            PolicyPredicate::DenyAll,
+            None,
+            Vec::new(),
+            Judged::Written,
+        )
     } else {
-        let (WriteGuard { using, visible, check, read_back, .. }, judged) =
+        let (WriteGuard { using, visible, check, read_back, items, .. }, judged) =
             build_backing_guard(&rows, GuardKind::Update, table, schema, options, emit)?;
-        (using.unwrap_or(PolicyPredicate::AllowAll), visible, check, read_back, judged)
+        (using.unwrap_or(PolicyPredicate::AllowAll), visible, check, read_back, items, judged)
     };
     let marker = super::reentry::marker_table(&stored_table_name(table));
     let identity = super::reentry::row_identity(&stored_table_name(table), schema)?;
@@ -3813,7 +3843,7 @@ fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
             let backing = generated_object_name(&ctx.inner_table_name);
             Some(Some(and(
                 super::reentry::unmarked(&marker, "NEW", identity),
-                breaks_stored(&backing, *failing, identity),
+                breaks_stored(&backing, *failing, items, identity),
             )))
         }
         _ => None,

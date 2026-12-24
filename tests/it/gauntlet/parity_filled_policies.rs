@@ -7,6 +7,7 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
 use postgres_harness::{ServerDatabase, apply, fresh_database};
 use sql_traits::structs::Deployment;
+use sqlparser::{dialect::SQLiteDialect, parser::Parser};
 
 use super::harness::execute_ddl;
 use crate::{
@@ -233,6 +234,108 @@ fn a_policy_reads_its_own_table_as_it_was_before_the_write() {
     engines.agree("INSERT INTO items VALUES (2, 'a', 'x')", None);
     engines.agree("UPDATE items SET note = 'z' WHERE id = 1", VIOLATION);
     engines.agree("UPDATE items SET tag = 'c' WHERE id = 1", None);
+}
+
+/// Two helpers per level, each calling both of the level below, judge the
+/// stored row through SQL `sqlparser` reads under its default recursion limit,
+/// holding each helper's body once.
+#[test]
+fn helpers_calling_each_other_over_the_judged_table_are_written_once() {
+    use core::fmt::Write as _;
+
+    let mut batch = filled("TEXT", SEEN, "INSERT OR UPDATE", &["NEW.tag := NEW.tag || '*'"])
+        + "CREATE ROLE web;
+           GRANT app TO web;
+           CREATE ROLE checker BYPASSRLS;
+           GRANT SELECT ON items TO checker;";
+    for level in 0..=6 {
+        for (helper, ground, to_even, to_odd) in
+            [("even", "root", "tag", "note"), ("odd", "second", "note", "tag")]
+        {
+            let body = if level == 0 {
+                format!("SELECT tag FROM public.items WHERE note = '{ground}'")
+            } else {
+                let below = level - 1;
+                format!(
+                    "SELECT tag FROM public.items
+                     WHERE {to_even} IN (SELECT public.even_{below}())
+                     UNION
+                     SELECT tag FROM public.items
+                     WHERE {to_odd} IN (SELECT public.odd_{below}())"
+                )
+            };
+            write!(
+                batch,
+                "CREATE FUNCTION {helper}_{level}() RETURNS SETOF TEXT
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$ {body} $$;
+                 ALTER FUNCTION {helper}_{level}() OWNER TO checker;"
+            )
+            .expect("write to a string");
+        }
+    }
+    batch += "CREATE POLICY put ON items FOR INSERT WITH CHECK (
+                  tag LIKE '%*' AND (id = 1 OR note IN (SELECT even_6())
+                      OR note IN (SELECT odd_6())));
+              CREATE POLICY change ON items FOR UPDATE USING (true) WITH CHECK (
+                  tag LIKE '%*' AND (id = 1 OR note IN (SELECT even_6())
+                      OR note IN (SELECT odd_6())));";
+    let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
+    let options = audited().with_deployment(deployment).with_acting_role("app");
+
+    let translated = Pg2Sqlite::default()
+        .sql(&format!("CREATE ROLE app;{batch}"))
+        .expect("parse")
+        .translate_to_sql(&options)
+        .expect("translate")
+        .into_vec();
+    for guard in ["items_rls_insert_check", "items_rls_update_stored_check"] {
+        let created = format!("CREATE TRIGGER {guard} ");
+        let trigger = translated
+            .iter()
+            .find(|statement| statement.starts_with(&created))
+            .unwrap_or_else(|| panic!("no trigger {guard}"));
+        for ground in ["'root'", "'second'"] {
+            assert_eq!(trigger.matches(ground).count(), 1, "{guard} repeats a helper's body");
+        }
+        Parser::parse_sql(&SQLiteDialect {}, trigger)
+            .unwrap_or_else(|error| panic!("{guard}: {error}"));
+    }
+
+    let mut engines = Engines::new(&batch, options);
+    engines.agree("INSERT INTO items VALUES (1, 'a', 'root')", None);
+    engines.agree("INSERT INTO items VALUES (2, 'b', 'a*')", None);
+    engines.agree("INSERT INTO items VALUES (3, 'c', 'b*')", None);
+    engines.agree("INSERT INTO items VALUES (4, 'd', 'absent')", VIOLATION);
+    engines.agree("INSERT INTO items VALUES (4, 'd', 'd*')", VIOLATION);
+    engines.agree("UPDATE items SET tag = 'e', note = 'e*' WHERE id = 3", VIOLATION);
+    engines.agree("UPDATE items SET tag = 'e', note = 'c*' WHERE id = 3", None);
+}
+
+/// Functions a policy calls twice, one as its owner and one under the caller's
+/// `SELECT` policies, count the rows held before the write.
+#[test]
+fn a_policy_counts_its_own_table_as_it_was_before_the_write() {
+    let batch = filled("TEXT", "", "INSERT", &["NEW.tag := NEW.tag || '*'"])
+        + "CREATE ROLE web;
+           GRANT app TO web;
+           CREATE ROLE checker BYPASSRLS;
+           GRANT SELECT ON items TO checker;
+           CREATE FUNCTION held() RETURNS BIGINT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+             SELECT count(*) FROM public.items $$;
+           ALTER FUNCTION held() OWNER TO checker;
+           CREATE FUNCTION seen_count() RETURNS BIGINT
+           LANGUAGE sql STABLE SET search_path = '' AS $$
+             SELECT count(*) FROM public.items $$;
+           CREATE POLICY seen ON items FOR SELECT USING (note IS NULL);
+           CREATE POLICY put ON items FOR INSERT WITH CHECK (
+               tag LIKE '%*' AND (held() = 0 OR held() = 2 OR seen_count() = 1)
+               AND (seen_count() < 2));";
+    let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
+    let options = audited().with_deployment(deployment).with_acting_role("app");
+    let mut engines = Engines::new(&batch, options);
+    engines.agree("INSERT INTO items VALUES (1, 'a', 'hidden')", None);
+    engines.agree("INSERT INTO items VALUES (2, 'b')", VIOLATION);
 }
 
 /// The policy reads a table created after the trigger, whose column shares a

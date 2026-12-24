@@ -85,6 +85,7 @@ use crate::{
         translator_impls::{
             decided::Decider,
             definer::{backing_name, invoked_backing_name},
+            definer_helper::SharedSets,
         },
     },
     options::{InlinedBody, TranslationContext},
@@ -1627,6 +1628,30 @@ pub(crate) fn helper_call<DB: sql_traits::traits::DatabaseLike>(
             sample: None,
         };
     }
+    under_names(relation, &declared, columns, names)
+}
+
+/// The query reading `columns`, each under the name at its position in
+/// `names` or its own past the end of `names`, of the rows `body` answers,
+/// which the `WITH` item `shared` keeps for it holds.
+pub(crate) fn shared_call(
+    shared: &SharedSets,
+    columns: &[Ident],
+    names: &[Ident],
+    body: Query,
+) -> Query {
+    let relation = plain_table_factor(ObjectName::from(vec![shared.item(columns, body)]));
+    under_names(relation, columns, columns, names)
+}
+
+/// The query reading the `declared` columns of `relation`, each under the name
+/// at its position in `names`, or in `columns` past the end of `names`.
+fn under_names(
+    relation: TableFactor,
+    declared: &[Ident],
+    columns: &[Ident],
+    names: &[Ident],
+) -> Query {
     let projection =
         declared.iter().zip(columns).enumerate().map(|(position, (declared, column))| {
             let expr = Expr::Identifier(declared.clone());
@@ -1797,7 +1822,8 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
     /// the parameters `?1..?n` and runs as a statement of its own, so a body
     /// reading the table the enclosing `INSERT` writes is written in place,
     /// which has SQLite copy the source before writing a row of it, as
-    /// PostgreSQL reads the statement's snapshot.
+    /// PostgreSQL reads the statement's snapshot. A guard judging the stored
+    /// row holds a body taking no argument in its `WITH`.
     ///
     /// # Errors
     ///
@@ -1828,11 +1854,16 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
             }
         };
         let (mut body, slot) = self.translate_body(schema, options, emit)?;
-        let reads_the_written_table = crate::impls::helper_functions::reads(
-            &options.helper_functions(),
-            &body,
-            options.inserting_into(),
-        );
+        let reads_the_written_table = options.reads_written(&body);
+        // A `VOLATILE` body may answer differently at each call.
+        if called
+            && reads_the_written_table
+            && count == 0
+            && helper.volatility() != FunctionBehavior::Volatile
+            && let Some(shared) = options.shared_sets()
+        {
+            return Ok(shared_call(shared, &columns, &[], body));
+        }
         if !called || reads_the_written_table {
             if let Some(argument) = changing.filter(|_| called) {
                 return Err(catalog_refusal(

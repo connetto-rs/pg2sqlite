@@ -17,7 +17,7 @@
 //! of the replica, so a helper reading one is refused.
 
 use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc};
-use core::{convert::Infallible, ops::ControlFlow, ptr};
+use core::{cell::RefCell, convert::Infallible, ops::ControlFlow, ptr};
 
 use sql_traits::{
     errors::HelperSetError,
@@ -36,12 +36,12 @@ use sql_traits::{
     },
 };
 use sqlparser::ast::{
-    ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, Cte, DataType, Distinct, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, InTarget, Join,
-    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, SelectItem, SetExpr,
-    SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
-    TableWithJoins, Value, ValueWithSpan, Visitor, VisitorMut, WildcardAdditionalOptions, With,
-    helpers::attached_token::AttachedToken,
+    ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, Cte, CteAsMaterialized, DataType,
+    Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, Ident, InTarget, Join, JoinConstraint, JoinOperator, ObjectName,
+    ObjectNamePart, Query, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias,
+    TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins, Value, ValueWithSpan,
+    Visitor, VisitorMut, WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -55,6 +55,7 @@ use crate::{
         function_helpers::{
             number_literal, query_projection, simple_function_expr, string_literal,
         },
+        helper_functions::relations,
         object_name::{declared_column_ident, last_ident, stored_table_name, written_ident},
         privileges::{RoleTable, has_backing_table},
         query_builder::{
@@ -374,7 +375,9 @@ fn untranslatable(name: &ObjectName, error: &HelperSetError) -> Error {
 /// named as the helper for a set of a scalar type, and the query reads them
 /// by `names`, a column past the end of `names` by its own. A set reading
 /// the table the enclosing `INSERT` writes is written in place, so SQLite
-/// copies the source before writing a row of it.
+/// copies the source before writing a row of it, and one reading the table
+/// whose stored row the enclosing guard judges is an item of the guard's
+/// `WITH`.
 fn helper_query<DB: sql_traits::traits::DatabaseLike>(
     helper: &<DB as DatabaseLike>::Function,
     name: &ObjectName,
@@ -385,10 +388,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
     emit: WarningSink<'_>,
 ) -> Result<Query, Error> {
     sql_helper::check_call_privileges(name, helper, Lookup::of_context(caller), schema, caller)?;
-    // A set an `INSERT` source reads may be written in place, so it is never
-    // kept or taken from what a call elsewhere translated to.
-    let call = helper_call(helper, name, arguments.as_deref().ok(), names, schema, caller)
-        .filter(|_| caller.inserting_into().is_empty());
+    let call = helper_call(helper, name, arguments.as_deref().ok(), names, schema, caller);
     if let Some(kept) = call.as_deref().and_then(|call| kept_query(call, caller, emit)) {
         return Ok(kept);
     }
@@ -427,12 +427,8 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
     let declared = returned_types(helper, schema);
     let lowered =
         lower(&set, name, &declared, &[], schema, body, &mut |warning| warnings.push(warning))?;
-    let reads_the_written_table = crate::impls::helper_functions::reads(
-        &options.helper_functions(),
-        &lowered,
-        options.inserting_into(),
-    );
-    if reads_the_written_table {
+    let reads_the_written_table = options.reads_written(&lowered);
+    if reads_the_written_table && options.shared_sets().is_none() {
         let in_place = lower(&set, name, &declared, names, schema, body, &mut |_| {})?;
         raise(warnings, emit);
         return Ok(in_place);
@@ -440,6 +436,14 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
     let mut columns = returned_columns(helper, schema);
     if columns.is_empty() {
         columns.extend(last_ident(name).cloned());
+    }
+    if reads_the_written_table && let Some(shared) = options.shared_sets() {
+        let query = sql_helper::shared_call(shared, &columns, names, lowered);
+        if let Some(call) = call {
+            shared.queries.borrow_mut().keep(call, &query, &warnings);
+        }
+        raise(warnings, emit);
+        return Ok(query);
     }
     let query = sql_helper::helper_call(helper, &columns, names, Vec::new(), lowered, options);
     if let Some(call) = call {
@@ -530,17 +534,85 @@ fn returned_types<'db, DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The query kept for `call`, raising the warnings its translation raised.
+/// The enclosing guard's own come first, and one the batch keeps does not
+/// answer a call whose set reads the table `caller` writes.
 fn kept_query<DB: sql_traits::traits::DatabaseLike>(
     call: &HelperCall,
     caller: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Option<Query> {
+    let mut answer = |kept: &TranslatedSet| {
+        for warning in &kept.warnings {
+            emit(warning.clone());
+        }
+        copied(&kept.query, kept.nesting)
+    };
+    if let Some(shared) = caller.shared_sets()
+        && let Some(kept) = shared.queries.borrow().get(call)
+    {
+        return Some(answer(kept));
+    }
     let cache = caller.batch_cache().borrow();
     let kept = cache.helper_queries.get(call)?;
-    for warning in &kept.warnings {
-        emit(warning.clone());
+    (!caller.reads_written(&kept.query)).then(|| answer(kept))
+}
+
+/// The sets of the helpers reading the table whose stored row a guard judges,
+/// one item of the guard's `WITH` each, however many calls read it.
+#[derive(Default)]
+pub(crate) struct SharedSets {
+    items: RefCell<Vec<Cte>>,
+    /// The queries reading them, by the call each answers.
+    queries: RefCell<HelperQueries>,
+}
+
+impl SharedSets {
+    /// The name of the item answering the rows of `body` as `columns`.
+    pub(crate) fn item(&self, columns: &[Ident], body: Query) -> Ident {
+        let mut items = self.items.borrow_mut();
+        let answers = |item: &&Cte| {
+            item.alias.columns.iter().map(|column| &column.name).eq(columns) && *item.query == body
+        };
+        if let Some(item) = items.iter().find(answers) {
+            return item.alias.name.clone();
+        }
+        let name = Ident::new(format!("pg2sqlite_set_{}", items.len()));
+        items.push(with_item(name.clone(), columns, body, None));
+        name
     }
-    Some(copied(&kept.query, kept.nesting))
+
+    /// Whether `query` reads one of the items.
+    pub(crate) fn is_read_by(&self, query: &Query) -> bool {
+        let mut read = Vec::new();
+        relations(query, &mut read);
+        self.items.borrow().iter().any(|item| read.contains(&item.alias.name.value))
+    }
+
+    /// The items, each after those it reads.
+    pub(crate) fn into_items(self) -> Vec<Cte> {
+        self.items.into_inner()
+    }
+}
+
+/// The `WITH` item `name` answering the rows of `query` as `columns`, or under
+/// the query's own names when there are none.
+pub(crate) fn with_item(
+    name: Ident,
+    columns: &[Ident],
+    query: Query,
+    materialized: Option<CteAsMaterialized>,
+) -> Cte {
+    let columns = columns
+        .iter()
+        .map(|column| TableAliasColumnDef { name: column.clone(), data_type: None })
+        .collect();
+    Cte {
+        alias: TableAlias { explicit: false, name, columns, at: None },
+        query: Box::new(query),
+        from: None,
+        materialized,
+        closing_paren_token: AttachedToken::empty(),
+    }
 }
 
 /// Raises `warnings` through `emit`.

@@ -19,6 +19,7 @@ use crate::{
         role_set::RoleSet,
         translator_impls::{
             array::WholeRow,
+            definer_helper::SharedSets,
             helper_answers::HelperSets,
             trigger_row::{TriggerRow, TriggerRows},
             trigger_slots::{TableKey, table_key},
@@ -471,9 +472,9 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     locks_whole_query: bool,
     /// The declaration whose expressions a warning names, `None` for a query.
     declaration: Option<Declaration<'a, DB>>,
-    /// The key of the table the `INSERT` whose source is being translated
-    /// writes.
-    inserting_into: &'a [String],
+    /// The relations the enclosing `INSERT` writes or the enclosing guard
+    /// judges a row of.
+    inserting_into: InsertingInto<'a>,
     /// What answers the sets of helper calls against the schemas the
     /// translation holds alive.
     helper_sets: Option<&'a dyn HelperSets<DB>>,
@@ -542,6 +543,16 @@ impl<DB: sql_traits::traits::DatabaseLike> InlinedBody<'_, DB> {
     }
 }
 
+/// The relations a statement writes while its helpers run, which a helper
+/// function would read with the rows written so far.
+#[derive(Clone, Copy, Default)]
+struct InsertingInto<'a> {
+    /// Their keys. A helper reading one is written in the statement.
+    relations: &'a [String],
+    /// Where a guard keeps the sets of such helpers.
+    shared: Option<&'a SharedSets>,
+}
+
 /// The fields a derived [`TranslationContext`] copies from an existing one,
 /// the options and catalogs borrowed rather than cloned.
 struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
@@ -567,7 +578,7 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     locked: &'a [usize],
     locks_whole_query: bool,
     declaration: Option<Declaration<'a, DB>>,
-    inserting_into: &'a [String],
+    inserting_into: InsertingInto<'a>,
     helper_sets: Option<&'a dyn HelperSets<DB>>,
     parameter_sink: Option<&'a ParameterSink>,
     settled: bool,
@@ -669,7 +680,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             locked: &[],
             locks_whole_query: false,
             declaration: None,
-            inserting_into: &[],
+            inserting_into: InsertingInto::default(),
             helper_sets: None,
             parameter_sink: None,
             settled: false,
@@ -963,7 +974,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.locked = &[];
         fields.locks_whole_query = false;
         fields.declaration = None;
-        fields.inserting_into = &[];
+        fields.inserting_into = InsertingInto::default();
         fields.settled = false;
         fields.into_context(None, None)
     }
@@ -1109,7 +1120,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             && self.firing_roles.is_none()
             && self.locked.is_empty()
             && !self.locks_whole_query
-            && self.inserting_into.is_empty()
+            && self.inserting_into.relations.is_empty()
             && self.parameter_sink.is_none()
     }
 
@@ -1152,21 +1163,41 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     }
 
     /// The same context translating the source of an `INSERT` writing the
-    /// relations whose keys are `relations`, or a guard judging a row they
-    /// already hold.
+    /// relations whose keys are `relations`.
     pub(crate) fn with_inserting_into<'s>(
         &'s self,
         relations: &'s [String],
     ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
-        fields.inserting_into = relations;
+        fields.inserting_into = InsertingInto { relations, shared: None };
         fields.into_context(self.scope, self.outer)
     }
 
-    /// The keys of the relations a helper reading one of is written in place
-    /// for, as [`Self::with_inserting_into`] takes them.
-    pub(crate) const fn inserting_into(&self) -> &'a [String] {
-        self.inserting_into
+    /// The same context translating a guard judging a row the relations whose
+    /// keys are `relations` already hold, whose `WITH` holds `shared`.
+    pub(crate) fn with_judging<'s>(
+        &'s self,
+        relations: &'s [String],
+        shared: &'s SharedSets,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.inserting_into = InsertingInto { relations, shared: Some(shared) };
+        fields.into_context(self.scope, self.outer)
+    }
+
+    /// Whether `query`, the body of a helper, reads a relation the enclosing
+    /// `INSERT` writes or the enclosing guard judges a row of, directly or
+    /// through a helper it calls.
+    pub(crate) fn reads_written(&self, query: &sqlparser::ast::Query) -> bool {
+        let InsertingInto { relations, shared } = self.inserting_into;
+        crate::impls::helper_functions::reads(&self.helper_functions(), query, relations)
+            || shared.is_some_and(|shared| shared.is_read_by(query))
+    }
+
+    /// The helper sets the `WITH` of the enclosing guard holds, `None` outside
+    /// a guard judging the stored row.
+    pub(crate) const fn shared_sets(&self) -> Option<&'a SharedSets> {
+        self.inserting_into.shared
     }
 
     /// The same context translating the part of a row trigger that fires for
@@ -1865,7 +1896,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             locked: &[],
             locks_whole_query: false,
             declaration: None,
-            inserting_into: &[],
+            inserting_into: InsertingInto::default(),
             helper_sets: None,
             parameter_sink: None,
             settled: false,

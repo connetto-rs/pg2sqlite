@@ -29,7 +29,8 @@ use sql_traits::{
     utils::walk::walk_expressions_mut,
 };
 use sqlparser::ast::{
-    BinaryOperator, CreateTable, Expr, Ident, ObjectName, Statement, TriggerEvent, TriggerPeriod,
+    BinaryOperator, CreateTable, Cte, Expr, Ident, ObjectName, Statement, TriggerEvent,
+    TriggerPeriod, With, helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -309,8 +310,14 @@ pub(crate) fn and(left: Expr, right: Expr) -> Expr {
 /// `broken`, which reads the written row through `NEW`, read from the row
 /// `table` holds at the written row's `rowid`. A column is named through
 /// [`STORED`] where `broken` reads another relation, whose columns a bare name
-/// could reach.
-pub(crate) fn breaks_stored(table: &ObjectName, mut broken: Expr, identity: &str) -> Expr {
+/// could reach. `broken` may read the `items`, whose `NEW` stays the written
+/// row.
+pub(crate) fn breaks_stored(
+    table: &ObjectName,
+    mut broken: Expr,
+    items: Vec<Cte>,
+    identity: &str,
+) -> Expr {
     let nests = sql_traits::utils::walk::walk_expressions(&broken, |node| {
         if matches!(
             node,
@@ -343,14 +350,16 @@ pub(crate) fn breaks_stored(table: &ObjectName, mut broken: Expr, identity: &str
         op: BinaryOperator::Eq,
         right: Box::new(Expr::CompoundIdentifier(vec![Ident::new("NEW"), Ident::new(identity)])),
     };
-    Expr::Exists {
-        subquery: Box::new(single_expr_query(
-            Expr::Value(sqlparser::ast::Value::Number("1".to_owned(), false).into()),
-            from_relation(aliased_table_factor(table.clone(), nests.then(|| Ident::new(STORED)))),
-            Some(and(at_row, broken)),
-        )),
-        negated: false,
+    let mut subquery = single_expr_query(
+        Expr::Value(sqlparser::ast::Value::Number("1".to_owned(), false).into()),
+        from_relation(aliased_table_factor(table.clone(), nests.then(|| Ident::new(STORED)))),
+        Some(and(at_row, broken)),
+    );
+    if !items.is_empty() {
+        subquery.with =
+            Some(With { with_token: AttachedToken::empty(), recursive: false, cte_tables: items });
     }
+    Expr::Exists { subquery: Box::new(subquery), negated: false }
 }
 
 impl TriggerConstraints {
@@ -403,7 +412,7 @@ impl TriggerConstraints {
                             TriggerPeriod::After,
                             and(
                                 unmarked(&marker, "NEW", identity),
-                                breaks_stored(table, broken, identity),
+                                breaks_stored(table, broken, Vec::new(), identity),
                             ),
                         )
                     }
