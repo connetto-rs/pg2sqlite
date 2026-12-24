@@ -169,11 +169,6 @@ pub(crate) fn fts_index_columns<'k, DB: sql_traits::traits::DatabaseLike>(
         };
         columns.extend(document);
     }
-    if columns.is_empty() {
-        return Err(format!(
-            "{index_type} index with to_tsvector() must reference at least one column"
-        ));
-    }
     let mut seen = alloc::collections::BTreeSet::new();
     columns.retain(|column| seen.insert(column.clone()));
     Ok(columns)
