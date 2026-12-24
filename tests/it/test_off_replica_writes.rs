@@ -49,6 +49,16 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    /// What a trigger notes of each kind, which the acting role reads.
+    marks (kind) {
+        /// The kind noted.
+        kind -> Nullable<Integer>,
+        /// The note.
+        note -> Nullable<Text>,
+    }
+}
+
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(helpers::deployment::deployment(["app"], []))
@@ -394,4 +404,106 @@ fn found_after_an_invoker_write_to_a_table_left_off_the_replica_is_refused() {
         ),
         "{message}"
     );
+}
+
+/// `kinds_note` on `kinds`, whose `SECURITY DEFINER` body running `body` may
+/// read `grantees`, which `app` does not, and write `marks`, which it reads.
+fn noting(body: &str) -> String {
+    script(&format!(
+        "CREATE ROLE checker;
+         CREATE TABLE marks (kind INTEGER, note TEXT);
+         CREATE TABLE archive (id UUID, kind TEXT);
+         GRANT SELECT ON marks TO app;
+         GRANT ALL ON grantees, marks, archive TO checker;
+         CREATE FUNCTION copy_grantees(target INTEGER) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO marks SELECT target, g.kind FROM grantees g;
+         END
+         $$;
+         REVOKE EXECUTE ON FUNCTION copy_grantees(INTEGER) FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION copy_grantees(INTEGER) TO checker;
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN
+             {body}
+             RETURN NULL;
+         END
+         $$;
+         ALTER FUNCTION note() OWNER TO checker;
+         CREATE TRIGGER kinds_note AFTER INSERT ON kinds
+             FOR EACH ROW EXECUTE FUNCTION note();"
+    ))
+}
+
+/// The reasons `pg` leaves `kinds_note` to the server for.
+fn note_left_to_server(pg: &str) -> Vec<String> {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("the fixture parses")
+        .translate_with_report(&options())
+        .unwrap_or_else(|error| panic!("{error}\n{pg}"))
+        .warnings
+        .into_iter()
+        .filter_map(|warning| {
+            match warning {
+                TranslationWarning::LeftToServer { name, reason, .. } if name == "kinds_note" => {
+                    Some(reason)
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The notes a replica of `pg` holds after `app` writes a kind.
+fn notes_after_a_kind(pg: &str) -> Result<Vec<Option<String>>, String> {
+    let mut connection =
+        helpers::apply_with_options(pg, &options()).expect("the script runs on SQLite");
+    diesel::insert_into(kinds::table)
+        .values((kinds::id.eq(1), kinds::label.eq("everyone")))
+        .execute(&mut connection)
+        .map_err(|error| error.to_string())?;
+    Ok(marks::table.select(marks::note).load(&mut connection).expect("marks is on the replica"))
+}
+
+#[test]
+fn a_definer_statement_reading_a_table_left_off_the_replica_is_left_to_the_server() {
+    let mut failures = Vec::new();
+    for body in [
+        "INSERT INTO marks SELECT NEW.id, g.kind FROM grantees g WHERE g.kind = NEW.label;",
+        "INSERT INTO marks VALUES (NEW.id, (SELECT max(g.kind) FROM grantees g));",
+        "UPDATE marks SET note = g.kind FROM grantees g WHERE g.kind = marks.note;",
+        "DELETE FROM marks WHERE note IN (SELECT g.kind FROM grantees g);",
+        "PERFORM 1 FROM grantees g WHERE g.kind = NEW.label;",
+        "PERFORM copy_grantees(NEW.id);",
+        "IF NEW.id < 0 THEN
+             RAISE EXCEPTION 'negative kind beside %', (SELECT max(g.kind) FROM grantees g);
+         END IF;",
+    ] {
+        let pg = noting(body);
+        let notes = notes_after_a_kind(&pg);
+        let reasons = note_left_to_server(&pg);
+        let reported = matches!(reasons.as_slice(), [reason]
+            if reason.contains("reads grantees") && reason.contains("the replica leaves off"));
+        if notes != Ok(Vec::new()) || !reported {
+            failures.push(format!("{body}\n{notes:?}\n{reasons:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn a_definer_read_the_replica_never_runs_keeps_its_trigger() {
+    for body in [
+        "INSERT INTO archive SELECT g.id, g.kind FROM grantees g;",
+        "UPDATE grantees SET kind = NEW.label;",
+        "DELETE FROM archive USING grantees g WHERE g.id = archive.id;",
+        "IF NEW.id < 0 THEN
+             RAISE EXCEPTION 'negative kind'
+                 USING DETAIL = (SELECT max(g.kind) FROM grantees g);
+         END IF;",
+    ] {
+        let pg = noting(&format!("{body} INSERT INTO marks VALUES (NEW.id, 'kept');"));
+        assert_eq!(notes_after_a_kind(&pg), Ok(vec![Some("kept".to_owned())]), "{body}");
+        assert_eq!(note_left_to_server(&pg), Vec::<String>::new(), "{body}");
+    }
 }

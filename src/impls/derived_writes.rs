@@ -298,7 +298,9 @@ pub(crate) fn left_to_server<'s, DB: sql_traits::traits::DatabaseLike>(
 /// replica holds only the rows the acting role reads, so the trigger would
 /// judge the write on a partial copy. A read that only picks the rows a
 /// write changes or inserts runs on the rows the replica holds, and the rows
-/// the server writes besides arrive with the sync.
+/// the server writes besides arrive with the sync. Where the replica has no
+/// such table at all, no statement naming it runs, so any read of one leaves
+/// the trigger to the server.
 ///
 /// Whether such a read reaches only rows the acting role reads is
 /// [`TriggerLike::unconfined_definer_read`]'s answer for the whole chain
@@ -332,7 +334,7 @@ fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
     let Some((role, deployment)) = acting_role_and_deployment(schema, options)? else {
         return Ok(None);
     };
-    if let Some(reason) = decides_off_replica(chain, schema, role, options)? {
+    if let Some(reason) = reads_off_replica(chain, schema, role, options)? {
         return Ok(Some(reason));
     }
     if !decides_on_hidden_rows(chain, schema, options)? {
@@ -367,20 +369,47 @@ fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(unconfined)
 }
 
-/// Why the replica leaves a trigger running `chain` to the server when a
-/// deciding read of it, made as the owner of a `SECURITY DEFINER` function,
-/// reads a table the role in force reads no row of.
+/// Whether the replica's trigger holds a statement making `read` of a table
+/// the replica has none of, which SQLite refuses to run. A script serving
+/// every acting role holds a table none of them reads as an empty one.
 ///
 /// # Errors
 ///
 /// Propagates a lookup failure.
-fn decides_off_replica<DB: sql_traits::traits::DatabaseLike>(
+fn names_missing_table<DB: sql_traits::traits::DatabaseLike>(
+    read: &chain::Read,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    if options.get_runtime_role_function().is_some() {
+        return Ok(false);
+    }
+    let target = match &read.emitted {
+        chain::Emitted::Always => return Ok(true),
+        chain::Emitted::Never => return Ok(false),
+        chain::Emitted::WithTarget(target) => target,
+    };
+    let Some(target) = schema.tables().find(|table| table.stored_table_name() == *target) else {
+        return Ok(true);
+    };
+    Ok(OffReplica::of_table(target, schema, options)?.is_none())
+}
+
+/// Why the replica leaves a trigger running `chain` to the server when a read
+/// of it, made as the owner of a `SECURITY DEFINER` function, reads a table
+/// the role in force reads no row of, and either decides an outcome or
+/// [names a table the replica has none of](names_missing_table).
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+fn reads_off_replica<DB: sql_traits::traits::DatabaseLike>(
     chain: &chain::Chain,
     schema: &DB,
     role: &DB::Role,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    for read in chain.reads.iter().filter(|read| read.decides) {
+    for read in &chain.reads {
         let Some(definer) = read.definer.and_then(|position| read.through.get(position)) else {
             continue;
         };
@@ -388,10 +417,13 @@ fn decides_off_replica<DB: sql_traits::traits::DatabaseLike>(
         else {
             continue;
         };
-        if RoleTable::in_batch(table, Some(role), schema, options)?.reads_any() {
+        if RoleTable::in_batch(table, Some(role), schema, options)?.reads_any()
+            || !(read.decides || names_missing_table(read, schema, options)?)
+        {
             continue;
         }
         let through: Vec<&str> = read.through.iter().map(String::as_str).collect();
+        let reads = if read.decides { "decides on what it reads of" } else { "reads" };
         let held = if OffReplica::of_table(table, schema, options)?.is_some() {
             "the replica leaves off"
         } else {
@@ -399,8 +431,8 @@ fn decides_off_replica<DB: sql_traits::traits::DatabaseLike>(
         };
         let table = table.table_name();
         return Ok(Some(format!(
-            "{} decides on what it reads of {table} as the owner of SECURITY DEFINER {definer}(), \
-             while the acting role reads no row of {table}, which {held}",
+            "{} {reads} {table} as the owner of SECURITY DEFINER {definer}(), while the acting \
+             role reads no row of {table}, which {held}",
             called_through(&through)
         )));
     }

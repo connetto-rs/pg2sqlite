@@ -273,6 +273,30 @@ fn a_body_writes_a_table_for_the_roles_receiving_it() {
     }
 }
 
+/// Marks the seat where its organization has a limit.
+const MARK: &str =
+    "INSERT INTO public.marks SELECT NEW.id FROM public.limits l WHERE l.org = NEW.org;";
+
+#[test]
+fn a_body_copying_from_a_table_some_role_lacks_runs_for_every_role() {
+    let batch = seats(MARK, GUARD);
+    let mut connection = limited(&batch);
+    run_as(&mut connection, "bob", "INSERT INTO seats VALUES (1, 1, 'b')").expect("bob");
+    run_as(&mut connection, "alice", "INSERT INTO seats VALUES (2, 1, 'a')").expect("alice");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM marks WHERE seat = 2"), 1);
+    assert_eq!(left(&batch, "seats_guard"), Vec::<String>::new());
+
+    let unread = seats(MARK, &format!("REVOKE SELECT ON limits FROM alice; {GUARD}"));
+    let script = unread.translate(&delivering()).unwrap_or_else(|error| panic!("{error}"));
+    let mut connection = hosting(&script);
+    for (role, seat) in [("alice", 1), ("bob", 2)] {
+        run_as(&mut connection, role, &format!("INSERT INTO seats VALUES ({seat}, 1, 's')"))
+            .expect(role);
+    }
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM marks"), 0);
+    assert_eq!(left(&unread, "seats_guard"), Vec::<String>::new());
+}
+
 #[test]
 fn found_after_a_write_made_for_some_roles_is_refused() {
     let batch = seats(
