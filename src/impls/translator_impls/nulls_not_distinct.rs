@@ -276,7 +276,7 @@ fn single_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
 
-pub(super) fn index_column(expr: Expr) -> IndexColumn {
+pub(crate) fn index_column(expr: Expr) -> IndexColumn {
     IndexColumn {
         column: OrderByExpr { expr, options: OrderByOptions::default(), with_fill: None },
         operator_class: None,

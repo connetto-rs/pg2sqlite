@@ -532,7 +532,8 @@ fn disambiguate_upsert_source(insert: &mut Insert) {
 }
 
 /// Resolves a conflict target to the form SQLite spells it, routing the
-/// named form and the predicate form to their own lookups.
+/// named form and the predicate form to their own lookups. The target ends in
+/// its key's [`UnboundPart`] when the key has one.
 fn resolve_conflict_target<DB: sql_traits::traits::DatabaseLike>(
     conflict_target: Option<&sqlparser::ast::ConflictTarget>,
     table: &TableObject,
@@ -540,15 +541,27 @@ fn resolve_conflict_target<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<sqlparser::ast::ConflictTarget>, crate::errors::Error> {
-    match conflict_target {
+    let mut resolved = match conflict_target {
         Some(sqlparser::ast::ConflictTarget::OnConstraint(constraint)) => {
-            resolve_on_constraint(constraint, table, target, schema)
+            resolve_on_constraint(constraint, table, target, schema)?
         }
         Some(sqlparser::ast::ConflictTarget::Columns { columns, predicate: Some(predicate) }) => {
-            resolve_arbiter_predicate(columns, predicate, table, target, schema, options)
+            resolve_arbiter_predicate(columns, predicate, table, target, schema, options)?
         }
-        other => Ok(other.cloned()),
+        other => other.cloned(),
+    };
+    if let Some(sqlparser::ast::ConflictTarget::Columns { columns, predicate }) = &mut resolved
+        && let Some(table) = target.optional()
+    {
+        let withheld = Withheld::of_table(table, schema, options)?;
+        if !withheld.is_empty() {
+            let keys: Vec<Expr> = columns.iter().cloned().map(Expr::Identifier).collect();
+            let end =
+                UnboundPart::of_key(keys.iter(), predicate.as_ref(), false, &withheld, options);
+            columns.extend(end.map(|end| end.target()));
+        }
     }
+    Ok(resolved)
 }
 
 /// Resolves `ON CONFLICT ON CONSTRAINT <name>` to the column list SQLite
@@ -650,8 +663,7 @@ fn rewrite_conflict_interval_columns<DB: sql_traits::traits::DatabaseLike>(
 /// PostgreSQL picks every unique index on the columns whose predicate the
 /// target predicate implies, while SQLite compares the two expressions
 /// structurally. Implication is read as conjunct containment, so the emitted
-/// predicate is the index's own and SQLite picks the same index. The target
-/// ends in the index's [`UnboundPart`] when it has one.
+/// predicate is the index's own and SQLite picks the same index.
 fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
     columns: &[sqlparser::ast::Ident],
     predicate: &sqlparser::ast::Expr,
@@ -702,17 +714,8 @@ fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
     }
     match arbiter {
         Some(index_predicate) => {
-            let withheld = Withheld::of_table(resolved_table, schema, options)?;
-            let end = UnboundPart::of_key(
-                core::iter::empty(),
-                Some(&index_predicate),
-                false,
-                &withheld,
-                options,
-            );
-            let columns = columns.iter().cloned().chain(end.map(|end| end.target())).collect();
             Ok(Some(sqlparser::ast::ConflictTarget::Columns {
-                columns,
+                columns: columns.to_vec(),
                 predicate: Some(index_predicate),
             }))
         }

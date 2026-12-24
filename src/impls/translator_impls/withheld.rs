@@ -14,16 +14,24 @@
 //! Both yield to the delivery function, which a replica storing the server's
 //! rows raises, since the server already judged those rows.
 //!
+//! A unique key over a withheld generated column computed from another withheld
+//! column leaves the table too, and [`Withheld::computed_keys`] declares it as
+//! an index that refuses no row, since SQLite computes one value for every
+//! delivered row.
+//!
 //! A key column stays as declared, since the replica finds a row by its key.
 //! A foreign key referencing columns no acting role reads together is left to
 //! the server, since the replica never holds the values it compares.
 
 use alloc::borrow::Cow;
 
-use sql_traits::traits::{CheckConstraintLike, ColumnLike, IndexLike, RoleLike, TableLike};
+use sql_traits::traits::{
+    CheckConstraintLike, ColumnLike, IndexLike, RoleLike, TableIndexLike, TableLike,
+};
 use sqlparser::ast::{
-    BinaryOperator, ColumnDef, ColumnOption, CreateTable, Expr, Ident, NullsDistinctOption,
-    ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod, UniqueConstraint, Value,
+    BinaryOperator, ColumnDef, ColumnOption, CreateIndex, CreateTable, Expr, Ident,
+    NullsDistinctOption, ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod,
+    UniqueConstraint, Value,
 };
 
 #[cfg(not(feature = "std"))]
@@ -41,7 +49,8 @@ use crate::{
         role_set::{RoleSet, role_case},
         session_variable,
         translator_impls::{
-            clock_check::read_through_new, rls::delivery_condition_expr, statement::negate,
+            clock_check::read_through_new, nulls_not_distinct::index_column,
+            rls::delivery_condition_expr, statement::negate,
         },
     },
     options::{Pg2SqliteOptions, TranslationContext},
@@ -57,6 +66,9 @@ struct WithheldColumn {
     ident: Ident,
     /// The roles that may not read it.
     refused: RoleSet,
+    /// Whether SQLite computes it from another withheld column, which a
+    /// delivered row holds as `NULL`.
+    computed: bool,
 }
 
 /// A check the backing table does not hold for every acting role.
@@ -168,13 +180,14 @@ impl Withheld {
     ) -> Result<Self, Error> {
         let key: Vec<Ident> =
             table.primary_key_columns(schema)?.map(declared_column_ident).collect();
-        Ok(Self(
+        let mut withheld = Self(
             table
                 .columns(schema)?
                 .map(|column| {
                     WithheldColumn {
                         ident: declared_column_ident(column),
                         refused: grants.select_refused_on(column.column_name()),
+                        computed: false,
                     }
                 })
                 .filter(|column| {
@@ -182,7 +195,20 @@ impl Withheld {
                         && !key.iter().any(|key| same_identifier(key, &column.ident))
                 })
                 .collect(),
-        ))
+        );
+        let computed: Vec<Ident> = table
+            .columns(schema)?
+            .filter(|column| {
+                column
+                    .generation_expression()
+                    .is_some_and(|expression| withheld.read_by(expression))
+            })
+            .map(declared_column_ident)
+            .collect();
+        for held in &mut withheld.0 {
+            held.computed = computed.iter().any(|column| same_identifier(column, &held.ident));
+        }
+        Ok(withheld)
     }
 
     /// The columns the acting role cannot read of the table `name` names,
@@ -288,6 +314,60 @@ impl Withheld {
         self.0.iter().any(|withheld| same_identifier(&withheld.ident, column))
     }
 
+    /// Whether SQLite computes `column`, a withheld one, from another withheld
+    /// column.
+    pub(crate) fn computes(&self, column: &Ident) -> bool {
+        self.0.iter().any(|held| held.computed && same_identifier(&held.ident, column))
+    }
+
+    /// The `UNIQUE` constraints [`Self::release`] takes out of `create_table`,
+    /// the declaration of `table`, as the unique indexes PostgreSQL holds them
+    /// in.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a lookup failure.
+    pub(crate) fn computed_keys<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        create_table: &CreateTable,
+        table: &DB::Table,
+        schema: &DB,
+    ) -> Result<Vec<CreateIndex>, Error> {
+        let mut keys = Vec::new();
+        if !self.0.iter().any(|column| column.computed) {
+            return Ok(keys);
+        }
+        for key in table.unique_indices(schema)? {
+            let columns: Vec<Ident> = key.columns(schema)?.map(declared_column_ident).collect();
+            if !columns.iter().any(|column| self.computes(column)) {
+                continue;
+            }
+            keys.push(CreateIndex {
+                name: key
+                    .constraint_name(schema)?
+                    .map(|name| ObjectName::from(vec![quoted_ident(&name)])),
+                only: false,
+                table_name: create_table.name.clone(),
+                using: None,
+                columns: columns
+                    .into_iter()
+                    .map(|column| index_column(Expr::Identifier(column)))
+                    .collect(),
+                unique: true,
+                concurrently: false,
+                r#async: false,
+                if_not_exists: create_table.if_not_exists,
+                include: key.include_columns(schema)?.map(declared_column_ident).collect(),
+                nulls_distinct: (!key.nulls_distinct()).then_some(false),
+                with: Vec::new(),
+                predicate: None,
+                index_options: Vec::new(),
+                alter_options: Vec::new(),
+            });
+        }
+        Ok(keys)
+    }
+
     /// The roles that cannot read a column `expr` reads, `None` when every
     /// role reads each.
     pub(crate) fn refused_reading(&self, expr: &Expr) -> Option<RoleSet> {
@@ -308,11 +388,11 @@ impl Withheld {
     }
 
     /// `create_table` without the `NOT NULL`s of the withheld columns, the
-    /// checks reading one and the `NULLS NOT DISTINCT` of a key over one,
-    /// which stays a plain key. Under a runtime role function the checks and
-    /// the key stay, [`binding_readers`] and
-    /// [`unbound_rows`](super::unbound_rows) narrowing them to the roles they
-    /// bind.
+    /// checks reading one, the keys [`Self::computed_keys`] declares and the
+    /// `NULLS NOT DISTINCT` of any other key over one, which stays a plain
+    /// key. Under a runtime role function the checks and the key stay,
+    /// [`binding_readers`] and [`unbound_rows`](super::unbound_rows) narrowing
+    /// them to the roles they bind.
     pub(crate) fn release<'t>(
         &self,
         create_table: &'t CreateTable,
@@ -329,6 +409,14 @@ impl Withheld {
                 TableConstraint::NotNull(not_null) => self.holds(&not_null.column),
                 TableConstraint::Check(check) => {
                     !keeps_constraints && check.enforced != Some(false) && self.read_by(&check.expr)
+                }
+                // A deferrable key stays for its refusal.
+                TableConstraint::Unique(unique) => {
+                    unique.characteristics.is_none()
+                        && unique.columns.iter().any(|key| {
+                            matches!(&key.column.expr, Expr::Identifier(column)
+                                if self.computes(column))
+                        })
                 }
                 _ => false,
             }
@@ -363,9 +451,9 @@ impl Withheld {
         Cow::Owned(released)
     }
 
-    /// `column` without its `NOT NULL` when it is withheld, and without the
-    /// checks reading a withheld column, which stay as [`Self::release`]
-    /// keeps them.
+    /// `column` without its `NOT NULL` when it is withheld, without a key
+    /// [`Self::computed_keys`] declares, and without the checks reading a
+    /// withheld column, which stay as [`Self::release`] keeps them.
     pub(crate) fn release_column<'c>(
         &self,
         column: &'c ColumnDef,
@@ -378,6 +466,10 @@ impl Withheld {
                 ColumnOption::NotNull => withheld,
                 ColumnOption::Check(check) => {
                     !keeps_checks && check.enforced != Some(false) && self.read_by(&check.expr)
+                }
+                // A deferrable key stays for its refusal.
+                ColumnOption::Unique(unique) => {
+                    unique.characteristics.is_none() && self.computes(&column.name)
                 }
                 _ => false,
             }

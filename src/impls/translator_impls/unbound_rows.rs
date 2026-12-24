@@ -3,13 +3,13 @@
 //! The replica of a role that cannot read a column holds NULL there in every
 //! row the server delivers. A unique key over plain columns lets such rows
 //! coexist, since SQLite keeps NULLs distinct. A key encoding its NULLs for
-//! `NULLS NOT DISTINCT`, computing an expression of the column, or indexing
-//! only the rows a predicate over the column holds would refuse the second
-//! one. Such a key takes a marker column of the backing table as its last
-//! part. The marker defaults to NULL in a row written while the connection
-//! acts as a role that cannot read what the key judges, so the key never
-//! refuses that row, and to `0` in any other row, which the key then holds
-//! apart as PostgreSQL does.
+//! `NULLS NOT DISTINCT`, computing an expression of the column, holding a
+//! generated column computed from it, or indexing only the rows a predicate
+//! over the column holds would refuse the second one. Such a key takes a
+//! marker column of the backing table as its last part. The marker defaults to
+//! NULL in a row written while the connection acts as a role that cannot read
+//! what the key judges, so the key never refuses that row, and to `0` in any
+//! other row, which the key then holds apart as PostgreSQL does.
 //!
 //! A script serving one acting role that cannot read what the key judges needs
 //! no marker, so the key ends in `NULL` itself. It refuses no row and still
@@ -108,17 +108,23 @@ impl Marker {
 
 /// The roles that cannot read what a unique key over `keys` holding the rows
 /// of `predicate` judges, `None` when a row holding NULL in the `withheld`
-/// columns never collides. The key encodes its NULLs when `nulls_collide`.
+/// columns never collides. The key encodes its NULLs when `nulls_collide`. A
+/// generated column computed from a withheld one is no NULL in such a row.
 fn unbound_roles<'e>(
     keys: impl Iterator<Item = &'e Expr>,
     predicate: Option<&'e Expr>,
     nulls_collide: bool,
     withheld: &Withheld,
 ) -> Option<RoleSet> {
-    keys.filter(|key| nulls_collide || !matches!(key, Expr::Identifier(_)))
-        .chain(predicate)
-        .filter_map(|judged| withheld.refused_reading(judged))
-        .reduce(|unbound, refused| unbound.union(&refused))
+    keys.filter(|key| {
+        match key {
+            Expr::Identifier(column) => nulls_collide || withheld.computes(column),
+            _ => true,
+        }
+    })
+    .chain(predicate)
+    .filter_map(|judged| withheld.refused_reading(judged))
+    .reduce(|unbound, refused| unbound.union(&refused))
 }
 
 /// The last part of a unique key that does not bind every acting role its

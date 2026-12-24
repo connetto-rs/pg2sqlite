@@ -90,9 +90,27 @@ mod schema {
             id -> Integer,
         }
     }
+    diesel::table! {
+        priced (id) {
+            id -> Integer,
+            price -> Nullable<Integer>,
+            note -> Nullable<Text>,
+        }
+    }
+    diesel::table! {
+        /// The table behind the `priced` view on the SQLite side.
+        priced_rls (id) {
+            id -> Integer,
+            price -> Nullable<Integer>,
+            note -> Nullable<Text>,
+        }
+    }
 }
 
-use schema::{asked, coded, coded_rls, codes, codes_rls, docs, docs_rls, notes, notes_rls, uses};
+use schema::{
+    asked, coded, coded_rls, codes, codes_rls, docs, docs_rls, notes, notes_rls, priced,
+    priced_rls, uses,
+};
 
 const TABLES: &str = "
 CREATE TABLE docs (
@@ -127,6 +145,22 @@ const CODED: &str = "
 CREATE TABLE coded (id INTEGER PRIMARY KEY, slug TEXT, code TEXT);
 GRANT SELECT (id, slug), INSERT (id, slug) ON coded TO alice;
 ";
+
+/// The table `priced`, whose `net` alice cannot read, with `constraint` on the
+/// column, `key` in the table and `index` after it.
+fn priced_tables(net: &str, constraint: &str, key: &str, index: &str, readable: &str) -> String {
+    format!(
+        "CREATE TABLE priced (
+             id INTEGER PRIMARY KEY,
+             price INTEGER,
+             note TEXT,
+             net INTEGER GENERATED ALWAYS AS ({net}) STORED {constraint}
+             {key}
+         );
+         GRANT SELECT ({readable}), INSERT (id, note) ON priced TO alice;
+         {index}"
+    )
+}
 
 #[declare_sql_function]
 extern "SQL" {
@@ -437,6 +471,107 @@ fn a_replica_keeps_a_unique_index_over_readable_columns() {
     let error = store(2).expect_err("the slug is taken").to_string();
     exempt.store(false, Ordering::Relaxed);
     assert!(error.contains("UNIQUE constraint failed"), "{error}");
+}
+
+#[test]
+fn a_replica_stores_rows_a_unique_key_over_a_generated_column_would_refuse() {
+    for (constraint, key, index) in [
+        ("UNIQUE", "", ""),
+        ("CONSTRAINT judged UNIQUE", "", ""),
+        ("UNIQUE NULLS NOT DISTINCT", "", ""),
+        ("", ", UNIQUE (note, net)", ""),
+        ("", ", UNIQUE NULLS NOT DISTINCT (net, note)", ""),
+        ("UNIQUE", ", UNIQUE (net, note)", ""),
+        ("", "", "CREATE UNIQUE INDEX judged ON priced (net);"),
+        ("", "", "CREATE UNIQUE INDEX judged ON priced (net) NULLS NOT DISTINCT;"),
+        ("", "", "CREATE UNIQUE INDEX judged ON priced (net) WHERE id > 0;"),
+    ] {
+        let tables = priced_tables("coalesce(price, 0) * 2", constraint, key, index, "id, note");
+        let mut postgres = postgres_harness::fresh_database();
+        postgres_harness::apply(postgres.connection(), &tables)
+            .unwrap_or_else(|error| panic!("PostgreSQL refused {tables}: {error}"));
+        diesel::insert_into(priced::table)
+            .values(&vec![
+                (priced::id.eq(1), priced::price.eq(1), priced::note.eq("n")),
+                (priced::id.eq(2), priced::price.eq(2), priced::note.eq("n")),
+            ])
+            .execute(postgres.connection())
+            .expect("store the rows");
+        // A role switch has no typed DSL form.
+        diesel::sql_query("SET ROLE alice").execute(postgres.connection()).expect("act as alice");
+
+        let (mut replica, exempt, _) = translated(&tables);
+        exempt.store(true, Ordering::Relaxed);
+        for id in [1, 2] {
+            diesel::insert_into(priced_rls::table)
+                .values((priced_rls::id.eq(id), priced_rls::note.eq("n")))
+                .execute(&mut replica)
+                .unwrap_or_else(|error| panic!("{tables} refused row {id}: {error}"));
+        }
+        exempt.store(false, Ordering::Relaxed);
+
+        let readable = priced::table.select((priced::id, priced::note)).order(priced::id);
+        let expected = vec![(1, Some("n".to_owned())), (2, Some("n".to_owned()))];
+        assert_eq!(
+            readable.load::<(i32, Option<String>)>(postgres.connection()).expect("read"),
+            expected
+        );
+        assert_eq!(readable.load::<(i32, Option<String>)>(&mut replica).expect("read"), expected);
+    }
+}
+
+#[test]
+fn a_replica_keeps_a_unique_key_over_a_generated_column_it_computes() {
+    for (net, readable) in [("coalesce(price, 0) * 2", "id, price, note"), ("id / 10", "id, note")]
+    {
+        let (mut replica, exempt, _) = translated(&priced_tables(net, "UNIQUE", "", "", readable));
+        exempt.store(true, Ordering::Relaxed);
+        let mut store = |id: i32| {
+            diesel::insert_into(priced_rls::table)
+                .values((priced_rls::id.eq(id), priced_rls::price.eq(5)))
+                .execute(&mut replica)
+        };
+        store(1).expect("the first value");
+        let error = store(2).expect_err("the value is taken").to_string();
+        exempt.store(false, Ordering::Relaxed);
+        assert!(error.contains("UNIQUE constraint failed"), "{net}: {error}");
+    }
+}
+
+#[test]
+fn an_owners_upsert_names_a_unique_key_over_a_generated_column() {
+    for (constraint, index, target) in [
+        ("UNIQUE", "", "(net)"),
+        ("UNIQUE", "", "ON CONSTRAINT priced_net_key"),
+        ("", "CREATE UNIQUE INDEX judged ON priced (net);", "(net)"),
+        ("", "CREATE UNIQUE INDEX judged ON priced (net) WHERE id > 0;", "(net) WHERE id > 0"),
+    ] {
+        for action in ["DO NOTHING", "DO UPDATE SET note = 'z'"] {
+            let tables = priced_tables("coalesce(price, 0) * 2", constraint, "", index, "id, note");
+            let (mut replica, ..) = translated(&format!(
+                "{tables}
+                 CREATE TABLE asked (id INTEGER PRIMARY KEY);
+                 GRANT SELECT, INSERT ON asked TO alice;
+                 CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+                 BEGIN
+                     INSERT INTO priced (id, note) VALUES (NEW.id, 'n')
+                         ON CONFLICT {target} {action};
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER keep AFTER INSERT ON asked FOR EACH ROW EXECUTE FUNCTION keep();"
+            ));
+            diesel::insert_into(asked::table)
+                .values(asked::id.eq(1))
+                .execute(&mut replica)
+                .unwrap_or_else(|error| panic!("{target} {action}: {error}"));
+            let kept = priced_rls::table.select((priced_rls::id, priced_rls::note));
+            assert_eq!(
+                kept.load::<(i32, Option<String>)>(&mut replica).expect("read"),
+                [(1, Some("n".to_owned()))],
+                "{target} {action}"
+            );
+        }
+    }
 }
 
 #[test]
