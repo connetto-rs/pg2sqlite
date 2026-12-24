@@ -34,10 +34,10 @@ use sqlparser::{
         CreateTable, CreateTrigger, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
         FunctionArgumentClause, FunctionArgumentList, FunctionArguments, FunctionDesc, HavingBound,
         Ident, InTarget, JoinConstraint, JoinOperator, ListAggOnOverflow, ObjectName,
-        ObjectNamePart, OnConflict, OnConflictAction, OnInsert, SelectItem, SetExpr, Statement,
-        TableAlias, TableFactor, TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject,
-        TriggerObjectKind, TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut,
-        WindowType,
+        ObjectNamePart, OnConflict, OnConflictAction, OnInsert, Query, SelectItem, SetExpr,
+        SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, TriggerEvent,
+        TriggerExecBody, TriggerExecBodyType, TriggerObject, TriggerObjectKind, TriggerPeriod,
+        UnaryOperator, Value, ValueWithSpan, VisitorMut, WindowType,
     },
     tokenizer::{Token, Word},
 };
@@ -50,6 +50,7 @@ use crate::{
         ast_builder,
         batch_cache::{Hiding, TermAt, TermKey, address},
         column_access::{from_names, holds},
+        emitted_namespace,
         expr_helpers::{concat, for_each_child_expr, is_not_null, is_null, map_expr_children},
         function_helpers::{
             integer_literal, scalar_subquery_projection, simple_function_expr, string_literal,
@@ -71,7 +72,11 @@ use crate::{
             join_constraint_mut, join_constraint_ref, minor_unit_scale, relations_scope_query,
         },
         translator_impls::{
-            column::declared_default, data_type::translate_data_type, reentry::MaintainedEvent,
+            check_triggers::{Judged, and, breaks_stored},
+            column::declared_default,
+            data_type::translate_data_type,
+            reentry::MaintainedEvent,
+            replica_filled::filled_on,
         },
     },
     options::{Pg2SqliteOptions, TranslationContext},
@@ -1179,10 +1184,11 @@ fn refuse_redrawn_policies<'g, 'db: 'g, DB: sql_traits::traits::DatabaseLike>(
 
 /// Builds the write-guard predicates for one DML event from `rows`, the
 /// answer for the statement the event stands for, on the view `grants`
-/// projects, or on the backing table when `grants` is `None`.
+/// projects, or on the backing table when `grants` is `None`. The stored row a
+/// guard judges already holds its defaults and generated columns.
 fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
     rows: &Rows<'_, DB>,
-    kind: GuardKind,
+    (kind, judged): (GuardKind, Judged),
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -1190,7 +1196,10 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<WriteGuard, Error> {
     let columns = trigger_columns(table, schema, options, grants)?;
-    let subs = guard_substitutions(&columns, kind, options, table, schema)?;
+    let subs = match judged {
+        Judged::Written => guard_substitutions(&columns, kind, options, table, schema)?,
+        Judged::Stored => Vec::new(),
+    };
     let stored = match kind {
         GuardKind::Update => stored_substitutions(&columns, table, schema, options)?,
         GuardKind::Insert => Vec::new(),
@@ -1262,6 +1271,187 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
         None => None,
     };
     Ok(WriteGuard { columns, using, denied, visible, check, read_back })
+}
+
+/// The rows `backing`, the backing table of `table`, held before the write of
+/// the judged row, which PostgreSQL's policies read while the replica has
+/// already stored it.
+fn unwritten_rows<DB: sql_traits::traits::DatabaseLike>(
+    backing: &str,
+    kind: GuardKind,
+    table: &DB::Table,
+    schema: &DB,
+) -> Result<Query, Error> {
+    let identity = super::reentry::row_identity(&stored_table_name(table), schema)?;
+    let columns = || -> Result<Vec<Ident>, LookupError> {
+        Ok(collect_column_names(table, schema)?.iter().map(|name| quoted_ident(name)).collect())
+    };
+    let others = SetExpr::Select(Box::new(make_simple_select(
+        ast_builder::select_items(columns()?.into_iter().map(Expr::Identifier).collect()),
+        from_relation(plain_table_factor(generated_object_name(backing))),
+        Some(Expr::BinaryOp {
+            left: Box::new(Expr::Identifier(Ident::new(identity))),
+            op: BinaryOperator::NotEq,
+            right: Box::new(prefixed_column_expr("NEW", identity)),
+        }),
+    )));
+    let rows = match kind {
+        GuardKind::Insert => others,
+        GuardKind::Update => {
+            let old = columns()?
+                .into_iter()
+                .map(|column| Expr::CompoundIdentifier(vec![Ident::new("OLD"), column]))
+                .collect();
+            SetExpr::SetOperation {
+                op: SetOperator::Union,
+                set_quantifier: SetQuantifier::All,
+                left: Box::new(others),
+                right: Box::new(SetExpr::Select(Box::new(make_simple_select(
+                    ast_builder::select_items(old),
+                    Vec::new(),
+                    None,
+                )))),
+            }
+        }
+    };
+    Ok(make_query(None, rows))
+}
+
+/// Reads `rows` wherever a predicate reads `relation`.
+struct ReadInstead {
+    relation: Ident,
+    rows: Query,
+}
+
+impl VisitorMut for ReadInstead {
+    type Break = ();
+
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, alias, args: None, .. } = factor
+            && last_ident(name)
+                .is_some_and(|named| named.value.eq_ignore_ascii_case(&self.relation.value))
+        {
+            let alias = alias.take().unwrap_or_else(|| {
+                TableAlias {
+                    explicit: true,
+                    name: self.relation.clone(),
+                    columns: Vec::new(),
+                    at: None,
+                }
+            });
+            *factor = TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(self.rows.clone()),
+                alias: Some(alias),
+                sample: None,
+            };
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// [`build_write_guard`] on the backing table, with the row its predicates on
+/// the new row judge. That is the stored row where one of them reads a column
+/// a `BEFORE` trigger the replica runs after the write fills. Their subqueries
+/// on the table then read its [`unwritten_rows`], through its `SELECT` policies
+/// where they read its view. One reading it through a view the source declares,
+/// or through the policies of another table, reads the stored row too.
+///
+/// # Errors
+///
+/// Fails as [`build_write_guard`] and [`filled_on`] do, and refuses to judge
+/// the stored row of a table keeping an overlay or of one whose `rowid` a
+/// trigger assigns.
+fn build_backing_guard<DB: sql_traits::traits::DatabaseLike>(
+    rows: &Rows<'_, DB>,
+    kind: GuardKind,
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<(WriteGuard, Judged), Error> {
+    let event = match kind {
+        GuardKind::Insert => MaintainedEvent::Insert,
+        GuardKind::Update => MaintainedEvent::Update,
+    };
+    let written = (kind, Judged::Written);
+    let filled = filled_on(table, event, schema, options)?;
+    if filled.is_empty() {
+        let guard = build_write_guard(rows, written, table, schema, options, None, emit)?;
+        return Ok((guard, Judged::Written));
+    }
+    let mut raised = Vec::new();
+    let guard = build_write_guard(rows, written, table, schema, options, None, &mut |warning| {
+        raised.push(warning);
+    })?;
+    let mut reads_filled = false;
+    let mut admits_none = false;
+    for predicate in core::iter::once(&guard.check).chain(&guard.read_back) {
+        match predicate {
+            PolicyPredicate::DenyAll => admits_none = true,
+            PolicyPredicate::AllowAll => {}
+            PolicyPredicate::Expr(predicate) => {
+                reads_filled |=
+                    filled.iter().any(|column| reads_prefixed_column(predicate, "NEW", column));
+            }
+        }
+    }
+    if admits_none || !reads_filled {
+        raised.into_iter().for_each(emit);
+        return Ok((guard, Judged::Written));
+    }
+    if super::overlay::is_overlaid(table, options) {
+        return Err(Error::forward_refusal(format!(
+            "A row-level security policy on {} reads a column a BEFORE trigger fills, which the \
+             replica judges after the write, and the table keeps an overlay, whose TEMP triggers \
+             SQLite fires in the order they were created, so the judgement would run before the \
+             trigger fills the row.",
+            table.table_name()
+        )));
+    }
+    let mut keys = table.primary_key_columns(schema)?;
+    if let (Some(key), None) = (keys.next(), keys.next())
+        && filled.iter().any(|column| column == key.column_name())
+        && matches!(
+            translate_data_type(key.data_type(schema), schema, options)?,
+            DataType::Integer(None)
+        )
+    {
+        let key = key.column_name();
+        return Err(Error::forward_refusal(format!(
+            "A row-level security policy on {} reads a column a BEFORE trigger fills, which the \
+             replica judges on the stored row, and a BEFORE trigger assigns {key}, the key SQLite \
+             finds that row by, so the judgement would miss the row.",
+            table.table_name()
+        )));
+    }
+    // Helpers reading the table are written in place, where the rewrite reaches
+    // the relations they read.
+    let ctx = RlsTriggerContext::new(table, options);
+    let relations = [ctx.table_name, &ctx.inner_table_name]
+        .map(|name| emitted_namespace::key(&generated_object_name(name)));
+    let in_place = options.with_inserting_into(&relations);
+    let stored = (kind, Judged::Stored);
+    let WriteGuard { mut check, mut read_back, .. } =
+        build_write_guard(rows, stored, table, schema, &in_place, None, emit)?;
+    let mut unwritten = ReadInstead {
+        relation: quoted_ident(&ctx.inner_table_name),
+        rows: unwritten_rows(&ctx.inner_table_name, kind, table, schema)?,
+    };
+    let shown = rls_read_predicate(table, schema, &in_place, &mut |_| {})?;
+    let shown = acting_read_filter(shown, table, schema, &in_place)?;
+    let grants = RoleTable::acting(table, schema, options)?;
+    let mut shown = backing_rows(&ctx, &grants, shown);
+    let _: ControlFlow<()> = walk_mut(&mut shown, &mut unwritten);
+    let mut view = ReadInstead { relation: quoted_ident(ctx.table_name), rows: shown };
+    for predicate in core::iter::once(&mut check).chain(&mut read_back) {
+        if let PolicyPredicate::Expr(predicate) = predicate {
+            let _: ControlFlow<()> = walk_mut(predicate.as_mut(), &mut unwritten);
+            let _: ControlFlow<()> = walk_mut(predicate.as_mut(), &mut view);
+        }
+    }
+    let guard = WriteGuard { check, read_back, ..guard };
+    Ok((guard, Judged::Stored))
 }
 
 /// Returns whether the table named `table_name` has a backing table behind a
@@ -2519,6 +2709,11 @@ pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(clauses)
 }
 
+/// What the names of the guards that may judge the stored row end in, after
+/// the backing table's.
+const INSERT_CHECK: &str = "insert_check";
+const UPDATE_STORED_CHECK: &str = "update_stored_check";
+
 fn generated_object_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
@@ -3106,7 +3301,7 @@ fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         let rows = row_security(table, schema, RowStatement::Insert { returning: false }, options)?;
         let WriteGuard { columns, check, .. } = build_write_guard(
             &rows,
-            GuardKind::Insert,
+            (GuardKind::Insert, Judged::Written),
             table,
             schema,
             options,
@@ -3152,14 +3347,16 @@ fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     }
 
     let forwards = super::reentry::forward_marker_table(&stored_table_name(table));
+    // A guard judging the filled row leaves the mark to the view.
+    let clear = if filled_on(table, MaintainedEvent::Insert, schema, options)?.is_empty() {
+        super::reentry::clear_forward(&forwards)
+    } else {
+        super::reentry::clear_latest_forward(&forwards)
+    };
     let marked = |insert: Statement| -> Vec<Statement> {
         body.iter()
             .cloned()
-            .chain([
-                super::reentry::mark_forward(&forwards),
-                insert,
-                super::reentry::clear_forward(&forwards),
-            ])
+            .chain([super::reentry::mark_forward(&forwards), insert, clear.clone()])
             .collect()
     };
     let mut skipping = forwarded.clone();
@@ -3391,12 +3588,25 @@ fn new_row_guard(
     ))
 }
 
-/// A `BEFORE` trigger on a backing table raising `message` where `condition`
-/// holds, unless a definer body whose owner is among `definer_owners` is
-/// running.
+/// Whether `trigger` is a guard judging the stored row, as
+/// [`build_backing_guard`] chooses.
+pub(crate) fn judges_stored_row(trigger: &CreateTrigger) -> bool {
+    let named = |guard: &str| {
+        emitted_namespace::key(&trigger.name)
+            .strip_prefix(&emitted_namespace::key(&trigger.table_name))
+            .is_some_and(|rest| rest.strip_prefix('_') == Some(guard))
+    };
+    trigger.period == Some(TriggerPeriod::After)
+        && (named(INSERT_CHECK) || named(UPDATE_STORED_CHECK))
+}
+
+/// A trigger on a backing table firing at `period` and raising `message` where
+/// `condition` holds, unless a definer body whose owner is among
+/// `definer_owners` is running.
 fn backing_abort_trigger(
     name: &str,
     table_name: &str,
+    period: TriggerPeriod,
     event: sqlparser::ast::TriggerEvent,
     condition: Option<Expr>,
     definer_owners: &[&str],
@@ -3406,7 +3616,7 @@ fn backing_abort_trigger(
     ast_builder::trigger(
         generated_object_name(name),
         generated_object_name(table_name),
-        sqlparser::ast::TriggerPeriod::Before,
+        period,
         event,
         true,
         condition,
@@ -3414,10 +3624,15 @@ fn backing_abort_trigger(
     )
 }
 
-/// The backing-table `BEFORE INSERT` guard, holding the row to `WITH CHECK`
-/// and, where [`marks_forwarding`] holds, a row the view did not forward to
-/// the `SELECT` policies too, as PostgreSQL does for the inserts strict
-/// validation sends past the view. That guard clears the view's mark.
+/// The backing-table `INSERT` guard, holding the row to `WITH CHECK` and,
+/// where [`marks_forwarding`] holds, a row the view did not forward to the
+/// `SELECT` policies too, as PostgreSQL does for the inserts strict validation
+/// sends past the view. It fires before the write and clears the view's mark,
+/// or, where [`build_backing_guard`] judges the stored row, after the write
+/// and the triggers filling it. It is created with the table, so SQLite, which
+/// fires the newest trigger first, fires it after those triggers, which
+/// [`fire_fills_first`](super::replica_filled::fire_fills_first) creates again
+/// where the guard waits for a relation it reads.
 fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
@@ -3428,27 +3643,45 @@ fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     let (ctx, rows) =
         write_trigger_prologue(table, schema, RowStatement::Insert { returning: marks }, options)?;
     let marker = super::reentry::forward_marker_table(&stored_table_name(table));
-    let (failing, message) = if rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted) {
-        (Violation::Every, no_policy(WriteCommand::Insert, ctx.table_name))
+    let no_policies = rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted);
+    let (failing, judged, message) = if no_policies {
+        (Violation::Every, Judged::Written, no_policy(WriteCommand::Insert, ctx.table_name))
     } else {
-        let WriteGuard { check, read_back, .. } =
-            build_write_guard(&rows, GuardKind::Insert, table, schema, options, None, emit)?;
+        let (WriteGuard { check, read_back, .. }, judged) =
+            build_backing_guard(&rows, GuardKind::Insert, table, schema, options, emit)?;
         let unforwarded = violation(read_back)
             .restricted_to(marks.then(|| super::reentry::not_forwarding(&marker)));
-        (violation([check]).or(unforwarded), RLS_VIOLATION.to_string())
+        (violation([check]).or(unforwarded), judged, RLS_VIOLATION.to_string())
     };
     let condition = match failing {
         Violation::Every => Some(write_guard_condition_expr(None, options)),
         Violation::Rows(None) => None,
-        Violation::Rows(Some(rows)) => Some(write_guard_condition_expr(Some(*rows), options)),
+        Violation::Rows(Some(rows)) => {
+            let rows = match judged {
+                Judged::Written => *rows,
+                Judged::Stored => {
+                    breaks_stored(
+                        &generated_object_name(&ctx.inner_table_name),
+                        *rows,
+                        super::reentry::row_identity(&stored_table_name(table), schema)?,
+                    )
+                }
+            };
+            Some(write_guard_condition_expr(Some(rows), options))
+        }
     };
-    let name = format!("{}_insert_check", ctx.inner_table_name);
+    let name = format!("{}_{INSERT_CHECK}", ctx.inner_table_name);
     let exempt = super::definer::exempt_owners(table, schema, options)?;
-    if !marks {
+    if !marks || judged == Judged::Stored {
+        let period = match judged {
+            Judged::Written => TriggerPeriod::Before,
+            Judged::Stored => TriggerPeriod::After,
+        };
         return Ok(condition.map(|condition| {
             backing_abort_trigger(
                 &name,
                 &ctx.inner_table_name,
+                period,
                 TriggerEvent::Insert,
                 condition,
                 &exempt,
@@ -3525,9 +3758,9 @@ fn maintains<DB: sql_traits::traits::DatabaseLike>(
         })
 }
 
-/// The backing-table `BEFORE UPDATE` guard, which also sees the `UPDATE` a
-/// maintenance body writes once the event its `BEFORE` trigger fires on is
-/// done.
+/// The backing-table `UPDATE` guards, the first a `BEFORE UPDATE` one, which
+/// also sees the `UPDATE` a maintenance body writes once the event its
+/// `BEFORE` trigger fires on is done.
 ///
 /// PostgreSQL holds the row a `BEFORE INSERT` trigger returns to the `INSERT`
 /// policies alone, so the guard skips the write of the `INSERT` body. It
@@ -3535,24 +3768,28 @@ fn maintains<DB: sql_traits::traits::DatabaseLike>(
 /// row, while the existing row is the one the caller's `UPDATE` already
 /// answered `USING` for, so the guard holds the write of the `UPDATE` body
 /// to every predicate but `USING`.
+///
+/// Where [`build_backing_guard`] judges the stored row, the first guard reads
+/// the existing row alone, and an `AFTER UPDATE` one holds the row to the
+/// checks of the new row once every body has written it.
 fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
-) -> Result<Option<Statement>, Error> {
+) -> Result<Vec<Statement>, Error> {
     // Triggers cannot tell a blind write from one reading a column.
     let (ctx, rows) =
         write_trigger_prologue(table, schema, RowStatement::Update { reads: true }, options)?;
-    let (using, visible, check, read_back) = if rows
+    let (using, visible, check, read_back, judged) = if rows
         .has_no_policy(GatedCommand::Update, RowVersion::Existing)
         && rows.has_no_policy(GatedCommand::Update, RowVersion::Updated)
     {
-        (PolicyPredicate::DenyAll, None, PolicyPredicate::DenyAll, None)
+        (PolicyPredicate::DenyAll, None, PolicyPredicate::DenyAll, None, Judged::Written)
     } else {
-        let WriteGuard { using, visible, check, read_back, .. } =
-            build_write_guard(&rows, GuardKind::Update, table, schema, options, None, emit)?;
-        (using.unwrap_or(PolicyPredicate::AllowAll), visible, check, read_back)
+        let (WriteGuard { using, visible, check, read_back, .. }, judged) =
+            build_backing_guard(&rows, GuardKind::Update, table, schema, options, emit)?;
+        (using.unwrap_or(PolicyPredicate::AllowAll), visible, check, read_back, judged)
     };
     let marker = super::reentry::marker_table(&stored_table_name(table));
     let identity = super::reentry::row_identity(&stored_table_name(table), schema)?;
@@ -3560,34 +3797,56 @@ fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         maintains(table, schema, options, event)
             .then(|| super::reentry::unmarked_after(&marker, "OLD", event, identity))
     };
+    let checks = [Some(check), read_back].into_iter().flatten();
+    let (written, stored) = match judged {
+        Judged::Written => (Some(checks), None),
+        Judged::Stored => (None, Some(violation(checks))),
+    };
+    let written = written.into_iter().flatten();
     // The existing row answers to the policies of the caller's statement.
     let existing = [Some(using), visible].into_iter().flatten();
     let violation = match unmarked_after(MaintainedEvent::Update) {
-        None => violation(existing.chain([Some(check), read_back].into_iter().flatten())),
-        Some(unmarked) => {
-            violation(existing)
-                .restricted_to(Some(unmarked))
-                .or(violation([Some(check), read_back].into_iter().flatten()))
+        None => violation(existing.chain(written)),
+        Some(unmarked) => violation(existing).restricted_to(Some(unmarked)).or(violation(written)),
+    };
+    let before = match violation.restricted_to(unmarked_after(MaintainedEvent::Insert)) {
+        Violation::Every => Some(None),
+        Violation::Rows(None) => None,
+        Violation::Rows(Some(violation)) => Some(Some(*violation)),
+    };
+    let after = match stored {
+        Some(Violation::Rows(Some(failing))) => {
+            let backing = generated_object_name(&ctx.inner_table_name);
+            Some(Some(and(
+                super::reentry::unmarked(&marker, "NEW", identity),
+                breaks_stored(&backing, *failing, identity),
+            )))
         }
+        _ => None,
     };
-    let violation = match violation.restricted_to(unmarked_after(MaintainedEvent::Insert)) {
-        Violation::Every => None,
-        Violation::Rows(None) => return Ok(None),
-        Violation::Rows(Some(violation)) => Some(*violation),
-    };
-    Ok(Some(backing_abort_trigger(
-        &format!("{}_update_check", ctx.inner_table_name),
-        &ctx.inner_table_name,
-        sqlparser::ast::TriggerEvent::Update(Vec::new()),
-        write_guard_condition_expr(violation, options),
-        &super::definer::and_system_frames(
-            super::definer::exempt_owners(table, schema, options)?,
-            table,
-            schema,
-            options,
-        )?,
-        RLS_VIOLATION,
-    )))
+    let owners = super::definer::and_system_frames(
+        super::definer::exempt_owners(table, schema, options)?,
+        table,
+        schema,
+        options,
+    )?;
+    Ok([
+        ("update_check", TriggerPeriod::Before, before),
+        (UPDATE_STORED_CHECK, TriggerPeriod::After, after),
+    ]
+    .into_iter()
+    .filter_map(|(name, period, violation)| {
+        Some(backing_abort_trigger(
+            &format!("{}_{name}", ctx.inner_table_name),
+            &ctx.inner_table_name,
+            period,
+            TriggerEvent::Update(Vec::new()),
+            write_guard_condition_expr(violation?, options),
+            &owners,
+            RLS_VIOLATION,
+        ))
+    })
+    .collect())
 }
 
 fn generate_delete_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
@@ -3617,6 +3876,7 @@ fn generate_delete_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     Ok(Some(backing_abort_trigger(
         &format!("{}_delete_check", ctx.inner_table_name),
         &ctx.inner_table_name,
+        TriggerPeriod::Before,
         sqlparser::ast::TriggerEvent::Delete,
         write_guard_condition_expr(violation, options),
         &super::definer::and_system_frames(
@@ -3779,8 +4039,15 @@ fn update_body<DB: sql_traits::traits::DatabaseLike>(
     let table_name = ctx.table_name;
     let columns = collect_column_names(table, schema)?;
     let primary_key = collect_pk_column_names(table, schema)?;
-    let WriteGuard { columns: assigned, using, denied, check, read_back, .. } =
-        build_write_guard(&rows, GuardKind::Update, table, schema, options, Some(grants), emit)?;
+    let WriteGuard { columns: assigned, using, denied, check, read_back, .. } = build_write_guard(
+        &rows,
+        (GuardKind::Update, Judged::Written),
+        table,
+        schema,
+        options,
+        Some(grants),
+        emit,
+    )?;
     let assignments = assigned
         .iter()
         .filter(|column| column.is_forwarded())
@@ -4080,6 +4347,7 @@ fn generate_readonly_backing_guard_sql<DB: sql_traits::traits::DatabaseLike>(
         backing_abort_trigger(
             &format!("{}_{verb}_{guard}", ctx.inner_table_name),
             &ctx.inner_table_name,
+            TriggerPeriod::Before,
             event,
             condition.clone(),
             &owners,
@@ -4160,9 +4428,7 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         if let Some(check) = generate_insert_check_trigger_sql(table, schema, options, emit)? {
             statements.push(check);
         }
-        if let Some(check) = generate_update_check_trigger_sql(table, schema, options, emit)? {
-            statements.push(check);
-        }
+        statements.extend(generate_update_check_trigger_sql(table, schema, options, emit)?);
         if let Some(check) = generate_delete_check_trigger_sql(table, schema, options, emit)? {
             statements.push(check);
         }

@@ -1,0 +1,323 @@
+//! Parity for row-security policies reading a column that a `BEFORE` row
+//! trigger assigns, which PostgreSQL judges on the row the trigger returns and
+//! the replica on the stored row once its `AFTER` rewrite of the trigger has
+//! run.
+
+use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use postgres_harness::{ServerDatabase, apply, fresh_database};
+use sql_traits::structs::Deployment;
+
+use super::harness::execute_ddl;
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+};
+
+diesel::table! {
+    items (id) {
+        id -> Integer,
+        tag -> Nullable<Text>,
+        note -> Nullable<Text>,
+    }
+}
+
+type Row = (i32, Option<String>, Option<String>);
+
+const VIOLATION: Option<&str> = Some("new row violates row-level security policy");
+
+/// PostgreSQL acting as `app` and a replica of one schema.
+struct Engines {
+    /// The schema with the role each PostgreSQL cluster already holds.
+    batch: String,
+    options: Pg2SqliteOptions,
+    postgres: ServerDatabase,
+    sqlite: SqliteConnection,
+}
+
+impl Engines {
+    fn new(batch: &str, options: Pg2SqliteOptions) -> Self {
+        let mut postgres = fresh_database();
+        apply(postgres.connection(), batch)
+            .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
+        apply(postgres.connection(), "SET ROLE app").expect("act as app");
+        let mut sqlite = helpers::establish_connection();
+        let batch = format!("CREATE ROLE app;{batch}");
+        let translated = BothCatalogs::default().sql(&batch).expect("parse").translate(&options);
+        execute_ddl(&mut sqlite, &translated.expect("translate").into_vec());
+        Self { batch, options, postgres, sqlite }
+    }
+
+    /// Holds both engines to refusing `dml` with a message starting with
+    /// `refusal`, or to accepting it when `None`, and to the same rows after.
+    fn agree(&mut self, dml: &str, refusal: Option<&str>) {
+        let server = apply(self.postgres.connection(), dml).err().map(|error| error.to_string());
+        let schema =
+            Pg2Sqlite::default().sql(&self.batch).expect("parse").build_schema().expect("schema");
+        let translated = Pg2Sqlite::default()
+            .sql(dml)
+            .expect("parse")
+            .translate_to_sql_with_schema(&schema, &self.options)
+            .expect("translate")
+            .into_vec()
+            .join(";\n");
+        let replica = self.sqlite.batch_execute(&translated).err().map(|error| {
+            let error = error.to_string();
+            let message = postgres_error(&error).map(|refused| refused.message().to_owned());
+            message.unwrap_or(error)
+        });
+        for (engine, answer) in [("PostgreSQL", server), ("the replica", replica)] {
+            match (refusal, &answer) {
+                (None, None) => {}
+                (Some(refusal), Some(answer)) if answer.contains(refusal) => {}
+                _ => panic!("{engine} answers {answer:?} to {dml}, not {refusal:?}"),
+            }
+        }
+        let rows = items::table.order(items::id);
+        // The replica's view hides what the SELECT policies hide, as they do
+        // from app.
+        assert_eq!(
+            rows.load::<Row>(&mut self.sqlite).expect("read the replica"),
+            rows.load::<Row>(self.postgres.connection()).expect("read items"),
+            "after {dml}"
+        );
+    }
+}
+
+fn audited() -> Pg2SqliteOptions {
+    Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit")
+}
+
+/// `items` under `policies`, `tag` declared `tag`, with one `BEFORE` `events`
+/// trigger for each of `assignments`, in that name order.
+fn filled(tag: &str, policies: &str, events: &str, assignments: &[&str]) -> String {
+    use core::fmt::Write as _;
+
+    let mut batch = format!(
+        "CREATE TABLE items (id INT PRIMARY KEY, tag {tag}, note TEXT);
+         GRANT SELECT, INSERT, UPDATE ON items TO app;
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         {policies}"
+    );
+    for (index, assignment) in assignments.iter().enumerate() {
+        write!(
+            batch,
+            "CREATE FUNCTION fill_{index}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN {assignment}; RETURN NEW; END $$;
+             CREATE TRIGGER items_fill_{index} BEFORE {events} ON items
+                 FOR EACH ROW EXECUTE FUNCTION fill_{index}();"
+        )
+        .expect("write to a string");
+    }
+    batch
+}
+
+const SEEN: &str = "CREATE POLICY seen ON items FOR SELECT USING (true);";
+
+#[test]
+fn an_insert_check_judges_the_value_a_definer_trigger_looked_up() {
+    let batch = "
+        CREATE ROLE checker BYPASSRLS;
+        CREATE TABLE limits (org INT PRIMARY KEY, seats INT NOT NULL);
+        CREATE TABLE items (id INT PRIMARY KEY, tag TEXT NOT NULL, note TEXT);
+        GRANT SELECT, INSERT ON items TO app;
+        GRANT SELECT ON limits TO app, checker;
+        CREATE FUNCTION fill() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+        BEGIN
+          NEW.tag := (SELECT 'n' || l.seats FROM public.limits l WHERE l.org = NEW.id);
+          RETURN NEW;
+        END $$;
+        ALTER FUNCTION fill() OWNER TO checker;
+        CREATE TRIGGER items_fill BEFORE INSERT ON items
+            FOR EACH ROW EXECUTE FUNCTION fill();
+        ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY seen ON items FOR SELECT USING (true);
+        CREATE POLICY labelled ON items FOR INSERT WITH CHECK (tag = 'n5');
+        INSERT INTO limits VALUES (1, 5), (2, 6);";
+    let mut engines = Engines::new(batch, audited());
+    engines.agree("INSERT INTO items (id) VALUES (1)", None);
+    engines.agree("INSERT INTO items (id, tag) VALUES (2, 'n5')", VIOLATION);
+}
+
+#[test]
+fn an_insert_check_judges_the_row_after_every_filling_trigger() {
+    let batch = filled(
+        "TEXT",
+        &format!(
+            "{SEEN} CREATE POLICY put ON items FOR INSERT WITH CHECK (tag = 'a*' AND note = 'n');"
+        ),
+        "INSERT",
+        &["NEW.tag := NEW.tag || '*'", "NEW.note := 'n'"],
+    );
+    let mut engines = Engines::new(&batch, audited());
+    engines.agree("INSERT INTO items VALUES (1, 'a')", None);
+    engines.agree("INSERT INTO items VALUES (2, 'a*', 'n')", VIOLATION);
+    engines.agree("INSERT INTO items VALUES (3, 'a'), (4, 'b')", VIOLATION);
+}
+
+/// The row an `UPDATE` leaves answers to `WITH CHECK` and to the `SELECT`
+/// policies once filled, while `USING` reads the row as it was.
+#[test]
+fn an_update_judges_the_filled_row() {
+    for policies in [
+        "CREATE POLICY seen ON items FOR SELECT USING (true);
+         CREATE POLICY put ON items FOR INSERT WITH CHECK (true);
+         CREATE POLICY change ON items FOR UPDATE USING (tag <> 'z*') WITH CHECK (tag <> 'b*' AND tag LIKE '%*');",
+        "CREATE POLICY seen ON items FOR SELECT USING (tag <> 'b*' AND tag LIKE '%*');
+         CREATE POLICY put ON items FOR INSERT WITH CHECK (true);
+         CREATE POLICY change ON items FOR UPDATE USING (tag <> 'z*') WITH CHECK (true);",
+    ] {
+        let batch = filled("TEXT", policies, "INSERT OR UPDATE", &["NEW.tag := NEW.tag || '*'"]);
+        let mut engines = Engines::new(&batch, audited());
+        engines.agree("INSERT INTO items VALUES (1, 'a'), (2, 'z')", None);
+        engines.agree("UPDATE items SET tag = 'c' WHERE id = 1", None);
+        engines.agree("UPDATE items SET tag = 'b' WHERE id = 1", VIOLATION);
+        engines.agree("UPDATE items SET tag = 'c' WHERE id = 2", None);
+    }
+}
+
+/// A trigger filling on `INSERT` alone leaves an `UPDATE` judged as written.
+#[test]
+fn an_update_no_trigger_fills_is_judged_as_written() {
+    let batch = filled(
+        "TEXT",
+        &format!(
+            "{SEEN} CREATE POLICY put ON items FOR INSERT WITH CHECK (tag LIKE '%*');
+             CREATE POLICY change ON items FOR UPDATE USING (true) WITH CHECK (tag LIKE '%*');"
+        ),
+        "INSERT",
+        &["NEW.tag := NEW.tag || '*'"],
+    );
+    let mut engines = Engines::new(&batch, audited());
+    engines.agree("INSERT INTO items VALUES (1, 'a')", None);
+    engines.agree("UPDATE items SET tag = 'b*'", None);
+    engines.agree("UPDATE items SET tag = 'c'", VIOLATION);
+}
+
+#[test]
+fn a_policy_reads_the_null_a_trigger_puts_over_a_default() {
+    let batch = filled(
+        "TEXT DEFAULT 'set'",
+        &format!("{SEEN} CREATE POLICY put ON items FOR INSERT WITH CHECK (tag IS NULL);"),
+        "INSERT",
+        &["NEW.tag := NULL"],
+    );
+    Engines::new(&batch, audited()).agree("INSERT INTO items VALUES (1, 'a')", None);
+}
+
+/// A policy's subqueries on its own table, written in it or in a helper it
+/// calls, read the rows held before the write, so neither the inserted row nor
+/// the updated row's new version counts.
+#[test]
+fn a_policy_reads_its_own_table_as_it_was_before_the_write() {
+    let batch = filled("TEXT", SEEN, "INSERT OR UPDATE", &["NEW.tag := NEW.tag || '*'"])
+        + "CREATE ROLE web;
+           GRANT app TO web;
+           CREATE ROLE checker BYPASSRLS;
+           GRANT SELECT ON items TO checker;
+           CREATE FUNCTION noted() RETURNS SETOF TEXT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+             SELECT note FROM public.items $$;
+           ALTER FUNCTION noted() OWNER TO checker;
+           CREATE POLICY put ON items FOR INSERT WITH CHECK (
+               tag LIKE '%*' AND (id = 1 OR note IN (SELECT noted())));
+           CREATE POLICY change ON items FOR UPDATE USING (true) WITH CHECK (
+               tag LIKE '%*' AND EXISTS (
+                   SELECT 1 FROM items AS other WHERE other.note = items.note));";
+    let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
+    let options = audited().with_deployment(deployment).with_acting_role("app");
+    let mut engines = Engines::new(&batch, options);
+    engines.agree("INSERT INTO items VALUES (1, 'a', 'x')", None);
+    engines.agree("INSERT INTO items VALUES (2, 'a', 'y')", VIOLATION);
+    engines.agree("INSERT INTO items VALUES (2, 'a', 'x')", None);
+    engines.agree("UPDATE items SET note = 'z' WHERE id = 1", VIOLATION);
+    engines.agree("UPDATE items SET tag = 'c' WHERE id = 1", None);
+}
+
+/// The policy reads a table created after the trigger, whose column shares a
+/// name with the judged row's.
+#[test]
+fn a_policy_subquery_reads_the_filled_row() {
+    let batch = filled("TEXT", SEEN, "INSERT", &["NEW.tag := NEW.tag || '*'"])
+        + "CREATE TABLE allowed (tag TEXT PRIMARY KEY);
+           GRANT SELECT ON allowed TO app;
+           INSERT INTO allowed VALUES ('a*'), ('b');
+           CREATE POLICY put ON items FOR INSERT WITH CHECK (
+               EXISTS (SELECT 1 FROM allowed WHERE allowed.tag = items.tag));";
+    let mut engines = Engines::new(&batch, audited());
+    engines.agree("INSERT INTO items VALUES (1, 'a')", None);
+    engines.agree("INSERT INTO items VALUES (2, 'b')", VIOLATION);
+}
+
+/// PostgreSQL holds an `INSERT ... RETURNING` to the `SELECT` policies and a
+/// plain insert not.
+#[test]
+fn a_returning_insert_answers_to_the_select_policies_once_filled() {
+    let batch = filled(
+        "TEXT",
+        "CREATE POLICY seen ON items FOR SELECT USING (tag = 'a*');
+         CREATE POLICY put ON items FOR INSERT WITH CHECK (true);",
+        "INSERT",
+        &["NEW.tag := NEW.tag || '*'"],
+    );
+    let mut engines = Engines::new(&batch, audited().with_strict_rls_validation());
+    engines.agree("INSERT INTO items VALUES (1, 'a') RETURNING id", None);
+    engines.agree("INSERT INTO items VALUES (2, 'a*') RETURNING id", VIOLATION);
+    engines.agree("INSERT INTO items VALUES (3, 'b')", None);
+    engines.agree("INSERT INTO items VALUES (4, 'b') RETURNING id", VIOLATION);
+}
+
+/// A table changing after its triggers takes its guards anew.
+#[test]
+fn a_table_altered_after_its_triggers_is_judged_once_filled() {
+    let batch = filled(
+        "TEXT",
+        &format!(
+            "{SEEN} CREATE POLICY put ON items FOR INSERT WITH CHECK (tag = 'a*');
+             CREATE POLICY change ON items FOR UPDATE USING (true) WITH CHECK (tag = 'b*');"
+        ),
+        "INSERT OR UPDATE",
+        &["NEW.tag := NEW.tag || '*'"],
+    ) + "ALTER TABLE items ADD COLUMN extra TEXT;";
+    let mut engines = Engines::new(&batch, audited());
+    engines.agree("INSERT INTO items (id, tag) VALUES (1, 'a')", None);
+    engines.agree("INSERT INTO items (id, tag) VALUES (2, 'a*')", VIOLATION);
+    engines.agree("UPDATE items SET tag = 'b'", None);
+    engines.agree("UPDATE items SET tag = 'b*'", VIOLATION);
+}
+
+#[test]
+fn a_policy_reads_a_column_generated_from_a_filled_one() {
+    let batch = "
+        CREATE TABLE items (
+            id INT PRIMARY KEY, tag TEXT, note TEXT GENERATED ALWAYS AS (tag || '!') STORED);
+        GRANT SELECT, INSERT, UPDATE ON items TO app;
+        CREATE FUNCTION fill() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.tag := NEW.tag || '*'; RETURN NEW; END $$;
+        CREATE TRIGGER items_fill BEFORE INSERT OR UPDATE ON items
+            FOR EACH ROW EXECUTE FUNCTION fill();
+        ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY seen ON items FOR SELECT USING (true);
+        CREATE POLICY put ON items FOR INSERT WITH CHECK (note = 'a*!');
+        CREATE POLICY change ON items FOR UPDATE USING (true) WITH CHECK (note = 'b*!');";
+    let mut engines = Engines::new(batch, audited());
+    engines.agree("INSERT INTO items (id, tag) VALUES (1, 'a')", None);
+    engines.agree("INSERT INTO items (id, tag) VALUES (2, 'a*')", VIOLATION);
+    engines.agree("UPDATE items SET tag = 'b'", None);
+    engines.agree("UPDATE items SET tag = 'b*'", VIOLATION);
+}
+
+/// SQLite finds the stored row by its `rowid`, which an `INTEGER` key is.
+#[test]
+fn a_trigger_assigning_the_rowid_of_a_judged_row_is_refused() {
+    let policies = format!("{SEEN} CREATE POLICY put ON items FOR INSERT WITH CHECK (id = 11);");
+    let batch = filled("TEXT", &policies, "INSERT", &["NEW.id := NEW.id + 10"]);
+    let refusal = BothCatalogs::default()
+        .sql(&format!("CREATE ROLE app;{batch}"))
+        .expect("parse")
+        .translate(&audited())
+        .expect_err("the guard would miss the row")
+        .to_string();
+    assert!(refusal.contains("policy on items") && refusal.contains("assigns id"), "{refusal}");
+}

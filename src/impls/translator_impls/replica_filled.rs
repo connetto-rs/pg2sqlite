@@ -9,13 +9,15 @@
 //! column such a trigger assigns, or a generated column computed from one,
 //! therefore leaves the table, as does `NOT NULL` on such a column, and
 //! [`check_triggers`](super::check_triggers) judges each on the stored row
-//! after the triggers have written it.
+//! after the triggers have written it. The row-security guards of the table
+//! do so too for a policy reading a column [`filled_on`] answers.
 
 use alloc::{borrow::Cow, collections::BTreeSet};
 
-use sql_traits::traits::CheckConstraintLike;
+use sql_traits::traits::{CheckConstraintLike, ColumnLike, TableLike};
 use sqlparser::ast::{
-    CheckConstraint, ColumnDef, ColumnOption, CreateTable, Expr, Ident, TableConstraint,
+    CheckConstraint, ColumnDef, ColumnOption, CreateTable, CreateTrigger, DropTrigger, Expr, Ident,
+    ObjectType, Statement, TableConstraint, TriggerPeriod,
 };
 
 #[cfg(not(feature = "std"))]
@@ -23,16 +25,19 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        derived_writes::replica_filled,
+        derived_writes::{fillers, replica_filled},
+        emitted_namespace::key,
         expr_helpers::is_null,
-        object_name::reads_column,
+        object_name::{declared_column_ident, reads_column},
         translator_impls::{
             check_triggers::{Enforced, Judged, TriggerConstraint},
             clock_check::{constraint_name, read_through_new},
             column_option::warn_no_inherit_dropped,
             plpgsql::fold,
-            rls::prefixed_column_expr,
+            reentry::MaintainedEvent,
+            rls::{judges_stored_row, prefixed_column_expr},
             statement::negate,
+            trigger_slots::TableKey,
         },
     },
     options::TranslationContext,
@@ -216,6 +221,116 @@ impl Filled {
                     .map(|option_index| (column_index, option_index))
             })
             .collect()
+    }
+}
+
+/// The columns of `table` a `BEFORE` row trigger the replica runs on `event`
+/// may assign for some role served.
+///
+/// # Errors
+///
+/// Fails as [`fillers`] does.
+pub(crate) fn filled_on<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    event: MaintainedEvent,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Vec<String>, Error> {
+    let key = TableKey::from(table);
+    let mut filled: Vec<String> = Vec::new();
+    let mut fill = |options: &TranslationContext<'_, DB>| -> Result<(), Error> {
+        let mut fillers = fillers(&key, schema, options, false)?;
+        fillers.retain(|filler| {
+            filler.events().iter().any(|fired| MaintainedEvent::after(fired) == Some(event))
+        });
+        if fillers.is_empty() {
+            return Ok(());
+        }
+        for column in table.columns(schema)? {
+            let folded = fold(&declared_column_ident(column));
+            let name = column.column_name();
+            if fillers.iter().any(|filler| filler.fills(&folded))
+                && !filled.iter().any(|held| held == name)
+            {
+                filled.push(name.to_owned());
+            }
+        }
+        Ok(())
+    };
+    match options.get_deployment() {
+        Some(deployment) if options.splits_trigger_of(&key) => {
+            for role in deployment.acting_roles() {
+                fill(&options.with_role_in_force(Some(role)))?;
+            }
+        }
+        _ => fill(options)?,
+    }
+    Ok(filled)
+}
+
+/// Creates again, after each row-security guard judging the stored row, the
+/// `AFTER` triggers of its table and event the script created before it, since
+/// SQLite fires the newest first and the guard judges what they store.
+///
+/// A guard follows its table's triggers when it waits for a relation it reads
+/// or when a change of the table creates it anew.
+pub(crate) fn fire_fills_first(translated: &mut [Vec<Statement>]) {
+    let mut live: Vec<&CreateTrigger> = Vec::new();
+    let mut refired: Vec<(usize, usize, Vec<Statement>)> = Vec::new();
+    for (unit, statements) in translated.iter().enumerate() {
+        for (position, statement) in statements.iter().enumerate() {
+            match statement {
+                Statement::DropTrigger(drop) => {
+                    let dropped = key(&drop.trigger_name);
+                    live.retain(|trigger| key(&trigger.name) != dropped);
+                }
+                Statement::Drop {
+                    object_type: ObjectType::Table | ObjectType::View,
+                    names,
+                    ..
+                } => {
+                    let dropped: Vec<String> = names.iter().map(key).collect();
+                    live.retain(|trigger| !dropped.contains(&key(&trigger.table_name)));
+                }
+                Statement::CreateTrigger(created) => {
+                    if judges_stored_row(created) {
+                        let table = key(&created.table_name);
+                        let again: Vec<Statement> = live
+                            .iter()
+                            .filter(|trigger| {
+                                trigger.period == Some(TriggerPeriod::After)
+                                    && key(&trigger.table_name) == table
+                                    && trigger.events.iter().any(|event| {
+                                        created.events.iter().any(|judged| {
+                                            core::mem::discriminant(event)
+                                                == core::mem::discriminant(judged)
+                                        })
+                                    })
+                            })
+                            .flat_map(|trigger| {
+                                [
+                                    Statement::DropTrigger(DropTrigger {
+                                        if_exists: false,
+                                        trigger_name: trigger.name.clone(),
+                                        table_name: None,
+                                        option: None,
+                                    }),
+                                    Statement::CreateTrigger((*trigger).clone()),
+                                ]
+                            })
+                            .collect();
+                        if !again.is_empty() {
+                            refired.push((unit, position + 1, again));
+                        }
+                    }
+                    live.push(created);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (unit, position, again) in refired.into_iter().rev() {
+        translated[unit].splice(position..position, again);
     }
 }
 

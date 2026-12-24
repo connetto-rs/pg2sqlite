@@ -39,7 +39,7 @@ use crate::{
     impls::{
         ast_builder,
         object_name::{last_ident_value_or_display, quoted_ident, resolve_declared_table},
-        query_builder::{from_relation, plain_table_factor, single_expr_query},
+        query_builder::{aliased_table_factor, from_relation, single_expr_query},
         role_arms::{self, Arm},
         role_set::{RoleSet, for_roles},
         translator_impls::{
@@ -56,6 +56,10 @@ use crate::{
 
 const VERB_INSERT: &str = "insert";
 const VERB_UPDATE: &str = "update";
+
+/// The alias of the table holding the judged row, which a condition reading
+/// that table again does not reach by the table's own name.
+const STORED: &str = "pg2sqlite_stored";
 
 /// The writes of one kind a constraint is enforced on.
 #[derive(PartialEq)]
@@ -303,10 +307,10 @@ pub(crate) fn and(left: Expr, right: Expr) -> Expr {
 }
 
 /// `broken`, which reads the written row through `NEW`, read from the row
-/// `table` holds at the written row's `rowid`. A column is named through the
-/// table where `broken` reads another relation, whose columns a bare name
+/// `table` holds at the written row's `rowid`. A column is named through
+/// [`STORED`] where `broken` reads another relation, whose columns a bare name
 /// could reach.
-fn breaks_stored(table: &ObjectName, mut broken: Expr, identity: &str) -> Expr {
+pub(crate) fn breaks_stored(table: &ObjectName, mut broken: Expr, identity: &str) -> Expr {
     let nests = sql_traits::utils::walk::walk_expressions(&broken, |node| {
         if matches!(
             node,
@@ -327,10 +331,7 @@ fn breaks_stored(table: &ObjectName, mut broken: Expr, identity: &str) -> Expr {
         {
             let column = core::mem::replace(column, Ident::new(""));
             *node = if nests {
-                let mut name: Vec<Ident> =
-                    table.0.iter().filter_map(|part| part.as_ident().cloned()).collect();
-                name.push(column);
-                Expr::CompoundIdentifier(name)
+                Expr::CompoundIdentifier(vec![Ident::new(STORED), column])
             } else {
                 Expr::Identifier(column)
             };
@@ -345,7 +346,7 @@ fn breaks_stored(table: &ObjectName, mut broken: Expr, identity: &str) -> Expr {
     Expr::Exists {
         subquery: Box::new(single_expr_query(
             Expr::Value(sqlparser::ast::Value::Number("1".to_owned(), false).into()),
-            from_relation(plain_table_factor(table.clone())),
+            from_relation(aliased_table_factor(table.clone(), nests.then(|| Ident::new(STORED)))),
             Some(and(at_row, broken)),
         )),
         negated: false,
