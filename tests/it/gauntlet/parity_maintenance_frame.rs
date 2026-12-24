@@ -439,3 +439,22 @@ fn a_stamp_beside_an_audit_replaced_onto_update_alone() {
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
+
+/// An audit replaced to fire on `UPDATE` alone leaves the stamp and another
+/// audit sharing the insert.
+#[test]
+fn an_audit_replaced_onto_update_alone_beside_a_stamp_and_another_audit() {
+    assert_agree(
+        &schema(
+            &["after"],
+            &format!(
+                "{STAMP_BOTH}{AUDIT_BOTH}
+                 CREATE TRIGGER items_audit_again AFTER INSERT OR UPDATE ON items
+                     FOR EACH ROW EXECUTE FUNCTION audit_after();
+                 CREATE OR REPLACE TRIGGER items_audit_again AFTER UPDATE ON items
+                     FOR EACH ROW EXECUTE FUNCTION audit_after();"
+            ),
+        ),
+        &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
+    );
+}

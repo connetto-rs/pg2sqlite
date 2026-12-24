@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use diesel::{Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
 use pg2sqlite::prelude::{Pg2SqliteOptions, Script};
+use sqlparser::ast::Statement;
 
 use crate::helpers::{
     catalogs::{BothCatalogs, translate_on_server},
@@ -99,9 +100,12 @@ fn connection() -> (SqliteConnection, Arc<AtomicBool>) {
     (connection, exempt)
 }
 
-/// Runs `script` on `connection`.
-fn apply(connection: &mut SqliteConnection, script: &Script) {
-    for statement in script.iter() {
+/// Runs `statements` on `connection`.
+fn apply<'s>(
+    connection: &mut SqliteConnection,
+    statements: impl IntoIterator<Item = &'s Statement>,
+) {
+    for statement in statements {
         // The emitted script is the artifact under test, which no typed DSL
         // can stand in for.
         diesel::sql_query(statement.to_string())
@@ -121,7 +125,7 @@ fn translated(sql: &str) -> Script {
 /// `sql` translated and loaded under the exemption.
 fn loaded(sql: &str) -> (SqliteConnection, Arc<AtomicBool>) {
     let (mut connection, exempt) = connection();
-    apply(&mut connection, &translated(sql));
+    apply(&mut connection, translated(sql).iter());
     (connection, exempt)
 }
 
@@ -313,6 +317,26 @@ fn a_write_before_row_security_and_a_later_column_lands() {
             vec![row(1, "app"), row(2, "other"), row(3, "app"), row(4, "app")]
         ]
     );
+}
+
+/// PostgreSQL raises `42P01` from a trigger body naming a table no statement
+/// has created yet, so a write reaching it there is refused.
+#[test]
+fn a_trigger_refuses_a_write_before_the_table_it_writes_exists() {
+    let script = translated(&LATE_SLOT.replace(
+        "CREATE TABLE kinds",
+        "INSERT INTO accounts VALUES ('early');\nCREATE TABLE kinds",
+    ));
+    let (mut connection, exempt) = connection();
+    let before_kinds =
+        |statement: &&Statement| !statement.to_string().starts_with("CREATE TABLE kinds");
+    apply(&mut connection, script.iter().take_while(before_kinds));
+    exempt.store(false, Ordering::Relaxed);
+    let refusal = diesel::update(accounts::table.filter(accounts::id.eq("early")))
+        .set(accounts::id.eq("late"))
+        .execute(&mut connection)
+        .expect_err("the trigger writes a table that does not exist");
+    assert!(refusal.to_string().contains("42P01"), "{refusal}");
 }
 
 #[test]

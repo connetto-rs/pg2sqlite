@@ -206,9 +206,7 @@ fn register_unfired_triggers<DB: crate::catalog::Catalog>(
 ) {
     use crate::{
         impls::translator_impls::unfired::unfired,
-        options::{
-            TableTrigger, follow_table_triggers, stored_table_trigger, written_table_trigger,
-        },
+        options::{TableTrigger, stored_table_trigger, written_table_trigger},
     };
 
     context.record_every_trigger(statements, initial_schema);
@@ -227,16 +225,14 @@ fn register_unfired_triggers<DB: crate::catalog::Catalog>(
             }
         }
     };
-    let mut live: Vec<TableTrigger> = initial_schema
+    let mut held: Vec<TableTrigger> = initial_schema
         .into_iter()
         .flat_map(|schema| schema.triggers().map(|trigger| stored_table_trigger(trigger, schema)))
         .collect();
     if let Some(schema) = initial_schema {
-        read(&live, schema);
+        read(&held, schema);
     }
-    let mut held = live.clone();
     for statement in statements {
-        follow_table_triggers(&mut live, statement);
         if let Statement::CreateTrigger(trigger) = statement {
             held.push(written_table_trigger(trigger));
         }
@@ -990,7 +986,7 @@ struct Trackers {
     trigger_slots: TriggerSlots,
     marker_tables: MarkerTables,
     overlay_mirrors: OverlayMirrors,
-    shape_triggers: Vec<crate::options::TableTrigger>,
+    shape_triggers: Vec<Rc<crate::options::TableTrigger>>,
     key_checks: KeyChecks,
 }
 
