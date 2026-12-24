@@ -11,8 +11,9 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         AlterFunction, AlterFunctionOperation, AlterTableOperation, CascadeOption, CreateIndex,
-        CreateTrigger, DropBehavior, DropTrigger, Ident, IndexType, ObjectName, ObjectNamePart,
-        ObjectType, ReferentialAction, Statement, TriggerEvent, Value, ValueWithSpan,
+        CreateTrigger, DropBehavior, DropTrigger, Expr, Ident, IndexType, ObjectName,
+        ObjectNamePart, ObjectType, ReferentialAction, Statement, TriggerEvent, Value,
+        ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
     parser::{Parser, ParserError},
@@ -33,7 +34,7 @@ use crate::{
         transaction_blocks::Disposition,
         translator_impls::{
             body_storage,
-            create_index::{FtsTranslation, analyze_fts_index},
+            create_index::fts_index_columns,
             deferred_constraint, definer,
             helper_answers::Answerers,
             hidden_referenced_rows::{
@@ -58,27 +59,40 @@ use crate::{
     traits::translator::TranslatorWithContext,
 };
 
-/// Registers a GIN / GiST FTS index so the `@@ to_tsquery` rewrite can gate on
-/// a declared index. Without the catalog the rewrite referenced an undeclared
-/// `<table>_fts` virtual table, causing a runtime error.
-fn register_fts_index<DB: crate::catalog::Catalog>(
-    create_index: &CreateIndex,
+/// Registers the GIN or GiST full-text index over `keys` of `table_name`, so
+/// the `@@ to_tsquery` rewrite reads no FTS5 table left undeclared.
+fn register_fts_index<'k, DB: crate::catalog::Catalog>(
+    table_name: &str,
+    method: Option<&IndexType>,
+    keys: impl IntoIterator<Item = &'k Expr>,
     schema: &DB,
     context: &mut TranslationContext<'_, DB>,
 ) {
-    if !matches!(
-        create_index.using,
-        Some(sqlparser::ast::IndexType::GIN | sqlparser::ast::IndexType::GiST)
-    ) {
+    if !matches!(method, Some(IndexType::GIN | IndexType::GiST)) {
         return;
     }
-    let FtsTranslation::Fts5 { columns, .. } = analyze_fts_index(create_index, schema) else {
-        return;
-    };
-    let table_name = last_ident_value_or_display(&create_index.table_name);
-    for col in columns {
-        context.add_fts_index(&table_name, &col);
+    for column in fts_index_columns(method, keys, schema).into_iter().flatten() {
+        context.add_fts_index(table_name, column);
     }
+}
+
+/// Registers the full-text indexes `schema` holds from earlier batches.
+///
+/// # Errors
+///
+/// Returns the lookup errors reading an index's keys meets.
+fn register_held_fts_indexes<DB: crate::catalog::Catalog>(
+    schema: &DB,
+    context: &mut TranslationContext<'_, DB>,
+) -> Result<(), crate::errors::Error> {
+    use sql_traits::traits::{IndexLike, TableIndexLike, TableLike};
+
+    for index in schema.indexes() {
+        let keys = index.keys(schema)?.map(|key| key.expression());
+        let table_name = index.table(schema).table_name();
+        register_fts_index(table_name, index.access_method(), keys, schema, context);
+    }
+    Ok(())
 }
 
 /// Registers a GiST index over `geometry`/`geography` columns in the
@@ -266,7 +280,13 @@ fn populate_prewalk_catalogs<DB: crate::catalog::Catalog>(
     for statement in statements {
         register_declared_object_name(statement, context);
         if let Statement::CreateIndex(create_index) = statement {
-            register_fts_index(create_index, &*snapshots.schema, context);
+            register_fts_index(
+                &last_ident_value_or_display(&create_index.table_name),
+                create_index.using.as_ref(),
+                create_index.columns.iter().map(|key| &key.column.expr),
+                &*snapshots.schema,
+                context,
+            );
         }
         if let Statement::CreateTrigger(trigger) = statement {
             use sqlparser::ast::TriggerPeriod;
@@ -1859,6 +1879,9 @@ impl Pg2Sqlite {
         }
         register_left_out_triggers(statements, &snapshots, starting, context);
         register_unfired_triggers(statements, &snapshots, starting, context);
+        if let Some(schema) = starting {
+            register_held_fts_indexes(schema, context)?;
+        }
         populate_prewalk_catalogs(statements, &snapshots, starting, context);
         register_deferred_key_checks(starting.into_iter().chain([&*snapshots.schema]), context)?;
         let (mut translated, mut warnings) = Self::translate_units(

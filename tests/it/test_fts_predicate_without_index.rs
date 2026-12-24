@@ -119,3 +119,18 @@ WHERE to_tsvector('english', b.title) @@ to_tsquery('needle');
             .unwrap_or_else(|error| panic!("SQLite rejected emitted SQL: {error}\n{statement}"));
     }
 }
+
+#[test]
+fn an_index_choosing_its_language_by_row_is_refused() {
+    let error = BothCatalogs::default()
+        .sql(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT);
+             CREATE INDEX docs_body ON docs USING GIN (to_tsvector(
+                 CASE WHEN id > 9 THEN 'english'::regconfig ELSE 'simple'::regconfig END, body));",
+        )
+        .expect("parse")
+        .translate(&opts())
+        .expect_err("FTS5 splits every row by one language")
+        .to_string();
+    assert!(error.contains("GIN index on expression 'to_tsvector(CASE"), "{error}");
+}
