@@ -405,7 +405,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
         .and_then(|arguments| {
             options
                 .helper_sets()
-                .and_then(|sets| sets.answer(helper, &arguments, schema))
+                .and_then(|sets| sets.answer(helper, &arguments, role, schema))
                 .unwrap_or_else(|| {
                     helper
                         .helper_set(&arguments, deployment, role, schema, &CONDITIONS)
@@ -415,7 +415,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
         .map_err(|error| untranslatable(name, &error))?;
     // A set is answered for a `SECURITY DEFINER` helper alone, so the calls
     // its body makes are its owner's.
-    let owned = match session_variable::acting_role(schema, options)? {
+    let owned = match session_variable::first_served(schema, options)? {
         Some(_) => {
             let owner = sql_helper::owner(name, helper, schema)?;
             Some(options.with_running_as(ActionOwner::Declared(owner)))

@@ -142,7 +142,13 @@ fn deployment<'o>(
         .ok_or_else(|| Error::DeploymentRequired { reading: reading.to_string() })
 }
 
-/// The acting role and the deployment declaring it among its acting roles.
+/// The acting role in force and the deployment declaring it among its acting
+/// roles.
+///
+/// # Errors
+///
+/// Refuses, under a runtime role function, what reads one role where every
+/// acting role is served, since each of them may read it differently.
 fn acting_role_in_deployment(
     options: &Pg2SqliteOptions,
 ) -> Result<Option<(&str, &Deployment)>, Error> {
@@ -150,10 +156,9 @@ fn acting_role_in_deployment(
         return match options.get_runtime_role_function() {
             Some(function) => {
                 Err(Error::forward_refusal(format!(
-                    "This statement depends on the acting role, which {function}() answers for \
-                     each connection, and a statement translated on its own is not checked for \
-                     every acting role of the deployment. Translate it in a batch, with \
-                     translate_with_schema(...) against the schema it runs on."
+                    "This statement holds something each acting role may read differently, and \
+                     it has no form that chooses by the role {function}() answers for a \
+                     connection."
                 )))
             }
             None => Ok(None),
@@ -266,22 +271,29 @@ pub(crate) fn served_roles<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(acting_role(schema, options)?.into_iter().collect())
 }
 
-/// The [`served_roles`] a statement translates for, once it is known to
-/// translate in the batch that checks it for each of them.
+/// The first of the [`served_roles`], for what holds for all of them or for a
+/// translation serving any.
 ///
 /// # Errors
 ///
-/// As [`served_roles`], and refuses a statement translated on its own under a
-/// runtime role function.
-pub(crate) fn checked_roles<'s, DB: sql_traits::traits::DatabaseLike>(
+/// As [`served_roles`].
+pub(crate) fn first_served<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &Pg2SqliteOptions,
-) -> Result<Vec<&'s <DB as DatabaseLike>::Role>, Error> {
-    acting_role(schema, options)?;
-    served_roles(schema, options)
+) -> Result<Option<&'s <DB as DatabaseLike>::Role>, Error> {
+    if options.role_in_force().is_some() || options.get_runtime_role_function().is_none() {
+        return acting_role(schema, options);
+    }
+    let deployment = deployment(options, &"with_runtime_role_function(...)")?;
+    resolve_roles(deployment, schema)?;
+    Ok(deployment.acting_roles().find_map(|role| schema.role(role)))
 }
 
-/// The acting role this translation runs as, declared in `schema`.
+/// The acting role in force, declared in `schema`.
+///
+/// # Errors
+///
+/// As [`acting_role_and_deployment`].
 pub(crate) fn acting_role<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &Pg2SqliteOptions,
@@ -289,8 +301,13 @@ pub(crate) fn acting_role<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(acting_role_and_deployment(schema, options)?.map(|(role, _)| role))
 }
 
-/// The acting role this translation runs as, declared in `schema`, and the
-/// deployment declaring it among its acting roles.
+/// The acting role in force, declared in `schema`, and the deployment
+/// declaring it among its acting roles.
+///
+/// # Errors
+///
+/// Refuses a role the deployment or `schema` does not declare, and fails
+/// where a translation serving every acting role settles for none.
 pub(crate) fn acting_role_and_deployment<'s, 'o, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &'o Pg2SqliteOptions,
@@ -300,9 +317,23 @@ pub(crate) fn acting_role_and_deployment<'s, 'o, DB: sql_traits::traits::Databas
     Ok(schema.role(role).map(|role| (role, deployment)))
 }
 
-/// The role a request selected with `SET ROLE`, which is the acting role, and
-/// the deployment declaring it, `context` saying where the statement reads
-/// it.
+/// The deployment declaring the acting roles, `reading` being what reads the
+/// one a request acts as.
+fn answering_deployment(
+    options: &Pg2SqliteOptions,
+    reading: impl FnOnce() -> String,
+) -> Result<&Deployment, Error> {
+    if options.get_runtime_role_function().is_some() {
+        return deployment(options, &"with_runtime_role_function(...)");
+    }
+    match acting_role_in_deployment(options)? {
+        Some((_, deployment)) => Ok(deployment),
+        None => Err(Error::ActingRoleRequired { reading: reading() }),
+    }
+}
+
+/// The deployment whose acting roles a request selects with `SET ROLE`,
+/// `context` saying where the statement reads the one selected.
 ///
 /// A request acting as its login role may never run `SET ROLE`, and then
 /// PostgreSQL answers `none` where one that ran it answers the role's name,
@@ -310,11 +341,14 @@ pub(crate) fn acting_role_and_deployment<'s, 'o, DB: sql_traits::traits::Databas
 fn selected_role<'o>(
     options: &'o Pg2SqliteOptions,
     context: &str,
-) -> Result<(&'o str, &'o Deployment), Error> {
-    let (role, deployment) = acting_role_in_deployment(options)?.ok_or_else(|| {
-        Error::ActingRoleRequired { reading: format!("current_setting('role'){context}") }
-    })?;
-    if role == deployment.login_role() {
+) -> Result<&'o Deployment, Error> {
+    let deployment = answering_deployment(options, || format!("current_setting('role'){context}"))?;
+    let role = deployment.login_role();
+    let acts_as_it = match options.role_in_force() {
+        Some(acting) => acting == role,
+        None => deployment.acting_roles().any(|acting| acting == role),
+    };
+    if acts_as_it {
         return Err(Error::forward_refusal(format!(
             "current_setting('role'){context} reads the role a request selected with SET ROLE, \
              and the acting role '{role}' is the login role, which a request acts as without \
@@ -322,7 +356,7 @@ fn selected_role<'o>(
              answer for it."
         )));
     }
-    Ok((role, deployment))
+    Ok(deployment)
 }
 
 /// Refuses a reading of the session whose declarations are missing, short of
@@ -337,9 +371,7 @@ pub(crate) fn check_read(
         SessionRead::ServerSetting(name) => server_setting(name, context).map(drop),
         SessionRead::SelectedRole => selected_role(options, context).map(drop),
         SessionRead::ActingRole(spelling) => {
-            acting_role_in_deployment(options)?.map(drop).ok_or_else(|| {
-                Error::ActingRoleRequired { reading: format!("{spelling}{context}") }
-            })
+            answering_deployment(options, || format!("{spelling}{context}")).map(drop)
         }
         SessionRead::LoginRole => {
             deployment(options, &format_args!("session_user{context}")).map(drop)
@@ -358,18 +390,17 @@ fn role_literal<DB: sql_traits::traits::DatabaseLike>(
     Ok(string_literal(name))
 }
 
-/// What the replica answers for the acting role `role`. Under a runtime role
+/// What the replica answers for the acting role. Under a runtime role
 /// function that is the role the function answers, and a function answering no
 /// acting role of `deployment` fails the statement, since a `NULL` would let
 /// a row through a predicate such as `owner IS DISTINCT FROM current_user`.
 fn acting_role_answer<DB: sql_traits::traits::DatabaseLike>(
-    role: &str,
     deployment: &Deployment,
     schema: &DB,
     options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let Some(function) = options.get_runtime_role_function() else {
-        return role_literal(role, deployment, schema);
+        return role_literal(options.role_in_force().unwrap_or_default(), deployment, schema);
     };
     resolve_roles(deployment, schema)?;
     Ok(Expr::Case {
@@ -644,11 +675,10 @@ pub(crate) fn translate_session_read<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Expr, Error> {
     let name = match read {
         SessionRead::ActingRole(spelling) => {
-            let (role, deployment) = acting_role_in_deployment(options)?
-                .ok_or_else(|| Error::ActingRoleRequired { reading: (*spelling).to_string() })?;
+            let deployment = answering_deployment(options, || (*spelling).to_string())?;
             return match options.running_as() {
                 Some(owner) => role_literal(owner.name(), deployment, schema),
-                None => acting_role_answer(role, deployment, schema, options),
+                None => acting_role_answer(deployment, schema, options),
             };
         }
         SessionRead::LoginRole => {
@@ -656,8 +686,8 @@ pub(crate) fn translate_session_read<DB: sql_traits::traits::DatabaseLike>(
             return role_literal(deployment.login_role(), deployment, schema);
         }
         SessionRead::SelectedRole => {
-            let (role, deployment) = selected_role(options, "")?;
-            return acting_role_answer(role, deployment, schema, options);
+            let deployment = selected_role(options, "")?;
+            return acting_role_answer(deployment, schema, options);
         }
         SessionRead::Setting(name) => name,
         SessionRead::ServerSetting(name) => return server_setting(name, "").map(string_literal),
@@ -1965,5 +1995,33 @@ pub(crate) fn setting_operand(expr: &Expr) -> &Expr {
             kind: CastKind::Cast | CastKind::DoubleColon,
         } => setting_operand(inner),
         _ => expr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sql_traits::{structs::ParserDB, traits::RoleLike};
+
+    use super::*;
+
+    #[test]
+    fn a_role_is_answered_only_where_one_is_settled() {
+        let schema = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            "CREATE ROLE gateway; CREATE ROLE alice; CREATE ROLE bob;",
+        )
+        .expect("schema");
+        let deployment =
+            Deployment::new("gateway", ["alice", "bob"], []).expect("a valid deployment");
+        let options = Pg2SqliteOptions::default()
+            .with_deployment(deployment)
+            .with_runtime_role_function("request_role");
+
+        let error = acting_role(&schema, &options).expect_err("no role is settled").to_string();
+        assert!(error.contains("request_role()"), "{error}");
+
+        let settled = options.settled_as("bob");
+        let role = acting_role(&schema, &settled).expect("a declared role").expect("bob");
+        assert_eq!(role.name(), "bob");
     }
 }

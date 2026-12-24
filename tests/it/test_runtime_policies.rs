@@ -7,7 +7,7 @@ use sql_traits::structs::Deployment;
 
 use crate::{
     helpers::raw_query::{execute, query_value},
-    test_runtime_role::{act_as, batch, count, deliver, options, replica, replica_with},
+    test_runtime_role::{act_as, authorize, batch, count, deliver, options, replica, replica_with},
 };
 
 const UNKNOWN: &str = "request_role() answers no acting role";
@@ -732,4 +732,22 @@ fn one_acting_role_in_the_deployment_needs_no_role_test() {
     assert_eq!(seen(connection, "alice"), "1");
     act_as(Some("bob"));
     query_value::<i64>(connection, "SELECT id FROM tags", []).expect_err("bob is not declared");
+}
+
+/// PostgreSQL checks the relations a policy reads as the role the policy
+/// binds, so `bob` alone is denied.
+#[test]
+fn a_policy_reading_a_table_one_role_lacks_fails_that_role_alone() {
+    let mut connection = tags(
+        "CREATE TABLE owned (id INT PRIMARY KEY);
+         GRANT SELECT ON owned TO alice;
+         CREATE POLICY own ON tags USING (id IN (SELECT id FROM owned));",
+    );
+    deliver(&mut connection, "INSERT INTO owned (id) VALUES (2)");
+    assert_eq!(seen(&mut connection, "alice"), "2");
+    let _authorizer = authorize(&mut connection, "bob");
+    let error = query_value::<i64>(&mut connection, "SELECT count(*) FROM tags", [])
+        .expect_err("bob holds nothing on owned")
+        .to_string();
+    assert!(error.contains("access to owned"), "{error}");
 }

@@ -245,7 +245,7 @@ impl Withheld {
         schema: &DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
-        if session_variable::acting_role(schema, options)?.is_none()
+        if session_variable::first_served(schema, options)?.is_none()
             || !has_backing_table(table, schema, options)?
         {
             return Ok(Self(Vec::new()));

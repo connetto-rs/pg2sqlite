@@ -111,7 +111,7 @@ fn observed<DB: sql_traits::traits::DatabaseLike>(
         }
         let roles = match &served {
             Some(roles) => roles,
-            None => served.insert(crate::impls::session_variable::checked_roles(schema, options)?),
+            None => served.insert(crate::impls::session_variable::served_roles(schema, options)?),
         };
         let mut called = roles.is_empty();
         for role in roles {

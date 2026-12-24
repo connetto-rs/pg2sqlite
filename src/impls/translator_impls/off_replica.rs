@@ -100,7 +100,7 @@ pub(crate) fn writing_roles<DB: sql_traits::traits::DatabaseLike>(
     }
     let Some((name, write)) = row_write(statement) else { return Ok(None) };
     let Some(table) = resolve_translation_table(schema, name)? else { return Ok(None) };
-    let roles = session_variable::checked_roles(schema, options)?;
+    let roles = session_variable::served_roles(schema, options)?;
     let mut receiving = RoleSet::empty(roles.len());
     for (position, role) in roles.iter().enumerate() {
         if RoleTable::in_batch(table, Some(*role), schema, options)?.reads_any() {
@@ -160,7 +160,7 @@ pub(crate) fn drop_leaves_with_table<DB: sql_traits::traits::DatabaseLike>(
     Ok(OffReplica::of(table, schema, options)?.is_some())
 }
 
-/// A table no role the translation serves reads, with the acting role.
+/// A table no role the translation serves reads, with the first of them.
 pub(crate) struct OffReplica<'s, DB: sql_traits::traits::DatabaseLike> {
     table: &'s Table<DB>,
     role: &'s Role<DB>,
@@ -180,7 +180,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+        let Some(role) = session_variable::first_served(schema, options)? else { return Ok(None) };
         let Some(table) = resolve_translation_table(schema, name)? else { return Ok(None) };
         Self::unread(table, role, schema, options)
     }
@@ -196,7 +196,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+        let Some(role) = session_variable::first_served(schema, options)? else { return Ok(None) };
         let Some(table) = resolve_key_parent(schema, target)? else { return Ok(None) };
         Self::unread(table, role, schema, options)
     }
@@ -211,12 +211,12 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+        let Some(role) = session_variable::first_served(schema, options)? else { return Ok(None) };
         Self::unread(table, role, schema, options)
     }
 
     /// `table` when no role the translation serves reads it, `role` being the
-    /// acting one.
+    /// first of them.
     fn unread(
         table: &'s Table<DB>,
         role: &'s Role<DB>,

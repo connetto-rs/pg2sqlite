@@ -13,7 +13,10 @@ use sqlparser::ast::Expr;
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::{batch_cache::address, role_set::RoleSet, translator_impls::rls::row_security_for},
+    impls::{
+        batch_cache::address, role_set::RoleSet, session_variable,
+        translator_impls::rls::row_security_for,
+    },
     options::TranslationContext,
 };
 
@@ -171,11 +174,12 @@ pub(crate) fn row_answer<'s, DB: DatabaseLike>(
     Ok(answer)
 }
 
-/// [`row_answer`] with each policy it names.
+/// [`row_answer`] with each policy it names, binding every role the
+/// translation serves, whose session evaluates them.
 ///
 /// # Errors
 ///
-/// As [`row_answer`].
+/// As [`row_answer`] and [`served_roles`](session_variable::served_roles).
 pub(crate) fn settled_rows<'s, DB: DatabaseLike>(
     table: &'s DB::Table,
     schema: &'s DB,
@@ -184,7 +188,14 @@ pub(crate) fn settled_rows<'s, DB: DatabaseLike>(
     options: &TranslationContext<'_, DB>,
 ) -> Result<Rows<'s, DB>, Error> {
     let answer = row_answer(table, schema, statement, role, options)?;
-    merged(table, schema, &[(None, answer)], options)
+    if options.get_runtime_role_function().is_none() {
+        return merged(table, schema, &[(None, answer)], options);
+    }
+    let answers: Vec<_> = session_variable::served_roles(schema, options)?
+        .into_iter()
+        .map(|role| (Some(role.name()), Rc::clone(&answer)))
+        .collect();
+    merged(table, schema, &answers, options)
 }
 
 /// What row-level security applies to `statement` on `table` for each of

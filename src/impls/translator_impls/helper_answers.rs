@@ -29,36 +29,38 @@ pub(crate) const CONDITIONS: [ArmCondition; 9] = [
 /// Answers the sets of helper calls against the schemas a translation holds
 /// alive.
 pub(crate) trait HelperSets<DB: sql_traits::traits::DatabaseLike> {
-    /// The set `helper` returns for `arguments` against `schema` under the
-    /// translation's deployment and acting role, read with [`CONDITIONS`],
+    /// The set `helper` returns `role` for `arguments` against `schema` under
+    /// the translation's deployment, read with [`CONDITIONS`],
     /// or `None` where `schema` is not one held, it does not declare
     /// `helper`, or the deployment does not declare the acting role.
     fn answer<'s>(
         &'s self,
         helper: &<DB as DatabaseLike>::Function,
         arguments: &[Value],
+        role: Option<&str>,
         schema: &DB,
     ) -> Option<Result<Arc<HelperSet<'s, DB>>, HelperSetError>>;
 }
 
-/// One [`HelperSetAnswerer`] for each of the schemas of one batch, under one
-/// deployment and acting role.
+/// Answerers by the address of their schema and their acting role.
+type ByRole<'d, DB> = BTreeMap<(usize, Option<&'d str>), HelperSetAnswerer<'d, DB>>;
+
+/// One [`HelperSetAnswerer`] for each of the schemas of one batch and each
+/// acting role asking, under one deployment.
 pub(crate) struct Answerers<'d, DB: sql_traits::traits::DatabaseLike> {
     schemas: BTreeMap<usize, &'d DB>,
     deployment: &'d Deployment,
-    role: Option<&'d str>,
-    by_schema: RefCell<BTreeMap<usize, HelperSetAnswerer<'d, DB>>>,
+    by_role: RefCell<ByRole<'d, DB>>,
 }
 
 impl<'d, DB: sql_traits::traits::DatabaseLike> Answerers<'d, DB> {
-    /// Answerers over `schemas` under the deployment and acting role of
-    /// `options`, or `None` where `options` names no deployment.
+    /// Answerers over `schemas` under the deployment of `options`, or `None`
+    /// where `options` names no deployment.
     pub(crate) fn of(schemas: &'d [Rc<DB>], options: &'d Pg2SqliteOptions) -> Option<Self> {
         Some(Self {
             schemas: schemas.iter().map(|schema| (address(&**schema), &**schema)).collect(),
             deployment: options.get_deployment()?,
-            role: options.role_in_force(),
-            by_schema: RefCell::default(),
+            by_role: RefCell::default(),
         })
     }
 }
@@ -68,17 +70,20 @@ impl<DB: sql_traits::traits::DatabaseLike> HelperSets<DB> for Answerers<'_, DB> 
         &'s self,
         helper: &<DB as DatabaseLike>::Function,
         arguments: &[Value],
+        role: Option<&str>,
         schema: &DB,
     ) -> Option<Result<Arc<HelperSet<'s, DB>>, HelperSetError>> {
         let held = *self.schemas.get(&address(schema))?;
         let helper = held.functions().find(|function| core::ptr::eq(*function, helper))?;
-        let mut by_schema = self.by_schema.borrow_mut();
-        let answerer = match by_schema.entry(address(held)) {
+        let role = match role {
+            Some(role) => Some(self.deployment.acting_roles().find(|declared| *declared == role)?),
+            None => None,
+        };
+        let mut by_role = self.by_role.borrow_mut();
+        let answerer = match by_role.entry((address(held), role)) {
             alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             alloc::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(
-                    HelperSetAnswerer::new(self.deployment, self.role, held, &CONDITIONS).ok()?,
-                )
+                entry.insert(HelperSetAnswerer::new(self.deployment, role, held, &CONDITIONS).ok()?)
             }
         };
         Some(answerer.answer(helper, arguments))

@@ -129,8 +129,8 @@ pub(crate) struct SplitRoles {
 }
 
 impl SplitRoles {
-    /// `options` with a role the view computes its rows for in force, the one
-    /// of the pass where it is one, so that every pass translates the body.
+    /// `options` for translating the body the view computes its rows from,
+    /// as [`role_arms::in_force_among`] has it.
     pub(crate) fn computing<'o, DB: sql_traits::traits::DatabaseLike>(
         &self,
         options: &'o TranslationContext<'_, DB>,
@@ -185,7 +185,7 @@ impl ViewShape {
         schema: &DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
-        let roles = session_variable::checked_roles(schema, options)?;
+        let roles = session_variable::served_roles(schema, options)?;
         let mut forms = Vec::with_capacity(roles.len());
         for role in &roles {
             forms.push(ViewForm::of(view, *role, schema, options)?);
@@ -233,7 +233,7 @@ pub(crate) fn writes_past_replica<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    let roles = session_variable::checked_roles(schema, options)?;
+    let roles = session_variable::served_roles(schema, options)?;
     // A view underneath takes the same shape for every role this one
     // computes its rows for.
     for role in &roles {

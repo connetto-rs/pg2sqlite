@@ -428,7 +428,7 @@ pub(crate) fn unheld_view_privilege<DB: sql_traits::traits::DatabaseLike>(
         return Ok(None);
     };
     let mut first = None;
-    for role in session_variable::checked_roles(schema, options)? {
+    for role in session_variable::served_roles(schema, options)? {
         match view_refusal(view, role, event, needs.clone(), schema, options)? {
             Some(message) => first = first.or(Some(message)),
             None => return Ok(None),

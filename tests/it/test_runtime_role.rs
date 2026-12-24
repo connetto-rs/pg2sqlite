@@ -63,7 +63,7 @@ pub(crate) fn batch(sql: &str) -> BothCatalogs {
 }
 
 /// The refusal translating `sql` raises over both catalogs.
-fn refusal(sql: &str, options: &Pg2SqliteOptions) -> String {
+pub(crate) fn refusal(sql: &str, options: &Pg2SqliteOptions) -> String {
     match batch(sql).translate(options) {
         Ok(script) => panic!("translated to {}", joined(&script)),
         Err(error) => error.to_string(),
@@ -1113,13 +1113,23 @@ fn the_selected_role_is_refused_when_requests_may_act_as_the_login_role() {
 }
 
 #[test]
-fn a_statement_translated_on_its_own_is_refused() {
+fn a_statement_translated_on_its_own_reads_as_in_a_batch() {
     let schema = batch(NOTES).batch().build_schema().expect("schema");
     for sql in ["SELECT current_user", "SELECT id FROM notes", "DELETE FROM notes"] {
         let statement = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("parse").remove(0);
-        let error =
-            statement.translate(&schema, &options()).expect_err("no batch checks the roles");
-        assert!(error.to_string().contains("translate_with_schema"), "{sql}: {error}");
+        let alone = statement
+            .translate(&schema, &options())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let in_batch = Pg2Sqlite::default()
+            .sql(sql)
+            .expect("parse")
+            .translate_with_schema(&schema, &options())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(
+            alone.iter().collect::<Vec<_>>(),
+            in_batch.files.iter().collect::<Vec<_>>(),
+            "{sql}"
+        );
     }
 }
 

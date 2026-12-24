@@ -342,7 +342,7 @@ pub(super) fn trigger_reason<'s, DB: sql_traits::traits::DatabaseLike>(
     if writes_past_replica(view, schema, options)? {
         return Ok(None);
     }
-    let roles = session_variable::checked_roles(schema, options)?;
+    let roles = session_variable::served_roles(schema, options)?;
     let mut written = Some(view);
     while let Some(current) = written {
         if event != Some(Event::Delete) && current.check_option().is_some() {
@@ -419,7 +419,7 @@ pub(super) fn runner<'s, DB: sql_traits::traits::DatabaseLike>(
     if view.is_security_invoker() {
         return Ok(Runner::Caller);
     }
-    let roles = session_variable::checked_roles(schema, options)?;
+    let roles = session_variable::served_roles(schema, options)?;
     Ok(match view.owner(schema)?.and_then(|name| schema.role(name)) {
         Some(owner) if roles.iter().all(|role| role.name() == owner.name()) => Runner::Caller,
         Some(owner) => Runner::Owner(owner),
@@ -437,7 +437,7 @@ fn caller_privileges<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<(RoleSet, Held)>, Error> {
-    let roles = session_variable::checked_roles(schema, options)?;
+    let roles = session_variable::served_roles(schema, options)?;
     let mut privileges: Vec<(RoleSet, Held)> = Vec::new();
     for (position, &role) in roles.iter().enumerate() {
         let held = view_privileges(view, role, width, schema)?;

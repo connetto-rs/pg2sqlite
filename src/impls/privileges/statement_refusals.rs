@@ -75,7 +75,7 @@ struct Refusal {
 impl Record {
     /// The record of what each acting role `options` translate for may not
     /// write or read on each relation of `schema`, the schema translating
-    /// `sources` leaves, which every pass over the roles writes alike. It
+    /// `sources` leaves. It
     /// runs ahead of the first index after the last source that may change a
     /// relation or a grant at which no transaction `dispositions` bound is
     /// open, so the script's own rollback cannot discard it. It is written by
@@ -445,7 +445,7 @@ pub(crate) fn table_for<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<(&'static str, Statement)>, Error> {
-    Ok(session_variable::acting_role(schema, options)?.map(|_| ("statement refusals", table())))
+    Ok(session_variable::first_served(schema, options)?.map(|_| ("statement refusals", table())))
 }
 
 /// The table holding the record. A row naming its role alone says the record

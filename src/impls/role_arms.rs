@@ -122,14 +122,13 @@ pub(crate) fn first_role<'o, DB: sql_traits::traits::DatabaseLike>(
     options.get_deployment()?.acting_roles().nth(roles.held().next()?)
 }
 
-/// `options` with a role of `roles` in force, the one already in force where
-/// it is one, so that the pass of every role translates what `roles` alone
-/// run.
+/// `options` for translating what `roles` alone run, one of them in force
+/// where the role in force is another.
 pub(crate) fn in_force_among<'o, DB: sql_traits::traits::DatabaseLike>(
     roles: &RoleSet,
     options: &'o TranslationContext<'_, DB>,
 ) -> TranslationContext<'o, DB> {
-    let role = if options.position_in_force().is_some_and(|position| roles.holds(position)) {
+    let role = if options.position_in_force().is_none_or(|position| roles.holds(position)) {
         None
     } else {
         first_role(roles, options)
@@ -159,6 +158,38 @@ pub(crate) fn alike<T>(mut arms: Arms<T>) -> Result<T, Arms<T>> {
             Err(arms)
         }
     }
+}
+
+/// What `answer` gives every role [`per_role`] asks it for, for what has no
+/// form choosing by the role.
+///
+/// # Errors
+///
+/// Fails as [`per_role`] does, and refuses roles getting different answers,
+/// with PostgreSQL's message where it denies one of them.
+pub(crate) fn same_for_all<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
+    options: &TranslationContext<'_, DB>,
+    mut answer: impl FnMut(&TranslationContext<'_, DB>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let arms = per_role(None, options, &mut |_| {}, |options, _| answer(options))?;
+    alike(arms).map_err(|arms| {
+        let denial = arms.iter().find_map(|(roles, arm)| {
+            match arm {
+                Arm::Denied(message) => {
+                    Some(format!(
+                        " The acting role '{}' gets: {message}",
+                        first_role(roles, options)?
+                    ))
+                }
+                Arm::Answer(_) => None,
+            }
+        });
+        Error::forward_refusal(format!(
+            "The acting roles run this part of the statement differently, and it has no form that \
+             chooses by the role.{}",
+            denial.unwrap_or_default()
+        ))
+    })
 }
 
 /// The expression answering each role what `arms` gives it, failing the

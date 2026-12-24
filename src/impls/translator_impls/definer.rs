@@ -155,7 +155,7 @@ pub(crate) fn action_owner<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<ActionOwner<'s, DB>>, Error> {
-    let roles = session_variable::checked_roles(schema, options)?;
+    let roles = session_variable::served_roles(schema, options)?;
     if roles.is_empty() {
         return Ok(None);
     }

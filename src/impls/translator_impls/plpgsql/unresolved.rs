@@ -50,7 +50,7 @@ use crate::{
         derived_writes::{Body, parsed_body},
         object_name::{last_ident, resolve_translation_table},
         query_builder::single_expr_query,
-        session_variable::acting_role,
+        session_variable::first_served,
         translator_impls::{
             create_trigger::body_schema,
             definer::definer_owner,
@@ -219,7 +219,7 @@ fn denying<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Block, Error> {
-    if acting_role(schema, options)?.is_none() {
+    if first_served(schema, options)?.is_none() {
         return Ok(block);
     }
     let Ok(sites) = block.sites(signature, |_| true) else { return Ok(block) };

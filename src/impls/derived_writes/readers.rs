@@ -134,7 +134,10 @@ pub(crate) fn reads_left_to_server<DB: sql_traits::traits::DatabaseLike>(
     statements: &[Statement],
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<TranslationWarning>, Error> {
-    if !leaves_key_actions(options) && options.role_in_force().is_none() {
+    if !leaves_key_actions(options)
+        && options.get_runtime_role_function().is_none()
+        && options.role_in_force().is_none()
+    {
         return Ok(Vec::new());
     }
     stale_reads(schema, &live_triggers(statements), options)

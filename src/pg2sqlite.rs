@@ -30,7 +30,6 @@ use crate::{
         emitted_namespace::{Source, reject_name_collisions, sourced},
         object_name::{last_ident_value_or_display, stored_table_name},
         privileges::statement_refusals::Record,
-        role_passes,
         transaction_blocks::Disposition,
         translator_impls::{
             body_storage,
@@ -931,7 +930,6 @@ pub(crate) type RoleTranslation<'r> = (
 /// raised.
 type TranslatedUnits = (Vec<Vec<Statement>>, Vec<crate::warnings::TranslationWarning>);
 
-#[derive(PartialEq)]
 struct PreparedTranslation {
     script: Script,
     warnings: Vec<crate::warnings::TranslationWarning>,
@@ -1850,9 +1848,13 @@ impl Pg2Sqlite {
             .batch_cache()
             .borrow_mut()
             .keep_for(starting.into_iter().chain([&*schema]).chain(snapshots.schemas()));
-        // `for_every_role` checks a runtime role function's roles once for all
-        // passes, and a batch translated against a schema declares no column.
-        if starting.is_none() && options.get_runtime_role_function().is_none() {
+        let serves_every_role = options.get_runtime_role_function().is_some();
+        if serves_every_role {
+            crate::impls::request_zone::check_shared(&*schema, context)?;
+        }
+        // A batch translated against a schema declares no column, though the
+        // schema may hold one an acting role cannot compute.
+        if starting.is_none() || serves_every_role {
             crate::impls::translator_impls::withheld::check_generated_columns(&*schema, context)?;
         }
         register_left_out_triggers(statements, &snapshots, starting, context);
@@ -2012,11 +2014,8 @@ impl Pg2Sqlite {
         options: &Pg2SqliteOptions,
         initial_schema: Option<&I::Catalog>,
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
-        read: impl Fn(&PlacedBatch<'_, '_, I::Catalog>) -> Result<R, crate::errors::Error>,
-    ) -> Result<(PreparedTranslation, R), crate::errors::Error>
-    where
-        R: PartialEq,
-    {
+        read: impl FnOnce(&PlacedBatch<'_, '_, I::Catalog>) -> Result<R, crate::errors::Error>,
+    ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         crate::impls::stack_headroom::on_deep_stack(|| {
             self.prepare_translation_here(options, initial_schema, open, read)
         })
@@ -2029,65 +2028,11 @@ impl Pg2Sqlite {
         options: &Pg2SqliteOptions,
         initial_schema: Option<&I::Catalog>,
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
-        read: impl Fn(&PlacedBatch<'_, '_, I::Catalog>) -> Result<R, crate::errors::Error>,
-    ) -> Result<(PreparedTranslation, R), crate::errors::Error>
-    where
-        R: PartialEq,
-    {
+        read: impl FnOnce(&PlacedBatch<'_, '_, I::Catalog>) -> Result<R, crate::errors::Error>,
+    ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         let mut shared = RoleIndependent::default();
         let prepared = self.prepare_schema(options, initial_schema, open, &mut shared)?;
-        Self::for_every_role(
-            prepared,
-            &mut shared,
-            |prepared, shared| Self::translate_schema(prepared, initial_schema, shared, &read),
-            |(translation, _)| {
-                let PreparedTranslation { script, warnings } = translation;
-                script
-                    .iter()
-                    .chain(script.connection.iter().flatten())
-                    .chain(script.functions.iter().map(|function| &function.body))
-                    .map(ToString::to_string)
-                    .chain(warnings.iter().map(ToString::to_string))
-                    .collect()
-            },
-        )
-    }
-
-    /// What `pass` answers for the batch `prepared` holds, run once, or under
-    /// a runtime role function once as each acting role, `lines` naming what
-    /// an answer holds in order.
-    ///
-    /// # Errors
-    ///
-    /// Fails as `pass` does, and refuses acting roles whose answers differ.
-    fn for_every_role<'a, T: PartialEq, DB: crate::catalog::Catalog>(
-        prepared: PreparedSchema<'a, DB>,
-        shared: &mut RoleIndependent,
-        pass: impl Fn(PreparedSchema<'a, DB>, &mut RoleIndependent) -> Result<T, crate::errors::Error>,
-        lines: impl Fn(&T) -> Vec<String>,
-    ) -> Result<T, crate::errors::Error> {
-        if prepared.options.get_runtime_role_function().is_none() {
-            return pass(prepared, shared);
-        }
-        let options = &prepared.options;
-        crate::impls::request_zone::check_shared(&*prepared.schema, options)?;
-        let context = prepared.context(options);
-        context.batch_cache().borrow_mut().adopt(core::mem::take(shared));
-        context.batch_cache().borrow_mut().keep_for([&*prepared.schema]);
-        let computed = crate::impls::translator_impls::withheld::check_generated_columns(
-            &*prepared.schema,
-            &context,
-        );
-        *shared = context.batch_cache().borrow_mut().take_role_independent();
-        computed?;
-        Self::for_each_role(
-            &prepared,
-            shared,
-            options.get_deployment().into_iter().flat_map(Deployment::acting_roles),
-            Pg2SqliteOptions::in_pass_as,
-            pass,
-            |answers| role_passes::agreeing(answers, lines),
-        )
+        Self::translate_schema(prepared, initial_schema, &mut shared, read)
     }
 
     /// What `collect` answers from `pass` run over the batch `prepared` holds
@@ -2652,15 +2597,7 @@ impl Pg2Sqlite {
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
         let mut shared = RoleIndependent::default();
         let prepared = self.prepare_schema(options, None, open, &mut shared)?;
-        Self::for_every_role(prepared, &mut shared, Self::manifest_of, |manifest| {
-            manifest
-                .tables
-                .iter()
-                .map(|table| format!("{table:?}"))
-                .chain(manifest.views.iter().map(|view| format!("{view:?}")))
-                .chain(manifest.helpers.iter().map(|helper| format!("{helper:?}")))
-                .collect()
-        })
+        Self::manifest_of(prepared, &mut shared)
     }
 
     /// The manifest of the batch `prepared` holds, reading again the results
@@ -2706,7 +2643,7 @@ impl Pg2Sqlite {
 
         let PlacedBatch { schema, sources, statements, prelude, placed, context } = *batch;
         let options: &Pg2SqliteOptions = context;
-        let role = crate::impls::session_variable::acting_role(schema, options)?;
+        let role = crate::impls::session_variable::first_served(schema, options)?;
 
         let mut entries = Vec::new();
         for table in schema.tables() {

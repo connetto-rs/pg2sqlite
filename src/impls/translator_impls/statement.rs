@@ -566,7 +566,7 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Vec<Statement>>, Error> {
-    if crate::impls::session_variable::acting_role(schema, options)?.is_none() {
+    if crate::impls::session_variable::first_served(schema, options)?.is_none() {
         return Ok(None);
     }
     let Some(table) = resolve_declared_table_in(schema, options, create_table)? else {
@@ -834,7 +834,7 @@ fn role_access_for_object_name<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<RoleTableAccess, Error> {
-    if crate::impls::session_variable::acting_role(schema, options)?.is_none() {
+    if crate::impls::session_variable::first_served(schema, options)?.is_none() {
         return Ok(RoleTableAccess::Allow);
     }
 

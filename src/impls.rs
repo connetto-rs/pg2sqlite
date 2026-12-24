@@ -30,7 +30,6 @@ pub(crate) mod returning_rows;
 pub(crate) mod returning_scope;
 pub(crate) mod reverse_translator_impls;
 pub(crate) mod role_arms;
-pub(crate) mod role_passes;
 pub(crate) mod role_set;
 pub(crate) mod row_answers;
 pub(crate) mod scope_context;
