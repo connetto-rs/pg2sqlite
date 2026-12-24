@@ -1260,7 +1260,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
 dependencies = [
  "diesel",
  "libc",
@@ -1276,7 +1276,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1293,7 +1293,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1304,7 +1304,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1315,7 +1315,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1326,7 +1326,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1337,7 +1337,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d3d2f2aa6536701deba49bc3b7d5c6020b896c62"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
 dependencies = [
  "bigdecimal",
  "diesel",
