@@ -41,6 +41,7 @@ pub(crate) mod sqlite_functions;
 pub(crate) mod sqlite_keywords;
 pub(crate) mod sqlite_precedence;
 pub(crate) mod stack_headroom;
+pub(crate) mod stored_triggers;
 pub(crate) mod temporal_arithmetic;
 pub(crate) mod temporal_casts;
 pub(crate) mod temporal_infinity;

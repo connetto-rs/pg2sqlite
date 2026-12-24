@@ -31,6 +31,7 @@ use crate::{
         emitted_namespace::{Source, reject_name_collisions, sourced},
         object_name::{last_ident_value_or_display, stored_table_name},
         privileges::statement_refusals::Record,
+        stored_triggers::StoredTriggers,
         transaction_blocks::Disposition,
         translator_impls::{
             body_storage,
@@ -138,6 +139,26 @@ fn register_deferred_key_checks<'s, DB: crate::catalog::Catalog>(
     Ok(())
 }
 
+/// Registers a deferred check a trigger of `schema`, the one the batch starts
+/// from, queues on the replica, where no check is registered yet. The batch
+/// drops no trigger of `schema`, so it reads only whether a commit drains any.
+/// A trigger left to the server queues nothing.
+fn register_stored_deferred_check<DB: crate::catalog::Catalog>(
+    schema: &DB,
+    context: &mut TranslationContext<'_, DB>,
+) {
+    if !context.deferred_triggers().is_empty() {
+        return;
+    }
+    let queued = schema.triggers().find_map(|trigger| {
+        deferred_constraint::DeferredTrigger::of(trigger)
+            .filter(|_| !context.leaves_out_trigger(trigger))
+    });
+    if let Some(queued) = queued {
+        context.add_deferred_trigger(queued);
+    }
+}
+
 /// Records on `options` the attached tables the triggers of `initial` and
 /// of `statements`, read against the batch's schema, derive writes into.
 ///
@@ -159,57 +180,34 @@ fn record_overlaid_tables<DB: crate::catalog::Catalog>(
     overlay::record_overlaid_tables(options, initial, declared)
 }
 
-/// Registers every trigger the replica leaves to the server, each read
-/// against the batch's schema, an earlier batch's against the schema it
-/// starts from, so no deferred check is queued for one, it shares no slot,
-/// and a `DROP TRIGGER` of one drops nothing. A trigger whose reading fails
-/// counts as kept, and its translation reports why.
+/// Registers every trigger of the batch the replica leaves to the server, each
+/// read against the batch's schema, so no deferred check is queued for one, it
+/// shares no slot, and a `DROP TRIGGER` of one drops nothing. A trigger whose
+/// reading fails counts as kept, and its translation reports why. The triggers
+/// of the schema the batch starts from are read as [`StoredTriggers`] reads
+/// them.
 fn register_left_out_triggers<DB: crate::catalog::Catalog>(
     statements: &[Statement],
     snapshots: &Snapshots<DB>,
-    initial_schema: Option<&DB>,
     context: &mut TranslationContext<'_, DB>,
 ) {
-    use sql_traits::traits::TriggerLike;
+    use crate::impls::{derived_writes::written_trigger_function, stored_triggers::left_roles};
 
-    use crate::impls::{
-        derived_writes::{left_to_server, written_trigger_function},
-        role_set::{RoleSet, covers_every},
-        translator_impls::unfired::never_firing,
-    };
-
-    // One left to the server for every role firing it is left off whole.
-    let whole = |left: RoleSet, never: Result<Option<RoleSet>, crate::errors::Error>| {
-        let never = never.ok().flatten();
-        if covers_every(Some(&left), never.as_ref()) { left.every() } else { left }
-    };
-    let mut left_out = Vec::new();
-    if let Some(schema) = initial_schema {
-        for trigger in schema.triggers() {
-            if let Ok(Some(left)) = left_to_server(
-                crate::impls::batch_cache::HeldTrigger::Stored(trigger),
-                || Ok(trigger.function(schema)),
+    let schema = &*snapshots.schema;
+    let left_out: Vec<_> = statements
+        .iter()
+        .filter_map(|statement| {
+            let Statement::CreateTrigger(trigger) = statement else { return None };
+            let roles = left_roles(
+                trigger,
+                crate::impls::batch_cache::HeldTrigger::Written(trigger),
+                || written_trigger_function(trigger, schema),
                 schema,
                 context,
-            ) {
-                let roles = whole(left.roles, never_firing(trigger, schema, context));
-                left_out.push((trigger.name().to_owned(), roles));
-            }
-        }
-    }
-    for statement in statements {
-        if let Statement::CreateTrigger(trigger) = statement
-            && let Ok(Some(left)) = left_to_server(
-                crate::impls::batch_cache::HeldTrigger::Written(trigger),
-                || written_trigger_function(trigger, &*snapshots.schema),
-                &*snapshots.schema,
-                context,
-            )
-        {
-            let roles = whole(left.roles, never_firing(trigger, &*snapshots.schema, context));
-            left_out.push((last_ident_value_or_display(&trigger.name), roles));
-        }
-    }
+            )?;
+            Some((last_ident_value_or_display(&trigger.name), roles))
+        })
+        .collect();
     for (name, roles) in left_out {
         context.add_left_out_trigger(name, roles);
     }
@@ -273,16 +271,10 @@ fn populate_prewalk_catalogs<DB: crate::catalog::Catalog>(
 ) {
     use crate::impls::translator_impls::deferred_constraint::DeferredTrigger;
 
-    // An earlier batch's triggers still queue deferred checks and inline their
-    // functions. A trigger left to the server queues nothing on the replica.
+    // An earlier batch's triggers still inline their functions.
     for trigger in initial_schema.into_iter().flat_map(|schema| schema.triggers()) {
         use sql_traits::traits::TriggerLike;
 
-        if let Some(deferred) = DeferredTrigger::of(trigger)
-            && !context.leaves_out_trigger(trigger)
-        {
-            context.add_deferred_trigger(deferred);
-        }
         if let Some(function) = trigger.function_name() {
             context.add_trigger_function_name(function);
         }
@@ -1888,13 +1880,16 @@ impl Pg2Sqlite {
             crate::impls::translator_impls::withheld::check_generated_columns(&*schema, context)?;
         }
         context.record_every_trigger(statements, starting);
-        register_left_out_triggers(statements, &snapshots, starting, context);
+        register_left_out_triggers(statements, &snapshots, context);
         register_unfired_triggers(statements, &snapshots, starting, context);
         if let Some(schema) = starting {
             register_held_fts_indexes(schema, context)?;
         }
         populate_prewalk_catalogs(statements, &snapshots, starting, context);
         register_deferred_key_checks(starting.into_iter().chain([&*snapshots.schema]), context)?;
+        if let Some(schema) = starting {
+            register_stored_deferred_check(schema, context);
+        }
         let (mut translated, mut warnings) = Self::translate_units(
             statements,
             &snapshots,
@@ -2100,9 +2095,12 @@ impl Pg2Sqlite {
         let options = &prepared.options.clone();
         let held = prepared.held();
         let answerers = Answerers::of(&held, options);
+        let stored =
+            initial_schema.map(|schema| StoredTriggers::new(schema, prepared.context(options)));
         let mut context = prepared
             .context(options)
-            .with_helper_sets(answerers.as_ref().map(|answerers| answerers as _));
+            .with_helper_sets(answerers.as_ref().map(|answerers| answerers as _))
+            .with_stored_triggers(stored.as_ref());
         context.batch_cache().borrow_mut().adopt(core::mem::take(shared));
         let PreparedStatements {
             sources,
