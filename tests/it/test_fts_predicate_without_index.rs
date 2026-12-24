@@ -58,6 +58,37 @@ SELECT id FROM docs WHERE to_tsvector('english', title) @@ to_tsquery('test');
 }
 
 #[test]
+fn a_search_naming_a_column_no_index_holds_is_refused() {
+    let error = BothCatalogs::default()
+        .sql(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+             CREATE INDEX docs_title ON docs USING GIN (to_tsvector('english', title));
+             SELECT id FROM docs
+             WHERE to_tsvector('english', title || ' ' || body) @@ to_tsquery('test');",
+        )
+        .expect("parse")
+        .translate(&opts())
+        .expect_err("the index holds no word of `body`")
+        .to_string();
+    assert!(error.contains("`body`") && error.contains("not declared"), "{error}");
+}
+
+#[test]
+fn a_search_for_the_text_of_a_column_is_refused() {
+    let error = BothCatalogs::default()
+        .sql(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+             CREATE INDEX docs_body ON docs USING GIN (to_tsvector('english', body));
+             SELECT id FROM docs WHERE to_tsvector('english', body) @@ to_tsquery(title);",
+        )
+        .expect("parse")
+        .translate(&opts())
+        .expect_err("the search is unknown when translating")
+        .to_string();
+    assert!(error.contains("Only string literal arguments are supported"), "{error}");
+}
+
+#[test]
 fn qualified_fts_predicate_resolves_the_indexed_relation() {
     let schema = "
 CREATE TABLE a (id INTEGER PRIMARY KEY, title TEXT);
