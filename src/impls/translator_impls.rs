@@ -24,7 +24,7 @@ pub(crate) mod data_type;
 mod decided;
 pub(crate) mod deferred_constraint;
 pub(crate) mod definer;
-mod definer_helper;
+pub(crate) mod definer_helper;
 pub(crate) use definer_helper::{HelperQueries, check_lateral_calls};
 pub(crate) mod delete;
 pub(crate) mod expr;
