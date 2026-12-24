@@ -652,6 +652,9 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
         &emitted_table.name,
     );
     refuse_overlaid_stored_judgement(create_table, &enforced, schema, options)?;
+    if let Some(table) = resolve_declared_table_in(schema, options, create_table)? {
+        super::replica_filled::refuse_moved_row(table, enforced.judged_stored(), schema, options)?;
+    }
     let overlaid = resolve_declared_table_in(schema, options, create_table)?
         .is_some_and(|table| overlay::is_overlaid(table, options));
     let enforcing_triggers = enforced.into_triggers(&emitted_table.name, overlaid, options);

@@ -27,7 +27,7 @@ type Row = (i32, Option<String>, Option<String>);
 const VIOLATION: Option<&str> = Some("new row violates row-level security policy");
 
 /// PostgreSQL acting as `app` and a replica of one schema.
-struct Engines {
+pub(super) struct Engines {
     /// The schema with the role each PostgreSQL cluster already holds.
     batch: String,
     options: Pg2SqliteOptions,
@@ -36,7 +36,7 @@ struct Engines {
 }
 
 impl Engines {
-    fn new(batch: &str, options: Pg2SqliteOptions) -> Self {
+    pub(super) fn new(batch: &str, options: Pg2SqliteOptions) -> Self {
         let mut postgres = fresh_database();
         apply(postgres.connection(), batch)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
@@ -50,7 +50,7 @@ impl Engines {
 
     /// Holds both engines to refusing `dml` with a message starting with
     /// `refusal`, or to accepting it when `None`, and to the same rows after.
-    fn agree(&mut self, dml: &str, refusal: Option<&str>) {
+    pub(super) fn agree(&mut self, dml: &str, refusal: Option<&str>) {
         let server = apply(self.postgres.connection(), dml).err().map(|error| error.to_string());
         let schema =
             Pg2Sqlite::default().sql(&self.batch).expect("parse").build_schema().expect("schema");
@@ -308,16 +308,36 @@ fn a_policy_reads_a_column_generated_from_a_filled_one() {
     engines.agree("UPDATE items SET tag = 'b*'", VIOLATION);
 }
 
-/// SQLite finds the stored row by its `rowid`, which an `INTEGER` key is.
+/// SQLite numbers the rows of a `SERIAL` key by their `rowid`, which is how the
+/// stored row is found.
 #[test]
 fn a_trigger_assigning_the_rowid_of_a_judged_row_is_refused() {
     let policies = format!("{SEEN} CREATE POLICY put ON items FOR INSERT WITH CHECK (id = 11);");
-    let batch = filled("TEXT", &policies, "INSERT", &["NEW.id := NEW.id + 10"]);
+    let batch = filled("TEXT", &policies, "INSERT", &["NEW.id := NEW.id + 10"])
+        .replace("id INT PRIMARY KEY", "id SERIAL PRIMARY KEY");
     let refusal = BothCatalogs::default()
         .sql(&format!("CREATE ROLE app;{batch}"))
         .expect("parse")
         .translate(&audited())
         .expect_err("the guard would miss the row")
         .to_string();
-    assert!(refusal.contains("policy on items") && refusal.contains("assigns id"), "{refusal}");
+    assert!(refusal.contains("assigns id of items") && refusal.contains("policy"), "{refusal}");
+}
+
+#[test]
+fn a_policy_reads_the_key_a_trigger_assigns() {
+    let batch = filled(
+        "TEXT",
+        &format!(
+            "{SEEN} CREATE POLICY put ON items FOR INSERT WITH CHECK (id = 11);
+             CREATE POLICY change ON items FOR UPDATE USING (true) WITH CHECK (id = 21);"
+        ),
+        "INSERT OR UPDATE",
+        &["NEW.id := NEW.id + 10"],
+    );
+    let mut engines = Engines::new(&batch, audited());
+    engines.agree("INSERT INTO items VALUES (1, 'a')", None);
+    engines.agree("INSERT INTO items VALUES (2, 'b')", VIOLATION);
+    engines.agree("UPDATE items SET tag = 'c'", None);
+    engines.agree("UPDATE items SET tag = 'd'", VIOLATION);
 }

@@ -56,6 +56,7 @@ use crate::{
         translator_impls::{
             create_trigger::{delivery_guard, merge_conditions, without_delivery_guard},
             hidden_referenced_rows::{is_key_trigger, key_member},
+            replica_filled::{moved_row, numbered_key},
             trigger_frame::{Frame, FrameMember, guarded},
         },
     },
@@ -1549,6 +1550,15 @@ impl TriggerSlots {
         if !assigned.is_empty()
             && let Some(created) = resolve_translation_table(schema, &table)?
         {
+            if let Some(key) = numbered_key(created, schema)?
+                && assigned.iter().any(|column| column.eq_ignore_ascii_case(key.column_name()))
+            {
+                return Err(moved_row(
+                    created.table_name(),
+                    key.column_name(),
+                    "an AFTER trigger or a foreign key action",
+                ));
+            }
             assigned.extend(super::generated_update::generated_from(&assigned, created, schema)?);
         }
         let name = owned_name(&merged_name(slot), &table, schema)?;

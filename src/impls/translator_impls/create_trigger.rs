@@ -974,7 +974,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             (translated_cond, None)
         } else {
             let reentry_guard = (is_maintenance_trigger && maintenance_update_event)
-                .then(|| super::reentry::unmarked(&marker, "NEW", identity));
+                .then(|| super::reentry::unmarked(&marker, "OLD", identity));
             (None, merge_conditions(translated_cond, reentry_guard))
         };
         let delivery = matches!(period, Some(TriggerPeriod::Before | TriggerPeriod::After))

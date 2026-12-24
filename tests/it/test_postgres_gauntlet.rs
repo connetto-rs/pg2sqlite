@@ -191,6 +191,9 @@ mod parity_filled_constraints;
 #[path = "gauntlet/parity_filled_policies.rs"]
 mod parity_filled_policies;
 
+#[path = "gauntlet/parity_assigned_keys.rs"]
+mod parity_assigned_keys;
+
 #[path = "gauntlet/parity_owner_run_calls.rs"]
 mod parity_owner_run_calls;
 

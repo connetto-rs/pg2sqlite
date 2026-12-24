@@ -14,7 +14,10 @@
 
 use alloc::{borrow::Cow, collections::BTreeSet};
 
-use sql_traits::traits::{CheckConstraintLike, ColumnLike, TableLike};
+use sql_traits::{
+    errors::LookupError,
+    traits::{CheckConstraintLike, ColumnLike, TableLike},
+};
 use sqlparser::ast::{
     CheckConstraint, ColumnDef, ColumnOption, CreateTable, CreateTrigger, DropTrigger, Expr, Ident,
     ObjectType, Statement, TableConstraint, TriggerPeriod,
@@ -238,7 +241,7 @@ pub(crate) fn filled_on<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Vec<String>, Error> {
     let key = TableKey::from(table);
     let mut filled: Vec<String> = Vec::new();
-    let mut fill = |options: &TranslationContext<'_, DB>| -> Result<(), Error> {
+    for_each_role(&key, options, |options| {
         let mut fillers = fillers(&key, schema, options, false)?;
         fillers.retain(|filler| {
             filler.events().iter().any(|fired| MaintainedEvent::after(fired) == Some(event))
@@ -256,16 +259,118 @@ pub(crate) fn filled_on<DB: sql_traits::traits::DatabaseLike>(
             }
         }
         Ok(())
-    };
+    })?;
+    Ok(filled)
+}
+
+/// Runs `answer` for each role served where the roles run different triggers
+/// of the table `key` names, and once otherwise.
+///
+/// # Errors
+///
+/// Fails as `answer` does.
+fn for_each_role<DB: sql_traits::traits::DatabaseLike>(
+    key: &TableKey,
+    options: &TranslationContext<'_, DB>,
+    mut answer: impl FnMut(&TranslationContext<'_, DB>) -> Result<(), Error>,
+) -> Result<(), Error> {
     match options.get_deployment() {
-        Some(deployment) if options.splits_trigger_of(&key) => {
+        Some(deployment) if options.splits_trigger_of(key) => {
             for role in deployment.acting_roles() {
-                fill(&options.with_role_in_force(Some(role)))?;
+                answer(&options.with_role_in_force(Some(role)))?;
+            }
+            Ok(())
+        }
+        _ => answer(options),
+    }
+}
+
+/// Whether a `BEFORE` row trigger the replica runs for some role served may
+/// assign `column` of the table `key` names.
+///
+/// # Errors
+///
+/// Fails as [`fillers`] does.
+pub(crate) fn is_filled<DB: sql_traits::traits::DatabaseLike>(
+    key: &TableKey,
+    column: &Ident,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    let column = fold(column);
+    let mut filled = false;
+    for_each_role(key, options, |options| {
+        filled = filled
+            || fillers(key, schema, options, false)?.iter().any(|filler| filler.fills(&column));
+        Ok(())
+    })?;
+    Ok(filled)
+}
+
+/// The key SQLite numbers the rows of `table` by, which stays its `rowid`
+/// where a trigger assigns it.
+///
+/// # Errors
+///
+/// Propagates a failed schema lookup.
+pub(crate) fn numbered_key<'t, DB: sql_traits::traits::DatabaseLike>(
+    table: &'t DB::Table,
+    schema: &'t DB,
+) -> Result<Option<&'t DB::Column>, LookupError> {
+    let mut keys = table.primary_key_columns(schema)?;
+    Ok(match (keys.next(), keys.next()) {
+        (Some(key), None) if key.is_serial(schema) || key.identity_generation(schema).is_some() => {
+            Some(key)
+        }
+        _ => None,
+    })
+}
+
+/// The refusal of `reader`, which finds the row of `table` by its `rowid`
+/// after a trigger has assigned `key`.
+pub(crate) fn moved_row(table: &str, key: &str, reader: &str) -> Error {
+    Error::forward_refusal(format!(
+        "A BEFORE trigger assigns {key} of {table}, which SQLite numbers the rows by, so the \
+         replica moves the row once it is written, and {reader} would miss it."
+    ))
+}
+
+/// Refuses a trigger assigning the key SQLite numbers the rows of `table` by
+/// where another trigger filling the row, or the constraint named `judged`,
+/// finds the row after it.
+///
+/// # Errors
+///
+/// Fails as [`fillers`] does and with that refusal.
+pub(crate) fn refuse_moved_row<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    judged: Option<&str>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<(), Error> {
+    let Some(numbered) = numbered_key(table, schema)? else { return Ok(()) };
+    let column = fold(&declared_column_ident(numbered));
+    let key = TableKey::from(table);
+    for_each_role(&key, options, |options| {
+        let fillers = fillers(&key, schema, options, false)?;
+        for event in [MaintainedEvent::Insert, MaintainedEvent::Update] {
+            let mut on_event = fillers.iter().filter(|filler| {
+                filler.events().iter().any(|fired| MaintainedEvent::after(fired) == Some(event))
+            });
+            let Some(mover) = on_event.clone().find(|filler| filler.fills(&column)) else {
+                continue;
+            };
+            let refused =
+                |reader: &str| Err(moved_row(table.table_name(), numbered.column_name(), reader));
+            if let Some(other) = on_event.find(|filler| filler.trigger() != mover.trigger()) {
+                return refused(&format!("trigger {}", other.trigger()));
+            }
+            if let Some(constraint) = judged {
+                return refused(&format!("constraint {constraint}"));
             }
         }
-        _ => fill(options)?,
-    }
-    Ok(filled)
+        Ok(())
+    })
 }
 
 /// Creates again, after each row-security guard judging the stored row, the
