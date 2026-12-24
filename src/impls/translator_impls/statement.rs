@@ -65,7 +65,7 @@ use crate::{
         query_builder::plain_table_with_joins,
         refused_changes::{drop_or_rename, drop_or_rename_refusal},
         role_arms::firing_besides,
-        role_set::for_roles,
+        role_set::{covers_every, for_roles},
         translator_impls::{
             check_triggers,
             column::translate_column_def,
@@ -79,7 +79,7 @@ use crate::{
                 generate_rls_statements_with_context, generate_view_statements,
                 rename_table_for_rls, validate_table_policies, write_guard_condition_expr,
             },
-            unfired::is_unfired,
+            unfired::never_firing,
             vector::{generate_vec0_statements, has_vector_columns},
             view_table::{self, ViewShape, ViewTable},
             view_triggers::{DeliveredRows, view_triggers},
@@ -126,7 +126,8 @@ fn append_guarded_statements<DB: sql_traits::traits::DatabaseLike>(
 /// Translates `create_trigger`, or leaves it off the replica, to the server
 /// when a definer body it runs reads rows the acting role may not, which the
 /// replica lacks, or since the acting role never fires it. One left to the
-/// server for some of the roles served fires for the others alone. A
+/// server for some of the roles served fires for the others alone, and the
+/// body of one some role never fires is translated for the others. A
 /// replacing trigger left out still drops the trigger it replaces, which may
 /// have been kept.
 fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseLike>(
@@ -145,8 +146,8 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
         schema,
         options,
     )?;
-    let left_out = left.as_ref().is_some_and(|left| left.roles.is_every())
-        || is_unfired(create_trigger, schema, options)?;
+    let never = never_firing(create_trigger, schema, options)?;
+    let left_out = covers_every(left.as_ref().map(|left| &left.roles), never.as_ref());
     let left = left.map(|left| {
         emit(trigger_left_to_server(create_trigger, left.reason));
         left.roles
@@ -163,7 +164,7 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
         }
         return Ok(());
     }
-    firing_besides(left.as_ref(), options, |options| {
+    firing_besides(left.as_ref(), never.as_ref(), options, |options| {
         if super::deferred_constraint::is_deferred(create_trigger) {
             statements.extend(super::deferred_constraint::translate(
                 create_trigger,

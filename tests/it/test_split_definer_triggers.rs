@@ -298,6 +298,41 @@ fn a_body_copying_from_a_table_some_role_lacks_runs_for_every_role() {
 }
 
 #[test]
+fn a_write_is_judged_for_the_roles_that_fire_its_trigger_alone() {
+    let founding = "
+CREATE ROLE founder BYPASSRLS;
+CREATE TABLE teams (id INT PRIMARY KEY);
+CREATE TABLE grants (team INT NOT NULL);
+CREATE TABLE founded (team INT NOT NULL);
+GRANT SELECT, INSERT ON teams TO alice;
+GRANT SELECT ON teams TO bob;
+GRANT SELECT ON grants TO alice;
+GRANT SELECT ON founded TO alice, bob;
+GRANT INSERT ON grants, founded TO founder;
+CREATE FUNCTION grant_team() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+BEGIN INSERT INTO public.grants VALUES (NEW.id); RETURN NULL; END $$;
+ALTER FUNCTION grant_team() OWNER TO founder;
+CREATE FUNCTION found_team() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+BEGIN INSERT INTO public.founded VALUES (NEW.team); RETURN NULL; END $$;
+ALTER FUNCTION found_team() OWNER TO founder;
+CREATE TRIGGER teams_granted AFTER INSERT ON teams
+  FOR EACH ROW EXECUTE FUNCTION grant_team();
+CREATE TRIGGER grants_founded AFTER INSERT ON grants
+  FOR EACH ROW EXECUTE FUNCTION found_team();";
+    let script = batch(founding).translate(&delivering());
+    let mut connection = hosting(&script.unwrap_or_else(|error| panic!("{error}")));
+    run_as(&mut connection, "alice", "INSERT INTO teams VALUES (1)").expect("alice founds a team");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM founded WHERE team = 1"), 1);
+    refused_as(&mut connection, "bob", "INSERT INTO teams VALUES (2)", "not authorized");
+
+    let firing = batch(&format!("{founding} GRANT INSERT ON teams TO bob;"));
+    let error = firing.translate(&delivering()).expect_err("bob fires the trigger too");
+    assert!(error.to_string().contains("grants_founded"), "{error}");
+}
+
+#[test]
 fn found_after_a_write_made_for_some_roles_is_refused() {
     let batch = seats(
         "INSERT INTO public.limits VALUES (NEW.org, 1);
@@ -370,4 +405,23 @@ fn the_keys_a_definer_function_writes_are_checked_whichever_role_calls_it() {
     );
     let options = delivering().with_user_defined_functions(["adopt"]);
     batch.translate(&options).unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn a_trigger_left_to_the_server_for_every_role_firing_it_is_left_off() {
+    let policy = "REVOKE INSERT ON seats FROM bob;
+        ALTER TABLE limits ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY few ON limits TO alice USING (org = 1);";
+    let batch = seats(CHECK, &format!("{policy}{GUARD}"));
+    let script = batch.translate(&delivering()).unwrap_or_else(|error| panic!("{error}"));
+    assert!(script.iter().all(|statement| !statement.to_string().contains("no limit")));
+    assert_eq!(left(&batch, "seats_guard").len(), 1);
+    run_as(&mut limited(&batch), "alice", "INSERT INTO seats VALUES (1, 2, 'a')").expect("alice");
+
+    let dropped = seats(CHECK, &format!("{policy}{GUARD} DROP TRIGGER seats_guard ON seats;"));
+    limited(&dropped);
+
+    let checked = seats(CHECK, &format!("REVOKE INSERT ON seats FROM bob; {GUARD}"));
+    let mut connection = limited(&checked);
+    refused_as(&mut connection, "alice", "INSERT INTO seats VALUES (1, 2, 'a')", "no limit");
 }

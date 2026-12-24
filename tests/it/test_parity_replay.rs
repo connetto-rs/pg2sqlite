@@ -538,3 +538,31 @@ fn a_lost_server_fails_the_replay() {
         "{result:?}"
     );
 }
+
+/// A trigger body's writes run between calls of the function the options name
+/// for the writes the server derives.
+#[test]
+fn a_replica_answers_the_server_derived_write_function() {
+    let case = two_role_case(
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+         CREATE TABLE edits (doc INTEGER NOT NULL);
+         GRANT UPDATE ON docs TO reader, writer;
+         GRANT SELECT, INSERT ON edits TO reader, writer;
+         CREATE FUNCTION log_edit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO edits VALUES (NEW.id); RETURN NULL; END $$;
+         CREATE TRIGGER docs_logged AFTER UPDATE ON docs
+           FOR EACH ROW EXECUTE FUNCTION log_edit();",
+        "INSERT INTO docs (id, body) VALUES (1, 'a');",
+    );
+    let owner = case_options(&case)
+        .expect("the case has a deployment")
+        .with_server_derived_write_function("derived");
+    let edit = Probe {
+        caller: "alice",
+        row: "docs:1",
+        statement: r#"UPDATE "docs" SET "body" = 'b' WHERE "id" = 1"#,
+    };
+    let replay = replay(&case, &owner, &[edit]).expect("replays");
+    assert_eq!(replay.refusal, None);
+    assert_eq!(replay.answers[0].answer, Answer::Changed);
+}
