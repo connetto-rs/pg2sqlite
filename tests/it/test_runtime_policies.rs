@@ -198,6 +198,34 @@ fn each_role_writes_through_the_policies_binding_it() {
 }
 
 #[test]
+fn each_role_is_held_to_its_policies_on_the_filled_row() {
+    let mut connection = replica(&format!(
+        "{}
+         CREATE FUNCTION mark() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.label := NEW.label || '*'; RETURN NEW; END $$;
+         CREATE TRIGGER tags_mark BEFORE INSERT OR UPDATE ON tags
+             FOR EACH ROW EXECUTE FUNCTION mark();",
+        guarded(
+            "CREATE POLICY reads ON tags FOR SELECT USING (true);
+             CREATE POLICY alice_adds ON tags FOR INSERT TO alice WITH CHECK (label = 'a*');
+             CREATE POLICY bob_adds ON tags FOR INSERT TO bob WITH CHECK (label = 'b*');
+             CREATE POLICY bob_changes ON tags FOR UPDATE TO bob
+                 USING (true) WITH CHECK (label = 'c*');"
+        )
+    ));
+    let violation = "row-level security policy";
+    act_as(Some("alice"));
+    runs(&mut connection, "INSERT INTO tags VALUES (1, 'a')");
+    fails(&mut connection, "INSERT INTO tags VALUES (2, 'b')", violation);
+    act_as(Some("bob"));
+    runs(&mut connection, "INSERT INTO tags VALUES (2, 'b')");
+    fails(&mut connection, "INSERT INTO tags VALUES (3, 'a')", violation);
+    runs(&mut connection, "UPDATE tags SET label = 'c' WHERE id = 1");
+    fails(&mut connection, "UPDATE tags SET label = 'c*' WHERE id = 1", violation);
+    assert_eq!(stored(&mut connection), "1c*,2b*");
+}
+
+#[test]
 fn strict_write_denial_refuses_only_the_roles_no_policy_admits() {
     let mut connection = tags_with(
         &guarded(

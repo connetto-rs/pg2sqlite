@@ -388,7 +388,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
     // A set an `INSERT` source reads may be written in place, so it is never
     // kept or taken from what a call elsewhere translated to.
     let call = helper_call(helper, name, arguments.as_deref().ok(), names, schema, caller)
-        .filter(|_| caller.inserting_into().is_none());
+        .filter(|_| caller.inserting_into().is_empty());
     if let Some(kept) = call.as_deref().and_then(|call| kept_query(call, caller, emit)) {
         return Ok(kept);
     }
@@ -427,9 +427,11 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
     let declared = returned_types(helper, schema);
     let lowered =
         lower(&set, name, &declared, &[], schema, body, &mut |warning| warnings.push(warning))?;
-    let reads_the_written_table = options.inserting_into().is_some_and(|table| {
-        crate::impls::helper_functions::reads(&options.helper_functions(), &lowered, table)
-    });
+    let reads_the_written_table = crate::impls::helper_functions::reads(
+        &options.helper_functions(),
+        &lowered,
+        options.inserting_into(),
+    );
     if reads_the_written_table {
         let in_place = lower(&set, name, &declared, names, schema, body, &mut |_| {})?;
         raise(warnings, emit);

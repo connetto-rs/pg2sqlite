@@ -177,8 +177,8 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             }
             TableObject::TableFunction(_) | TableObject::TableQuery(_) => None,
         };
-        let writing = written.as_deref().map(|table| options.with_inserting_into(table));
-        let source_options = writing.as_ref().unwrap_or(options);
+        let writing = options.with_inserting_into(written.as_slice());
+        let source_options = &writing;
         let source = prepared
             .source
             .as_ref()

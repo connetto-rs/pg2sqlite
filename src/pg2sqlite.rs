@@ -1885,6 +1885,7 @@ impl Pg2Sqlite {
             |at, create_table| pass_through_view(&snapshots, context, at, create_table),
         )?;
         crate::impls::translator_impls::unfired_versions::leave_out(statements, &mut translated);
+        crate::impls::translator_impls::replica_filled::fire_fills_first(&mut translated);
         let schemas = [&*schema, &*snapshots.schema].into_iter();
         let prelude = generated_prelude(&translated, schemas, &options, had_rls_tables, context)?;
         let client_functions =

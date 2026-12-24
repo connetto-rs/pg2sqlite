@@ -578,3 +578,17 @@ fn a_constraint_on_a_column_a_trigger_fills_is_refused_on_an_overlaid_table() {
         .to_string();
     assert!(refusal.contains("notes_stamp_check") && refusal.contains("TEMP"), "{refusal}");
 }
+
+#[test]
+fn a_policy_on_a_column_a_trigger_fills_is_refused_on_an_overlaid_table() {
+    let pg = format!(
+        "{NOTES}ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY notes_read ON notes FOR SELECT USING (true);
+         CREATE POLICY notes_insert ON notes FOR INSERT WITH CHECK (stamp = 'stamped');"
+    );
+    let options = options().with_rls_audit_table_name("_rls_audit");
+    let refusal = translate(&pg, &options)
+        .expect_err("the overlay fires its triggers oldest first")
+        .to_string();
+    assert!(refusal.contains("policy on notes") && refusal.contains("TEMP"), "{refusal}");
+}

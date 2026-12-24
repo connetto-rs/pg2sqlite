@@ -38,14 +38,17 @@ pub(crate) fn called<'s>(
     reached
 }
 
-/// Whether `query` reads `table`, the key of a relation, directly or through
-/// the body of one of `functions` it calls.
-pub(crate) fn reads(functions: &[HelperFunction], query: &Query, table: &str) -> bool {
+/// Whether `query` reads one of `tables`, the keys of relations, directly or
+/// through the body of one of `functions` it calls.
+pub(crate) fn reads(functions: &[HelperFunction], query: &Query, tables: &[String]) -> bool {
+    if tables.is_empty() {
+        return false;
+    }
     let mut read = Vec::new();
     relations(query, &mut read);
     let mut visited = vec![false; functions.len()];
     while let Some(name) = read.pop() {
-        if name == table {
+        if tables.contains(&name) {
             return true;
         }
         if let Some(position) =

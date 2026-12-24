@@ -1815,9 +1815,11 @@ impl<DB: sql_traits::traits::DatabaseLike> RowsCall<'_, DB> {
             }
         };
         let (mut body, slot) = self.translate_body(schema, options, emit)?;
-        let reads_the_written_table = options.inserting_into().is_some_and(|target| {
-            crate::impls::helper_functions::reads(&options.helper_functions(), &body, target)
-        });
+        let reads_the_written_table = crate::impls::helper_functions::reads(
+            &options.helper_functions(),
+            &body,
+            options.inserting_into(),
+        );
         if !called || reads_the_written_table {
             if let Some(argument) = changing.filter(|_| called) {
                 return Err(catalog_refusal(
