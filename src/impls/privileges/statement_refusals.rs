@@ -279,29 +279,53 @@ impl<'a> Companion<'a> {
     }
 }
 
-/// Whether the record refuses some role `options` translate for the full-text
-/// index of `table`.
-///
-/// # Errors
-///
-/// Returns the lookup errors resolving the roles or the table meets.
-pub(crate) fn refuses_full_text_index<DB: DatabaseLike>(
-    table: &DB::Table,
-    schema: &DB,
-    options: &TranslationContext<'_, DB>,
-) -> Result<bool, Error> {
-    let roles = session_variable::served_roles(schema, options)?;
-    if roles.is_empty() {
-        return Ok(false);
-    }
-    let companions = Companion::of(table, schema, options)?;
-    for role in roles {
-        let grants = RoleTable::kept(table, role, schema, options)?;
-        if companions.iter().any(|companion| companion.refused_to(&grants)) {
-            return Ok(true);
+/// What a translated full-text search reads that the record refuses some role.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusedToSearch {
+    /// Nothing.
+    Nothing,
+    /// The index.
+    Index,
+    /// The index, and the table's key to a role that reads the searched
+    /// columns.
+    IndexAndKey,
+}
+
+impl RefusedToSearch {
+    /// What a search of `columns` through the full-text index of `table` reads
+    /// that the record refuses some role `options` translate for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors resolving the roles or the table meets.
+    pub(crate) fn of<DB: DatabaseLike>(
+        columns: &[String],
+        table: &DB::Table,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Self, Error> {
+        let roles = session_variable::served_roles(schema, options)?;
+        if roles.is_empty() {
+            return Ok(Self::Nothing);
         }
+        let companions = Companion::of(table, schema, options)?;
+        let key: Vec<&str> =
+            table.primary_key_columns(schema)?.map(ColumnLike::column_name).collect();
+        let mut refused = Self::Nothing;
+        for role in roles {
+            let grants = RoleTable::kept(table, role, schema, options)?;
+            if !companions.iter().any(|companion| companion.refused_to(&grants)) {
+                continue;
+            }
+            if columns.iter().all(|column| grants.reads(column))
+                && !key.iter().all(|column| grants.reads(column))
+            {
+                return Ok(Self::IndexAndKey);
+            }
+            refused = Self::Index;
+        }
+        Ok(refused)
     }
-    Ok(false)
 }
 
 /// Refuses `name`, which the source gives a query or a view, when it is the

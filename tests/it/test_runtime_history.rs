@@ -184,6 +184,79 @@ fn a_search_every_role_may_run_reads_the_index_directly() {
     assert!(!search.contains("pg2sqlite_full_text_search"), "{search}");
 }
 
+/// Tables whose key `bob` may not read and whose body `alice` may not.
+const KEYLESS: &str = "
+CREATE TABLE keyless (id INT PRIMARY KEY, body TEXT);
+CREATE INDEX keyless_search ON keyless USING GIN (to_tsvector('english', body));
+GRANT SELECT (id) ON keyless TO alice;
+GRANT SELECT (body) ON keyless TO bob;
+CREATE VIEW keyless_as_caller WITH (security_invoker = true) AS
+  SELECT body FROM keyless WHERE to_tsvector('english', body) @@ to_tsquery('english', 'secret');
+GRANT SELECT ON keyless_as_caller TO alice, bob;
+CREATE TABLE halves (area TEXT, number INT, body TEXT, PRIMARY KEY (area, number));
+CREATE INDEX halves_search ON halves USING GIN (to_tsvector('english', body));
+GRANT SELECT (area, number) ON halves TO alice;
+GRANT SELECT (number, body) ON halves TO bob;
+CREATE TABLE owned (id INT PRIMARY KEY, author TEXT, body TEXT);
+CREATE INDEX owned_search ON owned USING GIN (to_tsvector('english', body));
+ALTER TABLE owned ENABLE ROW LEVEL SECURITY;
+CREATE POLICY owned_own ON owned USING (author = current_user);
+GRANT SELECT (id, author) ON owned TO alice;
+GRANT SELECT (author, body) ON owned TO bob;";
+
+#[test]
+fn a_role_that_may_not_read_the_key_searches_the_columns_it_reads() {
+    let mut connection = replica(KEYLESS);
+    for rows in [
+        "INSERT INTO keyless VALUES (1, 'a secret word'), (2, 'plain')",
+        "INSERT INTO halves VALUES ('north', 1, 'secret'), ('south', 1, 'plain')",
+        "INSERT INTO owned VALUES (1, 'bob', 'secret'), (2, 'bob', 'plain'), (3, 'alice', 'secret')",
+    ] {
+        deliver(&mut connection, rows);
+    }
+    let search = |table: &str, body: &str| {
+        let sql = format!(
+            "SELECT body FROM {table} \
+             WHERE to_tsvector('english', {body}) @@ to_tsquery('english', 'secret')"
+        );
+        translated(KEYLESS, &sql)
+    };
+    let searches = [
+        ("keyless", search("keyless", "body")),
+        ("keyless", search("keyless", "BODY")),
+        ("keyless", search("keyless AS k", "k.body")),
+        ("keyless", "SELECT body FROM keyless_as_caller".to_owned()),
+        ("halves", search("halves", "body")),
+        ("owned", search("owned", "body")),
+    ];
+    let authorizer = authorize(&mut connection, "bob");
+    for (table, search) in &searches {
+        assert_eq!(rows(&mut connection, search), 1, "{search}");
+        let error = query(&mut connection, &format!("SELECT * FROM {table}"), [])
+            .expect_err("bob may not read the key");
+        let expected = format!("42501: permission denied for table {table}");
+        assert_eq!(authorizer.refusal(&error).as_deref(), Some(&*expected), "{error}");
+    }
+    let authorizer = authorize(&mut connection, "alice");
+    for (table, search) in &searches {
+        let error = query(&mut connection, search, []).err().unwrap_or_else(|| panic!("{search}"));
+        let expected = format!("42501: permission denied for table {table}");
+        assert_eq!(authorizer.refusal(&error).as_deref(), Some(&*expected), "{search}: {error}");
+    }
+}
+
+#[test]
+fn a_role_refused_the_searched_column_leaves_matches_found_by_key() {
+    let keyed = KEYLESS
+        .replace("GRANT SELECT (body) ON keyless TO bob;", "GRANT SELECT ON keyless TO bob;");
+    let search = translated(
+        &keyed,
+        "SELECT body FROM keyless \
+         WHERE to_tsvector('english', body) @@ to_tsquery('english', 'secret')",
+    );
+    assert!(search.contains("id IN (WITH pg2sqlite_full_text_search"), "{search}");
+}
+
 #[test]
 fn a_source_may_not_take_the_name_of_the_search() {
     let schema = batch(DOCS).batch().build_schema().expect("schema");

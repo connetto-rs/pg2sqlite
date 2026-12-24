@@ -39,7 +39,7 @@ use crate::{
         idioms::{delimited_membership, single_character},
         interval::{ClockShift, IntervalShift, interval_shift, interval_shift_scaled},
         object_name::{fts_table_name, postgres_catalog_function_name, quoted_ident},
-        privileges::statement_refusals::refuses_full_text_index,
+        privileges::statement_refusals::RefusedToSearch,
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor,
             plain_table_with_joins, single_expr_query,
@@ -242,15 +242,33 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
             })),
         }),
     );
-    if !refuses_full_text_index(table, schema, options)? {
-        return Ok(key.matched_by(key_reference, matching, |query| query));
-    }
+    let refused = RefusedToSearch::of(&columns, table, schema, options)?;
+    Ok(search_condition(&key, key_reference, &columns, matching, refused))
+}
+
+/// The condition that a row is among those `matching` answers the FTS5 rowids
+/// of, for roles the record refuses what `refused` names.
+fn search_condition(
+    key: &FtsKey<'_>,
+    key_reference: impl Fn(&str) -> Expr,
+    columns: &[String],
+    matching: Query,
+    refused: RefusedToSearch,
+) -> Expr {
+    let search = |query| cte::named(Ident::new(FULL_TEXT_SEARCH), query, None);
+    let found = match refused {
+        RefusedToSearch::Nothing => return key.matched_by(key_reference, matching, |query| query),
+        RefusedToSearch::Index => key.matched_by(&key_reference, matching, search),
+        // Kept to this case, since SQLite finds no row by a key compared in
+        // here.
+        RefusedToSearch::IndexAndKey => {
+            let matched = key.matched_by(&key_reference, matching, |query| query);
+            Expr::Subquery(Box::new(search(single_expr_query(matched, Vec::new(), None))))
+        }
+    };
     // The search reads the index past the refusal of it, so it names the
     // searched columns for the role to be held to them. A document holding a
     // NULL column matches nothing.
-    let found = key.matched_by(key_reference, matching, |query| {
-        cte::named(Ident::new(FULL_TEXT_SEARCH), query, None)
-    });
     let condition = columns.iter().fold(found, |condition, column| {
         Expr::BinaryOp {
             left: Box::new(condition),
@@ -258,7 +276,7 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
             right: Box::new(is_not_null(key_reference(column))),
         }
     });
-    Ok(Expr::Nested(Box::new(condition)))
+    Expr::Nested(Box::new(condition))
 }
 
 /// Translate PostgreSQL EXTRACT(field FROM expr) to SQLite
