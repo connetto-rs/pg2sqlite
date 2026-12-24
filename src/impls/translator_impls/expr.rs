@@ -122,6 +122,34 @@ fn translate_tsquery_to_fts5(tsquery: &str) -> String {
         .join(" ")
 }
 
+/// The FTS5 query matching what `tsquery_func` finds in `columns`, some of
+/// those the index over `table_name` holds.
+fn fts5_query_over<DB: sql_traits::traits::DatabaseLike>(
+    columns: &[String],
+    table_name: &str,
+    tsquery_func: &Function,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<String, crate::errors::Error> {
+    let query = extract_query_from_tsquery(tsquery_func).ok_or_else(|| {
+        crate::errors::Error::forward_refusal(
+            "Could not extract search query from to_tsquery expression. \
+             Only string literal arguments are supported (e.g., to_tsquery('search term')). \
+             Parameterized queries like to_tsquery($1) are not yet supported."
+                .to_string(),
+        )
+    })?;
+    let query = translate_tsquery_to_fts5(&query);
+    let searches_whole_index = options
+        .fts_columns(table_name)
+        .all(|indexed| columns.iter().any(|column| column.eq_ignore_ascii_case(indexed)));
+    if searches_whole_index {
+        return Ok(query);
+    }
+    let columns =
+        columns.iter().map(|column| quoted_ident(column).to_string()).collect::<Vec<_>>().join(" ");
+    Ok(format!("{{{columns}}} : ({query})"))
+}
+
 /// Check if a function is to_tsvector.
 fn is_to_tsvector(func: &Function) -> bool {
     postgres_catalog_function_name(&func.name).is_some_and(|name| name == "to_tsvector")
@@ -184,36 +212,25 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     let table = table.ok_or_else(unresolved_table)?;
     let table_name = table.table_name().to_string();
 
-    // Gate the rewrite on the column having a declared GIN / GiST
-    // `to_tsvector(...)` index in the same translation unit. Without
-    // this guard, querying a column with no FTS5 index emitted a
-    // SELECT against a non-existent `<table>_fts` vtable that
-    // runtime-errored with "no such table".
-    let missing_index = !columns.iter().any(|col| options.has_fts_index(&table_name, col));
-    if missing_index {
-        let cols_joined = columns.join(", ");
+    // SQLite has no `@@` to fall back on for a column outside the index.
+    let missing: Vec<&str> = columns
+        .iter()
+        .map(String::as_str)
+        .filter(|column| !options.has_fts_index(&table_name, column))
+        .collect();
+    if !missing.is_empty() {
         return Err(crate::errors::Error::forward_refusal(format!(
-            "FTS5 index over column(s) `{cols_joined}` in table `{table_name}` is not declared. \
+            "FTS5 index over column(s) `{missing}` in table `{table_name}` is not declared. \
              Add `CREATE INDEX <name> ON {table_name} USING GIN (to_tsvector('<lang>', \
-             {first_col}))` to the schema to enable the `@@ to_tsquery(...)` rewrite.",
-            first_col = columns.first().map_or("<col>", String::as_str),
+             {document}))` to the schema to enable the `@@ to_tsquery(...)` rewrite.",
+            missing = missing.join(", "),
+            document = columns.join(" || ' ' || "),
         )));
     }
 
     let key = FtsKey::of(table, schema, &table_name)?;
 
-    // Get the search query from tsquery
-    let query_str = extract_query_from_tsquery(tsquery_func).ok_or_else(|| {
-        crate::errors::Error::forward_refusal(
-            "Could not extract search query from to_tsquery expression. \
-             Only string literal arguments are supported (e.g., to_tsquery('search term')). \
-             Parameterized queries like to_tsquery($1) are not yet supported."
-                .to_string(),
-        )
-    })?;
-
-    // Translate tsquery syntax to FTS5 syntax
-    let fts5_query = translate_tsquery_to_fts5(&query_str);
+    let fts5_query = fts5_query_over(&columns, &table_name, tsquery_func, options)?;
     let fts_name = fts_table_name(&table_name);
 
     let key_reference = |column: &str| {

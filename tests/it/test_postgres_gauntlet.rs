@@ -140,6 +140,9 @@ mod parity_withheld_columns;
 #[path = "gauntlet/parity_uuid_text.rs"]
 mod parity_uuid_text;
 
+#[path = "gauntlet/parity_fts_columns.rs"]
+mod parity_fts_columns;
+
 #[path = "gauntlet/parity_fts_keys.rs"]
 mod parity_fts_keys;
 
