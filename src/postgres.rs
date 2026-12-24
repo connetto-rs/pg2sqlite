@@ -443,15 +443,14 @@ impl Ingestion for ServerIngestor<'_> {
                 .connection(connection)
                 .catalog(&*database)
                 .schemas(schemas.iter())
-                .fetch_shared(shared)
+                .read_shared(shared)
         };
-        let rows = if *open {
+        let database = if *open {
             read(connection)
         } else {
             connection.build_transaction().repeatable_read().read_only().run(read)
         };
-        rows.and_then(|rows| rows.assemble(shared))
-            .map_err(|error: PgDatabaseBuildError| Error::ServerRead(Box::new(error)))
+        database.map_err(|error: PgDatabaseBuildError| Error::ServerRead(Box::new(error)))
     }
 
     fn finish(mut self) -> Result<Option<PgDieselDatabase>, Error> {
