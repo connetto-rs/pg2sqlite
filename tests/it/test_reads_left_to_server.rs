@@ -316,3 +316,51 @@ fn a_helper_reached_through_two_callers_names_the_first_read_path_once() {
         )]),
     );
 }
+
+#[test]
+fn a_report_lists_only_columns_the_read_table_has() {
+    let warnings = BothCatalogs::default()
+        .sql(
+            "CREATE TABLE teams (id INT PRIMARY KEY);
+CREATE TABLE members (id INT PRIMARY KEY, user_id INT NOT NULL,
+  team_id INT NOT NULL REFERENCES teams (id) ON DELETE CASCADE);
+CREATE TABLE blocks (id INT PRIMARY KEY, user_id INT NOT NULL);
+CREATE FUNCTION co_members() RETURNS TABLE (member_id INT) LANGUAGE sql STABLE AS $$
+  SELECT 1
+$$;
+CREATE FUNCTION refuse_blocking_co_members() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM members WHERE members.user_id = new.user_id
+    AND members.id IN (SELECT co_members.member_id FROM co_members())) THEN
+    RAISE EXCEPTION 'co-members cannot be blocked';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER blocks_co_members BEFORE INSERT ON blocks
+  FOR EACH ROW EXECUTE FUNCTION refuse_blocking_co_members();
+CREATE FUNCTION refuse_blocking_anyone() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM members WHERE new.user_id > 0) THEN
+    RAISE EXCEPTION 'nobody can be blocked';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER blocks_none BEFORE INSERT ON blocks
+  FOR EACH ROW EXECUTE FUNCTION refuse_blocking_anyone();",
+        )
+        .expect("fixture parses")
+        .translate_with_report(&Pg2SqliteOptions::default().with_foreign_keys_omitted())
+        .expect("fixture translates")
+        .warnings;
+    let triggers: Vec<(String, String, String, String)> =
+        readers_in(warnings).into_iter().filter(|(construct, ..)| construct == "TRIGGER").collect();
+    assert_eq!(
+        triggers,
+        owned(&[
+            ("TRIGGER", "blocks_co_members", "id, user_id of members", "members_team_id_fkey"),
+            ("TRIGGER", "blocks_none", " of members", "members_team_id_fkey"),
+        ]),
+    );
+}
