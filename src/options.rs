@@ -459,9 +459,12 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// give it, which `NEW` and `OLD` read whole.
     trigger_rows: Option<TriggerRows<'a, DB>>,
     trigger_catalog: Option<&'a [Rc<TableTrigger>]>,
-    /// The roles the trigger being translated fires for, where the replica
-    /// leaves it to the server for the others.
+    /// The roles the trigger being translated fires for, where some other
+    /// never fires it or has it left to the server.
     firing_roles: Option<&'a RoleSet>,
+    /// Whether the trigger being translated tests that it runs for
+    /// [`Self::firing_roles`].
+    tests_firing_roles: bool,
     /// The addresses of the `FROM` items of the query being translated that
     /// a row-locking clause covers, which PostgreSQL filters by the `UPDATE`
     /// policies as well. Only a node of that query matches one, so a context
@@ -575,6 +578,7 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     trigger_rows: Option<TriggerRows<'a, DB>>,
     trigger_catalog: Option<&'a [Rc<TableTrigger>]>,
     firing_roles: Option<&'a RoleSet>,
+    tests_firing_roles: bool,
     locked: &'a [usize],
     locks_whole_query: bool,
     declaration: Option<Declaration<'a, DB>>,
@@ -604,6 +608,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             trigger_rows: context.trigger_rows,
             trigger_catalog: context.trigger_catalog,
             firing_roles: context.firing_roles,
+            tests_firing_roles: context.tests_firing_roles,
             locked: context.locked,
             locks_whole_query: context.locks_whole_query,
             declaration: context.declaration,
@@ -641,6 +646,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             trigger_rows: self.trigger_rows,
             trigger_catalog: self.trigger_catalog,
             firing_roles: self.firing_roles,
+            tests_firing_roles: self.tests_firing_roles,
             locked: self.locked,
             locks_whole_query: self.locks_whole_query,
             declaration: self.declaration,
@@ -677,6 +683,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             trigger_rows: None,
             trigger_catalog: None,
             firing_roles: None,
+            tests_firing_roles: false,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
@@ -971,6 +978,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.inlined_body = None;
         fields.trigger_rows = None;
         fields.firing_roles = None;
+        fields.tests_firing_roles = false;
         fields.locked = &[];
         fields.locks_whole_query = false;
         fields.declaration = None;
@@ -1094,6 +1102,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             trigger_rows: None,
             trigger_catalog: None,
             firing_roles: self.firing_roles,
+            tests_firing_roles: self.tests_firing_roles,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
@@ -1543,18 +1552,25 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     }
 
     /// The same context translating a trigger that fires for `roles` alone,
-    /// or for every role when it is `None`.
+    /// which it tests for when `tested`.
     pub(crate) fn firing_for<'s>(
         &'s self,
-        roles: Option<&'s RoleSet>,
+        roles: &'s RoleSet,
+        tested: bool,
     ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
-        fields.firing_roles = roles;
+        fields.firing_roles = Some(roles);
+        fields.tests_firing_roles = tested;
         fields.into_context(self.scope, self.outer)
     }
 
     pub(crate) const fn firing_roles(&self) -> Option<&'a RoleSet> {
         self.firing_roles
+    }
+
+    /// The roles the trigger being translated tests that it runs for.
+    pub(crate) fn tested_firing_roles(&self) -> Option<&'a RoleSet> {
+        self.firing_roles.filter(|_| self.tests_firing_roles)
     }
 
     /// Registers the triggers the acting role never fires, `always` those it
@@ -1893,6 +1909,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             trigger_rows: None,
             trigger_catalog: None,
             firing_roles: None,
+            tests_firing_roles: false,
             locked: &[],
             locks_whole_query: false,
             declaration: None,

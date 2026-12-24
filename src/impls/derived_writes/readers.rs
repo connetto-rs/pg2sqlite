@@ -30,13 +30,13 @@ use crate::{
     errors::Error,
     impls::{
         object_name::{last_ident, last_ident_value_or_display},
-        role_set::RoleSet,
+        role_set::{RoleSet, covers_every},
         translator_impls::{
             hidden_referenced_rows::{checks_referencing_rows, runs_actions},
             off_replica::OffReplica,
             plpgsql::{expand_relation, fold},
             rls::{EnforcedClause, enforced_policy_clauses},
-            unfired::is_unfired,
+            unfired::never_firing,
         },
     },
     options::TranslationContext,
@@ -88,6 +88,8 @@ struct ReadTrigger<'a, DB: sql_traits::traits::DatabaseLike> {
     /// The roles the replica leaves the trigger to the server for, since a
     /// definer body it runs reads rows they may not.
     left_out: Option<RoleSet>,
+    /// The roles that never fire the trigger.
+    never: Option<RoleSet>,
 }
 
 /// Reads each trigger of `triggers` on a table the replica holds.
@@ -98,9 +100,11 @@ fn read_triggers<'a, DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Vec<ReadTrigger<'a, DB>>, Error> {
     let mut read = Vec::new();
     for trigger in triggers {
-        if OffReplica::of(&trigger.table_name, schema, options)?.is_some()
-            || is_unfired(trigger, schema, options)?
-        {
+        if OffReplica::of(&trigger.table_name, schema, options)?.is_some() {
+            continue;
+        }
+        let never = never_firing(trigger, schema, options)?;
+        if never.as_ref().is_some_and(RoleSet::is_every) {
             continue;
         }
         let function = written_trigger_function(trigger, schema)?;
@@ -114,6 +118,7 @@ fn read_triggers<'a, DB: sql_traits::traits::DatabaseLike>(
                 options,
             )?
             .map(|left| left.roles),
+            never,
         });
     }
     Ok(read)
@@ -285,7 +290,7 @@ fn omitted_writes<DB: sql_traits::traits::DatabaseLike>(
             add(&mut omitted, &writer, table.stored_table_name().into_owned(), changes, None);
         }
     }
-    for ReadTrigger { trigger, run, left_out } in triggers {
+    for ReadTrigger { trigger, run, left_out, .. } in triggers {
         let (Some(roles), Some((_, chain))) = (left_out, run) else { continue };
         let writer = Writer {
             construct: "TRIGGER",
@@ -312,10 +317,10 @@ fn readers<DB: sql_traits::traits::DatabaseLike>(
             table_readers(table, schema, options, &mut readers)?;
         }
     }
-    for ReadTrigger { trigger, run, left_out } in triggers {
-        // A trigger left to the server for every role never runs on the
-        // replica.
-        if left_out.as_ref().is_some_and(RoleSet::is_every) {
+    for ReadTrigger { trigger, run, left_out, never } in triggers {
+        // A trigger left to the server for every role firing it never runs on
+        // the replica.
+        if covers_every(left_out.as_ref(), never.as_ref()) {
             continue;
         }
         let Some((function, chain)) = run else { continue };

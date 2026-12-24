@@ -137,15 +137,22 @@ pub(crate) fn in_force_among<'o, DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// What `translate` answers of a trigger the replica leaves to the server
-/// for `left`, in a context firing it for the other roles alone.
+/// for `left` and `never` never fires, in a context firing it for the other
+/// roles alone.
 pub(crate) fn firing_besides<T, DB: sql_traits::traits::DatabaseLike>(
     left: Option<&RoleSet>,
+    never: Option<&RoleSet>,
     options: &TranslationContext<'_, DB>,
     translate: impl FnOnce(&TranslationContext<'_, DB>) -> T,
 ) -> T {
-    let Some(left) = left else { return translate(options) };
-    let firing = left.complement();
-    translate(&in_force_among(&firing, options).firing_for(Some(&firing)))
+    let firing = match (left, never) {
+        (Some(left), Some(never)) => left.union(never).complement(),
+        (Some(besides), None) | (None, Some(besides)) => besides.complement(),
+        (None, None) => return translate(options),
+    };
+    // The privilege check refuses the writes of a role never firing it, so
+    // the trigger itself tests for none.
+    translate(&in_force_among(&firing, options).firing_for(&firing, left.is_some()))
 }
 
 /// The answer of `arms` where every role asked gets the same one, and `arms`

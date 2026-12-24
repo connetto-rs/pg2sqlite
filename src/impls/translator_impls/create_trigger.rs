@@ -954,7 +954,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             .as_ref()
             .map(|cond| cond.translate_with_warnings(schema, options, emit))
             .transpose()?;
-        let translated_cond = match options.firing_roles() {
+        let translated_cond = match options.tested_firing_roles() {
             Some(roles) => for_roles(roles, translated_cond, options),
             None => translated_cond,
         };

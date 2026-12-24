@@ -1,4 +1,6 @@
-//! The triggers no acting role can ever fire, which the replica leaves off.
+//! The triggers an acting role can never fire. The replica leaves off one no
+//! role fires, and translates the body of any other for the roles that fire
+//! it.
 //!
 //! A trigger fires on the replica for a write the acting role makes. That is
 //! a write it holds the privilege for on the trigger's table, or one a
@@ -9,19 +11,22 @@
 //! PostgreSQL refuses one firing such a trigger. The trigger's `WHEN` is not
 //! read.
 
-use alloc::{collections::BTreeSet, rc::Rc};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    traits::{DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, ViewLike},
+    traits::{DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike, ViewLike},
     utils::walk::walk_relations,
 };
-use sqlparser::ast::{CreateTrigger, TriggerEvent, TriggerPeriod};
+use sqlparser::ast::{TriggerEvent, TriggerPeriod};
 
 use super::{
     definer::returns_trigger,
     off_replica::any_write_referential_action,
-    trigger_slots::{TableKey, folded, table_key},
+    trigger_slots::{TableKey, folded, trigger_key},
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -29,35 +34,47 @@ use crate::{
     errors::Error,
     impls::{
         batch_cache::address, derived_writes::function_writes, privileges::RoleTable,
-        session_variable, trigger_function::trigger_function,
+        role_set::RoleSet, session_variable, trigger_function::trigger_function,
     },
     options::{TableTrigger, TranslationContext},
 };
 
 type Role<DB> = <DB as DatabaseLike>::Role;
 
-/// The triggers of one schema the acting role never fires, by their table
-/// and their folded name.
+/// The triggers of one schema some acting role never fires, by their table
+/// and their folded name, each with the roles that never do.
 #[derive(Default)]
-pub(crate) struct Unfired(BTreeSet<(TableKey, String)>);
+pub(crate) struct Unfired(BTreeMap<(TableKey, String), RoleSet>);
 
 impl Unfired {
-    /// Whether the trigger `name`, folded, on `table` is one of them.
-    pub(crate) fn holds(&self, table: &TableKey, name: &str) -> bool {
-        self.0.iter().any(|(on, unfired)| on == table && unfired == name)
+    /// The roles that never fire the trigger `name`, folded, on `table`,
+    /// `None` where every role fires it.
+    pub(crate) fn roles(&self, table: &TableKey, name: &str) -> Option<&RoleSet> {
+        self.0
+            .iter()
+            .find(|((on, unfired), _)| on == table && unfired == name)
+            .map(|(_, roles)| roles)
     }
 
-    /// Those of `self` that `other` does not hold, and those of `other` that
-    /// `self` does not hold.
+    /// Whether no role fires the trigger `name`, folded, on `table`.
+    pub(crate) fn holds(&self, table: &TableKey, name: &str) -> bool {
+        self.roles(table, name).is_some_and(RoleSet::is_every)
+    }
+
+    /// The triggers other roles never fire in `self` than in `other`.
     pub(crate) fn flipped<'u>(
         &'u self,
         other: &'u Self,
     ) -> impl Iterator<Item = &'u (TableKey, String)> {
-        self.0.symmetric_difference(&other.0)
+        self.0
+            .iter()
+            .filter(|(trigger, roles)| other.0.get(*trigger) != Some(*roles))
+            .map(|(trigger, _)| trigger)
+            .chain(other.0.keys().filter(|trigger| !self.0.contains_key(*trigger)))
     }
 }
 
-/// The triggers of `schema` no acting role the translation serves ever fires,
+/// The triggers of `schema` an acting role the translation serves never fires,
 /// none when no acting role is named, kept in the batch cache.
 ///
 /// # Errors
@@ -69,15 +86,22 @@ pub(crate) fn unfired<DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
 ) -> Result<Rc<Unfired>, Error> {
     let roles = session_variable::served_roles(schema, options)?;
-    let Some((first, others)) = roles.split_first() else { return Ok(Rc::default()) };
+    if roles.is_empty() {
+        return Ok(Rc::default());
+    }
     let at = address(schema);
     if let Some(kept) = options.batch_cache().borrow().unfired_triggers.get(&at) {
         return Ok(Rc::clone(kept));
     }
-    let mut unfired = read(schema, first, options)?;
-    for role in others {
-        let Unfired(also) = read(schema, role, options)?;
-        unfired.0.retain(|trigger| also.contains(trigger));
+    let mut unfired = Unfired::default();
+    for (position, role) in roles.iter().enumerate() {
+        for trigger in read(schema, role, options)? {
+            unfired
+                .0
+                .entry(trigger)
+                .or_insert_with(|| RoleSet::empty(roles.len()))
+                .insert(position);
+        }
     }
     let unfired = Rc::new(unfired);
     let mut cache = options.batch_cache().borrow_mut();
@@ -87,17 +111,19 @@ pub(crate) fn unfired<DB: sql_traits::traits::DatabaseLike>(
     Ok(unfired)
 }
 
-/// Whether the acting role never fires `trigger` of `schema`.
+/// The roles that never fire `trigger` of `schema`, `None` where every role
+/// fires it.
 ///
 /// # Errors
 ///
 /// Fails as [`unfired`] does.
-pub(crate) fn is_unfired<DB: sql_traits::traits::DatabaseLike>(
-    trigger: &CreateTrigger,
+pub(crate) fn never_firing<DB: sql_traits::traits::DatabaseLike>(
+    trigger: &impl TriggerLike,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
-) -> Result<bool, Error> {
-    Ok(unfired(schema, options)?.holds(&table_key(&trigger.table_name), &folded(&trigger.name)))
+) -> Result<Option<RoleSet>, Error> {
+    let (table, name) = trigger_key(trigger);
+    Ok(unfired(schema, options)?.roles(&table, &name).cloned())
 }
 
 /// The triggers `role` never fires in `schema`, of those
@@ -110,7 +136,7 @@ fn read<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     role: &Role<DB>,
     options: &TranslationContext<'_, DB>,
-) -> Result<Unfired, Error> {
+) -> Result<BTreeSet<(TableKey, String)>, Error> {
     // The relations, folded, a write the role makes reaches, so that every
     // trigger on one fires.
     let mut reached = BTreeSet::new();
@@ -119,7 +145,7 @@ fn read<DB: sql_traits::traits::DatabaseLike>(
             continue;
         }
         let Ok(Some(written)) = function_writes(function, schema, options) else {
-            return Ok(Unfired::default());
+            return Ok(BTreeSet::new());
         };
         reached.extend(written);
     }
@@ -183,7 +209,7 @@ fn read<DB: sql_traits::traits::DatabaseLike>(
             let Some(function) = &trigger.function else { continue };
             let Some(function) = trigger_function(schema, function)? else { continue };
             let Ok(Some(written)) = function_writes(function, schema, options) else {
-                return Ok(Unfired::default());
+                return Ok(BTreeSet::new());
             };
             reached.extend(written);
         }
@@ -199,7 +225,7 @@ fn read<DB: sql_traits::traits::DatabaseLike>(
         .filter(|(_, fired)| **fired)
         .map(|(trigger, _)| key(trigger))
         .collect();
-    Ok(Unfired(triggers.iter().map(key).filter(|key| !fired.contains(key)).collect()))
+    Ok(triggers.iter().map(key).filter(|key| !fired.contains(key)).collect())
 }
 
 /// Whether a write `role` makes fires `trigger`, its table being reached or

@@ -94,6 +94,15 @@ impl RoleSet {
     }
 }
 
+/// Whether each role is held by `left` or `right`, `None` holding none.
+pub(crate) fn covers_every(left: Option<&RoleSet>, right: Option<&RoleSet>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.union(right).is_every(),
+        (Some(held), None) | (None, Some(held)) => held.is_every(),
+        (None, None) => false,
+    }
+}
+
 /// `items` gathered under the equal sets of roles they are paired with, in
 /// the order each set first comes, leaving out those paired with no role.
 pub(crate) fn by_roles<T>(items: impl IntoIterator<Item = (RoleSet, T)>) -> Vec<(RoleSet, Vec<T>)> {

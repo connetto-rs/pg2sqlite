@@ -17,7 +17,7 @@ use alloc::{
     rc::Rc,
     sync::Arc,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use diesel::{
     connection::SimpleConnection,
@@ -25,7 +25,7 @@ use diesel::{
     prelude::*,
     result::Error as DieselError,
     serialize::{self, IsNull, Output, ToSql},
-    sql_types::{Binary, Bool, Nullable, Text},
+    sql_types::{Binary, Bool, Integer, Nullable, Text},
     sqlite::{Sqlite, SqliteFunctionBehavior, SqliteType, SqliteValue},
 };
 use pg_diesel::PgDieselDatabase;
@@ -712,6 +712,14 @@ fn register_functions(
                 hyphenated(&minted.mint_uuid())
             })?;
         }
+    }
+    if let Some(name) = options.get_server_derived_write_function() {
+        let open = AtomicI32::new(0);
+        connection.register_sql_function::<Integer, Integer, _, _, _>(
+            name,
+            volatile,
+            move |step: i32| open.fetch_add(step, Ordering::Relaxed) + step,
+        )?;
     }
     if let Some(functions) = options.get_jsonb_functions() {
         functions.register(connection)?;

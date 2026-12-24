@@ -172,8 +172,17 @@ fn register_left_out_triggers<DB: crate::catalog::Catalog>(
 ) {
     use sql_traits::traits::TriggerLike;
 
-    use crate::impls::derived_writes::{left_to_server, written_trigger_function};
+    use crate::impls::{
+        derived_writes::{left_to_server, written_trigger_function},
+        role_set::{RoleSet, covers_every},
+        translator_impls::unfired::never_firing,
+    };
 
+    // One left to the server for every role firing it is left off whole.
+    let whole = |left: RoleSet, never: Result<Option<RoleSet>, crate::errors::Error>| {
+        let never = never.ok().flatten();
+        if covers_every(Some(&left), never.as_ref()) { left.every() } else { left }
+    };
     let mut left_out = Vec::new();
     if let Some(schema) = initial_schema {
         for trigger in schema.triggers() {
@@ -183,7 +192,8 @@ fn register_left_out_triggers<DB: crate::catalog::Catalog>(
                 schema,
                 context,
             ) {
-                left_out.push((trigger.name().to_owned(), left.roles));
+                let roles = whole(left.roles, never_firing(trigger, schema, context));
+                left_out.push((trigger.name().to_owned(), roles));
             }
         }
     }
@@ -196,7 +206,8 @@ fn register_left_out_triggers<DB: crate::catalog::Catalog>(
                 context,
             )
         {
-            left_out.push((last_ident_value_or_display(&trigger.name), left.roles));
+            let roles = whole(left.roles, never_firing(trigger, &*snapshots.schema, context));
+            left_out.push((last_ident_value_or_display(&trigger.name), roles));
         }
     }
     for (name, roles) in left_out {
@@ -222,7 +233,6 @@ fn register_unfired_triggers<DB: crate::catalog::Catalog>(
         options::{TableTrigger, stored_table_trigger, written_table_trigger},
     };
 
-    context.record_every_trigger(statements, initial_schema);
     let (mut ever, mut fired) = (BTreeSet::new(), BTreeSet::new());
     let mut read = |triggers: &[TableTrigger], schema: &DB| {
         if triggers.is_empty() {
@@ -1877,6 +1887,7 @@ impl Pg2Sqlite {
         if starting.is_none() || serves_every_role {
             crate::impls::translator_impls::withheld::check_generated_columns(&*schema, context)?;
         }
+        context.record_every_trigger(statements, starting);
         register_left_out_triggers(statements, &snapshots, starting, context);
         register_unfired_triggers(statements, &snapshots, starting, context);
         if let Some(schema) = starting {
