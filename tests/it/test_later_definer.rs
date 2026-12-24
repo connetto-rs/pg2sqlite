@@ -103,6 +103,18 @@ fn an_invoker_body_is_held_to_the_acting_roles_grants() {
 }
 
 #[test]
+fn a_definer_body_writes_as_the_owner_given_after_its_trigger() {
+    let definer =
+        SCHEMA.replacen("LANGUAGE plpgsql SET", "LANGUAGE plpgsql SECURITY DEFINER SET", 1);
+    let mut connection =
+        replica(&format!("{definer}\nALTER FUNCTION audit_entry() OWNER TO auditor;"));
+    connection.batch_execute("INSERT INTO entries VALUES (1)").expect("auditor writes audit");
+    let audited: Vec<(i32, Option<String>)> =
+        audit::table.select((audit::entry, audit::actor)).load(&mut connection).expect("audit");
+    assert_eq!(audited, [(1, Some("auditor".to_owned()))]);
+}
+
+#[test]
 fn a_body_made_definer_writes_as_its_owner() {
     let mut connection = replica(&format!("{SCHEMA}\n{MADE_DEFINER}"));
     connection.batch_execute("INSERT INTO entries VALUES (1)").expect("auditor writes audit");
