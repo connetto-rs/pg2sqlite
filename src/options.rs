@@ -17,6 +17,7 @@ use crate::{
     impls::{
         request_zone::{RequestZone, ZoneUnavailable},
         role_set::RoleSet,
+        stored_triggers::StoredTriggers,
         translator_impls::{
             array::WholeRow,
             definer_helper::SharedSets,
@@ -265,9 +266,9 @@ pub(crate) struct PrewalkCatalogs {
     fts_indexes: Vec<(String, String)>,
     declared_object_names: Vec<String>,
     trigger_function_names: Vec<String>,
-    /// The names of the triggers the replica leaves to the server, each with
-    /// the roles it does so for. One left for every role never reaches
-    /// SQLite.
+    /// The names of the triggers of the batch the replica leaves to the server,
+    /// each with the roles it does so for. One left for every role never
+    /// reaches SQLite.
     left_out_triggers: Vec<(String, RoleSet)>,
     /// The triggers, by table and folded name, the acting role fires in no
     /// schema of the batch holding them.
@@ -481,6 +482,8 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// What answers the sets of helper calls against the schemas the
     /// translation holds alive.
     helper_sets: Option<&'a dyn HelperSets<DB>>,
+    /// The triggers of the schema the batch starts from.
+    stored_triggers: Option<&'a StoredTriggers<'a, DB>>,
     /// Where the statement being reversed collects the type each placeholder
     /// position fixes, by the placeholder's source location.
     parameter_sink: Option<&'a ParameterSink>,
@@ -584,6 +587,7 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     declaration: Option<Declaration<'a, DB>>,
     inserting_into: InsertingInto<'a>,
     helper_sets: Option<&'a dyn HelperSets<DB>>,
+    stored_triggers: Option<&'a StoredTriggers<'a, DB>>,
     parameter_sink: Option<&'a ParameterSink>,
     settled: bool,
 }
@@ -614,6 +618,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             declaration: context.declaration,
             inserting_into: context.inserting_into,
             helper_sets: context.helper_sets,
+            stored_triggers: context.stored_triggers,
             parameter_sink: context.parameter_sink,
             settled: context.settled,
         }
@@ -652,6 +657,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             declaration: self.declaration,
             inserting_into: self.inserting_into,
             helper_sets: self.helper_sets,
+            stored_triggers: self.stored_triggers,
             parameter_sink: self.parameter_sink,
             settled: self.settled,
         }
@@ -689,6 +695,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             declaration: None,
             inserting_into: InsertingInto::default(),
             helper_sets: None,
+            stored_triggers: None,
             parameter_sink: None,
             settled: false,
         }
@@ -724,6 +731,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// The same context answering the sets of helper calls with `sets`.
     pub(crate) fn with_helper_sets(mut self, sets: Option<&'a dyn HelperSets<DB>>) -> Self {
         self.helper_sets = sets;
+        self
+    }
+
+    /// The same context translating a batch that starts from the schema holding
+    /// `triggers`.
+    pub(crate) fn with_stored_triggers(
+        mut self,
+        triggers: Option<&'a StoredTriggers<'a, DB>>,
+    ) -> Self {
+        self.stored_triggers = triggers;
         self
     }
 
@@ -1108,6 +1125,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             declaration: None,
             inserting_into: self.inserting_into,
             helper_sets: self.helper_sets,
+            stored_triggers: self.stored_triggers,
             parameter_sink: None,
             settled: self.settled,
         })
@@ -1514,10 +1532,17 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.catalogs.to_mut().left_out_triggers.push((name, roles));
     }
 
+    /// Whether the replica leaves a trigger named `name` to the server for
+    /// roles `asked` accepts.
+    fn leaves_for(&self, name: &str, asked: impl Fn(&RoleSet) -> bool) -> bool {
+        self.catalogs.left_out_triggers.iter().any(|(left, roles)| left == name && asked(roles))
+            || self.stored_triggers.is_some_and(|stored| stored.left(name).iter().any(&asked))
+    }
+
     /// Whether the replica leaves the trigger `name` to the server for every
     /// role.
     fn leaves_to_server(&self, name: &str) -> bool {
-        self.catalogs.left_out_triggers.iter().any(|(left, roles)| left == name && roles.is_every())
+        self.leaves_for(name, RoleSet::is_every)
     }
 
     /// Whether the replica leaves the trigger `name` to the server for the
@@ -1525,9 +1550,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// its table [splits](Self::splits_trigger_of) them.
     pub(crate) fn leaves_to_server_in_force(&self, name: &str) -> bool {
         let position = self.position_in_force();
-        self.catalogs.left_out_triggers.iter().any(|(left, roles)| {
-            left == name
-                && position.map_or_else(|| roles.is_every(), |position| roles.holds(position))
+        self.leaves_for(name, |roles| {
+            position.map_or_else(|| roles.is_every(), |position| roles.holds(position))
         })
     }
 
@@ -1537,7 +1561,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.batch_triggers().iter().any(|trigger| {
             trigger.table == *key
                 && !self.leaves_to_server(&trigger.name)
-                && self.catalogs.left_out_triggers.iter().any(|(left, _)| *left == trigger.name)
+                && self.leaves_for(&trigger.name, |_| true)
         })
     }
 
@@ -1915,6 +1939,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             declaration: None,
             inserting_into: InsertingInto::default(),
             helper_sets: None,
+            stored_triggers: None,
             parameter_sink: None,
             settled: false,
         }

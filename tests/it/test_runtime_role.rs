@@ -305,6 +305,49 @@ fn statements_over_a_schema_read_the_function() {
     assert!(sql.contains("request_role()"), "{sql}");
 }
 
+/// The replica of `members_keep_admin`'s table holds the rows a role reads, so
+/// the server checks what the trigger's owner reads past them.
+#[test]
+fn a_commit_over_a_schema_drains_the_checks_the_replica_queues() {
+    let left_to_server = "
+        CREATE ROLE checker BYPASSRLS;
+        CREATE TABLE members (org INT, member TEXT, admin BOOLEAN, PRIMARY KEY (org, member));
+        ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY members_own ON members USING (member = current_user);
+        GRANT SELECT, DELETE ON members TO alice, bob;
+        GRANT SELECT ON members TO checker;
+        CREATE FUNCTION keep_an_admin() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM public.members WHERE org = OLD.org AND admin) THEN
+            RAISE EXCEPTION 'organization % would lose its last admin', OLD.org;
+          END IF;
+          RETURN NULL;
+        END $$;
+        ALTER FUNCTION keep_an_admin() OWNER TO checker;
+        CREATE CONSTRAINT TRIGGER members_keep_admin AFTER DELETE ON members
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION keep_an_admin();";
+    let kept = "
+        CREATE FUNCTION admins_stay() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF OLD.admin THEN RAISE EXCEPTION 'an admin stays'; END IF;
+          RETURN NULL;
+        END $$;
+        CREATE CONSTRAINT TRIGGER members_stay AFTER DELETE ON members
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION admins_stay();";
+    for (triggers, drains) in
+        [(left_to_server.to_owned(), false), (format!("{left_to_server}{kept}"), true)]
+    {
+        let schema = batch(&triggers).batch().build_schema().expect("schema");
+        let script = Pg2Sqlite::default()
+            .sql("BEGIN; DELETE FROM members WHERE org = 1; DELETE FROM members; COMMIT;")
+            .expect("parse")
+            .translate_with_schema(&schema, &options())
+            .expect("translates");
+        assert_eq!(!script.before_commit.is_empty(), drains, "{}", joined(&script));
+    }
+}
+
 #[test]
 fn the_manifest_is_the_one_each_role_gets() {
     let sql = format!(
