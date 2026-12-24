@@ -1092,6 +1092,26 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         })
     }
 
+    /// Whether no query, body or statement encloses what is translated next,
+    /// so an expression reads the options, the schemas and the flags alone.
+    pub(crate) fn stands_alone(&self) -> bool {
+        self.scope.is_none()
+            && self.outer.is_none()
+            && self.with.is_none()
+            && self.variables.is_empty()
+            && self.parameter_types.is_empty()
+            && self.withheld.is_none()
+            && self.running_as.is_none()
+            && self.dispatcher_owner.is_none()
+            && self.inlined_body.is_none()
+            && self.trigger_rows.is_none()
+            && self.firing_roles.is_none()
+            && self.locked.is_empty()
+            && !self.locks_whole_query
+            && self.inserting_into.is_none()
+            && self.parameter_sink.is_none()
+    }
+
     /// What the batch's translation worked out so far, kept for the schemas
     /// it holds alive.
     pub(crate) fn batch_cache(
