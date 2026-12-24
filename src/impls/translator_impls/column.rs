@@ -554,7 +554,7 @@ fn integer_range_bound<DB: sql_traits::traits::DatabaseLike>(
 /// It is dialect-specific in the AST, so it carries its keyword as a token
 /// and must be emitted immediately after `PRIMARY KEY`, which is the only
 /// place SQLite's grammar takes it.
-fn autoincrement_option() -> ColumnOptionDef {
+pub(crate) fn autoincrement_option() -> ColumnOptionDef {
     ColumnOptionDef {
         name: None,
         option: ColumnOption::DialectSpecific(vec![sqlparser::tokenizer::Token::make_keyword(

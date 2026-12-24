@@ -8,9 +8,10 @@
 //! table for the duration of the `UPDATE`, with the event the body runs
 //! after, and every `BEFORE` or `AFTER UPDATE` trigger fires only on a row
 //! the marker table does not hold, since PostgreSQL fires no trigger for
-//! what a `BEFORE` trigger assigns. Those triggers name the marker table
-//! whether or not the table has a maintenance trigger yet, so one created
-//! later needs none of them translated again.
+//! what a `BEFORE` trigger assigns. They read the marker at `OLD.rowid`, which
+//! the body's write keeps where it moves the row. Those triggers name the
+//! marker table whether or not the table has a maintenance trigger yet, so one
+//! created later needs none of them translated again.
 //!
 //! The row-security guard on the table's `UPDATE` reads the marker too.
 //! PostgreSQL holds the row a `BEFORE INSERT` trigger returns to the `INSERT`

@@ -8,8 +8,8 @@ use sql_traits::{
     utils::identifier_resolution::identifiers_match,
 };
 use sqlparser::ast::{
-    CheckConstraint, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, Expr,
-    HiveDistributionStyle, NotNullConstraint, ObjectName, OnCommit, PrimaryKeyConstraint,
+    CheckConstraint, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, DataType,
+    Expr, HiveDistributionStyle, NotNullConstraint, ObjectName, OnCommit, PrimaryKeyConstraint,
     SqliteTableOption, Statement, TableConstraint, WithData,
 };
 
@@ -21,10 +21,11 @@ use crate::{
         derived_writes::foreign_key_left_to_server,
         object_name::{normalize_declared_relation_name_for_sqlite, unqualify_own_columns},
         translator_impls::{
-            column::{folded_primary_key, translate_column_def},
+            column::{autoincrement_option, folded_primary_key, translate_column_def},
             column_option::warn_no_inherit_dropped,
             hidden_referenced_rows::sqlite_actions,
-            trigger_slots::folded_ident,
+            replica_filled::is_filled,
+            trigger_slots::{TableKey, folded_ident},
         },
     },
     traits::translator::TranslatorWithContext,
@@ -474,6 +475,21 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
             {
                 col.options.push(ColumnOptionDef { name: None, option: ColumnOption::NotNull });
             }
+        }
+
+        // `INT` keeps a key a trigger assigns apart from the `rowid`, which the
+        // trigger and what judges the row after it find the row by. A numbered
+        // key has no other source than the `rowid`.
+        let mut keys = created_table
+            .columns
+            .iter_mut()
+            .filter(|column| pk_column_names.contains(&column.name.value));
+        if let (Some(key), None) = (keys.next(), keys.next())
+            && key.data_type == DataType::Integer(None)
+            && !key.options.contains(&autoincrement_option())
+            && is_filled(&TableKey::from(self), &key.name, schema, options)?
+        {
+            key.data_type = DataType::Int(None);
         }
 
         unqualify_own_columns(&mut created_table.columns, &self.name);

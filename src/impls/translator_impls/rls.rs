@@ -76,7 +76,7 @@ use crate::{
             column::declared_default,
             data_type::translate_data_type,
             reentry::MaintainedEvent,
-            replica_filled::filled_on,
+            replica_filled::{filled_on, moved_row, numbered_key},
         },
     },
     options::{Pg2SqliteOptions, TranslationContext},
@@ -1361,8 +1361,8 @@ impl VisitorMut for ReadInstead {
 /// # Errors
 ///
 /// Fails as [`build_write_guard`] and [`filled_on`] do, and refuses to judge
-/// the stored row of a table keeping an overlay or of one whose `rowid` a
-/// trigger assigns.
+/// the stored row of a table keeping an overlay or of one whose rows SQLite
+/// numbers by a key a trigger assigns.
 fn build_backing_guard<DB: sql_traits::traits::DatabaseLike>(
     rows: &Rows<'_, DB>,
     kind: GuardKind,
@@ -1410,21 +1410,14 @@ fn build_backing_guard<DB: sql_traits::traits::DatabaseLike>(
             table.table_name()
         )));
     }
-    let mut keys = table.primary_key_columns(schema)?;
-    if let (Some(key), None) = (keys.next(), keys.next())
+    if let Some(key) = numbered_key(table, schema)?
         && filled.iter().any(|column| column == key.column_name())
-        && matches!(
-            translate_data_type(key.data_type(schema), schema, options)?,
-            DataType::Integer(None)
-        )
     {
-        let key = key.column_name();
-        return Err(Error::forward_refusal(format!(
-            "A row-level security policy on {} reads a column a BEFORE trigger fills, which the \
-             replica judges on the stored row, and a BEFORE trigger assigns {key}, the key SQLite \
-             finds that row by, so the judgement would miss the row.",
-            table.table_name()
-        )));
+        return Err(moved_row(
+            table.table_name(),
+            key.column_name(),
+            "a row-level security policy reading a column a trigger fills",
+        ));
     }
     // Helpers reading the table are written in place, where the rewrite reaches
     // the relations they read.
