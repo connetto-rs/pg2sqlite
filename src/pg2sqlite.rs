@@ -47,7 +47,7 @@ use crate::{
             rls::generate_rls_audit_table,
             statement::is_data_movement_statement,
             table_shape,
-            trigger_follower::{Reemission, TriggerFollower},
+            trigger_follower::{Reemission, TriggerFollower, alters_row_security_alone},
             trigger_slots::{TriggerSlots, folded},
             truncation,
         },
@@ -831,18 +831,7 @@ fn keeps_bound_keys(statement: &Statement) -> bool {
         Statement::DropPolicy(drop) => drop.drop_behavior != Some(DropBehavior::Cascade),
         Statement::Revoke(revoke) => revoke.cascade != Some(CascadeOption::Cascade),
         Statement::RevokeRole(revoke) => revoke.cascade != Some(CascadeOption::Cascade),
-        Statement::AlterTable(alter_table) => {
-            alter_table.operations.iter().all(|operation| {
-                matches!(
-                    operation,
-                    AlterTableOperation::EnableRowLevelSecurity
-                        | AlterTableOperation::DisableRowLevelSecurity
-                        | AlterTableOperation::ForceRowLevelSecurity
-                        | AlterTableOperation::NoForceRowLevelSecurity
-                        | AlterTableOperation::OwnerTo { .. }
-                )
-            })
-        }
+        Statement::AlterTable(alter_table) => alters_row_security_alone(alter_table),
         _ => false,
     }
 }

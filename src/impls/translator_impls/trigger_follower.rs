@@ -1,18 +1,18 @@
 //! Re-emits each live trigger whose translation a later change to its table, a
-//! relation or function its body reaches, its own function, or the tables
-//! exempting the owner a definer body runs as alters, since PostgreSQL
+//! relation or function its body reaches, its own function, or the attributes
+//! or memberships of the owner a definer body runs as alters, since PostgreSQL
 //! resolves a trigger body where it runs.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 
 use sqlparser::ast::{
-    AlterFunction, AlterFunctionOperation, AlterFunctionSignature, AlterRoleOperation,
+    AlterFunction, AlterFunctionOperation, AlterFunctionSignature, AlterRoleOperation, AlterTable,
     AlterTableOperation, CreateTrigger, DropTrigger, ObjectName, RoleOption, Statement,
     TriggerEvent,
 };
 
 use super::{
-    definer::{exempt_somewhere, exempting_tables},
+    definer::exempting_tables,
     hidden_referenced_rows::body_statement_keys::Captures,
     plpgsql::{BodyReach, ReadBodies, body_reach},
     trigger_slots::{TableKey, folded, renamed_owner, table_key},
@@ -91,68 +91,60 @@ struct Touched {
     /// translation of a trigger whose body writes one, or of a trigger on one
     /// with an `UPDATE OF` list, reads.
     trigger_tables: BTreeSet<String>,
-    /// The functions it creates, replaces, or changes the owner or attributes
-    /// of, folded.
+    /// The functions it creates, replaces, or changes the attributes of,
+    /// folded. A translation reads their owners from the batch's schema, which
+    /// holds each function's last one.
     functions: BTreeSet<String>,
-    /// How it can change which tables' row-level security exempts a role,
-    /// which decides whether a `SECURITY DEFINER` body runs as its owner.
-    exemptions: Option<Exemptions>,
+    /// Whether it changes a role's attributes or memberships, and so which
+    /// tables' row-level security exempts it, which decides whether a
+    /// `SECURITY DEFINER` body runs as its owner.
+    exemptions: bool,
     /// Whether body statements start or stop checking captured keys, which
     /// every body writing a table reads.
     body_keys: bool,
 }
 
-/// What an event can change about which tables' row-level security exempts a
-/// role.
-#[derive(Clone, Copy)]
-enum Exemptions {
-    /// The row-level security or owner of the tables it names.
-    Tables,
-    /// A role's attributes or memberships, which reach every table.
-    Roles,
+/// Whether `alter` changes a table's row-level security or owner alone, which
+/// a translation reads from the batch's schema, and so as the batch leaves
+/// them.
+pub(crate) fn alters_row_security_alone(alter: &AlterTable) -> bool {
+    alter.operations.iter().all(|operation| {
+        matches!(
+            operation,
+            AlterTableOperation::EnableRowLevelSecurity
+                | AlterTableOperation::DisableRowLevelSecurity
+                | AlterTableOperation::ForceRowLevelSecurity
+                | AlterTableOperation::NoForceRowLevelSecurity
+                | AlterTableOperation::OwnerTo { .. }
+        )
+    })
 }
 
 /// How an event changes the tables exempting one role.
 struct ExemptionChange {
     /// Whether some table exempts the role on one side of the event only.
     somewhere: bool,
-    /// The tables, folded, exempting the role on one side only, worked out for
-    /// a role event alone. A table event changes only the tables it names,
-    /// which reach a trigger as relations.
+    /// The tables, folded, exempting the role on one side only.
     tables: BTreeSet<String>,
 }
 
-impl Exemptions {
-    /// How the event changes the tables exempting the role stored as
-    /// `owner`, from `before` to `after`.
-    fn change<DB: sql_traits::traits::DatabaseLike>(
-        self,
+impl ExemptionChange {
+    /// How an event changes the tables exempting the role stored as `owner`,
+    /// from `before` to `after`.
+    fn of<DB: sql_traits::traits::DatabaseLike>(
         owner: &str,
         (before, after): (&DB, &DB),
-    ) -> Result<ExemptionChange, Error> {
-        match self {
-            Self::Tables => {
-                let somewhere = |schema: &DB| {
-                    schema.role(owner).map_or(Ok(false), |role| exempt_somewhere(role, schema))
-                };
-                Ok(ExemptionChange {
-                    somewhere: somewhere(before)? != somewhere(after)?,
-                    tables: BTreeSet::new(),
-                })
-            }
-            Self::Roles => {
-                let tables = |schema: &DB| {
-                    schema
-                        .role(owner)
-                        .map_or_else(|| Ok(BTreeSet::new()), |role| exempting_tables(role, schema))
-                };
-                let (before, after) = (tables(before)?, tables(after)?);
-                Ok(ExemptionChange {
-                    somewhere: before.is_empty() != after.is_empty(),
-                    tables: before.symmetric_difference(&after).cloned().collect(),
-                })
-            }
-        }
+    ) -> Result<Self, Error> {
+        let tables = |schema: &DB| {
+            schema
+                .role(owner)
+                .map_or_else(|| Ok(BTreeSet::new()), |role| exempting_tables(role, schema))
+        };
+        let (before, after) = (tables(before)?, tables(after)?);
+        Ok(Self {
+            somewhere: before.is_empty() != after.is_empty(),
+            tables: before.symmetric_difference(&after).cloned().collect(),
+        })
     }
 }
 
@@ -160,23 +152,8 @@ impl Touched {
     fn of(event: &Statement) -> Option<Self> {
         let folded_names = |names: &[&ObjectName]| names.iter().map(|name| folded(name)).collect();
         let touched = match event {
-            Statement::AlterTable(alter) => {
-                let relations = folded_names(&[&alter.name]);
-                let exemptions = alter
-                    .operations
-                    .iter()
-                    .any(|operation| {
-                        matches!(
-                            operation,
-                            AlterTableOperation::EnableRowLevelSecurity
-                                | AlterTableOperation::DisableRowLevelSecurity
-                                | AlterTableOperation::ForceRowLevelSecurity
-                                | AlterTableOperation::NoForceRowLevelSecurity
-                                | AlterTableOperation::OwnerTo { .. }
-                        )
-                    })
-                    .then_some(Exemptions::Tables);
-                Self { relations, exemptions, ..Self::default() }
+            Statement::AlterTable(alter) if !alters_row_security_alone(alter) => {
+                Self { relations: folded_names(&[&alter.name]), ..Self::default() }
             }
             Statement::CreateTable(create) => {
                 Self { relations: folded_names(&[&create.name]), ..Self::default() }
@@ -198,8 +175,7 @@ impl Touched {
             }
             Statement::AlterFunction(AlterFunction {
                 signature: AlterFunctionSignature::Function(function),
-                operation:
-                    AlterFunctionOperation::OwnerTo(_) | AlterFunctionOperation::Actions { .. },
+                operation: AlterFunctionOperation::Actions { .. },
             }) => Self { functions: folded_names(&[&function.name]), ..Self::default() },
             Statement::AlterRole {
                 operation: AlterRoleOperation::WithOptions { options }, ..
@@ -210,10 +186,10 @@ impl Touched {
                 )
             }) =>
             {
-                Self { exemptions: Some(Exemptions::Roles), ..Self::default() }
+                Self { exemptions: true, ..Self::default() }
             }
             Statement::GrantRole(_) | Statement::RevokeRole(_) => {
-                Self { exemptions: Some(Exemptions::Roles), ..Self::default() }
+                Self { exemptions: true, ..Self::default() }
             }
             _ => return None,
         };
@@ -259,10 +235,12 @@ impl Touched {
             {
                 return Ok(true);
             }
-            let Some(exemptions) = self.exemptions else { continue };
+            if !self.exemptions {
+                continue;
+            }
             for owner in &reach.definers {
                 if !owners.contains_key(owner) {
-                    owners.insert(owner.clone(), exemptions.change(owner, (before, after))?);
+                    owners.insert(owner.clone(), ExemptionChange::of(owner, (before, after))?);
                 }
                 if owners.get(owner).is_some_and(|change| {
                     change.somewhere || !change.tables.is_disjoint(&reach.relations)
@@ -475,4 +453,41 @@ fn created_triggers(rendered: &[Statement]) -> Vec<ObjectName> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+    use super::TriggerFollower;
+
+    fn is_event(sql: &str) -> bool {
+        let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("one statement");
+        TriggerFollower::is_event(&statements[0])
+    }
+
+    /// A translation reads a function's owner from the whole batch and the
+    /// names of its body where the statement stands.
+    #[test]
+    fn only_the_attributes_of_a_function_translate_its_triggers_again() {
+        assert!(!is_event("ALTER FUNCTION audit() OWNER TO auditor"));
+        assert!(is_event("ALTER FUNCTION audit() SET search_path = 'log'"));
+    }
+
+    /// A translation reads row-level security and table owners from the whole
+    /// batch and a table's columns where the statement stands.
+    #[test]
+    fn only_the_shape_of_a_table_translates_its_triggers_again() {
+        for operation in [
+            "ENABLE ROW LEVEL SECURITY",
+            "DISABLE ROW LEVEL SECURITY",
+            "FORCE ROW LEVEL SECURITY",
+            "NO FORCE ROW LEVEL SECURITY",
+            "OWNER TO auditor",
+        ] {
+            assert!(!is_event(&format!("ALTER TABLE entries {operation}")), "{operation}");
+            let mixed = format!("ALTER TABLE entries {operation}, ADD COLUMN actor TEXT");
+            assert!(is_event(&mixed), "{mixed}");
+        }
+    }
 }

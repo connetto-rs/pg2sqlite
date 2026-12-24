@@ -943,24 +943,11 @@ fn exempting<'s, DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// Whether row-level security on some table exempts `owner`, so a body running
-/// as `owner` stands on [`STACK`] for the guards that let it through.
-///
-/// # Errors
-///
-/// Returns the error looking up a table's row-level security returns.
-pub(crate) fn exempt_somewhere<DB: sql_traits::traits::DatabaseLike>(
-    owner: &Role<DB>,
-    schema: &DB,
-) -> Result<bool, Error> {
-    Ok(exempting(ActionOwner::Declared(owner), schema).next().transpose()?.is_some())
-}
-
 /// The tables, folded, whose row-level security exempts `owner`.
 ///
 /// # Errors
 ///
-/// As [`exempt_somewhere`].
+/// Returns the error looking up a table's row-level security returns.
 pub(crate) fn exempting_tables<DB: sql_traits::traits::DatabaseLike>(
     owner: &Role<DB>,
     schema: &DB,
