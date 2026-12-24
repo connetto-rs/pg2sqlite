@@ -2119,6 +2119,10 @@ impl Pg2SqliteOptions {
     /// `SET ROLE`, so it is refused when the acting role is the login role,
     /// which a request may act as without one.
     ///
+    /// The translation is refused where the role reads a generated column
+    /// without the columns it is computed from, which a row delivered to it
+    /// holds as `NULL`.
+    ///
     /// The role has to be one of the acting roles of the deployment passed
     /// with [`with_deployment`](Self::with_deployment), declared in the
     /// schema.

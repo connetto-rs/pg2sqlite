@@ -1865,6 +1865,11 @@ impl Pg2Sqlite {
             .batch_cache()
             .borrow_mut()
             .keep_for(starting.into_iter().chain([&*schema]).chain(snapshots.schemas()));
+        // `for_every_role` checks a runtime role function's roles once for all
+        // passes, and a batch translated against a schema declares no column.
+        if starting.is_none() && options.get_runtime_role_function().is_none() {
+            crate::impls::translator_impls::withheld::check_generated_columns(&*schema, context)?;
+        }
         register_left_out_triggers(statements, &snapshots, starting, context);
         register_unfired_triggers(statements, &snapshots, starting, context);
         populate_prewalk_catalogs(statements, &snapshots, starting, context);
