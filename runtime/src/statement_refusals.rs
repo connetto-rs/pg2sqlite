@@ -24,6 +24,12 @@ use core::cmp::Ordering;
 /// The table a translation records the refusals in.
 pub const TABLE: &str = "pg2sqlite_statement_refusals";
 
+/// The `WITH` query a translated full-text search reads its index in.
+///
+/// `Authorizer` passes every read made under this name, so a translation
+/// refuses a source that gives it to a query or a view of its own.
+pub const FULL_TEXT_SEARCH: &str = "pg2sqlite_full_text_search";
+
 /// What a statement does with a relation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Command {
@@ -176,6 +182,15 @@ impl StatementRefusals {
         self.triggers.binary_search_by(|trigger| caseless(trigger, name))
     }
 
+    /// The message refusing a read of every column of a relation named
+    /// `relation`, in whichever database.
+    #[cfg(feature = "diesel")]
+    fn unreadable_whole(&self, relation: &str) -> Option<&str> {
+        self.unreadable(relation)
+            .filter(|refused| refused.column.is_none())
+            .map(|refused| refused.message.as_str())
+    }
+
     /// The first refusal of a read of a relation named `relation`, in
     /// whichever database, the one naming no column when there is one.
     #[cfg(feature = "diesel")]
@@ -225,7 +240,7 @@ mod with_diesel {
         sqlite::{AuthorizerContext, AuthorizerDecision, SqliteConnection, authorizer},
     };
 
-    use super::{Access, Command, StatementRefusals, TABLE, caseless};
+    use super::{Access, Command, FULL_TEXT_SEARCH, StatementRefusals, TABLE, caseless};
 
     diesel::table! {
         /// The refusals a translation records, [`TABLE`]. A row naming a role
@@ -345,6 +360,14 @@ mod with_diesel {
     /// whichever the statement names, so the authorizer refuses the second
     /// read of a column. An `UPDATE` of a view with a `FROM` reads once the
     /// columns it names, so one the role may not read passes there.
+    ///
+    /// The FTS5 or `vec0` table indexing a column the role may not read is
+    /// refused whole. A translated full-text search still reads it, held to the
+    /// columns it searches.
+    ///
+    /// SQLite names no database for a read of no column, as `count(*)`, so a
+    /// relation of any database, or a `WITH` query, named like one the role may
+    /// read no column of is refused there too.
     ///
     /// It holds the refusals recorded when it was loaded, so a connection
     /// loads it again when its role changes, and after running a translation
@@ -481,17 +504,24 @@ mod with_diesel {
         /// under its own name as the accessor.
         fn judge_read(&self, read: authorizer::Read<'_>, judged: &mut Judged) -> Option<&str> {
             let relation = read.table?;
+            if read.accessor.is_some_and(|accessor| caseless(accessor, FULL_TEXT_SEARCH).is_eq()) {
+                return None;
+            }
             let writing = judged.written.as_mut().filter(|written| {
                 read.accessor.is_some_and(|accessor| caseless(accessor, &written.view).is_eq())
             });
-            if let Some(message) = read.database.and_then(|database| {
-                self.refusals.refusal(Access {
-                    database,
-                    relation,
-                    command: Command::Select,
-                    column: read.column.filter(|column| !column.is_empty()),
-                })
-            }) {
+            let refused = match read.database {
+                Some(database) => {
+                    self.refusals.refusal(Access {
+                        database,
+                        relation,
+                        command: Command::Select,
+                        column: read.column.filter(|column| !column.is_empty()),
+                    })
+                }
+                None => self.refusals.unreadable_whole(relation),
+            };
+            if let Some(message) = refused {
                 if read.accessor.is_some_and(|accessor| self.refusals.trigger(accessor).is_ok()) {
                     return None;
                 }
@@ -513,10 +543,7 @@ mod with_diesel {
             if writing.is_some() || judged.in_trigger {
                 return None;
             }
-            self.refusals
-                .unreadable(read.accessor?)
-                .filter(|refused| refused.column.is_none())
-                .map(|refused| refused.message.as_str())
+            self.refusals.unreadable_whole(read.accessor?)
         }
 
         /// The message PostgreSQL refuses the statement `error` reports with,

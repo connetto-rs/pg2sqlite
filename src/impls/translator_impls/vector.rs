@@ -47,7 +47,7 @@ use crate::{
         },
         object_name::{
             last_ident, quote_identifier, quoted_ident, resolve_translation_table,
-            sync_trigger_name,
+            sync_trigger_name, vector_table_name,
         },
         query_builder::{make_query, make_simple_select},
         translator_impls::rls::resolve_trigger_table_name,
@@ -359,7 +359,7 @@ pub fn generate_vec0_statements<DB: sql_traits::traits::DatabaseLike>(
             });
             continue;
         }
-        let vec_table_name = format!("{table_name}_{}_vec", vec_col.column_name);
+        let vec_table_name = vector_table_name(&table_name, &vec_col.column_name);
 
         let create_vec0 = create_vec0_virtual_table(&vec_table_name, &pk_column, vec_col);
         statements.push(create_vec0);

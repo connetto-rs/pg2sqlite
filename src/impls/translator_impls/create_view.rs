@@ -61,6 +61,10 @@ impl TranslatorWithContext for CreateView {
             return Err(Error::forward_refusal("CREATE OR ALTER VIEW is not supported in SQLite"));
         }
 
+        if let Some(name) = crate::impls::object_name::last_ident(&self.name) {
+            crate::impls::privileges::statement_refusals::refuse_search_name(name)?;
+        }
+
         if self.secure {
             return Err(Error::forward_refusal("SECURE VIEW is not supported in SQLite"));
         }

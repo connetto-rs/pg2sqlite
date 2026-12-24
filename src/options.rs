@@ -1381,6 +1381,15 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.catalogs.fts_indexes.iter().any(|(t, c)| *t == table && *c == column)
     }
 
+    /// The columns of `table` its FTS5 index holds, lowercased.
+    pub(crate) fn fts_columns<'c>(&'c self, table: &'c str) -> impl Iterator<Item = &'c str> {
+        self.catalogs
+            .fts_indexes
+            .iter()
+            .filter(move |(indexed, _)| indexed.eq_ignore_ascii_case(table))
+            .map(|(_, column)| column.as_str())
+    }
+
     /// Records `name` as a declared SQLite object name, lowercased and
     /// idempotent so [`Self::has_declared_object_name`] matches
     /// case-insensitively as SQLite does.

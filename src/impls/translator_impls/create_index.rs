@@ -241,8 +241,14 @@ impl<'db> FtsKey<'db> {
     }
 
     /// The condition that the row `key_reference` names a key column of is
-    /// among the rows `matching` answers the FTS5 rowids of.
-    pub(crate) fn matched_by(&self, key_reference: impl Fn(&str) -> Expr, matching: Query) -> Expr {
+    /// among the rows `matching` answers the FTS5 rowids of, `reading`
+    /// wrapping the query that reads the index.
+    pub(crate) fn matched_by(
+        &self,
+        key_reference: impl Fn(&str) -> Expr,
+        matching: Query,
+        reading: impl FnOnce(Query) -> Query,
+    ) -> Expr {
         let in_query = |expr: Expr, query: Query| {
             Expr::In {
                 expr: Box::new(expr),
@@ -252,7 +258,7 @@ impl<'db> FtsKey<'db> {
             }
         };
         match self {
-            Self::Rowid(column) => in_query(key_reference(column), matching),
+            Self::Rowid(column) => in_query(key_reference(column), reading(matching)),
             Self::Mapped { keys_table, columns } => {
                 let keys = make_query(
                     None,
@@ -271,7 +277,7 @@ impl<'db> FtsKey<'db> {
                     [column] => key_reference(column),
                     _ => Expr::Tuple(columns.iter().map(|column| key_reference(column)).collect()),
                 };
-                in_query(key, keys)
+                in_query(key, reading(keys))
             }
         }
     }

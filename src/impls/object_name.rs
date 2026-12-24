@@ -236,6 +236,12 @@ pub(crate) fn fts_table_name(base: &str) -> String {
     format!("{base}_fts")
 }
 
+/// The name of the `vec0` table indexing the vector column `column` of the
+/// table `base`.
+pub(crate) fn vector_table_name(base: &str, column: &str) -> String {
+    format!("{base}_{column}_vec")
+}
+
 /// What a table's name takes on to name the table pairing each row of its
 /// FTS5 index with its primary key.
 const FTS_KEYS_SUFFIX: &str = "_pg2sqlite_fts_keys";

@@ -17,6 +17,7 @@ mod test_manifest_column_storage;
 mod test_vector_edge_cases;
 mod test_vector_insert_value_wrapping;
 mod test_vector_native_compatibility;
+mod test_vector_read_privileges;
 mod test_vector_rls;
 mod test_vector_semantic;
 mod test_vector_translation;
