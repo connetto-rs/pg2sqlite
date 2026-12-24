@@ -566,3 +566,24 @@ fn a_replica_answers_the_server_derived_write_function() {
     assert_eq!(replay.refusal, None);
     assert_eq!(replay.answers[0].answer, Answer::Changed);
 }
+
+/// A read of a table the caller's role may not read answers PostgreSQL's
+/// error.
+#[test]
+fn a_denied_read_answers_the_error_of_postgresql() {
+    let case = two_role_case(
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY);
+         CREATE TABLE orders (id INTEGER PRIMARY KEY);
+         GRANT SELECT ON orders TO writer;",
+        "INSERT INTO docs (id) VALUES (1); INSERT INTO orders (id) VALUES (1);",
+    );
+    let owner = case_options(&case).expect("the case has a deployment");
+    let statement = r#"SELECT "id" FROM "orders""#;
+    let probes = ["alice", "bob"].map(|caller| Probe { caller, row: "docs:1", statement });
+    let replay = replay(&case, &owner, &probes).expect("replays");
+    assert_eq!(replay.refusal, None);
+    assert_eq!(
+        replay.answers.into_iter().map(|answer| answer.answer).collect::<Vec<_>>(),
+        [Answer::Error("permission denied for table orders".into()), Answer::Visible]
+    );
+}
