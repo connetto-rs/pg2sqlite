@@ -43,19 +43,27 @@ use crate::{
     },
 };
 
-/// Represents the result of translating a GIN/GiST index - either an FTS5
-/// virtual table or an error if the index pattern isn't supported.
-pub(crate) enum FtsTranslation {
-    /// FTS5 virtual table for full-text search
-    Fts5 { table_name: ObjectName, columns: Vec<String> },
-    /// Index pattern not supported (e.g., JSONB, arrays, spatial data)
-    Unsupported(String),
-}
-
 fn plain_argument_expr(arg: &FunctionArg) -> Option<&Expr> {
     match arg {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
         _ => None,
+    }
+}
+
+/// Whether `config` is the literal name of a text search configuration, cast
+/// to `regconfig` as a server's catalog spells it or bare.
+fn names_configuration(config: &Expr) -> bool {
+    match config {
+        Expr::Value(value) => matches!(value.value, Value::SingleQuotedString(_)),
+        Expr::Cast { expr, data_type: DataType::Custom(name, modifiers), .. } => {
+            modifiers.is_empty()
+                && last_ident_value_or_display(name).eq_ignore_ascii_case("regconfig")
+                && matches!(
+                    &**expr,
+                    Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
+                )
+        }
+        _ => false,
     }
 }
 
@@ -66,13 +74,7 @@ fn tsvector_document(function: &Function) -> Option<&Expr> {
     }
     match arguments.args.as_slice() {
         [document] => plain_argument_expr(document),
-        [config, document]
-            if matches!(
-                plain_argument_expr(config),
-                Some(Expr::Value(value))
-                    if matches!(value.value, Value::SingleQuotedString(_))
-            ) =>
-        {
+        [config, document] if plain_argument_expr(config).is_some_and(names_configuration) => {
             plain_argument_expr(document)
         }
         _ => None,
@@ -141,45 +143,40 @@ fn analyze_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
-/// Analyze a GIN/GiST index and return how to translate it as FTS5.
-pub(crate) fn analyze_fts_index<DB: sql_traits::traits::DatabaseLike>(
-    create_index: &CreateIndex,
+/// The columns the FTS5 index standing for an index over `keys` holds, each
+/// once, in the order written.
+///
+/// # Errors
+///
+/// Returns why FTS5 cannot stand for the index.
+pub(crate) fn fts_index_columns<'k, DB: sql_traits::traits::DatabaseLike>(
+    method: Option<&IndexType>,
+    keys: impl IntoIterator<Item = &'k Expr>,
     schema: &DB,
-) -> FtsTranslation {
-    let table_name = create_index.table_name.clone();
-    let index_type = match create_index.using {
+) -> Result<Vec<String>, String> {
+    let index_type = match method {
         Some(IndexType::GIN) => "GIN",
         Some(IndexType::GiST) => "GiST",
         _ => "Index",
     };
-
-    // Collect all columns from to_tsvector expressions
-    let mut fts_columns: Vec<String> = Vec::new();
-
-    for index_col in &create_index.columns {
-        if let Some(cols) = analyze_fts_expression(&index_col.column.expr, schema) {
-            fts_columns.extend(cols);
-        } else {
-            // If any column is not a to_tsvector expression, we can't translate
-            return FtsTranslation::Unsupported(format!(
-                "{index_type} index on expression '{}' is not supported. Only to_tsvector() \
-                 expressions can be translated to FTS5. For spatial data, consider SpatiaLite.",
-                index_col.column.expr
+    let mut columns: Vec<String> = Vec::new();
+    for key in keys {
+        let Some(document) = analyze_fts_expression(key, schema) else {
+            return Err(format!(
+                "{index_type} index on expression '{key}' is not supported. Only to_tsvector() \
+                 expressions can be translated to FTS5. For spatial data, consider SpatiaLite."
             ));
-        }
+        };
+        columns.extend(document);
     }
-
-    if fts_columns.is_empty() {
-        return FtsTranslation::Unsupported(format!(
+    if columns.is_empty() {
+        return Err(format!(
             "{index_type} index with to_tsvector() must reference at least one column"
         ));
     }
-
-    // Deduplicate columns while preserving order
     let mut seen = alloc::collections::BTreeSet::new();
-    fts_columns.retain(|col| seen.insert(col.clone()));
-
-    FtsTranslation::Fts5 { table_name, columns: fts_columns }
+    columns.retain(|column| seen.insert(column.clone()));
+    Ok(columns)
 }
 
 /// How the rows of the FTS5 index over a table are tied to the table's rows.
@@ -727,11 +724,10 @@ fn translate_full_text_index<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    let (table_name, columns) = match analyze_fts_index(index, schema) {
-        FtsTranslation::Fts5 { table_name, columns } => (table_name, columns),
-        FtsTranslation::Unsupported(reason) => return Err(Error::forward_refusal(reason)),
-    };
-    let statements = create_fts5_statements(&table_name, &columns, schema, options)?;
+    let keys = index.columns.iter().map(|key| &key.column.expr);
+    let columns =
+        fts_index_columns(index.using.as_ref(), keys, schema).map_err(Error::forward_refusal)?;
+    let statements = create_fts5_statements(&index.table_name, &columns, schema, options)?;
     if let Some(predicate) = &index.predicate {
         emit(crate::warnings::TranslationWarning::LossyDrop {
             construct: "partial full-text index predicate".to_string(),
