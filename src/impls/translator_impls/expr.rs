@@ -1,6 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Expr` type.
 
+use pg2sqlite_runtime::statement_refusals::FULL_TEXT_SEARCH;
 use sql_traits::{
     structs::{Collation, ColumnDefinition},
     traits::{ColumnCollation, ColumnLike, DataTypeLike as _, DatabaseLike, TableLike},
@@ -38,6 +39,7 @@ use crate::{
         idioms::{delimited_membership, single_character},
         interval::{ClockShift, IntervalShift, interval_shift, interval_shift_scaled},
         object_name::{fts_table_name, postgres_catalog_function_name, quoted_ident},
+        privileges::statement_refusals::refuses_full_text_index,
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor,
             plain_table_with_joins, single_expr_query, table_function_factor,
@@ -70,6 +72,7 @@ use crate::{
             },
             case_fold, collation,
             create_index::FtsKey,
+            cte,
             data_type::{MAX_NUMERIC_PRECISION, scaled_numeric},
             definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
@@ -239,7 +242,23 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
             })),
         }),
     );
-    Ok(key.matched_by(key_reference, matching))
+    if !refuses_full_text_index(table, schema, options)? {
+        return Ok(key.matched_by(key_reference, matching, |query| query));
+    }
+    // The search reads the index past the refusal of it, so it names the
+    // searched columns for the role to be held to them. A document holding a
+    // NULL column matches nothing.
+    let found = key.matched_by(key_reference, matching, |query| {
+        cte::named(Ident::new(FULL_TEXT_SEARCH), query, None)
+    });
+    let condition = columns.iter().fold(found, |condition, column| {
+        Expr::BinaryOp {
+            left: Box::new(condition),
+            op: BinaryOperator::And,
+            right: Box::new(is_not_null(key_reference(column))),
+        }
+    });
+    Ok(Expr::Nested(Box::new(condition)))
 }
 
 /// Translate PostgreSQL EXTRACT(field FROM expr) to SQLite

@@ -63,8 +63,9 @@ pub(crate) struct Effects {
     pub(crate) touches: Vec<ObjectId>,
     /// Objects that must exist when the unit runs.
     pub(crate) reads: Vec<ObjectId>,
-    /// Whether the unit, directly or through a trigger, writes a table stored
-    /// in the database file.
+    /// Whether a statement of the unit that a replay runs, or whose rows it
+    /// needs, writes a table stored in the database file, directly or through
+    /// a trigger.
     pub(crate) persistent_write: bool,
 }
 
@@ -111,11 +112,21 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    /// Records the effects of one unit and applies its definitions.
-    pub(crate) fn apply(&mut self, unit: &[Statement]) -> Effects {
+    /// Records the effects of one unit, `replayed` telling the statements a
+    /// replay of it runs, and applies its definitions.
+    pub(crate) fn apply(
+        &mut self,
+        unit: &[Statement],
+        replayed: impl Fn(&Statement) -> bool,
+    ) -> Effects {
         let mut effects = Effects::default();
         for statement in unit {
-            self.statement(statement, &mut effects);
+            let mut own = Effects::default();
+            self.statement(statement, &mut own);
+            effects.persistent_write |=
+                own.persistent_write && (!own.touches.is_empty() || replayed(statement));
+            own.touches.into_iter().for_each(|id| effects.touch(id));
+            own.reads.into_iter().for_each(|id| effects.read(id));
         }
         effects
     }

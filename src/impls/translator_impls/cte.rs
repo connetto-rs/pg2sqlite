@@ -87,6 +87,11 @@ pub(crate) fn unused_cte_name(query: &Query) -> String {
 /// it reads the row.
 pub(super) fn fenced(query: Query) -> Query {
     let name = Ident::new(unused_cte_name(&query));
+    named(name, query, Some(CteAsMaterialized::Materialized))
+}
+
+/// Every row of `query`, read through a CTE named `name`.
+pub(super) fn named(name: Ident, query: Query, materialized: Option<CteAsMaterialized>) -> Query {
     let rows = make_simple_select(
         vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())],
         vec![plain_table_with_joins(ObjectName::from(vec![name.clone()]))],
@@ -99,7 +104,7 @@ pub(super) fn fenced(query: Query) -> Query {
             alias: TableAlias { explicit: false, name, columns: Vec::new(), at: None },
             query: Box::new(query),
             from: None,
-            materialized: Some(CteAsMaterialized::Materialized),
+            materialized,
             closing_paren_token: AttachedToken::empty(),
         }],
     };

@@ -322,6 +322,7 @@ mod test_rls_with_check_defaults;
 mod test_root_query_parentheses;
 mod test_row_security_without_delivery;
 mod test_runtime_helpers;
+mod test_runtime_history;
 mod test_runtime_policies;
 mod test_runtime_role;
 mod test_scalar_helper_inlining;

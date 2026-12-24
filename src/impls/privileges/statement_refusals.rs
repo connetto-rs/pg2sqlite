@@ -10,10 +10,12 @@
 //! relation is written as PostgreSQL writes it.
 
 use pg2sqlite_runtime::{
-    statement_refusals::{Command, TABLE},
+    statement_refusals::{Command, FULL_TEXT_SEARCH, TABLE},
     write_guard::permission_denied,
 };
-use sql_traits::traits::{ColumnLike, DatabaseLike, RoleLike, TableLike, ViewLike};
+use sql_traits::traits::{
+    ColumnLike, DataTypeLike, DatabaseLike, RoleLike, TableLike, VectorKind, ViewLike,
+};
 use sqlparser::ast::{ColumnOption, Expr, Ident, ObjectName, SqliteTableOption, Statement, Value};
 use sqlstate::pg;
 
@@ -25,10 +27,14 @@ use crate::{
     history::{placement::Placed, transactions::Outline},
     impls::{
         ast_builder,
-        object_name::{last_ident, normalize_declared_relation_name_for_sqlite},
+        object_name::{
+            fts_table_name, last_ident, normalize_declared_relation_name_for_sqlite,
+            vector_table_name,
+        },
         session_variable,
         transaction_blocks::Disposition,
         translator_impls::{
+            create_index::FtsKey,
             off_replica::OffReplica,
             rls::{
                 NAME_LENGTH, generated_key_column, generated_text_column, non_empty_at_most, one_of,
@@ -153,6 +159,16 @@ impl Record {
                     refuse(Command::Update, Some(column));
                 }
             }
+            for companion in Companion::of(table, schema, options)? {
+                if companion.refused_to(&grants) {
+                    refusals.push(Refusal {
+                        relation: companion.name,
+                        command: Command::Select,
+                        column: None,
+                        message: message.clone(),
+                    });
+                }
+            }
         }
         for view in schema.views().filter(|view| !view.is_temporary()) {
             let relation = relation_name(&view_table::sqlite_name(view, schema)?);
@@ -187,9 +203,12 @@ impl Record {
             rows.push(named(core::array::from_fn(|_| Expr::value(Value::Null))));
             rows.extend(refusals.into_iter().map(|refusal| named(refusal.cells(placed))));
         }
+        // An earlier translation may have left the record with other columns,
+        // and an unqualified `DROP` reaches an attached database's record.
+        let record = ObjectName::from(vec![Ident::new("main"), Ident::new(TABLE)]);
         let statements = vec![
+            ast_builder::drop_table(record, true),
             table(),
-            ast_builder::delete(record_name(), None),
             ast_builder::insert(
                 record_name(),
                 COLUMNS
@@ -201,6 +220,104 @@ impl Record {
         ];
         (self.at, statements)
     }
+}
+
+/// A relation the replica keeps beside a table, holding values of some of its
+/// columns.
+struct Companion<'a> {
+    name: String,
+    columns: Vec<&'a str>,
+}
+
+impl<'a> Companion<'a> {
+    /// The companions of `table`, those of its full-text index and of its
+    /// vector columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors resolving the table's columns meets.
+    fn of<DB: DatabaseLike>(
+        table: &'a DB::Table,
+        schema: &'a DB,
+        options: &'a TranslationContext<'_, DB>,
+    ) -> Result<Vec<Self>, Error> {
+        let mut companions = Vec::new();
+        let base = table.table_name();
+        let mut indexed: Vec<&str> = options.fts_columns(base).collect();
+        if !indexed.is_empty() {
+            match FtsKey::of(table, schema, base)? {
+                FtsKey::Rowid(key) => indexed.push(key),
+                FtsKey::Mapped { keys_table, columns } => {
+                    companions.push(Self { name: keys_table, columns });
+                }
+            }
+            companions.push(Self { name: fts_table_name(base), columns: indexed });
+        }
+        for column in table.columns(schema)? {
+            let indexed = column.data_type(schema).vector(schema).is_some_and(|vector| {
+                vector.kind() == VectorKind::Vector && vector.dimensions().is_some()
+            });
+            if indexed {
+                let name = vector_table_name(base, column.column_name());
+                let columns = table
+                    .primary_key_columns(schema)?
+                    .chain([column])
+                    .map(ColumnLike::column_name)
+                    .collect();
+                companions.push(Self { name, columns });
+            }
+        }
+        Ok(companions)
+    }
+
+    /// Whether a role holding `grants` may not read a column the companion
+    /// holds.
+    fn refused_to(&self, grants: &RoleTable) -> bool {
+        grants
+            .unreadable()
+            .any(|column| self.columns.iter().any(|held| held.eq_ignore_ascii_case(column)))
+    }
+}
+
+/// Whether the record refuses some role `options` translate for the full-text
+/// index of `table`.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving the roles or the table meets.
+pub(crate) fn refuses_full_text_index<DB: DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    let roles = session_variable::served_roles(schema, options)?;
+    if roles.is_empty() {
+        return Ok(false);
+    }
+    let companions = Companion::of(table, schema, options)?;
+    for role in roles {
+        let grants = RoleTable::kept(table, role, schema, options)?;
+        if companions.iter().any(|companion| companion.refused_to(&grants)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses `name`, which the source gives a query or a view, when it is the
+/// one the authorizer passes the reads of a full-text search under.
+///
+/// # Errors
+///
+/// Refuses [`FULL_TEXT_SEARCH`] in any letter case.
+pub(crate) fn refuse_search_name(name: &Ident) -> Result<(), Error> {
+    if name.value.eq_ignore_ascii_case(FULL_TEXT_SEARCH) {
+        return Err(Error::forward_refusal(format!(
+            "The translation keeps the name '{FULL_TEXT_SEARCH}' for its own full-text searches. \
+             Give this query or view another name."
+        )));
+    }
+    Ok(())
 }
 
 impl Refusal {
@@ -326,7 +443,6 @@ fn table() -> Statement {
         nullable("column_name", non_empty_at_most("column_name", NAME_LENGTH)),
         nullable("message", non_empty_at_most("message", TEXT_LENGTH)),
     ];
-    table.if_not_exists = true;
     table.sqlite_table_options.options = vec![SqliteTableOption::Strict];
     Statement::CreateTable(table)
 }

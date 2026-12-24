@@ -65,7 +65,9 @@ pub(crate) fn connection_program<DB: sql_traits::traits::DatabaseLike>(
         .enumerate()
         .map(|(index, unit)| {
             match outline.outcome(StatementId(index)) {
-                Outcome::Committed => catalog.apply(unit.emitted),
+                Outcome::Committed => {
+                    catalog.apply(unit.emitted, |statement| placed.is_connection_local(statement))
+                }
                 Outcome::Undone | Outcome::Control => Effects::default(),
             }
         })

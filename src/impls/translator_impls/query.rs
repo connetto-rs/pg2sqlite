@@ -19,6 +19,7 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         function_helpers::{integer_literal, simple_function_expr},
+        privileges::statement_refusals::refuse_search_name,
         query_builder::make_query,
         shared_helpers::{TranslationDirection, select_over},
     },
@@ -44,6 +45,9 @@ impl crate::traits::translator::TranslatorWithContext for Query {
         options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
+        for cte in self.with.iter().flat_map(|with| &with.cte_tables) {
+            refuse_search_name(&cte.alias.name)?;
+        }
         let literals = options.with_literal_casts_normalized(false);
         let options = &literals;
         let merged = merge_parenthesized_body(self)?;

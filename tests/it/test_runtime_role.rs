@@ -88,18 +88,23 @@ pub(crate) fn replica_with(sql: &str, options: &Pg2SqliteOptions) -> SqliteConne
 pub(crate) fn hosting(script: &Script) -> SqliteConnection {
     let mut connection = helpers::establish_connection();
     script.register_functions(&mut connection).expect("register the client functions");
-    request_role_utils::register_nondeterministic_impl(&mut connection, || {
-        ROLE.with_borrow(Clone::clone)
-    })
-    .expect("register request_role");
-    write_is_exempt_utils::register_nondeterministic_impl(&mut connection, || EXEMPT.get())
-        .expect("register write_is_exempt");
+    register(&mut connection);
     for statement in script.iter() {
         let statement = statement.to_string();
         execute(&mut connection, &statement, [])
             .unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
     connection
+}
+
+/// Registers on `connection` the functions [`options`] name.
+pub(crate) fn register(connection: &mut SqliteConnection) {
+    request_role_utils::register_nondeterministic_impl(connection, || {
+        ROLE.with_borrow(Clone::clone)
+    })
+    .expect("register request_role");
+    write_is_exempt_utils::register_nondeterministic_impl(connection, || EXEMPT.get())
+        .expect("register write_is_exempt");
 }
 
 /// Makes the connections of this thread act as `role`.
@@ -114,6 +119,11 @@ pub(crate) fn authorize(connection: &mut SqliteConnection, role: &str) -> Author
     let authorizer = Authorizer::load(connection, role).expect("a declared role");
     authorizer.install(connection);
     authorizer
+}
+
+/// Exempts the writes of this thread's connections from the policies, or not.
+pub(crate) fn exempt(exempt: bool) {
+    EXEMPT.set(exempt);
 }
 
 /// Runs `sql` as a delivery the policies do not bind.
