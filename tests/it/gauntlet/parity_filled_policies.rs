@@ -338,6 +338,36 @@ fn a_policy_counts_its_own_table_as_it_was_before_the_write() {
     engines.agree("INSERT INTO items VALUES (2, 'b')", VIOLATION);
 }
 
+/// A helper reading the judged table only through another helper reads the
+/// rows held before the write too.
+#[test]
+fn a_helper_reaching_the_judged_table_through_another_reads_it_before_the_write() {
+    let batch = filled("TEXT", SEEN, "INSERT", &["NEW.tag := NEW.tag || '*'"])
+        + "CREATE ROLE web;
+           GRANT app TO web;
+           CREATE ROLE checker BYPASSRLS;
+           CREATE TABLE links (tag TEXT PRIMARY KEY, target TEXT NOT NULL);
+           GRANT SELECT, INSERT ON links TO app;
+           GRANT SELECT ON items, links TO checker;
+           INSERT INTO links VALUES ('a*', 'x'), ('b*', 'root');
+           CREATE FUNCTION roots() RETURNS SETOF TEXT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+             SELECT tag FROM public.items WHERE note = 'root' $$;
+           ALTER FUNCTION roots() OWNER TO checker;
+           CREATE FUNCTION linked() RETURNS SETOF TEXT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+             SELECT target FROM public.links WHERE tag IN (SELECT public.roots()) $$;
+           ALTER FUNCTION linked() OWNER TO checker;
+           CREATE POLICY put ON items FOR INSERT WITH CHECK (
+               tag LIKE '%*' AND (id = 1 OR note IN (SELECT linked())));";
+    let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
+    let options = audited().with_deployment(deployment).with_acting_role("app");
+    let mut engines = Engines::new(&batch, options);
+    engines.agree("INSERT INTO items VALUES (1, 'a', 'root')", None);
+    engines.agree("INSERT INTO items VALUES (2, 'b', 'root')", VIOLATION);
+    engines.agree("INSERT INTO items VALUES (2, 'b', 'x')", None);
+}
+
 /// The policy reads a table created after the trigger, whose column shares a
 /// name with the judged row's.
 #[test]
