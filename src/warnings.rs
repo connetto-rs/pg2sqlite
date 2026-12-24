@@ -131,8 +131,8 @@ pub enum TranslationWarning {
     /// referencing check of one `ALTER TABLE` adds with actions writing rows,
     /// and, under an acting role, a foreign key referencing a column that role
     /// cannot read, which the replica holds as NULL, and a trigger running a
-    /// `SECURITY DEFINER` body that decides on a table the replica leaves off,
-    /// or reads one whose policies may hide rows from that role. The owner
+    /// `SECURITY DEFINER` body that reads a table the replica leaves off, or
+    /// decides on one whose policies may hide rows from that role. The owner
     /// reads every row on the server, and the replica holds only those the
     /// acting role reads.
     ///
