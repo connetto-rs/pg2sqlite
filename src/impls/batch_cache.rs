@@ -8,9 +8,9 @@ use alloc::{
 
 use sql_traits::{
     errors::ReturnedValuesError,
-    structs::{ReturnedValue, RowStatement},
+    structs::{PolicyClause, ReturnedValue, RowStatement},
 };
-use sqlparser::ast::{CreateTrigger, ObjectName};
+use sqlparser::ast::{CreateTrigger, Expr, ObjectName};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -18,6 +18,7 @@ use crate::{
     impls::{
         derived_writes::Chains,
         privileges::RoleTable,
+        role_set::RoleSet,
         row_answers::RowAnswer,
         translator_impls::{
             HelperQueries,
@@ -30,6 +31,7 @@ use crate::{
         },
     },
     options::TableTrigger,
+    warnings::TranslationWarning,
 };
 
 /// The results a batch keeps, each read against a schema it names by
@@ -65,6 +67,9 @@ pub(crate) struct BatchCache {
     /// The policies that may hide each table's rows, for each role they are
     /// settled for.
     pub(crate) hiding_policies: HidingPolicies,
+    /// The conditions policies hold rows to, for each role they are settled
+    /// for.
+    pub(crate) policy_terms: PolicyTerms,
     /// The triggers the acting role never fires, by the address of the
     /// schema.
     pub(crate) unfired_triggers: BTreeMap<usize, Rc<Unfired>>,
@@ -248,6 +253,115 @@ impl HidingPolicies {
     /// Keeps `hiding` for `role` at `at`.
     pub(crate) fn keep(&mut self, at: HidingKey, role: Option<&str>, hiding: Hiding) {
         self.0.entry(at).or_default().push((role.map(str::to_owned), hiding));
+    }
+}
+
+/// The addresses of the schema, the table and the policy a condition is kept
+/// for.
+pub(crate) type TermAt = (usize, usize, usize);
+
+/// What the translation of one clause of a policy reads past its schema.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TermKey {
+    pub(crate) clause: PolicyClause,
+    /// The roles the policy binds.
+    pub(crate) bound: RoleSet,
+    /// The role in force, and whether the answer is for it alone.
+    pub(crate) role: Option<String>,
+    pub(crate) settled: bool,
+    /// The address of the schema the statement was written against.
+    pub(crate) written: Option<usize>,
+    pub(crate) schema_is_complete: bool,
+    pub(crate) subqueries_allowed: bool,
+    pub(crate) literal_casts_normalized: bool,
+}
+
+/// A policy clause, each condition in it the role in force decides written as
+/// its value.
+#[derive(Clone)]
+struct DecidedTerm {
+    condition: Rc<Expr>,
+    /// Whether it draws a value anew on each evaluation, once asked.
+    redrawn: Option<bool>,
+}
+
+/// A policy clause as SQLite reads it, and the warnings translating it raised.
+pub(crate) type TranslatedTerm = Rc<(Expr, Vec<TranslationWarning>)>;
+
+/// The row a policy clause judges, the prefix naming it and what its columns
+/// stand for.
+#[derive(Clone, PartialEq)]
+struct JudgedRow {
+    prefix: Option<String>,
+    substitutions: Vec<(String, Expr)>,
+}
+
+/// The conditions the policies of each table hold a row to.
+#[derive(Default, Clone)]
+pub(crate) struct PolicyTerms {
+    decided: BTreeMap<TermAt, Vec<(TermKey, DecidedTerm)>>,
+    translated: BTreeMap<TermAt, Vec<(TermKey, JudgedRow, TranslatedTerm)>>,
+}
+
+impl PolicyTerms {
+    fn decided_at(&self, at: TermAt, key: &TermKey) -> Option<&DecidedTerm> {
+        self.decided.get(&at)?.iter().find_map(|(kept, term)| (kept == key).then_some(term))
+    }
+
+    /// The condition kept for `key` at `at`, before its translation.
+    pub(crate) fn decided(&self, at: TermAt, key: &TermKey) -> Option<Rc<Expr>> {
+        self.decided_at(at, key).map(|term| Rc::clone(&term.condition))
+    }
+
+    /// Whether the condition kept for `key` at `at` draws a value anew, when
+    /// known.
+    pub(crate) fn redrawn(&self, at: TermAt, key: &TermKey) -> Option<bool> {
+        self.decided_at(at, key)?.redrawn
+    }
+
+    /// Keeps `condition` for `key` at `at`.
+    pub(crate) fn keep_decided(&mut self, at: TermAt, key: TermKey, condition: Rc<Expr>) {
+        self.decided.entry(at).or_default().push((key, DecidedTerm { condition, redrawn: None }));
+    }
+
+    /// Keeps whether the condition kept for `key` at `at` draws a value anew.
+    pub(crate) fn keep_redrawn(&mut self, at: TermAt, key: &TermKey, redrawn: bool) {
+        let terms = self.decided.get_mut(&at).into_iter().flatten();
+        for (_, term) in terms.filter(|(kept, _)| kept == key) {
+            term.redrawn = Some(redrawn);
+        }
+    }
+
+    /// The translation kept for `key` at `at` over the row `prefix` names,
+    /// its columns standing for `substitutions`.
+    pub(crate) fn translated(
+        &self,
+        at: TermAt,
+        key: &TermKey,
+        prefix: Option<&str>,
+        substitutions: &[(String, Expr)],
+    ) -> Option<TranslatedTerm> {
+        self.translated.get(&at)?.iter().find_map(|(kept, row, term)| {
+            (kept == key
+                && row.prefix.as_deref() == prefix
+                && row.substitutions.as_slice() == substitutions)
+                .then(|| Rc::clone(term))
+        })
+    }
+
+    /// Keeps `term` for `key` at `at` over the row `prefix` names, its
+    /// columns standing for `substitutions`.
+    pub(crate) fn keep_translated(
+        &mut self,
+        at: TermAt,
+        key: TermKey,
+        prefix: Option<&str>,
+        substitutions: &[(String, Expr)],
+        term: TranslatedTerm,
+    ) {
+        let row =
+            JudgedRow { prefix: prefix.map(str::to_owned), substitutions: substitutions.to_vec() };
+        self.translated.entry(at).or_default().push((key, row, term));
     }
 }
 

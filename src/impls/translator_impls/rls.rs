@@ -12,7 +12,7 @@
 //! SQLite no way to tell an omitted column from one written NULL, so a default
 //! answers for both.
 
-use alloc::{borrow::Cow, rc::Rc};
+use alloc::rc::Rc;
 use core::ops::ControlFlow;
 
 use pg2sqlite_runtime::write_guard::{
@@ -48,7 +48,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        batch_cache::{Hiding, address},
+        batch_cache::{Hiding, TermAt, TermKey, address},
         column_access::{from_names, holds},
         expr_helpers::{concat, for_each_child_expr, is_not_null, is_null, map_expr_children},
         function_helpers::{
@@ -539,19 +539,76 @@ fn term_arms<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
     role_arms::per_role(Some(term.bound()), options, emit, answer)
 }
 
+/// What the batch keeps `term`'s conditions under, `None` where `options`
+/// carry something the key does not name or the batch does not hold a schema
+/// they read.
+fn term_key<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Option<(TermAt, TermKey)> {
+    let written = options.written_schema().map(address);
+    let cache = options.batch_cache().borrow();
+    let held = options.stands_alone()
+        && cache.holds(address(schema))
+        && written.is_none_or(|written| cache.holds(written));
+    held.then(|| {
+        (
+            (address(schema), address(table), address(term.policy())),
+            TermKey {
+                clause: term.clause(),
+                bound: term.bound().clone(),
+                role: options.role_in_force().map(str::to_owned),
+                settled: options.is_settled(),
+                written,
+                schema_is_complete: options.schema_is_complete(),
+                subqueries_allowed: options.allows_subqueries(),
+                literal_casts_normalized: options.literal_casts_normalized(),
+            },
+        )
+    })
+}
+
 /// The condition `term` holds a row of `table` to, with each condition in it
 /// the role `options` settle for decides written as its value, as
-/// [`decided_condition`](super::sql_helper::decided_condition) reads it.
+/// [`decided_condition`](super::sql_helper::decided_condition) reads it, kept
+/// for the batch.
 ///
 /// # Errors
 ///
 /// Fails as `decided_condition` does.
-fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
-    term: &GateTerm<'db, DB>,
+fn decided_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<Cow<'db, Expr>, Error> {
+) -> Result<Rc<Expr>, Error> {
+    let key = term_key(term, table, schema, options);
+    let cache = options.batch_cache();
+    if let Some((at, key)) = &key
+        && let Some(kept) = cache.borrow().policy_terms.decided(*at, key)
+    {
+        return Ok(kept);
+    }
+    let condition = Rc::new(decide_term(term, table, schema, options)?);
+    if let Some((at, key)) = key {
+        cache.borrow_mut().policy_terms.keep_decided(at, key, Rc::clone(&condition));
+    }
+    Ok(condition)
+}
+
+/// [`decided_term`], worked out anew.
+///
+/// # Errors
+///
+/// Fails as [`decided_term`] does.
+fn decide_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Expr, Error> {
     let scope =
         sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
     let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
@@ -562,9 +619,8 @@ fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
         schema,
         &scoped,
     )?;
-    super::sql_helper::decided_condition(&expression, schema, &scoped).map(|expression| {
-        Cow::Owned(sqlparser_expr_eval::minimal_parentheses(expression.into_owned()))
-    })
+    super::sql_helper::decided_condition(&expression, schema, &scoped)
+        .map(|expression| sqlparser_expr_eval::minimal_parentheses(expression.into_owned()))
 }
 
 /// Combines a gate the way PostgreSQL does:
@@ -720,6 +776,81 @@ fn translated_term<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let PolicyBindings { prefix, substitutions, stored, filled } = bindings;
+    let mut transformed =
+        unfilled_term(term, (prefix, substitutions), options, table, schema, emit)?;
+    if let Some(prefix) = prefix {
+        let filled = match filled {
+            [filled] => Some(filled),
+            by_role => options.position_in_force().and_then(|position| by_role.get(position)),
+        };
+        if let Some(filled) = filled
+            && let Some(warning) =
+                filled.rewrite(&mut transformed, prefix, ("POLICY", term.policy().name()))
+        {
+            emit(warning);
+        }
+        fold_guard(&mut transformed, prefix, stored);
+    }
+    Ok(transformed)
+}
+
+/// `term` as SQLite reads it over the row `prefix` names, its columns
+/// standing for `substitutions`, before the columns the server fills and the
+/// stored ones are written in. It is kept for the batch, and a kept one
+/// raises its warnings again.
+///
+/// # Errors
+///
+/// Fails as [`row_term`] and the translation of the condition do.
+fn unfilled_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    (prefix, substitutions): (Option<&str>, &[GuardSubstitution]),
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let row = (prefix, substitutions);
+    let Some((at, key)) = term_key(term, table, schema, options) else {
+        return translate_term(term, row, options, table, schema, emit);
+    };
+    let cache = options.batch_cache();
+    let kept = cache.borrow().policy_terms.translated(at, &key, prefix, substitutions);
+    if let Some(kept) = kept {
+        let (condition, warnings) = &*kept;
+        for warning in warnings {
+            emit(warning.clone());
+        }
+        return Ok(condition.clone());
+    }
+    let mut warnings = Vec::new();
+    let condition = translate_term(term, row, options, table, schema, &mut |warning| {
+        warnings.push(warning.clone());
+        emit(warning);
+    })?;
+    cache.borrow_mut().policy_terms.keep_translated(
+        at,
+        key,
+        prefix,
+        substitutions,
+        Rc::new((condition.clone(), warnings)),
+    );
+    Ok(condition)
+}
+
+/// [`unfilled_term`], translated anew.
+///
+/// # Errors
+///
+/// Fails as [`unfilled_term`] does.
+fn translate_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    (prefix, substitutions): (Option<&str>, &[GuardSubstitution]),
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, Error> {
     // The backing table's name is what a policy naming its own table has to
     // resolve to, and it follows from the table and the options, so it is read
     // here rather than passed in and risked disagreeing with the trigger.
@@ -756,21 +887,7 @@ fn translated_term<DB: sql_traits::traits::DatabaseLike>(
     )?;
     let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
     let scoped = declared.with_pseudo_row_scope(&policy_scope);
-    let mut transformed = transformed.translate_with_warnings(schema, &scoped, emit)?;
-    if let Some(prefix) = prefix {
-        let filled = match filled {
-            [filled] => Some(filled),
-            by_role => options.position_in_force().and_then(|position| by_role.get(position)),
-        };
-        if let Some(filled) = filled
-            && let Some(warning) =
-                filled.rewrite(&mut transformed, prefix, ("POLICY", term.policy().name()))
-        {
-            emit(warning);
-        }
-        fold_guard(&mut transformed, prefix, stored);
-    }
-    Ok(transformed)
+    transformed.translate_with_warnings(schema, &scoped, emit)
 }
 
 /// `conditions` joined by `op`, `None` where there is none.
@@ -851,7 +968,7 @@ fn row_term<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Expr, Error> {
     let mut expr = decided_term(term, table, schema, options)?;
     if let Some(prefix) = prefix {
-        qualify_row_columns(expr.to_mut(), prefix, table, schema)?;
+        qualify_row_columns(Rc::make_mut(&mut expr), prefix, table, schema)?;
     }
     let ctx = RlsTriggerContext::new(table, options);
     Ok(transform_expr(&expr, options, table, schema, prefix, Some(ctx.as_rename_tuple())))
@@ -978,6 +1095,42 @@ fn refuse_volatile_checked_defaults<DB: sql_traits::traits::DatabaseLike>(
     Ok(())
 }
 
+/// The condition of `term` where it draws a value anew on each evaluation,
+/// for the role `options` settle for.
+///
+/// # Errors
+///
+/// Fails as [`decided_term`] does, and where a function it calls cannot be
+/// read.
+fn redrawn_condition<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Rc<Expr>>, Error> {
+    let condition = decided_term(term, table, schema, options)?;
+    let key = term_key(term, table, schema, options);
+    let cache = options.batch_cache();
+    if let Some((at, key)) = &key
+        && let Some(redrawn) = cache.borrow().policy_terms.redrawn(*at, key)
+    {
+        return Ok(redrawn.then_some(condition));
+    }
+    let scope =
+        sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
+    let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
+    let inlined = super::sql_helper::inlined_calls(
+        &condition,
+        schema,
+        &declared.with_pseudo_row_scope(&scope),
+    )?;
+    let redrawn = !is_replayable(&scrub_policy_stable_exprs(&inlined, options), options);
+    if let Some((at, key)) = &key {
+        cache.borrow_mut().policy_terms.keep_redrawn(*at, key, redrawn);
+    }
+    Ok(redrawn.then_some(condition))
+}
+
 /// Refuses a policy of `gates` whose predicate draws a value anew for a role
 /// it binds, since it reaches both the trigger guard and the forwarding
 /// `WHERE` or backing check, two independent draws.
@@ -992,23 +1145,10 @@ fn refuse_redrawn_policies<'g, 'db: 'g, DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
 ) -> Result<(), Error> {
-    let scope =
-        sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
     for gate in gates {
         for term in gate.permissive().iter().chain(gate.restrictive()) {
-            // The condition the role reads where it draws a value anew.
             let arms = term_arms(term, schema, options, &mut |_| {}, |options, _| {
-                let expr = decided_term(term, table, schema, options)?;
-                let declared =
-                    options.with_declaration(crate::options::Declaration::Policy(term.policy()));
-                let inlined = super::sql_helper::inlined_calls(
-                    &expr,
-                    schema,
-                    &declared.with_pseudo_row_scope(&scope),
-                )?;
-                let replayable =
-                    is_replayable(&scrub_policy_stable_exprs(&inlined, options), options);
-                Ok((!replayable).then(|| expr.into_owned()))
+                redrawn_condition(term, table, schema, options)
             })?;
             let Some(expr) = arms.into_iter().find_map(|(_, arm)| {
                 match arm {
@@ -2324,7 +2464,7 @@ pub(crate) struct EnforcedClause<'s> {
     pub(crate) policy: &'s str,
     /// The clause, each condition in it the acting role decides written as
     /// its value, as [`decided_term`] writes it.
-    pub(crate) condition: Cow<'s, Expr>,
+    pub(crate) condition: Rc<Expr>,
     /// Whether the clause judges a row the table stores, its columns read
     /// from the stored row, rather than the row an `INSERT` proposes.
     pub(crate) stored: bool,
