@@ -38,23 +38,20 @@ fn replica_answers_every_fixture_as_recorded() {
 }
 
 /// The schema of every fixture translates alike over the parsed catalog and
-/// the server's, acting as each role its callers name, and only a schema
-/// `known.toml` lists as refused is refused.
+/// the server's, and only a schema `known.toml` lists as refused is refused.
 #[test]
 fn every_fixture_translates_alike_over_both_catalogs() {
     for fixture in fixtures() {
         let Fixture { case, known, .. } = fixture.expect("every embedded case reads");
         let options = case_options(&case).expect("every case has a deployment");
         let batch = BothCatalogs::default().sql(&case.schema).expect("the schema parses");
-        for role in case.config.acting_roles() {
-            let translated = batch.translate_with_manifest(&options.clone().with_acting_role(role));
-            assert_eq!(
-                translated.is_err(),
-                known.sqlite.refusal.is_some(),
-                "{} as {role}: {:?}",
-                case.name,
-                translated.err()
-            );
-        }
+        let translated = batch.translate_with_manifest(&options);
+        assert_eq!(
+            translated.is_err(),
+            known.sqlite.refusal.is_some(),
+            "{}: {:?}",
+            case.name,
+            translated.err()
+        );
     }
 }

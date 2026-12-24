@@ -236,6 +236,13 @@ fn postgis_sample_queries() {
 fn replica_connection() -> diesel::SqliteConnection {
     let mut connection = open_connection();
     register_current_app_user(&mut connection);
+    connection
+        .register_noarg_sql_function::<diesel::sql_types::Text, _, _>(
+            "acting_role",
+            diesel::sqlite::SqliteFunctionBehavior::DETERMINISTIC,
+            || request::PLAYGROUND_ROLE,
+        )
+        .expect("register acting_role");
     request::jsonb_functions().register(&mut connection).expect("register the jsonb functions");
     request::case_fold_functions().register(&mut connection).expect("register case folding");
     request::regex_functions().register(&mut connection).expect("register the regex function");
@@ -247,8 +254,8 @@ fn preset_options(preset: strategies::Preset) -> Pg2SqliteOptions {
     match preset {
         strategies::Preset::Default => playground_options(),
         strategies::Preset::SessionUser => rls_options(),
-        strategies::Preset::ActingRole => {
-            playground_options().with_acting_role(request::PLAYGROUND_ROLE)
+        strategies::Preset::RoleFunction => {
+            playground_options().with_runtime_role_function("acting_role")
         }
     }
 }

@@ -119,7 +119,7 @@ fn bench_rls_translation(c: &mut Criterion) {
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_uuid_v7_function_name("uuid7")
         .with_deployment(deployment)
-        .with_acting_role("authenticated")
+        .with_runtime_role_function("acting_role")
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
         .with_rls_audit_table_name("rls_violations")
         .with_schema_owner_role("migrator");
@@ -203,7 +203,7 @@ fn bench_policy_helper_calls(c: &mut Criterion) {
     let options = Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Text)
         .with_deployment(deployment)
-        .with_acting_role("app")
+        .with_runtime_role_function("acting_role")
         .with_rls_audit_table_name("rls_audit");
     let mut group = c.benchmark_group("policy_helper_calls");
     group.sample_size(10);

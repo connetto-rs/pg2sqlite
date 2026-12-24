@@ -36,8 +36,7 @@ fn probes_resolve_against_the_case() {
     ));
     case.schema = "INVALID SQL".into();
     let replay = replay(&case, &owner, &[probe("alice", "docs:1")]).expect("replays");
-    let refusal = replay.refusal.expect("the schema is refused");
-    assert!(refusal.starts_with("app_reader: "), "{refusal}");
+    assert!(replay.refusal.is_some(), "the schema is refused");
     assert!(matches!(&replay.answers[0].answer, Answer::Refused(_)));
 }
 
@@ -460,10 +459,10 @@ const READS: [Probe<'_>; 2] = [
     Probe { caller: "bob", row: "docs:1", statement: READ_DOCS },
 ];
 
-/// A role whose translation pg2sqlite refuses answers with the reason and
-/// leaves the other role's replica answering.
+/// Every role runs the one schema, so what refuses it for one role refuses it
+/// for the others.
 #[test]
-fn a_refused_role_leaves_the_others_answering() {
+fn a_schema_refused_for_one_role_refuses_every_role() {
     let case = two_role_case(
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -473,16 +472,16 @@ fn a_refused_role_leaves_the_others_answering() {
     );
     let owner = case_options(&case).expect("the case has a deployment");
     let replay = replay(&case, &owner, &READS).expect("replays");
-    let refusal = replay.refusal.expect("the writer is refused");
-    let reason = refusal.strip_prefix("writer: ").expect("the refusal names the writer alone");
+    let refusal = replay.refusal.expect("the schema is refused");
+    assert!(refusal.contains("hashtext"), "{refusal}");
     assert_eq!(
         replay.answers.into_iter().map(|answer| answer.answer).collect::<Vec<_>>(),
-        [Answer::Visible, Answer::Refused(reason.to_owned())]
+        [Answer::Refused(refusal.clone()), Answer::Refused(refusal)]
     );
 }
 
-/// A schema PostgreSQL refuses, and one pg2sqlite alone refuses for every
-/// role, each answer every role with the reason.
+/// A schema PostgreSQL refuses, and one pg2sqlite alone refuses, each answer
+/// every role with the reason.
 #[test]
 fn a_refused_schema_refuses_every_role() {
     for (schema, seed, reason) in [
@@ -501,12 +500,7 @@ fn a_refused_schema_refuses_every_role() {
         let owner = case_options(&case).expect("the case has a deployment");
         let replay = replay(&case, &owner, &READS).expect("replays");
         let refusal = replay.refusal.expect("the schema is refused");
-        for role in ["reader", "writer"] {
-            assert!(
-                refusal.lines().any(|line| line.starts_with(role) && line.contains(reason)),
-                "{refusal}"
-            );
-        }
+        assert!(refusal.contains(reason), "{refusal}");
         assert!(
             replay.answers.iter().all(|answer| matches!(answer.answer, Answer::Refused(_))),
             "{:?}",
