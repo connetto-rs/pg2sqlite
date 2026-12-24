@@ -616,7 +616,14 @@ impl Replica {
         .load::<KeyRow>(&mut self.connection)
         {
             Ok(rows) => Measured::Read(rows.into_iter().map(|row| row.key).collect()),
-            Err(error) => Measured::Failed(error.to_string()),
+            Err(error) => {
+                let message = refusal_message(&self.authorizer, &error);
+                let refusal = message.as_deref().and_then(postgres_error);
+                Measured::Failed(
+                    refusal
+                        .map_or_else(|| error.to_string(), |refusal| refusal.message().to_owned()),
+                )
+            }
         }
     }
 
@@ -634,15 +641,8 @@ impl Replica {
                 // The case's write is runtime fixture data, as pg2sqlite
                 // translated it.
                 if let Err(error) = connection.batch_execute(&format!("{statement};")) {
-                    let refusal = authorizer.refusal(&error);
-                    let message = match (&refusal, &error) {
-                        (Some(message), _) => Some(message.as_str()),
-                        (None, DieselError::DatabaseError(_, information)) => {
-                            Some(information.message())
-                        }
-                        (None, _) => None,
-                    };
-                    if let Some(refusal) = message.and_then(postgres_error) {
+                    let message = refusal_message(authorizer, &error);
+                    if let Some(refusal) = message.as_deref().and_then(postgres_error) {
                         return Measured::Rejected(refusal.sqlstate().to_string());
                     }
                     return Measured::Failed(error.to_string());
@@ -667,6 +667,18 @@ impl Replica {
         }
         Ok(measured)
     }
+}
+
+/// The message `error` refuses a statement with, PostgreSQL's where
+/// `authorizer` denied the statement and SQLite's otherwise. `None` for an
+/// error the database did not report.
+fn refusal_message(authorizer: &Authorizer, error: &DieselError) -> Option<String> {
+    authorizer.refusal(error).or_else(|| {
+        match error {
+            DieselError::DatabaseError(_, information) => Some(information.message().to_owned()),
+            _ => None,
+        }
+    })
 }
 
 /// Register on `connection` the functions `options` name: the runtime role
