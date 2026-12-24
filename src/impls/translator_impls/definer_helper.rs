@@ -747,9 +747,6 @@ struct Lowering<'h, 'db, DB: sql_traits::traits::DatabaseLike> {
 
 /// A body item, written as one item of the lowered query's `WITH`.
 struct LoweredItem {
-    /// The address of the helper whose body holds it.
-    helper: usize,
-    arguments: Vec<Value>,
     name: String,
     name_is_quoted: bool,
     cte: Cte,
@@ -927,8 +924,8 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
     }
 
     /// The name of the item of the query's `WITH` holding the rows of
-    /// `item`, whose arms are `set`, written once per helper, arguments and
-    /// item with its columns numbered as a called arm reads them.
+    /// `item`, whose arms are `set`, written once with its columns numbered
+    /// as a called arm reads them.
     fn item(&mut self, item: &BodyItem<'db, DB>, set: &HelperSet<'db, DB>) -> Result<Ident, Error> {
         let key = item_key(item);
         if let Some(held) = self.items.iter().find(|held| held.key() == key) {
@@ -940,8 +937,6 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         let query = self.set(set, &[], &columns)?;
         let name = self.fresh_name("item");
         self.items.push(LoweredItem {
-            helper: address(item.helper().function()),
-            arguments: item.helper().arguments().to_vec(),
             name: item.name().to_owned(),
             name_is_quoted: item.name_is_quoted(),
             cte: Cte {
@@ -1422,21 +1417,13 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
     /// row, which is `NULL`, dropping the row, where a column holds `NULL`
     /// and the set a row matching the others, or the set holds a row with
     /// `NULL` matching the row's other values but no row holding them all,
-    /// as PostgreSQL's exclusion is. A helper's set takes its declared
-    /// columns and an item's its own, so a set keeping no row compares with
-    /// as many columns as the row holds.
+    /// as PostgreSQL's exclusion is.
     fn exclusion<C: Copy>(
         &mut self,
         exclusion: &ExcludedSet<'db, DB, C>,
         column: impl Fn(C) -> Expr,
     ) -> Result<Expr, Error> {
-        let excluded = match exclusion.source() {
-            SetSource::Helper(call) => {
-                let names = returned_columns(call.function(), self.schema);
-                self.set(exclusion.set(), &returned_types(call.function(), self.schema), &names)?
-            }
-            SetSource::Item(_) => self.source_set(exclusion.source(), exclusion.set())?,
-        };
+        let excluded = self.source_set(exclusion.source(), exclusion.set())?;
         let columns = exclusion.columns().iter().map(|held| column(*held)).collect();
         Ok(not_in_query(row(columns), excluded))
     }
@@ -1582,8 +1569,8 @@ impl<'a, 'db, DB: sql_traits::traits::DatabaseLike> Membership<'a, 'db, DB> {
 
 impl LoweredItem {
     /// What tells the item apart, as [`item_key`] reads it.
-    fn key(&self) -> ((usize, &[Value]), &str, bool) {
-        ((self.helper, &self.arguments), &self.name, self.name_is_quoted)
+    fn key(&self) -> (&str, bool) {
+        (&self.name, self.name_is_quoted)
     }
 }
 
@@ -1594,11 +1581,11 @@ fn call_key<'c, DB: sql_traits::traits::DatabaseLike>(
     (address(call.function()), call.arguments())
 }
 
-/// The call answering `item` and its name, which together tell it apart.
+/// The name of `item`, which tells it apart in the one body a query lowers.
 fn item_key<'i, DB: sql_traits::traits::DatabaseLike>(
     item: &'i BodyItem<'_, DB>,
-) -> ((usize, &'i [Value]), &'i str, bool) {
-    (call_key(item.helper()), item.name(), item.name_is_quoted())
+) -> (&'i str, bool) {
+    (item.name(), item.name_is_quoted())
 }
 
 /// The alias of the row an arm joins at `row` in its joined rows.

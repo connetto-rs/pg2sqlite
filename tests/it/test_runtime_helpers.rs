@@ -7,7 +7,7 @@ use sql_traits::structs::Deployment;
 
 use crate::{
     helpers::raw_query::{execute, query_value},
-    test_runtime_role::{act_as, batch, deliver, hosting, options, replica},
+    test_runtime_role::{act_as, batch, count, deliver, hosting, options, replica, replica_with},
 };
 
 /// A replica whose `tags` holds the ids 1 to 3, `helpers` declared ahead of
@@ -348,4 +348,61 @@ fn one_acting_role_calls_a_policy_helper_in_a_schema_it_may_not_use() {
             .with_acting_role("bob"),
     )
     .expect("PostgreSQL answers bob");
+}
+
+/// `writer` holds no `USAGE` on `hidden`, which the set it excludes reads as
+/// `keeper`, the owner of `authz.blocking()`.
+#[test]
+fn a_definer_helper_excludes_a_set_read_as_its_own_owner() {
+    for body in [
+        "SELECT t.id FROM public.templates t
+         WHERE t.organization NOT IN (SELECT * FROM authz.blocking())",
+        "WITH RECURSIVE reached (id) AS (
+             SELECT t.id FROM public.templates t
+             WHERE t.organization NOT IN (SELECT * FROM authz.blocking())
+             UNION
+             SELECT t.id FROM public.templates t JOIN reached ON reached.id = t.parent
+             WHERE t.organization NOT IN (SELECT * FROM authz.blocking())
+         ) SELECT reached.id FROM reached",
+    ] {
+        let mut connection = replica_with(
+            &format!(
+                "CREATE ROLE writer BYPASSRLS; CREATE ROLE keeper BYPASSRLS;
+                 CREATE SCHEMA authz; CREATE SCHEMA hidden;
+                 GRANT USAGE ON SCHEMA authz TO writer, bob;
+                 GRANT USAGE ON SCHEMA hidden TO keeper;
+                 CREATE TABLE blocks (id INT PRIMARY KEY, organization INT NOT NULL);
+                 CREATE TABLE templates (id INT PRIMARY KEY, organization INT NOT NULL,
+                     parent INT REFERENCES templates (id));
+                 GRANT SELECT ON blocks, templates TO keeper, writer, bob;
+                 CREATE FUNCTION hidden.blocking(kind TEXT) RETURNS TABLE (id INT)
+                     LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+                     AS $$ SELECT b.organization FROM public.blocks b WHERE kind = 'user' $$;
+                 ALTER FUNCTION hidden.blocking(TEXT) OWNER TO keeper;
+                 CREATE FUNCTION authz.blocking() RETURNS TABLE (id INT)
+                     LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+                     AS $$ SELECT * FROM hidden.blocking('user') $$;
+                 ALTER FUNCTION authz.blocking() OWNER TO keeper;
+                 CREATE FUNCTION readable() RETURNS SETOF INT
+                     LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+                     AS $$ {body} $$;
+                 ALTER FUNCTION readable() OWNER TO writer;
+                 ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY own ON templates FOR SELECT USING (id IN (SELECT readable()));"
+            ),
+            &Pg2SqliteOptions::default()
+                .with_deployment(
+                    Deployment::new("gateway", ["alice", "bob"], []).expect("a valid deployment"),
+                )
+                .with_rls_audit_table_name("rls_audit")
+                .with_rls_exemption_function("write_is_exempt")
+                .with_acting_role("bob"),
+        );
+        deliver(&mut connection, "INSERT INTO blocks (id, organization) VALUES (1, 20)");
+        deliver(
+            &mut connection,
+            "INSERT INTO templates_rls (id, organization, parent) VALUES (1, 10, NULL), (2, 20, 1)",
+        );
+        assert_eq!(count(&mut connection, "SELECT sum(id) FROM templates"), 1, "{body}");
+    }
 }
