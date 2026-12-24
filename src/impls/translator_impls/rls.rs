@@ -514,8 +514,9 @@ enum PolicyPredicate {
 }
 
 /// What `answer` gives each role `term` binds, asked under options settling
-/// for the role. A term reading nothing of the role is asked once, for the
-/// role in force where the policy binds it and a role it binds otherwise.
+/// for the role. A term reading nothing that depends on the role is asked
+/// once, for the role in force where the policy binds it and a role it binds
+/// otherwise.
 ///
 /// # Errors
 ///
@@ -531,7 +532,7 @@ fn term_arms<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
     ) -> Result<T, Error>,
 ) -> Result<Arms<T>, Error> {
     if options.get_runtime_role_function().is_none()
-        || !super::sql_helper::reads_the_role(term.expression(), schema)
+        || !super::sql_helper::depends_on_the_role(term.expression(), schema)
     {
         let answer = answer(&options.settled_for(term.reader()), emit)?;
         return Ok(vec![(term.bound().clone(), Arm::Answer(answer))]);
@@ -1376,7 +1377,7 @@ fn row_security<'s, DB: sql_traits::traits::DatabaseLike>(
              CREATE ROLE, as PostgreSQL requires before a role can act or own."
         )));
     }
-    let roles = session_variable::checked_roles(schema, options)?;
+    let roles = session_variable::served_roles(schema, options)?;
     if roles.is_empty() {
         return settled_rows(table, schema, statement, ActingRole::Public, options);
     }

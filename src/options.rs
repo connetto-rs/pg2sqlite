@@ -126,9 +126,9 @@ pub struct Pg2SqliteOptions {
     /// The caller-registered function answering the role a connection acts
     /// as. Set via `with_runtime_role_function`.
     runtime_role_function: Option<String>,
-    /// The acting role the current pass of a translation serving every
-    /// acting role runs as.
-    pass_role: Option<String>,
+    /// The acting role a translation serving every acting role settles for in
+    /// the part it is on, `None` where that part serves them all.
+    settled_role: Option<String>,
     /// The role the schema's statements run as, owning what they create.
     schema_owner_role: Option<String>,
     /// The SQLite functions answering the deployment's session settings.
@@ -196,7 +196,7 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             acting_role: Option::<String>::arbitrary(u)?,
             // Refused without a deployment.
             runtime_role_function: None,
-            pass_role: None,
+            settled_role: None,
             schema_owner_role: Option::<String>::arbitrary(u)?,
             session_variables: Vec::<SessionVariableMapping>::arbitrary(u)?,
             deployment: None,
@@ -234,7 +234,7 @@ impl Default for Pg2SqliteOptions {
             readonly_deny_trigger_suffix: "__readonly".to_string(),
             acting_role: None,
             runtime_role_function: None,
-            pass_role: None,
+            settled_role: None,
             schema_owner_role: None,
             session_variables: Vec::new(),
             deployment: None,
@@ -978,9 +978,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn with_role_in_force(&self, role: Option<&str>) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
         if let Some(role) = role.filter(|role| self.role_in_force() != Some(*role)) {
-            fields.options = Cow::Owned(self.options.as_ref().clone().in_pass_as(role));
-            // They answer for the role in force alone.
-            fields.helper_sets = None;
+            fields.options = Cow::Owned(self.options.as_ref().clone().settled_as(role));
         }
         fields.into_context(self.scope, self.outer)
     }
@@ -1476,11 +1474,13 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     }
 
     /// Whether the replica leaves the trigger `name` to the server for the
-    /// role in force.
+    /// role in force, or for every role where none is, as where no trigger of
+    /// its table [splits](Self::splits_trigger_of) them.
     pub(crate) fn leaves_to_server_in_force(&self, name: &str) -> bool {
         let position = self.position_in_force();
         self.catalogs.left_out_triggers.iter().any(|(left, roles)| {
-            left == name && position.is_some_and(|position| roles.holds(position))
+            left == name
+                && position.map_or_else(|| roles.is_every(), |position| roles.holds(position))
         })
     }
 
@@ -2206,10 +2206,7 @@ impl Pg2SqliteOptions {
     /// as when a view reads with its owner's rights a table only some of them
     /// may read, where a role reads a generated column without the columns it
     /// is computed from, and with
-    /// [`with_acting_role`](Self::with_acting_role), which names one role. A
-    /// query or a write translated on its own through
-    /// [`Translator`](crate::traits::Translator) is refused, since what it
-    /// may touch depends on the acting role.
+    /// [`with_acting_role`](Self::with_acting_role), which names one role.
     pub fn with_runtime_role_function(mut self, name: impl Into<String>) -> Self {
         self.runtime_role_function = Some(name.into());
         self
@@ -2221,19 +2218,19 @@ impl Pg2SqliteOptions {
         self.runtime_role_function.as_deref()
     }
 
-    /// These options for the pass of a translation serving every acting role
-    /// that runs as `role`.
-    pub(crate) fn in_pass_as(mut self, role: &str) -> Self {
-        self.pass_role = Some(role.to_owned());
+    /// These options settling, in a translation serving every acting role,
+    /// for `role`.
+    pub(crate) fn settled_as(mut self, role: &str) -> Self {
+        self.settled_role = Some(role.to_owned());
         self
     }
 
-    /// The role the translation settles role-dependent answers for, that of
-    /// the current pass under a runtime role function and the acting role
-    /// otherwise.
+    /// The role the translation settles role-dependent answers for. Under a
+    /// runtime role function it is `None` in the parts serving every role, and
+    /// the acting role otherwise.
     pub(crate) fn role_in_force(&self) -> Option<&str> {
         match self.runtime_role_function {
-            Some(_) => self.pass_role.as_deref(),
+            Some(_) => self.settled_role.as_deref(),
             None => self.acting_role.as_deref(),
         }
     }

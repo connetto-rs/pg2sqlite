@@ -244,16 +244,14 @@ impl RoleTable {
     ///
     /// # Errors
     ///
-    /// Refuses an acting role the deployment or the schema does not declare
-    /// and, under a runtime role function, a statement translated outside the
-    /// batch that checks it for every acting role, and propagates a lookup
-    /// failure.
+    /// Refuses an acting role the deployment or the schema does not declare,
+    /// and propagates a lookup failure.
     pub(crate) fn acting<DB: sql_traits::traits::DatabaseLike>(
         table: &DB::Table,
         schema: &DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Rc<Self>, Error> {
-        let roles = session_variable::checked_roles(schema, options)?;
+        let roles = session_variable::served_roles(schema, options)?;
         if options.get_runtime_role_function().is_none() || roles.is_empty() {
             return Self::in_batch(table, roles.first().copied(), schema, options);
         }

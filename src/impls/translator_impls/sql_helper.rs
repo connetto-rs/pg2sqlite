@@ -387,18 +387,26 @@ fn reads_a_column_in_place(expr: &Expr) -> bool {
 ///
 /// # Errors
 ///
-/// Refuses as [`inlined_call`] does.
+/// Refuses as [`inlined_call`] does, and where the roles served get different
+/// bodies.
 pub(crate) fn inlined_calls<'s, DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &'s DB,
     options: &TranslationContext<'s, DB>,
 ) -> Result<Expr, Error> {
-    let caller = calling_role(schema, options)?;
-    let mut inliner =
-        Inliner { schema, options, expanding: Vec::new(), keep_sets: true, left_reading: false };
-    let mut expr = expr.clone();
-    inliner.expand(&mut expr, caller)?;
-    Ok(expr)
+    role_arms::same_for_all(options, |options| {
+        let caller = calling_role(schema, options)?;
+        let mut inliner = Inliner {
+            schema,
+            options,
+            expanding: Vec::new(),
+            keep_sets: true,
+            left_reading: false,
+        };
+        let mut expr = expr.clone();
+        inliner.expand(&mut expr, caller)?;
+        Ok(expr)
+    })
 }
 
 /// `condition`, which a statement evaluates as the role [`calling_role`]
@@ -529,8 +537,10 @@ fn calling_role<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &TranslationContext<'s, DB>,
 ) -> Result<Option<ActionOwner<'s, DB>>, Error> {
-    let acting = session_variable::acting_role(schema, options)?;
-    Ok(acting.map(|acting| options.running_as().unwrap_or(ActionOwner::Declared(acting))))
+    if let Some(running) = options.running_as() {
+        return Ok(session_variable::first_served(schema, options)?.map(|_| running));
+    }
+    Ok(session_variable::acting_role(schema, options)?.map(ActionOwner::Declared))
 }
 
 /// Expands calls to declared functions, the functions being expanded kept to
@@ -1402,7 +1412,8 @@ impl Lookup {
 ///
 /// # Errors
 ///
-/// Refuses the call `name` to `helper` naming the privilege the role lacks.
+/// Refuses the call `name` to `helper` naming the privilege the role lacks,
+/// and a call some of the roles served alone may make.
 pub(crate) fn check_call_privileges<DB: sql_traits::traits::DatabaseLike>(
     name: &ObjectName,
     helper: &DB::Function,
@@ -1410,10 +1421,12 @@ pub(crate) fn check_call_privileges<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<(), Error> {
-    match calling_role(schema, options)? {
-        Some(role) => check_privileges(name, helper, role, lookup, schema),
-        None => Ok(()),
-    }
+    role_arms::same_for_all(options, |options| {
+        match calling_role(schema, options)? {
+            Some(role) => check_privileges(name, helper, role, lookup, schema),
+            None => Ok(()),
+        }
+    })
 }
 
 /// Refuses a call `role` may not make: PostgreSQL checks `EXECUTE` on the
@@ -2820,9 +2833,10 @@ fn plain_cast_type(expr: &Expr) -> Option<&DataType> {
 }
 
 /// Whether what `expr` answers may depend on the role reading it: it reads
-/// the role, or calls a function the schema declares, which has privileges
-/// and a body of its own.
-pub(crate) fn reads_the_role<DB: sql_traits::traits::DatabaseLike>(
+/// the role, reads a relation, on which each role has its own privileges, or
+/// calls a function the schema declares, which has privileges and a body of
+/// its own.
+pub(crate) fn depends_on_the_role<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
 ) -> bool {
@@ -2850,8 +2864,10 @@ pub(crate) fn reads_the_role<DB: sql_traits::traits::DatabaseLike>(
 
         fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
             match factor {
-                TableFactor::Table { name, args: Some(_), .. }
-                | TableFactor::Function { name, .. } => self.declares(name),
+                TableFactor::Table { args: None, .. } => ControlFlow::Break(()),
+                TableFactor::Table { name, .. } | TableFactor::Function { name, .. } => {
+                    self.declares(name)
+                }
                 _ => ControlFlow::Continue(()),
             }
         }

@@ -148,7 +148,7 @@ pub(crate) fn hidden_rows<'s, DB: sql_traits::traits::DatabaseLike>(
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<HiddenRows<'s, DB>>, Error> {
     if options.is_foreign_keys_omitted()
-        || session_variable::acting_role(schema, options)?.is_none()
+        || session_variable::first_served(schema, options)?.is_none()
     {
         return Ok(None);
     }
@@ -193,7 +193,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> UnheldKey<'s, DB> {
             }));
         }
         if options.is_foreign_keys_omitted()
-            || session_variable::acting_role(schema, options)?.is_none()
+            || session_variable::first_served(schema, options)?.is_none()
         {
             return Ok(None);
         }

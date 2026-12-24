@@ -68,7 +68,7 @@ pub(crate) fn unfired<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Rc<Unfired>, Error> {
-    let roles = session_variable::checked_roles(schema, options)?;
+    let roles = session_variable::served_roles(schema, options)?;
     let Some((first, others)) = roles.split_first() else { return Ok(Rc::default()) };
     let at = address(schema);
     if let Some(kept) = options.batch_cache().borrow().unfired_triggers.get(&at) {

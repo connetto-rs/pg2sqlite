@@ -39,7 +39,7 @@ use crate::{
         object_name::{last_ident_value_or_display, resolve_key_parent, resolve_translation_table},
         privileges::RoleTable,
         role_set::RoleSet,
-        session_variable::acting_role_and_deployment,
+        session_variable::{acting_role_and_deployment, first_served},
         translator_impls::{
             hidden_referenced_rows::runs_actions, off_replica::OffReplica, overlay,
             rls::hiding_policies, trigger_slots::TableKey, withheld::Withheld,
@@ -252,14 +252,15 @@ pub(crate) fn left_to_server<'s, DB: sql_traits::traits::DatabaseLike>(
     {
         return Ok(None);
     }
-    let Some((_, deployment)) = acting_role_and_deployment(schema, options)? else {
+    if first_served(schema, options)?.is_none() {
         return Ok(None);
-    };
+    }
     let Some(run) = trigger_chain(function()?, schema, options)? else { return Ok(None) };
     if options.get_runtime_role_function().is_none() {
         let reason = definer_hidden_read(trigger, &run, schema, options)?;
         return Ok(reason.map(|reason| LeftToServer { roles: RoleSet::single(true), reason }));
     }
+    let Some(deployment) = options.get_deployment() else { return Ok(None) };
     let mut roles = RoleSet::empty(deployment.acting_roles().count());
     let mut reasons: Vec<(String, Vec<&str>)> = Vec::new();
     for (position, role) in deployment.acting_roles().enumerate() {

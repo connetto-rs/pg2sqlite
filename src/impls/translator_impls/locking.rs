@@ -26,7 +26,6 @@ use crate::{
         object_name::{last_ident, resolve_translation_table, same_identifier},
         privileges::RoleTable,
         role_set::Refusals,
-        session_variable,
         shared_helpers::{renamed_derived_factor, renamed_relation_factor},
         translator_impls::{
             Forward,
@@ -191,9 +190,6 @@ pub(crate) fn check_update_privilege<DB: sql_traits::traits::DatabaseLike>(
     if options.running_as().is_some() {
         return Ok(refusals);
     }
-    // A query locking nothing is refused outside a batch too, since what it
-    // may read depends on the role.
-    session_variable::acting_role(schema, options)?;
     let tables = locked.iter().filter(|factor| matches!(factor, TableFactor::Table { .. }));
     for table in reached(tables.copied().collect(), schema, options)? {
         let refused = RoleTable::acting(table, schema, options)?.update_refused();

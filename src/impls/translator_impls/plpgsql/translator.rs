@@ -488,7 +488,7 @@ impl PlPgSqlTranslator {
         else {
             return Ok(None);
         };
-        if crate::impls::session_variable::acting_role(schema, options)?.is_none() {
+        if crate::impls::session_variable::first_served(schema, options)?.is_none() {
             return Ok(None);
         }
         let Some(table) = unheld_table(checked, role, schema)? else { return Ok(None) };

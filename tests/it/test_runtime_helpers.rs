@@ -7,7 +7,9 @@ use sql_traits::structs::Deployment;
 
 use crate::{
     helpers::raw_query::{execute, query_value},
-    test_runtime_role::{act_as, batch, count, deliver, hosting, options, replica, replica_with},
+    test_runtime_role::{
+        act_as, batch, count, deliver, hosting, options, refusal, replica, replica_with,
+    },
 };
 
 /// A replica whose `tags` holds the ids 1 to 3, `helpers` declared ahead of
@@ -405,4 +407,25 @@ fn a_definer_helper_excludes_a_set_read_as_its_own_owner() {
         );
         assert_eq!(count(&mut connection, "SELECT sum(id) FROM templates"), 1, "{body}");
     }
+}
+
+/// A trigger body runs as its caller, and no form of it calls the helper for
+/// `alice` while failing `bob`.
+#[test]
+fn a_trigger_body_performing_a_helper_one_role_lacks_is_refused() {
+    let error = refusal(
+        "CREATE TABLE marks (id INT PRIMARY KEY);
+         CREATE TABLE seen (id INT PRIMARY KEY);
+         GRANT SELECT, INSERT ON marks, seen TO alice, bob;
+         CREATE FUNCTION mark(wanted INT) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO seen (id) VALUES (wanted); END $$;
+         REVOKE EXECUTE ON FUNCTION mark(INT) FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION mark(INT) TO alice;
+         CREATE FUNCTION marked() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM mark(NEW.id); RETURN NEW; END $$;
+         CREATE TRIGGER marks_marked AFTER INSERT ON marks
+         FOR EACH ROW EXECUTE FUNCTION marked();",
+        &options(),
+    );
+    assert!(error.contains("'bob' gets: permission denied for function mark"), "{error}");
 }
