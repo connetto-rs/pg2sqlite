@@ -42,7 +42,7 @@ use crate::{
         privileges::statement_refusals::refuses_full_text_index,
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor,
-            plain_table_with_joins, single_expr_query, table_function_factor,
+            plain_table_with_joins, single_expr_query,
         },
         replay::{is_replayable, reject_duplicated_operand},
         request_zone::RequestZone,
@@ -65,9 +65,9 @@ use crate::{
         },
         translator_impls::{
             array::{
-                self, Quantifier, array_concat, array_overlap, is_json_array_representation,
-                json_array_call, refuse_blob_element, representation_required,
-                translate_array_literal, translate_array_subscript,
+                self, Quantifier, array_concat, array_containment, array_overlap,
+                is_json_array_representation, json_array_call, refuse_blob_element,
+                representation_required, translate_array_literal, translate_array_subscript,
                 translate_quantified_over_array,
             },
             case_fold, collation,
@@ -2836,32 +2836,6 @@ fn numeric_rules_may_apply(op: &BinaryOperator, left: &Expr, right: &Expr) -> bo
     is_potential_numeric(left) || is_potential_numeric(right)
 }
 
-/// `a @> b` (a contains b): every element of b must be in a.
-///
-/// Implemented as `NOT EXISTS (SELECT 1 FROM json_each(b) WHERE value NOT IN
-/// (SELECT value FROM json_each(a)))`. An empty needle produces no rows so
-/// NOT EXISTS is true, matching PostgreSQL's `{1,2} @> {}` = true.
-/// Duplicates are ignored because IN membership is set-based.
-fn array_containment(haystack: Expr, needle: Expr) -> Expr {
-    let haystack_values = Box::new(single_expr_query(
-        Expr::Identifier(Ident::new("value")),
-        from_relation(table_function_factor("json_each", vec![haystack], None, false)),
-        None,
-    ));
-    let not_in_haystack = Expr::In {
-        expr: Box::new(Expr::Identifier(Ident::new("value"))),
-        target: InTarget::Subquery(haystack_values),
-        negated: true,
-        global: false,
-    };
-    let inner = single_expr_query(
-        integer_literal(1),
-        from_relation(table_function_factor("json_each", vec![needle], None, false)),
-        Some(not_in_haystack),
-    );
-    Expr::Exists { subquery: Box::new(inner), negated: true }
-}
-
 /// Extract the `Interval` node from a bare or parenthesised interval
 /// expression.
 fn extract_interval_expr(expr: &Expr) -> Option<&Interval> {
@@ -4206,10 +4180,9 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                 .to_string()));
         }
         // Array containment (@> / <@). When both operands resolve to arrays
-        // under the JSON representation, rewrite via NOT EXISTS / json_each
-        // anti-join. For jsonb operands the refusal names jsonb so the message
-        // does not mislead array callers who forgot to set
-        // ArrayRepresentation::Json.
+        // under the JSON representation, rewrite over json_each. For jsonb
+        // operands the refusal names jsonb so the message does not mislead
+        // array callers who forgot to set ArrayRepresentation::Json.
         BinaryOperator::AtArrow => {
             if let Some(contained) = collected_containment(left, right, schema, options, emit)? {
                 return Ok(contained);

@@ -325,14 +325,6 @@ fn unnest_over_a_wrapped_column_reference_is_rejected() {
     assert!(err.contains("LATERAL"), "got: {err}");
 }
 
-/// Pins the known divergence: PostgreSQL yields NULL when either operand is
-/// NULL, and this yields false. Both exclude the row from a `WHERE` clause.
-#[test]
-fn overlap_with_a_null_operand_is_false_rather_than_null() {
-    let rows = run_translated("SELECT NULL::INT[] && ARRAY[1];");
-    assert_eq!(rows, vec![Some("0".to_string())]);
-}
-
 #[test]
 fn array_cat_concatenates_elements_and_keeps_the_nonnull_operand() {
     for (name, fixture, query, expected) in &[
@@ -398,9 +390,10 @@ diesel::table! {
     }
 }
 
-#[test]
-fn a_comparison_quantified_over_an_array_answers_as_postgres_does() {
-    let conditions = QUANTIFIED
+/// The conditions the replica answers otherwise than PostgreSQL on a row of
+/// `t`, which `table` creates and fills.
+fn misread(table: &str, conditions: &[&str]) -> Vec<String> {
+    let answers = conditions
         .iter()
         .enumerate()
         .map(|(index, condition)| {
@@ -408,18 +401,7 @@ fn a_comparison_quantified_over_an_array_answers_as_postgres_does() {
         })
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
-    let batch = format!(
-        "CREATE TABLE t (id INT PRIMARY KEY, n INT, tags INT[], s TEXT, words TEXT[]);
-         INSERT INTO t VALUES
-           (1, 3, ARRAY[2], 'a', ARRAY['b']),
-           (2, NULL, ARRAY[2], NULL, ARRAY['b']),
-           (3, 3, ARRAY[2, NULL], 'a', ARRAY['b', NULL]),
-           (4, 3, NULL, 'a', NULL),
-           (5, 3, ARRAY[]::INT[], 'a', ARRAY[]::TEXT[]),
-           (6, NULL, ARRAY[]::INT[], NULL, ARRAY[]::TEXT[]),
-           (7, 3, ARRAY[NULL, 3, 4], 'a', ARRAY[NULL, 'a', 'b']);
-         CREATE VIEW answers AS {conditions};"
-    );
+    let batch = format!("{table} CREATE VIEW answers AS {answers};");
     let mut server = ServerDatabase::empty();
     server.connection().batch_execute(&batch).expect("PostgreSQL takes the batch");
     let mut replica =
@@ -430,16 +412,62 @@ fn a_comparison_quantified_over_an_array_answers_as_postgres_does() {
         query.load(server.connection()).expect("PostgreSQL reads");
     let on_replica: Vec<(i32, i32, Option<bool>)> =
         query.load(&mut replica).expect("the replica reads");
-    assert_eq!(on_server.len(), QUANTIFIED.len() * 7);
+    assert!(on_server.len() >= conditions.len());
     assert_eq!(on_replica.len(), on_server.len());
-    let misread: Vec<_> = on_server
+    on_server
         .iter()
         .zip(&on_replica)
         .filter(|(expected, answered)| expected != answered)
         .map(|((condition, id, expected), (.., answered))| {
-            let condition = QUANTIFIED[usize::try_from(*condition).expect("an index")];
+            let condition = conditions[usize::try_from(*condition).expect("an index")];
             format!("{condition} on row {id}: {answered:?}, not {expected:?}")
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn a_comparison_quantified_over_an_array_answers_as_postgres_does() {
+    let misread = misread(
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, tags INT[], s TEXT, words TEXT[]);
+         INSERT INTO t VALUES
+           (1, 3, ARRAY[2], 'a', ARRAY['b']),
+           (2, NULL, ARRAY[2], NULL, ARRAY['b']),
+           (3, 3, ARRAY[2, NULL], 'a', ARRAY['b', NULL]),
+           (4, 3, NULL, 'a', NULL),
+           (5, 3, ARRAY[]::INT[], 'a', ARRAY[]::TEXT[]),
+           (6, NULL, ARRAY[]::INT[], NULL, ARRAY[]::TEXT[]),
+           (7, 3, ARRAY[NULL, 3, 4], 'a', ARRAY[NULL, 'a', 'b']);",
+        QUANTIFIED,
+    );
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
+fn array_containment_and_overlap_answer_as_postgres_does() {
+    // Columns named as those of `json_each`, which the rewrite walks.
+    let misread = misread(
+        "CREATE TABLE t (id INT PRIMARY KEY, key INT[], value INT[]);
+         INSERT INTO t VALUES
+           (1, ARRAY[1], ARRAY[1, NULL]),
+           (2, ARRAY[1, NULL], ARRAY[2]),
+           (3, ARRAY[1], NULL),
+           (4, NULL, ARRAY[1]),
+           (5, NULL, NULL),
+           (6, ARRAY[1, 2], ARRAY[2, 2]),
+           (7, ARRAY[1, NULL], ARRAY[1, NULL]),
+           (8, ARRAY[NULL]::INT[], ARRAY[NULL]::INT[]),
+           (9, ARRAY[]::INT[], ARRAY[]::INT[]),
+           (10, ARRAY[]::INT[], NULL),
+           (11, ARRAY[]::INT[], ARRAY[NULL]::INT[]),
+           (12, ARRAY[1], ARRAY[2]);",
+        &[
+            "key @> value",
+            "key <@ value",
+            "key && value",
+            "key @> ARRAY[1]",
+            "ARRAY[1, NULL] <@ value",
+            "key && ARRAY[1, NULL]",
+        ],
+    );
     assert!(misread.is_empty(), "{}", misread.join("\n"));
 }
