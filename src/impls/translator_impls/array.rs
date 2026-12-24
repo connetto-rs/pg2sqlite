@@ -20,10 +20,7 @@
 //! * `unnest` translates only over a self-contained array. PostgreSQL reads
 //!   `FROM t, unnest(t.col)` as an implicit LATERAL, which SQLite has no
 //!   equivalent for.
-//! * `x <op> ALL(arr)` and `a && b` yield false where PostgreSQL yields NULL
-//!   for a NULL operand, or for an array containing NULL in the `ALL` case.
-//!   Both exclude the row from a `WHERE` clause, which is the only place the
-//!   difference is observable.
+//! * `a && b` yields false where PostgreSQL yields NULL for a NULL operand.
 //! * An element stored as a BLOB is refused, because SQLite's JSON functions
 //!   take no BLOB argument. The element's type is read from a column, a cast, a
 //!   literal, a call, a `CASE` or a scalar subquery, so a call to a function
@@ -266,8 +263,8 @@ fn scalar_subquery(projection: Expr, from: Vec<TableWithJoins>, selection: Optio
 /// disjoint pair and getting false. An empty array yields no rows, so `EXISTS`
 /// is false, which matches PostgreSQL.
 ///
-/// Like `x <op> ALL(arr)` in this module, a NULL operand yields false where
-/// PostgreSQL yields NULL. See the divergence list in the module header.
+/// A NULL operand yields false where PostgreSQL yields NULL. See the
+/// divergence list in the module header.
 pub(crate) fn array_overlap(left: Expr, right: Expr) -> Expr {
     let (from, [right]) = json_each_beside(left, [right]);
     let shares_an_element = Expr::In {
@@ -287,23 +284,17 @@ pub(crate) fn array_overlap(left: Expr, right: Expr) -> Expr {
     }
 }
 
-/// `subject LIKE ANY (array)` as an `EXISTS` over `json_each`.
+/// `subject LIKE ANY (array)`, see [`quantified_answer`].
 ///
-/// PostgreSQL answers true when any element matches, and the emitted `LIKE
-/// ANY (...)` answered `no such function: ANY` instead, since SQLite has no
-/// quantified comparison. `negated` carries `NOT LIKE ANY`, which PostgreSQL
-/// reads as "some element does not match", so the negation goes inside the
-/// `EXISTS` rather than around it.
-///
-/// An empty array yields no rows, so the answer is false, which is what
-/// PostgreSQL answers for it as well.
+/// `negated` carries `NOT LIKE ANY`, which PostgreSQL reads as "some element
+/// does not match", so the negation belongs to each comparison.
 pub(crate) fn pattern_matches_any_element(
     subject: Expr,
     array: Expr,
     escape_char: Option<Box<Expr>>,
     negated: bool,
 ) -> Expr {
-    let (from, [subject]) = json_each_beside(array, [subject]);
+    let (from, [subject]) = quantified_elements(array, subject);
     let matches_element = Expr::Like {
         negated,
         any: false,
@@ -312,10 +303,7 @@ pub(crate) fn pattern_matches_any_element(
         pattern: Box::new(json_each_column(VALUE_COLUMN)),
         escape_char,
     };
-    Expr::Exists {
-        subquery: Box::new(single_expr_query(integer_literal(1), from, Some(matches_element))),
-        negated: false,
-    }
+    quantified_answer(matches_element, from, Quantifier::Any)
 }
 
 /// `subject ILIKE ANY (array)`, with each element folded through
@@ -327,7 +315,7 @@ pub(crate) fn pattern_matches_any_element_folded(
     negated: bool,
     fold_function: &str,
 ) -> Expr {
-    let (from, [subject]) = json_each_beside(array, [subject]);
+    let (from, [subject]) = quantified_elements(array, subject);
     let element = simple_function_expr(fold_function, vec![json_each_column(VALUE_COLUMN)], None);
     let matches_element = Expr::Like {
         negated,
@@ -337,10 +325,7 @@ pub(crate) fn pattern_matches_any_element_folded(
         pattern: Box::new(element),
         escape_char,
     };
-    Expr::Exists {
-        subquery: Box::new(single_expr_query(integer_literal(1), from, Some(matches_element))),
-        negated: false,
-    }
+    quantified_answer(matches_element, from, Quantifier::Any)
 }
 
 /// `a || b` over arrays, as
@@ -904,13 +889,44 @@ pub(crate) enum Quantifier {
     All,
 }
 
+/// Whether `comparison` holds for any or for every row of `from`, as
+/// `1 IN (SELECT <comparison> FROM <from>)` for `ANY` and `0 NOT IN` the same
+/// for `ALL`.
+///
+/// `IN` answers `NULL` when no value matches and one is `NULL`, which is when
+/// PostgreSQL answers `NULL` for the quantified comparison.
+pub(crate) fn quantified_answer(
+    comparison: Expr,
+    from: Vec<TableWithJoins>,
+    quantifier: Quantifier,
+) -> Expr {
+    let (sought, negated) = match quantifier {
+        Quantifier::Any => (1, false),
+        Quantifier::All => (0, true),
+    };
+    Expr::In {
+        expr: Box::new(integer_literal(sought)),
+        target: InTarget::Subquery(Box::new(single_expr_query(comparison, from, None))),
+        negated,
+        global: false,
+    }
+}
+
+/// The walk of [`json_each_beside`] over the elements `operand` is compared
+/// with.
+///
+/// A `NULL` array is walked as one `NULL` element, since PostgreSQL answers
+/// `NULL` for it and `json_each(NULL)` has no row to answer with.
+fn quantified_elements(array: Expr, operand: Expr) -> (Vec<TableWithJoins>, [Expr; 1]) {
+    let array = simple_function_expr("ifnull", vec![array, string_literal("[null]")], None);
+    json_each_beside(array, [operand])
+}
+
 /// Translate `left <op> ANY(array)` / `left <op> ALL(array)` where the operand
 /// is an array value rather than a literal or a subquery.
 ///
-/// `ANY` becomes `EXISTS (SELECT 1 FROM json_each(a) WHERE left <op> value)`.
-/// `ALL` negates the same shape over the rows that fail, tested with
-/// `IS NOT TRUE` so a NULL element makes the predicate false rather than true:
-/// PostgreSQL yields NULL there, and false and NULL filter identically.
+/// The elements are read by [`quantified_elements`] and their comparisons
+/// folded by [`quantified_answer`].
 pub(crate) fn translate_quantified_over_array(
     translated_left: &Expr,
     compare_op: &BinaryOperator,
@@ -922,21 +938,13 @@ pub(crate) fn translate_quantified_over_array(
         return Err(representation_required("A quantified comparison over an array value"));
     }
 
-    let (from, [left]) = json_each_beside(array, [translated_left.clone()]);
+    let (from, [left]) = quantified_elements(array, translated_left.clone());
     let comparison = Expr::BinaryOp {
         left: Box::new(left),
         op: compare_op.clone(),
         right: Box::new(json_each_column(VALUE_COLUMN)),
     };
-    let (selection, negated) = match quantifier {
-        Quantifier::Any => (comparison, false),
-        Quantifier::All => (Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(comparison)))), true),
-    };
-
-    Ok(Expr::Exists {
-        subquery: Box::new(single_expr_query(integer_literal(1), from, Some(selection))),
-        negated,
-    })
+    Ok(quantified_answer(comparison, from, quantifier))
 }
 
 /// PostgreSQL's default output column name for an unaliased `unnest(...)`.

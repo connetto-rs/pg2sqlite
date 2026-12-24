@@ -2116,8 +2116,7 @@ fn interval_ordered_any_all<DB: sql_traits::traits::DatabaseLike>(
 /// - array literal: `x = ANY(ARRAY[...])` -> `x IN (...)`
 /// - tuple: `x = ANY((...))` -> `x IN (...)`
 /// - delimited text: `x = ANY(string_to_array(a, ','))` -> `instr(...)`
-/// - array value: `x = ANY(tags)` -> `EXISTS (SELECT 1 FROM json_each(tags)
-///   ...)`
+/// - array value: `x = ANY(tags)`, see [`translate_quantified_over_array`]
 fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     right: &Expr,
@@ -2468,11 +2467,8 @@ fn alias_quantifier_projection(query: &mut Query) -> Result<(), crate::errors::E
     Ok(())
 }
 
-/// `left <op> ANY (rows)` as `1 IN (SELECT left <op> item FROM rows)`, and
-/// `left <op> ALL (rows)` as `0 NOT IN` the same.
-///
-/// `IN` answers `NULL` when no value matches and one is `NULL`, which is when
-/// PostgreSQL answers `NULL` for the quantified comparison.
+/// `left <op> ANY (rows)` and `left <op> ALL (rows)`, each row compared under
+/// an alias, see [`array::quantified_answer`].
 fn quantified_over_subquery(
     translated_left: Expr,
     compare_op: &BinaryOperator,
@@ -2489,31 +2485,21 @@ fn quantified_over_subquery(
         op: compare_op.clone(),
         right: Box::new(item_ref),
     };
-    let (sought, negated) = match quantifier {
-        Quantifier::Any => (1, false),
-        Quantifier::All => (0, true),
-    };
-
-    Ok(Expr::In {
-        expr: Box::new(integer_literal(sought)),
-        target: InTarget::Subquery(Box::new(single_expr_query(
-            comparison,
-            from_relation(TableFactor::Derived {
-                lateral: false,
-                subquery: Box::new(translated_subquery),
-                alias: Some(TableAlias {
-                    explicit: false,
-                    name: derived_alias,
-                    columns: Vec::new(),
-                    at: None,
-                }),
-                sample: None,
+    Ok(array::quantified_answer(
+        comparison,
+        from_relation(TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(translated_subquery),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: derived_alias,
+                columns: Vec::new(),
+                at: None,
             }),
-            None,
-        ))),
-        negated,
-        global: false,
-    })
+            sample: None,
+        }),
+        quantifier,
+    ))
 }
 
 /// Translate a non-equality quantified comparison, `x <op> ANY(...)` or
