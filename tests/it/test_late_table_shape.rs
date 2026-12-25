@@ -125,8 +125,9 @@ fn translated(sql: &str) -> Script {
 
 /// `sql` translated and loaded under the exemption.
 fn loaded(sql: &str) -> (SqliteConnection, Arc<AtomicBool>) {
+    let script = translated(sql);
     let (mut connection, exempt) = connection();
-    apply(&mut connection, translated(sql).iter());
+    apply(&mut connection, script.iter());
     (connection, exempt)
 }
 

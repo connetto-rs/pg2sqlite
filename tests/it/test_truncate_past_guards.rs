@@ -53,9 +53,10 @@ fn apply(connection: &mut SqliteConnection, statements: &[String]) -> QueryResul
 /// `schema_pg` applied to a fresh connection, then `delivered` as the
 /// server's delivery.
 fn replica(schema_pg: &str, delivered_rows: &str) -> SqliteConnection {
+    let script = translated(schema_pg, None);
     let mut connection = SqliteConnection::establish(":memory:").expect("open");
     delivered_utils::register_nondeterministic_impl(&mut connection, || true).expect("register");
-    apply(&mut connection, &translated(schema_pg, None)).expect("the schema applies");
+    apply(&mut connection, &script).expect("the schema applies");
     connection.batch_execute(delivered_rows).expect("the delivery applies");
     delivered_utils::register_nondeterministic_impl(&mut connection, || false).expect("register");
     connection
