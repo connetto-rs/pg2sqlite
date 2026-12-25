@@ -544,6 +544,69 @@ fn a_constraint_over_a_hidden_column_binds_the_roles_reading_it() {
 }
 
 #[test]
+fn hidden_not_null_columns_test_the_role_once_where_the_same_roles_read_them() {
+    for (alice, bob, tests, alice_missing, bob_missing) in [
+        ("id, first, second", "id", 1, &["first", "second"][..], &[][..]),
+        ("id, first", "id, second", 2, &["first"][..], &["second"][..]),
+    ] {
+        let mut connection = replica_with(
+            &format!(
+                "CREATE TABLE pairs (id INT PRIMARY KEY, first TEXT NOT NULL, second TEXT NOT NULL);
+                 GRANT SELECT ({alice}), INSERT, UPDATE ON pairs TO alice;
+                 GRANT SELECT ({bob}), INSERT, UPDATE ON pairs TO bob;"
+            ),
+            &options().with_delivery_function("write_is_exempt"),
+        );
+        for event in ["insert", "update"] {
+            let trigger: String = query_value(
+                &mut connection,
+                &format!(
+                    "SELECT sql FROM sqlite_master WHERE name = 'pairs_rls_withheld_not_null_{event}'"
+                ),
+                [],
+            )
+            .expect("the trigger");
+            assert_eq!(trigger.matches("request_role()").count(), tests, "{trigger}");
+        }
+        exempt(true);
+        act_as(Some("alice"));
+        execute(
+            &mut connection,
+            "INSERT INTO pairs_rls (id, first, second) VALUES (1, 'a', 'b')",
+            [],
+        )
+        .expect("a whole row");
+        let writes = ["first", "second"].map(|column| {
+            let values = if column == "first" { "NULL, 'b'" } else { "'a', NULL" };
+            let insert = format!("INSERT INTO pairs_rls (id, first, second) VALUES (2, {values})");
+            (column, [format!("UPDATE pairs_rls SET {column} = NULL"), insert])
+        });
+        for (role, missing) in [
+            (Some("alice"), alice_missing),
+            (Some("bob"), bob_missing),
+            (None, &["first", "second"][..]),
+        ] {
+            for (column, sqls) in &writes {
+                for sql in sqls {
+                    act_as(role);
+                    execute(&mut connection, "SAVEPOINT tried", []).expect("a savepoint");
+                    let written = execute(&mut connection, sql, []);
+                    if missing.contains(column) {
+                        let error = written.expect_err("a NOT NULL binds the role").to_string();
+                        let expected = format!("null value in column \"{column}\"");
+                        assert!(error.contains(&expected), "{role:?} {sql}: {error}");
+                    } else {
+                        written.unwrap_or_else(|error| panic!("{role:?} {sql}: {error}"));
+                    }
+                    execute(&mut connection, "ROLLBACK TO tried", []).expect("rolled back");
+                }
+            }
+        }
+        exempt(false);
+    }
+}
+
+#[test]
 fn a_role_writing_a_column_it_cannot_read_is_held_to_its_constraints() {
     let mut connection =
         replica_with(LABELLED, &options().with_delivery_function("write_is_exempt"));
