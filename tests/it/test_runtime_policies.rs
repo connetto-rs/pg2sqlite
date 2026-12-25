@@ -745,9 +745,11 @@ fn a_policy_reading_a_table_one_role_lacks_fails_that_role_alone() {
     );
     deliver(&mut connection, "INSERT INTO owned (id) VALUES (2)");
     assert_eq!(seen(&mut connection, "alice"), "2");
-    let _authorizer = authorize(&mut connection, "bob");
+    let authorizer = authorize(&mut connection, "bob");
     let error = query_value::<i64>(&mut connection, "SELECT count(*) FROM tags", [])
-        .expect_err("bob holds nothing on owned")
-        .to_string();
-    assert!(error.contains("access to owned"), "{error}");
+        .expect_err("bob holds nothing on owned");
+    assert_eq!(
+        authorizer.refusal(&error).as_deref(),
+        Some("42501: permission denied for table owned")
+    );
 }

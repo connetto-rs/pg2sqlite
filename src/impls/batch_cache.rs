@@ -70,6 +70,8 @@ pub(crate) struct BatchCache {
     /// The acting roles each table's policies may hide rows from, for each
     /// role they are settled for.
     pub(crate) missing_rows: RoleAnswers<Option<RoleSet>>,
+    /// The message refusing each role what its policies on each table read.
+    pub(crate) refused_policy_reads: RoleAnswers<Option<String>>,
     /// The conditions policies hold rows to, for each role they are settled
     /// for.
     pub(crate) policy_terms: PolicyTerms,

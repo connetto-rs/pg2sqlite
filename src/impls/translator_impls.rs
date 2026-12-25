@@ -46,6 +46,7 @@ pub(crate) mod off_replica;
 mod order_by_expr;
 pub(crate) mod overlay;
 pub mod plpgsql;
+pub(crate) mod policy_reads;
 pub mod postgis;
 pub(crate) mod query;
 pub(crate) mod reentry;

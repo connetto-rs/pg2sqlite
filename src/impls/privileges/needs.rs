@@ -30,11 +30,14 @@ use crate::{
     errors::Error,
     impls::{
         expr_helpers::for_each_child_expr,
-        object_name::{last_ident, last_ident_value_or_display, resolve_translation_table},
-        query_builder::{make_query, make_simple_select, plain_table_factor},
+        object_name::{
+            last_ident, last_ident_value_or_display, resolve_translation_table, stored_table_name,
+        },
+        query_builder::{from_relation, make_query, make_simple_select, plain_table_factor},
         shared_helpers::join_constraint_ref,
         translator_impls::insert::row_width,
     },
+    options::TranslationContext,
 };
 
 type Role<DB> = <DB as DatabaseLike>::Role;
@@ -67,6 +70,33 @@ pub(crate) fn unheld_table<'s, DB: sql_traits::traits::DatabaseLike>(
     for (table, need) in needs.tables {
         if !need.held_by(&RoleTable::of(table, Some(role), schema)?) {
             return Ok(Some(table));
+        }
+    }
+    Ok(None)
+}
+
+/// The first table on which `role` lacks a privilege the subqueries of
+/// `condition`, a policy's on `table`, need. The row judged needs none, since
+/// PostgreSQL checks the columns the statement itself reads of it.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+pub(crate) fn unheld_by_policy<'s, DB: sql_traits::traits::DatabaseLike>(
+    condition: &Expr,
+    table: &'s Table<DB>,
+    role: &Role<DB>,
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<&'s Table<DB>>, Error> {
+    let judged = from_relation(plain_table_factor(stored_table_name(table)));
+    let mut needs = Needs { schema, tables: Vec::new(), named: Vec::new(), ctes: Vec::new() };
+    needs.written_root(&reads_query(Vec::new(), judged, Some(condition.clone())), 1)?;
+    for (read, need) in needs.tables {
+        if !core::ptr::eq(read, table)
+            && !need.held_by(&*RoleTable::kept(read, role, schema, options)?)
+        {
+            return Ok(Some(read));
         }
     }
     Ok(None)

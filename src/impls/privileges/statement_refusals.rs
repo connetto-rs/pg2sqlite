@@ -36,6 +36,7 @@ use crate::{
         translator_impls::{
             create_index::FtsKey,
             off_replica::OffReplica,
+            policy_reads::refused_policy_read,
             rls::{
                 NAME_LENGTH, generated_key_column, generated_text_column, non_empty_at_most, one_of,
             },
@@ -132,6 +133,17 @@ impl Record {
             )?);
             let message = permission_denied(table.table_name());
             let grants = RoleTable::kept(table, role, schema, options)?;
+            if every_column
+                && grants.reads_any()
+                && let Some(message) = refused_policy_read(table, role, schema, options)?
+            {
+                refusals.push(Refusal {
+                    relation: relation.clone(),
+                    command: Command::Select,
+                    column: None,
+                    message,
+                });
+            }
             let mut refuse = |command, column: Option<&str>| {
                 refusals.push(Refusal {
                     relation: relation.clone(),

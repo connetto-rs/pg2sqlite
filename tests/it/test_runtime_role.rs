@@ -523,6 +523,151 @@ fn failure(connection: &mut SqliteConnection, role: Option<&str>, sql: &str) -> 
     }
 }
 
+/// What `role` reads under the authorizer, or the message refusing it.
+fn read_as(connection: &mut SqliteConnection, role: &str, sql: &str) -> Result<i64, String> {
+    let authorizer = authorize(connection, role);
+    let read = query_value(connection, sql, [])
+        .map_err(|error| authorizer.refusal(&error).unwrap_or_else(|| error.to_string()));
+    connection.remove_authorizer();
+    read
+}
+
+/// PostgreSQL checks the privileges of the policies binding the role alone.
+#[test]
+fn a_role_reads_past_what_another_roles_policy_reads() {
+    const LINKS: &str = "CREATE TABLE links (id INT PRIMARY KEY, secret INT);";
+    const OWN: &str = "CREATE POLICY own ON docs FOR SELECT TO bob USING (id > 1);";
+    let secured = "ALTER TABLE links ENABLE ROW LEVEL SECURITY;
+                   CREATE POLICY linked ON links FOR SELECT TO alice USING (id < 3);";
+    let exists = "EXISTS (SELECT 1 FROM links WHERE links.id = docs.id)";
+    let counted = "(SELECT count(*) AS count FROM links AS l) > 0";
+    let hidden = "EXISTS (SELECT 1 FROM links l WHERE l.id = docs.id AND l.secret = 1)";
+    for (grant, security, condition, alice) in [
+        ("SELECT ON links TO alice", "", exists, 3),
+        ("SELECT ON links TO alice", secured, exists, 2),
+        ("SELECT ON links TO alice", secured, counted, 3),
+        ("SELECT ON links TO alice; GRANT SELECT (id) ON links TO bob", "", hidden, 1),
+    ] {
+        let mut connection = replica(&format!(
+            "{LINKS} {security} GRANT {grant};
+             CREATE TABLE docs (id INT PRIMARY KEY);
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON docs TO alice, bob;
+             CREATE POLICY through ON docs FOR SELECT TO alice USING ({condition});
+             {OWN}
+             CREATE TABLE notes (id INT PRIMARY KEY);
+             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON notes TO alice, bob;
+             CREATE POLICY noted ON notes FOR SELECT USING (id IN (SELECT id FROM docs));"
+        ));
+        act_as(Some("alice"));
+        deliver(
+            &mut connection,
+            "INSERT INTO links_rls (id, secret) VALUES (1, 1), (2, 2), (3, 3)",
+        );
+        deliver(&mut connection, "INSERT INTO docs_rls (id) VALUES (1), (2), (3)");
+        deliver(&mut connection, "INSERT INTO notes_rls (id) VALUES (1), (2), (3)");
+        for read in ["SELECT count(*) FROM docs", "SELECT count(id) FROM docs"] {
+            assert_eq!(read_as(&mut connection, "alice", read), Ok(alice), "{condition} {read}");
+            assert_eq!(read_as(&mut connection, "bob", read), Ok(2), "{condition} {read}");
+        }
+        assert_eq!(read_as(&mut connection, "bob", "SELECT count(id) FROM notes"), Ok(2));
+        assert_eq!(
+            read_as(&mut connection, "bob", "SELECT count(secret) FROM links"),
+            Err("42501: permission denied for table links".to_owned())
+        );
+    }
+}
+
+/// An invoker view and an invoker function read as the role the policy binds.
+#[test]
+fn a_policy_reads_through_an_invoker_view_or_function_as_its_role() {
+    const FUNCTION: &str = "CREATE FUNCTION linked(wanted INT) RETURNS boolean
+         LANGUAGE sql STABLE AS $$ SELECT EXISTS (SELECT 1 FROM links WHERE links.id = wanted) $$;";
+    const VIEW: &str = "CREATE VIEW shown WITH (security_invoker = true) AS SELECT id FROM links;";
+    const NESTED: &str = "CREATE VIEW inner_shown WITH (security_invoker = true) AS
+             SELECT id FROM links;
+         CREATE VIEW shown WITH (security_invoker = true) AS SELECT id FROM inner_shown;
+         GRANT SELECT ON inner_shown TO alice, bob;";
+    let exists = "EXISTS (SELECT 1 FROM shown WHERE shown.id = docs.id)";
+    for (declared, condition, refusal) in [
+        (FUNCTION.to_owned(), "linked(id)", "permission denied for table links"),
+        (
+            format!("{VIEW} GRANT SELECT ON shown TO alice;"),
+            exists,
+            "permission denied for view shown",
+        ),
+        (
+            format!("{VIEW} GRANT SELECT ON shown TO alice, bob;"),
+            exists,
+            "permission denied for table links",
+        ),
+        (
+            format!("{NESTED} GRANT SELECT ON shown TO alice, bob;"),
+            exists,
+            "permission denied for table links",
+        ),
+    ] {
+        for bound in ["alice", "alice, bob"] {
+            let mut connection = replica(&format!(
+                "CREATE TABLE links (id INT PRIMARY KEY, secret INT);
+                 GRANT SELECT ON links TO alice;
+                 {declared}
+                 CREATE TABLE docs (id INT PRIMARY KEY);
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 GRANT SELECT ON docs TO alice, bob;
+                 CREATE POLICY through ON docs FOR SELECT TO {bound} USING ({condition});
+                 CREATE POLICY own ON docs FOR SELECT TO bob USING (id > 1);"
+            ));
+            act_as(Some("alice"));
+            deliver(&mut connection, "INSERT INTO links_rls (id, secret) VALUES (1, 1)");
+            deliver(&mut connection, "INSERT INTO docs_rls (id) VALUES (1), (2), (3)");
+            let read = "SELECT count(id) FROM docs";
+            assert_eq!(read_as(&mut connection, "alice", read), Ok(1), "{declared} {bound}");
+            let seen = read_as(&mut connection, "bob", read);
+            if bound == "alice" {
+                assert_eq!(seen, Ok(2), "{declared}");
+            } else {
+                let error = seen.expect_err("bob may not read what his policy reads");
+                assert!(error.contains(refusal), "{declared}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_role_is_refused_what_its_own_policy_may_not_read() {
+    let mut connection = replica(
+        "CREATE TABLE links (id INT PRIMARY KEY, secret INT);
+         GRANT SELECT ON links TO alice;
+         CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON docs TO alice;
+         GRANT SELECT (id) ON docs TO bob;
+         CREATE POLICY through ON docs FOR SELECT USING (EXISTS (SELECT 1 FROM links));
+         CREATE POLICY every ON docs FOR SELECT TO bob USING (true);
+         CREATE TABLE notes (id INT PRIMARY KEY);
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON notes TO alice, bob;
+         CREATE POLICY noted ON notes FOR SELECT USING (id IN (SELECT id FROM docs));
+         CREATE TABLE plain (id INT PRIMARY KEY, owner TEXT);
+         ALTER TABLE plain ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON plain TO alice;
+         GRANT SELECT (id) ON plain TO bob;
+         CREATE POLICY own ON plain FOR SELECT USING (owner IS NULL);",
+    );
+    for read in ["SELECT count(*) FROM docs", "SELECT count(id) FROM notes"] {
+        assert_eq!(read_as(&mut connection, "alice", read), Ok(0), "{read}");
+        assert_eq!(
+            read_as(&mut connection, "bob", read),
+            Err("42501: permission denied for table links".to_owned()),
+            "{read}"
+        );
+    }
+    // A policy reads its own row whatever the role may read.
+    assert_eq!(read_as(&mut connection, "bob", "SELECT count(id) FROM plain"), Ok(0));
+}
+
 #[test]
 fn a_constraint_over_a_hidden_column_binds_the_roles_reading_it() {
     let mut connection =
