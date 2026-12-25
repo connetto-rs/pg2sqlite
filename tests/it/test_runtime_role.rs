@@ -695,6 +695,34 @@ fn a_unique_key_binds_the_roles_reading_what_it_judges() {
 }
 
 #[test]
+fn a_unique_constraint_over_a_generated_column_binds_the_roles_reading_its_inputs() {
+    let options = options().with_delivery_function("write_is_exempt");
+    for (constraint, index) in [
+        (", UNIQUE (flag)", ""),
+        (", CONSTRAINT judged UNIQUE (flag)", ""),
+        ("", "CREATE UNIQUE INDEX judged ON flagged (flag);"),
+    ] {
+        let source = format!(
+            "CREATE TABLE flagged (id INT PRIMARY KEY, secret INT,
+                 flag INT GENERATED ALWAYS AS (coalesce(secret, 0)) STORED{constraint});
+             {index}
+             GRANT SELECT, INSERT ON flagged TO alice;"
+        );
+        let mut connection = replica_with(&source, &options);
+        act_as(Some("bob"));
+        deliver(&mut connection, "INSERT INTO flagged_rls (id) VALUES (1), (2)");
+        act_as(Some("alice"));
+        deliver(&mut connection, "INSERT INTO flagged_rls (id) VALUES (3)");
+        let error = failure(
+            &mut connection,
+            Some("alice"),
+            "INSERT INTO flagged_rls (id, secret) VALUES (4, 0)",
+        );
+        assert!(error.contains("UNIQUE constraint failed"), "{constraint}{index}: {error}");
+    }
+}
+
+#[test]
 fn an_upsert_meets_the_key_of_the_roles_it_binds() {
     let options = options().with_delivery_function("write_is_exempt").with_strict_rls_validation();
     let source = CODED.replace("UNIQUE NULLS NOT DISTINCT (code)", "UNIQUE (code)").replace(
