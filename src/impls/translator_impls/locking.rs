@@ -25,11 +25,13 @@ use crate::{
         column_access::denied,
         object_name::{last_ident, resolve_translation_table, same_identifier},
         privileges::RoleTable,
-        role_set::Refusals,
+        role_set::{Refusals, RoleSet},
+        session_variable::served_roles,
         shared_helpers::{renamed_derived_factor, renamed_relation_factor},
         translator_impls::{
             Forward,
             cte::fenced,
+            policy_reads::refused_locking_read,
             rls::{locking_read_rows, owner_lock_narrows},
             view_table::ViewShape,
         },
@@ -172,6 +174,9 @@ fn reached<'s, DB: sql_traits::traits::DatabaseLike>(
 /// Refuses a lock on a table the acting role may not update, as PostgreSQL
 /// refuses `permission denied for table` before reading a row, or returns
 /// that refusal for the roles it holds for where some role may update each.
+/// A role whose own policies on the table read a relation it may not is
+/// refused the same way, since the rows the lock reads name none of those
+/// relations to the authorizer.
 ///
 /// The tables a locked subquery reads are checked when it is translated. A
 /// body running as its `SECURITY DEFINER` owner is not checked, since the
@@ -198,6 +203,16 @@ pub(crate) fn check_update_privilege<DB: sql_traits::traits::DatabaseLike>(
         }
         if !refused.is_none() {
             refusals.push((refused, permission_denied(table.table_name())));
+        }
+        if options.get_runtime_role_function().is_some() {
+            let roles = served_roles(schema, options)?;
+            for (position, &role) in roles.iter().enumerate() {
+                if let Some(message) = refused_locking_read(table, role, schema, options)? {
+                    let mut refused = RoleSet::empty(roles.len());
+                    refused.insert(position);
+                    refusals.push((refused, message));
+                }
+            }
         }
     }
     Ok(refusals)

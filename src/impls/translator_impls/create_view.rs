@@ -346,16 +346,21 @@ pub(super) fn read_refused_views<N: Walk + WalkMut, DB: sql_traits::traits::Data
         }
     }
     if !owned_rows.is_empty() {
-        let _: ControlFlow<()> = walk_mut(
-            node,
-            &mut BoundReads {
-                replacements: BTreeMap::new(),
-                owned_rows,
-                scopes: RelationScopes::default(),
-            },
-        );
+        read_rows(node, owned_rows);
     }
     Ok(())
+}
+
+/// Points each read `node` makes of a relation `rows` names at its rows there.
+pub(super) fn read_rows<N: WalkMut>(node: &mut N, rows: BTreeMap<ObjectName, Box<Query>>) {
+    let _: ControlFlow<()> = walk_mut(
+        node,
+        &mut BoundReads {
+            replacements: BTreeMap::new(),
+            owned_rows: rows,
+            scopes: RelationScopes::default(),
+        },
+    );
 }
 
 /// The rows of `view` as a relation named by its outputs, read in a body
@@ -366,7 +371,7 @@ pub(super) fn read_refused_views<N: Walk + WalkMut, DB: sql_traits::traits::Data
 /// # Errors
 ///
 /// Fails as translating the view does.
-fn view_rows<DB: sql_traits::traits::DatabaseLike>(
+pub(super) fn view_rows<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     temporary: bool,
     schema: &DB,
