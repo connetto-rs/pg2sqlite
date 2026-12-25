@@ -36,7 +36,7 @@ use crate::{
         translator_impls::{
             off_replica::row_write,
             plpgsql::{fold, relations_read, written_relations},
-            sql_helper::{in_pg_catalog, resolved_call},
+            sql_helper::{calls_destination, in_pg_catalog, resolved_call},
         },
     },
     options::TranslationContext,
@@ -489,9 +489,7 @@ struct Calls<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
 
 impl<'schema, DB: sql_traits::traits::DatabaseLike> Calls<'schema, '_, '_, DB> {
     fn call(&mut self, call: &sqlparser::ast::Function) -> Result<(), Error> {
-        if let [ObjectNamePart::Identifier(name)] = call.name.0.as_slice()
-            && self.options.declares_user_defined_function(&name.value)
-        {
+        if calls_destination(call, self.schema, self.options) {
             return Ok(());
         }
         if !self
