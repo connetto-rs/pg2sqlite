@@ -513,6 +513,67 @@ fn a_locking_read_needs_update_and_reads_its_policies() {
 }
 
 #[test]
+fn a_locking_read_reads_past_what_another_roles_policy_reads() {
+    let sql = "CREATE TABLE owned (id INT PRIMARY KEY);
+         GRANT SELECT ON owned TO alice;
+         CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY reads ON tags FOR SELECT USING (true);
+         CREATE POLICY changes ON tags FOR UPDATE TO alice USING (id IN (SELECT id FROM owned));
+         CREATE POLICY rest ON tags FOR UPDATE TO bob USING (id > 1);
+         GRANT SELECT, UPDATE ON tags TO alice, bob;";
+    let mut connection = tags_with(sql, &options());
+    deliver(&mut connection, "INSERT INTO owned_rls (id) VALUES (2)");
+    let locking = query_over(sql, "SELECT sum(id) FROM (SELECT id FROM tags FOR UPDATE) AS t");
+    for (role, sum) in [("alice", 2), ("bob", 5)] {
+        let _authorizer = authorize(&mut connection, role);
+        assert_eq!(count(&mut connection, &locking), sum, "{role}");
+        connection.remove_authorizer();
+    }
+}
+
+#[test]
+fn a_locking_read_is_refused_what_the_roles_own_policies_may_not_read() {
+    let owned = "USING (id IN (SELECT id FROM owned))";
+    for (reads, changes, view) in [
+        ("USING (true)", owned, false),
+        (owned, "USING (true)", false),
+        (owned, "USING (id > 1)", false),
+        ("USING (true)", owned, true),
+    ] {
+        let sql = format!(
+            "CREATE TABLE owned (id INT PRIMARY KEY);
+             GRANT SELECT ON owned TO alice;
+             CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+             ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY reads ON tags FOR SELECT {reads};
+             CREATE POLICY changes ON tags FOR UPDATE {changes};
+             GRANT SELECT, UPDATE ON tags TO alice, bob;
+             CREATE VIEW labels WITH (security_invoker = true) AS SELECT id FROM tags;
+             GRANT SELECT, UPDATE ON labels TO alice, bob;"
+        );
+        let mut connection = tags_with(&sql, &options());
+        deliver(&mut connection, "INSERT INTO owned_rls (id) VALUES (2)");
+        let from = if view { "labels" } else { "tags" };
+        let locking = query_over(
+            &sql,
+            &format!("SELECT sum(id) FROM (SELECT id FROM {from} FOR UPDATE) AS t"),
+        );
+        let _alice = authorize(&mut connection, "alice");
+        assert_eq!(count(&mut connection, &locking), 2, "{reads} {changes}");
+        let bob = authorize(&mut connection, "bob");
+        let error = query_value::<i64>(&mut connection, &locking, [])
+            .expect_err("bob holds nothing on owned");
+        let refusal = bob.refusal(&error).unwrap_or_else(|| error.to_string());
+        assert!(
+            refusal.contains("permission denied for table owned"),
+            "{reads} {changes} {from}: {refusal}"
+        );
+        connection.remove_authorizer();
+    }
+}
+
+#[test]
 fn a_locking_read_every_role_is_refused_is_not_translated() {
     let sql = "CREATE TABLE tags (id INT PRIMARY KEY); GRANT SELECT ON tags TO alice, bob;";
     let schema = batch(sql).batch().build_schema().expect("schema");

@@ -64,7 +64,7 @@ pub(crate) fn refused_policy_read<DB: DatabaseLike>(
     if let Some(kept) = cache.borrow().refused_policy_reads.of(at, Some(role.name())) {
         return Ok(kept.clone());
     }
-    let refused = first_refused_read(table, role, schema, options)?;
+    let refused = first_refused_read(table, role, RowStatement::Select, schema, options)?;
     let mut cache = cache.borrow_mut();
     if cache.holds(at.0) {
         cache.refused_policy_reads.keep(at, Some(role.name()), refused.clone());
@@ -72,19 +72,39 @@ pub(crate) fn refused_policy_read<DB: DatabaseLike>(
     Ok(refused)
 }
 
-/// [`refused_policy_read`] past the batch's cache. Policies reading each other
-/// in a circle are refused where the rows are settled, so the walk ends.
-fn first_refused_read<DB: DatabaseLike>(
+/// [`refused_policy_read`] for a locking read, which the `UPDATE` policies
+/// gate too.
+///
+/// # Errors
+///
+/// Fails as [`refused_policy_read`] does.
+pub(super) fn refused_locking_read<DB: DatabaseLike>(
     table: &DB::Table,
     role: &Role<DB>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    let rows = served_rows(table, schema, RowStatement::Select, &[role], options)?;
-    let Some(gate) = rows.gate(GatedCommand::Select, RowVersion::Existing) else {
+    if !table.has_row_level_security(schema)? {
         return Ok(None);
-    };
-    for term in gate.permissive().iter().chain(gate.restrictive()) {
+    }
+    first_refused_read(table, role, RowStatement::SelectLocking, schema, options)
+}
+
+/// The first refusal of what the policies gating `statement` on `table` read
+/// as `role`. Policies reading each other in a circle are refused where the
+/// rows are settled, so the walk ends.
+fn first_refused_read<DB: DatabaseLike>(
+    table: &DB::Table,
+    role: &Role<DB>,
+    statement: RowStatement,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<String>, Error> {
+    let rows = served_rows(table, schema, statement, &[role], options)?;
+    let gates = [GatedCommand::Select, GatedCommand::Update]
+        .into_iter()
+        .filter_map(|command| rows.gate(command, RowVersion::Existing));
+    for term in gates.flat_map(|gate| gate.permissive().iter().chain(gate.restrictive())) {
         let condition = term.expression();
         if let Some(unheld) = unheld_by_policy(condition, table, role, schema, options)? {
             return Ok(Some(permission_denied(unheld.table_name())));

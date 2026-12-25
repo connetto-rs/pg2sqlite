@@ -579,9 +579,10 @@ fn a_role_reads_past_what_another_roles_policy_reads() {
     }
 }
 
-/// An invoker view and an invoker function read as the role the policy binds.
+/// An invoker view and an invoker function read as the role the policy binds,
+/// and another view as its owner.
 #[test]
-fn a_policy_reads_through_an_invoker_view_or_function_as_its_role() {
+fn a_policy_reads_through_a_view_or_function_as_its_role() {
     const FUNCTION: &str = "CREATE FUNCTION linked(wanted INT) RETURNS boolean
          LANGUAGE sql STABLE AS $$ SELECT EXISTS (SELECT 1 FROM links WHERE links.id = wanted) $$;";
     const VIEW: &str = "CREATE VIEW shown WITH (security_invoker = true) AS SELECT id FROM links;";
@@ -591,6 +592,11 @@ fn a_policy_reads_through_an_invoker_view_or_function_as_its_role() {
          GRANT SELECT ON inner_shown TO alice, bob;";
     let exists = "EXISTS (SELECT 1 FROM shown WHERE shown.id = docs.id)";
     for (declared, condition, refusal) in [
+        (
+            "CREATE VIEW shown AS SELECT id FROM links; GRANT SELECT ON shown TO alice;".to_owned(),
+            exists,
+            "permission denied for view shown",
+        ),
         (FUNCTION.to_owned(), "linked(id)", "permission denied for table links"),
         (
             format!("{VIEW} GRANT SELECT ON shown TO alice;"),
