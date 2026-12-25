@@ -401,6 +401,42 @@ fn a_returning_insert_answers_to_the_select_policies_once_filled() {
     engines.agree("INSERT INTO items VALUES (4, 'b') RETURNING id", VIOLATION);
 }
 
+/// PostgreSQL judges a row's policies before its constraints, whether or not a
+/// trigger fills a column the constraint reads.
+#[test]
+fn a_policy_reading_a_filled_column_is_judged_before_the_constraints() {
+    let batch = filled(
+        "TEXT CONSTRAINT tagged CHECK (tag <> 'long*')",
+        &format!(
+            "{SEEN} CREATE POLICY put ON items FOR INSERT WITH CHECK (tag LIKE '%*' AND id > 10);
+             CREATE POLICY change ON items FOR UPDATE USING (true)
+                 WITH CHECK (tag LIKE '%*' AND id > 10);"
+        ),
+        "INSERT OR UPDATE",
+        &["NEW.tag := rtrim(NEW.tag, '*') || '*'"],
+    )
+    .replace("note TEXT", "note TEXT NOT NULL CONSTRAINT noted CHECK (note <> 'bad')");
+    for altered in ["", "ALTER TABLE items ADD COLUMN extra TEXT;"] {
+        let mut engines = Engines::new(&format!("{batch}{altered}"), audited());
+        let mut insert = |values: &str, refusal: Option<&str>| {
+            engines.agree(&format!("INSERT INTO items (id, tag, note) VALUES {values}"), refusal);
+        };
+        for values in ["(1, 'a', 'bad')", "(1, 'a', NULL)", "(1, 'long', 'n')"] {
+            insert(values, VIOLATION);
+        }
+        insert("(11, 'a', 'bad')", Some("violates check constraint \"noted\""));
+        insert("(11, 'a', NULL)", Some("null value in column \"note\""));
+        insert("(11, 'long', 'n')", Some("violates check constraint \"tagged\""));
+        insert("(11, 'a', 'n')", None);
+        for assigned in ["note = 'bad'", "note = NULL", "tag = 'long'"] {
+            engines.agree(&format!("UPDATE items SET id = 1, {assigned}"), VIOLATION);
+        }
+        engines.agree("UPDATE items SET note = 'bad'", Some("violates check constraint \"noted\""));
+        engines.agree("UPDATE items SET note = NULL", Some("null value in column \"note\""));
+        engines.agree("UPDATE items SET note = 'm'", None);
+    }
+}
+
 /// A table changing after its triggers takes its guards anew.
 #[test]
 fn a_table_altered_after_its_triggers_is_judged_once_filled() {
