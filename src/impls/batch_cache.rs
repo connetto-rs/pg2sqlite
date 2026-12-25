@@ -66,7 +66,10 @@ pub(crate) struct BatchCache {
     pub(crate) row_answers: RowAnswers,
     /// The policies that may hide each table's rows, for each role they are
     /// settled for.
-    pub(crate) hiding_policies: HidingPolicies,
+    pub(crate) hiding_policies: RoleAnswers<Hiding>,
+    /// The acting roles each table's policies may hide rows from, for each
+    /// role they are settled for.
+    pub(crate) missing_rows: RoleAnswers<Option<RoleSet>>,
     /// The conditions policies hold rows to, for each role they are settled
     /// for.
     pub(crate) policy_terms: PolicyTerms,
@@ -235,24 +238,29 @@ impl RowAnswers {
 /// ones first, or `None` when the role reads every row.
 pub(crate) type Hiding = Option<Rc<[String]>>;
 
-/// The addresses of the schema and the table hiding policies are kept for.
-type HidingKey = (usize, usize);
+/// The addresses of the schema and the table an answer is kept for.
+type TableAt = (usize, usize);
 
-/// The policies that may hide each table's rows, by the role in force they
-/// are settled for.
-#[derive(Default, Clone)]
-pub(crate) struct HidingPolicies(BTreeMap<HidingKey, Vec<(Option<String>, Hiding)>>);
+/// An answer for each table, by the role in force it is settled for.
+#[derive(Clone)]
+pub(crate) struct RoleAnswers<T>(BTreeMap<TableAt, Vec<(Option<String>, T)>>);
 
-impl HidingPolicies {
+impl<T> Default for RoleAnswers<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<T> RoleAnswers<T> {
     /// What is kept for `role` at `at`.
-    pub(crate) fn of(&self, at: HidingKey, role: Option<&str>) -> Option<&Hiding> {
-        let (_, hiding) = self.0.get(&at)?.iter().find(|(kept, _)| kept.as_deref() == role)?;
-        Some(hiding)
+    pub(crate) fn of(&self, at: TableAt, role: Option<&str>) -> Option<&T> {
+        let (_, answer) = self.0.get(&at)?.iter().find(|(kept, _)| kept.as_deref() == role)?;
+        Some(answer)
     }
 
-    /// Keeps `hiding` for `role` at `at`.
-    pub(crate) fn keep(&mut self, at: HidingKey, role: Option<&str>, hiding: Hiding) {
-        self.0.entry(at).or_default().push((role.map(str::to_owned), hiding));
+    /// Keeps `answer` for `role` at `at`.
+    pub(crate) fn keep(&mut self, at: TableAt, role: Option<&str>, answer: T) {
+        self.0.entry(at).or_default().push((role.map(str::to_owned), answer));
     }
 }
 

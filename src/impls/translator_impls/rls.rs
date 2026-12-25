@@ -48,7 +48,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        batch_cache::{Hiding, TermAt, TermKey, address},
+        batch_cache::{BatchCache, Hiding, RoleAnswers, TermAt, TermKey, address},
         column_access::{from_names, holds},
         emitted_namespace,
         expr_helpers::{concat, for_each_child_expr, is_not_null, is_null, map_expr_children},
@@ -2560,14 +2560,42 @@ fn rls_read_predicate<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
+/// What `read` answers of `table`, kept among `answers` for the batch
+/// `options` translates when the batch holds `schema`.
+///
+/// The answer belongs to the table, so `read` is handed the context declaring
+/// it, written against `schema`, whatever position the caller asks from.
+///
+/// # Errors
+///
+/// Fails as `read` does.
+fn kept_for_table<T: Clone, DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    answers: impl Fn(&mut BatchCache) -> &mut RoleAnswers<T>,
+    read: impl FnOnce(&crate::options::TranslationContext<'_, DB>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let holder = address(schema);
+    let at = (holder, address(table));
+    let role = options.role_in_force();
+    let cache = options.batch_cache();
+    if let Some(kept) = answers(&mut cache.borrow_mut()).of(at, role) {
+        return Ok(kept.clone());
+    }
+    let declaring = options.declaring();
+    let answer = read(&declaring.with_written_schema(schema))?;
+    let mut cache = cache.borrow_mut();
+    if cache.holds(holder) {
+        answers(&mut cache).keep(at, role, answer.clone());
+    }
+    Ok(answer)
+}
+
 /// The `SELECT` policies that may hide rows of `table` from the acting role,
 /// permissive ones first, or `None` when the role reads every row, as the
-/// view [`rls_read_predicate`] builds reads them.
-///
-/// The answer belongs to the table, so the policies are read in the context
-/// declaring it and against `schema`, which holds them, whatever position the
-/// caller asks from. It is kept for the batch `options` translates when the
-/// batch holds `schema`.
+/// view [`rls_read_predicate`] builds reads them, kept as [`kept_for_table`]
+/// does.
 ///
 /// # Errors
 ///
@@ -2580,20 +2608,13 @@ pub(crate) fn hiding_policies<DB: sql_traits::traits::DatabaseLike>(
     if !table.has_row_level_security(schema)? {
         return Ok(None);
     }
-    let holder = address(schema);
-    let at = (holder, address(table));
-    let role = options.role_in_force();
-    let cache = options.batch_cache();
-    if let Some(kept) = cache.borrow().hiding_policies.of(at, role) {
-        return Ok(kept.clone());
-    }
-    let declaring = options.declaring();
-    let hiding = read_hiding_policies(table, schema, &declaring.with_written_schema(schema))?;
-    let mut cache = cache.borrow_mut();
-    if cache.holds(holder) {
-        cache.hiding_policies.keep(at, role, hiding.clone());
-    }
-    Ok(hiding)
+    kept_for_table(
+        table,
+        schema,
+        options,
+        |cache| &mut cache.hiding_policies,
+        |options| read_hiding_policies(table, schema, options),
+    )
 }
 
 /// [`hiding_policies`] of `table`, under row-level security, read in
@@ -2620,7 +2641,8 @@ fn read_hiding_policies<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The acting roles the `SELECT` policies of `table` may hide a row from,
-/// `None` when every role reads every row, as [`hiding_policies`] answers.
+/// `None` when every role reads every row, as [`hiding_policies`] answers,
+/// kept as [`kept_for_table`] does.
 ///
 /// # Errors
 ///
@@ -2633,7 +2655,22 @@ pub(crate) fn roles_missing_rows<DB: sql_traits::traits::DatabaseLike>(
     if !table.has_row_level_security(schema)? {
         return Ok(None);
     }
-    let options = &options.declaring();
+    kept_for_table(
+        table,
+        schema,
+        options,
+        |cache| &mut cache.missing_rows,
+        |options| read_roles_missing_rows(table, schema, options),
+    )
+}
+
+/// [`roles_missing_rows`] of `table`, under row-level security, read in
+/// `options`, the context declaring it.
+fn read_roles_missing_rows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<RoleSet>, Error> {
     let rows = row_security(table, schema, RowStatement::Select, options)?;
     let Some(gate) = rows.gate(GatedCommand::Select, RowVersion::Existing) else {
         return Ok(None);
@@ -4875,9 +4912,9 @@ mod tests {
     };
     use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-    use super::hiding_policies;
+    use super::{hiding_policies, roles_missing_rows};
     use crate::{
-        impls::batch_cache::address,
+        impls::{batch_cache::address, role_set::RoleSet},
         options::{Pg2SqliteOptions, TranslationContext, acting_as},
     };
 
@@ -4951,6 +4988,60 @@ mod tests {
         let cache = options.batch_cache().borrow();
         let kept = cache.hiding_policies.of((address(&schema), address(table)), Some("app_user"));
         assert_eq!(kept, Some(&hiding));
+    }
+
+    /// The roles missing rows belong to the table and the schema holding it,
+    /// so they are kept for the schemas the batch holds alone, whatever
+    /// schema the statement asking was written against.
+    #[test]
+    fn roles_missing_rows_are_kept_for_the_schemas_the_batch_holds_alone() {
+        let parsed = |sql: &str| {
+            ParserDB::from_statements(
+                Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("schema SQL should parse"),
+                "test".to_string(),
+            )
+            .expect("schema should build")
+        };
+        let docs = "CREATE ROLE gateway;
+             CREATE ROLE alice;
+             CREATE ROLE bob;
+             CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+             GRANT SELECT ON docs TO alice, bob;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
+        let earlier = parsed(&format!("{docs} CREATE TABLE shared(id INTEGER PRIMARY KEY);"));
+        let schema = parsed(&format!(
+            "{docs}
+             CREATE TABLE shared(doc_id INTEGER PRIMARY KEY);
+             GRANT SELECT ON shared TO alice, bob;
+             CREATE POLICY every ON docs FOR SELECT TO alice USING (true);
+             CREATE POLICY listed ON docs FOR SELECT TO bob
+                 USING (id IN (SELECT doc_id FROM shared));"
+        ));
+        let deployment =
+            Deployment::new("gateway", ["alice", "bob"], []).expect("two acting roles");
+        let options = TranslationContext::from_owned(
+            Pg2SqliteOptions::default()
+                .with_deployment(deployment)
+                .with_runtime_role_function("request_role"),
+        );
+        let table = schema.tables().find(|table| table.table_name() == "docs").expect("docs");
+        let missing = || {
+            roles_missing_rows(table, &schema, &options.with_written_schema(&earlier))
+                .expect("the policies translate")
+        };
+        let kept = || {
+            let cache = options.batch_cache().borrow();
+            cache.missing_rows.of((address(&schema), address(table)), None).cloned()
+        };
+        let bob = Some(RoleSet::of([false, true]));
+
+        assert_eq!(missing(), bob);
+        assert_eq!(kept(), None);
+
+        options.batch_cache().borrow_mut().keep_for([&schema]);
+        assert_eq!(missing(), bob);
+        assert_eq!(kept(), Some(bob.clone()));
+        assert_eq!(missing(), bob);
     }
 
     /// A policy calling a function one role may not execute hides the table's
