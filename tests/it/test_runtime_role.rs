@@ -524,6 +524,33 @@ fn failure(connection: &mut SqliteConnection, role: Option<&str>, sql: &str) -> 
 }
 
 #[test]
+fn a_policy_reading_a_filled_column_is_judged_before_the_constraints() {
+    let mut connection = replica(
+        "CREATE TABLE filled (id INT PRIMARY KEY, size INT NOT NULL CHECK (size > 0), owner TEXT);
+         ALTER TABLE filled ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, INSERT ON filled TO alice, bob;
+         CREATE POLICY seen ON filled FOR SELECT USING (true);
+         CREATE POLICY put ON filled FOR INSERT WITH CHECK (owner = 'server' AND id > 10);
+         CREATE FUNCTION fill() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.owner := 'server'; RETURN NEW; END $$;
+         CREATE TRIGGER fill BEFORE INSERT ON filled FOR EACH ROW EXECUTE FUNCTION fill();",
+    );
+    for role in [Some("alice"), Some("bob")] {
+        for (values, refusal) in [
+            ("1, 0", "row-level security policy"),
+            ("1, NULL", "row-level security policy"),
+            ("11, 0", "check constraint"),
+            ("11, NULL", "null value in column"),
+        ] {
+            let sql = format!("INSERT INTO filled (id, size) VALUES ({values})");
+            let error = failure(&mut connection, role, &sql);
+            assert!(error.contains(refusal), "{role:?} {values}: {error}");
+        }
+    }
+    execute(&mut connection, "INSERT INTO filled (id, size) VALUES (11, 1)", []).expect("admitted");
+}
+
+#[test]
 fn a_constraint_over_a_hidden_column_binds_the_roles_reading_it() {
     let mut connection =
         replica_with(LABELLED, &options().with_delivery_function("write_is_exempt"));

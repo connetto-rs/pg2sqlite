@@ -17,7 +17,8 @@
 //!
 //! A constraint is judged by a `BEFORE` trigger on the row the statement
 //! writes, and by an `AFTER` trigger on the row the table then holds when it
-//! reads a filled column. The `AFTER` trigger skips the filling triggers' own
+//! reads a filled column or when a row-security guard of the table judges that
+//! row, which comes first. The `AFTER` trigger skips the filling triggers' own
 //! writes, which [`reentry`](super::reentry) marks, so it judges each row
 //! once, after the last of them.
 
@@ -156,6 +157,7 @@ type HeldConstraint = (Option<RoleSet>, TriggerConstraint);
 /// name for that triggers enforce.
 pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
+    after_policies: bool,
     (schema, written): (&DB, &DB),
     options: &TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
@@ -166,10 +168,23 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
         |stored| stored.stored_table_name().into_owned(),
     );
     let (table, constraints) = if options.splits_trigger_of(&TableKey::from(create_table)) {
-        split_per_role(create_table, (stored, &relation), (schema, written), options, emit)?
+        split_per_role(
+            create_table,
+            after_policies,
+            (stored, &relation),
+            (schema, written),
+            options,
+            emit,
+        )?
     } else {
-        let (table, constraints) =
-            split_alike(create_table, (stored, &relation), (schema, written), options, emit)?;
+        let (table, constraints) = split_alike(
+            create_table,
+            after_policies,
+            (stored, &relation),
+            (schema, written),
+            options,
+            emit,
+        )?;
         (table, constraints.into_iter().map(|constraint| (None, constraint)).collect())
     };
     let marker = marker_table(&create_table.name);
@@ -191,13 +206,14 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
 /// different constraints.
 fn split_per_role<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
+    after_policies: bool,
     (stored, relation): (Option<&DB::Table>, &str),
     schemas: (&DB, &DB),
     options: &TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<(Cow<'t, CreateTable>, Vec<HeldConstraint>), Error> {
     let arms = role_arms::per_role(None, options, emit, |options, emit| {
-        split_alike(create_table, (stored, relation), schemas, options, emit)
+        split_alike(create_table, after_policies, (stored, relation), schemas, options, emit)
     })?;
     let mut kept: Option<Cow<'t, CreateTable>> = None;
     let mut constraints: Vec<HeldConstraint> = Vec::new();
@@ -233,6 +249,7 @@ fn split_per_role<'t, DB: sql_traits::traits::DatabaseLike>(
 /// Fails as [`split`] does.
 fn split_alike<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
+    after_policies: bool,
     (stored, relation): (Option<&DB::Table>, &str),
     (schema, written): (&DB, &DB),
     options: &TranslationContext<'_, DB>,
@@ -259,9 +276,9 @@ fn split_alike<'t, DB: sql_traits::traits::DatabaseLike>(
         split_clock_checks(table, (stored, &mut checks), written, options, emit)
     })?;
     constraints.extend(clock);
-    let filled = Filled::of(create_table, schema, options)?;
+    let filled = Filled::of(create_table, after_policies, schema, options)?;
     for constraint in &mut constraints {
-        if filled.reads_any(&constraint.reads) {
+        if filled.judges_stored(&constraint.reads) {
             constraint.judged = Judged::Stored;
         }
     }
