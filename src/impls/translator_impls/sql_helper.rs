@@ -436,20 +436,42 @@ pub(crate) fn decided_condition<'c, 's, DB: sql_traits::traits::DatabaseLike>(
         crate::impls::function_helpers::drop_call_output_name(expr);
         ControlFlow::Continue(())
     });
-    let mut values = Vec::new();
-    let mut written = Vec::new();
-    let _: ControlFlow<()> = walk_expressions_mut(&mut condition, |expr| {
-        if let Expr::Function(call) = expr
-            && let Some((value, returned)) = expanded_expression(call, caller, schema, options)
-        {
-            values.push(value);
-            written.push(core::mem::replace(expr, stand_in(written.len(), returned, schema)));
-        }
-        ControlFlow::Continue(())
-    });
+    let mut calls = StandingIn { caller, schema, options, values: Vec::new(), written: Vec::new() };
+    let _: ControlFlow<()> = walk_mut(&mut condition, &mut calls);
+    let StandingIn { values, mut written, .. } = calls;
     let caller = (caller, Lookup::of_context(options));
     fold_stood_in(&mut condition, &values, &mut written, caller, schema, options)?;
     Ok(Cow::Owned(condition))
+}
+
+/// Writes a stand-in for each call that expands to an expression, before the
+/// walk reaches the calls among its arguments. Folding the body of a call
+/// numbers stand-ins of its own, so no argument it is expanded with may hold
+/// one.
+struct StandingIn<'s, 'o, DB: sql_traits::traits::DatabaseLike> {
+    caller: Option<ActionOwner<'s, DB>>,
+    schema: &'s DB,
+    options: &'o TranslationContext<'s, DB>,
+    /// What each call stood in for expands to.
+    values: Vec<Expr>,
+    /// Each call stood in for, as written.
+    written: Vec<Expr>,
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> VisitorMut for StandingIn<'_, '_, DB> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::Function(call) = expr
+            && let Some((value, returned)) =
+                expanded_expression(call, self.caller, self.schema, self.options)
+        {
+            let stand_in = stand_in(self.written.len(), returned, self.schema);
+            self.values.push(value);
+            self.written.push(core::mem::replace(expr, stand_in));
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// The expression `call` made as `caller` expands to, with the type it

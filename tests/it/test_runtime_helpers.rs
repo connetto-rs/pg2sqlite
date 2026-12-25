@@ -276,6 +276,37 @@ fn a_branch_the_role_rules_out_is_never_read_for_it() {
     }
 }
 
+/// `caller_kind()`, the role a connection acts as.
+const CALLER_KIND: &str = "
+CREATE FUNCTION caller_kind() RETURNS TEXT LANGUAGE sql STABLE
+    AS $$ SELECT current_setting('role') $$;";
+
+#[test]
+fn a_helper_deciding_on_what_another_answers_decides_for_each_role() {
+    let mut connection = tags(&format!(
+        "{CALLER_KIND}
+         CREATE FUNCTION allows(kind TEXT, n INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+             AS $$ SELECT CASE WHEN kind = 'alice' THEN true ELSE n = 1 END $$;
+         CREATE POLICY own ON tags USING (allows(caller_kind(), id));"
+    ));
+    assert_eq!(seen(&mut connection, "alice").as_deref(), Ok("1,2,3"));
+    assert_eq!(seen(&mut connection, "bob").as_deref(), Ok("1"));
+}
+
+/// Each parameter reads its own argument, a literal beside a call.
+#[test]
+fn a_helper_never_reads_one_argument_as_another() {
+    let mut connection = tags(&format!(
+        "{CALLER_KIND}
+         CREATE FUNCTION is_trusted(trusted TEXT, kind TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
+             AS $$ SELECT trusted = 'alice' AND kind = 'alice' $$;
+         CREATE POLICY own ON tags USING (
+             CASE WHEN is_trusted('alice', caller_kind()) THEN true ELSE id = 1 END);"
+    ));
+    assert_eq!(seen(&mut connection, "alice").as_deref(), Ok("1,2,3"));
+    assert_eq!(seen(&mut connection, "bob").as_deref(), Ok("1"));
+}
+
 /// The branch stays in the script for `bob`, so what it cannot translate is
 /// refused at translation, ahead of `bob` meeting it.
 #[test]
