@@ -1350,10 +1350,11 @@ pub(crate) fn translate_set_returning_factor<DB: sql_traits::traits::DatabaseLik
         return Ok(derived_relation(rows, name));
     }
     let Some((shape, requote)) = json_set_shape(&lowered) else {
-        if options.declares_user_defined_function(&lowered) {
+        let call = crate::impls::function_helpers::relation_function(name, args);
+        if super::sql_helper::calls_destination(&call, schema, options) {
             return Ok(TableFactor::Function {
                 lateral: false,
-                name: name.clone(),
+                name: crate::impls::object_name::sqlite_unqualified_object_name(name),
                 args: args.to_vec(),
                 with_ordinality: false,
                 alias: alias.cloned(),

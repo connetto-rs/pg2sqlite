@@ -80,9 +80,8 @@ use crate::{
 /// and `f` is a function the schema declares.
 ///
 /// `None` leaves the subquery to the ordinary translation, for a call the
-/// schema does not declare and for an unqualified call the destination
-/// registers under `with_user_defined_functions`, which is a claim the caller
-/// made about that very name.
+/// schema does not declare and for one the destination registers under
+/// `with_user_defined_functions`.
 ///
 /// # Errors
 ///

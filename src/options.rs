@@ -2516,6 +2516,9 @@ impl Pg2SqliteOptions {
 
     #[must_use]
     /// Declares function names that the destination provides.
+    ///
+    /// A name covers the functions the schema holds under it in every schema,
+    /// so a call written `public.f(..)` translates to `f(..)`.
     pub fn with_user_defined_functions<S: Into<String>>(
         mut self,
         names: impl IntoIterator<Item = S>,

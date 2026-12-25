@@ -13,6 +13,7 @@ use super::{
     helpers::{Forward, translate_window_type},
     json_value::{json_argument, json_key, json_value},
     postgis,
+    sql_helper::calls_destination,
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -27,7 +28,7 @@ use crate::{
             extract_exactly, integer_literal, integer_literal_value, number_literal,
             positional_arity, simple_function_expr, single_quoted_literal, string_literal,
         },
-        object_name::last_ident,
+        object_name::{last_ident, sqlite_unqualified_object_name},
         replay::{is_replayable, reject_duplicated_operand},
         session_variable,
         shared_helpers::{
@@ -627,32 +628,39 @@ fn classify_written_name(name: &ObjectName) -> WrittenName {
 /// Refuses a schema-qualified call, which SQLite has no syntax for.
 ///
 /// Not a missing function but missing syntax: even `main.abs(-1)`, naming a
-/// real attached database, is a syntax error, so there is nothing to emit and
-/// nothing a declaration could license. Dropping the prefix instead would
-/// point the call at whatever the destination happens to have under the bare
-/// name.
+/// real attached database, is a syntax error. Dropping the prefix of a call
+/// [`calls_destination`] does not recognise would point it at whatever the
+/// destination happens to have under the bare name.
 fn qualified_call_message(name: &ObjectName) -> String {
+    let bare = last_ident(name).map_or("...", |ident| &ident.value);
     format!(
         "{name}() is a schema-qualified call and SQLite has no syntax for one, not even over a \
-         real attached database. Write the call unqualified, and declare the bare name with \
-         with_user_defined_functions([\"...\"]) if the destination registers it."
+         real attached database. If the destination registers the function, declare it in the \
+         schema and its name with with_user_defined_functions([\"{bare}\"])."
     )
 }
 
 /// Translates a call, deciding first whether this crate may claim the written
 /// name as the catalogue's.
 fn translate_function<DB: sql_traits::traits::DatabaseLike>(
-    name: &ObjectName,
-    args: &FunctionArguments,
+    call: &Function,
+    schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> FunctionTranslation {
-    match classify_written_name(name) {
-        WrittenName::Catalog(catalog) => translate_catalog_function(&catalog, args, options),
+    match classify_written_name(&call.name) {
+        WrittenName::Catalog(catalog) => translate_catalog_function(&catalog, &call.args, options),
         // SQLite folds a delimited name onto the built-in, so the only honest
         // answers are a refusal or a passthrough the caller has asked for by
         // declaring the name.
-        WrittenName::OwnName(written) => classify_unrecognised_function(&written, args, options),
-        WrittenName::Prefixed => FunctionTranslation::Unsupported(qualified_call_message(name)),
+        WrittenName::OwnName(written) => {
+            classify_unrecognised_function(&written, &call.args, options)
+        }
+        WrittenName::Prefixed if calls_destination(call, schema, options) => {
+            FunctionTranslation::PassThrough
+        }
+        WrittenName::Prefixed => {
+            FunctionTranslation::Unsupported(qualified_call_message(&call.name))
+        }
     }
 }
 
@@ -663,7 +671,7 @@ pub(crate) fn uses_minor_units<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     let arguments = function_argument_exprs(&function.args);
-    match translate_function(&function.name, &function.args, options) {
+    match translate_function(function, schema, options) {
         FunctionTranslation::NumericRound | FunctionTranslation::ToTrunc => {
             arguments.first().is_some_and(|operand| scale_of(operand, schema, options).is_some())
         }
@@ -1924,7 +1932,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             return Err(crate::errors::Error::forward_refusal(msg));
         }
 
-        match translate_function(&func.name, &func.args, options) {
+        match translate_function(&func, schema, options) {
             FunctionTranslation::Rename(new_name) => {
                 let args = translate_function_arguments_with::<Forward, DB>(
                     &func.args,
@@ -3020,7 +3028,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 let mut func = func;
                 let filter = core::mem::take(&mut func.filter);
                 rebuilt_function(
-                    func.name.clone(),
+                    sqlite_unqualified_object_name(&func.name),
                     func,
                     translated_args,
                     filter,
