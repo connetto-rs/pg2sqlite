@@ -6,7 +6,9 @@
 use diesel::{prelude::*, sql_types::Integer};
 use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, establish_connection};
+use crate::helpers::{
+    acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, establish_connection,
+};
 
 mod schema {
     diesel::table! {
@@ -186,7 +188,7 @@ fn a_lock_through_a_security_barrier_view_tests_the_view_condition_first() {
 
 #[test]
 fn a_lock_needs_the_update_privilege() {
-    let options = options().with_deployment(deployment(["reader"], [])).with_acting_role("reader");
+    let options = options().with_deployment(deployment(["reader"], [])).acting_as("reader");
     let script = |grant: &str| {
         format!("CREATE ROLE reader; {SCHEMA} {grant} SELECT id FROM docs FOR SHARE;")
     };

@@ -1,4 +1,4 @@
-//! A view through which the acting role reaches a table off its replica with
+//! A view through which the acting role reaches a table it may not read with
 //! the view owner's rights, held on the replica as a table of the view's
 //! rows.
 //!
@@ -10,7 +10,12 @@ use diesel::{prelude::*, sql_types::Text};
 use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions, WrapperKind, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers::{self, catalogs::BothCatalogs, deployment::deployment};
+use crate::helpers::{
+    self,
+    acting::{ActingAs, authorize, denied},
+    catalogs::BothCatalogs,
+    deployment::deployment,
+};
 
 diesel::define_sql_function! {
     /// Whether the server is delivering rows past the generated guards.
@@ -22,6 +27,16 @@ diesel::table! {
     resource_moves (resource) {
         /// Primary key of the resource.
         resource -> Integer,
+        /// The resource holding this one.
+        parent_id -> Integer,
+    }
+}
+
+diesel::table! {
+    /// The table no acting role reads.
+    resources (id) {
+        /// Primary key.
+        id -> Integer,
         /// The resource holding this one.
         parent_id -> Integer,
     }
@@ -88,7 +103,7 @@ fn acting() -> Pg2SqliteOptions {
         .with_rls_exemption_function("server_delivery")
         .with_delivery_function("server_delivery")
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_array_representation(ArrayRepresentation::Json)
 }
 
@@ -186,11 +201,18 @@ fn applied(views: &str) -> SqliteConnection {
 }
 
 #[test]
-fn a_view_reaching_a_table_off_the_replica_holds_the_rows_the_server_delivers() {
+fn a_view_reaching_a_table_no_role_reads_holds_the_rows_the_server_delivers() {
     let mut connection = moves_replica();
     assert_eq!(moves(&mut connection), [(1, 1), (3, 1)]);
     assert_eq!(kind(&mut connection, "resource_moves").as_deref(), Some("table"));
-    assert_eq!(kind(&mut connection, "resources"), None);
+    let resources = resources::table.count();
+    assert_eq!(resources.get_result::<i64>(&mut connection).expect("the table reads"), 0);
+    let authorizer = authorize(&mut connection, "app");
+    assert_eq!(
+        denied(&authorizer, resources.get_result::<i64>(&mut connection)),
+        "permission denied for table resources"
+    );
+    assert_eq!(moves(&mut connection), [(1, 1), (3, 1)]);
 }
 
 #[test]
@@ -312,7 +334,12 @@ fn the_manifest_names_the_view_held_as_a_table() {
     assert_eq!(entry.physical, "resource_moves");
     let columns: Vec<&str> = entry.columns.iter().map(|column| column.name.as_str()).collect();
     assert_eq!(columns, ["resource", "parent_id"]);
-    assert!(manifest.iter().all(|entry| entry.logical != "resources" && entry.logical != "named"));
+    let unread = manifest
+        .iter()
+        .find(|entry| entry.logical == "resources")
+        .expect("the table no role reads has an entry");
+    assert!(unread.permissions.iter().all(|role| role.select.is_empty()));
+    assert!(manifest.iter().all(|entry| entry.logical != "named"));
 }
 
 #[test]

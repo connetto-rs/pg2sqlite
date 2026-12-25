@@ -16,7 +16,7 @@ use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, deployment::deployment},
+    helpers::{acting::ActingAs, catalogs::BothCatalogs, deployment::deployment},
 };
 
 mod schema {
@@ -70,14 +70,14 @@ fn strict_opts() -> Pg2SqliteOptions {
         .with_rls_audit_table_name("rls_audit")
         .with_strict_rls_validation()
         .with_deployment(deployment(["alice"], []))
-        .with_acting_role("alice")
+        .acting_as("alice")
 }
 
 fn default_opts() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment(["alice"], []))
-        .with_acting_role("alice")
+        .acting_as("alice")
 }
 
 /// The pre-existing `alice` row that the upserts collide with.

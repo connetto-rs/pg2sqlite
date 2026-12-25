@@ -11,7 +11,10 @@ use diesel::{
 };
 use pg2sqlite::prelude::{Pg2SqliteOptions, postgres_error};
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+};
 
 diesel::define_sql_function! {
     /// Whether the connection writes past the generated guards.
@@ -50,7 +53,7 @@ fn options() -> Pg2SqliteOptions {
         .with_deployment(helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("key_owner_exempt")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 fn apply(connection: &mut SqliteConnection, statements: Vec<String>) {

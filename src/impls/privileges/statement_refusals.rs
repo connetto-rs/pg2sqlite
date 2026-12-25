@@ -35,7 +35,6 @@ use crate::{
         transaction_blocks::Disposition,
         translator_impls::{
             create_index::FtsKey,
-            off_replica::OffReplica,
             rls::{
                 NAME_LENGTH, generated_key_column, generated_text_column, non_empty_at_most, one_of,
             },
@@ -121,10 +120,6 @@ impl Record {
     ) -> Result<Vec<Refusal>, Error> {
         let mut refusals = Vec::new();
         for table in schema.tables().filter(|table| !table.is_temporary()) {
-            let every_column = options.get_runtime_role_function().is_some();
-            if !every_column && OffReplica::of_table(table, schema, options)?.is_some() {
-                continue;
-            }
             let relation = relation_name(&normalize_declared_relation_name_for_sqlite(
                 schema,
                 &crate::impls::object_name::stored_table_name(table),
@@ -155,7 +150,7 @@ impl Record {
             }
             for column in table.columns(schema)? {
                 let column = column.column_name();
-                if (every_column || grants.reads(column)) && !grants.updates(column) {
+                if !grants.updates(column) {
                     refuse(Command::Update, Some(column));
                 }
             }

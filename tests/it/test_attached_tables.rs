@@ -9,6 +9,7 @@ use pg2sqlite::prelude::{
 };
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{caller, deployment},
     replay::run,
@@ -407,7 +408,7 @@ const ITEMS: &str = "
 fn items_options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name("_rls_audit")
         .with_rls_exemption_function("write_is_exempt")
         .with_attached_tables("shared", ["items"])

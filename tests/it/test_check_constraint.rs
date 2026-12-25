@@ -10,7 +10,10 @@
 use diesel::RunQueryDsl;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+};
 
 /// The constraint must survive translation AND still be enforced at runtime, so
 /// this executes the DDL rather than only inspecting it.
@@ -107,7 +110,7 @@ fn test_supported_column_level_check_is_kept_with_option() {
 fn acting_app() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(helpers::deployment::deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// A check naming its column through the table, which the replica creates

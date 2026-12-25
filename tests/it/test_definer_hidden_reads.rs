@@ -12,7 +12,10 @@ use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, TranslationWarning};
 use sql_traits::structs::Deployment;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+};
 
 diesel::table! {
     /// The members of each organization, as the acting role reads them.
@@ -90,7 +93,7 @@ fn options() -> Pg2SqliteOptions {
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("member_write_exempt")
         .with_delivery_function("member_write_exempt")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// `pg` applied to a fresh connection holding the row member 1 reads, a
@@ -311,7 +314,7 @@ fn acting_options(deployment: Deployment, mapping: SessionVariableMapping) -> Pg
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("member_write_exempt")
         .with_delivery_function("member_write_exempt")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// The translation acting as `app` for the team `app.team_id` names, read

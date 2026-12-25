@@ -7,7 +7,7 @@ use pg2sqlite::{
     prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, Script, Translator},
 };
 
-use crate::helpers::{catalogs::with_database, deployment::deployment};
+use crate::helpers::{acting::ActingAs, catalogs::with_database, deployment::deployment};
 
 define_sql_function! {
     /// The database the connection is using.
@@ -719,9 +719,8 @@ fn not_enforced_checks_on_withheld_columns_accept_violating_writes() {
             .unwrap();
         assert!(connection.batch_execute("INSERT INTO checks (id) VALUES (-1)").is_err());
     });
-    let options = Pg2SqliteOptions::default()
-        .with_deployment(deployment(["app"], []))
-        .with_acting_role("app");
+    let options =
+        Pg2SqliteOptions::default().with_deployment(deployment(["app"], [])).acting_as("app");
     for script in [
         local(schema).translate_to_sql(&options).unwrap(),
         on_server(schema, |server| server.translate_to_sql(&options)).unwrap(),
@@ -1017,7 +1016,7 @@ mod view_owner {
         let options = Pg2SqliteOptions::default()
             .with_rls_audit_table_name("rls_audit")
             .with_deployment(deployment(["app"], []))
-            .with_acting_role("app");
+            .acting_as("app");
         assert_eq!(
             on_server(sql, |server| server.translate_to_sql(&options))
                 .expect("the server batch translates"),
@@ -1170,7 +1169,7 @@ fn notes_options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(deployment(["member"], []))
         .with_rls_audit_table_name("rls_audit")
-        .with_acting_role("member")
+        .acting_as("member")
 }
 
 mod stored_expressions {
@@ -1391,7 +1390,7 @@ fn an_unnamed_foreign_key_reader_is_named_alike_over_both_catalogs() {
     let options = Pg2SqliteOptions::default()
         .with_server_derived_write_function("derived")
         .with_deployment(deployment(["member"], []))
-        .with_acting_role("member");
+        .acting_as("member");
     assert_eq!(
         on_server(sql, |server| server.translate_with_report(&options)).expect("server report"),
         local(sql).translate_with_report(&options).expect("local report")
@@ -1646,7 +1645,8 @@ const SHADOWED_VIEW_TABLE: &str = "CREATE ROLE member;
     CREATE VIEW public.doubled_ids AS SELECT id * 2 AS doubled FROM public.items;
     ALTER VIEW public.doubled_ids OWNER TO mover;
     GRANT SELECT, UPDATE ON public.doubled_ids TO member;
-    CREATE TEMP TABLE items (id INT PRIMARY KEY);";
+    CREATE TEMP TABLE items (id INT PRIMARY KEY);
+    GRANT SELECT, INSERT, UPDATE, DELETE ON pg_temp.items TO member;";
 
 #[test]
 fn a_shadowed_permanent_table_is_named_qualified_in_view_refusals() {
@@ -1799,11 +1799,6 @@ fn each_translation_over_the_server_answers_what_the_local_one_answers() {
     assert_eq!(
         on_server(NOTES, |server| server.translation_manifest(&options)).expect("manifest"),
         local(NOTES).translation_manifest(&options).expect("local manifest")
-    );
-    assert_eq!(
-        on_server(NOTES, |server| server.translate_with_manifest_as(&options, ["member"]))
-            .expect("manifests"),
-        local(NOTES).translate_with_manifest_as(&options, ["member"]).expect("local manifests")
     );
 }
 

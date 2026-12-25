@@ -19,11 +19,11 @@
 //!    level security view and trigger set is the clearest case. This list is
 //!    closed and each member says where its effect is realised.
 //!
-//! A caller-set option may also ask for a drop. `RoleTableAccess::Deny`, from
-//! the acting role named with `with_acting_role`, drops in silence a table the
-//! role holds no privilege on, and its indexes, its triggers, the foreign keys
-//! into it and every statement writing or altering it leave with it, as
-//! `off_replica` describes. `with_server_derived_write_function` drops a
+//! A caller-set option may also ask for a drop. A table no role
+//! `with_runtime_role_function` answers reads stays as an empty one, and its
+//! indexes, its triggers, the foreign keys into it and every statement writing
+//! or altering it are dropped in silence, as `off_replica` describes.
+//! `with_server_derived_write_function` drops a
 //! foreign key whose action writes rows, with a `LeftToServer` warning. Each
 //! is documented at the option that sets it.
 //!
@@ -576,11 +576,7 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
 
     let grants = RoleTable::acting(table, schema, options)?;
     if !grants.reads_any() {
-        return Ok(Some(if options.get_runtime_role_function().is_some() {
-            super::rls::unread_table(table, schema, options, &grants)?
-        } else {
-            Vec::new()
-        }));
+        return super::rls::unread_table(table, schema, options, &grants).map(Some);
     }
 
     let row_security = table.has_row_level_security(schema)?;
@@ -591,7 +587,7 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
         let view_statements = generate_view_statements(table, schema, options, &grants, emit)?;
         let withheld = super::withheld::Withheld::of(table, schema, &grants)?;
         let mut statements = build_create_table_statements(
-            &withheld.release(create_table, options),
+            &withheld.release(create_table),
             schema,
             &options.with_withheld(&withheld),
             Some(view_statements),
@@ -1012,7 +1008,7 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
             // No key columns, since SQLite cannot add a primary key with ALTER
             // TABLE.
             let mut added = translate_column_def(
-                &withheld.release_column(column_def, options),
+                &withheld.release_column(column_def),
                 &alter_table.name,
                 &[],
                 schema,

@@ -13,7 +13,10 @@ use pg2sqlite::{
     warnings::TranslationWarning,
 };
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+};
 
 diesel::table! {
     /// The table the acting role reads and writes.
@@ -62,7 +65,7 @@ diesel::table! {
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(helpers::deployment::deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// `pg` led by the acting role, a table it holds no privilege on, and one it
@@ -465,26 +468,32 @@ fn notes_after_a_kind(pg: &str) -> Result<Vec<Option<String>>, String> {
     Ok(marks::table.select(marks::note).load(&mut connection).expect("marks is on the replica"))
 }
 
+/// The replica holds `grantees`, which no acting role reads, without a row.
 #[test]
-fn a_definer_statement_reading_a_table_left_off_the_replica_is_left_to_the_server() {
+fn a_definer_statement_reading_a_table_no_role_reads_finds_it_empty() {
     let mut failures = Vec::new();
-    for body in [
-        "INSERT INTO marks SELECT NEW.id, g.kind FROM grantees g WHERE g.kind = NEW.label;",
-        "INSERT INTO marks VALUES (NEW.id, (SELECT max(g.kind) FROM grantees g));",
-        "UPDATE marks SET note = g.kind FROM grantees g WHERE g.kind = marks.note;",
-        "DELETE FROM marks WHERE note IN (SELECT g.kind FROM grantees g);",
-        "PERFORM 1 FROM grantees g WHERE g.kind = NEW.label;",
-        "PERFORM copy_grantees(NEW.id);",
-        "IF NEW.id < 0 THEN
-             RAISE EXCEPTION 'negative kind beside %', (SELECT max(g.kind) FROM grantees g);
-         END IF;",
+    for (body, expected) in [
+        (
+            "INSERT INTO marks SELECT NEW.id, g.kind FROM grantees g WHERE g.kind = NEW.label;",
+            vec![],
+        ),
+        // PostgreSQL stores the greatest kind, connetto-rs/pg2sqlite#924.
+        ("INSERT INTO marks VALUES (NEW.id, (SELECT max(g.kind) FROM grantees g));", vec![None]),
+        ("UPDATE marks SET note = g.kind FROM grantees g WHERE g.kind = marks.note;", vec![]),
+        ("DELETE FROM marks WHERE note IN (SELECT g.kind FROM grantees g);", vec![]),
+        ("PERFORM 1 FROM grantees g WHERE g.kind = NEW.label;", vec![]),
+        ("PERFORM copy_grantees(NEW.id);", vec![]),
+        (
+            "IF NEW.id < 0 THEN
+                 RAISE EXCEPTION 'negative kind beside %', (SELECT max(g.kind) FROM grantees g);
+             END IF;",
+            vec![],
+        ),
     ] {
         let pg = noting(body);
         let notes = notes_after_a_kind(&pg);
         let reasons = note_left_to_server(&pg);
-        let reported = matches!(reasons.as_slice(), [reason]
-            if reason.contains("reads grantees") && reason.contains("the replica leaves off"));
-        if notes != Ok(Vec::new()) || !reported {
+        if notes != Ok(expected) || !reasons.is_empty() {
             failures.push(format!("{body}\n{notes:?}\n{reasons:?}"));
         }
     }

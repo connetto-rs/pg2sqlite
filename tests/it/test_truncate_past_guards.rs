@@ -10,7 +10,7 @@ use diesel::{
 };
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, guard_refusal};
 
-use crate::helpers;
+use crate::{helpers, helpers::acting::ActingAs};
 
 diesel::define_sql_function! {
     /// Whether a write is the server's delivery, true only while seeding.
@@ -28,7 +28,7 @@ fn options() -> Pg2SqliteOptions {
         .with_deployment(helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("delivered")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 fn translated(pg: &str, schema_pg: Option<&str>) -> Vec<String> {

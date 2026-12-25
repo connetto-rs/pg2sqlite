@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn non_selectable_table_is_omitted_from_manifest() {
+    fn a_table_no_role_reads_is_listed_without_a_readable_column() {
         let sql = r#"
             CREATE ROLE app_user;
             CREATE TABLE hidden (id INTEGER PRIMARY KEY);
@@ -428,10 +428,11 @@ mod tests {
         let options = crate::options::acting_as("app_user");
         let manifest = manifest(sql, &options);
 
-        assert_eq!(
-            manifest.iter().map(|e| e.logical.as_str()).collect::<Vec<_>>(),
-            vec!["visible"]
-        );
+        let readable: Vec<_> = manifest
+            .iter()
+            .map(|entry| (entry.logical.as_str(), entry.permissions[0].select.as_slice()))
+            .collect();
+        assert_eq!(readable, [("hidden", &[][..]), ("visible", &["id".to_owned()][..])]);
     }
 
     #[test]

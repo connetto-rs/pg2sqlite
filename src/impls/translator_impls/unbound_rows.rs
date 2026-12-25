@@ -11,10 +11,6 @@
 //! what the key judges, so the key never refuses that row, and to `0` in any
 //! other row, which the key then holds apart as PostgreSQL does.
 //!
-//! A script serving one acting role that cannot read what the key judges needs
-//! no marker, so the key ends in `NULL` itself. It refuses no row and still
-//! answers an `ON CONFLICT` target, which SQLite matches to a unique key only.
-//!
 //! The marker stands in the `CREATE TABLE`, since SQLite adds no column with
 //! such a default to a table holding rows, so the keys a later statement of
 //! the batch creates decide it too. Its name spells the roles it stands for,
@@ -59,18 +55,14 @@ impl Marker {
     /// The marker of a unique key over `keys` holding the rows of
     /// `predicate`, `None` when a row holding NULL in the `withheld` columns
     /// never collides. The key encodes its NULLs when `nulls_collide`.
-    fn of_key<'e>(
+    pub(crate) fn of_key<'e>(
         keys: impl Iterator<Item = &'e Expr>,
         predicate: Option<&'e Expr>,
         nulls_collide: bool,
         withheld: &Withheld,
         options: &Pg2SqliteOptions,
     ) -> Option<Self> {
-        let (Some(_), Some(deployment)) =
-            (options.get_runtime_role_function(), options.get_deployment())
-        else {
-            return None;
-        };
+        let deployment = options.get_deployment()?;
         let unbound = unbound_roles(keys, predicate, nulls_collide, withheld)?;
         let roles: Vec<&str> =
             unbound.held().filter_map(|position| deployment.acting_roles().nth(position)).collect();
@@ -83,7 +75,7 @@ impl Marker {
     }
 
     /// The column's name.
-    fn ident(&self) -> Ident {
+    pub(crate) fn ident(&self) -> Ident {
         quoted_ident(&self.name)
     }
 
@@ -125,51 +117,6 @@ fn unbound_roles<'e>(
     .chain(predicate)
     .filter_map(|judged| withheld.refused_reading(judged))
     .reduce(|unbound, refused| unbound.union(&refused))
-}
-
-/// The last part of a unique key that does not bind every acting role its
-/// script serves.
-pub(crate) enum UnboundPart {
-    /// The marker column, under a runtime role function.
-    Marker(Marker),
-    /// `NULL`, for the one acting role, which the key does not bind.
-    Null,
-}
-
-impl UnboundPart {
-    /// The part a unique key over `keys` holding the rows of `predicate` ends
-    /// in, `None` when a row holding NULL in the `withheld` columns never
-    /// collides. The key encodes its NULLs when `nulls_collide`.
-    pub(crate) fn of_key<'e>(
-        keys: impl Iterator<Item = &'e Expr>,
-        predicate: Option<&'e Expr>,
-        nulls_collide: bool,
-        withheld: &Withheld,
-        options: &Pg2SqliteOptions,
-    ) -> Option<Self> {
-        if options.get_runtime_role_function().is_some() {
-            return Marker::of_key(keys, predicate, nulls_collide, withheld, options)
-                .map(Self::Marker);
-        }
-        unbound_roles(keys, predicate, nulls_collide, withheld).map(|_| Self::Null)
-    }
-
-    /// The part as the index holds it.
-    pub(crate) fn expression(&self) -> Expr {
-        match self {
-            Self::Marker(marker) => Expr::Identifier(marker.ident()),
-            Self::Null => Expr::Value(Value::Null.into()),
-        }
-    }
-
-    /// The part as an `ON CONFLICT` target, a list of identifiers, names it.
-    /// The parentheses keep `NULL` from being quoted as a column's name.
-    pub(crate) fn target(&self) -> Ident {
-        match self {
-            Self::Marker(marker) => marker.ident(),
-            Self::Null => Ident::new("(NULL)"),
-        }
-    }
 }
 
 /// The markers the backing table of `table` holds, one for each set of roles

@@ -10,6 +10,7 @@ use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{caller, deployment},
 };
@@ -49,7 +50,7 @@ struct SeedRow {
 }
 
 // admin_read is scoped TO admin and has USING (id > 0). user_read is unscoped
-// (public) and filters by owner. With with_acting_role("app_user"):
+// (public) and filters by owner. Acting as app_user:
 // admin_read should NOT apply (admin != app_user), so alice sees only her rows.
 const PG: &str = "\
 CREATE TABLE docs (
@@ -69,7 +70,7 @@ fn opts_with_role() -> Pg2SqliteOptions {
         .with_session_variable(SessionVariableMapping::new("app.user", "app_user"))
         .with_user_defined_functions(["app_user"])
         .with_deployment(deployment(["app_user"], [caller("app.user", "text")]))
-        .with_acting_role("app_user")
+        .acting_as("app_user")
 }
 
 fn apply_schema(sql: &str, opts: &Pg2SqliteOptions) -> SqliteConnection {

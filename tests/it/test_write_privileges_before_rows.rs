@@ -25,7 +25,7 @@ use pg2sqlite_runtime::statement_refusals::{Authorizer, TABLE};
 use sql_traits::structs::ParserDB;
 use sqlstate::pg;
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs, deployment::deployment};
 
 diesel::define_sql_function! {
     /// Whether the statement applies the server's rows past the guards.
@@ -60,7 +60,7 @@ fn as_app() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// `sql` translated against [`SCHEMA`] as `options` translate it.

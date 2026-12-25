@@ -8,12 +8,12 @@
 use diesel::RunQueryDsl;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::acting::ActingAs};
 
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(helpers::deployment::deployment(["anon"], []))
-        .with_acting_role("anon")
+        .acting_as("anon")
 }
 
 /// `pg` after a schema where `anon` reads `organizations` and `resources`,

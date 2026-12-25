@@ -166,24 +166,13 @@ pub enum Error {
     /// Error when a statement reads the acting role and the translation names
     /// none.
     #[error(
-        "{reading} is the acting role, and this translation names none. Name the deployment \
-         acting role the replica serves with `with_acting_role(...)`, or the function answering \
-         it on each connection with `with_runtime_role_function(...)`."
+        "{reading} is the acting role, and this translation names no function answering it. \
+         Declare the acting roles with `with_deployment(...)`, and name the function answering \
+         the one each connection acts as with `with_runtime_role_function(...)`."
     )]
     ActingRoleRequired {
         /// What the statement reads, as it is written.
         reading: String,
-    },
-    /// Error when the acting role is not one of the deployment's acting roles.
-    #[error(
-        "The acting role '{role}' is not one of the deployment's acting roles ({declared}). \
-         Name one of them with `with_acting_role(...)`, or declare the role in the deployment."
-    )]
-    ActingRoleNotDeclared {
-        /// The role passed to `with_acting_role`.
-        role: String,
-        /// The deployment's acting roles, comma separated.
-        declared: String,
     },
     /// Error when a role the deployment names is not declared in the schema.
     #[error(

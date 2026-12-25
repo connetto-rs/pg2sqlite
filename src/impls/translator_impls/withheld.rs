@@ -29,9 +29,8 @@ use sql_traits::traits::{
     CheckConstraintLike, ColumnLike, IndexLike, RoleLike, TableIndexLike, TableLike,
 };
 use sqlparser::ast::{
-    BinaryOperator, ColumnDef, ColumnOption, CreateIndex, CreateTable, Expr, Ident,
-    NullsDistinctOption, ObjectName, Statement, TableConstraint, TriggerEvent, TriggerPeriod,
-    UniqueConstraint, Value,
+    BinaryOperator, ColumnDef, ColumnOption, CreateIndex, CreateTable, Expr, Ident, ObjectName,
+    Statement, TableConstraint, TriggerEvent, TriggerPeriod, Value,
 };
 
 #[cfg(not(feature = "std"))]
@@ -53,7 +52,7 @@ use crate::{
             rls::delivery_condition_expr, statement::negate,
         },
     },
-    options::{Pg2SqliteOptions, TranslationContext},
+    options::TranslationContext,
     traits::translator::TranslatorWithContext,
     warnings::WarningSink,
 };
@@ -99,8 +98,8 @@ pub(crate) fn binding_readers<DB: sql_traits::traits::DatabaseLike>(
 /// Refuses a generated column SQLite would compute from an input an acting
 /// role the replica serves cannot read. A row delivered to that role holds
 /// `NULL` in the input, so the column would come out wrong where the role
-/// reads it. Under a runtime role function it is refused too where a unique
-/// key holds it, in which such rows could collide.
+/// reads it. It is refused too where a unique key holds it, in which such rows
+/// could collide.
 ///
 /// # Errors
 ///
@@ -114,7 +113,6 @@ pub(crate) fn check_generated_columns<DB: sql_traits::traits::DatabaseLike>(
     if roles.is_empty() {
         return Ok(());
     }
-    let refuses_keyed = options.get_runtime_role_function().is_some();
     for table in schema.tables() {
         for column in table.columns(schema)? {
             let Some(expression) = column.generation_expression() else { continue };
@@ -122,8 +120,7 @@ pub(crate) fn check_generated_columns<DB: sql_traits::traits::DatabaseLike>(
             let key: Vec<Ident> =
                 table.primary_key_columns(schema)?.map(declared_column_ident).collect();
             let is_key = |ident: &Ident| key.iter().any(|key| same_identifier(key, ident));
-            let keyed =
-                refuses_keyed && (is_key(&generated) || in_unique_key(&generated, table, schema)?);
+            let keyed = is_key(&generated) || in_unique_key(&generated, table, schema)?;
             for &role in &roles {
                 let grants = RoleTable::kept(table, role, schema, options)?;
                 if !grants.reads_any() || !(keyed || grants.reads(column.column_name())) {
@@ -392,29 +389,16 @@ impl Withheld {
         self.0.iter().any(|column| reads_column(expr, &column.ident))
     }
 
-    /// `create_table` without the `NOT NULL`s of the withheld columns, the
-    /// checks reading one, the keys [`Self::computed_keys`] declares and the
-    /// `NULLS NOT DISTINCT` of any other key over one, which stays a plain
-    /// key. Under a runtime role function the checks and the key stay,
-    /// [`binding_readers`] and [`unbound_rows`](super::unbound_rows) narrowing
-    /// them to the roles they bind.
-    pub(crate) fn release<'t>(
-        &self,
-        create_table: &'t CreateTable,
-        options: &Pg2SqliteOptions,
-    ) -> Cow<'t, CreateTable> {
-        let keeps_constraints = options.get_runtime_role_function().is_some();
-        let columns: Vec<Cow<'_, ColumnDef>> = create_table
-            .columns
-            .iter()
-            .map(|column| self.release_column(column, options))
-            .collect();
+    /// `create_table` without the `NOT NULL`s of the withheld columns and the
+    /// keys [`Self::computed_keys`] declares. The checks and the other keys
+    /// stay, [`binding_readers`] and [`unbound_rows`](super::unbound_rows)
+    /// narrowing them to the roles they bind.
+    pub(crate) fn release<'t>(&self, create_table: &'t CreateTable) -> Cow<'t, CreateTable> {
+        let columns: Vec<Cow<'_, ColumnDef>> =
+            create_table.columns.iter().map(|column| self.release_column(column)).collect();
         let drops = |constraint: &TableConstraint| {
             match constraint {
                 TableConstraint::NotNull(not_null) => self.holds(&not_null.column),
-                TableConstraint::Check(check) => {
-                    !keeps_constraints && check.enforced != Some(false) && self.read_by(&check.expr)
-                }
                 // A deferrable key stays for its refusal.
                 TableConstraint::Unique(unique) => {
                     unique.characteristics.is_none()
@@ -426,16 +410,8 @@ impl Withheld {
                 _ => false,
             }
         };
-        let relaxes = |unique: &UniqueConstraint| {
-            !keeps_constraints
-                && unique.nulls_distinct == NullsDistinctOption::NotDistinct
-                && unique.columns.iter().any(|key| self.read_by(&key.column.expr))
-        };
         if columns.iter().all(|column| matches!(column, Cow::Borrowed(_)))
-            && !create_table.constraints.iter().any(|constraint| {
-                drops(constraint)
-                    || matches!(constraint, TableConstraint::Unique(unique) if relaxes(unique))
-            })
+            && !create_table.constraints.iter().any(drops)
         {
             return Cow::Borrowed(create_table);
         }
@@ -446,32 +422,16 @@ impl Withheld {
             }
         }
         released.constraints.retain(|constraint| !drops(constraint));
-        for constraint in &mut released.constraints {
-            if let TableConstraint::Unique(unique) = constraint
-                && relaxes(unique)
-            {
-                unique.nulls_distinct = NullsDistinctOption::None;
-            }
-        }
         Cow::Owned(released)
     }
 
-    /// `column` without its `NOT NULL` when it is withheld, without a key
-    /// [`Self::computed_keys`] declares, and without the checks reading a
-    /// withheld column, which stay as [`Self::release`] keeps them.
-    pub(crate) fn release_column<'c>(
-        &self,
-        column: &'c ColumnDef,
-        options: &Pg2SqliteOptions,
-    ) -> Cow<'c, ColumnDef> {
-        let keeps_checks = options.get_runtime_role_function().is_some();
+    /// `column` without its `NOT NULL` when it is withheld and without a key
+    /// [`Self::computed_keys`] declares.
+    pub(crate) fn release_column<'c>(&self, column: &'c ColumnDef) -> Cow<'c, ColumnDef> {
         let withheld = self.holds(&column.name);
         let released = |option: &ColumnOption| {
             match option {
                 ColumnOption::NotNull => withheld,
-                ColumnOption::Check(check) => {
-                    !keeps_checks && check.enforced != Some(false) && self.read_by(&check.expr)
-                }
                 // A deferrable key stays for its refusal.
                 ColumnOption::Unique(unique) => {
                     unique.characteristics.is_none() && self.computes(&column.name)
@@ -551,14 +511,9 @@ impl Withheld {
         let relation = table.stored_table_name();
         let columns: Vec<Ident> = table.columns(schema)?.map(declared_column_ident).collect();
         let column_refs: Vec<&Ident> = columns.iter().collect();
-        let runtime_role = options.get_runtime_role_function().is_some();
         // `violation` where the connection acts as one of `refused`.
         let for_refused = |refused: &RoleSet, violation: Expr| {
-            if runtime_role {
-                all_of(role_case(refused, true, boolean(false), options), violation)
-            } else {
-                violation
-            }
+            all_of(role_case(refused, true, boolean(false), options), violation)
         };
         let mut inserted = Vec::new();
         let mut held_not_null = Vec::new();
@@ -575,12 +530,10 @@ impl Withheld {
             let message = crate::write_guard::not_null_violation(column.column_name(), &relation);
             let raise =
                 |violation| ast_builder::raise_statement("ABORT", Some(&message), Some(violation));
-            if runtime_role {
-                held_not_null.push(raise(all_of(
-                    role_case(&withheld.refused, false, boolean(true), options),
-                    is_null(new_column(ident.clone())),
-                )));
-            }
+            held_not_null.push(raise(all_of(
+                role_case(&withheld.refused, false, boolean(true), options),
+                is_null(new_column(ident.clone())),
+            )));
             if column.generation_expression().is_none() {
                 inserted.push(raise(for_refused(&withheld.refused, is_null(new_column(ident)))));
             }

@@ -27,7 +27,7 @@ use crate::impls::{
     },
     translator_impls::{
         rls,
-        unbound_rows::{UnboundPart, markers},
+        unbound_rows::{Marker, markers},
         withheld::Withheld,
     },
 };
@@ -533,7 +533,7 @@ fn disambiguate_upsert_source(insert: &mut Insert) {
 
 /// Resolves a conflict target to the form SQLite spells it, routing the
 /// named form and the predicate form to their own lookups. The target ends in
-/// its key's [`UnboundPart`] when the key has one.
+/// its key's [`Marker`] when the key has one.
 fn resolve_conflict_target<DB: sql_traits::traits::DatabaseLike>(
     conflict_target: Option<&sqlparser::ast::ConflictTarget>,
     table: &TableObject,
@@ -556,9 +556,8 @@ fn resolve_conflict_target<DB: sql_traits::traits::DatabaseLike>(
         let withheld = Withheld::of_table(table, schema, options)?;
         if !withheld.is_empty() {
             let keys: Vec<Expr> = columns.iter().cloned().map(Expr::Identifier).collect();
-            let end =
-                UnboundPart::of_key(keys.iter(), predicate.as_ref(), false, &withheld, options);
-            columns.extend(end.map(|end| end.target()));
+            let end = Marker::of_key(keys.iter(), predicate.as_ref(), false, &withheld, options);
+            columns.extend(end.map(|end| end.ident()));
         }
     }
     Ok(resolved)
@@ -1358,12 +1357,12 @@ fn refuse_roles(
 }
 
 /// Holds an insert redirected past the view to what the view allows, the
-/// columns it shows written as the acting role may insert and upsert them,
+/// table's columns written as the acting role may insert and upsert them,
 /// with a `RETURNING *` narrowed to them.
 ///
 /// # Errors
 ///
-/// Refuses a column the view does not show, with SQLite's message, and a
+/// Refuses a column the table does not declare, with SQLite's message, and a
 /// column or command no role holds the privilege for, with PostgreSQL's. The
 /// refusals holding for some roles alone are returned.
 fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
@@ -1375,7 +1374,7 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
     let grants = RoleTable::acting(table, schema, options)?;
     let table_name = table.table_name();
     let denied = || crate::errors::Error::forward_refusal(permission_denied(table_name));
-    let hidden = |column: &str| {
+    let undeclared = |column: &str| {
         crate::errors::Error::forward_refusal(format!(
             "table {table_name} has no column named {column}"
         ))
@@ -1384,9 +1383,8 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
     if refused.is_every() {
         return Err(denied());
     }
-    let shown: Vec<String> = grants.shown().map(str::to_owned).collect();
-    let narrowed = shown.len() < table.columns(schema)?.count()
-        || !markers(table, schema, options)?.is_empty();
+    let declared: Vec<String> = grants.column_names().map(str::to_owned).collect();
+    let narrowed = !markers(table, schema, options)?.is_empty();
     let items_of = |names: &[String]| -> Vec<SelectItem> {
         names
             .iter()
@@ -1394,17 +1392,16 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
             .collect()
     };
 
-    // A bare insert fills the columns the view shows in order, as many as its
-    // rows hold.
+    // A bare insert fills the columns in order, as many as its rows hold.
     let targets: Vec<String> = if insert.columns.is_empty() {
         let width = insert.source.as_deref().map_or(Some(0), |source| row_width(&source.body));
-        shown.iter().take(width.unwrap_or(shown.len())).cloned().collect()
+        declared.iter().take(width.unwrap_or(declared.len())).cloned().collect()
     } else {
         insert.columns.iter().map(last_ident_value_or_display).collect()
     };
     for name in &targets {
-        if !grants.shows(name) {
-            return Err(hidden(name));
+        if !grants.declares(name) {
+            return Err(undeclared(name));
         }
         refused = refused.union(&grants.insert_refused_on(name));
         if refused.is_every() {
@@ -1426,8 +1423,8 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
             };
             for target in targets {
                 let name = last_ident_value_or_display(target);
-                if !grants.shows(&name) {
-                    return Err(hidden(&name));
+                if !grants.declares(&name) {
+                    return Err(undeclared(&name));
                 }
                 refused = refused.union(&grants.update_refused_on(&name));
                 if refused.is_every() {
@@ -1447,13 +1444,13 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
         for item in items.drain(..) {
             match &item {
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if narrowed => {
-                    narrowed_items.extend(items_of(&shown));
+                    narrowed_items.extend(items_of(&declared));
                 }
                 SelectItem::UnnamedExpr(expr)
                 | SelectItem::ExprWithAlias { expr, .. }
                 | SelectItem::ExprWithAliases { expr, .. } => {
                     if let ColumnReferences::Complete(columns) = extract_columns_from_expr(expr)
-                        && let Some(column) = columns.iter().find(|column| !grants.shows(column))
+                        && let Some(column) = columns.iter().find(|column| !grants.declares(column))
                     {
                         return Err(crate::errors::Error::forward_refusal(format!(
                             "no such column: {column}"

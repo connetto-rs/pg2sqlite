@@ -26,7 +26,7 @@ use crate::{
     catalog::{Ingestion, local_ingestor},
     history,
     impls::{
-        batch_cache::{KeyClasses, RoleIndependent, address},
+        batch_cache::{KeyClasses, address},
         column_access,
         emitted_namespace::{Source, reject_name_collisions, sourced},
         object_name::{last_ident_value_or_display, stored_table_name},
@@ -891,6 +891,7 @@ struct PreparedSchema<'a, DB: crate::catalog::Catalog> {
     initial_schema: Option<Rc<DB>>,
     complete: bool,
     dispositions: Vec<crate::impls::transaction_blocks::Disposition>,
+    key_classes: KeyClasses,
 }
 
 impl<DB: crate::catalog::Catalog> PreparedSchema<'_, DB> {
@@ -906,20 +907,6 @@ impl<DB: crate::catalog::Catalog> PreparedSchema<'_, DB> {
     /// The schemas the batch builds, each shared.
     fn held(&self) -> Vec<Rc<DB>> {
         core::iter::once(&self.schema).chain(self.snapshots.held()).map(Rc::clone).collect()
-    }
-
-    /// This preparation under `options`, sharing its schemas.
-    fn under(&self, options: Pg2SqliteOptions) -> Self {
-        Self {
-            sources: self.sources.clone(),
-            schema: Rc::clone(&self.schema),
-            options,
-            snapshots: self.snapshots.clone(),
-            had_rls_tables: self.had_rls_tables,
-            initial_schema: self.initial_schema.clone(),
-            complete: self.complete,
-            dispositions: self.dispositions.clone(),
-        }
     }
 }
 
@@ -938,15 +925,6 @@ struct PreparedStatements<'a, DB: crate::catalog::Catalog> {
     /// PostgreSQL names.
     client_functions: Vec<HelperFunction>,
 }
-
-/// A role and what the translation acting as it answers.
-pub(crate) type RoleTranslation<'r> = (
-    &'r str,
-    Result<
-        (crate::warnings::TranslationReport, crate::manifest::TranslationManifest),
-        crate::errors::Error,
-    >,
-);
 
 /// Each statement's emitted statements and the warnings the translation
 /// raised.
@@ -1627,14 +1605,12 @@ impl Pg2Sqlite {
     }
 
     /// The schemas the batch builds under `options` from `initial_schema`,
-    /// applying its statements to what `open` answers, with the key classes
-    /// they bind left in `shared`.
+    /// applying its statements to what `open` answers.
     fn prepare_schema<I: Ingestion>(
         &self,
         options: &Pg2SqliteOptions,
         initial_schema: Option<&I::Catalog>,
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
-        shared: &mut RoleIndependent,
     ) -> Result<PreparedSchema<'_, I::Catalog>, crate::errors::Error> {
         let statements = &self.pg_statements;
         crate::impls::translator_impls::rls::ensure_usable_rls_table_suffix(options)?;
@@ -1671,7 +1647,8 @@ impl Pg2Sqlite {
         let schema = finished_schema(input, &snapshots)?;
 
         record_overlaid_tables(&mut options, initial_schema, &sources, &snapshots)?;
-        snapshots.settle_key_bindings(statements, shared.key_classes())?;
+        let mut key_classes = KeyClasses::default();
+        snapshots.settle_key_bindings(statements, &mut key_classes)?;
         Ok(PreparedSchema {
             sources,
             schema,
@@ -1680,6 +1657,7 @@ impl Pg2Sqlite {
             had_rls_tables,
             complete,
             dispositions,
+            key_classes,
             initial_schema: initial_namespace,
         })
     }
@@ -1859,6 +1837,7 @@ impl Pg2Sqlite {
             had_rls_tables,
             complete: _,
             dispositions,
+            key_classes,
             initial_schema,
         } = prepared;
         let statements = &*sources;
@@ -1866,10 +1845,10 @@ impl Pg2Sqlite {
         // The translation reads again what registering the triggers left to
         // the server proved against the same schemas. The schemas stay alive
         // in what this returns, so the caller forgets them.
-        context
-            .batch_cache()
-            .borrow_mut()
-            .keep_for(starting.into_iter().chain([&*schema]).chain(snapshots.schemas()));
+        let mut cache = context.batch_cache().borrow_mut();
+        cache.key_classes = key_classes;
+        cache.keep_for(starting.into_iter().chain([&*schema]).chain(snapshots.schemas()));
+        drop(cache);
         let serves_every_role = options.get_runtime_role_function().is_some();
         if serves_every_role {
             crate::impls::request_zone::check_shared(&*schema, context)?;
@@ -2059,36 +2038,15 @@ impl Pg2Sqlite {
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
         read: impl FnOnce(&PlacedBatch<'_, '_, I::Catalog>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
-        let mut shared = RoleIndependent::default();
-        let prepared = self.prepare_schema(options, initial_schema, open, &mut shared)?;
-        Self::translate_schema(prepared, initial_schema, &mut shared, read)
-    }
-
-    /// What `collect` answers from `pass` run over the batch `prepared` holds
-    /// as each of `roles`, made as `collect` asks for it, `act_as` naming the
-    /// role on the options and `shared` holding what one pass leaves the next.
-    fn for_each_role<'a, 'r, T, R, DB: crate::catalog::Catalog>(
-        prepared: &PreparedSchema<'a, DB>,
-        shared: &mut RoleIndependent,
-        roles: impl IntoIterator<Item = &'r str>,
-        act_as: impl Fn(Pg2SqliteOptions, &str) -> Pg2SqliteOptions,
-        pass: impl Fn(PreparedSchema<'a, DB>, &mut RoleIndependent) -> Result<T, crate::errors::Error>,
-        collect: impl FnOnce(&mut dyn Iterator<Item = (&'r str, Result<T, crate::errors::Error>)>) -> R,
-    ) -> R {
-        collect(&mut roles.into_iter().map(|role| {
-            (role, pass(prepared.under(act_as(prepared.options.clone(), role)), shared))
-        }))
+        let prepared = self.prepare_schema(options, initial_schema, open)?;
+        Self::translate_schema(prepared, initial_schema, read)
     }
 
     /// The translation of the batch `prepared` holds, starting from
     /// `initial_schema`, with what `read` answers from the batch once placed.
-    /// The results `shared` holds from translating the same preparation
-    /// under another acting role are read again, and those of this
-    /// translation left in it.
     fn translate_schema<R, DB: crate::catalog::Catalog>(
         prepared: PreparedSchema<'_, DB>,
         initial_schema: Option<&DB>,
-        shared: &mut RoleIndependent,
         read: impl FnOnce(&PlacedBatch<'_, '_, DB>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         // The prepared options carry what the batch's triggers decide.
@@ -2101,7 +2059,6 @@ impl Pg2Sqlite {
             .context(options)
             .with_helper_sets(answerers.as_ref().map(|answerers| answerers as _))
             .with_stored_triggers(stored.as_ref());
-        context.batch_cache().borrow_mut().adopt(core::mem::take(shared));
         let PreparedStatements {
             sources,
             schema,
@@ -2123,10 +2080,7 @@ impl Pg2Sqlite {
         } else {
             crate::impls::derived_writes::reads_left_to_server(&*schema, &sources, &context)
         };
-        let mut cache = context.batch_cache().borrow_mut();
-        *shared = cache.take_role_independent();
-        cache.forget();
-        drop(cache);
+        context.batch_cache().borrow_mut().forget();
         warnings.extend(left_to_server?);
         let record =
             Record::of(&*schema, &sources, &dispositions, initial_schema.is_some(), &context)?;
@@ -2369,91 +2323,6 @@ impl Pg2Sqlite {
         self.translate_with_manifest_over(options, Self::local(None))
     }
 
-    /// Translates the loaded PostgreSQL statements to SQLite once for each
-    /// of `roles`, returning for each what
-    /// [`translate_with_manifest`](Self::translate_with_manifest) returns
-    /// under `options` acting as that role. The schemas the batch builds and
-    /// what reads them without the acting role are worked out once.
-    ///
-    /// # Errors
-    ///
-    /// * The first error translating as each role in turn meets.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// # use pg2sqlite::prelude::*;
-    /// # use sql_traits::structs::Deployment;
-    /// let options = Pg2SqliteOptions::default()
-    ///     .with_deployment(Deployment::new("reader", ["reader", "writer"], []).unwrap());
-    /// let translations = Pg2Sqlite::default()
-    ///     .sql("CREATE ROLE reader; CREATE ROLE writer; CREATE TABLE t (a INT);")?
-    ///     .translate_with_manifest_as(&options, ["reader", "writer"])?;
-    /// assert_eq!(translations.len(), 2);
-    /// # Ok::<(), Error>(())
-    /// ```
-    pub fn translate_with_manifest_as<'r>(
-        &self,
-        options: &Pg2SqliteOptions,
-        roles: impl IntoIterator<Item = &'r str>,
-    ) -> Result<
-        Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
-        crate::errors::Error,
-    > {
-        self.translate_with_manifest_as_over(options, roles, Self::local(None))
-    }
-
-    /// What [`translate_with_manifest_as`](Self::translate_with_manifest_as)
-    /// answers, applying the batch to what `open` answers.
-    pub(crate) fn translate_with_manifest_as_over<'r, I: Ingestion>(
-        &self,
-        options: &Pg2SqliteOptions,
-        roles: impl IntoIterator<Item = &'r str>,
-        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
-    ) -> Result<
-        Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
-        crate::errors::Error,
-    > {
-        self.translate_each_role_over(options, roles, open, |_, translations| {
-            translations.map(|(_, translation)| translation).collect()
-        })
-    }
-
-    /// What `collect` answers from the catalog the batch ends at and the
-    /// translation acting as each of `roles`, made as `collect` asks for it,
-    /// applying the batch once to what `open` answers.
-    pub(crate) fn translate_each_role_over<'r, T, I: Ingestion>(
-        &self,
-        options: &Pg2SqliteOptions,
-        roles: impl IntoIterator<Item = &'r str>,
-        open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
-        collect: impl FnOnce(
-            &Rc<I::Catalog>,
-            &mut dyn Iterator<Item = RoleTranslation<'r>>,
-        ) -> Result<T, crate::errors::Error>,
-    ) -> Result<T, crate::errors::Error> {
-        let mut roles = roles.into_iter().peekable();
-        if let (Some(function), Some(role)) = (options.get_runtime_role_function(), roles.peek()) {
-            return Err(crate::impls::session_variable::runtime_role_beside(function, role));
-        }
-        crate::impls::stack_headroom::on_deep_stack(|| {
-            let mut shared = RoleIndependent::default();
-            let prepared = self.prepare_schema(options, None, open, &mut shared)?;
-            Self::for_each_role(
-                &prepared,
-                &mut shared,
-                roles,
-                |options, role| options.with_acting_role(role),
-                |prepared, shared| {
-                    let (PreparedTranslation { script, warnings }, manifest) =
-                        Self::translate_schema(prepared, None, shared, Self::manifest)?;
-                    Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
-                },
-                |translations| collect(&prepared.schema, translations),
-            )
-        })
-    }
-
     /// The catalog the batch ends at beside what
     /// [`translate_with_manifest`](Self::translate_with_manifest) answers,
     /// applying the batch to what `open` answers.
@@ -2467,11 +2336,10 @@ impl Pg2Sqlite {
         crate::errors::Error,
     > {
         crate::impls::stack_headroom::on_deep_stack(|| {
-            let mut shared = RoleIndependent::default();
-            let prepared = self.prepare_schema(options, None, open, &mut shared)?;
+            let prepared = self.prepare_schema(options, None, open)?;
             let catalog = Rc::clone(&prepared.schema);
             let (PreparedTranslation { script, warnings }, manifest) =
-                Self::translate_schema(prepared, None, &mut shared, Self::manifest)?;
+                Self::translate_schema(prepared, None, Self::manifest)?;
             Ok((catalog, crate::warnings::TranslationReport { script, warnings }, manifest))
         })
     }
@@ -2649,27 +2517,21 @@ impl Pg2Sqlite {
         options: &Pg2SqliteOptions,
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
-        let mut shared = RoleIndependent::default();
-        let prepared = self.prepare_schema(options, None, open, &mut shared)?;
-        Self::manifest_of(prepared, &mut shared)
+        Self::manifest_of(self.prepare_schema(options, None, open)?)
     }
 
-    /// The manifest of the batch `prepared` holds, reading again the results
-    /// `shared` holds and leaving those of this translation in it.
+    /// The manifest of the batch `prepared` holds.
     fn manifest_of<DB: crate::catalog::Catalog>(
         prepared: PreparedSchema<'_, DB>,
-        shared: &mut RoleIndependent,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
         let recorded = prepared.options.clone();
         let mut context = prepared.context(&recorded);
-        context.batch_cache().borrow_mut().adopt(core::mem::take(shared));
         let PreparedStatements { sources, schema, mut statements, prelude, .. } =
             Self::translate_prepared(
                 prepared,
                 &mut context,
                 Self::manifest_statement_needs_translation,
             )?;
-        *shared = context.batch_cache().borrow_mut().take_role_independent();
         context.batch_cache().borrow_mut().forget();
         let placed =
             crate::history::placement::place(&sources, &mut statements, &*schema, None, &context)?;
@@ -2707,12 +2569,6 @@ impl Pg2Sqlite {
                 }
                 None => None,
             };
-            if options.get_runtime_role_function().is_none()
-                && grants.as_ref().is_some_and(|grants| !grants.reads_any())
-            {
-                continue;
-            }
-
             let logical = table.table_name().to_string();
             let physical = resolve_trigger_table_name(&logical, table, schema, context)?;
             let wrapper = if table.has_row_level_security(schema)? {

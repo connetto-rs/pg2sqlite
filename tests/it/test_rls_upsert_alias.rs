@@ -5,7 +5,7 @@ use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, deployment::deployment},
+    helpers::{acting::ActingAs, catalogs::BothCatalogs, deployment::deployment},
 };
 
 diesel::table! {
@@ -95,7 +95,7 @@ fn strict_options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_strict_rls_validation()
         .with_deployment(deployment(["alias_actor"], []))
-        .with_acting_role("alias_actor")
+        .acting_as("alias_actor")
         .with_rls_audit_table_name("rls_audit")
 }
 

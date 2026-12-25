@@ -210,8 +210,8 @@ fn split_per_role<'t, DB: sql_traits::traits::DatabaseLike>(
             return Err(Error::forward_refusal(format!(
                 "A trigger the replica runs for some acting roles and leaves to the server for \
                  others fills a column of {relation}, and the constraints reading it leave the \
-                 table for some of those roles alone, while the roles share the table. Translate \
-                 for each role with translate_with_manifest_as(...)."
+                 table for some of those roles alone, while the roles share the table. Grant \
+                 every acting role what the trigger reads."
             )));
         }
         kept = Some(table);

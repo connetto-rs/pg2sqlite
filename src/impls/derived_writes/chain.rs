@@ -32,9 +32,7 @@ use crate::{
     errors::Error,
     impls::{
         batch_cache::address,
-        object_name::last_ident,
         translator_impls::{
-            off_replica::row_write,
             plpgsql::{fold, relations_read, written_relations},
             sql_helper::{in_pg_catalog, resolved_call},
         },
@@ -57,26 +55,6 @@ pub(super) struct Read {
     /// function assigns or returns, or `FOUND`. A read that only picks the
     /// rows a write changes or inserts decides none of these.
     pub(super) decides: bool,
-    pub(super) emitted: Emitted,
-}
-
-/// When the replica's trigger holds the statement making a read.
-#[derive(Clone)]
-pub(super) enum Emitted {
-    Always,
-    /// Where the replica holds the table, folded, whose rows the statement
-    /// writes.
-    WithTarget(String),
-    Never,
-}
-
-impl Emitted {
-    /// When the replica's trigger holds `statement`.
-    fn of(statement: &Statement) -> Self {
-        row_write(statement)
-            .and_then(|(target, _)| last_ident(target))
-            .map_or(Self::Always, |target| Self::WithTarget(fold(target)))
-    }
 }
 
 /// What a trigger function does, read in the order PostgreSQL runs it.
@@ -214,7 +192,7 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
             super::Body::Sql(statements) => {
                 statements
                     .iter()
-                    .try_for_each(|statement| self.statement(statement, returns_rows(statement)))
+                    .try_for_each(|statement| self.kept(statement, returns_rows(statement)))
             }
         };
         self.functions.pop();
@@ -250,7 +228,6 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
                 through: names.iter().chain(&read.through[recorded.depth..]).cloned().collect(),
                 definer: caller_definer.or(own_definer),
                 decides: read.decides,
-                emitted: read.emitted.clone(),
             };
             self.chain.reads.push(repeated);
         }
@@ -297,7 +274,7 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
         }
         match &node.kind {
             NodeKind::Statement { statement, into } => {
-                self.statement(statement, into.is_some() || returns_rows(statement))?;
+                self.kept(statement, into.is_some() || returns_rows(statement))?;
             }
             // `PERFORM` discards its rows, so they decide only `FOUND`.
             NodeKind::Perform { query } => self.kept(query.as_ref(), false)?,
@@ -348,15 +325,14 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
                     self.kept(value.as_ref(), true)?;
                 }
             }
-            // The arguments of a raise shape only its message, and the
-            // emitted raise carries no option reading a table.
+            // The arguments and options of a raise shape only its message.
             NodeKind::Raise(raise) => {
                 if matches!(raise.level, RaiseLevel::Exception) {
                     for argument in &raise.arguments {
                         self.kept(argument, false)?;
                     }
                     for option in &raise.options {
-                        self.kept_where(&option.value, false, &Emitted::Never)?;
+                        self.kept(&option.value, false)?;
                     }
                 }
             }
@@ -383,28 +359,12 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
         self.nodes(&looped.statements)
     }
 
-    /// Reads `statement` as [`Self::kept_where`] does.
-    fn statement(&mut self, statement: &Statement, decides: bool) -> Result<(), Error> {
-        self.kept_where(statement, decides, &Emitted::of(statement))
-    }
-
-    /// Reads a node the replica's trigger always holds, as
-    /// [`Self::kept_where`] does.
-    fn kept<N: Walk>(&mut self, node: &N, decides: bool) -> Result<(), Error> {
-        self.kept_where(node, decides, &Emitted::Always)
-    }
-
     /// Reads a statement or expression: whether it writes rows, the fields
     /// of `OLD` and `NEW` the trigger's own function reads in it, the
     /// helpers it calls, which run before it, the relations it names, and
     /// whether the function reads `FOUND`. Its reads decide an outcome when
-    /// `decides` says, and the replica's trigger holds it as `emitted` says.
-    fn kept_where<N: Walk>(
-        &mut self,
-        node: &N,
-        decides: bool,
-        emitted: &Emitted,
-    ) -> Result<(), Error> {
+    /// `decides` says.
+    fn kept<N: Walk>(&mut self, node: &N, decides: bool) -> Result<(), Error> {
         let written = written_relations(node);
         self.chain.writes |= !written.is_empty();
         self.chain.written.extend(written);
@@ -427,7 +387,6 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
                 through: names.clone(),
                 definer,
                 decides,
-                emitted: emitted.clone(),
             });
         }
         Ok(())

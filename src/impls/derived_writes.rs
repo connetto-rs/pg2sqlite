@@ -256,10 +256,6 @@ pub(crate) fn left_to_server<'s, DB: sql_traits::traits::DatabaseLike>(
         return Ok(None);
     }
     let Some(run) = trigger_chain(function()?, schema, options)? else { return Ok(None) };
-    if options.get_runtime_role_function().is_none() {
-        let reason = definer_hidden_read(trigger, &run, schema, options)?;
-        return Ok(reason.map(|reason| LeftToServer { roles: RoleSet::single(true), reason }));
-    }
     let Some(deployment) = options.get_deployment() else { return Ok(None) };
     let mut roles = RoleSet::empty(deployment.acting_roles().count());
     let mut reasons: Vec<(String, Vec<&str>)> = Vec::new();
@@ -299,9 +295,7 @@ pub(crate) fn left_to_server<'s, DB: sql_traits::traits::DatabaseLike>(
 /// replica holds only the rows the acting role reads, so the trigger would
 /// judge the write on a partial copy. A read that only picks the rows a
 /// write changes or inserts runs on the rows the replica holds, and the rows
-/// the server writes besides arrive with the sync. Where the replica has no
-/// such table at all, no statement naming it runs, so any read of one leaves
-/// the trigger to the server.
+/// the server writes besides arrive with the sync.
 ///
 /// Whether such a read reaches only rows the acting role reads is
 /// [`TriggerLike::unconfined_definer_read`]'s answer for the whole chain
@@ -370,36 +364,9 @@ fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(unconfined)
 }
 
-/// Whether the replica's trigger holds a statement making `read` of a table
-/// the replica has none of, which SQLite refuses to run. A script serving
-/// every acting role holds a table none of them reads as an empty one.
-///
-/// # Errors
-///
-/// Propagates a lookup failure.
-fn names_missing_table<DB: sql_traits::traits::DatabaseLike>(
-    read: &chain::Read,
-    schema: &DB,
-    options: &TranslationContext<'_, DB>,
-) -> Result<bool, Error> {
-    if options.get_runtime_role_function().is_some() {
-        return Ok(false);
-    }
-    let target = match &read.emitted {
-        chain::Emitted::Always => return Ok(true),
-        chain::Emitted::Never => return Ok(false),
-        chain::Emitted::WithTarget(target) => target,
-    };
-    let Some(target) = schema.tables().find(|table| table.stored_table_name() == *target) else {
-        return Ok(true);
-    };
-    Ok(OffReplica::of_table(target, schema, options)?.is_none())
-}
-
 /// Why the replica leaves a trigger running `chain` to the server when a read
 /// of it, made as the owner of a `SECURITY DEFINER` function, reads a table
-/// the role in force reads no row of, and either decides an outcome or
-/// [names a table the replica has none of](names_missing_table).
+/// the role in force reads no row of and decides an outcome.
 ///
 /// # Errors
 ///
@@ -418,13 +385,10 @@ fn reads_off_replica<DB: sql_traits::traits::DatabaseLike>(
         else {
             continue;
         };
-        if RoleTable::in_batch(table, Some(role), schema, options)?.reads_any()
-            || !(read.decides || names_missing_table(read, schema, options)?)
-        {
+        if !read.decides || RoleTable::in_batch(table, Some(role), schema, options)?.reads_any() {
             continue;
         }
         let through: Vec<&str> = read.through.iter().map(String::as_str).collect();
-        let reads = if read.decides { "decides on what it reads of" } else { "reads" };
         let held = if OffReplica::of_table(table, schema, options)?.is_some() {
             "the replica leaves off"
         } else {
@@ -432,8 +396,8 @@ fn reads_off_replica<DB: sql_traits::traits::DatabaseLike>(
         };
         let table = table.table_name();
         return Ok(Some(format!(
-            "{} {reads} {table} as the owner of SECURITY DEFINER {definer}(), while the acting \
-             role reads no row of {table}, which {held}",
+            "{} decides on what it reads of {table} as the owner of SECURITY DEFINER \
+             {definer}(), while the acting role reads no row of {table}, which {held}",
             called_through(&through)
         )));
     }

@@ -266,9 +266,7 @@ fn refused_view_rows<DB: sql_traits::traits::DatabaseLike>(
     for role in served_roles(schema, options)? {
         if !unreadable_columns(view, role, schema)?.is_empty() {
             let declaring = options.declaring();
-            if options.get_runtime_role_function().is_some()
-                && let ViewShape::Table(_) = ViewShape::of(view, schema, &declaring)?
-            {
+            if let ViewShape::Table(_) = ViewShape::of(view, schema, &declaring)? {
                 return Err(Error::forward_refusal(format!(
                     "a body running with its owner's rights reads view {name}, which the replica \
                      holds as a table of the rows the server delivers, and the acting role '{}' \

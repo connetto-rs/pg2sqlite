@@ -15,7 +15,8 @@ use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use crate::{
     helpers::{
         self,
-        catalogs::{BothCatalogs, on_server},
+        acting::ActingAs,
+        catalogs::BothCatalogs,
         raw_query::{execute, query_row, query_value},
     },
     support::transaction::transaction,
@@ -362,7 +363,7 @@ fn the_manifest_is_the_one_each_role_gets() {
     for role in ["alice", "bob"] {
         let alone = Pg2SqliteOptions::default()
             .with_deployment(served_roles())
-            .with_acting_role(role)
+            .acting_as(role)
             .with_rls_audit_table_name("rls_audit")
             .with_rls_exemption_function("write_is_exempt");
         let mut alone = batch(&sql).translation_manifest(&alone).expect("a manifest");
@@ -1139,20 +1140,6 @@ fn a_check_reads_the_role_of_the_writing_connection() {
         execute(&mut connection, &format!("INSERT INTO marks VALUES (9, '{other}')"), [])
             .expect_err("the mark of another role");
     }
-}
-
-#[test]
-fn a_runtime_role_beside_one_acting_role_is_refused() {
-    let error = refusal(NOTES, &options().with_acting_role("alice"));
-    assert!(error.contains("Name either the function or the role"), "{error}");
-
-    let parsed = Pg2Sqlite::default().sql(ROLES).and_then(|batch| batch.sql(NOTES)).expect("parse");
-    let local = parsed.translate_with_manifest_as(&options(), ["alice"]).expect_err("refused");
-    let served =
-        on_server(&parsed, |server| server.translate_with_manifest_as(&options(), ["alice"]))
-            .expect_err("refused");
-    assert!(local.to_string().contains("Name either the function or the role"), "{local}");
-    assert_eq!(local.to_string(), served.to_string());
 }
 
 #[test]

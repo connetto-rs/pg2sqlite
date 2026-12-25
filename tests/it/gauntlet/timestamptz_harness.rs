@@ -12,7 +12,7 @@ use sql_values::postgres::{InputContext, PgTimestampTz};
 use sqlparser::ast::Statement;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs, postgres as postgres_harness};
 
 /// The roles the deployment names, declared for the translation, which reads
 /// them from the schema.
@@ -258,7 +258,7 @@ pub(super) fn zoned(zone: &str) -> Pg2SqliteOptions {
     let deployment = Deployment::new("postgres", ["app"], [])
         .and_then(|deployment| deployment.with_default_time_zone(zone))
         .expect("a valid deployment");
-    Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role("app")
+    Pg2SqliteOptions::default().with_deployment(deployment).acting_as("app")
 }
 
 /// The three zones every case runs in, with the options each needs.

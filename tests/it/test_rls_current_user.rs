@@ -14,7 +14,7 @@ use rosetta_uuid::Uuid;
 
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, deployment::deployment},
+    helpers::{acting::ActingAs, catalogs::BothCatalogs, deployment::deployment},
 };
 
 diesel::define_sql_function! {
@@ -69,7 +69,7 @@ fn options(role: &str) -> Pg2SqliteOptions {
         .with_uuid_v7_function_name("uuidv7")
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment([role], []))
-        .with_acting_role(role)
+        .acting_as(role)
         .with_rls_exemption_function("write_is_exempt")
 }
 
