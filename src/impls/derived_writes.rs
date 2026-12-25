@@ -17,7 +17,7 @@ pub(crate) use chain::Chains;
 use columns::Columns;
 pub(crate) use readers::reads_left_to_server;
 use sql_traits::{
-    structs::{ActingRole, DefinerReading, UnconfinedRead, Unconfinement},
+    structs::{ActingRole, DefinerReading, Deployment, UnconfinedRead, Unconfinement},
     traits::{ColumnLike, FunctionLike, PolicyLike, TableLike, TriggerLike},
 };
 use sqlparser::{
@@ -354,10 +354,11 @@ fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
         }
         batch_cache::HeldTrigger::Stored(trigger) => trigger.facts(schema),
     };
+    let deployment = declaring_destination_functions(deployment, schema, options);
     let unconfined = facts
         .unconfined_definer_read(
             schema,
-            deployment,
+            &deployment,
             ActingRole::Declared(role),
             DefinerReading::Refusal,
         )?
@@ -368,6 +369,24 @@ fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
         cache.unconfined_definer_reads.keep(address, named, trigger, unconfined.clone());
     }
     Ok(unconfined)
+}
+
+/// `deployment` declaring that the functions of `schema` the destination
+/// registers touch no table, by the names PostgreSQL stores.
+fn declaring_destination_functions<'d, DB: sql_traits::traits::DatabaseLike>(
+    deployment: &'d Deployment,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Cow<'d, Deployment> {
+    let mut names = schema
+        .functions()
+        .map(FunctionLike::stored_name)
+        .filter(|name| options.declares_user_defined_function(name))
+        .peekable();
+    if names.peek().is_none() {
+        return Cow::Borrowed(deployment);
+    }
+    Cow::Owned(deployment.clone().with_functions_touching_no_table(names))
 }
 
 /// Whether the replica's trigger holds a statement making `read` of a table

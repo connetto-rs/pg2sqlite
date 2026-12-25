@@ -9,7 +9,7 @@
 //! add refusals, which on fewer rows the replica misses and the server makes.
 
 use diesel::{connection::SimpleConnection, prelude::*};
-use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, TranslationWarning};
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, TranslationWarning};
 use sql_traits::structs::Deployment;
 
 use crate::{helpers, helpers::catalogs::BothCatalogs};
@@ -391,6 +391,64 @@ fn a_definer_read_the_firing_rows_key_confines_to_the_team_stays_and_refuses_on_
     let refused = bind(&mut connection, 1, 1).expect_err("run 1 is closed");
     assert!(refused.to_string().contains("is closed"), "{refused}");
     bind(&mut connection, 2, 2).expect("run 2 is open");
+}
+
+/// The triggers `pg` leaves to the server, each with its reason, where
+/// `guard_binding()` also refuses on `refusing`, beside `function`, whose name
+/// the destination registers as `same_status`. PostgreSQL is not asked, having
+/// no library to load a C function from.
+fn triggers_left_calling(function: &str, refusing: &str) -> Vec<(String, String)> {
+    let pg = bindings("NEW.run_id", COMPOSITE_RUN_KEY, TEAM, TEAM, "")
+        .replace("CREATE TABLE bindings", &format!("{function} CREATE TABLE bindings"))
+        .replace("AND run.status = 'open')", refusing);
+    Pg2Sqlite::default()
+        .sql(&pg)
+        .expect("parse")
+        .translate_with_report(&team_options().with_user_defined_functions(["same_status"]))
+        .unwrap_or_else(|error| panic!("{error}\n{pg}"))
+        .warnings
+        .into_iter()
+        .filter_map(|warning| {
+            match warning {
+                TranslationWarning::LeftToServer { construct, name, reason, .. }
+                    if construct == "TRIGGER" =>
+                {
+                    Some((name, reason))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_confined_definer_trigger_calling_a_declared_c_function_stays() {
+    for name in ["same_status", "\"Same_Status\""] {
+        let function = format!(
+            "CREATE FUNCTION public.{name}(held TEXT, wanted TEXT) RETURNS BOOLEAN
+             LANGUAGE c IMMUTABLE STRICT AS '$libdir/statuses', 'same_status';"
+        );
+        for refusing in [
+            format!("AND run.status = 'open') OR NOT public.{name}('open', 'open')"),
+            format!("AND public.{name}(run.status, 'open'))"),
+        ] {
+            assert_eq!(triggers_left_calling(&function, &refusing), [], "{refusing}");
+        }
+    }
+}
+
+#[test]
+fn a_declared_function_whose_sql_body_reads_hidden_rows_leaves_its_caller_to_the_server() {
+    let left = triggers_left_calling(
+        "CREATE FUNCTION public.same_status(held TEXT, wanted TEXT) RETURNS BOOLEAN
+         LANGUAGE sql STABLE AS $$
+           SELECT held = wanted AND EXISTS (SELECT 1 FROM public.runs WHERE status = wanted)
+         $$;",
+        "AND run.status = 'open') OR NOT public.same_status('open', 'open')",
+    );
+    let [(name, reason)] = left.as_slice() else { panic!("one trigger left: {left:?}") };
+    assert_eq!(name, "bindings_guard");
+    assert!(reason.contains("runs_select"), "{reason}");
 }
 
 #[test]
