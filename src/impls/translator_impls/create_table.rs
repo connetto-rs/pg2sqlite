@@ -8,9 +8,9 @@ use sql_traits::{
     utils::identifier_resolution::identifiers_match,
 };
 use sqlparser::ast::{
-    CheckConstraint, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, DataType,
-    Expr, HiveDistributionStyle, NotNullConstraint, ObjectName, OnCommit, PrimaryKeyConstraint,
-    SqliteTableOption, Statement, TableConstraint, WithData,
+    CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions,
+    DataType, Expr, HiveDistributionStyle, NotNullConstraint, ObjectName, OnCommit,
+    PrimaryKeyConstraint, SqliteTableOption, Statement, TableConstraint, WithData,
 };
 
 #[cfg(not(feature = "std"))]
@@ -21,10 +21,13 @@ use crate::{
         derived_writes::foreign_key_left_to_server,
         object_name::{normalize_declared_relation_name_for_sqlite, unqualify_own_columns},
         translator_impls::{
-            column::{autoincrement_option, folded_primary_key, translate_column_def},
+            column::{
+                autoincrement_option, column_location, folded_primary_key, translate_column_def,
+            },
             column_option::warn_no_inherit_dropped,
             hidden_referenced_rows::sqlite_actions,
             replica_filled::is_filled,
+            supplied_key::{hold_placeholder, supplied_keys_of},
             trigger_slots::{TableKey, folded_ident},
         },
     },
@@ -491,11 +494,45 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
         {
             key.data_type = DataType::Int(None);
         }
+        for key in supplied_keys_of(self, schema, options)? {
+            let Some(column) = created_table
+                .columns
+                .iter_mut()
+                .find(|column| column.name.value.eq_ignore_ascii_case(&key.column))
+            else {
+                continue;
+            };
+            match &key.placeholder {
+                Some(placeholder) => hold_placeholder(column, placeholder),
+                None => warn_key_required(column, &self.name, emit),
+            }
+        }
 
         unqualify_own_columns(&mut created_table.columns, &self.name);
         unqualify_own_columns(&mut created_table.constraints, &self.name);
         Ok(created_table)
     }
+}
+
+/// Warns that an insert has to write the key `column` of `table`, which a
+/// `BEFORE` trigger supplies in PostgreSQL.
+fn warn_key_required(
+    column: &ColumnDef,
+    table: &ObjectName,
+    emit: crate::warnings::WarningSink<'_>,
+) {
+    emit(TranslationWarning::LossyDowngrade {
+        construct: "PRIMARY KEY".to_string(),
+        from: "a key a BEFORE trigger may supply".to_string(),
+        to: "a key every INSERT writes".to_string(),
+        location: column_location(column, table),
+        reason: format!(
+            "the replica runs the trigger once the row is written, and {} has no value outside \
+             its PostgreSQL type to stand for a key not supplied yet, so an INSERT leaving it \
+             out is refused.",
+            column.name
+        ),
+    });
 }
 
 /// Carries the table-level `NOT NULL` constraints onto the columns they name.

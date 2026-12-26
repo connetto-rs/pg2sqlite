@@ -824,7 +824,10 @@ fn report_column_downgrades<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// Where a downgrade of `column`, declared on `table`, happened.
-fn column_location(column: &ColumnDef, table: &ObjectName) -> crate::warnings::DowngradeLocation {
+pub(crate) fn column_location(
+    column: &ColumnDef,
+    table: &ObjectName,
+) -> crate::warnings::DowngradeLocation {
     crate::warnings::DowngradeLocation::Column {
         table: last_ident_value_or_display(table),
         column: column.name.value.clone(),
