@@ -65,6 +65,7 @@ pub(crate) mod trigger_follower;
 pub(crate) mod trigger_frame;
 pub(crate) mod trigger_row;
 pub(crate) mod trigger_slots;
+pub(crate) mod trigger_steps;
 pub(crate) mod truncation;
 mod tsquery;
 pub(crate) mod unbound_rows;

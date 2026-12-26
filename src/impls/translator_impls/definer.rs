@@ -1159,7 +1159,7 @@ fn binding_refusal<DB: sql_traits::traits::DatabaseLike>(
 
 /// Whether `statement` can raise `RAISE(IGNORE)`, which ends the trigger and
 /// keeps what it wrote.
-fn ignores_the_write(statement: &Statement) -> bool {
+pub(crate) fn ignores_the_write(statement: &Statement) -> bool {
     walk_expressions(statement, |expr| {
         if let Expr::Function(function) = expr
             && function

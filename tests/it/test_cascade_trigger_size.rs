@@ -92,6 +92,44 @@ fn programs(connection: &mut SqliteConnection, statement: &str) -> BTreeMap<Stri
     sizes
 }
 
+/// However many tables reference one, no program running their actions comes
+/// near `SQLITE_LIMIT_VDBE_OP`, and every action runs.
+#[test]
+fn many_referencing_tables_split_the_cascade_triggers() {
+    const CHILDREN: usize = 150;
+    let mut connection = replica(CHILDREN);
+    connection
+        .batch_execute("INSERT INTO parents_rls VALUES (1, 1, 0, NULL), (1, 2, 0, NULL)")
+        .expect("parents");
+    for child in 0..CHILDREN {
+        connection
+            .batch_execute(&format!(
+                "INSERT INTO child_{child}_rls VALUES (1, 1, 1, 0), (2, 1, 2, 0)"
+            ))
+            .expect("children");
+    }
+    let (update, delete) = (
+        "UPDATE parents_rls SET tenant = 3, stamped = 'x' WHERE id = 1",
+        "DELETE FROM parents_rls WHERE id = 2",
+    );
+    for (statement, steps) in [(update, true), (delete, false)] {
+        let programs = programs(&mut connection, statement);
+        assert_eq!(programs.len() > 1, steps, "{statement} runs steps: {programs:?}");
+        assert!(programs.values().all(|size| *size < 12_800), "{statement}: {programs:?}");
+        connection.batch_execute(statement).expect("write the parent");
+    }
+    for child in 0..CHILDREN {
+        let rows = query(
+            &mut connection,
+            &format!("SELECT id || ':' || tenant || ':' || archived FROM child_{child}_rls"),
+            [],
+        )
+        .expect("read the child");
+        let rows: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(rows, ["1:3:1"], "child_{child}");
+    }
+}
+
 /// SQLite refuses a program past `SQLITE_LIMIT_VDBE_OP`, 25,000 opcodes on a
 /// connection holding untrusted input.
 #[test]
