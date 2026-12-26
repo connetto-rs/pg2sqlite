@@ -530,6 +530,13 @@ pub(crate) fn as_key_action(statements: Vec<Statement>) -> Vec<Statement> {
     framed
 }
 
+/// The statements [`as_key_action`] framed as `statements`, `None` for a body
+/// it did not frame.
+pub(crate) fn key_action_statements(statements: &[Statement]) -> Option<&[Statement]> {
+    let [first, framed @ .., last] = statements else { return None };
+    (*first == push(KEY_ACTION) && *last == pop(owner_selection(), None)).then_some(framed)
+}
+
 /// `statements`, the deletes emptying the tables of a `TRUNCATE`, run under a
 /// frame owned by [`TRUNCATION`]. The push reads its owner from a `SELECT`,
 /// which takes the condition of the `IF` a trigger body runs it in.
