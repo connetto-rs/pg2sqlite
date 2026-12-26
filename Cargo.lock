@@ -1797,7 +1797,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#41d2110b5ab916ce813e7419dedd04381ba27ade"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#d703e90e1ee6fb3806505391ba5c60b229c3fcc9"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -1833,7 +1833,7 @@ dependencies = [
 [[package]]
 name = "sqlippy"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/SQLippy?branch=main#24b2f8cd73232c7b87acb5dc118aba0128d0bdc8"
+source = "git+https://github.com/connetto-rs/SQLippy?branch=main#b4f1ec6698eebdb97ea2d106ee340285ab722b9a"
 dependencies = [
  "heck",
  "inflection-rs",

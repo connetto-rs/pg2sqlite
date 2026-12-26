@@ -213,7 +213,14 @@ const CASES: &[Case] = &[
     rejected("DROP DOMAIN nope"),
     warned("DROP TYPE mood"),
     warned("CREATE COLLATION c (provider = 'icu', locale = 'und')"),
-    warned("ALTER COLLATION c REFRESH VERSION"),
+    // sql-traits records collations, so altering one nothing declared refuses
+    // at build, as PostgreSQL does.
+    Case {
+        setup: "CREATE COLLATION c (provider = 'icu', locale = 'und');",
+        sql: "ALTER COLLATION c REFRESH VERSION",
+        outcome: Outcome::Warned,
+    },
+    rejected("ALTER COLLATION nope REFRESH VERSION"),
     warned("DROP COLLATION c"),
     warned("CREATE AGGREGATE total (int) (SFUNC = int4pl, STYPE = int)"),
     // Warned and dropped: functions, extensions, sequences. A function no
