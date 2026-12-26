@@ -24,7 +24,9 @@ use super::{
     definer,
     plpgsql::{PlPgSqlTranslator, TriggerFacts},
     view_table::{SplitRoles, ViewShape, writes_past_replica},
-    view_writes::{instead_of_takes, output_names, rewritten_base, written_relation},
+    view_writes::{
+        Unwritable, instead_of_takes, output_names, rewritten_base, unwritable, written_relation,
+    },
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -106,8 +108,24 @@ struct Output {
     /// The name, as PostgreSQL stores it.
     name: String,
     /// The column of the written relation it passes through, `None` for one
-    /// it computes.
+    /// the view or a view below it computes.
     written: Option<Ident>,
+}
+
+/// The outputs `names` of a view passing `columns` of the relation it reads
+/// through, except those `unwritable` holds.
+fn outputs(names: &[String], columns: Vec<Option<Ident>>, unwritable: &Unwritable) -> Vec<Output> {
+    names
+        .iter()
+        .zip(columns.into_iter().chain(core::iter::repeat(None)))
+        .zip(&unwritable.computed)
+        .map(|((name, written), computed)| {
+            Output {
+                name: name.clone(),
+                written: written.filter(|_| computed.is_none() && unwritable.closed.is_none()),
+            }
+        })
+        .collect()
 }
 
 /// The view as the triggers of one command write through it.
@@ -119,6 +137,7 @@ struct Written<'s, DB: sql_traits::traits::DatabaseLike> {
     /// where the view itself serves.
     checked: Option<&'s Query>,
     outputs: Vec<Output>,
+    unwritable: Unwritable,
     base: WrittenRelation<'s, DB>,
     /// The relation written, as a PostgreSQL statement names it.
     relation: ObjectName,
@@ -185,16 +204,14 @@ pub(crate) fn view_triggers<DB: sql_traits::traits::DatabaseLike>(
     for event in [Event::Insert, Event::Update, Event::Delete] {
         let Some(base) = rewritten_base(view, event, schema, options)? else { continue };
         let (relation, columns) = written_relation(&base, schema)?;
-        let outputs = names
-            .iter()
-            .zip(columns.into_iter().chain(core::iter::repeat(None)))
-            .map(|(name, written)| Output { name: name.clone(), written })
-            .collect();
+        let unwritable = unwritable(view, names.len(), event, schema, options)?;
+        let outputs = outputs(&names, columns, &unwritable);
         let written = Written {
             view,
             sqlite_name,
             checked,
             outputs,
+            unwritable,
             base,
             relation,
             event,
@@ -294,16 +311,14 @@ pub(super) fn table_guards<DB: sql_traits::traits::DatabaseLike>(
             continue;
         };
         let (relation, columns) = written_relation(&base, schema)?;
-        let outputs = names
-            .iter()
-            .zip(columns.into_iter().chain(core::iter::repeat(None)))
-            .map(|(name, written)| Output { name: name.clone(), written })
-            .collect();
+        let unwritable = unwritable(view, names.len(), event, schema, options)?;
+        let outputs = outputs(names, columns, &unwritable);
         let written = Written {
             view,
             sqlite_name,
             checked: None,
             outputs,
+            unwritable,
             base,
             relation,
             event,
@@ -630,11 +645,10 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
         }
         if self.event != Event::Delete {
             let verb = verb(self.event);
-            if self.outputs.iter().all(|output| output.written.is_none()) {
+            if let Some(closed) = &self.unwritable.closed {
                 let message = format!(
-                    "{}cannot {verb} view \"{}\"",
+                    "{}cannot {verb} view \"{closed}\"",
                     message_prefix(pg::OBJECT_NOT_IN_PREREQUISITE_STATE),
-                    self.view.stored_view_name()
                 );
                 triggers.extend(self.refusal(
                     "not_updatable",
@@ -643,17 +657,23 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
                     &message,
                     computed_guard,
                 ));
-                return Ok(triggers);
             }
-            for (position, output) in self.outputs.iter().enumerate() {
-                if output.written.is_some() {
-                    continue;
-                }
+            // PostgreSQL names the outermost view first, and the first of its
+            // columns the write reaches.
+            let mut computed: Vec<_> = self
+                .unwritable
+                .computed
+                .iter()
+                .enumerate()
+                .filter_map(|(position, computed)| Some((computed.as_ref()?, position)))
+                .collect();
+            computed.sort_unstable_by(|left, right| right.cmp(left));
+            for (output, position) in computed {
                 let message = format!(
                     "{}cannot {verb} column \"{}\" of view \"{}\"",
                     message_prefix(pg::FEATURE_NOT_SUPPORTED),
-                    output.name,
-                    self.view.stored_view_name()
+                    output.name.as_ref().unwrap_or(&self.outputs[position].name),
+                    output.view
                 );
                 triggers.extend(self.refusal(
                     &format!("computed_{position}"),
