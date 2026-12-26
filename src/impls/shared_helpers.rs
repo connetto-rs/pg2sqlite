@@ -3291,7 +3291,10 @@ pub(crate) fn translate_on_conflict_do_update<
     let selection = do_update
         .selection
         .as_ref()
-        .map(|expr| D::translate_expr(expr, schema, options, emit))
+        .map(|expr| {
+            D::translate_expr(expr, schema, options, emit)
+                .map(crate::impls::expr_helpers::filtering)
+        })
         .transpose()?;
     Ok(sqlparser::ast::DoUpdate { assignments, selection })
 }
@@ -3690,7 +3693,9 @@ pub(crate) fn translate_delete_core<
     let selection = delete
         .selection
         .as_ref()
-        .map(|e| D::translate_expr(e, schema, options, emit))
+        .map(|e| {
+            D::translate_expr(e, schema, options, emit).map(crate::impls::expr_helpers::filtering)
+        })
         .transpose()?;
     let from = map_from_table(&delete.from, |table| {
         translate_table_with_joins::<D, DB>(table, schema, options, emit)
@@ -4944,7 +4949,10 @@ pub(crate) fn translate_update<
     let selection = update
         .selection
         .as_ref()
-        .map(|expr| D::translate_expr(expr, schema, options, emit))
+        .map(|expr| {
+            D::translate_expr(expr, schema, options, emit)
+                .map(crate::impls::expr_helpers::filtering)
+        })
         .transpose()?;
 
     let from = update
@@ -5218,7 +5226,10 @@ fn translate_select_with_from<D: TranslationDirection<DB>, DB: sql_traits::trait
     let selection = select
         .selection
         .as_ref()
-        .map(|expr| D::translate_expr(expr, schema, options, emit))
+        .map(|expr| {
+            D::translate_expr(expr, schema, options, emit)
+                .map(crate::impls::expr_helpers::filtering)
+        })
         .transpose()?;
     let having = select
         .having
@@ -6035,7 +6046,9 @@ pub(crate) fn translate_join_constraint<
 ) -> Result<JoinConstraint, Error> {
     Ok(match constraint {
         JoinConstraint::On(expr) => {
-            JoinConstraint::On(D::translate_expr(expr, schema, options, emit)?)
+            JoinConstraint::On(crate::impls::expr_helpers::filtering(D::translate_expr(
+                expr, schema, options, emit,
+            )?))
         }
         JoinConstraint::Using(idents) => JoinConstraint::Using(idents.clone()),
         JoinConstraint::Natural => JoinConstraint::Natural,

@@ -28,7 +28,7 @@ use crate::{
             local_timestamp_text, reads_offset,
         },
         expr_helpers::{
-            case_when, for_each_child_expr, is_comparison, is_not_null, is_null, nested,
+            and, case_when, for_each_child_expr, is_comparison, is_not_null, is_null, nested,
             not_predicate, null_safe_eq, null_safe_neq, rebuild,
         },
         function_helpers::{
@@ -256,7 +256,6 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
 
     let search = search_over(&columns, &table_name, reader, tsquery_func, options)?;
     warn_of_other_matches(&search, &columns, tsvector_func, tsquery_func, options, emit);
-    let fts_name = fts_table_name(&table_name);
 
     let qualifier = key_qualifier(&references[0], table, schema, options)?;
     let key_reference = |column: &str| {
@@ -280,10 +279,29 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
         let answer = integer_literal(i64::from(search.negated));
         return Ok(of_whole_document(&columns, key_reference, answer));
     };
-    let matching = single_expr_query(
+    let matching = matching_rowids(&fts_table_name(&table_name), fts5_query);
+    let refused = RefusedToSearch::of(&columns, table, schema, options)?;
+    if search.negated {
+        let found = found_by(&key, key_reference, matching, refused);
+        return Ok(of_whole_document(&columns, key_reference, not_predicate(found)));
+    }
+    // A search reads the index past the refusal of it, so it names every
+    // searched column for the role to be held to them.
+    let tested = if matches!(refused, RefusedToSearch::Nothing) {
+        nullable_columns(&columns, table, schema)?
+    } else {
+        columns
+    };
+    let found = found_by(&key, &key_reference, matching, refused);
+    Ok(of_whole_document(&tested, key_reference, found))
+}
+
+/// The rowids `fts5_query` matches in the FTS5 table `fts_name`.
+fn matching_rowids(fts_name: &str, fts5_query: String) -> Query {
+    single_expr_query(
         Expr::Identifier(Ident::new("rowid")),
         from_relation(plain_table_factor(ObjectName(vec![ObjectNamePart::Identifier(
-            Ident::new(fts_name.clone()),
+            Ident::new(fts_name),
         )]))),
         Some(Expr::BinaryOp {
             left: Box::new(Expr::Identifier(Ident::new(fts_name))),
@@ -293,13 +311,29 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
                 span: sqlparser::tokenizer::Span::empty(),
             })),
         }),
-    );
-    let refused = RefusedToSearch::of(&columns, table, schema, options)?;
-    if search.negated {
-        let found = found_by(&key, key_reference, matching, refused);
-        return Ok(of_whole_document(&columns, key_reference, not_predicate(found)));
+    )
+}
+
+/// Those of `columns`, columns of `table`, that take NULL.
+///
+/// # Errors
+///
+/// Returns the lookup errors reading the columns meets.
+fn nullable_columns<DB: sql_traits::traits::DatabaseLike>(
+    columns: &[String],
+    table: &DB::Table,
+    schema: &DB,
+) -> Result<Vec<String>, crate::errors::Error> {
+    let mut nullable = Vec::new();
+    for column in table.columns(schema)? {
+        let name = column.column_name();
+        if columns.iter().any(|searched| searched.eq_ignore_ascii_case(name))
+            && column.is_nullable(schema)?
+        {
+            nullable.push(name.to_owned());
+        }
     }
-    Ok(search_condition(&key, key_reference, &columns, matching, refused))
+    Ok(nullable)
 }
 
 /// `answer` for a row whose `columns` are all set. PostgreSQL answers NULL for
@@ -314,10 +348,6 @@ fn of_whole_document(
         Some(set) => case_when(set, answer, None),
         None => answer,
     }
-}
-
-fn and(left: Expr, right: Expr) -> Expr {
-    Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::And, right: Box::new(right) }
 }
 
 /// The name the key of `table` needs ahead of it where `searched`, a column of
@@ -378,26 +408,6 @@ fn found_by(
             Expr::Subquery(Box::new(search(single_expr_query(matched, Vec::new(), None))))
         }
     }
-}
-
-/// [`found_by`], naming the searched columns when a role is refused some.
-fn search_condition(
-    key: &FtsKey<'_>,
-    key_reference: impl Fn(&str) -> Expr,
-    columns: &[String],
-    matching: Query,
-    refused: RefusedToSearch,
-) -> Expr {
-    let found = found_by(key, &key_reference, matching, refused);
-    if matches!(refused, RefusedToSearch::Nothing) {
-        return found;
-    }
-    // The search reads the index past the refusal of it, so it names the
-    // searched columns for the role to be held to them. A document holding a
-    // NULL column matches nothing.
-    let condition =
-        columns.iter().map(|column| is_not_null(key_reference(column))).fold(found, and);
-    Expr::Nested(Box::new(condition))
 }
 
 /// Translate PostgreSQL EXTRACT(field FROM expr) to SQLite

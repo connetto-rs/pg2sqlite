@@ -4,6 +4,9 @@
 //! that each specific walker only needs to handle its "interesting" arms and
 //! can delegate the mechanical child-traversal to one of these functions.
 
+use core::ops::ControlFlow;
+
+use sql_traits::utils::walk::walk_expressions;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, Expr, InTarget, IsNotNullSyntax, IsNullSyntax, JsonPathElem,
     helpers::attached_token::AttachedToken,
@@ -1142,6 +1145,55 @@ pub(crate) fn is_null(expr: Expr) -> Expr {
 #[must_use]
 pub(crate) fn is_not_null(expr: Expr) -> Expr {
     Expr::IsNotNull { expr: Box::new(expr), syntax: IsNotNullSyntax::IsNotNull }
+}
+
+/// `<left> AND <right>`.
+#[must_use]
+pub(crate) fn and(left: Expr, right: Expr) -> Expr {
+    Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::And, right: Box::new(right) }
+}
+
+/// The translated `condition` of a `WHERE` or an `ON`, its full-text searches
+/// written for SQLite to find their rows by key.
+///
+/// A search answers NULL through a `CASE`, under which SQLite reads every row.
+/// Both false and NULL leave a row out here, so `AND` serves as well.
+#[must_use]
+pub(crate) fn filtering(condition: Expr) -> Expr {
+    match condition {
+        Expr::Nested(inner) => Expr::Nested(Box::new(filtering(*inner))),
+        Expr::BinaryOp { left, op: op @ (BinaryOperator::And | BinaryOperator::Or), right } => {
+            Expr::BinaryOp {
+                left: Box::new(filtering(*left)),
+                op,
+                right: Box::new(filtering(*right)),
+            }
+        }
+        Expr::Case { operand: None, mut conditions, else_result: None, .. }
+            if conditions.len() == 1 && finds_by_key(&conditions[0].result) =>
+        {
+            let CaseWhen { condition, result } = conditions.remove(0);
+            Expr::Nested(Box::new(and(result, condition)))
+        }
+        other => other,
+    }
+}
+
+/// Whether `expression` looks a key up among the rows an FTS5 index matches.
+fn finds_by_key(expression: &Expr) -> bool {
+    let (Expr::In { target: InTarget::Subquery(query), negated: false, .. }
+    | Expr::Subquery(query)) = expression
+    else {
+        return false;
+    };
+    walk_expressions(&**query, |inner| {
+        if matches!(inner, Expr::BinaryOp { op: BinaryOperator::Match, .. }) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 /// `<left> || <right>`, SQLite's text concatenation.
