@@ -297,6 +297,115 @@ fn a_body_copying_from_a_table_some_role_lacks_runs_for_every_role() {
     assert_eq!(left(&unread, "seats_guard"), Vec::<String>::new());
 }
 
+/// The seats marked, an unknown one as `none`, in order.
+fn marked(connection: &mut SqliteConnection) -> String {
+    query_value(
+        connection,
+        "SELECT coalesce(group_concat(coalesce(seat, 'none')), '') FROM marks",
+        [],
+    )
+    .expect("marks")
+}
+
+/// Asserts a `guard()` running `body` writes `marked` for `alice` alone, `bob`
+/// reading no limit, with `prepared` declared before the trigger and the
+/// `marks` of `held` delivered.
+fn marks_for_alice_alone(body: &str, prepared: &str, held: Option<i32>, expected: &str) {
+    let batch = seats(body, &format!("{prepared}{GUARD}"));
+    let reasons = left(&batch, "seats_guard");
+    let [reason] = reasons.as_slice() else { panic!("one report for {body}: {reasons:?}") };
+    assert!(reason.contains("'bob'") && !reason.contains("'alice'"), "{body}: {reason}");
+    let mut connection = limited(&batch);
+    let before = held.map_or_else(String::new, |seat| {
+        deliver(&mut connection, &format!("INSERT INTO marks VALUES ({seat})"));
+        seat.to_string()
+    });
+    run_as(&mut connection, "bob", "INSERT INTO seats VALUES (1, 1, 'b')").expect(body);
+    assert_eq!(marked(&mut connection), before, "bob: {body}");
+    run_as(&mut connection, "alice", "INSERT INTO seats VALUES (2, 1, 'a')").expect(body);
+    assert_eq!(marked(&mut connection), expected, "alice: {body}");
+}
+
+#[test]
+fn a_value_inserted_from_a_table_some_role_lacks_is_left_to_the_server_for_it() {
+    for source in [
+        "VALUES ((SELECT max(l.seats) FROM public.limits l))",
+        "SELECT (SELECT l.seats FROM public.limits l WHERE l.org = NEW.org)",
+        "SELECT max(l.seats) FROM public.limits l",
+        "SELECT l.seats FROM (SELECT NEW.org AS org) n
+           LEFT JOIN public.limits l ON l.org = n.org",
+        "SELECT l.seats FROM ((SELECT NEW.org AS org) n
+           LEFT JOIN public.limits l ON l.org = n.org)",
+        "SELECT l.seats FROM (SELECT 1 AS one) o JOIN public.limits l ON o.one = l.org
+           RIGHT JOIN (SELECT NEW.org AS org) n ON l.org = n.org",
+        "SELECT l.seats FROM (SELECT NEW.org AS org) n
+           FULL JOIN public.limits l ON l.org = n.org",
+        "SELECT NEW.id WHERE NEW.id < 0 UNION ALL SELECT max(l.seats) FROM public.limits l",
+        "(SELECT max(l.seats) FROM public.limits l)",
+        "SELECT t.most FROM (SELECT max(l.seats) AS most FROM public.limits l) t",
+        "WITH top AS (SELECT max(l.seats) AS most FROM public.limits l) SELECT most FROM top",
+        "WITH held AS (SELECT l.seats FROM public.limits l)
+           SELECT (SELECT max(h.seats) FROM held h)",
+    ] {
+        marks_for_alice_alone(&format!("INSERT INTO public.marks {source};"), "", None, "5");
+    }
+    let view = "CREATE VIEW tops AS SELECT max(seats) AS most FROM limits;
+        GRANT SELECT ON tops TO checker;";
+    marks_for_alice_alone(
+        "INSERT INTO public.marks SELECT t.most FROM public.tops t;",
+        view,
+        None,
+        "5",
+    );
+}
+
+#[test]
+fn a_value_updated_from_a_table_some_role_lacks_is_left_to_the_server_for_it() {
+    let prepared = "CREATE UNIQUE INDEX marks_seat ON marks (seat);
+        GRANT UPDATE ON marks TO checker;";
+    for body in [
+        "UPDATE public.marks SET seat = (SELECT max(l.seats) FROM public.limits l);",
+        "UPDATE public.marks SET seat = t.most
+           FROM (SELECT max(l.seats) AS most FROM public.limits l) t;",
+        "INSERT INTO public.marks VALUES (1) ON CONFLICT (seat)
+           DO UPDATE SET seat = (SELECT max(l.seats) FROM public.limits l);",
+    ] {
+        marks_for_alice_alone(body, prepared, Some(1), "5");
+    }
+}
+
+#[test]
+fn a_value_written_where_the_role_receives_no_row_keeps_the_trigger() {
+    let batch = seats(
+        "INSERT INTO public.audit VALUES ((SELECT max(l.seats) FROM public.limits l));
+         INSERT INTO public.marks VALUES (NEW.id);",
+        &format!(
+            "CREATE TABLE audit (seats INT);
+             GRANT SELECT ON audit TO alice;
+             GRANT INSERT ON audit TO checker;{GUARD}"
+        ),
+    );
+    assert_eq!(left(&batch, "seats_guard"), Vec::<String>::new());
+    let mut connection = limited(&batch);
+    run_as(&mut connection, "bob", "INSERT INTO seats VALUES (1, 1, 'b')").expect("bob");
+    assert_eq!(marked(&mut connection), "1");
+    authorize(&mut connection, "alice");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM audit"), 0);
+    run_as(&mut connection, "alice", "INSERT INTO seats VALUES (2, 1, 'a')").expect("alice");
+    assert_eq!(count(&mut connection, "SELECT seats FROM audit"), 5);
+}
+
+#[test]
+fn a_value_written_from_rows_a_policy_hides_is_left_to_the_server() {
+    let policy = "ALTER TABLE limits ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY few ON limits TO alice USING (org = 1);";
+    let most = "INSERT INTO public.marks VALUES ((SELECT max(l.seats) FROM public.limits l));";
+    let reasons = left(&seats(most, &format!("{policy}{GUARD}")), "seats_guard");
+    let [reason] = reasons.as_slice() else { panic!("one report: {reasons:?}") };
+    let (alice, _) = reason.split_once("for the acting role 'bob'").expect("bob is named");
+    assert!(alice.contains("'alice'") && alice.contains("few"), "{reason}");
+}
+
 #[test]
 fn a_write_is_judged_for_the_roles_that_fire_its_trigger_alone() {
     let founding = "

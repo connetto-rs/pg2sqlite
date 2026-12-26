@@ -10,6 +10,7 @@ mod chain;
 mod columns;
 mod firing;
 mod readers;
+mod values;
 
 use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
@@ -291,7 +292,8 @@ pub(crate) fn left_to_server<'s, DB: sql_traits::traits::DatabaseLike>(
 /// Why the replica leaves `trigger`, whose function runs `chain`, to the
 /// server for the role in force, or `None` when it keeps it: what a
 /// statement its function chain runs finds decides a branch, a raise, an
-/// assigned or returned value, or `FOUND`, and the statement
+/// assigned or returned value, `FOUND`, or a value written to a table the
+/// acting role reads, and the statement
 /// reads, as the owner of a `SECURITY DEFINER` function in the chain, a
 /// table the replica leaves off, or a table the replica holds whose policies
 /// may hide rows from the acting role, reaching rows those policies may
@@ -338,7 +340,7 @@ fn definer_hidden_read<'s, DB: sql_traits::traits::DatabaseLike>(
     if let Some(reason) = reads_off_replica(chain, schema, role, options)? {
         return Ok(Some(reason));
     }
-    if !decides_on_hidden_rows(chain, schema, options)? {
+    if !decides_on_hidden_rows(chain, schema, role, options)? {
         return Ok(None);
     }
     let address = batch_cache::address(schema);
@@ -389,6 +391,29 @@ fn declaring_destination_functions<'d, DB: sql_traits::traits::DatabaseLike>(
     Cow::Owned(deployment.clone().with_functions_touching_no_table(names))
 }
 
+/// Whether what `read` finds decides an outcome for `role`, or a value
+/// written to a table `role` receives rows of. The replica makes no other
+/// write for it.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+fn settles<DB: sql_traits::traits::DatabaseLike>(
+    read: &chain::Read,
+    schema: &DB,
+    role: &DB::Role,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    if read.decides || !read.valued {
+        return Ok(read.decides);
+    }
+    let chain::Emitted::WithTarget(target) = &read.emitted else { return Ok(true) };
+    let Some(target) = schema.tables().find(|table| table.stored_table_name() == *target) else {
+        return Ok(true);
+    };
+    Ok(RoleTable::in_batch(target, Some(role), schema, options)?.reads_any())
+}
+
 /// Whether the replica's trigger holds a statement making `read` of a table
 /// the replica has none of, which SQLite refuses to run. A script serving
 /// every acting role holds a table none of them reads as an empty one.
@@ -417,7 +442,8 @@ fn names_missing_table<DB: sql_traits::traits::DatabaseLike>(
 
 /// Why the replica leaves a trigger running `chain` to the server when a read
 /// of it, made as the owner of a `SECURITY DEFINER` function, reads a table
-/// the role in force reads no row of, and either decides an outcome or
+/// the role in force reads no row of, and either [`settles`] an
+/// outcome or a value, or
 /// [names a table the replica has none of](names_missing_table).
 ///
 /// # Errors
@@ -438,7 +464,8 @@ fn reads_off_replica<DB: sql_traits::traits::DatabaseLike>(
             continue;
         };
         if RoleTable::in_batch(table, Some(role), schema, options)?.reads_any()
-            || !(read.decides || names_missing_table(read, schema, options)?)
+            || !(settles(read, schema, role, options)?
+                || names_missing_table(read, schema, options)?)
         {
             continue;
         }
@@ -472,9 +499,9 @@ fn called_through(through: &[&str]) -> String {
     }
 }
 
-/// Whether a deciding read of `chain`, made as the owner of a `SECURITY
-/// DEFINER` function, reads a table the replica holds whose policies may
-/// hide rows from the acting role.
+/// Whether a read of `chain` that [`settles`] an outcome or a value
+/// for `role`, made as the owner of a `SECURITY DEFINER` function, reads a
+/// table the replica holds whose policies may hide rows from the acting role.
 ///
 /// # Errors
 ///
@@ -482,15 +509,17 @@ fn called_through(through: &[&str]) -> String {
 fn decides_on_hidden_rows<DB: sql_traits::traits::DatabaseLike>(
     chain: &chain::Chain,
     schema: &DB,
+    role: &DB::Role,
     options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    for read in chain.reads.iter().filter(|read| read.decides && read.definer.is_some()) {
+    for read in chain.reads.iter().filter(|read| read.definer.is_some()) {
         let Some(table) = schema.tables().find(|table| table.stored_table_name() == read.relation)
         else {
             continue;
         };
         if OffReplica::of_table(table, schema, options)?.is_none()
             && hiding_policies(table, schema, options)?.is_some()
+            && settles(read, schema, role, options)?
         {
             return Ok(true);
         }
