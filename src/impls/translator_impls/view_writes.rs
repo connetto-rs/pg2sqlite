@@ -713,6 +713,81 @@ pub(super) fn written_relation<DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
+/// A view output whose value some view computes, so no write reaches it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ComputedOutput {
+    /// How many views below the written one the computing view stands.
+    pub(super) depth: usize,
+    /// The output's position in the computing view.
+    pub(super) column: usize,
+    /// The output's name in the computing view, `None` for one PostgreSQL
+    /// names by itself.
+    pub(super) name: Option<String>,
+    /// The computing view.
+    pub(super) view: String,
+}
+
+/// What PostgreSQL refuses to write through a view and the views below it.
+pub(super) struct Unwritable {
+    /// For each output of the view, the one that computes it.
+    pub(super) computed: Vec<Option<ComputedOutput>>,
+    /// The first view on the way down computing every output it has, which
+    /// takes no insert or update at all.
+    pub(super) closed: Option<String>,
+}
+
+/// What a write of `event` on `view`, whose `width` outputs PostgreSQL
+/// rewrites onto the relation the view reads, cannot reach. An `INSTEAD OF`
+/// trigger of a view below takes every column of the write.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving the views runs into.
+pub(super) fn unwritable<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    width: usize,
+    event: Event,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Unwritable, Error> {
+    let mut found = Unwritable { computed: vec![None; width], closed: None };
+    let mut reached: Vec<Option<usize>> = (0..width).map(Some).collect();
+    let mut current = view;
+    for depth in 0.. {
+        if depth > 0 && instead_of_takes(current, event, options) {
+            break;
+        }
+        let Some(base) = current.updatable_base(schema)? else { break };
+        let (passed, below): (Vec<Option<usize>>, _) = match base.relation {
+            WrittenRelation::Table { columns, .. }
+            | WrittenRelation::ForeignTable { columns, .. } => {
+                (columns.iter().enumerate().map(|(at, column)| column.map(|_| at)).collect(), None)
+            }
+            WrittenRelation::View { view: inner, columns, .. } => (columns, Some(inner)),
+        };
+        if passed.iter().all(Option::is_none) {
+            found.closed = Some(current.stored_view_name().into_owned());
+            break;
+        }
+        let names = output_names(current, schema)?;
+        for (output, position) in found.computed.iter_mut().zip(&mut reached) {
+            let Some(column) = *position else { continue };
+            *position = passed.get(column).copied().flatten();
+            if position.is_none() {
+                *output = Some(ComputedOutput {
+                    depth,
+                    column,
+                    name: names.get(column).cloned().flatten(),
+                    view: current.stored_view_name().into_owned(),
+                });
+            }
+        }
+        let Some(inner) = below else { break };
+        current = inner;
+    }
+    Ok(found)
+}
+
 impl Landing<'_> {
     /// The column of the written relation the view column `ident` passes
     /// through, refusing one it computes or does not have.
