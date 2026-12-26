@@ -11,7 +11,7 @@ use core::ops::ControlFlow;
 
 use sql_traits::{traits::FunctionLike, utils::walk::walk};
 use sqlparser::ast::{
-    Expr, Function, FunctionBehavior, InTarget, Query, SetExpr, TableFactor, Visitor,
+    Expr, Function, FunctionBehavior, InTarget, ObjectName, Query, SetExpr, TableFactor, Visitor,
 };
 
 #[cfg(not(feature = "std"))]
@@ -19,9 +19,11 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        session_variable, sqlite_functions::classify, translator_impls::sql_helper::declared_helper,
+        object_name::last_ident, session_variable, sqlite_functions::classify,
+        translator_impls::sql_helper::declared_helper,
     },
     options::TranslationContext,
+    prelude::Pg2SqliteOptions,
 };
 
 /// The calls that answer a different value each time they run.
@@ -77,7 +79,8 @@ pub(crate) fn is_volatile_call<DB: sql_traits::traits::DatabaseLike>(
 /// a function it cannot name may be anything the caller defined. A subquery
 /// that reads a relation never replays: it may read rows another copy of the
 /// same statement has already changed. One that reads none, a select over
-/// derived tables or no source at all, replays when what it evaluates does.
+/// derived tables, a JSON document or no source at all, replays when what it
+/// evaluates does.
 pub(crate) fn is_replayable<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     options: &TranslationContext<'_, DB>,
@@ -129,7 +132,7 @@ impl<DB: sql_traits::traits::DatabaseLike> ReplayCheck<'_, '_, DB> {
     /// differently per call would already have an incoherent replica. A
     /// `current_setting` no mapping pairs stays unknown.
     fn call_replays(&self, function: &Function) -> bool {
-        let Some(name) = crate::impls::object_name::last_ident(&function.name) else {
+        let Some(name) = last_ident(&function.name) else {
             return false;
         };
         let name = name.value.to_ascii_lowercase();
@@ -163,8 +166,26 @@ impl<DB: sql_traits::traits::DatabaseLike> ReplayCheck<'_, '_, DB> {
         {
             return helper.volatility() == FunctionBehavior::Immutable;
         }
-        classify(&name).is_known()
+        is_configured_pure_function(&name, self.options) || classify(&name).is_known()
     }
+}
+
+/// Whether `name` is a function the options name whose answer depends on its
+/// arguments alone, the case folds, the regex match and the `jsonb` readings.
+fn is_configured_pure_function(name: &str, options: &Pg2SqliteOptions) -> bool {
+    let folds = options
+        .get_case_fold_functions()
+        .map(|functions| [functions.lower.as_str(), functions.upper.as_str()]);
+    let documents = options
+        .get_jsonb_functions()
+        .map(|functions| [functions.canonical.as_str(), functions.text.as_str()]);
+    let matches = options.get_regex_functions().map(|functions| functions.matches.as_str());
+    folds
+        .into_iter()
+        .chain(documents)
+        .flatten()
+        .chain(matches)
+        .any(|configured| configured.eq_ignore_ascii_case(name))
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Visitor for ReplayCheck<'_, '_, DB> {
@@ -173,8 +194,9 @@ impl<DB: sql_traits::traits::DatabaseLike> Visitor for ReplayCheck<'_, '_, DB> {
     fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         let replays = match expr {
             Expr::Function(function) => self.call_replays(function),
-            Expr::Subquery(query) => reads_no_relation(query),
-            Expr::Exists { .. } | Expr::In { target: InTarget::Subquery(_), .. } => false,
+            Expr::Subquery(query)
+            | Expr::Exists { subquery: query, .. }
+            | Expr::In { target: InTarget::Subquery(query), .. } => reads_no_relation(query),
             _ => true,
         };
         if replays {
@@ -224,9 +246,18 @@ impl<DB: sql_traits::traits::DatabaseLike> Visitor for CallCheck<'_, '_, DB> {
 }
 
 /// Whether `query` reads no relation: it has no `WITH`, and every source of
-/// every select is a derived table that reads none, or there is no source.
+/// every select is a derived table that reads none or a walk over a JSON
+/// document, or there is no source.
 fn reads_no_relation(query: &Query) -> bool {
     query.with.is_none() && body_reads_no_relation(&query.body)
+}
+
+/// Whether `name` is a table function listing the elements of the document it
+/// is passed.
+fn is_json_walk(name: &ObjectName) -> bool {
+    last_ident(name).is_some_and(|name| {
+        ["json_each", "json_tree"].iter().any(|walk| name.value.eq_ignore_ascii_case(walk))
+    })
 }
 
 /// [`reads_no_relation`] for a query body.
@@ -235,10 +266,11 @@ fn body_reads_no_relation(body: &SetExpr) -> bool {
         SetExpr::Select(select) => {
             select.from.iter().all(|source| {
                 source.joins.is_empty()
-                    && matches!(
-                        &source.relation,
-                        TableFactor::Derived { subquery, .. } if reads_no_relation(subquery)
-                    )
+                    && match &source.relation {
+                        TableFactor::Derived { subquery, .. } => reads_no_relation(subquery),
+                        TableFactor::Table { name, args: Some(_), .. } => is_json_walk(name),
+                        _ => false,
+                    }
             })
         }
         SetExpr::Query(query) => reads_no_relation(query),
