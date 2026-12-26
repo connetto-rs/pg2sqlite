@@ -228,12 +228,12 @@ pub(crate) fn unqualify_own_columns<V: WalkMut>(node: &mut V, table: &ObjectName
     });
 }
 
-/// The FTS5 shadow table built over `base`, derived in one place by the
-/// `create_index` builders that write it and the `expr` MATCH rewrite that
-/// reads it.
+/// The FTS5 table standing for the full-text index `index`, derived in one
+/// place by the `create_index` builders that write it and the `expr` MATCH
+/// rewrite that reads it.
 #[must_use]
-pub(crate) fn fts_table_name(base: &str) -> String {
-    format!("{base}_fts")
+pub(crate) fn fts_table_name(index: &str) -> String {
+    format!("{index}_fts")
 }
 
 /// The name of the `vec0` table indexing the vector column `column` of the
@@ -242,15 +242,16 @@ pub(crate) fn vector_table_name(base: &str, column: &str) -> String {
     format!("{base}_{column}_vec")
 }
 
-/// What a table's name takes on to name the table pairing each row of its
-/// FTS5 index with its primary key.
+/// What a full-text index's name takes on to name the table pairing each row
+/// of its FTS5 table with the primary key of the indexed table.
 const FTS_KEYS_SUFFIX: &str = "_pg2sqlite_fts_keys";
 
-/// The table pairing each row of the FTS5 index over `base` with `base`'s
-/// primary key, when that key cannot be the FTS5 rowid.
+/// The table pairing each row of the FTS5 table of the full-text index `index`
+/// with the indexed table's primary key, when that key cannot be the FTS5
+/// rowid.
 #[must_use]
-pub(crate) fn fts_keys_table_name(base: &str) -> String {
-    format!("{base}{FTS_KEYS_SUFFIX}")
+pub(crate) fn fts_keys_table_name(index: &str) -> String {
+    format!("{index}{FTS_KEYS_SUFFIX}")
 }
 
 /// Whether `name` names a table [`fts_keys_table_name`] derives.

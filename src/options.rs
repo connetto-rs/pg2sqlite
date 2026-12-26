@@ -254,12 +254,40 @@ impl Default for Pg2SqliteOptions {
     }
 }
 
+/// A GIN or GiST full-text index, which an FTS5 table stands for.
+#[derive(Clone)]
+pub(crate) struct FtsIndex {
+    /// The table it is on, lowercased.
+    table: String,
+    name: String,
+    columns: Vec<String>,
+    /// Whether the statements translated so far created it.
+    created: bool,
+}
+
+impl FtsIndex {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The columns it holds.
+    pub(crate) fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    /// Whether it holds `column`, in any letter case.
+    pub(crate) fn holds(&self, column: &str) -> bool {
+        self.columns.iter().any(|held| held.eq_ignore_ascii_case(column))
+    }
+}
+
 /// The script-wide facts a pass before translation collects, shared by every
 /// [`TranslationContext`] derived for a query so a child costs no copying.
 #[derive(Default, Clone)]
 pub(crate) struct PrewalkCatalogs {
     spatial_indexes: Vec<(String, String)>,
-    fts_indexes: Vec<(String, String)>,
+    /// The full-text indexes, in the order declared.
+    fts_indexes: Vec<FtsIndex>,
     declared_object_names: Vec<String>,
     trigger_function_names: Vec<String>,
     /// The names of the triggers of the batch the replica leaves to the server,
@@ -1440,33 +1468,62 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.catalogs.spatial_indexes.iter().any(|(t, c)| *t == table && *c == column)
     }
 
-    /// Records `(table, column)` as having a translated FTS5 index. Same
-    /// case-folded, idempotent shape as [`Self::add_spatial_index`].
-    pub(crate) fn add_fts_index(&mut self, table: impl Into<String>, column: impl Into<String>) {
-        let entry = (table.into().to_ascii_lowercase(), column.into().to_ascii_lowercase());
-        if !self.catalogs.fts_indexes.contains(&entry) {
-            self.catalogs.to_mut().fts_indexes.push(entry);
+    /// Records the full-text index `name` over `columns` of `table`, `created`
+    /// telling whether an earlier batch created it.
+    pub(crate) fn add_fts_index(
+        &mut self,
+        table: &str,
+        name: &str,
+        columns: Vec<String>,
+        created: bool,
+    ) {
+        self.catalogs.to_mut().fts_indexes.push(FtsIndex {
+            table: table.to_ascii_lowercase(),
+            name: name.to_owned(),
+            columns,
+            created,
+        });
+    }
+
+    /// Follows the full-text index `statement` creates, which replaces an
+    /// earlier one of its name.
+    pub(crate) fn follow_fts_indexes(&mut self, statement: &sqlparser::ast::Statement) {
+        let sqlparser::ast::Statement::CreateIndex(create) = statement else { return };
+        let last_ident_value_or_display = crate::impls::object_name::last_ident_value_or_display;
+        let Some(name) = create.name.as_ref().map(last_ident_value_or_display) else { return };
+        let table = last_ident_value_or_display(&create.table_name);
+        let is_named =
+            |index: &FtsIndex| index.name == name && index.table.eq_ignore_ascii_case(&table);
+        if !self.catalogs.fts_indexes.iter().any(|index| is_named(index) && !index.created) {
+            return;
+        }
+        let indexes = &mut self.catalogs.to_mut().fts_indexes;
+        indexes.retain(|index| !(is_named(index) && index.created));
+        if let Some(index) = indexes.iter_mut().find(|index| is_named(index)) {
+            index.created = true;
         }
     }
 
-    /// Returns whether the given `(table, column)` pair was registered as an
-    /// FTS5 index in the same translation unit. Case-insensitive on both
-    /// inputs. Drives the `to_tsvector(...) @@ to_tsquery(...)` rewrite gate
-    /// in `translate_fts_expression`.
-    #[must_use]
-    pub(crate) fn has_fts_index(&self, table: &str, column: &str) -> bool {
-        let table = table.to_ascii_lowercase();
-        let column = column.to_ascii_lowercase();
-        self.catalogs.fts_indexes.iter().any(|(t, c)| *t == table && *c == column)
-    }
-
-    /// The columns of `table` its FTS5 index holds, lowercased.
-    pub(crate) fn fts_columns<'c>(&'c self, table: &'c str) -> impl Iterator<Item = &'c str> {
+    /// The full-text indexes on `table`, in the order declared.
+    pub(crate) fn fts_indexes<'c>(&'c self, table: &'c str) -> impl Iterator<Item = &'c FtsIndex> {
         self.catalogs
             .fts_indexes
             .iter()
-            .filter(move |(indexed, _)| indexed.eq_ignore_ascii_case(table))
-            .map(|(_, column)| column.as_str())
+            .filter(move |index| index.table.eq_ignore_ascii_case(table))
+    }
+
+    /// The full-text index a search of `columns` of `table` reads, `None` when
+    /// no single one holds them all. An index created by now goes first, then
+    /// the one with the fewest columns, then the first declared.
+    pub(crate) fn fts_index_over(&self, table: &str, columns: &[String]) -> Option<&FtsIndex> {
+        self.catalogs
+            .fts_indexes
+            .iter()
+            .filter(|index| {
+                index.table.eq_ignore_ascii_case(table)
+                    && columns.iter().all(|column| index.holds(column))
+            })
+            .min_by_key(|index| (!index.created, index.columns.len()))
     }
 
     /// Records `name` as a declared SQLite object name, lowercased and

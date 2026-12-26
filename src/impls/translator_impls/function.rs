@@ -740,7 +740,7 @@ fn translate_catalog_function<DB: sql_traits::traits::DatabaseLike>(
         "ts_rank/ts_rank_cd are not directly translatable to SQLite. \
          FTS5 provides bm25() for ranking, but it requires a different query structure. \
          Consider querying the FTS5 table directly: \
-         SELECT *, bm25(table_fts) AS rank FROM table_fts WHERE table_fts MATCH 'query' ORDER BY rank"
+         SELECT *, bm25(index_fts) AS rank FROM index_fts WHERE index_fts MATCH 'query' ORDER BY rank"
             .to_string(),
     ),
     "concat" => FunctionTranslation::ToConcatenation,

@@ -91,7 +91,7 @@ fn test_fts5_search_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
     // Search using FTS5. Note: FTS5 queries require raw SQL since they use
     // the MATCH operator.
     let results: Vec<helpers::Count> = diesel::sql_query(
-        "SELECT COUNT(*) as count FROM documents_fts WHERE documents_fts MATCH 'Rust'",
+        "SELECT COUNT(*) as count FROM idx_documents_search_fts WHERE idx_documents_search_fts MATCH 'Rust'",
     )
     .load(&mut conn)?;
 
@@ -99,7 +99,7 @@ fn test_fts5_search_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
 
     // Verify we can find both documents with different search terms
     let rust_count: i64 = diesel::sql_query(
-        "SELECT COUNT(*) as count FROM documents_fts WHERE documents_fts MATCH 'programming'",
+        "SELECT COUNT(*) as count FROM idx_documents_search_fts WHERE idx_documents_search_fts MATCH 'programming'",
     )
     .get_result::<helpers::Count>(&mut conn)?
     .count;
@@ -107,7 +107,7 @@ fn test_fts5_search_works_with_rls() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(rust_count, 1, "Should find 1 result for 'programming'");
 
     let python_count: i64 = diesel::sql_query(
-        "SELECT COUNT(*) as count FROM documents_fts WHERE documents_fts MATCH 'Python'",
+        "SELECT COUNT(*) as count FROM idx_documents_search_fts WHERE idx_documents_search_fts MATCH 'Python'",
     )
     .get_result::<helpers::Count>(&mut conn)?
     .count;

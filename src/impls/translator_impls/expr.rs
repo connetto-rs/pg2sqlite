@@ -84,17 +84,16 @@ use crate::{
         type_kind::TypeKind,
         zone_clock::fixed_zone_offset,
     },
+    options::FtsIndex,
     traits::translator::TranslatorWithContext,
 };
 
-/// The rows `tsquery_func` finds in `columns`, some of those the index over
-/// `table_name` holds.
-fn search_over<DB: sql_traits::traits::DatabaseLike>(
+/// The rows `tsquery_func` finds in `columns`, some of those `index` holds.
+fn search_over(
     columns: &[String],
-    table_name: &str,
+    index: &FtsIndex,
     reader: tsquery::Reader,
     tsquery_func: &Function,
-    options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<tsquery::Search, crate::errors::Error> {
     // The text follows the configuration, when the call names one.
     let text = function_argument_exprs(&tsquery_func.args)
@@ -114,8 +113,9 @@ fn search_over<DB: sql_traits::traits::DatabaseLike>(
             "The full-text search {tsquery_func} cannot be translated. {error}."
         ))
     })?;
-    let searches_whole_index = options
-        .fts_columns(table_name)
+    let searches_whole_index = index
+        .columns()
+        .iter()
         .all(|indexed| columns.iter().any(|column| column.eq_ignore_ascii_case(indexed)));
     if !searches_whole_index && let Some(query) = &mut search.query {
         let columns = columns
@@ -185,7 +185,7 @@ fn tsquery_reader(func: &Function) -> Option<tsquery::Reader> {
 }
 
 /// Translate a full-text search expression (to_tsvector @@ to_tsquery) to FTS5
-/// MATCH. Returns `pk IN (SELECT rowid FROM table_fts WHERE table_fts MATCH
+/// MATCH. Returns `pk IN (SELECT rowid FROM index_fts WHERE index_fts MATCH
 /// 'query')` for a key that is the FTS5 rowid, and `(key, ...) IN (SELECT key,
 /// ... FROM keys WHERE rowid IN (...))` through the keys table otherwise.
 /// `reader` is how `tsquery_func` reads its text.
@@ -236,13 +236,16 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     let table = table.ok_or_else(unresolved_table)?;
     let table_name = table.table_name().to_string();
 
-    // SQLite has no `@@` to fall back on for a column outside the index.
-    let missing: Vec<&str> = columns
-        .iter()
-        .map(String::as_str)
-        .filter(|column| !options.has_fts_index(&table_name, column))
-        .collect();
-    if !missing.is_empty() {
+    // SQLite has no `@@` to fall back on for columns no index holds together.
+    let Some(index) = options.fts_index_over(&table_name, &columns) else {
+        let mut missing: Vec<&str> = columns
+            .iter()
+            .map(String::as_str)
+            .filter(|column| !options.fts_indexes(&table_name).any(|index| index.holds(column)))
+            .collect();
+        if missing.is_empty() {
+            missing.extend(columns.iter().map(String::as_str));
+        }
         return Err(crate::errors::Error::forward_refusal(format!(
             "FTS5 index over column(s) `{missing}` in table `{table_name}` is not declared. \
              Add `CREATE INDEX <name> ON {table_name} USING GIN (to_tsvector('<lang>', \
@@ -250,11 +253,11 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
             missing = missing.join(", "),
             document = columns.join(" || ' ' || "),
         )));
-    }
+    };
 
-    let key = FtsKey::of(table, schema, &table_name)?;
+    let key = FtsKey::of(table, schema, index.name())?;
 
-    let search = search_over(&columns, &table_name, reader, tsquery_func, options)?;
+    let search = search_over(&columns, index, reader, tsquery_func)?;
     warn_of_other_matches(&search, &columns, tsvector_func, tsquery_func, options, emit);
 
     let qualifier = key_qualifier(&references[0], table, schema, options)?;
@@ -279,8 +282,8 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
         let answer = integer_literal(i64::from(search.negated));
         return Ok(of_whole_document(&columns, key_reference, answer));
     };
-    let matching = matching_rowids(&fts_table_name(&table_name), fts5_query);
-    let refused = RefusedToSearch::of(&columns, table, schema, options)?;
+    let matching = matching_rowids(&fts_table_name(index.name()), fts5_query);
+    let refused = RefusedToSearch::of(&columns, index, table, schema, options)?;
     if search.negated {
         let found = found_by(&key, key_reference, matching, refused);
         return Ok(of_whole_document(&columns, key_reference, not_predicate(found)));

@@ -101,8 +101,12 @@ fn every_helper_the_translation_adds_is_listed_with_its_kind() {
             helper("notes_pg2sqlite_forwards", Placement::Main, HelperKind::ForwardingMarker),
             helper("notes_pg2sqlite_records", Placement::Main, HelperKind::TriggerRecords),
             helper("notes_check_pg2sqlite_rows", Placement::Main, HelperKind::DeferredFirings),
-            helper("note_bodies_pg2sqlite_fts_keys", Placement::Main, HelperKind::FullTextKeys),
-            helper("note_bodies_fts", Placement::Main, HelperKind::FullTextIndex),
+            helper(
+                "note_bodies_search_pg2sqlite_fts_keys",
+                Placement::Main,
+                HelperKind::FullTextKeys
+            ),
+            helper("note_bodies_search_fts", Placement::Main, HelperKind::FullTextIndex),
             helper("pg2sqlite_statement_refusals", Placement::Main, HelperKind::StatementRefusals,),
         ]
     );
@@ -112,8 +116,8 @@ fn every_helper_the_translation_adds_is_listed_with_its_kind() {
 fn helper_placement_follows_its_table_except_for_overlay_markers() {
     let search_helpers = |placement| {
         vec![
-            helper("docs_pg2sqlite_fts_keys", placement, HelperKind::FullTextKeys),
-            helper("docs_fts", placement, HelperKind::FullTextIndex),
+            helper("docs_search_pg2sqlite_fts_keys", placement, HelperKind::FullTextKeys),
+            helper("docs_search_fts", placement, HelperKind::FullTextIndex),
         ]
     };
     for (name, source, options, expected) in [
