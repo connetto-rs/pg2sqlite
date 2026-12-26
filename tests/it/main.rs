@@ -246,6 +246,7 @@ mod test_read_privileges_at_prepare;
 mod test_readonly_nonrls_deny_triggers;
 mod test_reads_left_to_server;
 mod test_recursive_view;
+mod test_refusals_record_size;
 mod test_refused_changes;
 mod test_regex_match;
 mod test_replica_filled_constraints;
