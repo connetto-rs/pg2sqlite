@@ -28,7 +28,7 @@ fn fts5_generated_trigger_sql_handles_quoted_identifiers() {
 
     let translated = result.unwrap().into_iter().map(|stmt| stmt.to_string()).collect::<Vec<_>>();
     assert!(
-        translated.iter().any(|sql| sql.contains("CREATE TRIGGER docs_fts_ai")),
+        translated.iter().any(|sql| sql.contains("CREATE TRIGGER idx_docs_fts_fts_ai")),
         "Expected generated FTS5 trigger in translated SQL"
     );
     // Execute all translated statements to verify the output is valid SQLite.

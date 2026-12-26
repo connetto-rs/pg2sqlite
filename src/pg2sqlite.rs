@@ -60,10 +60,11 @@ use crate::{
     traits::translator::TranslatorWithContext,
 };
 
-/// Registers the GIN or GiST full-text index over `keys` of `table_name`, so
-/// the `@@ to_tsquery` rewrite reads no FTS5 table left undeclared.
+/// Registers the GIN or GiST full-text index `name` over `keys` of
+/// `table_name`, so the `@@ to_tsquery` rewrite reads no FTS5 table left
+/// undeclared. `created` tells whether an earlier batch created it.
 fn register_fts_index<'k, DB: crate::catalog::Catalog>(
-    table_name: &str,
+    (table_name, name, created): (&str, &str, bool),
     method: Option<&IndexType>,
     keys: impl IntoIterator<Item = &'k Expr>,
     schema: &DB,
@@ -72,8 +73,8 @@ fn register_fts_index<'k, DB: crate::catalog::Catalog>(
     if !matches!(method, Some(IndexType::GIN | IndexType::GiST)) {
         return;
     }
-    for column in fts_index_columns(method, keys, schema).into_iter().flatten() {
-        context.add_fts_index(table_name, column);
+    if let Ok(columns) = fts_index_columns(method, keys, schema) {
+        context.add_fts_index(table_name, name, columns, created);
     }
 }
 
@@ -89,9 +90,11 @@ fn register_held_fts_indexes<DB: crate::catalog::Catalog>(
     use sql_traits::traits::{IndexLike, TableIndexLike, TableLike};
 
     for index in schema.indexes() {
+        let Some(name) = index.name() else { continue };
         let keys = index.keys(schema)?.map(|key| key.expression());
         let table_name = index.table(schema).table_name();
-        register_fts_index(table_name, index.access_method(), keys, schema, context);
+        let index_of = (table_name, name, true);
+        register_fts_index(index_of, index.access_method(), keys, schema, context);
     }
     Ok(())
 }
@@ -281,9 +284,15 @@ fn populate_prewalk_catalogs<DB: crate::catalog::Catalog>(
     }
     for statement in statements {
         register_declared_object_name(statement, context);
-        if let Statement::CreateIndex(create_index) = statement {
+        if let Statement::CreateIndex(create_index) = statement
+            && let Some(name) = &create_index.name
+        {
             register_fts_index(
-                &last_ident_value_or_display(&create_index.table_name),
+                (
+                    &last_ident_value_or_display(&create_index.table_name),
+                    &last_ident_value_or_display(name),
+                    false,
+                ),
                 create_index.using.as_ref(),
                 create_index.columns.iter().map(|key| &key.column.expr),
                 &*snapshots.schema,
@@ -1968,6 +1977,7 @@ impl Pg2Sqlite {
                 )?;
             }
             context.follow_triggers(statement);
+            context.follow_fts_indexes(statement);
             if !should_translate(statement) {
                 translated.push(Vec::new());
                 continue;
