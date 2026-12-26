@@ -285,7 +285,7 @@ mod with_diesel {
         ///
         /// # Errors
         ///
-        /// [`Error::NotFound`] when the replica holds no record covering
+        /// [`Error::NotFound`] when the replica holds no whole record covering
         /// `role`, spelled as the deployment declares it, and the error SQLite
         /// answers reading it.
         pub fn load(connection: &mut SqliteConnection, role: &str) -> QueryResult<Self> {
@@ -306,7 +306,9 @@ mod with_diesel {
                     pg2sqlite_statement_refusals::message,
                 ))
                 .load(connection)?;
-            if rows.is_empty() {
+            // The row naming the role alone is written after its refusals, so
+            // a record cut short lacks it.
+            if !rows.iter().any(|(_, relation, ..)| relation.is_none()) {
                 return Err(Error::NotFound);
             }
             let mut refusals = Self::default();
