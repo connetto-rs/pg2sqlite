@@ -39,8 +39,8 @@ use alloc::{
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    structs::{RowSecurity, RowStatement},
-    traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
+    structs::{RowSecurity, RowStatement, WrittenRelation},
+    traits::{DatabaseLike, FunctionLike, RoleLike, TableLike, ViewLike},
     utils::walk::{walk_expressions, walk_expressions_mut, walk_relations, walk_relations_mut},
 };
 use sqlparser::ast::{
@@ -690,9 +690,6 @@ fn body_writes<DB: sql_traits::traits::DatabaseLike>(
     let mut bodies = ReadBodies::default();
     let mut writes = BodyWrites::default();
     for trigger in triggers {
-        if trigger.period == Some(sqlparser::ast::TriggerPeriod::InsteadOf) {
-            continue;
-        }
         let Some(function) = &trigger.function else { continue };
         let declared = trigger_function(schema, function)?;
         if let Some(declared) = declared
@@ -703,6 +700,16 @@ fn body_writes<DB: sql_traits::traits::DatabaseLike>(
         let written =
             body_reach(function, declared, schema, &mut bodies).map(|reach| reach.written);
         writes.fired.push((trigger.table.name.clone(), written));
+    }
+    for view in schema.views() {
+        let Some(base) = view.updatable_base(schema)? else { continue };
+        let written = match base.relation {
+            WrittenRelation::Table { table, .. } | WrittenRelation::ForeignTable { table, .. } => {
+                folded(&stored_table_name(table))
+            }
+            WrittenRelation::View { view, .. } => view.stored_view_name().into_owned(),
+        };
+        writes.fired.push((view.stored_view_name().into_owned(), Some(BTreeSet::from([written]))));
     }
     for function in schema.functions() {
         if definer_owner(function, schema)?.is_none() {
@@ -911,6 +918,31 @@ pub(crate) fn run_through_view<DB: sql_traits::traits::DatabaseLike>(
     Ok(if guarded { framed(&frame, statements, None) } else { statements })
 }
 
+/// `statements`, the body the caller's write through a view fires, holding
+/// their writes to the caller's privileges. The frame names no view owner, so
+/// no guard lets it through as it does the frame of the view's write below it.
+pub(crate) fn run_as_caller<DB: sql_traits::traits::DatabaseLike>(
+    statements: Vec<Statement>,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Vec<Statement> {
+    if writes_rows(&statements, options) {
+        framed(&string_literal(VIEW_WRITE), statements, None)
+    } else {
+        statements
+    }
+}
+
+/// Whether one of `statements` writes rows of a table of the schema.
+fn writes_rows<DB: sql_traits::traits::DatabaseLike>(
+    statements: &[Statement],
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> bool {
+    statements.iter().any(|statement| {
+        row_write(statement).is_some()
+            && !super::body_storage::is_internal_write(statement, options)
+    })
+}
+
 /// `statements` reading and writing the backing tables `owner` reaches, and
 /// whether they run with `owner` on [`STACK`], which they do when some table
 /// exempts `owner` or they write.
@@ -925,11 +957,8 @@ fn backed<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(Vec<Statement>, bool), Error> {
-    let guarded = exempting(owner, schema).next().transpose()?.is_some()
-        || statements.iter().any(|statement| {
-            row_write(statement).is_some()
-                && !super::body_storage::is_internal_write(statement, options)
-        });
+    let guarded =
+        exempting(owner, schema).next().transpose()?.is_some() || writes_rows(&statements, options);
     let running_as = options.with_running_as(owner);
     for statement in &mut statements {
         super::unbound_rows::name_declared_columns(statement, schema, options)?;

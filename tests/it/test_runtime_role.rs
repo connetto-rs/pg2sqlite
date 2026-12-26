@@ -1957,3 +1957,105 @@ fn a_uuid_default_drawn_through_a_view_is_stored_as_the_table_stores_it() {
     let stored: String = query_value(&mut connection, "SELECT hex(v) FROM log", []).expect("read");
     assert_eq!(stored, format!("{nil}2").replace('-', ""));
 }
+
+/// The invoker trigger `record` running `body` after a write of `log`, and the
+/// tables it writes, one `alice` may only read and one a policy guards.
+fn recording(body: &str) -> String {
+    format!(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE TABLE log (id INT PRIMARY KEY);
+         CREATE TABLE audit (id INT, who TEXT);
+         CREATE TABLE secured (id INT PRIMARY KEY, who TEXT);
+         ALTER TABLE secured ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY low ON secured USING (true) WITH CHECK (id < 10);
+         GRANT SELECT ON log, audit TO alice, bob;
+         GRANT SELECT, INSERT ON log, audit, secured TO own;
+         GRANT SELECT, INSERT ON secured TO alice, bob;
+         {LOG_VIEW}
+         CREATE VIEW x AS SELECT id FROM w;
+         ALTER VIEW x OWNER TO own;
+         GRANT SELECT, INSERT ON x TO alice, bob;
+         CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN {body} RETURN NULL; END $$;
+         CREATE TRIGGER record AFTER INSERT ON log
+           FOR EACH ROW WHEN (NEW.id < 100) EXECUTE FUNCTION g();
+         {THROUGH_THE_VIEW}"
+    )
+}
+
+#[test]
+fn a_trigger_fired_through_a_view_writes_with_the_callers_grants() {
+    for (body, denied) in [
+        ("INSERT INTO audit VALUES (NEW.id, current_user);", "audit"),
+        ("INSERT INTO log VALUES (NEW.id + 100);", "log"),
+    ] {
+        let mut connection = replica(&recording(body));
+        act_as(Some("alice"));
+        for view in ["w", "x"] {
+            let refused = execute(&mut connection, &format!("INSERT INTO {view} VALUES (3)"), [])
+                .expect_err("alice may not write the table")
+                .to_string();
+            assert!(refused.contains("permission denied") && refused.contains(denied), "{refused}");
+        }
+        assert_eq!(count(&mut connection, "SELECT count(*) FROM log"), 0);
+        execute(&mut connection, "INSERT INTO u VALUES (4)", []).expect("own may write it");
+        assert_eq!(count(&mut connection, "SELECT count(*) FROM log WHERE id = 4"), 1);
+        execute(&mut connection, "INSERT INTO log VALUES (5)", []).expect_err("alice may not");
+    }
+}
+
+#[test]
+fn a_trigger_fired_through_a_view_writes_under_the_callers_policies() {
+    let mut connection = replica(&recording("INSERT INTO secured VALUES (NEW.id, current_user);"));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO w VALUES (4)", []).expect("the policy lets 4 through");
+    let refused = execute(&mut connection, "INSERT INTO w VALUES (40)", [])
+        .expect_err("the policy refuses 40")
+        .to_string();
+    assert!(refused.contains("row-level security policy"), "{refused}");
+    execute(&mut connection, "INSERT INTO u VALUES (50)", []).expect("own bypasses the policy");
+    let stored: String = query_value(
+        &mut connection,
+        "SELECT group_concat(id || ' ' || who, ', ') FROM (SELECT * FROM secured ORDER BY id)",
+        [],
+    )
+    .expect("read the rows");
+    assert_eq!(stored, "4 alice, 50 own");
+}
+
+#[test]
+fn a_definer_body_writing_a_view_stays_its_owner_in_the_triggers_it_fires() {
+    for selected in ["SELECT id", "SELECT DISTINCT id"] {
+        let mut connection = replica(&format!(
+            "CREATE ROLE own BYPASSRLS;
+             CREATE TABLE log (id INT PRIMARY KEY);
+             CREATE TABLE audit (id INT, who TEXT);
+             CREATE TABLE u (id INT PRIMARY KEY);
+             GRANT SELECT, INSERT ON log, audit, u TO alice, bob, own;
+             CREATE VIEW v AS {selected} FROM log;
+             ALTER VIEW v OWNER TO own;
+             GRANT SELECT, INSERT ON v TO alice, bob, own;
+             CREATE FUNCTION took() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN INSERT INTO log VALUES (NEW.id); RETURN NEW; END $$;
+             CREATE TRIGGER took INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION took();
+             CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN INSERT INTO audit VALUES (NEW.id, current_user); RETURN NULL; END $$;
+             CREATE TRIGGER record AFTER INSERT ON log FOR EACH ROW EXECUTE FUNCTION g();
+             CREATE FUNCTION through() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS
+                 $$ BEGIN INSERT INTO v (id) VALUES (NEW.id); RETURN NULL; END $$;
+             ALTER FUNCTION through() OWNER TO own;
+             CREATE TRIGGER through AFTER INSERT ON u FOR EACH ROW EXECUTE FUNCTION through();"
+        ));
+        act_as(Some("alice"));
+        execute(&mut connection, "INSERT INTO u VALUES (1)", []).expect("the body writes the view");
+        execute(&mut connection, "INSERT INTO v (id) VALUES (2)", [])
+            .expect("alice writes the view");
+        let recorded: String = query_value(
+            &mut connection,
+            "SELECT group_concat(id || who) FROM (SELECT id, who FROM audit ORDER BY id)",
+            [],
+        )
+        .expect("the audit reads");
+        assert_eq!(recorded, "1own,2alice", "{selected}");
+    }
+}
