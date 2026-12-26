@@ -3701,7 +3701,7 @@ fn backing_abort_trigger(
     period: TriggerPeriod,
     event: sqlparser::ast::TriggerEvent,
     condition: Option<Expr>,
-    definer_owners: &[&str],
+    definer_owners: &[alloc::borrow::Cow<'_, str>],
     message: &str,
 ) -> Statement {
     let condition = super::definer::unless_running(condition, definer_owners);

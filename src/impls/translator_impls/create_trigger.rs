@@ -448,7 +448,7 @@ fn invoker_statements<DB: sql_traits::traits::DatabaseLike>(
     let firing_owners = firing_owners(table_name, table, schema, options)?;
     let frames: Vec<&str> =
         firing_owners.iter().flat_map(|(frames, _)| frames.iter().copied()).collect();
-    let acting_guard = and_guards(part.guard, super::definer::outside_owners(&frames));
+    let acting_guard = and_guards(part.guard, super::definer::outside_bodies(&frames));
     let acting = as_writers(part.writers, options, |options| {
         super::plpgsql::PlPgSqlTranslator::translate_body(
             &function_name.to_string(),
