@@ -58,6 +58,7 @@ pub(crate) mod server_filled;
 pub(crate) mod sql_helper;
 pub(crate) mod statement;
 mod stored_text;
+pub(crate) mod supplied_key;
 mod table_constraint;
 pub(crate) mod table_shape;
 pub(crate) mod transition_rows;

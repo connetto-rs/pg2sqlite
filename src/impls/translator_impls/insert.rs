@@ -188,6 +188,9 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
         let mut insert = Insert { source, ..prepared };
         let (mut target, refused) =
             rewrite_rls_view_insert(self, &mut insert, schema, options, emit)?;
+        if let (Some(items), Some(table)) = (&self.returning, target.optional()) {
+            refuse_returned_supplied_key(items, (self, &insert), table, schema, options)?;
+        }
         let returning_target = match (&insert.table, &insert.table_alias) {
             (TableObject::TableName(name), Some(alias)) => Some((&alias.alias, name)),
             _ => None,
@@ -1602,6 +1605,68 @@ fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<String>, crate::errors::Error> {
+    for name in returned_columns(returning, table, schema)? {
+        let Some(column) = table.column(&name, schema, COLUMN_LOOKUP_CASE)? else {
+            continue;
+        };
+        let filled = column.generation_expression().is_some()
+            || ((column.default_expression().is_some()
+                || is_generated_primary_key(table, &name, schema, options, emit)?)
+                && !writes_every_row(inserts, &name, table, schema)?);
+        if filled {
+            return Ok(Some(name));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Refuses an insert returning a key a `BEFORE` trigger supplies, since SQLite
+/// answers `RETURNING` before the trigger's write of the row.
+///
+/// # Errors
+///
+/// Returns that refusal, and propagates a schema lookup failure.
+fn refuse_returned_supplied_key<DB: sql_traits::traits::DatabaseLike>(
+    returning: &[SelectItem],
+    inserts: (&Insert, &Insert),
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), crate::errors::Error> {
+    let supplied = super::supplied_key::supplied_keys(table, schema, options)?;
+    if supplied.is_empty() {
+        return Ok(());
+    }
+    let returned = returned_columns(returning, table, schema)?;
+    for key in supplied {
+        if returned.iter().any(|name| name.eq_ignore_ascii_case(&key.column))
+            && !writes_every_row(inserts, &key.column, table, schema)?
+        {
+            return Err(crate::errors::Error::forward_refusal(format!(
+                "RETURNING reads {}, which a BEFORE trigger of {} supplies where the insert leaves \
+                 it out. The replica runs the trigger once the row is written, and SQLite answers \
+                 RETURNING before that. Write the key in the insert, or read the row back with a \
+                 query.",
+                key.column,
+                table.table_name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The columns of `table` the items of `returning` read, by the names they are
+/// written under.
+///
+/// # Errors
+///
+/// Propagates a schema lookup failure.
+fn returned_columns<DB: sql_traits::traits::DatabaseLike>(
+    returning: &[SelectItem],
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+) -> Result<Vec<String>, crate::errors::Error> {
     let every_column = || -> Result<Vec<String>, crate::errors::Error> {
         Ok(table.columns(schema)?.map(|column| column.column_name().to_owned()).collect())
     };
@@ -1622,21 +1687,7 @@ fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
             }
         }
     }
-
-    for name in named {
-        let Some(column) = table.column(&name, schema, COLUMN_LOOKUP_CASE)? else {
-            continue;
-        };
-        let filled = column.generation_expression().is_some()
-            || ((column.default_expression().is_some()
-                || is_generated_primary_key(table, &name, schema, options, emit)?)
-                && !writes_every_row(inserts, &name, table, schema)?);
-        if filled {
-            return Ok(Some(name));
-        }
-    }
-
-    Ok(None)
+    Ok(named)
 }
 
 #[cfg(all(test, feature = "std"))]

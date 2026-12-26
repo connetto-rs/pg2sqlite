@@ -83,6 +83,11 @@ impl Engines {
             "after {dml}"
         );
     }
+
+    /// How many rows of `items` the replica holds.
+    pub(super) fn held(&mut self) -> i64 {
+        items::table.count().get_result(&mut self.sqlite).expect("count items")
+    }
 }
 
 fn audited() -> Pg2SqliteOptions {

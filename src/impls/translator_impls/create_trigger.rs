@@ -1146,6 +1146,12 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             None
         };
         let source_table = resolve_translation_table(schema, &source_table_name)?;
+        let supplied_keys = match (source_table, self.period) {
+            (Some(table), Some(TriggerPeriod::Before)) => {
+                super::supplied_key::supplied_keys(table, schema, options)?
+            }
+            _ => Vec::new(),
+        };
         let mut parts = Vec::with_capacity(part_events.len());
         for part_events in part_events {
             let updates = part_events.iter().any(|event| matches!(event, TriggerEvent::Update(_)));
@@ -1209,6 +1215,9 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
                 )));
             };
             let mut function_body = function_body;
+            let mut condition = condition;
+            super::supplied_key::read_unsupplied(&mut function_body.statements, &supplied_keys);
+            super::supplied_key::read_unsupplied(&mut condition, &supplied_keys);
             function_body.statements = super::body_storage::wrap_guarded(
                 function_body.statements,
                 guard.as_ref(),
