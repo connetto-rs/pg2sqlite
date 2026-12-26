@@ -66,6 +66,7 @@ pub(crate) mod trigger_frame;
 pub(crate) mod trigger_row;
 pub(crate) mod trigger_slots;
 pub(crate) mod truncation;
+mod tsquery;
 pub(crate) mod unbound_rows;
 pub(crate) mod unfired;
 pub(crate) mod unfired_versions;
