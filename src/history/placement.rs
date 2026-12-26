@@ -148,10 +148,18 @@ impl Placed {
         home(&self.homes, name)
     }
 
-    /// The SQLite database the table or view named `name` lives in, `main`,
-    /// `temp` or the name the attached database is attached under.
-    pub(crate) fn database(&self, name: &str) -> &str {
-        match self.home(name) {
+    /// Where the permanent table or view named `name` lives, whether or not a
+    /// temporary relation shadows it.
+    pub(crate) fn permanent_home(&self, name: &str) -> Placement {
+        let shadowed = HomeKey { index: false, main: true, name: key(name) };
+        self.homes.get(&shadowed).copied().unwrap_or_else(|| self.home(name))
+    }
+
+    /// The SQLite database the permanent table or view named `name` lives in,
+    /// `main`, the name the attached database is attached under, or `temp` for
+    /// a view placed there.
+    pub(crate) fn permanent_database(&self, name: &str) -> &str {
+        match self.permanent_home(name) {
             Placement::Main => "main",
             Placement::Attached => &self.attached_schema,
             Placement::Temp => "temp",
@@ -241,11 +249,16 @@ fn layout<DB: sql_traits::traits::DatabaseLike>(
     };
     let mut homes = homes(units, schema, &storage);
     let mut logical_storage = Homes::new();
+    let shadowing: BTreeSet<String> = schema
+        .tables()
+        .filter(|table| table.is_temporary())
+        .map(|table| key(table.table_name()))
+        .collect();
     for table in schema.tables() {
         let physical = resolve_trigger_table_name(table.table_name(), table, schema, options)?;
         let mut physical_key =
             HomeKey { index: false, main: !table.is_temporary(), name: key(&physical) };
-        if !homes.contains_key(&physical_key) {
+        if !homes.contains_key(&physical_key) && !shadowing.contains(&physical_key.name) {
             physical_key.main = false;
         }
         // Nothing the batch emits relocates a table it does not create.

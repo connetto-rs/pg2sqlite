@@ -2612,9 +2612,12 @@ impl Pg2Sqlite {
                 } else {
                     (None, None)
                 };
+            let home = |name: &str| {
+                if table.is_temporary() { placed.home(name) } else { placed.permanent_home(name) }
+            };
             entries.push(TableManifestEntry {
-                logical_placement: placed.home(&logical),
-                physical_placement: placed.home(&physical),
+                logical_placement: home(&logical),
+                physical_placement: home(&physical),
                 logical,
                 physical,
                 overlay,

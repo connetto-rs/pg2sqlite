@@ -364,7 +364,7 @@ impl Refusal {
     /// relation in.
     fn cells(self, placed: &Placed) -> [Expr; 5] {
         [
-            text(placed.database(&self.relation).to_owned()),
+            text(placed.permanent_database(&self.relation).to_owned()),
             text(self.relation),
             text(self.command.keyword().to_owned()),
             self.column.map_or_else(|| Expr::value(Value::Null), text),
