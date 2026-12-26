@@ -649,7 +649,7 @@ impl PlPgSqlTranslator {
                 let translated = Self::translate_query_statement(query, options)?;
                 let translated = Self::finalize_reads(translated, scope, schema, options, emit)?;
                 if scope.tracks_found {
-                    let found = Self::found_after(query, schema);
+                    let found = Self::found_after(query, schema, options)?;
                     scope.bind(Binding { name: FOUND.to_string(), value: found });
                 }
                 return Ok(translated);
@@ -1008,7 +1008,7 @@ impl PlPgSqlTranslator {
             });
         }
         if scope.tracks_found {
-            let found = Self::found_after(&query, schema);
+            let found = Self::found_after(&query, schema, options)?;
             scope.bind(Binding { name: FOUND.to_string(), value: found });
         }
         statements.extend(Self::evaluate_assigned(&targets, scope, schema, options, emit)?);
@@ -1156,7 +1156,11 @@ impl PlPgSqlTranslator {
 
     /// What `FOUND` reads after `query` ran for its rows, which is whether it
     /// returned one.
-    fn found_after<DB: sql_traits::traits::DatabaseLike>(query: &Query, schema: &DB) -> BoundValue {
+    fn found_after<DB: sql_traits::traits::DatabaseLike>(
+        query: &Query,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) -> Result<BoundValue, Error> {
         let probe = Query { order_by: None, ..query.clone() };
         if let SetExpr::Select(select) = probe.body.as_ref()
             && select.from.is_empty()
@@ -1167,16 +1171,16 @@ impl PlPgSqlTranslator {
             && probe.fetch.is_none()
             && !returns_set(&select.projection, schema)
         {
-            return BoundValue::Expr(Expr::Value(Value::Boolean(true).with_empty_span()));
+            return Ok(BoundValue::Expr(Expr::Value(Value::Boolean(true).with_empty_span())));
         }
-        if let Some(function) = schema_function_call(&probe, schema) {
-            return BoundValue::Unreadable(format!(
+        if let Some(function) = volatile_call(&probe, schema, options)? {
+            return Ok(BoundValue::Unreadable(format!(
                 "FOUND after this query reports whether it returned a row, which the emitted \
                  trigger learns only by running the query again, and that calls `{function}` a \
                  second time. Test for the row with EXISTS in a query of its own."
-            ));
+            )));
         }
-        BoundValue::Expr(Expr::Exists { subquery: Box::new(probe), negated: false })
+        Ok(BoundValue::Expr(Expr::Exists { subquery: Box::new(probe), negated: false }))
     }
 
     /// Translates a `RETURN` in a trigger body, which ends its path through
@@ -3389,32 +3393,22 @@ fn returns_set<DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// The first function `query` calls that the schema declares, whose effects a
-/// second run would repeat.
-fn schema_function_call<DB: sql_traits::traits::DatabaseLike>(
-    query: &Query,
-    schema: &DB,
-) -> Option<String> {
-    let mut found = None;
-    let _: ControlFlow<()> = walk_expressions(query, |expr| {
-        if let Expr::Function(function) = expr
-            && let Some(name) = function_name(function)
-            && schema.functions().any(|declared| declared.name().eq_ignore_ascii_case(&name))
-        {
-            found = Some(function.name.to_string());
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    });
-    found
-}
-
 /// Whether an expression calls a volatile function.
 fn invokes_volatile<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &Node,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
+    Ok(volatile_call(node, schema, options)?.is_some())
+}
+
+/// The first volatile function `node` calls, itself or through an inlined
+/// body.
+fn volatile_call<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
+    node: &Node,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<String>, Error> {
     match walk_expressions(node, |inner| {
         let Expr::Function(function) = inner else {
             return ControlFlow::Continue(());
@@ -3441,15 +3435,19 @@ fn invokes_volatile<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
                 Ok(expanded) => expanded,
                 Err(error) => return ControlFlow::Break(Err(error)),
             };
-            match invokes_volatile(&expanded, schema, options) {
-                Ok(false) => {}
+            match volatile_call(&expanded, schema, options) {
+                Ok(None) => {}
                 result => return ControlFlow::Break(result),
             }
         }
-        if volatile { ControlFlow::Break(Ok(true)) } else { ControlFlow::Continue(()) }
+        if volatile {
+            ControlFlow::Break(Ok(Some(function.name.to_string())))
+        } else {
+            ControlFlow::Continue(())
+        }
     }) {
         ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => Ok(false),
+        ControlFlow::Continue(()) => Ok(None),
     }
 }
 
