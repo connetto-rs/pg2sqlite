@@ -104,7 +104,6 @@ fn sqlite_builtins_still_translate() {
         "json_valid(payload)",
         "json_quote(s)",
         "json_array(n)",
-        "json_object('a', n)",
     ] {
         assert_sqlite_resolves(call);
     }

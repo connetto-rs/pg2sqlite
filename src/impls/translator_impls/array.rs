@@ -32,7 +32,7 @@ use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArguments, Ident, InTarget, LikeKind, ObjectName, OrderByExpr, OrderByOptions, Query,
     SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, TableWithJoins,
-    Value, ValueWithSpan,
+    Value, ValueWithSpan, WindowSpec, WindowType,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -43,8 +43,8 @@ use crate::{
     impls::{
         expr_helpers::{case_when, is_not_null, is_null, null_safe_eq, null_safe_neq},
         function_helpers::{
-            extract_exactly, integer_literal, integer_literal_value, simple_function_expr,
-            string_literal,
+            extract_exactly, integer_literal, integer_literal_value, positional_arity,
+            simple_function_expr, string_literal,
         },
         query_builder::{
             from_relation, make_query, make_simple_select, single_expr_query, table_function_factor,
@@ -60,6 +60,10 @@ use crate::{
 const VALUE_COLUMN: &str = "value";
 /// Column of `json_each` holding the zero-based element index.
 const KEY_COLUMN: &str = "key";
+/// Column of `json_tree` numbering the elements in document order.
+const ID_COLUMN: &str = "id";
+/// Column of `json_tree` naming the JSON type of the element.
+const TYPE_COLUMN: &str = "type";
 
 /// Which half of a concatenation a row came from, so the two orderings do not
 /// interleave once both `key` sequences restart at zero.
@@ -71,6 +75,12 @@ const HALVES_ALIAS: &str = "pg2sqlite_halves";
 /// Alias of the one-row derived table binding the operands a walk over
 /// `json_each` reads.
 const OPERANDS_ALIAS: &str = "pg2sqlite_operands";
+
+/// Alias for the derived table pairing each key with its value.
+const PAIRS_ALIAS: &str = "pg2sqlite_pairs";
+
+/// Column of [`PAIRS_ALIAS`] holding the value of the key in the same row.
+const PAIRED_COLUMN: &str = "pg2sqlite_paired";
 
 /// Prefix of the columns of [`OPERANDS_ALIAS`], one per bound operand.
 const OPERAND_COLUMN: &str = "pg2sqlite_operand";
@@ -213,20 +223,10 @@ fn bind_operand(operand: Expr, bound: &mut Vec<SelectItem>) -> Expr {
 
 /// The one-row derived table [`OPERANDS_ALIAS`] holding `bound`.
 fn bound_operands(bound: Vec<SelectItem>) -> TableFactor {
-    TableFactor::Derived {
-        lateral: false,
-        subquery: Box::new(make_query(
-            None,
-            SetExpr::Select(Box::new(make_simple_select(bound, Vec::new(), None))),
-        )),
-        alias: Some(TableAlias {
-            explicit: true,
-            name: Ident::new(OPERANDS_ALIAS),
-            columns: Vec::new(),
-            at: None,
-        }),
-        sample: None,
-    }
+    derived(
+        make_query(None, SetExpr::Select(Box::new(make_simple_select(bound, Vec::new(), None)))),
+        OPERANDS_ALIAS,
+    )
 }
 
 /// The `FROM` of a walk over `array` reading `operands`, and what each operand
@@ -384,6 +384,19 @@ pub(crate) fn pattern_matches_any_element_folded(
 /// NULLs give an empty array where PostgreSQL gives NULL, so the caller guards
 /// that case.
 pub(crate) fn array_concat(left: Expr, right: Expr) -> Expr {
+    Expr::Subquery(Box::new(single_expr_query(
+        ordered_aggregate_by(
+            "json_group_array",
+            vec![json_each_column(VALUE_COLUMN)],
+            vec![SIDE_COLUMN, KEY_COLUMN],
+        ),
+        from_relation(array_halves(left, right)),
+        None,
+    )))
+}
+
+/// The elements of both arrays as rows of [`SIDE_COLUMN`], `key` and `value`.
+fn array_halves(left: Expr, right: Expr) -> TableFactor {
     let half = |side: i64, array: Expr| {
         Box::new(SetExpr::Select(Box::new(make_simple_select(
             vec![
@@ -406,25 +419,22 @@ pub(crate) fn array_concat(left: Expr, right: Expr) -> Expr {
         },
     );
 
-    Expr::Subquery(Box::new(single_expr_query(
-        ordered_aggregate_by(
-            "json_group_array",
-            vec![json_each_column(VALUE_COLUMN)],
-            vec![SIDE_COLUMN, KEY_COLUMN],
-        ),
-        from_relation(TableFactor::Derived {
-            lateral: false,
-            subquery: Box::new(union),
-            alias: Some(TableAlias {
-                explicit: true,
-                name: Ident::new(HALVES_ALIAS),
-                columns: Vec::new(),
-                at: None,
-            }),
-            sample: None,
+    derived(union, HALVES_ALIAS)
+}
+
+/// `(<query>) AS <alias>`.
+fn derived(query: Query, alias: &str) -> TableFactor {
+    TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: Ident::new(alias),
+            columns: Vec::new(),
+            at: None,
         }),
-        None,
-    )))
+        sample: None,
+    }
 }
 
 /// Attach `ORDER BY key` to an aggregate call so the rebuilt array preserves
@@ -613,6 +623,9 @@ pub(crate) enum ArrayFunction {
     Cat,
     /// `array_prepend(v, a)`: prepend a scalar element to an array.
     Prepend,
+    /// `json_object(pairs)`, `json_object(keys, values)` and their `jsonb`
+    /// twins: an object read from text arrays.
+    JsonObject,
 }
 
 impl ArrayFunction {
@@ -631,6 +644,7 @@ impl ArrayFunction {
             "array_replace" => Self::Replace,
             "array_cat" => Self::Cat,
             "array_prepend" => Self::Prepend,
+            "json_object" | "jsonb_object" => Self::JsonObject,
             _ => return None,
         })
     }
@@ -650,6 +664,7 @@ impl ArrayFunction {
             Self::Replace => "array_replace",
             Self::Cat => "array_cat",
             Self::Prepend => "array_prepend",
+            Self::JsonObject => "json_object",
         }
     }
 }
@@ -681,6 +696,9 @@ pub(crate) fn translate_array_function<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
+    if kind == ArrayFunction::JsonObject {
+        return translate_json_object(args, schema, options, emit);
+    }
     if !is_json_array_representation(options) {
         return Err(representation_required(&format!("{}()", kind.name())));
     }
@@ -748,9 +766,10 @@ pub(crate) fn translate_array_function<DB: sql_traits::traits::DatabaseLike>(
         ArrayFunction::Position => Ok(array_position(array, second)),
         ArrayFunction::Positions => Ok(array_positions(array, second)),
         ArrayFunction::Remove => Ok(array_remove(array, second)),
-        ArrayFunction::Replace | ArrayFunction::Cat | ArrayFunction::Prepend => {
-            unreachable!("handled above")
-        }
+        ArrayFunction::Replace
+        | ArrayFunction::Cat
+        | ArrayFunction::Prepend
+        | ArrayFunction::JsonObject => unreachable!("handled above"),
     }
 }
 
@@ -922,6 +941,215 @@ fn array_cat_expr(a: Expr, b: Expr) -> Expr {
         Expr::Value(ValueWithSpan::from(Value::Null)),
         Some(concat),
     )
+}
+
+/// Translate `json_object` and `jsonb_object`.
+///
+/// The call with no argument is the empty object on both engines. The
+/// `KEY VALUE value` constructor has no array to read.
+fn translate_json_object<DB: sql_traits::traits::DatabaseLike>(
+    args: &FunctionArguments,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let kind = ArrayFunction::JsonObject;
+    if let FunctionArguments::List(list) = args {
+        if !list.clauses.is_empty()
+            || list.args.iter().any(|argument| !matches!(argument, FunctionArg::Unnamed(_)))
+        {
+            return Err(Error::forward_refusal(
+                "The SQL/JSON constructor json_object(key: value) is not translated. Write \
+                 json_build_object(key, value) instead."
+                    .to_string(),
+            ));
+        }
+        if list.args.is_empty() {
+            return Ok(simple_function_expr(kind.name(), Vec::new(), None));
+        }
+    }
+    let arity = if positional_arity(args) == Some(1) { 1 } else { 2 };
+    let arrays = extract_exactly(args, arity, kind.name())?;
+    if let Some(literal) = arrays
+        .iter()
+        .find(|array| matches!(unnest(array), Expr::Value(value) if value.value != Value::Null))
+    {
+        return Err(no_json_equivalent(
+            &format!("json_object over the literal {literal}"),
+            "PostgreSQL reads each argument as a text array. Write the array as ARRAY[...], or \
+             write json_build_object(key, value) for an object of single values.",
+        ));
+    }
+    if !is_json_array_representation(options) {
+        return Err(representation_required(&format!("{}()", kind.name())));
+    }
+    for array in arrays {
+        if !is_replayable(array, options) {
+            return Err(reject_duplicated_operand(kind.name(), array));
+        }
+    }
+    let mut bound = Vec::with_capacity(arity);
+    let object = if arity == 1 {
+        let [pairs] = translated_args(args, kind, schema, options, emit)?;
+        object_of_pairs(bind_operand(pairs, &mut bound))
+    } else {
+        let [keys, values] = translated_args(args, kind, schema, options, emit)?;
+        let keys = bind_operand(keys, &mut bound);
+        object_of_keys_and_values(keys, bind_operand(values, &mut bound))
+    };
+    Ok(scalar_subquery(object, from_relation(bound_operands(bound)), None))
+}
+
+/// The object of an array alternating keys and values, or of an array of
+/// two-element rows.
+///
+/// `json_tree` lists the elements of both shapes in document order, and the
+/// key of each pair sits at an even index of its own array either way.
+fn object_of_pairs(pairs: Expr) -> Expr {
+    let row_width = simple_function_expr(
+        "json_array_length",
+        vec![pairs.clone(), string_literal("$[0]")],
+        None,
+    );
+    let malformed_rows = binary(
+        holds_an_array_at(&pairs, "$[0][0]"),
+        BinaryOperator::Or,
+        binary(row_width, BinaryOperator::NotEq, integer_literal(2)),
+    );
+    let odd = binary(
+        binary(json_array_length_call(pairs.clone()), BinaryOperator::Modulo, integer_literal(2)),
+        BinaryOperator::Eq,
+        integer_literal(1),
+    );
+    let elements =
+        binary(json_each_column(TYPE_COLUMN), BinaryOperator::NotEq, string_literal("array"));
+    let at_key = binary(
+        binary(json_each_column(KEY_COLUMN), BinaryOperator::Modulo, integer_literal(2)),
+        BinaryOperator::Eq,
+        integer_literal(0),
+    );
+    let object = object_of_rows(
+        table_function_factor("json_tree", vec![pairs.clone()], None, false),
+        Some(elements),
+        [KEY_COLUMN, ID_COLUMN],
+        &[ID_COLUMN],
+        at_key,
+    );
+    case_when(
+        holds_an_array_at(&pairs, "$[0]"),
+        case_when(
+            malformed_rows,
+            super::expr::raised_error("array must have two columns"),
+            Some(object.clone()),
+        ),
+        Some(case_when(
+            odd,
+            super::expr::raised_error("array must have even number of elements"),
+            Some(case_when(is_not_null(pairs), object, None)),
+        )),
+    )
+}
+
+/// The object pairing two one-dimensional arrays by position.
+fn object_of_keys_and_values(keys: Expr, values: Expr) -> Expr {
+    let nested = binary(
+        holds_an_array_at(&keys, "$[0]"),
+        BinaryOperator::Or,
+        holds_an_array_at(&values, "$[0]"),
+    );
+    let mismatched = binary(
+        json_array_length_call(keys.clone()),
+        BinaryOperator::NotEq,
+        json_array_length_call(values.clone()),
+    );
+    let both_held = and(is_not_null(keys.clone()), is_not_null(values.clone()));
+    let object = object_of_rows(
+        array_halves(keys, values),
+        None,
+        [SIDE_COLUMN, KEY_COLUMN],
+        &[KEY_COLUMN, SIDE_COLUMN],
+        binary(json_each_column(SIDE_COLUMN), BinaryOperator::Eq, integer_literal(0)),
+    );
+    let refused_or_built = case_when(
+        nested,
+        super::expr::raised_error("wrong number of array subscripts"),
+        Some(case_when(
+            mismatched,
+            super::expr::raised_error("mismatched array dimensions"),
+            Some(object),
+        )),
+    );
+    case_when(both_held, refused_or_built, None)
+}
+
+/// `json_group_object` over `elements`, where the row after a key in `order`
+/// holds its value and `at_key` keeps the rows holding a key.
+fn object_of_rows(
+    elements: TableFactor,
+    selection: Option<Expr>,
+    carried: [&str; 2],
+    order: &[&str],
+    at_key: Expr,
+) -> Expr {
+    let ascending = |column: &&str| {
+        OrderByExpr {
+            expr: json_each_column(column),
+            options: OrderByOptions::default(),
+            with_fill: None,
+        }
+    };
+    let next_value = simple_function_expr(
+        "lead",
+        vec![json_each_column(VALUE_COLUMN)],
+        Some(WindowType::WindowSpec(WindowSpec {
+            window_name: None,
+            partition_by: Vec::new(),
+            order_by: order.iter().map(ascending).collect(),
+            window_frame: None,
+        })),
+    );
+    let mut projection: Vec<SelectItem> = carried
+        .into_iter()
+        .chain([VALUE_COLUMN])
+        .map(|column| SelectItem::UnnamedExpr(json_each_column(column)))
+        .collect();
+    projection.push(aliased(next_value, PAIRED_COLUMN));
+    let pairs = make_query(
+        None,
+        SetExpr::Select(Box::new(make_simple_select(
+            projection,
+            from_relation(elements),
+            selection,
+        ))),
+    );
+    let key = case_when(
+        is_null(json_each_column(VALUE_COLUMN)),
+        super::expr::raised_error("null value not allowed for object key"),
+        Some(json_each_column(VALUE_COLUMN)),
+    );
+    scalar_subquery(
+        ordered_aggregate_by(
+            "json_group_object",
+            vec![key, json_each_column(PAIRED_COLUMN)],
+            vec![order[0]],
+        ),
+        from_relation(derived(pairs, PAIRS_ALIAS)),
+        Some(at_key),
+    )
+}
+
+/// Whether `document` holds an array at `path`.
+fn holds_an_array_at(document: &Expr, path: &str) -> Expr {
+    binary(
+        simple_function_expr("json_type", vec![document.clone(), string_literal(path)], None),
+        BinaryOperator::Eq,
+        string_literal("array"),
+    )
+}
+
+/// `<left> <op> <right>`.
+fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr {
+    Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) }
 }
 
 /// Whether a quantified comparison must hold for every element or just one.
