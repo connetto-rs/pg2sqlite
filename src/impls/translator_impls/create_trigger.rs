@@ -466,6 +466,9 @@ fn invoker_statements<DB: sql_traits::traits::DatabaseLike>(
     for statement in &mut statements {
         route_trigger_statement_writes(statement, schema, options)?;
     }
+    if super::view_triggers::written_past_caller(table_name, table, schema, options)? {
+        statements = super::definer::run_as_caller(statements, options);
+    }
     for (frames, owner) in firing_owners {
         let running = super::definer::running_among(&frames);
         let guard = and_guards(part.guard, Some(running.clone())).unwrap_or(running);
