@@ -146,6 +146,9 @@ mod parity_fts_columns;
 #[path = "gauntlet/parity_fts_keys.rs"]
 mod parity_fts_keys;
 
+#[path = "gauntlet/parity_fts_queries.rs"]
+mod parity_fts_queries;
+
 #[path = "gauntlet/parity_trigger_order.rs"]
 mod parity_trigger_order;
 
