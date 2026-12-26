@@ -1524,3 +1524,150 @@ fn random_options_name_no_runtime_role_function() {
     let options = Pg2SqliteOptions::arbitrary(&mut Unstructured::new(&[1; 512])).expect("options");
     assert_eq!(options.get_runtime_role_function(), None);
 }
+
+/// A table `t` whose `SECURITY DEFINER` trigger, running as `own`, writes
+/// `log`, which `alice` and `bob` write themselves too.
+const LOG_WRITTEN_BY_A_DEFINER_BODY: &str = "
+CREATE ROLE own BYPASSRLS;
+CREATE TABLE t (id INT PRIMARY KEY);
+CREATE TABLE log (id INT PRIMARY KEY);
+CREATE TABLE audit (id INT, who TEXT);
+GRANT SELECT, INSERT ON t, log, audit TO alice, bob, own;
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN INSERT INTO log (id) VALUES (NEW.id); RETURN NULL; END $$;
+ALTER FUNCTION f() OWNER TO own;
+CREATE TRIGGER go AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();";
+
+/// A trigger `name` on `log` under `condition`, whose function notes its name
+/// and the role it runs as. The function runs as `owner` where one is given.
+fn noting(name: &str, condition: &str, owner: Option<&str>) -> String {
+    let security = if owner.is_some() { "SECURITY DEFINER" } else { "" };
+    let handover =
+        owner.map(|owner| format!("ALTER FUNCTION {name}() OWNER TO {owner};")).unwrap_or_default();
+    format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql {security} AS $$
+         BEGIN INSERT INTO audit VALUES (NEW.id, '{name} ' || current_user); RETURN NULL; END $$;
+         {handover}
+         CREATE TRIGGER {name} AFTER INSERT ON log FOR EACH ROW
+             WHEN ({condition}) EXECUTE FUNCTION {name}();"
+    )
+}
+
+/// What the triggers on `log` recorded once `alice` wrote row 1 through the
+/// definer body and row 2 herself, in the order they ran.
+fn recorded(triggers: &str) -> String {
+    let mut connection = replica(&format!("{LOG_WRITTEN_BY_A_DEFINER_BODY}{triggers}"));
+    act_as(Some("alice"));
+    for write in ["INSERT INTO t VALUES (1)", "INSERT INTO log VALUES (2)"] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    query_value(&mut connection, "SELECT group_concat(id || ' ' || who, ', ') FROM audit", [])
+        .expect("read the records")
+}
+
+#[test]
+fn a_trigger_condition_reads_the_role_making_the_write() {
+    assert_eq!(recorded(&noting("by_owner", "current_user = 'own'", None)), "1 by_owner own");
+    assert_eq!(recorded(&noting("by_caller", "current_user = 'alice'", None)), "2 by_caller alice");
+}
+
+#[test]
+fn triggers_sharing_an_event_each_read_the_role_making_the_write() {
+    let by_caller = noting("by_caller", "current_user = 'alice'", None);
+    let by_owner = noting("by_owner", "current_user = 'own'", None);
+    assert_eq!(recorded(&format!("{by_caller}{by_owner}")), "1 by_owner own, 2 by_caller alice");
+}
+
+/// The condition is read ahead of the fired body, which runs as an owner of
+/// its own.
+#[test]
+fn a_definer_trigger_reads_its_condition_as_the_role_making_the_write() {
+    let other = "CREATE ROLE other BYPASSRLS; GRANT SELECT, INSERT ON audit TO other;";
+    let by_owner = noting("by_owner", "current_user = 'own'", Some("other"));
+    assert_eq!(recorded(&format!("{other}{by_owner}")), "1 by_owner other");
+    let by_caller = noting("by_caller", "current_user = 'alice'", Some("other"));
+    let by_other = noting("by_other", "current_user = 'other'", Some("other"));
+    assert_eq!(
+        recorded(&format!("{other}{by_caller}{by_other}{by_owner}")),
+        "1 by_owner other, 2 by_caller other"
+    );
+}
+
+/// A definer body looping runs the work of each row from a trigger of its own.
+#[test]
+fn a_looping_definer_trigger_sharing_an_event_reads_its_condition_as_the_writer() {
+    let looping =
+        "CREATE FUNCTION looping() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+         DECLARE i INT;
+         BEGIN
+             FOR i IN SELECT id FROM t LOOP
+                 IF i = 1 THEN RAISE EXCEPTION 'looped over %', i; END IF;
+             END LOOP;
+             RETURN NULL;
+         END $$;
+         ALTER FUNCTION looping() OWNER TO own;
+         CREATE TRIGGER looping AFTER INSERT ON log FOR EACH ROW
+             WHEN (current_user = 'alice') EXECUTE FUNCTION looping();";
+    let by_owner = noting("by_owner", "current_user = 'own'", None);
+    let mut connection = replica(&format!("{LOG_WRITTEN_BY_A_DEFINER_BODY}{looping}{by_owner}"));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO t VALUES (1)", []).expect("own runs no loop");
+    let raised = execute(&mut connection, "INSERT INTO log VALUES (2)", [])
+        .expect_err("alice runs the loop")
+        .to_string();
+    assert!(raised.contains("looped over"), "{raised}");
+}
+
+/// PostgreSQL refuses the write whose condition calls a function the writer
+/// may not call, and lets the other roles' writes through.
+#[test]
+fn a_trigger_condition_denies_the_writer_the_function_it_may_not_call() {
+    let record = noting("record", "wanted()", None);
+    let mut connection = replica(&format!(
+        "{LOG_WRITTEN_BY_A_DEFINER_BODY}
+         CREATE FUNCTION wanted() RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT true $$;
+         REVOKE EXECUTE ON FUNCTION wanted() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION wanted() TO alice, bob;
+         {record}"
+    ));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO log VALUES (2)", []).expect("alice may call wanted");
+    let denied = execute(&mut connection, "INSERT INTO t VALUES (1)", [])
+        .expect_err("own may not call wanted")
+        .to_string();
+    assert!(denied.contains("permission denied for function wanted"), "{denied}");
+}
+
+/// A foreign key action writes as the owner of the referencing table.
+#[test]
+fn a_key_action_fires_a_trigger_condition_as_the_table_owner() {
+    let mut connection = replica(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE TABLE p (id INT PRIMARY KEY);
+         CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE);
+         ALTER TABLE c OWNER TO own;
+         CREATE TABLE audit (id INT, who TEXT);
+         GRANT SELECT, INSERT, DELETE ON p, c, audit TO alice, bob, own;
+         CREATE FUNCTION by_caller() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO audit VALUES (OLD.id, 'by_caller'); RETURN NULL; END $$;
+         CREATE FUNCTION by_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO audit VALUES (OLD.id, 'by_owner'); RETURN NULL; END $$;
+         CREATE TRIGGER by_caller AFTER DELETE ON c FOR EACH ROW
+             WHEN (current_user = 'alice') EXECUTE FUNCTION by_caller();
+         CREATE TRIGGER by_owner AFTER DELETE ON c FOR EACH ROW
+             WHEN (current_user = 'own') EXECUTE FUNCTION by_owner();",
+    );
+    act_as(Some("alice"));
+    for write in [
+        "INSERT INTO p VALUES (1)",
+        "INSERT INTO c VALUES (1, 1), (2, 1)",
+        "DELETE FROM c WHERE id = 2",
+        "DELETE FROM p WHERE id = 1",
+    ] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    let seen: String =
+        query_value(&mut connection, "SELECT group_concat(id || ' ' || who, ', ') FROM audit", [])
+            .expect("read the records");
+    assert_eq!(seen, "2 by_caller, 1 by_owner");
+}
