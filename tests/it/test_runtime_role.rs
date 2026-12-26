@@ -1726,3 +1726,85 @@ fn a_trigger_an_acting_role_fires_itself_is_still_judged_for_it() {
     assert!(refused.contains("only_own() cannot be translated"), "{refused}");
     assert!(refused.contains("bob"), "{refused}");
 }
+
+/// `t`, which `alice` writes, the view `w` showing `who` of it as `own`, whose
+/// rows a body of `own` copies into `audit`, and a function each of `own` and
+/// `alice` alone may call.
+fn viewing(who: &str, rest: &str) -> String {
+    format!(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE TABLE t (id INT PRIMARY KEY, a TEXT);
+         CREATE TABLE audit (id INT, who TEXT);
+         GRANT SELECT, INSERT ON t TO alice, bob;
+         GRANT SELECT ON t, audit TO own;
+         GRANT INSERT ON audit TO own;
+         GRANT SELECT ON audit TO alice, bob;
+         CREATE FUNCTION only_own() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT 'secret'::TEXT $$;
+         CREATE FUNCTION only_alice() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT 'hers'::TEXT $$;
+         REVOKE EXECUTE ON FUNCTION only_own(), only_alice() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION only_own() TO own;
+         GRANT EXECUTE ON FUNCTION only_alice() TO alice;
+         CREATE VIEW w AS SELECT id, {who} AS who FROM t;
+         ALTER VIEW w OWNER TO own;
+         {rest}"
+    )
+}
+
+/// The trigger running `body` as `own` when `t` is written.
+fn as_own(body: &str) -> String {
+    format!(
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN {body} RETURN NULL; END $$;
+         ALTER FUNCTION f() OWNER TO own;
+         CREATE TRIGGER go AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();"
+    )
+}
+
+const COPY: &str = "INSERT INTO audit SELECT id, who FROM w;";
+const VIEWED: &str = "GRANT SELECT ON w TO alice, bob;";
+
+/// What the body of `own` records once `alice` writes `t`.
+fn copied(sql: &str) -> String {
+    let mut connection = replica(sql);
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO t VALUES (1, 'x')", [])
+        .unwrap_or_else(|error| panic!("{error}\n{sql}"));
+    query_value(&mut connection, "SELECT group_concat(id || ' ' || who, ', ') FROM audit", [])
+        .expect("read the records")
+}
+
+#[test]
+fn a_view_read_in_a_definer_body_reads_the_owner_as_the_role() {
+    let role = "current_user::TEXT";
+    assert_eq!(copied(&viewing(role, &as_own(COPY))), "1 own");
+    assert_eq!(copied(&viewing(role, &format!("{VIEWED}{}", as_own(COPY)))), "1 own");
+    let nested = format!(
+        "{VIEWED} CREATE VIEW x AS SELECT DISTINCT id, who FROM w; ALTER VIEW x OWNER TO own;
+         GRANT SELECT ON x TO alice, bob;{}",
+        as_own("INSERT INTO audit SELECT id, who FROM x;")
+    );
+    assert_eq!(copied(&viewing(role, &nested)), "1 own");
+}
+
+#[test]
+fn a_view_read_in_a_definer_helper_reads_the_owner_as_the_role() {
+    let helper = "CREATE FUNCTION h() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT EXISTS (SELECT 1 FROM w WHERE who = 'own') $$;
+         ALTER FUNCTION h() OWNER TO own;";
+    let recorded = "CASE WHEN h() THEN 'own' ELSE 'other' END";
+    let body = as_own(&format!("INSERT INTO audit VALUES (NEW.id, {recorded});"));
+    let sql = viewing("current_user::TEXT", &format!("{VIEWED}{helper}{body}"));
+    assert_eq!(copied(&sql), "1 own");
+}
+
+#[test]
+fn a_view_read_in_a_definer_body_calls_what_the_owner_may() {
+    assert_eq!(copied(&viewing("public.only_own()", &as_own(COPY))), "1 secret");
+    for (called, denied) in [("public.only_alice()", "own"), ("public.only_own()", "alice")] {
+        let sql = viewing(called, &format!("{VIEWED}{}", as_own(COPY)));
+        let refused = refusal(&sql, &options());
+        assert!(refused.contains(&format!("called by {denied}, which lacks EXECUTE")), "{refused}");
+    }
+}
