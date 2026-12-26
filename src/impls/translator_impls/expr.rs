@@ -258,6 +258,7 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     warn_of_other_matches(&search, &columns, tsvector_func, tsquery_func, options, emit);
     let fts_name = fts_table_name(&table_name);
 
+    let qualifier = key_qualifier(&references[0], table, schema, options)?;
     let key_reference = |column: &str| {
         match &references[0] {
             Expr::CompoundIdentifier(parts) => {
@@ -267,7 +268,12 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
                 }
                 Expr::CompoundIdentifier(parts)
             }
-            _ => Expr::Identifier(quoted_ident(column)),
+            _ => {
+                qualifier.as_ref().map_or_else(
+                    || Expr::Identifier(quoted_ident(column)),
+                    |table| Expr::CompoundIdentifier(vec![table.clone(), quoted_ident(column)]),
+                )
+            }
         }
     };
     let Some(fts5_query) = search.query else {
@@ -312,6 +318,45 @@ fn of_whole_document(
 
 fn and(left: Expr, right: Expr) -> Expr {
     Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::And, right: Box::new(right) }
+}
+
+/// The name the key of `table` needs ahead of it where `searched`, a column of
+/// `table` written without one, is read. `None` where the key's own name reads
+/// the same row.
+///
+/// # Errors
+///
+/// Refuses a search in which a nearer table took that name.
+fn key_qualifier<DB: sql_traits::traits::DatabaseLike>(
+    searched: &Expr,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Ident>, crate::errors::Error> {
+    let row_of = |reference: &Expr| {
+        let (level, binding) = options.column_binding(reference)?;
+        Some((level, binding.relation()?.0.to_owned()))
+    };
+    let Some(row) = row_of(searched) else { return Ok(None) };
+    let key: Vec<Ident> = table
+        .primary_key_columns(schema)?
+        .map(|column| quoted_ident(column.column_name()))
+        .collect();
+    let reads_row = |reference: Expr| row_of(&reference).as_ref() == Some(&row);
+    if key.iter().all(|column| reads_row(Expr::Identifier(column.clone()))) {
+        return Ok(None);
+    }
+    let name = quoted_ident(&row.1);
+    if key
+        .iter()
+        .all(|column| reads_row(Expr::CompoundIdentifier(vec![name.clone(), column.clone()])))
+    {
+        return Ok(Some(name));
+    }
+    Err(crate::errors::Error::forward_refusal(format!(
+        "The full-text search over {searched} cannot be translated, because it reads the primary \
+         key of {name} where another table has the name {name}. Give one of them another alias."
+    )))
 }
 
 /// The condition that a row is among those `matching` answers the FTS5 rowids
