@@ -387,3 +387,18 @@ fn boolean_operators_cast_to_text_as_words() {
     .collect();
     assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
 }
+
+/// A volatile boolean is drawn once, so its text is never `NULL`.
+#[test]
+fn a_volatile_boolean_cast_to_text_is_drawn_once() {
+    let mut sqlite = sqlite_conn();
+    let translated = translate_select(
+        "WITH RECURSIVE draws(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM draws WHERE i < 200) \
+         SELECT (random() < 0.5)::text AS val FROM draws",
+    );
+    let Outcome::Rows(rows) = rows_outcome(&mut sqlite, &translated) else {
+        panic!("SQLite refused {translated}");
+    };
+    assert_eq!(rows.len(), 200);
+    assert!(rows.iter().all(|row| row == "true" || row == "false"), "{translated}: {rows:?}");
+}

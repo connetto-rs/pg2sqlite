@@ -668,11 +668,9 @@ pub(crate) fn is_boolean_expression<DB: sql_traits::traits::DatabaseLike>(
 /// `'x1'`. A literal folds straight to its word. Anything else becomes a CASE
 /// with no ELSE, so a NULL boolean stays NULL rather than reading as false.
 ///
-/// The condition is the value's own truthiness rather than a comparison
-/// against 1, because a translated boolean column is a bare `INTEGER` with no
-/// CHECK and can hold any integer. Measured on 3.46.0: over 1, 0, NULL and 5
-/// this answers true, false, NULL and true, matching PostgreSQL's truthiness,
-/// where `CASE x WHEN 1 ... WHEN 0 ...` answers NULL for the 5.
+/// The CASE compares `NOT x`, which reads a volatile operand once and answers
+/// 0, 1 or NULL for any integer a translated boolean column can hold, since
+/// that column is a bare `INTEGER` with no CHECK.
 pub(crate) fn render_boolean_as_text<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
@@ -691,10 +689,10 @@ pub(crate) fn boolean_text(value: Expr) -> Expr {
     Expr::Case {
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),
-        operand: None,
+        operand: Some(Box::new(not_predicate(value))),
         conditions: vec![
-            CaseWhen { condition: value.clone(), result: string_literal("true") },
-            CaseWhen { condition: not_predicate(value), result: string_literal("false") },
+            CaseWhen { condition: number_literal("0"), result: string_literal("true") },
+            CaseWhen { condition: number_literal("1"), result: string_literal("false") },
         ],
         else_result: None,
     }

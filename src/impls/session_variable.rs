@@ -740,11 +740,7 @@ fn stored_text<DB: sql_traits::traits::DatabaseLike>(
                 format: None,
             })
         }
-        TypeKind::Boolean => {
-            bind_once("The text of a boolean setting", [read], [stored], options, |[value]| {
-                boolean_text(value.clone())
-            })
-        }
+        TypeKind::Boolean => Ok(boolean_text(stored)),
         _ => {
             Err(Error::SessionVariableTypeUnreadable {
                 pattern: pattern.to_string(),
