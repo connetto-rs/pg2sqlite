@@ -174,12 +174,12 @@ pub(crate) fn unsettled_operand_refusal<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// Whether the shape of `expr` can answer a `timestamptz`, which a predicate,
-/// a comparison or a unary operator never does.
+/// a comparison, a unary operator, `ceil` or `floor` never does.
 fn may_hold_an_instant(expr: &Expr) -> bool {
     match expr {
         Expr::Nested(inner) => may_hold_an_instant(inner),
         Expr::BinaryOp { op, .. } => matches!(op, BinaryOperator::Plus | BinaryOperator::Minus),
-        Expr::UnaryOp { .. } => false,
+        Expr::UnaryOp { .. } | Expr::Ceil { .. } | Expr::Floor { .. } => false,
         _ => !boolean_by_construction(expr),
     }
 }

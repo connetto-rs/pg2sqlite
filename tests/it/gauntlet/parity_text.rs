@@ -6,7 +6,7 @@
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{ArrayRepresentation, RegexFunctions};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions, RegexFunctions};
 use postgres_harness::Outcome;
 
 use crate::{
@@ -306,4 +306,45 @@ fn a_repeated_operand_may_call_configured_functions_and_walk_arrays() {
         let refusal = translate(expression).expect_err(expression);
         assert!(refusal.contains("reads"), "{expression}: {refusal}");
     }
+}
+
+/// A call PostgreSQL spells with keywords has the type of the function it
+/// calls, so its text form needs no request zone.
+#[test]
+fn keyword_calls_cast_to_text_without_a_request_zone() {
+    let options = helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default());
+    let mut pg = pg_conn();
+    let mut sqlite = sqlite_conn();
+    let mismatches: Vec<String> = [
+        "substr(s, 2, 3)::text",
+        "substring(s FROM 2 FOR 3)::text",
+        "substring(n FROM 2)::text",
+        "trim(s)::text",
+        "trim(LEADING ' ' FROM n)::text",
+        "overlay(s PLACING 'X' FROM 1 FOR 2)::text",
+        "position('l' IN s)::text",
+        "ceil(id::float8 / 4)::text",
+        "floor(id::float8 / 4)::text",
+        "ceil(id / 4.0)::text",
+        "CAST(upper(substr(s, 1, 2)) AS text)",
+    ]
+    .into_iter()
+    .filter_map(|expression| {
+        let select = format!("SELECT {expression} AS val FROM text_parity ORDER BY id");
+        let expected = pg_rows(pg.connection(), &select);
+        assert!(matches!(expected, Outcome::Rows(_)), "PostgreSQL refused {expression}");
+        let actual = BothCatalogs::default()
+            .sql(&format!("{TABLE_DDL} {select};"))
+            .expect("parse probe")
+            .translate_to_sql(&options)
+            .map(|script| {
+                let translated = script.into_vec().pop().expect("the probe emits a statement");
+                (rows_outcome(&mut sqlite, &translated), translated)
+            })
+            .map_err(|refusal| refusal.to_string());
+        (!matches!(&actual, Ok((rows, _)) if *rows == expected))
+            .then(|| format!("{expression}: {expected:?} against {actual:?}"))
+    })
+    .collect();
+    assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
 }
