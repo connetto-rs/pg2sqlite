@@ -8,13 +8,13 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-        UnaryOperator, Value,
+        Ident, ObjectName, UnaryOperator, Value,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    literal_type,
+    ContextFreeDialect as _, literal_type,
     sql_values::postgres::{BuiltinType, number_literal_type},
     syntax::{boolean_by_construction, signed_number},
 };
@@ -24,7 +24,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        function_helpers::positional_arity,
+        function_helpers::{positional_arity, relation_function, unnamed_arg},
         object_name::last_ident,
         shared_helpers::{
             ColumnDeclaration, Combination, combined_in_scope, function_arg_expr, query_output,
@@ -95,6 +95,9 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
             common_type(results, schema, options)?.map(Cow::Owned)
         }
         Expr::Subquery(query) => query_output_type_name(query, 0, schema, options)?.map(Cow::Owned),
+        _ if let Some(call) = keyword_call(expr) => {
+            call_type_name(&call, schema, options)?.map(Cow::Owned)
+        }
         _ => {
             combined_in_scope(
                 expr,
@@ -308,6 +311,20 @@ pub(crate) fn call_type_name<DB: sql_traits::traits::DatabaseLike>(
         .zip(last_ident(&call.name))
         .and_then(|(arity, name)| postgis::sqlitegis_result_type(&name.value, arity))
         .map(String::from))
+}
+
+/// The call PostgreSQL's grammar reads `expr` as when it is written with
+/// keywords, such as `substring(s, 2)` for `SUBSTRING(s FROM 2)`.
+fn keyword_call(expr: &Expr) -> Option<Function> {
+    let Expr::Overlay { expr, overlay_what, overlay_from, overlay_for } = expr else {
+        return PostgreSqlDialect {}.syntax_call(expr);
+    };
+    let arguments: Vec<FunctionArg> = [expr, overlay_what, overlay_from]
+        .into_iter()
+        .chain(overlay_for)
+        .map(|argument| unnamed_arg(argument.as_ref().clone()))
+        .collect();
+    Some(relation_function(&ObjectName::from(vec![Ident::new("overlay")]), &arguments))
 }
 
 /// The types of the arguments written by `call`.
