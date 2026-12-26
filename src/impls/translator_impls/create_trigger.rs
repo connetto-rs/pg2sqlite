@@ -673,41 +673,42 @@ pub(crate) fn translate_when<DB: sql_traits::traits::DatabaseLike>(
     condition.translate_with_warnings(schema, &options, emit)
 }
 
-/// `condition`, the `WHEN` of a trigger on `table_name`, translated as each
-/// role whose write can fire it reads it, the running bodies choosing among
-/// them. `writers` are the acting roles whose own writes do. PostgreSQL reads
-/// it as the role making the write, which is the owner of the `SECURITY
-/// DEFINER` body or of the foreign key action writing.
+/// Translates one expression under the role a context names.
+pub(super) type TranslateAs<'t, DB> = dyn Fn(
+        &crate::options::TranslationContext<'_, DB>,
+        crate::warnings::WarningSink<'_>,
+    ) -> Result<Expr, crate::errors::Error>
+    + 't;
+
+/// The expression `translate` answers for each role whose write can fire a
+/// trigger on `table_name`, the running bodies choosing among them. `writers`
+/// are the acting roles whose own writes do. PostgreSQL evaluates a trigger's
+/// `WHEN` and a column's default as the role making the write, which is the
+/// owner of the `SECURITY DEFINER` body or of the foreign key action writing.
 ///
 /// # Errors
 ///
-/// Fails as the condition's translation and [`firing_owners`] do.
-fn translate_for_writers<DB: sql_traits::traits::DatabaseLike>(
-    condition: &Expr,
+/// Fails as `translate` and [`firing_owners`] do.
+pub(super) fn translate_for_writers<DB: sql_traits::traits::DatabaseLike>(
+    translate: &TranslateAs<'_, DB>,
     (table_name, table): (&ObjectName, Option<&DB::Table>),
     writers: Option<&RoleSet>,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
-    let acting = as_writers(writers, options, |options| {
-        condition.translate_with_warnings(schema, options, &mut *emit)
-    })
-    .transpose()?;
+    let acting =
+        as_writers(writers, options, |options| translate(options, &mut *emit)).transpose()?;
     let mut reported = acting.is_some();
     let mut owned = Vec::new();
     for (frames, owner) in firing_owners(table_name, table, schema, options)? {
         // The first translation reports what the condition warns of.
         let first = !core::mem::replace(&mut reported, true);
-        let read = condition.translate_with_warnings(
-            schema,
-            &options.with_running_as(owner),
-            &mut |warning| {
-                if first {
-                    emit(warning);
-                }
-            },
-        );
+        let read = translate(&options.with_running_as(owner), &mut |warning| {
+            if first {
+                emit(warning);
+            }
+        });
         let result = match read {
             Ok(read) => read,
             Err(error) => {
@@ -1091,7 +1092,14 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
         let translated_cond = condition
             .as_ref()
             .map(|condition| {
-                translate_for_writers(condition, relation, writers.as_ref(), schema, options, emit)
+                translate_for_writers(
+                    &|options, emit| condition.translate_with_warnings(schema, options, emit),
+                    relation,
+                    writers.as_ref(),
+                    schema,
+                    options,
+                    emit,
+                )
             })
             .transpose()?;
         let translated_cond = match options.tested_firing_roles() {
