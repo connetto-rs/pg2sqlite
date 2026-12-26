@@ -348,3 +348,42 @@ fn keyword_calls_cast_to_text_without_a_request_zone() {
     .collect();
     assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
 }
+
+/// Every operator answering a boolean prints the words PostgreSQL prints.
+#[test]
+fn boolean_operators_cast_to_text_as_words() {
+    let regex = RegexFunctions::new("pg_regex_match");
+    let options = helpers::jsonb_functions::with_functions(helpers::deployment::utc_request())
+        .with_regex_functions(regex.clone())
+        .with_array_representation(ArrayRepresentation::Json);
+    let mut pg = pg_conn();
+    let mut sqlite = sqlite_conn();
+    regex.register(&mut sqlite).expect("register the regex function");
+    let mismatches: Vec<String> = [
+        "(s ~ 'l')::text",
+        "(n !~ 'l')::text",
+        "(n ^@ 'w')::text",
+        "(ARRAY[s, n] @> ARRAY[s])::text",
+        "(ARRAY['ABC'] <@ ARRAY[s])::text",
+        "'is ' || (s ~ 'l')",
+    ]
+    .into_iter()
+    .filter_map(|expression| {
+        let select = format!("SELECT {expression} AS val FROM text_parity ORDER BY id");
+        let expected = pg_rows(pg.connection(), &select);
+        assert!(matches!(expected, Outcome::Rows(_)), "PostgreSQL refused {expression}");
+        let actual = BothCatalogs::default()
+            .sql(&utc_script(&format!("{TABLE_DDL} {select};")))
+            .expect("parse probe")
+            .translate_to_sql(&options)
+            .map(|script| {
+                let translated = script.into_vec().pop().expect("the probe emits a statement");
+                (rows_outcome(&mut sqlite, &translated), translated)
+            })
+            .map_err(|refusal| refusal.to_string());
+        (!matches!(&actual, Ok((rows, _)) if *rows == expected))
+            .then(|| format!("{expression}: {expected:?} against {actual:?}"))
+    })
+    .collect();
+    assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+}
