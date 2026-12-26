@@ -633,8 +633,8 @@ fn boolean_literal_word(expr: &Expr) -> Option<&'static str> {
     }
 }
 
-/// True when `expr` is boolean, either by construction or by the declared type
-/// of the column it names.
+/// True when `expr` is boolean, either by construction or by the type the
+/// statement settles for it.
 ///
 /// SQLite has no boolean type, so a translated boolean is the integer 1 or 0
 /// and nothing downstream can tell it from a count. Anything this does not
@@ -654,9 +654,10 @@ pub(crate) fn is_boolean_expression<DB: sql_traits::traits::DatabaseLike>(
         }
         _ if answers_boolean(expr) => true,
         _ => {
-            declared_type_matches(expr, schema, options, |declared| {
-                matches!(declared.to_ascii_lowercase().as_str(), "boolean" | "bool")
-            })?
+            matches!(
+                crate::impls::scope_context::expression_type(expr, schema, options)?,
+                Some(sqlparser_expr_eval::Type::Builtin(BuiltinType::Boolean))
+            )
         }
     })
 }
