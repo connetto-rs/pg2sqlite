@@ -1,5 +1,6 @@
-//! A `LATERAL` subquery that is the `UNION ALL` of plain selects, written as
-//! one select per arm, since SQLite has no `LATERAL`.
+//! A `LATERAL` subquery that is the `UNION ALL` of plain selects or `VALUES`
+//! lists, written as one select per arm, since SQLite has no `LATERAL`. Each
+//! row of a `VALUES` list is an arm reading no table.
 //!
 //! `SELECT <items> FROM <before> CROSS JOIN LATERAL (<arm> UNION ALL ...) p
 //! WHERE <w>` returns what `SELECT <items> FROM <before>, <arm's FROM> WHERE
@@ -21,7 +22,7 @@ use sql_traits::{
 use sqlparser::ast::{
     BinaryOperator, Cte, Expr, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
     ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor,
-    TableWithJoins, Visitor, VisitorMut, WildcardAdditionalOptions,
+    TableWithJoins, Values, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -153,7 +154,7 @@ struct Lateral<'s> {
 struct Candidate<'select> {
     lateral: Lateral<'select>,
     columns: Vec<Option<Ident>>,
-    arms: Vec<&'select Select>,
+    arms: Vec<Cow<'select, Select>>,
     values: Vec<Vec<Expr>>,
 }
 
@@ -190,7 +191,8 @@ fn candidate<'select, DB: sql_traits::traits::DatabaseLike>(
     {
         return None;
     }
-    let columns = if listed.is_empty() { output_names(arms[0])? } else { listed };
+    let first = arms.first()?;
+    let columns = if listed.is_empty() { output_names(first)? } else { listed };
     // A call in the select's own items may be an aggregate the host
     // registers, which reads every arm's rows together.
     if !select.projection.iter().all(|item| {
@@ -259,11 +261,11 @@ fn arms<DB: sql_traits::traits::DatabaseLike>(
     // arms resolve to together, which a value written in place keeps only
     // where every arm reads a column declared with that one type and
     // collation.
-    if arms.len() > 1 && !same_declarations(&arms, &values, schema, ctes)? {
+    if arms.len() > 1 && !same_declarations(&lateral, &arms, &values, schema, ctes)? {
         return Ok(None);
     }
     Ok(Some(
-        arms.into_iter()
+        arms.iter()
             .zip(values)
             .map(|(arm, values)| {
                 let substitution = Substitution { alias: lateral.alias, columns: &columns, values };
@@ -275,7 +277,8 @@ fn arms<DB: sql_traits::traits::DatabaseLike>(
 
 /// Whether every arm declares the same column types and collations.
 fn same_declarations<DB: sql_traits::traits::DatabaseLike>(
-    arms: &[&Select],
+    lateral: &Lateral<'_>,
+    arms: &[Cow<'_, Select>],
     values: &[Vec<Expr>],
     schema: &DB,
     ctes: &[&Cte],
@@ -283,7 +286,7 @@ fn same_declarations<DB: sql_traits::traits::DatabaseLike>(
     let mut declared = arms.iter().zip(values).map(|(arm, values)| {
         values
             .iter()
-            .map(|value| declared_column(arm, value, schema, ctes))
+            .map(|value| declared_column(lateral, arm, value, schema, ctes))
             .collect::<Option<Vec<_>>>()
     });
     let Some(Some(first)) = declared.next() else { return Ok(false) };
@@ -328,35 +331,38 @@ fn is_operator_tree(expr: &Expr) -> bool {
 /// the lateral once beside them, or a table whose alias renames its columns.
 fn arm_table(arm: &Select) -> Option<&TableFactor> {
     match arm.from.as_slice() {
-        [TableWithJoins { relation, joins }] if joins.is_empty() => {
-            match relation {
-                TableFactor::Table {
-                    alias,
-                    args: None,
-                    with_hints,
-                    version: None,
-                    with_ordinality: false,
-                    partitions,
-                    json_path: None,
-                    sample: None,
-                    ..
-                } if alias.as_ref().is_none_or(|alias| alias.columns.is_empty())
-                    && with_hints.is_empty()
-                    && partitions.is_empty() =>
-                {
-                    Some(relation)
-                }
-                _ => None,
-            }
+        [TableWithJoins { relation, joins }] if joins.is_empty() && is_bare_table(relation) => {
+            Some(relation)
         }
         _ => None,
     }
 }
 
+/// Whether `factor` is a table read under its own column names.
+fn is_bare_table(factor: &TableFactor) -> bool {
+    matches!(
+        factor,
+        TableFactor::Table {
+            alias,
+            args: None,
+            with_hints,
+            version: None,
+            with_ordinality: false,
+            partitions,
+            json_path: None,
+            sample: None,
+            ..
+        } if alias.as_ref().is_none_or(|alias| alias.columns.is_empty())
+            && with_hints.is_empty()
+            && partitions.is_empty()
+    )
+}
+
 /// The declaration of the column `value` reads where it is
-/// `<relation>.<column>` of the table `arm` reads, `None` where that name
-/// may mean a `WITH` query of `ctes` instead.
+/// `<relation>.<column>` of the table `arm` reads or of one before `lateral`,
+/// `None` where that name may mean a `WITH` query of `ctes` instead.
 fn declared_column<'d, DB: sql_traits::traits::DatabaseLike>(
+    lateral: &Lateral<'_>,
     arm: &Select,
     value: &Expr,
     schema: &'d DB,
@@ -364,13 +370,15 @@ fn declared_column<'d, DB: sql_traits::traits::DatabaseLike>(
 ) -> Option<&'d <DB as DatabaseLike>::Column> {
     let Expr::CompoundIdentifier(parts) = value else { return None };
     let [relation, column] = parts.as_slice() else { return None };
-    let factor = arm_table(arm)?;
+    let factor = arm_table(arm)
+        .into_iter()
+        .chain(lateral.before.iter().flat_map(factors))
+        .find(|factor| exposed_name(factor).is_some_and(|named| same(named, relation)))
+        .filter(|factor| is_bare_table(factor))?;
     let TableFactor::Table { name, .. } = factor else { return None };
-    if !exposed_name(factor).is_some_and(|named| same(named, relation))
-        || matches!(name.0.as_slice(), [only] if only.as_ident().is_some_and(|only| {
-            ctes.iter().any(|cte| same(&cte.alias.name, only))
-        }))
-    {
+    if matches!(name.0.as_slice(), [only] if only.as_ident().is_some_and(|only| {
+        ctes.iter().any(|cte| same(&cte.alias.name, only))
+    })) {
         return None;
     }
     let table = resolve_translation_table(schema, name).ok()??;
@@ -598,12 +606,16 @@ fn is_plain(select: &Select) -> bool {
         .is_continue()
 }
 
-/// Collects the arms of a `UNION ALL` of selects, `None` where `body` is
-/// anything else.
-fn union_all_arms<'q>(body: &'q SetExpr, arms: &mut Vec<&'q Select>) -> Option<()> {
+/// Collects the arms of a `UNION ALL` of selects and `VALUES` lists, `None`
+/// where `body` is anything else.
+fn union_all_arms<'q>(body: &'q SetExpr, arms: &mut Vec<Cow<'q, Select>>) -> Option<()> {
     match body {
         SetExpr::Select(select) => {
-            arms.push(select);
+            arms.push(Cow::Borrowed(select));
+            Some(())
+        }
+        SetExpr::Values(Values { rows, .. }) => {
+            arms.extend(rows.iter().map(|row| Cow::Owned(values_arm(&row.content))));
             Some(())
         }
         SetExpr::SetOperation {
@@ -617,6 +629,22 @@ fn union_all_arms<'q>(body: &'q SetExpr, arms: &mut Vec<&'q Select>) -> Option<(
         }
         _ => None,
     }
+}
+
+/// A row of a `VALUES` list as a select under the names PostgreSQL gives the
+/// list's columns.
+fn values_arm(row: &[Expr]) -> Select {
+    let projection = row
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            SelectItem::ExprWithAlias {
+                expr: value.clone(),
+                alias: Ident::new(format!("column{}", index + 1)),
+            }
+        })
+        .collect();
+    make_simple_select(projection, Vec::new(), None)
 }
 
 /// The names PostgreSQL gives the columns of `arm`, `None` for one it calls
