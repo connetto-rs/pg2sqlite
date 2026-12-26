@@ -40,7 +40,7 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::{RowSecurity, RowStatement},
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
-    utils::walk::{walk_expressions, walk_relations, walk_relations_mut},
+    utils::walk::{walk_expressions, walk_expressions_mut, walk_relations, walk_relations_mut},
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionSecurity, Ident, InTarget, ObjectName, ObjectNamePart,
@@ -99,6 +99,10 @@ pub(crate) const BODY_INVOCATION: &str = "pg_body_invocation";
 
 /// A body invocation whose cancellation decision has latched.
 pub(crate) const BODY_INVOCATION_CANCELLED: &str = "pg_body_invocation_cancelled";
+
+/// The owner of the frame a definer body pushes when the condition it fires
+/// under does not hold.
+const BODY_SKIPPED: &str = "pg_body_skipped";
 
 type Role<DB> = <DB as DatabaseLike>::Role;
 
@@ -331,9 +335,9 @@ pub(crate) fn stack_table() -> Statement {
     Statement::CreateTable(table)
 }
 
-/// Whether `statement` reads or writes [`STACK`].
-pub(crate) fn uses_stack(statement: &Statement) -> bool {
-    walk_relations(statement, |name: &ObjectName| {
+/// Whether `node` reads or writes [`STACK`].
+pub(crate) fn uses_stack<N: sql_traits::utils::walk::Walk>(node: &N) -> bool {
+    walk_relations(node, |name: &ObjectName| {
         if is_stack(name) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     })
     .is_break()
@@ -520,7 +524,7 @@ pub(crate) fn and_system_frames<'s, DB: sql_traits::traits::DatabaseLike>(
 /// [`KEY_ACTION`].
 pub(crate) fn as_key_action(statements: Vec<Statement>) -> Vec<Statement> {
     let mut framed = Vec::with_capacity(statements.len() + 2);
-    framed.push(push(KEY_ACTION, None));
+    framed.push(push(KEY_ACTION));
     framed.extend(statements);
     framed.push(pop(owner_selection(), None));
     framed
@@ -531,7 +535,7 @@ pub(crate) fn as_key_action(statements: Vec<Statement>) -> Vec<Statement> {
 /// which takes the condition of the `IF` a trigger body runs it in.
 pub(crate) fn as_truncation(statements: Vec<Statement>) -> Vec<Statement> {
     let mut framed = Vec::with_capacity(statements.len() + 2);
-    framed.push(push(TRUNCATION, None));
+    framed.push(push(TRUNCATION));
     framed.extend(statements);
     framed.push(pop(owner_selection(), None));
     framed
@@ -783,6 +787,45 @@ pub(crate) fn run_as_owner<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
+/// [`run_as_owner`] for the body of a trigger function whose statements run
+/// under `guard`. A guard asking which body is running asks it of the one
+/// whose write fired the trigger, so the frame the body pushes keeps the
+/// answer for the statements run inside it.
+///
+/// # Errors
+///
+/// Fails as [`run_as_owner`] does.
+pub(crate) fn run_as_fired<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    owner: &Role<DB>,
+    mut statements: Vec<Statement>,
+    guard: Option<&Expr>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<Statement>, Error> {
+    let Some(guard) = guard.filter(|guard| uses_stack(*guard)) else {
+        return run_as_owner(function, owner, statements, schema, options);
+    };
+    let held = running_among(&[owner.name()]);
+    for statement in statements.iter_mut().filter(|statement| !ignores_the_write(statement)) {
+        let _: ControlFlow<()> = walk_expressions_mut(statement, |expression| {
+            if expression == guard {
+                expression.clone_from(&held);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    let owner = ActionOwner::Declared(owner);
+    let refusal = |table: &DB::Table| Some(binding_refusal::<DB>(function, table, owner));
+    let (statements, _) = backed(owner, statements, &refusal, schema, options)?;
+    let frame = crate::impls::expr_helpers::case_when(
+        guard.clone(),
+        string_literal(owner.name()),
+        Some(string_literal(BODY_SKIPPED)),
+    );
+    Ok(framed(&frame, statements, None))
+}
+
 /// Rewrites translated `statements` that run as `owner`, as
 /// [`run_as_owner`] does for a definer body. A table whose policies bind
 /// `owner` and for which `refusal` answers `None` is one the statements hold
@@ -799,7 +842,7 @@ pub(crate) fn run_as<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let (statements, guarded) = backed(owner, statements, refusal, schema, options)?;
-    Ok(framed(owner.name(), statements, guarded, None))
+    Ok(if guarded { framed(&string_literal(owner.name()), statements, None) } else { statements })
 }
 
 /// `statements` reading and writing the backing tables `owner` reaches, and
@@ -897,20 +940,16 @@ pub(crate) fn run_as_firing_owner<DB: sql_traits::traits::DatabaseLike>(
     }
     let refusal = |table: &DB::Table| Some(refusal(table));
     let (statements, guarded) = backed(owner, statements, &refusal, schema, options)?;
-    Ok(framed(owner.name(), statements, guarded, Some(guard)))
+    Ok(if guarded {
+        framed(&string_literal(owner.name()), statements, Some(guard))
+    } else {
+        statements
+    })
 }
 
-/// `statements` with `owner` pushed on [`STACK`] around those that write
-/// when `guarded`, each push and pop under `guard` when given.
-fn framed(
-    owner: &str,
-    statements: Vec<Statement>,
-    guarded: bool,
-    guard: Option<&Expr>,
-) -> Vec<Statement> {
-    if !guarded {
-        return statements;
-    }
+/// `statements` with a frame of `owner` on [`STACK`] around those that raise
+/// no `RAISE(IGNORE)`, each push and pop under `guard` when given.
+fn framed(owner: &Expr, statements: Vec<Statement>, guard: Option<&Expr>) -> Vec<Statement> {
     let mut wrapped = Vec::with_capacity(statements.len() + 2);
     let mut pushed = false;
     for statement in statements {
@@ -918,7 +957,7 @@ fn framed(
         if ignores && pushed {
             wrapped.push(pop(owner_selection(), guard));
         } else if !ignores && !pushed {
-            wrapped.push(push(owner, guard));
+            wrapped.push(push_frame(owner.clone(), guard));
         }
         pushed = !ignores;
         wrapped.push(statement);
@@ -1097,8 +1136,8 @@ pub(crate) fn pop_body_statement() -> Statement {
     pop(super::rls::one_of("owner", &[BODY_STATEMENT, BODY_STATEMENT_SKIPPED]), None)
 }
 
-fn push(owner: &str, guard: Option<&Expr>) -> Statement {
-    push_frame(string_literal(owner), guard)
+fn push(owner: &str) -> Statement {
+    push_frame(string_literal(owner), None)
 }
 
 fn owner_selection() -> Expr {

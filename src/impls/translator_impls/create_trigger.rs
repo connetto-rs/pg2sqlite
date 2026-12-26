@@ -8,10 +8,10 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, ConditionalStatements, CreateTrigger, DropTrigger, Expr, FromTable, Ident,
-        ObjectName, ObjectNamePart, Query, SetExpr, Statement, TableFactor, TableObject,
-        TriggerEvent, TriggerExecBodyType, TriggerObject, TriggerObjectKind, TriggerPeriod, Update,
-        Value, ValueWithSpan,
+        BinaryOperator, CaseWhen, ConditionalStatements, CreateTrigger, DropTrigger, Expr,
+        FromTable, Ident, ObjectName, ObjectNamePart, Query, SetExpr, Statement, TableFactor,
+        TableObject, TriggerEvent, TriggerExecBodyType, TriggerObject, TriggerObjectKind,
+        TriggerPeriod, Update, Value, ValueWithSpan, helpers::attached_token::AttachedToken,
     },
     keywords::Keyword,
     tokenizer::Span,
@@ -415,7 +415,7 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
             emit,
         )?;
         let statements =
-            super::definer::run_as_owner(function, owner, translated, schema, options)?;
+            super::definer::run_as_fired(function, owner, translated, part.guard, schema, options)?;
         return Ok(Some(begin_end(statements, part, options)));
     }
     let firing_owners = firing_owners(table_name, table, schema, options)?;
@@ -597,6 +597,53 @@ pub(crate) fn translate_when<DB: sql_traits::traits::DatabaseLike>(
         rows.unstar(&mut condition, &|_| None, schema)?;
     }
     condition.translate_with_warnings(schema, &options, emit)
+}
+
+/// `condition`, the `WHEN` of a trigger on `table_name`, translated as each
+/// role whose write can fire it reads it, the running bodies choosing among
+/// them. PostgreSQL reads it as the role making the write, which is the owner
+/// of the `SECURITY DEFINER` body or of the foreign key action writing.
+///
+/// # Errors
+///
+/// Fails as the condition's translation and [`firing_owners`] do.
+fn translate_for_writers<DB: sql_traits::traits::DatabaseLike>(
+    condition: &Expr,
+    (table_name, table): (&ObjectName, Option<&DB::Table>),
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    let acting = condition.translate_with_warnings(schema, options, emit)?;
+    let mut owned = Vec::new();
+    for (frames, owner) in firing_owners(table_name, table, schema, options)? {
+        // The acting translation already reported what the condition warns of.
+        let read =
+            condition.translate_with_warnings(schema, &options.with_running_as(owner), &mut |_| {});
+        let result = match read {
+            Ok(read) => read,
+            Err(error) => {
+                match error.denial() {
+                    Some(message) => super::expr::raised_error(message),
+                    None => return Err(error),
+                }
+            }
+        };
+        if result != acting {
+            let condition = super::definer::running_among(&frames);
+            owned.push(CaseWhen { condition, result });
+        }
+    }
+    if owned.is_empty() {
+        return Ok(acting);
+    }
+    Ok(Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: owned,
+        else_result: Some(Box::new(acting)),
+    })
 }
 
 /// The condition a `BEFORE` or `AFTER` trigger translated from PostgreSQL
@@ -952,7 +999,10 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
         }
         let translated_cond = condition
             .as_ref()
-            .map(|cond| cond.translate_with_warnings(schema, options, emit))
+            .map(|condition| {
+                let table = (&normalized_source_table_name, trigger_table);
+                translate_for_writers(condition, table, schema, options, emit)
+            })
             .transpose()?;
         let translated_cond = match options.tested_firing_roles() {
             Some(roles) => for_roles(roles, translated_cond, options),
