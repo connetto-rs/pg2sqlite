@@ -365,6 +365,14 @@ fn boolean_operators_cast_to_text_as_words() {
         "(n ^@ 'w')::text",
         "(ARRAY[s, n] @> ARRAY[s])::text",
         "(ARRAY['ABC'] <@ ARRAY[s])::text",
+        "(ARRAY[s] && ARRAY['ABC'])::text",
+        "(ARRAY[n] && NULL)::text",
+        "'is ' || (ARRAY[s] && ARRAY['ABC'])",
+        "to_jsonb(ARRAY[s] && ARRAY['ABC'])::text",
+        "coalesce(ARRAY[s] && ARRAY['ABC'], false)::text",
+        "(CASE WHEN id > 2 THEN ARRAY[s] && ARRAY['ABC'] END)::text",
+        "(SELECT o.hit::text FROM (SELECT ARRAY[s] && ARRAY['ABC'] AS hit) AS o)",
+        "(CASE WHEN id > 2 THEN s ~ 'l' END)::text",
         "'is ' || (s ~ 'l')",
     ]
     .into_iter()
