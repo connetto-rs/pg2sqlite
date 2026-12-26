@@ -1808,3 +1808,55 @@ fn a_view_read_in_a_definer_body_calls_what_the_owner_may() {
         assert!(refused.contains(&format!("called by {denied}, which lacks EXECUTE")), "{refused}");
     }
 }
+
+/// The view `w` of `own` over `log`, which both acting roles write.
+const LOG_VIEW: &str = "CREATE VIEW w AS SELECT id FROM log;
+    ALTER VIEW w OWNER TO own;
+    GRANT SELECT, INSERT ON w TO alice, bob;";
+
+/// A definer trigger of `own` on `t` writing `log` through `w`.
+const THROUGH_THE_VIEW: &str = "
+CREATE TABLE u (id INT PRIMARY KEY);
+GRANT SELECT, INSERT ON u TO alice, bob;
+GRANT INSERT ON w TO own;
+CREATE FUNCTION through() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN INSERT INTO w (id) VALUES (NEW.id); RETURN NULL; END $$;
+ALTER FUNCTION through() OWNER TO own;
+CREATE TRIGGER through AFTER INSERT ON u FOR EACH ROW EXECUTE FUNCTION through();";
+
+#[test]
+fn a_trigger_fired_through_a_view_runs_as_the_caller() {
+    let named = noting("record", "true", None);
+    let chosen = noting("by_owner", "current_user = 'own'", None);
+    for (triggers, expected) in
+        [(named, "3 record alice, 4 record own"), (chosen, "4 by_owner own")]
+    {
+        let mut connection = replica(&format!(
+            "{LOG_WRITTEN_BY_A_DEFINER_BODY}{LOG_VIEW}{THROUGH_THE_VIEW}{triggers}"
+        ));
+        act_as(Some("alice"));
+        for write in ["INSERT INTO w VALUES (3)", "INSERT INTO u VALUES (4)"] {
+            execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+        }
+        let records: String = query_value(
+            &mut connection,
+            "SELECT group_concat(id || ' ' || who, ', ') FROM audit",
+            [],
+        )
+        .expect("read the records");
+        assert_eq!(records, expected);
+    }
+}
+
+#[test]
+fn a_view_still_writes_what_its_owner_alone_may() {
+    let sql = "CREATE ROLE own BYPASSRLS;
+        CREATE TABLE log (id INT PRIMARY KEY);
+        GRANT SELECT ON log TO alice, bob;
+        GRANT SELECT, INSERT ON log TO own;";
+    let mut connection = replica(&format!("{sql}{LOG_VIEW}"));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO w VALUES (3)", []).expect("own may write log");
+    execute(&mut connection, "INSERT INTO log VALUES (4)", []).expect_err("alice may not");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM log"), 1);
+}

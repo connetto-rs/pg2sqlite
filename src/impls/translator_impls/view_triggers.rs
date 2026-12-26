@@ -1301,7 +1301,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
                 )
             })
         };
-        definer::run_as(owner, translated, &refusal, schema, options)
+        definer::run_through_view(owner, translated, &refusal, schema, options)
     }
 
     /// The table the write lands on when its row-level security policies bind
