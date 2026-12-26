@@ -25,6 +25,7 @@ use crate::{
             create_trigger::{merge_conditions, without_delivery_guard},
             definer::{as_key_action, key_action_statements},
             reentry::{FRAME, MEMBER, ROW, VALUE, marker_table, marks_row, record_table, unmarked},
+            trigger_steps,
         },
     },
 };
@@ -300,7 +301,8 @@ fn body(part: CreateTrigger) -> Vec<Statement> {
 
 impl Frame {
     /// The twins recording the members' `UPDATE OF` columns and the framed
-    /// trigger, named `name`, firing after `event`.
+    /// trigger, named `name`, firing after `event`, last, after the steps it
+    /// runs when it is oversized.
     ///
     /// # Errors
     ///
@@ -347,9 +349,9 @@ impl Frame {
             ));
         }
 
-        let mut statements = vec![record(&records, Member::Frame, None, identity)];
+        let mut units = vec![vec![record(&records, Member::Frame, None, identity)]];
         if !twins.is_empty() {
-            statements.push(ast_builder::update(
+            units.push(vec![ast_builder::update(
                 records.clone(),
                 vec![Assignment {
                     target: AssignmentTarget::ColumnName(columns(&[FRAME]).remove(0)),
@@ -363,54 +365,57 @@ impl Frame {
                         right: Box::new(Member::Frame.code()),
                     },
                 )),
-            ));
+            )]);
         }
         // PostgreSQL runs each BEFORE trigger on the row the previous one
         // returned.
         for (position, member) in maintainers.into_iter().enumerate() {
             let run = run_condition(&records, position, &member, identity).map(|condition| {
-                statements.push(record(&records, Member::Run(position), Some(condition), identity));
+                units.push(vec![record(
+                    &records,
+                    Member::Run(position),
+                    Some(condition),
+                    identity,
+                )]);
                 latest(&records, Member::Run(position), identity)
             });
-            statements.extend(in_order(vec![(body(member.part), run)])?);
+            units.extend(in_order(vec![(body(member.part), run)])?);
         }
-        statements.extend(
-            assigned
-                .iter()
-                .enumerate()
-                .map(|(position, column)| snapshot(&records, &target, column, position, identity)),
-        );
+        units.extend(assigned.iter().enumerate().map(|(position, column)| {
+            vec![snapshot(&records, &target, column, position, identity)]
+        }));
         let mut key_events = super::hidden_referenced_rows::body_statement_keys::record(
             &target, &event, schema, context,
         )?;
         read_written(&mut key_events, &records, &assigned, identity);
-        statements.extend(key_events);
+        units.push(key_events);
         for member in &mut members {
             read_written(&mut member.part.condition, &records, &assigned, identity);
             read_written(&mut member.part.statements, &records, &assigned, identity);
         }
         // PostgreSQL decides every AFTER trigger at the write, before any runs.
         let (decisions, runs) = decide(&records, first_member, members, identity);
-        statements.extend(decisions);
-        statements.extend(in_order(runs)?);
+        units.extend(decisions.into_iter().map(|decision| vec![decision]));
+        units.extend(in_order(runs)?);
         for column in [FRAME, "id"] {
-            statements.push(ast_builder::delete(
+            units.push(vec![ast_builder::delete(
                 records.clone(),
                 Some(equals(identifier(column), frame_id(&records, identity))),
-            ));
+            )]);
         }
 
         // A maintenance write is an UPDATE, so only an UPDATE frame skips one.
         let skip_maintained = matches!(event, TriggerEvent::Update(_));
-        twins.push(ast_builder::trigger(
+        let framed = ast_builder::trigger_definition(
             name,
             target,
             TriggerPeriod::After,
             event,
             true,
             merge_conditions(delivery, skip_maintained.then(|| unmarked(&marker, "OLD", identity))),
-            statements,
-        ));
+            Vec::new(),
+        );
+        twins.extend(trigger_steps::create(framed, units));
         Ok(twins)
     }
 }
@@ -465,23 +470,24 @@ fn run_condition(
 }
 
 /// The statements of `bodies` in order, each body run only where its condition
-/// holds. Key actions following one another run under one frame of the definer
-/// stack, since nothing runs between them.
-pub(crate) fn in_order(bodies: Vec<GuardedBody>) -> Result<Vec<Statement>, Error> {
-    let mut statements = Vec::new();
+/// holds, grouped into the units one program runs whole. Key actions following
+/// one another run under one frame of the definer stack, since nothing runs
+/// between them.
+pub(crate) fn in_order(bodies: Vec<GuardedBody>) -> Result<Vec<Vec<Statement>>, Error> {
+    let mut units = Vec::new();
     let mut bodies = bodies.into_iter().peekable();
     while let Some((body, condition)) = bodies.next() {
         let Some(action) = key_action_statements(&body) else {
-            statements.extend(run_guarded(body, condition.as_ref())?);
+            units.push(run_guarded(body, condition.as_ref())?);
             continue;
         };
-        let mut actions = run_guarded(action.to_vec(), condition.as_ref())?;
+        let mut actions = vec![run_guarded(action.to_vec(), condition.as_ref())?];
         let mut framing = condition;
         while let Some((next, next_condition)) =
             bodies.next_if(|(next, _)| key_action_statements(next).is_some())
         {
             let action = key_action_statements(&next).unwrap_or_default().to_vec();
-            actions.extend(run_guarded(action, next_condition.as_ref())?);
+            actions.push(run_guarded(action, next_condition.as_ref())?);
             // Actions running under different conditions share a frame pushed
             // whether or not one of them runs.
             if next_condition != framing {
@@ -490,11 +496,11 @@ pub(crate) fn in_order(bodies: Vec<GuardedBody>) -> Result<Vec<Statement>, Error
         }
         let mut framed = as_key_action(Vec::new()).into_iter();
         let push = framed.next().into_iter().collect();
-        statements.extend(run_guarded(push, framing.as_ref())?);
-        statements.extend(actions);
-        statements.extend(run_guarded(framed.collect(), framing.as_ref())?);
+        units.push(run_guarded(push, framing.as_ref())?);
+        units.append(&mut actions);
+        units.push(run_guarded(framed.collect(), framing.as_ref())?);
     }
-    Ok(statements)
+    Ok(units)
 }
 
 fn run_guarded(statements: Vec<Statement>, run: Option<&Expr>) -> Result<Vec<Statement>, Error> {

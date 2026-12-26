@@ -8,7 +8,9 @@
 //! [`create_trigger`](super::create_trigger) moves into the body for that
 //! reason, past the conditions every member tests, which stay in the merged
 //! trigger's `WHEN`. A trigger alone on its event keeps a SQLite trigger of its
-//! own, named after it, with the event appended when it fires on several.
+//! own, named after it, with the event appended when it fires on several. A
+//! merged trigger too large for one SQLite program runs its members as the
+//! steps of [`super::trigger_steps`].
 //!
 //! [`Roster`] follows row triggers in statement order. Plain `CREATE TABLE`
 //! declarations can share a rebuild because no parent write observes the
@@ -39,9 +41,9 @@ use sql_traits::{
     utils::{identifier_resolution::is_temporary_schema, walk::walk_relations},
 };
 use sqlparser::ast::{
-    BeginEndStatements, BinaryOperator, ConditionalStatements, CreateTrigger, DropTrigger, Expr,
-    Ident, ObjectName, ObjectNamePart, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject,
-    TriggerObjectKind, TriggerPeriod, UnaryOperator,
+    BinaryOperator, ConditionalStatements, CreateTrigger, DropTrigger, Expr, Ident, ObjectName,
+    ObjectNamePart, SelectItem, SetExpr, Statement, TriggerEvent, TriggerObject, TriggerObjectKind,
+    TriggerPeriod, UnaryOperator,
 };
 
 #[cfg(not(feature = "std"))]
@@ -49,6 +51,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        ast_builder::{self, drop_view},
         object_name::{
             append_suffix, last_ident, quoted_ident, resolve_translation_table, stored_table_name,
             target_object_name, written_ident,
@@ -58,6 +61,7 @@ use crate::{
             hidden_referenced_rows::{is_key_trigger, key_member},
             replica_filled::{moved_row, numbered_key},
             trigger_frame::{Frame, FrameMember, in_order},
+            trigger_steps::{self, is_steps_view, steps_view},
         },
     },
     options::TranslationContext,
@@ -544,6 +548,9 @@ pub(crate) struct TriggerSlots {
     /// The trigger running a slot's key parts on the rows the server
     /// delivers, where the slot's own trigger skips them.
     delivered: BTreeMap<SlotKey, ObjectName>,
+    /// The names of the emitted triggers that may run their members as the
+    /// steps of a view.
+    stepped: BTreeSet<ObjectName>,
 }
 
 /// A key trigger as the translation emitted it, with its slot and the name
@@ -730,19 +737,8 @@ fn stored_declaration<T: TriggerLike>(trigger: &T, schema: &T::DB) -> CreateTrig
             }
         }),
         statements_as: false,
-        statements: (!trigger.statements().is_empty()).then(|| {
-            ConditionalStatements::BeginEnd(BeginEndStatements {
-                statements: trigger.statements().to_vec(),
-                begin_token: crate::impls::ast_builder::keyword_token(
-                    "BEGIN",
-                    sqlparser::keywords::Keyword::BEGIN,
-                ),
-                end_token: crate::impls::ast_builder::keyword_token(
-                    "END",
-                    sqlparser::keywords::Keyword::END,
-                ),
-            })
-        }),
+        statements: (!trigger.statements().is_empty())
+            .then(|| ast_builder::begin_end(trigger.statements().to_vec())),
         characteristics: deferral.map(|deferral| {
             ConstraintCharacteristics {
                 deferrable: Some(deferral != ConstraintDeferral::NotDeferrable),
@@ -832,8 +828,27 @@ impl TriggerSlots {
             }
             self.frames.insert(slot.clone(), twins);
         }
+        self.stepped.insert(name.clone());
         self.names.insert(slot, name);
         Ok(())
+    }
+
+    /// The name of the trigger `created` creates last, recording whether it
+    /// runs steps.
+    fn follow_steps(&mut self, created: &[Statement]) -> Option<ObjectName> {
+        let Some(Statement::CreateTrigger(trigger)) = created.last() else { return None };
+        if created.iter().any(|statement| {
+            matches!(statement, Statement::CreateView(view) if is_steps_view(&view.name))
+        }) {
+            self.stepped.insert(trigger.name.clone());
+        }
+        Some(trigger.name.clone())
+    }
+
+    /// The statements dropping the SQLite trigger `name` and its steps.
+    fn dropped(&mut self, name: ObjectName) -> Vec<Statement> {
+        let steps = self.stepped.remove(&name).then(|| drop_view(steps_view(&name), true));
+        core::iter::once(drop_trigger(name)).chain(steps).collect()
     }
 
     /// The key triggers of `slot`, in the order PostgreSQL runs their keys.
@@ -848,19 +863,19 @@ impl TriggerSlots {
         self.roster.members(slot).len() + self.key_parts(slot).len()
     }
 
-    /// The trigger running the key triggers of `slot` that fire on the rows
-    /// the server delivers, which `delivery` keeps the slot's merged trigger
-    /// from.
+    /// The statements creating the trigger running the key triggers of `slot`
+    /// that fire on the rows the server delivers, which `delivery` keeps the
+    /// slot's merged trigger from, none when no key trigger does.
     fn delivered_twin<DB: sql_traits::traits::DatabaseLike>(
         &self,
         slot: &SlotKey,
         delivery: &Expr,
         schema: &DB,
-    ) -> Result<Option<CreateTrigger>, Error> {
+    ) -> Result<Vec<Statement>, Error> {
         let merged = self.is_framed(slot)
             || (self.member_count(slot) >= 2 && self.merged_when(slot, Some(delivery)).is_some());
         if !merged {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let delivered = Expr::UnaryOp {
             op: UnaryOperator::Not,
@@ -875,12 +890,9 @@ impl TriggerSlots {
                 parts.push(MergedPart { sort: key.sort.clone(), member: &key.part, part, rest });
             }
         }
-        if parts.is_empty() {
-            return Ok(None);
-        }
-        let mut twin = merge(slot, Vec::new(), parts, Some(delivered), schema)?;
-        twin.name = append_suffix(&twin.name, "_delivered");
-        Ok(Some(twin))
+        let Some(first) = parts.first() else { return Ok(Vec::new()) };
+        let name = append_suffix(&slot_trigger_name(slot, first, schema)?, "_delivered");
+        merge(name, slot, Vec::new(), parts, Some(delivered))
     }
 
     /// The SQLite trigger the last translation of `member` gave for `slot`.
@@ -1351,8 +1363,10 @@ impl TriggerSlots {
         let mut unframed = BTreeSet::new();
         for slot in &affected {
             self.pending.remove(slot);
-            statements.extend(self.names.remove(slot).map(drop_trigger));
-            statements.extend(self.delivered.remove(slot).map(drop_trigger));
+            for name in [self.names.remove(slot), self.delivered.remove(slot)].into_iter().flatten()
+            {
+                statements.extend(self.dropped(name));
+            }
             if let Some(twins) = self.frames.remove(slot) {
                 statements.extend(twins.into_iter().map(drop_trigger));
                 unframed.insert(slot.clone());
@@ -1362,8 +1376,8 @@ impl TriggerSlots {
         for slot in affected {
             if self.is_framed(&slot) {
                 let (created, twins) = self.frame(&slot, schema, context)?;
-                if let Some(Statement::CreateTrigger(trigger)) = created.last() {
-                    self.names.insert(slot.clone(), trigger.name.clone());
+                if let Some(name) = self.follow_steps(&created) {
+                    self.names.insert(slot.clone(), name);
                 }
                 statements.extend(created);
                 self.frames.insert(slot.clone(), twins);
@@ -1385,32 +1399,33 @@ impl TriggerSlots {
                         }
                     }
                 }
-                if let Some(created) =
-                    self.unframed_trigger(&slot, delivery.as_ref(), schema, context)?
-                {
-                    self.names.insert(slot.clone(), created.name.clone());
-                    statements.push(Statement::CreateTrigger(created));
+                let created = self.unframed_trigger(&slot, delivery.as_ref(), schema, context)?;
+                if let Some(name) = self.follow_steps(&created) {
+                    self.names.insert(slot.clone(), name);
                 }
+                statements.extend(created);
             }
-            if let Some(delivery) = &delivery
-                && let Some(twin) = self.delivered_twin(&slot, delivery, schema)?
-            {
-                self.delivered.insert(slot, twin.name.clone());
-                statements.push(Statement::CreateTrigger(twin));
+            if let Some(delivery) = &delivery {
+                let twin = self.delivered_twin(&slot, delivery, schema)?;
+                if let Some(name) = self.follow_steps(&twin) {
+                    self.delivered.insert(slot, name);
+                }
+                statements.extend(twin);
             }
         }
         Ok(statements)
     }
 
-    /// The one SQLite trigger running the plain and key triggers of `slot`,
-    /// an unframed slot, in PostgreSQL's order.
+    /// The statements creating the one SQLite trigger running the plain and
+    /// key triggers of `slot`, an unframed slot, in PostgreSQL's order, none
+    /// for an empty slot.
     fn unframed_trigger<DB: sql_traits::traits::DatabaseLike>(
         &self,
         slot: &SlotKey,
         delivery: Option<&Expr>,
         schema: &DB,
         context: &TranslationContext<'_, DB>,
-    ) -> Result<Option<CreateTrigger>, Error> {
+    ) -> Result<Vec<Statement>, Error> {
         let mut parts: Vec<(String, &CreateTrigger, CreateTrigger)> = self
             .roster
             .members(slot)
@@ -1421,13 +1436,13 @@ impl TriggerSlots {
             .collect();
         let keys = self.key_parts(slot);
         match (parts.len(), keys.as_slice()) {
-            (0, []) => return Ok(None),
-            (0, [key]) => return Ok(Some(key.part.clone())),
+            (0, []) => return Ok(Vec::new()),
+            (0, [key]) => return Ok(vec![Statement::CreateTrigger(key.part.clone())]),
             (1, []) => {
                 let (_, member, mut part) = parts.remove(0);
                 part.name = owned_name(&part.name, &trigger_relation_name(member), schema)?;
                 capture_keys(&mut part, schema, context)?;
-                return Ok(Some(part));
+                return Ok(vec![Statement::CreateTrigger(part)]);
             }
             _ => {}
         }
@@ -1452,7 +1467,7 @@ impl TriggerSlots {
         let captures = key_captures(&members[0].part, schema, context)?;
         let shared = if captures.is_empty() { shared_conjuncts(&mut members) } else { None };
         let when = merge_conditions(when, shared);
-        merge(slot, captures, members, when, schema).map(Some)
+        merge(slot_trigger_name(slot, &members[0], schema)?, slot, captures, members, when)
     }
 
     /// The `WHEN` the merged trigger of `slot`, unframed, fires under, the
@@ -1691,16 +1706,26 @@ fn update_columns(part: &impl TriggerLike) -> Vec<String> {
     columns
 }
 
-/// One SQLite trigger running `leading` and then the parts of a slot's
-/// members in the order of `parts`, firing under `when`.
-fn merge<DB: sql_traits::traits::DatabaseLike>(
+/// The SQLite name of the merged trigger of `slot`, `part` being one of its
+/// members.
+fn slot_trigger_name<DB: sql_traits::traits::DatabaseLike>(
+    slot: &SlotKey,
+    part: &MergedPart<'_>,
+    schema: &DB,
+) -> Result<ObjectName, Error> {
+    owned_name(&merged_name(slot), &trigger_relation_name(part.member), schema)
+}
+
+/// The statements creating one SQLite trigger, `name`, last, running `leading`
+/// and then the parts of a slot's members in the order of `parts`, firing
+/// under `when`, after the steps it runs when it is oversized.
+fn merge(
+    name: ObjectName,
     slot: &SlotKey,
     leading: Vec<Statement>,
     parts: Vec<MergedPart<'_>>,
     when: Option<Expr>,
-    schema: &DB,
-) -> Result<CreateTrigger, Error> {
-    let name = owned_name(&merged_name(slot), &trigger_relation_name(parts[0].member), schema)?;
+) -> Result<Vec<Statement>, Error> {
     let columns = update_columns(&parts[0].part);
     if let Some(MergedPart { member, .. }) =
         parts.iter().find(|merged| update_columns(&merged.part) != columns)
@@ -1723,23 +1748,8 @@ fn merge<DB: sql_traits::traits::DatabaseLike>(
         }
         first.get_or_insert(part);
     }
-    let mut statements = leading;
-    statements.extend(in_order(runs)?);
+    let mut units = vec![leading];
+    units.extend(in_order(runs)?);
     let first = first.expect("a merged slot has members");
-    Ok(CreateTrigger {
-        name,
-        condition: when,
-        statements: Some(ConditionalStatements::BeginEnd(BeginEndStatements {
-            begin_token: crate::impls::ast_builder::keyword_token(
-                "BEGIN",
-                sqlparser::keywords::Keyword::BEGIN,
-            ),
-            statements,
-            end_token: crate::impls::ast_builder::keyword_token(
-                "END",
-                sqlparser::keywords::Keyword::END,
-            ),
-        })),
-        ..first
-    })
+    Ok(trigger_steps::create(CreateTrigger { name, condition: when, ..first }, units))
 }
