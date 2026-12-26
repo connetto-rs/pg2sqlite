@@ -1671,3 +1671,58 @@ fn a_key_action_fires_a_trigger_condition_as_the_table_owner() {
             .expect("read the records");
     assert_eq!(seen, "2 by_caller, 1 by_owner");
 }
+
+/// Only `own`, which the definer body on `t` runs as, writes `log`, and only
+/// `own` may call `only_own` and `wanted`.
+const LOG_WRITTEN_BY_ITS_OWNER_ALONE: &str = "
+CREATE ROLE own BYPASSRLS;
+CREATE TABLE t (id INT PRIMARY KEY);
+CREATE TABLE log (id INT PRIMARY KEY);
+CREATE TABLE audit (id INT, who TEXT);
+GRANT SELECT, INSERT ON t TO alice, bob;
+GRANT SELECT ON log, audit TO alice, bob;
+GRANT SELECT, INSERT ON log, audit TO own;
+CREATE FUNCTION only_own() RETURNS TEXT LANGUAGE sql STABLE AS $$ SELECT 'only'::TEXT $$;
+CREATE FUNCTION wanted() RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT true $$;
+REVOKE EXECUTE ON FUNCTION only_own(), wanted() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION only_own(), wanted() TO own;
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN INSERT INTO log (id) VALUES (NEW.id); RETURN NULL; END $$;
+ALTER FUNCTION f() OWNER TO own;
+CREATE TRIGGER go AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO audit VALUES (NEW.id, only_own()); RETURN NULL; END $$;";
+
+/// The acting roles never run the trigger as themselves, so what they may not
+/// call there refuses nothing.
+#[test]
+fn a_trigger_only_a_definer_body_fires_calls_what_its_owner_may() {
+    for condition in ["", "WHEN (wanted())"] {
+        let mut connection = replica(&format!(
+            "{LOG_WRITTEN_BY_ITS_OWNER_ALONE}
+             CREATE TRIGGER record AFTER INSERT ON log FOR EACH ROW {condition}
+                 EXECUTE FUNCTION g();"
+        ));
+        act_as(Some("alice"));
+        execute(&mut connection, "INSERT INTO t VALUES (1)", []).expect("own writes log");
+        let who: String =
+            query_value(&mut connection, "SELECT who FROM audit", []).expect("one record");
+        assert_eq!(who, "only", "{condition}");
+    }
+}
+
+/// A role writing the table itself runs the trigger as itself, and the
+/// translation still refuses the call no such role may make.
+#[test]
+fn a_trigger_an_acting_role_fires_itself_is_still_judged_for_it() {
+    let refused = refusal(
+        &format!(
+            "{LOG_WRITTEN_BY_ITS_OWNER_ALONE}
+             GRANT INSERT ON log TO bob;
+             CREATE TRIGGER record AFTER INSERT ON log FOR EACH ROW EXECUTE FUNCTION g();"
+        ),
+        &options(),
+    );
+    assert!(refused.contains("only_own() cannot be translated"), "{refused}");
+    assert!(refused.contains("bob"), "{refused}");
+}
