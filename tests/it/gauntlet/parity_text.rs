@@ -410,3 +410,211 @@ fn a_volatile_boolean_cast_to_text_is_drawn_once() {
     assert_eq!(rows.len(), 200);
     assert!(rows.iter().all(|row| row == "true" || row == "false"), "{translated}: {rows:?}");
 }
+
+const FLOAT_DDL: &str =
+    "CREATE TABLE measures (id INTEGER PRIMARY KEY, d DOUBLE PRECISION, r REAL);";
+
+/// Each expression over every row of `measures`, compared on both engines.
+fn float_text_mismatches(values: &[(&str, &str)], expressions: &[&str]) -> Vec<String> {
+    let rows: Vec<String> = values
+        .iter()
+        .enumerate()
+        .map(|(id, (double, real))| format!("({id}, {double}, {real})"))
+        .collect();
+    let setup = format!("{FLOAT_DDL} INSERT INTO measures (id, d, r) VALUES {};", rows.join(", "));
+    let options = helpers::deployment::utc_request();
+    let translate = |sql: &str| {
+        BothCatalogs::default()
+            .sql(&utc_script(sql))
+            .expect("parse probe")
+            .translate_to_sql(&options)
+            .map(pg2sqlite::prelude::Script::into_vec)
+            .map_err(|refusal| refusal.to_string())
+    };
+    let mut postgres = postgres_harness::fresh_database();
+    postgres_harness::apply(postgres.connection(), &setup).expect("seed PostgreSQL");
+    let mut sqlite = establish_connection();
+    for statement in translate(&setup).expect("translate the fixture") {
+        diesel::sql_query(&statement)
+            .execute(&mut sqlite)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    expressions
+        .iter()
+        .filter_map(|expression| {
+            let select = format!("SELECT {expression} AS val FROM measures ORDER BY id");
+            let expected = pg_rows(postgres.connection(), &select);
+            assert!(matches!(expected, Outcome::Rows(_)), "PostgreSQL refused {expression}");
+            let actual = translate(&format!("{FLOAT_DDL} {select};")).map(|mut statements| {
+                let translated = statements.pop().expect("the probe emits a statement");
+                (rows_outcome(&mut sqlite, &translated), translated)
+            });
+            (!matches!(&actual, Ok((rows, _)) if *rows == expected))
+                .then(|| format!("{expression}: {expected:?} against {actual:?}"))
+        })
+        .collect()
+}
+
+const FLOAT_VALUES: &[(&str, &str)] = &[
+    ("1", "1"),
+    ("-3", "-3"),
+    ("0", "0"),
+    ("1.5", "1.5"),
+    ("99999", "99999"),
+    ("999999", "999999"),
+    ("1e6", "1e6"),
+    ("1234567", "1234567"),
+    ("16777217", "16777217"),
+    ("1e14", "1e14"),
+    ("999999999999999", "123456.7"),
+    ("1e15", "1e15"),
+    ("-1234567890123456", "-1234567.5"),
+    ("1e16", "1e16"),
+    ("1e20", "1e20"),
+    ("1e-4", "1e-4"),
+    ("1e-5", "1e-5"),
+    ("-1.25e-7", "-1.25e-7"),
+    ("0.1::float8 + 0.2::float8", "0.1::real + 0.2::real"),
+    ("1::float8 / 3", "1::real / 3"),
+    ("1.7976931348623157e308", "3.4028235e38"),
+    ("'Infinity'", "'Infinity'"),
+    ("'-Infinity'", "'-Infinity'"),
+    ("NULL", "NULL"),
+];
+
+/// A float turned into text reads as PostgreSQL's shortest text of it.
+#[test]
+fn floats_turned_into_text_agree() {
+    let mismatches = float_text_mismatches(
+        FLOAT_VALUES,
+        &[
+            "d::text",
+            "CAST(d AS varchar)",
+            "d::varchar(4)",
+            "'x' || d",
+            "d || 'x'",
+            "concat(d, 'x', d)",
+            "concat_ws(',', id, d)",
+            "(CASE WHEN id > 3 THEN d ELSE 2 END)::text",
+            "COALESCE(d, 7)::text",
+            "(SELECT max(o.d) FROM measures o WHERE o.id = measures.id)::text",
+            "r::text",
+            "'x' || r",
+            "concat(r, 'x')",
+        ],
+    );
+    assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+}
+
+/// Computed floats read as the same text, an aggregate included.
+#[test]
+fn computed_floats_turned_into_text_agree() {
+    let mismatches = float_text_mismatches(
+        &[("1", "1"), ("2.5", "2.5"), ("NULL", "NULL")],
+        &[
+            "(d * 2)::text",
+            "(d + id)::text",
+            "(-d)::text",
+            "abs(d)::text",
+            "floor(d)::text",
+            "id::float8::text",
+            "id::real::text",
+            "(id::float8 / 4)::text",
+            "(1e20::float8)::text",
+            "(0.1::float8 + 0.2::float8)::text",
+            "(1e6::real * 3)::text",
+            "(r * 1000000)::text",
+            "(r + 1000000.5)::text",
+            "(SELECT sum(o.d)::text FROM measures o)",
+            "(SELECT avg(o.id::float8)::text FROM measures o)",
+            "sum(d) OVER (ORDER BY id)::text",
+            "(SELECT string_agg(o.d::text, ',' ORDER BY o.id) FROM measures o)",
+        ],
+    );
+    assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+}
+
+/// A draw is read once, so a volatile operand is accepted and every row
+/// prints its own number.
+#[test]
+fn a_volatile_float_cast_to_text_is_drawn_once_per_row() {
+    let mut sqlite = sqlite_conn();
+    for text in ["(random() + 1)::text", "'' || (random() + 1)", "concat(random() + 1)"] {
+        let translated = translate_select(&format!(
+            "WITH RECURSIVE draws(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM draws WHERE i < 50) \
+             SELECT {text} AS val FROM draws"
+        ));
+        let Outcome::Rows(rows) = rows_outcome(&mut sqlite, &translated) else {
+            panic!("SQLite refused {translated}");
+        };
+        assert!(rows.iter().all(|row| row.starts_with("1.")), "{translated}: {rows:?}");
+        let distinct: std::collections::HashSet<_> = rows.iter().collect();
+        assert_eq!(distinct.len(), 50, "{translated}: {rows:?}");
+    }
+    let translated = translate_select("SELECT floor(random() + 3)::float8::text AS val");
+    assert_eq!(
+        rows_outcome(&mut sqlite, &translated),
+        Outcome::Rows(vec!["3".to_string()]),
+        "{translated}"
+    );
+}
+
+/// A CHECK, a generated column and an index take no subquery, so a compound
+/// operand is written in place there.
+#[test]
+fn floats_turned_into_text_agree_where_sqlite_takes_no_subquery() {
+    let ddl = "CREATE TABLE priced (
+                   id INTEGER PRIMARY KEY, d DOUBLE PRECISION, r REAL,
+                   label TEXT GENERATED ALWAYS AS ((d * 2)::text || '/' || (r * 3::real)::text) STORED,
+                   CHECK ((d + 1)::text <> '3'),
+                   CHECK ((r + 1::real)::text <> '3')
+               );
+               CREATE INDEX priced_text ON priced ((d::text));";
+    let insert = "INSERT INTO priced (id, d, r) VALUES
+                      (1, 1, 1), (2, 1e15, 1e6), (3, 0.1, 0.1), (4, NULL, 5), (5, 5e19, 1.5);";
+    let options = helpers::deployment::utc_request();
+    let translate = |sql: &str| {
+        BothCatalogs::default()
+            .sql(&utc_script(sql))
+            .expect("parse")
+            .translate_to_sql(&options)
+            .expect("translate")
+            .into_vec()
+    };
+    let mut postgres = postgres_harness::fresh_database();
+    postgres_harness::apply(postgres.connection(), &format!("{ddl}{insert}")).expect("seed");
+    let mut sqlite = establish_connection();
+    for statement in translate(&format!("{ddl}{insert}")) {
+        diesel::sql_query(&statement)
+            .execute(&mut sqlite)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    let select = "SELECT label AS val FROM priced ORDER BY id";
+    assert_eq!(sqlite_rows(&mut sqlite, select), pg_rows(postgres.connection(), select));
+
+    for refused in ["(6, 2, 1)", "(6, 1, 2)"] {
+        let insert = format!("INSERT INTO priced (id, d, r) VALUES {refused}");
+        assert!(diesel::sql_query(&insert).execute(&mut sqlite).is_err(), "{insert}");
+        assert!(diesel::sql_query(&insert).execute(postgres.connection()).is_err(), "{insert}");
+    }
+}
+
+/// SQLite's `printf` drops the sign of a zero, so `-0` prints `0`.
+#[test]
+fn negative_zero_cast_to_text_loses_its_sign() {
+    let mut postgres = pg_conn();
+    let mut sqlite = sqlite_conn();
+    for zero in ["(0::float8 * -1)::text", "(0::real * -1::real)::text"] {
+        let select = format!("SELECT {zero} AS val");
+        assert_eq!(
+            pg_rows(postgres.connection(), &select),
+            Outcome::Rows(vec!["-0".to_string()]),
+            "{zero}"
+        );
+        assert_eq!(
+            sqlite_rows(&mut sqlite, &translate_select(&select)),
+            Outcome::Rows(vec!["0".to_string()]),
+            "{zero}"
+        );
+    }
+}

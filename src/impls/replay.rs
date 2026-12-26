@@ -9,7 +9,10 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{traits::FunctionLike, utils::walk::walk};
+use sql_traits::{
+    traits::FunctionLike,
+    utils::walk::{Walk, walk},
+};
 use sqlparser::ast::{
     Expr, Function, FunctionBehavior, InTarget, ObjectName, Query, SetExpr, TableFactor, Visitor,
 };
@@ -90,15 +93,15 @@ pub(crate) fn is_replayable<DB: sql_traits::traits::DatabaseLike>(
     check.replayable
 }
 
-/// True when every call `query` makes answers what it answered the first
+/// True when every call `node` makes answers what it answered the first
 /// time, the relations it reads aside, so reading it again in the same
 /// statement reads the same rows wherever the relations it reads do.
 pub(crate) fn calls_replay<DB: sql_traits::traits::DatabaseLike>(
-    query: &Query,
+    node: &impl Walk,
     options: &TranslationContext<'_, DB>,
 ) -> bool {
     let mut check = CallCheck { check: ReplayCheck { options, replayable: true } };
-    let _: ControlFlow<()> = walk(query, &mut check);
+    let _: ControlFlow<()> = walk(node, &mut check);
     check.check.replayable
 }
 

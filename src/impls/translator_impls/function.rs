@@ -466,8 +466,8 @@ fn round_to_multiple_of_ten(value: Expr, scale: u32, digits: u32) -> Expr {
 }
 
 /// One argument of `concat` or `concat_ws`, with a value held as minor units
-/// rendered as the decimal PostgreSQL renders, and a uuid stored as its 16
-/// bytes as its text.
+/// rendered as the decimal PostgreSQL renders, a uuid stored as its 16 bytes
+/// as its text, and a float as PostgreSQL prints it.
 ///
 /// `concat(100.00, 'x')` answers `100.00x` on the server, where the stored
 /// count concatenated as `10000x`.
@@ -480,6 +480,9 @@ fn concatenated_operand<DB: sql_traits::traits::DatabaseLike>(
     if let Some(text) =
         crate::impls::translator_impls::uuid::uuid_as_text(expr, schema, options, emit)?
     {
+        return Ok(text);
+    }
+    if let Some(text) = crate::impls::float_text::float_as_text(expr, schema, options, emit)? {
         return Ok(text);
     }
     let translated = expr.translate_with_warnings(schema, options, emit)?;

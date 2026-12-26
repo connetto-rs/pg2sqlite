@@ -4190,6 +4190,21 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         }
     }
 
+    if *op == BinaryOperator::StringConcat {
+        let left_text = crate::impls::float_text::float_as_text(left, schema, options, emit)?;
+        let right_text = crate::impls::float_text::float_as_text(right, schema, options, emit)?;
+        if left_text.is_some() || right_text.is_some() {
+            let mut rendered = |side: &Expr, text: Option<Expr>| {
+                text.map_or_else(|| side.translate_with_warnings(schema, options, emit), Ok)
+            };
+            return Ok(Expr::BinaryOp {
+                left: Box::new(rendered(left, left_text)?),
+                op: BinaryOperator::StringConcat,
+                right: Box::new(rendered(right, right_text)?),
+            });
+        }
+    }
+
     // `||` over a value held as minor units renders the decimal PostgreSQL
     // renders, since the stored integer would concatenate as its own count:
     // `100.00 || 'x'` answered `10000x`. Two numeric operands are refused,
@@ -5377,6 +5392,12 @@ impl TranslateUnfinished for Expr {
                             op: BinaryOperator::Divide,
                             right: Box::new(number_literal(&10_i128.pow(scale).to_string())),
                         })));
+                    }
+                    if matches!(translated_type, sqlparser::ast::DataType::Text)
+                        && let Some(text) =
+                            crate::impls::float_text::float_as_text(expr, schema, options, emit)?
+                    {
+                        return Ok(text);
                     }
                     // A boolean rendered as text reads `true` or `false` in
                     // PostgreSQL, and the translated integer would give `1`.
