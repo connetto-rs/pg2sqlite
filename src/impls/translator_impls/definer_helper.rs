@@ -580,6 +580,19 @@ impl SharedSets {
         name
     }
 
+    /// Whether one of the items is called `name`.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.items.borrow().iter().any(|item| item.alias.name.value == name)
+    }
+
+    /// The columns and the query of the item called `name`.
+    pub(crate) fn set(&self, name: &str) -> Option<(Vec<Ident>, Query)> {
+        let items = self.items.borrow();
+        let item = items.iter().find(|item| item.alias.name.value == name)?;
+        let columns = item.alias.columns.iter().map(|column| column.name.clone()).collect();
+        Some((columns, (*item.query).clone()))
+    }
+
     /// Whether `query` reads one of the items.
     pub(crate) fn is_read_by(&self, query: &Query) -> bool {
         let mut read = Vec::new();

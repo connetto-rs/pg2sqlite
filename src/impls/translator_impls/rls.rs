@@ -65,6 +65,7 @@ use crate::{
         },
         replay::{is_replayable, reject_duplicated_operand},
         role_arms::{self, Arm, Arms},
+        role_merge::merged,
         role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test, unless_roles},
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
         session_variable,
@@ -726,7 +727,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
             *bound = bound.without(&closed);
         }
     }
-    let restrictive: Vec<Expr> = by_roles(restrictive)
+    let restrictive: Vec<Expr> = by_roles(merged(restrictive, options))
         .into_iter()
         .flat_map(|(bound, terms)| {
             if bound.is_every() {
@@ -743,7 +744,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         .then(|| role_test(&open, options))
         .flatten()
         .into_iter()
-        .chain(by_roles(permissive).into_iter().flat_map(|(bound, terms)| {
+        .chain(by_roles(merged(permissive, options)).into_iter().flat_map(|(bound, terms)| {
             if bound.is_every() {
                 return terms;
             }
@@ -900,7 +901,7 @@ fn translate_term<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// `conditions` joined by `op`, `None` where there is none.
-fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
+pub(crate) fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
     conditions.into_iter().reduce(|left, right| {
         Expr::BinaryOp { left: Box::new(left), op: op.clone(), right: Box::new(right) }
     })
