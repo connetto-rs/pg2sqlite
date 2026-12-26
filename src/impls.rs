@@ -12,6 +12,7 @@ pub(crate) mod emitted_namespace;
 pub(crate) mod enum_type;
 pub(crate) mod expr_helpers;
 pub(crate) mod expression_type;
+pub(crate) mod float_text;
 pub(crate) mod function_helpers;
 pub(crate) mod helper_functions;
 pub(crate) mod helper_tables;
