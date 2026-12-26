@@ -6,6 +6,7 @@
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
+use pg2sqlite::prelude::{ArrayRepresentation, RegexFunctions};
 use postgres_harness::Outcome;
 
 use crate::{
@@ -252,4 +253,57 @@ fn boolean_cast_to_text_translates_correctly() {
         pg_rows(pg.connection(), pg_sql),
         "CAST(TRUE AS TEXT) must agree after translation"
     );
+}
+
+/// A call to a function the options name and a walk over an array answer the
+/// same value each time, so a lowering may write them twice.
+#[test]
+fn a_repeated_operand_may_call_configured_functions_and_walk_arrays() {
+    let regex = RegexFunctions::new("pg_regex_match");
+    let options = helpers::case_fold_functions::with_functions(
+        helpers::jsonb_functions::with_functions(helpers::deployment::utc_request()),
+    )
+    .with_regex_functions(regex.clone())
+    .with_array_representation(ArrayRepresentation::Json);
+    let translate = |expression: &str| {
+        BothCatalogs::default()
+            .sql(&utc_script(&format!(
+                "{TABLE_DDL} SELECT ({expression})::text AS val FROM text_parity ORDER BY id;"
+            )))
+            .expect("parse probe")
+            .translate_to_sql(&options)
+            .map(|script| script.into_vec().pop().expect("the probe emits a statement"))
+            .map_err(|error| error.to_string())
+    };
+    let mut pg = pg_conn();
+    let mut sqlite = sqlite_conn();
+    regex.register(&mut sqlite).expect("register the regex function");
+
+    for expression in [
+        "left(lower(s), 2)",
+        "right(upper(n), 2)",
+        "left(lower(s), id - 3)",
+        "left(CASE WHEN s ~ 'l' THEN s ELSE 'none' END, 2)",
+        "jsonb_array_length(to_jsonb(ARRAY[s, n]))",
+        "left(array_to_string(ARRAY[s, n], ','), 7)",
+        "left(CASE WHEN ARRAY[s] && ARRAY[n, 'ABC'] THEN s ELSE 'none' END, 2)",
+    ] {
+        let translated = translate(expression)
+            .unwrap_or_else(|refusal| panic!("{expression} is refused: {refusal}"));
+        let expected = pg_rows(
+            pg.connection(),
+            &format!("SELECT ({expression})::text AS val FROM text_parity ORDER BY id"),
+        );
+        assert!(matches!(expected, Outcome::Rows(_)), "PostgreSQL refused {expression}");
+        assert_eq!(rows_outcome(&mut sqlite, &translated), expected, "{expression}: {translated}");
+    }
+
+    for expression in [
+        "left(lower(random()::text), 2)",
+        "left(array_to_string(ARRAY[random()::text], ','), 2)",
+        "left((SELECT max(s) FROM text_parity), 2)",
+    ] {
+        let refusal = translate(expression).expect_err(expression);
+        assert!(refusal.contains("reads"), "{expression}: {refusal}");
+    }
 }
