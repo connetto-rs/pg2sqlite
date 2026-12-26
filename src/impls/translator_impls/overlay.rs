@@ -53,12 +53,15 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
-    CreateTable, CreateTrigger, DataType, DropTrigger, Expr, ObjectName, ObjectNamePart,
-    SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableConstraint, TriggerEvent,
-    TriggerPeriod, UnaryOperator,
+    CreateTable, CreateTrigger, DataType, DropTrigger, Expr, Ident, ObjectName, ObjectNamePart,
+    ObjectType, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableConstraint,
+    TriggerEvent, TriggerPeriod, UnaryOperator,
 };
 
-use super::reentry;
+use super::{
+    reentry,
+    trigger_steps::{is_steps_view, steps_view},
+};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -69,7 +72,7 @@ use crate::{
         function_helpers::{integer_literal, simple_function_expr},
         object_name::{
             append_suffix, last_ident, last_ident_value_or_display, quoted_ident,
-            resolve_translation_table,
+            resolve_translation_table, strip_folded_suffix,
         },
         privileges::has_backing_table,
         query_builder::{
@@ -850,6 +853,57 @@ fn append_storage(current: &ObjectName, rows: &str, storage: &str) -> ObjectName
     renamed
 }
 
+/// The statements of `emitted` creating the view the steps of the trigger
+/// `runner`, on an overlaid table's storage, fire on and its triggers, copied
+/// under `suffix` with every relation renamed by `rename`.
+fn steps_copy(
+    emitted: &[Statement],
+    runner: &ObjectName,
+    suffix: &str,
+    rename: &impl Fn(&mut ObjectName),
+) -> Vec<Statement> {
+    let steps = folded(&steps_view(runner));
+    let mut copies = Vec::new();
+    for statement in emitted {
+        let runs = match statement {
+            Statement::CreateView(view) => folded(&view.name) == steps,
+            Statement::CreateTrigger(step) => folded(&step.table_name) == steps,
+            _ => false,
+        };
+        if !runs {
+            continue;
+        }
+        let mut copy = statement.clone();
+        let _ = walk_relations_mut(&mut copy, |relation| {
+            rename(relation);
+            ControlFlow::<()>::Continue(())
+        });
+        match (&mut copy, statement) {
+            (Statement::CreateView(copy), Statement::CreateView(view)) => {
+                copy.name = append_suffix(&view.name, suffix);
+                copies.push(ast_builder::drop_view(copy.name.clone(), true));
+            }
+            (Statement::CreateTrigger(copy), Statement::CreateTrigger(step)) => {
+                copy.name = append_suffix(&step.name, suffix);
+                copy.table_name = append_suffix(&step.table_name, suffix);
+            }
+            _ => {}
+        }
+        copies.push(copy);
+    }
+    copies
+}
+
+/// Whether `name` names the copy of a view steps fire on.
+pub(crate) fn is_steps_copy(name: &ObjectName) -> bool {
+    last_ident(name).is_some_and(|name| {
+        [COPY_SUFFIX, REVIVAL_SUFFIX].into_iter().any(|suffix| {
+            strip_folded_suffix(&name.value, suffix)
+                .is_some_and(|view| is_steps_view(&ObjectName::from(Ident::new(view))))
+        })
+    })
+}
+
 /// One overlaid table as the triggers on its storage name it.
 struct Mirrored {
     /// The table's name, which its marker tables are named after.
@@ -901,6 +955,17 @@ impl OverlayMirrors {
         let mut followed = Vec::with_capacity(emitted.len());
         for statement in emitted.drain(..) {
             let extra = match &statement {
+                Statement::Drop { object_type: ObjectType::View, names, .. } => {
+                    names
+                        .iter()
+                        .filter(|name| is_steps_view(name))
+                        .flat_map(|name| {
+                            [COPY_SUFFIX, REVIVAL_SUFFIX].into_iter().map(move |suffix| {
+                                ast_builder::drop_view(append_suffix(name, suffix), true)
+                            })
+                        })
+                        .collect()
+                }
                 Statement::CreateTrigger(trigger) => {
                     let mirrored = last_ident(&trigger.table_name)
                         .and_then(|table| tables.get(&table.value.to_ascii_lowercase()));
@@ -911,14 +976,17 @@ impl OverlayMirrors {
                                 Some(TriggerPeriod::Before | TriggerPeriod::After)
                             ) =>
                         {
-                            let copies = copies_of(trigger, mirrored);
+                            let copies = copies_of(trigger, mirrored, &followed);
                             self.copies.insert(
                                 folded(&trigger.name),
                                 copies
                                     .iter()
                                     .filter_map(|copy| {
                                         match copy {
-                                            Statement::CreateTrigger(copy) => {
+                                            Statement::CreateTrigger(copy)
+                                                if copy.period
+                                                    != Some(TriggerPeriod::InsteadOf) =>
+                                            {
                                                 Some(copy.name.clone())
                                             }
                                             _ => None,
@@ -996,8 +1064,13 @@ fn mirrored_tables<DB: sql_traits::traits::DatabaseLike>(
 /// The copies of `trigger`, a trigger on an overlaid table's storage, on the
 /// overlay: each firing on the overlay write that stands for the trigger's
 /// event, with the storage and the marker tables in its body renamed to the
-/// overlay's.
-fn copies_of(trigger: &CreateTrigger, mirrored: &Mirrored) -> Vec<Statement> {
+/// overlay's. A copy runs its own copy of the steps the trigger runs, which
+/// `emitted` creates.
+fn copies_of(
+    trigger: &CreateTrigger,
+    mirrored: &Mirrored,
+    emitted: &[Statement],
+) -> Vec<Statement> {
     let Some(event) = trigger.events.first() else { return Vec::new() };
     let tombstone = || vec![quoted_ident(TOMBSTONE)];
     let fresh_key = not(exists(
@@ -1047,9 +1120,20 @@ fn copies_of(trigger: &CreateTrigger, mirrored: &Mirrored) -> Vec<Statement> {
     .into_iter()
     .map(|(from, to)| (folded(&from), to))
     .collect();
+    let rename = |relation: &mut ObjectName| {
+        let relation_name = folded(relation);
+        if relation_name == storage {
+            *relation = overlay.clone();
+        } else if let Some((_, renamed)) =
+            markers.iter().find(|(marker, _)| *marker == relation_name)
+        {
+            *relation = renamed.clone();
+        }
+    };
     mappings
         .into_iter()
-        .map(|(suffix, event, mapping)| {
+        .flat_map(|(suffix, event, mapping)| {
+            let mut copies = steps_copy(emitted, &trigger.name, suffix, &rename);
             let mut copy = trigger.clone();
             copy.name = append_suffix(&trigger.name, suffix);
             copy.table_name = overlay.clone();
@@ -1057,13 +1141,10 @@ fn copies_of(trigger: &CreateTrigger, mirrored: &Mirrored) -> Vec<Statement> {
             // The mapping reads the storage itself, so it joins after the
             // renaming.
             let _ = walk_relations_mut(&mut copy, |relation| {
-                let relation_name = folded(relation);
-                if relation_name == storage {
-                    *relation = overlay.clone();
-                } else if let Some((_, renamed)) =
-                    markers.iter().find(|(marker, _)| *marker == relation_name)
-                {
-                    *relation = renamed.clone();
+                if is_steps_view(relation) {
+                    *relation = append_suffix(relation, suffix);
+                } else {
+                    rename(relation);
                 }
                 ControlFlow::<()>::Continue(())
             });
@@ -1071,7 +1152,8 @@ fn copies_of(trigger: &CreateTrigger, mirrored: &Mirrored) -> Vec<Statement> {
                 Some(condition) => all([mapping, nested(condition)]),
                 None => mapping,
             });
-            Statement::CreateTrigger(copy)
+            copies.push(Statement::CreateTrigger(copy));
+            copies
         })
         .collect()
 }

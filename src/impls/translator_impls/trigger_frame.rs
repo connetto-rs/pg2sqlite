@@ -8,7 +8,8 @@
 use sql_traits::utils::walk::{WalkMut, walk_expressions_mut};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ConditionalStatements, CreateTrigger, Expr,
-    Ident, ObjectName, ObjectNamePart, SetExpr, Statement, TriggerEvent, TriggerPeriod,
+    Ident, LimitClause, ObjectName, ObjectNamePart, OrderBy, OrderByExpr, OrderByKind,
+    OrderByOptions, OrderBySort, SetExpr, Statement, TriggerEvent, TriggerPeriod,
 };
 
 #[cfg(not(feature = "std"))]
@@ -22,7 +23,9 @@ use crate::{
         translator_impls::{
             condition_injection::inject_condition_into_dml_statement,
             create_trigger::{merge_conditions, without_delivery_guard},
+            definer::{as_key_action, key_action_statements},
             reentry::{FRAME, MEMBER, ROW, VALUE, marker_table, marks_row, record_table, unmarked},
+            trigger_steps,
         },
     },
 };
@@ -32,7 +35,14 @@ pub(crate) struct FrameMember {
     /// The name of its `BEFORE UPDATE OF` twin.
     pub(crate) twin: ObjectName,
     pub(crate) part: CreateTrigger,
+    /// Whether it keeps the referenced side of a foreign key, whose condition
+    /// answers alike however often it is read.
+    pub(crate) keeps_key: bool,
 }
+
+/// A trigger's statements with the condition they run under, none when they
+/// always run.
+type GuardedBody = (Vec<Statement>, Option<Expr>);
 
 /// A table's framed `AFTER UPDATE` slot.
 pub(crate) struct Frame {
@@ -57,7 +67,7 @@ enum Member {
     Frame,
     /// The `UPDATE` named a column the trigger at this position fires on.
     Named(usize),
-    /// The trigger at this position runs in the frame.
+    /// Whether the trigger at this position runs in the frame.
     Run(usize),
     /// The value the assigned column at this position holds after the
     /// maintainers' writes.
@@ -135,19 +145,41 @@ fn recorded(records: &ObjectName, member: Member, identity: &str) -> Expr {
     }
 }
 
-/// Records `member` for the row, in the current frame when `framed`.
-fn record(
-    records: &ObjectName,
-    member: Member,
-    framed: bool,
-    condition: Option<Expr>,
-    identity: &str,
-) -> Statement {
+/// What the current frame recorded for `member`, a value every frame records
+/// before reading it. A frame nested on the row has deleted its records by the
+/// time the one around it reads its own, so the latest record is the current
+/// frame's.
+fn latest(records: &ObjectName, member: Member, identity: &str) -> Expr {
+    let mut query = crate::impls::query_builder::single_expr_query(
+        identifier(VALUE),
+        from_relation(plain_table_factor(records.clone())),
+        Some(and(marks_row("NEW", identity), equals(identifier(MEMBER), member.code()))),
+    );
+    query.order_by = Some(OrderBy {
+        kind: OrderByKind::Expressions(vec![OrderByExpr {
+            expr: identifier("id"),
+            options: OrderByOptions { sort: Some(OrderBySort::Desc), nulls_first: None },
+            with_fill: None,
+        }]),
+        interpolate: None,
+        siblings: false,
+    });
+    query.limit_clause = Some(LimitClause::LimitOffset {
+        limit: Some(Expr::Value(sqlparser::ast::Value::Number("1".to_string(), false).into())),
+        offset: None,
+        limit_by: Vec::new(),
+    });
+    Expr::Subquery(Box::new(query))
+}
+
+/// Records `member` for the row, with the `value` the current frame holds for
+/// it, or for a frame to claim when there is none.
+fn record(records: &ObjectName, member: Member, value: Option<Expr>, identity: &str) -> Statement {
     let mut values = vec![new_rowid(identity), member.code()];
     let mut targets = vec![ROW, MEMBER];
-    if framed {
-        values.push(frame_id(records, identity));
-        targets.push(FRAME);
+    if let Some(value) = value {
+        values.extend([value, frame_id(records, identity)]);
+        targets.extend([VALUE, FRAME]);
     }
     ast_builder::insert(
         records.clone(),
@@ -157,7 +189,7 @@ fn record(
             SetExpr::Select(Box::new(make_simple_select(
                 ast_builder::select_items(values),
                 Vec::new(),
-                condition,
+                None,
             ))),
         ),
     )
@@ -205,14 +237,7 @@ fn read_written<V: WalkMut>(
             && let Some(position) =
                 assigned.iter().position(|assigned| assigned.eq_ignore_ascii_case(&column.value))
         {
-            *expr = subquery(
-                identifier(VALUE),
-                records,
-                and(
-                    equals(identifier(FRAME), frame_id(records, identity)),
-                    equals(identifier(MEMBER), Member::Written(position).code()),
-                ),
-            );
+            *expr = latest(records, Member::Written(position), identity);
         }
         core::ops::ControlFlow::<()>::Continue(())
     });
@@ -220,7 +245,7 @@ fn read_written<V: WalkMut>(
 
 /// `statement` run only where `condition` holds, an `INSERT ... VALUES` split
 /// into one `INSERT ... SELECT` per row.
-pub(crate) fn guarded(statement: Statement, condition: &Expr) -> Result<Vec<Statement>, Error> {
+fn guarded(statement: Statement, condition: &Expr) -> Result<Vec<Statement>, Error> {
     let rows = match &statement {
         Statement::Insert(insert) => {
             match insert.source.as_deref().map(|source| source.body.as_ref()) {
@@ -276,7 +301,8 @@ fn body(part: CreateTrigger) -> Vec<Statement> {
 
 impl Frame {
     /// The twins recording the members' `UPDATE OF` columns and the framed
-    /// trigger, named `name`, firing after `event`.
+    /// trigger, named `name`, firing after `event`, last, after the steps it
+    /// runs when it is oversized.
     ///
     /// # Errors
     ///
@@ -319,13 +345,13 @@ impl Frame {
                 TriggerEvent::Update(named_columns.to_vec()),
                 true,
                 merge_conditions(delivery.clone(), Some(unmarked(&marker, "OLD", identity))),
-                vec![record(&records, Member::Named(position), false, None, identity)],
+                vec![record(&records, Member::Named(position), None, identity)],
             ));
         }
 
-        let mut statements = vec![record(&records, Member::Frame, false, None, identity)];
+        let mut units = vec![vec![record(&records, Member::Frame, None, identity)]];
         if !twins.is_empty() {
-            statements.push(ast_builder::update(
+            units.push(vec![ast_builder::update(
                 records.clone(),
                 vec![Assignment {
                     target: AssignmentTarget::ColumnName(columns(&[FRAME]).remove(0)),
@@ -339,90 +365,142 @@ impl Frame {
                         right: Box::new(Member::Frame.code()),
                     },
                 )),
-            ));
+            )]);
         }
         // PostgreSQL runs each BEFORE trigger on the row the previous one
         // returned.
         for (position, member) in maintainers.into_iter().enumerate() {
-            let (decision, run) = decide(&records, position, &member, identity);
-            statements.extend(decision);
-            statements.extend(run_guarded(body(member.part), run.as_ref())?);
+            let run = run_condition(&records, position, &member, identity).map(|condition| {
+                units.push(vec![record(
+                    &records,
+                    Member::Run(position),
+                    Some(condition),
+                    identity,
+                )]);
+                latest(&records, Member::Run(position), identity)
+            });
+            units.extend(in_order(vec![(body(member.part), run)])?);
         }
-        statements.extend(
-            assigned
-                .iter()
-                .enumerate()
-                .map(|(position, column)| snapshot(&records, &target, column, position, identity)),
-        );
+        units.extend(assigned.iter().enumerate().map(|(position, column)| {
+            vec![snapshot(&records, &target, column, position, identity)]
+        }));
         let mut key_events = super::hidden_referenced_rows::body_statement_keys::record(
             &target, &event, schema, context,
         )?;
         read_written(&mut key_events, &records, &assigned, identity);
-        statements.extend(key_events);
+        units.push(key_events);
         for member in &mut members {
             read_written(&mut member.part.condition, &records, &assigned, identity);
             read_written(&mut member.part.statements, &records, &assigned, identity);
         }
         // PostgreSQL decides every AFTER trigger at the write, before any runs.
-        let decided: Vec<_> = members
-            .iter()
-            .enumerate()
-            .map(|(index, member)| decide(&records, first_member + index, member, identity))
-            .collect();
-        let mut runs = Vec::with_capacity(decided.len());
-        for (decision, run) in decided {
-            statements.extend(decision);
-            runs.push(run);
-        }
-        for (member, run) in members.into_iter().zip(runs) {
-            statements.extend(run_guarded(body(member.part), run.as_ref())?);
-        }
+        let (decisions, runs) = decide(&records, first_member, members, identity);
+        units.extend(decisions.into_iter().map(|decision| vec![decision]));
+        units.extend(in_order(runs)?);
         for column in [FRAME, "id"] {
-            statements.push(ast_builder::delete(
+            units.push(vec![ast_builder::delete(
                 records.clone(),
                 Some(equals(identifier(column), frame_id(&records, identity))),
-            ));
+            )]);
         }
 
         // A maintenance write is an UPDATE, so only an UPDATE frame skips one.
         let skip_maintained = matches!(event, TriggerEvent::Update(_));
-        twins.push(ast_builder::trigger(
+        let framed = ast_builder::trigger_definition(
             name,
             target,
             TriggerPeriod::After,
             event,
             true,
             merge_conditions(delivery, skip_maintained.then(|| unmarked(&marker, "OLD", identity))),
-            statements,
-        ));
+            Vec::new(),
+        );
+        twins.extend(trigger_steps::create(framed, units));
         Ok(twins)
     }
 }
 
-/// The record that the trigger `member`, at `position`, runs in this frame and
-/// the condition its statements run under, none when it always runs.
+/// The statements recording whether each of `members`, the first at position
+/// `first`, runs in the current frame, and each member's body with the
+/// condition it runs under. The keys firing under one condition share a record.
 fn decide(
+    records: &ObjectName,
+    first: usize,
+    members: Vec<FrameMember>,
+    identity: &str,
+) -> (Vec<Statement>, Vec<GuardedBody>) {
+    let mut decisions = Vec::new();
+    let mut runs = Vec::with_capacity(members.len());
+    let mut shared: Vec<(Expr, Member)> = Vec::new();
+    for (position, member) in (first..).zip(members) {
+        let run = run_condition(records, position, &member, identity).map(|condition| {
+            let held = shared
+                .iter()
+                .find(|(decided, _)| member.keeps_key && *decided == condition)
+                .map(|(_, held)| *held);
+            let decision = held.unwrap_or_else(|| {
+                let own = Member::Run(position);
+                decisions.push(record(records, own, Some(condition.clone()), identity));
+                if member.keeps_key {
+                    shared.push((condition, own));
+                }
+                own
+            });
+            latest(records, decision, identity)
+        });
+        runs.push((body(member.part), run));
+    }
+    (decisions, runs)
+}
+
+/// The condition the statements of the trigger `member`, at `position`, run
+/// under, none when they always run.
+fn run_condition(
     records: &ObjectName,
     position: usize,
     member: &FrameMember,
     identity: &str,
-) -> (Option<Statement>, Option<Expr>) {
+) -> Option<Expr> {
     let claimed = (!named_columns(&member.part).is_empty())
         .then(|| recorded(records, Member::Named(position), identity));
-    let condition = match (member.part.condition.clone(), claimed) {
+    match (member.part.condition.clone(), claimed) {
         (Some(condition), Some(claimed)) => Some(and(condition, claimed)),
         (condition, claimed) => condition.or(claimed),
-    };
-    match condition {
-        None => (None, None),
-        Some(condition) => {
-            let run = Member::Run(position);
-            (
-                Some(record(records, run, true, Some(condition), identity)),
-                Some(recorded(records, run, identity)),
-            )
-        }
     }
+}
+
+/// The statements of `bodies` in order, each body run only where its condition
+/// holds, grouped into the units one program runs whole. Key actions following
+/// one another run under one frame of the definer stack, since nothing runs
+/// between them.
+pub(crate) fn in_order(bodies: Vec<GuardedBody>) -> Result<Vec<Vec<Statement>>, Error> {
+    let mut units = Vec::new();
+    let mut bodies = bodies.into_iter().peekable();
+    while let Some((body, condition)) = bodies.next() {
+        let Some(action) = key_action_statements(&body) else {
+            units.push(run_guarded(body, condition.as_ref())?);
+            continue;
+        };
+        let mut actions = vec![run_guarded(action.to_vec(), condition.as_ref())?];
+        let mut framing = condition;
+        while let Some((next, next_condition)) =
+            bodies.next_if(|(next, _)| key_action_statements(next).is_some())
+        {
+            let action = key_action_statements(&next).unwrap_or_default().to_vec();
+            actions.push(run_guarded(action, next_condition.as_ref())?);
+            // Actions running under different conditions share a frame pushed
+            // whether or not one of them runs.
+            if next_condition != framing {
+                framing = None;
+            }
+        }
+        let mut framed = as_key_action(Vec::new()).into_iter();
+        let push = framed.next().into_iter().collect();
+        units.push(run_guarded(push, framing.as_ref())?);
+        units.append(&mut actions);
+        units.push(run_guarded(framed.collect(), framing.as_ref())?);
+    }
+    Ok(units)
 }
 
 fn run_guarded(statements: Vec<Statement>, run: Option<&Expr>) -> Result<Vec<Statement>, Error> {

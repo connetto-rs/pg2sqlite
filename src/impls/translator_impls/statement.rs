@@ -626,8 +626,12 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
         written,
     );
     let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
+    let after_policies = rls_statements.iter().flatten().any(|statement| {
+        matches!(statement, Statement::CreateTrigger(guard) if super::rls::judges_stored_row(guard))
+    });
     let (checked_table, enforced) = check_triggers::split(
         create_table,
+        after_policies,
         (schema, written),
         scoped.as_ref().unwrap_or(options),
         emit,

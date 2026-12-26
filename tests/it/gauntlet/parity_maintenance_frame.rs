@@ -458,3 +458,56 @@ fn an_audit_replaced_onto_update_alone_beside_a_stamp_and_another_audit() {
         &[SEED, "UPDATE items SET tag = 'b' WHERE id = 1;"],
     );
 }
+
+/// The keys into one table share the decision that the row moved. A trigger
+/// updating the row before they run decides for its own write alone.
+#[test]
+fn cascades_beside_a_trigger_updating_its_own_row_follow_each_write() {
+    let referencing = ["one", "two"]
+        .iter()
+        .map(|table| {
+            format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, item INT REFERENCES items (id)
+                     ON UPDATE CASCADE);
+                 CREATE TRIGGER {table}_moved AFTER UPDATE ON {table}
+                     FOR EACH ROW EXECUTE FUNCTION moved();"
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    let batch = schema(
+        &[],
+        &format!(
+            "CREATE FUNCTION moved() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN INSERT INTO fired (entry) VALUES (
+                 TG_TABLE_NAME || ' ' || OLD.item || '>' || NEW.item);
+             RETURN NULL; END $$;
+             {referencing}
+             CREATE TABLE unit_marks (id INT PRIMARY KEY, item INT, mark TEXT,
+                 FOREIGN KEY (item, mark) REFERENCES items (id, stamped) ON UPDATE CASCADE);
+             CREATE FUNCTION marked() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN INSERT INTO fired (entry) VALUES ('mark ' || NEW.item || NEW.mark);
+             RETURN NULL; END $$;
+             CREATE TRIGGER marks_moved AFTER UPDATE ON unit_marks
+                 FOR EACH ROW EXECUTE FUNCTION marked();
+             {STAMP}
+             CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN UPDATE items SET note = 'bumped' WHERE id = NEW.id; RETURN NULL; END $$;
+             CREATE TRIGGER \"Bump\" AFTER UPDATE ON items FOR EACH ROW
+                 WHEN (NEW.note = 'bump') EXECUTE FUNCTION bump();"
+        ),
+    )
+    .replace("stamped TEXT);", "stamped TEXT, UNIQUE (id, stamped));");
+    assert_agree(
+        &batch,
+        &[
+            "INSERT INTO items (id, tag, stamped) VALUES (1, 'a', 'a*'), (2, 'b', 'b*');
+             INSERT INTO one VALUES (1, 1), (2, 2); INSERT INTO two VALUES (1, 1);
+             INSERT INTO unit_marks VALUES (1, 1, 'a*'), (2, 2, 'b*');",
+            "UPDATE items SET id = 3, note = 'bump' WHERE id = 1;",
+            "UPDATE items SET tag = 'c', note = 'bump' WHERE id = 3;",
+            "UPDATE items SET note = 'still';",
+            "UPDATE items SET id = id + 10, tag = 'd';",
+        ],
+    );
+}

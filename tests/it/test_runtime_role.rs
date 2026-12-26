@@ -6,7 +6,7 @@ use core::cell::{Cell, RefCell};
 use diesel::{SqliteConnection, connection::SimpleConnection};
 use pg2sqlite::prelude::{
     Error, Pg2Sqlite, Pg2SqliteOptions, Placement, RolePermissions, Script, TranslationManifest,
-    Translator,
+    Translator, UuidRepresentation,
 };
 use pg2sqlite_runtime::statement_refusals::Authorizer;
 use sql_traits::structs::Deployment;
@@ -524,6 +524,184 @@ fn failure(connection: &mut SqliteConnection, role: Option<&str>, sql: &str) -> 
     }
 }
 
+/// What `role` reads under the authorizer, or the message refusing it.
+fn read_as(connection: &mut SqliteConnection, role: &str, sql: &str) -> Result<i64, String> {
+    let authorizer = authorize(connection, role);
+    let read = query_value(connection, sql, [])
+        .map_err(|error| authorizer.refusal(&error).unwrap_or_else(|| error.to_string()));
+    connection.remove_authorizer();
+    read
+}
+
+/// PostgreSQL checks the privileges of the policies binding the role alone.
+#[test]
+fn a_role_reads_past_what_another_roles_policy_reads() {
+    const LINKS: &str = "CREATE TABLE links (id INT PRIMARY KEY, secret INT);";
+    const OWN: &str = "CREATE POLICY own ON docs FOR SELECT TO bob USING (id > 1);";
+    let secured = "ALTER TABLE links ENABLE ROW LEVEL SECURITY;
+                   CREATE POLICY linked ON links FOR SELECT TO alice USING (id < 3);";
+    let exists = "EXISTS (SELECT 1 FROM links WHERE links.id = docs.id)";
+    let counted = "(SELECT count(*) AS count FROM links AS l) > 0";
+    let hidden = "EXISTS (SELECT 1 FROM links l WHERE l.id = docs.id AND l.secret = 1)";
+    for (grant, security, condition, alice) in [
+        ("SELECT ON links TO alice", "", exists, 3),
+        ("SELECT ON links TO alice", secured, exists, 2),
+        ("SELECT ON links TO alice", secured, counted, 3),
+        ("SELECT ON links TO alice; GRANT SELECT (id) ON links TO bob", "", hidden, 1),
+    ] {
+        let mut connection = replica(&format!(
+            "{LINKS} {security} GRANT {grant};
+             CREATE TABLE docs (id INT PRIMARY KEY);
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON docs TO alice, bob;
+             CREATE POLICY through ON docs FOR SELECT TO alice USING ({condition});
+             {OWN}
+             CREATE TABLE notes (id INT PRIMARY KEY);
+             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON notes TO alice, bob;
+             CREATE POLICY noted ON notes FOR SELECT USING (id IN (SELECT id FROM docs));"
+        ));
+        act_as(Some("alice"));
+        deliver(
+            &mut connection,
+            "INSERT INTO links_rls (id, secret) VALUES (1, 1), (2, 2), (3, 3)",
+        );
+        deliver(&mut connection, "INSERT INTO docs_rls (id) VALUES (1), (2), (3)");
+        deliver(&mut connection, "INSERT INTO notes_rls (id) VALUES (1), (2), (3)");
+        for read in ["SELECT count(*) FROM docs", "SELECT count(id) FROM docs"] {
+            assert_eq!(read_as(&mut connection, "alice", read), Ok(alice), "{condition} {read}");
+            assert_eq!(read_as(&mut connection, "bob", read), Ok(2), "{condition} {read}");
+        }
+        assert_eq!(read_as(&mut connection, "bob", "SELECT count(id) FROM notes"), Ok(2));
+        assert_eq!(
+            read_as(&mut connection, "bob", "SELECT count(secret) FROM links"),
+            Err("42501: permission denied for table links".to_owned())
+        );
+    }
+}
+
+/// An invoker view and an invoker function read as the role the policy binds,
+/// and another view as its owner.
+#[test]
+fn a_policy_reads_through_a_view_or_function_as_its_role() {
+    const FUNCTION: &str = "CREATE FUNCTION linked(wanted INT) RETURNS boolean
+         LANGUAGE sql STABLE AS $$ SELECT EXISTS (SELECT 1 FROM links WHERE links.id = wanted) $$;";
+    const VIEW: &str = "CREATE VIEW shown WITH (security_invoker = true) AS SELECT id FROM links;";
+    const NESTED: &str = "CREATE VIEW inner_shown WITH (security_invoker = true) AS
+             SELECT id FROM links;
+         CREATE VIEW shown WITH (security_invoker = true) AS SELECT id FROM inner_shown;
+         GRANT SELECT ON inner_shown TO alice, bob;";
+    let exists = "EXISTS (SELECT 1 FROM shown WHERE shown.id = docs.id)";
+    for (declared, condition, refusal) in [
+        (
+            "CREATE VIEW shown AS SELECT id FROM links; GRANT SELECT ON shown TO alice;".to_owned(),
+            exists,
+            "permission denied for view shown",
+        ),
+        (FUNCTION.to_owned(), "linked(id)", "permission denied for table links"),
+        (
+            format!("{VIEW} GRANT SELECT ON shown TO alice;"),
+            exists,
+            "permission denied for view shown",
+        ),
+        (
+            format!("{VIEW} GRANT SELECT ON shown TO alice, bob;"),
+            exists,
+            "permission denied for table links",
+        ),
+        (
+            format!("{NESTED} GRANT SELECT ON shown TO alice, bob;"),
+            exists,
+            "permission denied for table links",
+        ),
+    ] {
+        for bound in ["alice", "alice, bob"] {
+            let mut connection = replica(&format!(
+                "CREATE TABLE links (id INT PRIMARY KEY, secret INT);
+                 GRANT SELECT ON links TO alice;
+                 {declared}
+                 CREATE TABLE docs (id INT PRIMARY KEY);
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 GRANT SELECT ON docs TO alice, bob;
+                 CREATE POLICY through ON docs FOR SELECT TO {bound} USING ({condition});
+                 CREATE POLICY own ON docs FOR SELECT TO bob USING (id > 1);"
+            ));
+            act_as(Some("alice"));
+            deliver(&mut connection, "INSERT INTO links_rls (id, secret) VALUES (1, 1)");
+            deliver(&mut connection, "INSERT INTO docs_rls (id) VALUES (1), (2), (3)");
+            let read = "SELECT count(id) FROM docs";
+            assert_eq!(read_as(&mut connection, "alice", read), Ok(1), "{declared} {bound}");
+            let seen = read_as(&mut connection, "bob", read);
+            if bound == "alice" {
+                assert_eq!(seen, Ok(2), "{declared}");
+            } else {
+                let error = seen.expect_err("bob may not read what his policy reads");
+                assert!(error.contains(refusal), "{declared}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_role_is_refused_what_its_own_policy_may_not_read() {
+    let mut connection = replica(
+        "CREATE TABLE links (id INT PRIMARY KEY, secret INT);
+         GRANT SELECT ON links TO alice;
+         CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON docs TO alice;
+         GRANT SELECT (id) ON docs TO bob;
+         CREATE POLICY through ON docs FOR SELECT USING (EXISTS (SELECT 1 FROM links));
+         CREATE POLICY every ON docs FOR SELECT TO bob USING (true);
+         CREATE TABLE notes (id INT PRIMARY KEY);
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON notes TO alice, bob;
+         CREATE POLICY noted ON notes FOR SELECT USING (id IN (SELECT id FROM docs));
+         CREATE TABLE plain (id INT PRIMARY KEY, owner TEXT);
+         ALTER TABLE plain ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON plain TO alice;
+         GRANT SELECT (id) ON plain TO bob;
+         CREATE POLICY own ON plain FOR SELECT USING (owner IS NULL);",
+    );
+    for read in ["SELECT count(*) FROM docs", "SELECT count(id) FROM notes"] {
+        assert_eq!(read_as(&mut connection, "alice", read), Ok(0), "{read}");
+        assert_eq!(
+            read_as(&mut connection, "bob", read),
+            Err("42501: permission denied for table links".to_owned()),
+            "{read}"
+        );
+    }
+    // A policy reads its own row whatever the role may read.
+    assert_eq!(read_as(&mut connection, "bob", "SELECT count(id) FROM plain"), Ok(0));
+}
+
+#[test]
+fn a_policy_reading_a_filled_column_is_judged_before_the_constraints() {
+    let mut connection = replica(
+        "CREATE TABLE filled (id INT PRIMARY KEY, size INT NOT NULL CHECK (size > 0), owner TEXT);
+         ALTER TABLE filled ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, INSERT ON filled TO alice, bob;
+         CREATE POLICY seen ON filled FOR SELECT USING (true);
+         CREATE POLICY put ON filled FOR INSERT WITH CHECK (owner = 'server' AND id > 10);
+         CREATE FUNCTION fill() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.owner := 'server'; RETURN NEW; END $$;
+         CREATE TRIGGER fill BEFORE INSERT ON filled FOR EACH ROW EXECUTE FUNCTION fill();",
+    );
+    for role in [Some("alice"), Some("bob")] {
+        for (values, refusal) in [
+            ("1, 0", "row-level security policy"),
+            ("1, NULL", "row-level security policy"),
+            ("11, 0", "check constraint"),
+            ("11, NULL", "null value in column"),
+        ] {
+            let sql = format!("INSERT INTO filled (id, size) VALUES ({values})");
+            let error = failure(&mut connection, role, &sql);
+            assert!(error.contains(refusal), "{role:?} {values}: {error}");
+        }
+    }
+    execute(&mut connection, "INSERT INTO filled (id, size) VALUES (11, 1)", []).expect("admitted");
+}
+
 #[test]
 fn a_constraint_over_a_hidden_column_binds_the_roles_reading_it() {
     let mut connection =
@@ -542,6 +720,69 @@ fn a_constraint_over_a_hidden_column_binds_the_roles_reading_it() {
     let cleared =
         failure(&mut connection, Some("alice"), "UPDATE tags SET label = NULL WHERE id = 2");
     assert!(cleared.contains("null value in column \"label\""), "{cleared}");
+}
+
+#[test]
+fn hidden_not_null_columns_test_the_role_once_where_the_same_roles_read_them() {
+    for (alice, bob, tests, alice_missing, bob_missing) in [
+        ("id, first, second", "id", 1, &["first", "second"][..], &[][..]),
+        ("id, first", "id, second", 2, &["first"][..], &["second"][..]),
+    ] {
+        let mut connection = replica_with(
+            &format!(
+                "CREATE TABLE pairs (id INT PRIMARY KEY, first TEXT NOT NULL, second TEXT NOT NULL);
+                 GRANT SELECT ({alice}), INSERT, UPDATE ON pairs TO alice;
+                 GRANT SELECT ({bob}), INSERT, UPDATE ON pairs TO bob;"
+            ),
+            &options().with_delivery_function("write_is_exempt"),
+        );
+        for event in ["insert", "update"] {
+            let trigger: String = query_value(
+                &mut connection,
+                &format!(
+                    "SELECT sql FROM sqlite_master WHERE name = 'pairs_rls_withheld_not_null_{event}'"
+                ),
+                [],
+            )
+            .expect("the trigger");
+            assert_eq!(trigger.matches("request_role()").count(), tests, "{trigger}");
+        }
+        exempt(true);
+        act_as(Some("alice"));
+        execute(
+            &mut connection,
+            "INSERT INTO pairs_rls (id, first, second) VALUES (1, 'a', 'b')",
+            [],
+        )
+        .expect("a whole row");
+        let writes = ["first", "second"].map(|column| {
+            let values = if column == "first" { "NULL, 'b'" } else { "'a', NULL" };
+            let insert = format!("INSERT INTO pairs_rls (id, first, second) VALUES (2, {values})");
+            (column, [format!("UPDATE pairs_rls SET {column} = NULL"), insert])
+        });
+        for (role, missing) in [
+            (Some("alice"), alice_missing),
+            (Some("bob"), bob_missing),
+            (None, &["first", "second"][..]),
+        ] {
+            for (column, sqls) in &writes {
+                for sql in sqls {
+                    act_as(role);
+                    execute(&mut connection, "SAVEPOINT tried", []).expect("a savepoint");
+                    let written = execute(&mut connection, sql, []);
+                    if missing.contains(column) {
+                        let error = written.expect_err("a NOT NULL binds the role").to_string();
+                        let expected = format!("null value in column \"{column}\"");
+                        assert!(error.contains(&expected), "{role:?} {sql}: {error}");
+                    } else {
+                        written.unwrap_or_else(|error| panic!("{role:?} {sql}: {error}"));
+                    }
+                    execute(&mut connection, "ROLLBACK TO tried", []).expect("rolled back");
+                }
+            }
+        }
+        exempt(false);
+    }
 }
 
 #[test]
@@ -692,6 +933,34 @@ fn a_unique_key_binds_the_roles_reading_what_it_judges() {
                 assert!(error.contains("UNIQUE constraint failed"), "{role:?} {values}: {error}");
             }
         }
+    }
+}
+
+#[test]
+fn a_unique_constraint_over_a_generated_column_binds_the_roles_reading_its_inputs() {
+    let options = options().with_delivery_function("write_is_exempt");
+    for (constraint, index) in [
+        (", UNIQUE (flag)", ""),
+        (", CONSTRAINT judged UNIQUE (flag)", ""),
+        ("", "CREATE UNIQUE INDEX judged ON flagged (flag);"),
+    ] {
+        let source = format!(
+            "CREATE TABLE flagged (id INT PRIMARY KEY, secret INT,
+                 flag INT GENERATED ALWAYS AS (coalesce(secret, 0)) STORED{constraint});
+             {index}
+             GRANT SELECT, INSERT ON flagged TO alice;"
+        );
+        let mut connection = replica_with(&source, &options);
+        act_as(Some("bob"));
+        deliver(&mut connection, "INSERT INTO flagged_rls (id) VALUES (1), (2)");
+        act_as(Some("alice"));
+        deliver(&mut connection, "INSERT INTO flagged_rls (id) VALUES (3)");
+        let error = failure(
+            &mut connection,
+            Some("alice"),
+            "INSERT INTO flagged_rls (id, secret) VALUES (4, 0)",
+        );
+        assert!(error.contains("UNIQUE constraint failed"), "{constraint}{index}: {error}");
     }
 }
 
@@ -1241,4 +1510,450 @@ fn random_options_name_no_runtime_role_function() {
 
     let options = Pg2SqliteOptions::arbitrary(&mut Unstructured::new(&[1; 512])).expect("options");
     assert_eq!(options.get_runtime_role_function(), None);
+}
+
+/// A table `t` whose `SECURITY DEFINER` trigger, running as `own`, writes
+/// `log`, which `alice` and `bob` write themselves too.
+const LOG_WRITTEN_BY_A_DEFINER_BODY: &str = "
+CREATE ROLE own BYPASSRLS;
+CREATE TABLE t (id INT PRIMARY KEY);
+CREATE TABLE log (id INT PRIMARY KEY);
+CREATE TABLE audit (id INT, who TEXT);
+GRANT SELECT, INSERT ON t, log, audit TO alice, bob, own;
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN INSERT INTO log (id) VALUES (NEW.id); RETURN NULL; END $$;
+ALTER FUNCTION f() OWNER TO own;
+CREATE TRIGGER go AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();";
+
+/// A trigger `name` on `log` under `condition`, whose function notes its name
+/// and the role it runs as. The function runs as `owner` where one is given.
+fn noting(name: &str, condition: &str, owner: Option<&str>) -> String {
+    let security = if owner.is_some() { "SECURITY DEFINER" } else { "" };
+    let handover =
+        owner.map(|owner| format!("ALTER FUNCTION {name}() OWNER TO {owner};")).unwrap_or_default();
+    format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql {security} AS $$
+         BEGIN INSERT INTO audit VALUES (NEW.id, '{name} ' || current_user); RETURN NULL; END $$;
+         {handover}
+         CREATE TRIGGER {name} AFTER INSERT ON log FOR EACH ROW
+             WHEN ({condition}) EXECUTE FUNCTION {name}();"
+    )
+}
+
+/// What the triggers on `log` recorded once `alice` wrote row 1 through the
+/// definer body and row 2 herself, in the order they ran.
+fn recorded(triggers: &str) -> String {
+    let mut connection = replica(&format!("{LOG_WRITTEN_BY_A_DEFINER_BODY}{triggers}"));
+    act_as(Some("alice"));
+    for write in ["INSERT INTO t VALUES (1)", "INSERT INTO log VALUES (2)"] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    query_value(&mut connection, "SELECT group_concat(id || ' ' || who, ', ') FROM audit", [])
+        .expect("read the records")
+}
+
+#[test]
+fn a_trigger_condition_reads_the_role_making_the_write() {
+    assert_eq!(recorded(&noting("by_owner", "current_user = 'own'", None)), "1 by_owner own");
+    assert_eq!(recorded(&noting("by_caller", "current_user = 'alice'", None)), "2 by_caller alice");
+}
+
+#[test]
+fn triggers_sharing_an_event_each_read_the_role_making_the_write() {
+    let by_caller = noting("by_caller", "current_user = 'alice'", None);
+    let by_owner = noting("by_owner", "current_user = 'own'", None);
+    assert_eq!(recorded(&format!("{by_caller}{by_owner}")), "1 by_owner own, 2 by_caller alice");
+}
+
+/// The condition is read ahead of the fired body, which runs as an owner of
+/// its own.
+#[test]
+fn a_definer_trigger_reads_its_condition_as_the_role_making_the_write() {
+    let other = "CREATE ROLE other BYPASSRLS; GRANT SELECT, INSERT ON audit TO other;";
+    let by_owner = noting("by_owner", "current_user = 'own'", Some("other"));
+    assert_eq!(recorded(&format!("{other}{by_owner}")), "1 by_owner other");
+    let by_caller = noting("by_caller", "current_user = 'alice'", Some("other"));
+    let by_other = noting("by_other", "current_user = 'other'", Some("other"));
+    assert_eq!(
+        recorded(&format!("{other}{by_caller}{by_other}{by_owner}")),
+        "1 by_owner other, 2 by_caller other"
+    );
+}
+
+/// A definer body looping runs the work of each row from a trigger of its own.
+#[test]
+fn a_looping_definer_trigger_sharing_an_event_reads_its_condition_as_the_writer() {
+    let looping =
+        "CREATE FUNCTION looping() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+         DECLARE i INT;
+         BEGIN
+             FOR i IN SELECT id FROM t LOOP
+                 IF i = 1 THEN RAISE EXCEPTION 'looped over %', i; END IF;
+             END LOOP;
+             RETURN NULL;
+         END $$;
+         ALTER FUNCTION looping() OWNER TO own;
+         CREATE TRIGGER looping AFTER INSERT ON log FOR EACH ROW
+             WHEN (current_user = 'alice') EXECUTE FUNCTION looping();";
+    let by_owner = noting("by_owner", "current_user = 'own'", None);
+    let mut connection = replica(&format!("{LOG_WRITTEN_BY_A_DEFINER_BODY}{looping}{by_owner}"));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO t VALUES (1)", []).expect("own runs no loop");
+    let raised = execute(&mut connection, "INSERT INTO log VALUES (2)", [])
+        .expect_err("alice runs the loop")
+        .to_string();
+    assert!(raised.contains("looped over"), "{raised}");
+}
+
+/// PostgreSQL refuses the write whose condition calls a function the writer
+/// may not call, and lets the other roles' writes through.
+#[test]
+fn a_trigger_condition_denies_the_writer_the_function_it_may_not_call() {
+    let record = noting("record", "wanted()", None);
+    let mut connection = replica(&format!(
+        "{LOG_WRITTEN_BY_A_DEFINER_BODY}
+         CREATE FUNCTION wanted() RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT true $$;
+         REVOKE EXECUTE ON FUNCTION wanted() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION wanted() TO alice, bob;
+         {record}"
+    ));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO log VALUES (2)", []).expect("alice may call wanted");
+    let denied = execute(&mut connection, "INSERT INTO t VALUES (1)", [])
+        .expect_err("own may not call wanted")
+        .to_string();
+    assert!(denied.contains("permission denied for function wanted"), "{denied}");
+}
+
+/// A foreign key action writes as the owner of the referencing table.
+#[test]
+fn a_key_action_fires_a_trigger_condition_as_the_table_owner() {
+    let mut connection = replica(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE TABLE p (id INT PRIMARY KEY);
+         CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE);
+         ALTER TABLE c OWNER TO own;
+         CREATE TABLE audit (id INT, who TEXT);
+         GRANT SELECT, INSERT, DELETE ON p, c, audit TO alice, bob, own;
+         CREATE FUNCTION by_caller() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO audit VALUES (OLD.id, 'by_caller'); RETURN NULL; END $$;
+         CREATE FUNCTION by_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO audit VALUES (OLD.id, 'by_owner'); RETURN NULL; END $$;
+         CREATE TRIGGER by_caller AFTER DELETE ON c FOR EACH ROW
+             WHEN (current_user = 'alice') EXECUTE FUNCTION by_caller();
+         CREATE TRIGGER by_owner AFTER DELETE ON c FOR EACH ROW
+             WHEN (current_user = 'own') EXECUTE FUNCTION by_owner();",
+    );
+    act_as(Some("alice"));
+    for write in [
+        "INSERT INTO p VALUES (1)",
+        "INSERT INTO c VALUES (1, 1), (2, 1)",
+        "DELETE FROM c WHERE id = 2",
+        "DELETE FROM p WHERE id = 1",
+    ] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    let seen: String =
+        query_value(&mut connection, "SELECT group_concat(id || ' ' || who, ', ') FROM audit", [])
+            .expect("read the records");
+    assert_eq!(seen, "2 by_caller, 1 by_owner");
+}
+
+/// Only `own`, which the definer body on `t` runs as, writes `log`, and only
+/// `own` may call `only_own` and `wanted`.
+const LOG_WRITTEN_BY_ITS_OWNER_ALONE: &str = "
+CREATE ROLE own BYPASSRLS;
+CREATE TABLE t (id INT PRIMARY KEY);
+CREATE TABLE log (id INT PRIMARY KEY);
+CREATE TABLE audit (id INT, who TEXT);
+GRANT SELECT, INSERT ON t TO alice, bob;
+GRANT SELECT ON log, audit TO alice, bob;
+GRANT SELECT, INSERT ON log, audit TO own;
+CREATE FUNCTION only_own() RETURNS TEXT LANGUAGE sql STABLE AS $$ SELECT 'only'::TEXT $$;
+CREATE FUNCTION wanted() RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT true $$;
+REVOKE EXECUTE ON FUNCTION only_own(), wanted() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION only_own(), wanted() TO own;
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN INSERT INTO log (id) VALUES (NEW.id); RETURN NULL; END $$;
+ALTER FUNCTION f() OWNER TO own;
+CREATE TRIGGER go AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO audit VALUES (NEW.id, only_own()); RETURN NULL; END $$;";
+
+/// The acting roles never run the trigger as themselves, so what they may not
+/// call there refuses nothing.
+#[test]
+fn a_trigger_only_a_definer_body_fires_calls_what_its_owner_may() {
+    for condition in ["", "WHEN (wanted())"] {
+        let mut connection = replica(&format!(
+            "{LOG_WRITTEN_BY_ITS_OWNER_ALONE}
+             CREATE TRIGGER record AFTER INSERT ON log FOR EACH ROW {condition}
+                 EXECUTE FUNCTION g();"
+        ));
+        act_as(Some("alice"));
+        execute(&mut connection, "INSERT INTO t VALUES (1)", []).expect("own writes log");
+        let who: String =
+            query_value(&mut connection, "SELECT who FROM audit", []).expect("one record");
+        assert_eq!(who, "only", "{condition}");
+    }
+}
+
+/// A role writing the table itself runs the trigger as itself, and the
+/// translation still refuses the call no such role may make.
+#[test]
+fn a_trigger_an_acting_role_fires_itself_is_still_judged_for_it() {
+    let refused = refusal(
+        &format!(
+            "{LOG_WRITTEN_BY_ITS_OWNER_ALONE}
+             GRANT INSERT ON log TO bob;
+             CREATE TRIGGER record AFTER INSERT ON log FOR EACH ROW EXECUTE FUNCTION g();"
+        ),
+        &options(),
+    );
+    assert!(refused.contains("only_own() cannot be translated"), "{refused}");
+    assert!(refused.contains("bob"), "{refused}");
+}
+
+/// `t`, which `alice` writes, the view `w` showing `who` of it as `own`, whose
+/// rows a body of `own` copies into `audit`, and a function each of `own` and
+/// `alice` alone may call.
+fn viewing(who: &str, rest: &str) -> String {
+    format!(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE TABLE t (id INT PRIMARY KEY, a TEXT);
+         CREATE TABLE audit (id INT, who TEXT);
+         GRANT SELECT, INSERT ON t TO alice, bob;
+         GRANT SELECT ON t, audit TO own;
+         GRANT INSERT ON audit TO own;
+         GRANT SELECT ON audit TO alice, bob;
+         CREATE FUNCTION only_own() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT 'secret'::TEXT $$;
+         CREATE FUNCTION only_alice() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT 'hers'::TEXT $$;
+         REVOKE EXECUTE ON FUNCTION only_own(), only_alice() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION only_own() TO own;
+         GRANT EXECUTE ON FUNCTION only_alice() TO alice;
+         CREATE VIEW w AS SELECT id, {who} AS who FROM t;
+         ALTER VIEW w OWNER TO own;
+         {rest}"
+    )
+}
+
+/// The trigger running `body` as `own` when `t` is written.
+fn as_own(body: &str) -> String {
+    format!(
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN {body} RETURN NULL; END $$;
+         ALTER FUNCTION f() OWNER TO own;
+         CREATE TRIGGER go AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();"
+    )
+}
+
+const COPY: &str = "INSERT INTO audit SELECT id, who FROM w;";
+const VIEWED: &str = "GRANT SELECT ON w TO alice, bob;";
+
+/// What the body of `own` records once `alice` writes `t`.
+fn copied(sql: &str) -> String {
+    let mut connection = replica(sql);
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO t VALUES (1, 'x')", [])
+        .unwrap_or_else(|error| panic!("{error}\n{sql}"));
+    query_value(&mut connection, "SELECT group_concat(id || ' ' || who, ', ') FROM audit", [])
+        .expect("read the records")
+}
+
+#[test]
+fn a_view_read_in_a_definer_body_reads_the_owner_as_the_role() {
+    let role = "current_user::TEXT";
+    assert_eq!(copied(&viewing(role, &as_own(COPY))), "1 own");
+    assert_eq!(copied(&viewing(role, &format!("{VIEWED}{}", as_own(COPY)))), "1 own");
+    let nested = format!(
+        "{VIEWED} CREATE VIEW x AS SELECT DISTINCT id, who FROM w; ALTER VIEW x OWNER TO own;
+         GRANT SELECT ON x TO alice, bob;{}",
+        as_own("INSERT INTO audit SELECT id, who FROM x;")
+    );
+    assert_eq!(copied(&viewing(role, &nested)), "1 own");
+}
+
+#[test]
+fn a_view_read_in_a_definer_helper_reads_the_owner_as_the_role() {
+    let helper = "CREATE FUNCTION h() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT EXISTS (SELECT 1 FROM w WHERE who = 'own') $$;
+         ALTER FUNCTION h() OWNER TO own;";
+    let recorded = "CASE WHEN h() THEN 'own' ELSE 'other' END";
+    let body = as_own(&format!("INSERT INTO audit VALUES (NEW.id, {recorded});"));
+    let sql = viewing("current_user::TEXT", &format!("{VIEWED}{helper}{body}"));
+    assert_eq!(copied(&sql), "1 own");
+}
+
+#[test]
+fn a_view_read_in_a_definer_body_calls_what_the_owner_may() {
+    assert_eq!(copied(&viewing("public.only_own()", &as_own(COPY))), "1 secret");
+    for (called, denied) in [("public.only_alice()", "own"), ("public.only_own()", "alice")] {
+        let sql = viewing(called, &format!("{VIEWED}{}", as_own(COPY)));
+        let refused = refusal(&sql, &options());
+        assert!(refused.contains(&format!("called by {denied}, which lacks EXECUTE")), "{refused}");
+    }
+}
+
+/// The view `w` of `own` over `log`, which both acting roles write.
+const LOG_VIEW: &str = "CREATE VIEW w AS SELECT id FROM log;
+    ALTER VIEW w OWNER TO own;
+    GRANT SELECT, INSERT ON w TO alice, bob;";
+
+/// A definer trigger of `own` on `t` writing `log` through `w`.
+const THROUGH_THE_VIEW: &str = "
+CREATE TABLE u (id INT PRIMARY KEY);
+GRANT SELECT, INSERT ON u TO alice, bob;
+GRANT INSERT ON w TO own;
+CREATE FUNCTION through() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN INSERT INTO w (id) VALUES (NEW.id); RETURN NULL; END $$;
+ALTER FUNCTION through() OWNER TO own;
+CREATE TRIGGER through AFTER INSERT ON u FOR EACH ROW EXECUTE FUNCTION through();";
+
+#[test]
+fn a_trigger_fired_through_a_view_runs_as_the_caller() {
+    let named = noting("record", "true", None);
+    let chosen = noting("by_owner", "current_user = 'own'", None);
+    for (triggers, expected) in
+        [(named, "3 record alice, 4 record own"), (chosen, "4 by_owner own")]
+    {
+        let mut connection = replica(&format!(
+            "{LOG_WRITTEN_BY_A_DEFINER_BODY}{LOG_VIEW}{THROUGH_THE_VIEW}{triggers}"
+        ));
+        act_as(Some("alice"));
+        for write in ["INSERT INTO w VALUES (3)", "INSERT INTO u VALUES (4)"] {
+            execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+        }
+        let records: String = query_value(
+            &mut connection,
+            "SELECT group_concat(id || ' ' || who, ', ') FROM audit",
+            [],
+        )
+        .expect("read the records");
+        assert_eq!(records, expected);
+    }
+}
+
+#[test]
+fn a_view_still_writes_what_its_owner_alone_may() {
+    let sql = "CREATE ROLE own BYPASSRLS;
+        CREATE TABLE log (id INT PRIMARY KEY);
+        GRANT SELECT ON log TO alice, bob;
+        GRANT SELECT, INSERT ON log TO own;";
+    let mut connection = replica(&format!("{sql}{LOG_VIEW}"));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO w VALUES (3)", []).expect("own may write log");
+    execute(&mut connection, "INSERT INTO log VALUES (4)", []).expect_err("alice may not");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM log"), 1);
+}
+
+/// `log`, whose `who` takes `default`, written through `w` of `own`, a body of
+/// `own` on `u` writing `w` too.
+fn defaulted_through_the_view(default: &str, rest: &str) -> String {
+    format!(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE FUNCTION only_alice() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT 'hers'::TEXT $$;
+         REVOKE EXECUTE ON FUNCTION only_alice() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION only_alice() TO alice, bob;
+         CREATE TABLE log (id INT PRIMARY KEY, who TEXT DEFAULT {default});
+         GRANT SELECT, INSERT ON log TO own;
+         GRANT SELECT ON log TO alice, bob;
+         CREATE VIEW w AS SELECT id, who FROM log;
+         ALTER VIEW w OWNER TO own;
+         GRANT SELECT, INSERT ON w TO alice, bob;
+         {THROUGH_THE_VIEW}
+         {rest}"
+    )
+}
+
+/// What `log` holds once `alice` makes `writes`.
+fn logged(sql: &str, writes: &[&str]) -> String {
+    let mut connection = replica(sql);
+    act_as(Some("alice"));
+    for write in writes {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    query_value(
+        &mut connection,
+        "SELECT group_concat(id || ' ' || who, ', ') FROM (SELECT * FROM log ORDER BY id)",
+        [],
+    )
+    .expect("read the log")
+}
+
+#[test]
+fn a_default_drawn_through_a_view_reads_the_caller_as_the_role() {
+    let views = "CREATE VIEW x AS SELECT id, who FROM w; ALTER VIEW x OWNER TO own;
+        CREATE VIEW unowned AS SELECT id, who FROM log;
+        GRANT SELECT, INSERT ON x, unowned TO alice, bob;";
+    let sql = defaulted_through_the_view("current_user", views);
+    let writes = [
+        "INSERT INTO w (id) VALUES (1)",
+        "INSERT INTO w (id, who) VALUES (2, 'given')",
+        "INSERT INTO x (id) VALUES (3)",
+        "INSERT INTO u VALUES (4)",
+        "INSERT INTO unowned (id) VALUES (5)",
+    ];
+    assert_eq!(logged(&sql, &writes), "1 alice, 2 given, 3 alice, 4 own, 5 alice");
+}
+
+#[test]
+fn a_default_drawn_through_a_view_calls_what_the_caller_may() {
+    let sql = defaulted_through_the_view("only_alice()", "");
+    let writes = ["INSERT INTO w (id) VALUES (1)", "INSERT INTO w (id, who) VALUES (2, 'given')"];
+    assert_eq!(logged(&sql, &writes), "1 hers, 2 given");
+    let mut connection = replica(&sql);
+    act_as(Some("alice"));
+    let refused = execute(&mut connection, "INSERT INTO u VALUES (4)", [])
+        .expect_err("own may not call only_alice")
+        .to_string();
+    assert!(refused.contains("permission denied for function only_alice"), "{refused}");
+}
+
+#[test]
+fn a_default_drawn_through_a_view_raises_for_the_role_denied_its_function() {
+    let sql = defaulted_through_the_view("only_alice()", "")
+        .replace("only_alice() TO alice, bob;", "only_alice() TO alice, own;");
+    let mut connection = replica(&sql);
+    act_as(Some("bob"));
+    let refused = execute(&mut connection, "INSERT INTO w (id) VALUES (1)", [])
+        .expect_err("bob may not call only_alice")
+        .to_string();
+    assert!(refused.contains("permission denied for function only_alice"), "{refused}");
+    for (role, write) in [
+        ("bob", "INSERT INTO w (id, who) VALUES (2, 'given')"),
+        ("bob", "INSERT INTO u VALUES (3)"),
+        ("alice", "INSERT INTO w (id) VALUES (4)"),
+    ] {
+        act_as(Some(role));
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    let log: String = query_value(
+        &mut connection,
+        "SELECT group_concat(id || ' ' || who, ', ') FROM (SELECT * FROM log ORDER BY id)",
+        [],
+    )
+    .expect("read the log");
+    assert_eq!(log, "2 given, 3 hers, 4 hers");
+}
+
+#[test]
+fn a_uuid_default_drawn_through_a_view_is_stored_as_the_table_stores_it() {
+    let nil = "00000000-0000-0000-0000-00000000000";
+    let sql = format!(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE TABLE log (id INT PRIMARY KEY, v UUID DEFAULT
+           CASE WHEN current_user = 'own' THEN '{nil}1'::uuid ELSE '{nil}2'::uuid END);
+         GRANT SELECT, INSERT ON log TO own, alice, bob;
+         {LOG_VIEW}"
+    )
+    .replace("SELECT id FROM log", "SELECT id, v FROM log");
+    let options = options().with_uuid_representation(UuidRepresentation::Blob);
+    let mut connection = hosting(&batch(&sql).translate(&options).expect("translate"));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO w (id) VALUES (1)", []).expect("write the view");
+    let stored: String = query_value(&mut connection, "SELECT hex(v) FROM log", []).expect("read");
+    assert_eq!(stored, format!("{nil}2").replace('-', ""));
 }

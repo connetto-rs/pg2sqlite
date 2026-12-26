@@ -32,6 +32,7 @@
 //! only outside one.
 
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -40,7 +41,7 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::{RowSecurity, RowStatement},
     traits::{DatabaseLike, FunctionLike, RoleLike, TableLike},
-    utils::walk::{walk_expressions, walk_relations, walk_relations_mut},
+    utils::walk::{walk_expressions, walk_expressions_mut, walk_relations, walk_relations_mut},
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionSecurity, Ident, InTarget, ObjectName, ObjectNamePart,
@@ -99,6 +100,21 @@ pub(crate) const BODY_INVOCATION: &str = "pg_body_invocation";
 
 /// A body invocation whose cancellation decision has latched.
 pub(crate) const BODY_INVOCATION_CANCELLED: &str = "pg_body_invocation_cancelled";
+
+/// The owner of the frame a definer body pushes when the condition it fires
+/// under does not hold.
+const BODY_SKIPPED: &str = "pg_body_skipped";
+
+/// What the owner of the frame a write through a view pushes starts with,
+/// ahead of the name of the view's owner. PostgreSQL holds such a write to
+/// that owner's privileges and still runs what it fires as the caller, so the
+/// guards let the frame through and [`running_among`] looks past it.
+const VIEW_WRITE: &str = "pg_view:";
+
+/// The owner of the frame a write through a view of `owner` pushes.
+fn view_frame(owner: &str) -> String {
+    format!("{VIEW_WRITE}{owner}")
+}
 
 type Role<DB> = <DB as DatabaseLike>::Role;
 
@@ -322,7 +338,10 @@ pub(crate) fn stack_table() -> Statement {
         super::rls::generated_key_column(),
         super::rls::generated_text_column(
             "owner",
-            super::rls::non_empty_at_most("owner", super::rls::NAME_LENGTH),
+            super::rls::non_empty_at_most(
+                "owner",
+                super::rls::NAME_LENGTH + i64::try_from(VIEW_WRITE.len()).expect("a short prefix"),
+            ),
         ),
     ];
     table.if_not_exists = true;
@@ -331,9 +350,9 @@ pub(crate) fn stack_table() -> Statement {
     Statement::CreateTable(table)
 }
 
-/// Whether `statement` reads or writes [`STACK`].
-pub(crate) fn uses_stack(statement: &Statement) -> bool {
-    walk_relations(statement, |name: &ObjectName| {
+/// Whether `node` reads or writes [`STACK`].
+pub(crate) fn uses_stack<N: sql_traits::utils::walk::Walk>(node: &N) -> bool {
+    walk_relations(node, |name: &ObjectName| {
         if is_stack(name) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     })
     .is_break()
@@ -390,6 +409,26 @@ struct RunningOwners<'s, DB: sql_traits::traits::DatabaseLike> {
     /// is undeclared, or a write runs through a view whose owner is, either
     /// running as [`KEY_ACTION_OWNER`].
     superuser: bool,
+    /// Whether a write through a view runs as [`KEY_ACTION_OWNER`].
+    superuser_view: bool,
+}
+
+impl<DB: DatabaseLike> RunningOwners<'_, DB> {
+    /// `owners`, some of [`Self::roles`], with every other frame the guards
+    /// let through, in name order.
+    fn frames<'n>(&self, owners: impl Iterator<Item = &'n str>) -> Vec<Cow<'n, str>> {
+        let mut frames: Vec<Cow<'n, str>> = owners.map(Cow::Borrowed).collect();
+        frames.extend(self.views.iter().map(|owner| Cow::Owned(view_frame(owner.name()))));
+        if self.superuser {
+            frames.push(Cow::Borrowed(KEY_ACTION_OWNER));
+        }
+        if self.superuser_view {
+            frames.push(Cow::Owned(view_frame(KEY_ACTION_OWNER)));
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        frames
+    }
 }
 
 /// The roles whose bodies a trigger runs past the guards holding the acting
@@ -402,8 +441,12 @@ fn running_owners<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<RunningOwners<'s, DB>, Error> {
-    let mut owners: RunningOwners<'_, DB> =
-        RunningOwners { roles: Vec::new(), views: Vec::new(), superuser: false };
+    let mut owners: RunningOwners<'_, DB> = RunningOwners {
+        roles: Vec::new(),
+        views: Vec::new(),
+        superuser: false,
+        superuser_view: false,
+    };
     let mut add = |owner: &'s Role<DB>| {
         if !owners.roles.iter().any(|listed| listed.name() == owner.name()) {
             owners.roles.push(owner);
@@ -418,7 +461,8 @@ fn running_owners<'s, DB: sql_traits::traits::DatabaseLike>(
             add(owner);
         }
     }
-    let (view_owners, mut superuser) = super::view_triggers::view_owners(schema, options)?;
+    let (view_owners, superuser_view) = super::view_triggers::view_owners(schema, options)?;
+    let mut superuser = superuser_view;
     for owner in &view_owners {
         add(owner);
     }
@@ -430,6 +474,7 @@ fn running_owners<'s, DB: sql_traits::traits::DatabaseLike>(
     }
     owners.views = view_owners;
     owners.superuser = superuser;
+    owners.superuser_view = superuser_view;
     Ok(owners)
 }
 
@@ -450,21 +495,19 @@ pub(crate) fn exempt_owners<'s, DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &'s DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<Vec<&'s str>, Error> {
-    let RunningOwners { roles, views, superuser } = running_owners(schema, options)?;
-    let mut owners: Vec<&str> = roles
-        .into_iter()
-        .filter(|owner| {
-            exempts(table, *owner, schema)
-                || views.iter().any(|viewing| viewing.name() == owner.name())
-        })
-        .map(RoleLike::name)
-        .collect();
-    if superuser {
-        owners.push(KEY_ACTION_OWNER);
-    }
-    owners.sort_unstable();
-    Ok(owners)
+) -> Result<Vec<Cow<'s, str>>, Error> {
+    let running = running_owners(schema, options)?;
+    Ok(running.frames(
+        running
+            .roles
+            .iter()
+            .copied()
+            .filter(|owner| {
+                exempts(table, *owner, schema)
+                    || running.views.iter().any(|viewing| viewing.name() == owner.name())
+            })
+            .map(RoleLike::name),
+    ))
 }
 
 /// The roles whose bodies a trigger runs, the ones the guards holding the
@@ -477,14 +520,9 @@ pub(crate) fn exempt_owners<'s, DB: sql_traits::traits::DatabaseLike>(
 pub(crate) fn definer_owners<'s, DB: sql_traits::traits::DatabaseLike>(
     schema: &'s DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<Vec<&'s str>, Error> {
+) -> Result<Vec<Cow<'s, str>>, Error> {
     let running = running_owners(schema, options)?;
-    let mut owners: Vec<&str> = running.roles.into_iter().map(RoleLike::name).collect();
-    if running.superuser {
-        owners.push(KEY_ACTION_OWNER);
-    }
-    owners.sort_unstable();
-    Ok(owners)
+    Ok(running.frames(running.roles.iter().copied().map(RoleLike::name)))
 }
 
 /// `owners`, with [`KEY_ACTION`] when a foreign key action writes `table`
@@ -497,13 +535,13 @@ pub(crate) fn definer_owners<'s, DB: sql_traits::traits::DatabaseLike>(
 /// and [`action_owned_tables`] do, and refuses an acting role the schema does
 /// not declare.
 pub(crate) fn and_system_frames<'s, DB: sql_traits::traits::DatabaseLike>(
-    mut owners: Vec<&'s str>,
+    mut owners: Vec<Cow<'s, str>>,
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<Vec<&'s str>, Error> {
+) -> Result<Vec<Cow<'s, str>>, Error> {
     if super::hidden_referenced_rows::receives_key_actions(table, schema, options)? {
-        owners.push(KEY_ACTION);
+        owners.push(Cow::Borrowed(KEY_ACTION));
     }
     let running = running_owners(schema, options)?;
     let mut truncates = running.superuser || RoleTable::acting(table, schema, options)?.truncates();
@@ -511,7 +549,7 @@ pub(crate) fn and_system_frames<'s, DB: sql_traits::traits::DatabaseLike>(
         truncates = truncates || RoleTable::of(table, Some(owner), schema)?.truncates();
     }
     if truncates {
-        owners.push(TRUNCATION);
+        owners.push(Cow::Borrowed(TRUNCATION));
     }
     Ok(owners)
 }
@@ -520,10 +558,17 @@ pub(crate) fn and_system_frames<'s, DB: sql_traits::traits::DatabaseLike>(
 /// [`KEY_ACTION`].
 pub(crate) fn as_key_action(statements: Vec<Statement>) -> Vec<Statement> {
     let mut framed = Vec::with_capacity(statements.len() + 2);
-    framed.push(push(KEY_ACTION, None));
+    framed.push(push(KEY_ACTION));
     framed.extend(statements);
     framed.push(pop(owner_selection(), None));
     framed
+}
+
+/// The statements [`as_key_action`] framed as `statements`, `None` for a body
+/// it did not frame.
+pub(crate) fn key_action_statements(statements: &[Statement]) -> Option<&[Statement]> {
+    let [first, framed @ .., last] = statements else { return None };
+    (*first == push(KEY_ACTION) && *last == pop(owner_selection(), None)).then_some(framed)
 }
 
 /// `statements`, the deletes emptying the tables of a `TRUNCATE`, run under a
@@ -531,7 +576,7 @@ pub(crate) fn as_key_action(statements: Vec<Statement>) -> Vec<Statement> {
 /// which takes the condition of the `IF` a trigger body runs it in.
 pub(crate) fn as_truncation(statements: Vec<Statement>) -> Vec<Statement> {
     let mut framed = Vec::with_capacity(statements.len() + 2);
-    framed.push(push(TRUNCATION, None));
+    framed.push(push(TRUNCATION));
     framed.extend(statements);
     framed.push(pop(owner_selection(), None));
     framed
@@ -704,24 +749,31 @@ fn innermost_frame(selection: Option<Expr>) -> Expr {
     }
 }
 
+/// The guard clause that holds unless the innermost frame belongs to one of
+/// `owners`, `None` when there are none.
+pub(crate) fn outside_owners<O: AsRef<str>>(owners: &[O]) -> Option<Expr> {
+    (!owners.is_empty()).then(|| innermost_among(owners, owner_selection(), true))
+}
+
 /// The guard clause that holds unless the innermost running definer body
-/// belongs to one of `owners`, `None` when there are none.
-pub(crate) fn outside_owners(owners: &[&str]) -> Option<Expr> {
-    (!owners.is_empty()).then(|| innermost_among(owners, true))
+/// belongs to one of `owners`, whichever views it writes through, `None` when
+/// there are none.
+pub(crate) fn outside_bodies(owners: &[&str]) -> Option<Expr> {
+    (!owners.is_empty()).then(|| innermost_among(owners, body_selection(), true))
 }
 
 /// The guard clause that holds while the innermost running definer body
-/// belongs to one of `owners`.
+/// belongs to one of `owners`, whichever views it writes through.
 pub(crate) fn running_among(owners: &[&str]) -> Expr {
-    innermost_among(owners, false)
+    innermost_among(owners, body_selection(), false)
 }
 
-/// Whether the innermost running definer body belongs to one of `owners`,
-/// or, `negated`, does not.
-fn innermost_among(owners: &[&str], negated: bool) -> Expr {
+/// Whether the innermost frame of `selection` belongs to one of `owners`, or,
+/// `negated`, does not.
+fn innermost_among<O: AsRef<str>>(owners: &[O], selection: Expr, negated: bool) -> Expr {
     let listed = Expr::In {
         expr: Box::new(Expr::Identifier(Ident::new("owner"))),
-        target: InTarget::List(owners.iter().map(|owner| string_literal(owner)).collect()),
+        target: InTarget::List(owners.iter().map(|owner| string_literal(owner.as_ref())).collect()),
         negated: false,
         global: false,
     };
@@ -730,7 +782,7 @@ fn innermost_among(owners: &[&str], negated: bool) -> Expr {
             Expr::Value(sqlparser::ast::Value::Number("1".to_string(), false).into()),
             from_relation(plain_table_factor(stack_name())),
             Some(Expr::BinaryOp {
-                left: Box::new(innermost_frame(Some(owner_selection()))),
+                left: Box::new(innermost_frame(Some(selection))),
                 op: BinaryOperator::And,
                 right: Box::new(listed),
             }),
@@ -740,7 +792,7 @@ fn innermost_among(owners: &[&str], negated: bool) -> Expr {
 }
 
 /// `condition`, narrowed to the writes made outside the bodies of `owners`.
-pub(crate) fn unless_running(condition: Option<Expr>, owners: &[&str]) -> Option<Expr> {
+pub(crate) fn unless_running<O: AsRef<str>>(condition: Option<Expr>, owners: &[O]) -> Option<Expr> {
     match (condition, outside_owners(owners)) {
         (Some(condition), Some(outside)) => {
             Some(Expr::BinaryOp {
@@ -783,6 +835,45 @@ pub(crate) fn run_as_owner<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
+/// [`run_as_owner`] for the body of a trigger function whose statements run
+/// under `guard`. A guard asking which body is running asks it of the one
+/// whose write fired the trigger, so the frame the body pushes keeps the
+/// answer for the statements run inside it.
+///
+/// # Errors
+///
+/// Fails as [`run_as_owner`] does.
+pub(crate) fn run_as_fired<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    owner: &Role<DB>,
+    mut statements: Vec<Statement>,
+    guard: Option<&Expr>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<Statement>, Error> {
+    let Some(guard) = guard.filter(|guard| uses_stack(*guard)) else {
+        return run_as_owner(function, owner, statements, schema, options);
+    };
+    let held = running_among(&[owner.name()]);
+    for statement in statements.iter_mut().filter(|statement| !ignores_the_write(statement)) {
+        let _: ControlFlow<()> = walk_expressions_mut(statement, |expression| {
+            if expression == guard {
+                expression.clone_from(&held);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    let owner = ActionOwner::Declared(owner);
+    let refusal = |table: &DB::Table| Some(binding_refusal::<DB>(function, table, owner));
+    let (statements, _) = backed(owner, statements, &refusal, schema, options)?;
+    let frame = crate::impls::expr_helpers::case_when(
+        guard.clone(),
+        string_literal(owner.name()),
+        Some(string_literal(BODY_SKIPPED)),
+    );
+    Ok(framed(&frame, statements, None))
+}
+
 /// Rewrites translated `statements` that run as `owner`, as
 /// [`run_as_owner`] does for a definer body. A table whose policies bind
 /// `owner` and for which `refusal` answers `None` is one the statements hold
@@ -799,7 +890,25 @@ pub(crate) fn run_as<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     let (statements, guarded) = backed(owner, statements, refusal, schema, options)?;
-    Ok(framed(owner.name(), statements, guarded, None))
+    Ok(if guarded { framed(&string_literal(owner.name()), statements, None) } else { statements })
+}
+
+/// [`run_as`] for the write a view of `owner` makes, whose frame names the
+/// view's owner apart from a body running as that role.
+///
+/// # Errors
+///
+/// Fails as [`run_as`] does.
+pub(crate) fn run_through_view<DB: sql_traits::traits::DatabaseLike>(
+    owner: ActionOwner<'_, DB>,
+    statements: Vec<Statement>,
+    refusal: &dyn Fn(&DB::Table) -> Option<String>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<Statement>, Error> {
+    let (statements, guarded) = backed(owner, statements, refusal, schema, options)?;
+    let frame = string_literal(&view_frame(owner.name()));
+    Ok(if guarded { framed(&frame, statements, None) } else { statements })
 }
 
 /// `statements` reading and writing the backing tables `owner` reaches, and
@@ -821,6 +930,7 @@ fn backed<DB: sql_traits::traits::DatabaseLike>(
             row_write(statement).is_some()
                 && !super::body_storage::is_internal_write(statement, options)
         });
+    let running_as = options.with_running_as(owner);
     for statement in &mut statements {
         super::unbound_rows::name_declared_columns(statement, schema, options)?;
         let outcome = walk_relations_mut(statement, |name: &mut ObjectName| {
@@ -839,7 +949,7 @@ fn backed<DB: sql_traits::traits::DatabaseLike>(
         if let ControlFlow::Break(error) = outcome {
             return Err(error);
         }
-        super::create_view::read_refused_views_in_statement(statement, schema, options)?;
+        super::create_view::read_refused_views_in_statement(statement, schema, &running_as)?;
     }
     Ok((statements, guarded))
 }
@@ -897,20 +1007,16 @@ pub(crate) fn run_as_firing_owner<DB: sql_traits::traits::DatabaseLike>(
     }
     let refusal = |table: &DB::Table| Some(refusal(table));
     let (statements, guarded) = backed(owner, statements, &refusal, schema, options)?;
-    Ok(framed(owner.name(), statements, guarded, Some(guard)))
+    Ok(if guarded {
+        framed(&string_literal(owner.name()), statements, Some(guard))
+    } else {
+        statements
+    })
 }
 
-/// `statements` with `owner` pushed on [`STACK`] around those that write
-/// when `guarded`, each push and pop under `guard` when given.
-fn framed(
-    owner: &str,
-    statements: Vec<Statement>,
-    guarded: bool,
-    guard: Option<&Expr>,
-) -> Vec<Statement> {
-    if !guarded {
-        return statements;
-    }
+/// `statements` with a frame of `owner` on [`STACK`] around those that raise
+/// no `RAISE(IGNORE)`, each push and pop under `guard` when given.
+fn framed(owner: &Expr, statements: Vec<Statement>, guard: Option<&Expr>) -> Vec<Statement> {
     let mut wrapped = Vec::with_capacity(statements.len() + 2);
     let mut pushed = false;
     for statement in statements {
@@ -918,7 +1024,7 @@ fn framed(
         if ignores && pushed {
             wrapped.push(pop(owner_selection(), guard));
         } else if !ignores && !pushed {
-            wrapped.push(push(owner, guard));
+            wrapped.push(push_frame(owner.clone(), guard));
         }
         pushed = !ignores;
         wrapped.push(statement);
@@ -1053,7 +1159,7 @@ fn binding_refusal<DB: sql_traits::traits::DatabaseLike>(
 
 /// Whether `statement` can raise `RAISE(IGNORE)`, which ends the trigger and
 /// keeps what it wrote.
-fn ignores_the_write(statement: &Statement) -> bool {
+pub(crate) fn ignores_the_write(statement: &Statement) -> bool {
     walk_expressions(statement, |expr| {
         if let Expr::Function(function) = expr
             && function
@@ -1097,8 +1203,8 @@ pub(crate) fn pop_body_statement() -> Statement {
     pop(super::rls::one_of("owner", &[BODY_STATEMENT, BODY_STATEMENT_SKIPPED]), None)
 }
 
-fn push(owner: &str, guard: Option<&Expr>) -> Statement {
-    push_frame(string_literal(owner), guard)
+fn push(owner: &str) -> Statement {
+    push_frame(string_literal(owner), None)
 }
 
 fn owner_selection() -> Expr {
@@ -1112,6 +1218,28 @@ fn owner_selection() -> Expr {
         ),
         negated: true,
         global: false,
+    }
+}
+
+/// The frames of [`owner_selection`] apart from those of writes through a view.
+fn body_selection() -> Expr {
+    let start = simple_function_expr(
+        "substr",
+        vec![
+            Expr::Identifier(Ident::new("owner")),
+            integer_literal(1),
+            integer_literal(i64::try_from(VIEW_WRITE.len()).expect("a short prefix")),
+        ],
+        None,
+    );
+    Expr::BinaryOp {
+        left: Box::new(owner_selection()),
+        op: BinaryOperator::And,
+        right: Box::new(Expr::BinaryOp {
+            left: Box::new(start),
+            op: BinaryOperator::NotEq,
+            right: Box::new(string_literal(VIEW_WRITE)),
+        }),
     }
 }
 

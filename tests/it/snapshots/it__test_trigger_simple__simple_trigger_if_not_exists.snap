@@ -4,7 +4,7 @@ expression: translated_sql
 ---
 PRAGMA case_sensitive_like = 1
 PRAGMA recursive_triggers = 1
-CREATE TABLE IF NOT EXISTS pg2sqlite_definer_frames (id INTEGER PRIMARY KEY, owner TEXT NOT NULL CHECK (owner <> '' AND length(owner) <= 63)) STRICT, WITHOUT ROWID
+CREATE TABLE IF NOT EXISTS pg2sqlite_definer_frames (id INTEGER PRIMARY KEY, owner TEXT NOT NULL CHECK (owner <> '' AND length(owner) <= 71)) STRICT, WITHOUT ROWID
 CREATE TABLE IF NOT EXISTS pg2sqlite_body_values (frame INTEGER, iteration_site INTEGER NOT NULL, iteration INTEGER NOT NULL, slot INTEGER, value, PRIMARY KEY (frame, iteration_site, iteration, slot))
 CREATE TABLE orders (id BLOB PRIMARY KEY CHECK (length(id) = 16) NOT NULL, customer_name TEXT NOT NULL) STRICT
 CREATE TABLE log_entries (id BLOB PRIMARY KEY CHECK (length(id) = 16) NOT NULL, order_id BLOB NOT NULL CHECK (length(order_id) = 16), message TEXT) STRICT

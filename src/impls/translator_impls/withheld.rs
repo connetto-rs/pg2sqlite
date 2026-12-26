@@ -491,7 +491,8 @@ impl Withheld {
     /// The triggers on the backing table `backing` of `table` holding the
     /// rows the replica writes itself to what [`Self::release`] takes out of
     /// it, none when it takes nothing out. A `NOT NULL` binds the roles
-    /// reading its column on every write, a delivered one included.
+    /// reading its column on every write, a delivered one included, tested
+    /// once in the trigger's `WHEN` where every column has the same readers.
     ///
     /// # Errors
     ///
@@ -528,16 +529,31 @@ impl Withheld {
                 continue;
             }
             let message = crate::write_guard::not_null_violation(column.column_name(), &relation);
-            let raise =
-                |violation| ast_builder::raise_statement("ABORT", Some(&message), Some(violation));
-            held_not_null.push(raise(all_of(
-                role_case(&withheld.refused, false, boolean(true), options),
-                is_null(new_column(ident.clone())),
-            )));
+            let missing = is_null(new_column(ident));
             if column.generation_expression().is_none() {
-                inserted.push(raise(for_refused(&withheld.refused, is_null(new_column(ident)))));
+                let violation = for_refused(&withheld.refused, missing.clone());
+                inserted.push(ast_builder::raise_statement(
+                    "ABORT",
+                    Some(&message),
+                    Some(violation),
+                ));
             }
+            held_not_null.push((&withheld.refused, message, missing));
         }
+        let readers = |refused| role_case(refused, false, boolean(true), options);
+        let shared = held_not_null
+            .first()
+            .map(|(refused, ..)| *refused)
+            .filter(|shared| held_not_null.iter().all(|(refused, ..)| refused == shared));
+        let held_not_null: Vec<Statement> = held_not_null
+            .into_iter()
+            .map(|(refused, message, missing)| {
+                let violation =
+                    if shared.is_some() { missing } else { all_of(readers(refused), missing) };
+                ast_builder::raise_statement("ABORT", Some(&message), Some(violation))
+            })
+            .collect();
+        let bound = shared.map(readers);
 
         let mut updated = Vec::new();
         for JudgedCheck { name, mut condition, held, refused } in
@@ -582,8 +598,8 @@ impl Withheld {
         Ok([
             trigger("insert", TriggerEvent::Insert, undelivered(), inserted),
             trigger("update", update(), undelivered(), updated),
-            trigger("not_null_insert", TriggerEvent::Insert, None, held_not_null.clone()),
-            trigger("not_null_update", update(), None, held_not_null),
+            trigger("not_null_insert", TriggerEvent::Insert, bound.clone(), held_not_null.clone()),
+            trigger("not_null_update", update(), bound, held_not_null),
         ]
         .into_iter()
         .flatten()

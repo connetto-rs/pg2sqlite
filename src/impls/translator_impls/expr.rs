@@ -28,7 +28,7 @@ use crate::{
             local_timestamp_text, reads_offset,
         },
         expr_helpers::{
-            case_when, for_each_child_expr, is_comparison, is_not_null, is_null, nested,
+            and, case_when, for_each_child_expr, is_comparison, is_not_null, is_null, nested,
             not_predicate, null_safe_eq, null_safe_neq, rebuild,
         },
         function_helpers::{
@@ -77,6 +77,7 @@ use crate::{
             definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
             helpers::Forward,
+            tsquery,
             uuid::uuid_as_text,
             vector::{UnstoredVector, is_vector_data_type},
         },
@@ -86,68 +87,86 @@ use crate::{
     traits::translator::TranslatorWithContext,
 };
 
-/// Extract the search query string from a to_tsquery expression.
-fn extract_query_from_tsquery(func: &Function) -> Option<String> {
-    // to_tsquery can have 1 or 2 args: to_tsquery('query') or
-    // to_tsquery('config', 'query'). The query is always the last
-    // expression argument.
-    for expr in function_argument_exprs(&func.args).into_iter().rev() {
-        if let Some(text) = single_quoted_literal(expr) {
-            return Some(text.to_string());
-        }
-    }
-    None
-}
-
-/// Translate PostgreSQL tsquery syntax to FTS5 MATCH syntax.
-/// - `&` (AND) -> space (implicit AND in FTS5)
-/// - `|` (OR) -> `OR`
-/// - `!` (NOT) -> `NOT`
-/// - `<->` and `<N>` (phrase/proximity) -> not directly supported, use space
-/// - `:*` (prefix) -> `*` (FTS5 prefix syntax)
-fn translate_tsquery_to_fts5(tsquery: &str) -> String {
-    tsquery
-        .replace(":*", "*") // PostgreSQL prefix syntax to FTS5 prefix syntax
-        .replace('&', " ")
-        .replace('|', " OR ")
-        .replace('!', " NOT ")
-        .replace("<->", " ")
-        // Remove any remaining angle bracket operators like <2>
-        .chars()
-        .filter(|c| *c != '<' && *c != '>')
-        .collect::<String>()
-        // Clean up multiple spaces
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// The FTS5 query matching what `tsquery_func` finds in `columns`, some of
-/// those the index over `table_name` holds.
-fn fts5_query_over<DB: sql_traits::traits::DatabaseLike>(
+/// The rows `tsquery_func` finds in `columns`, some of those the index over
+/// `table_name` holds.
+fn search_over<DB: sql_traits::traits::DatabaseLike>(
     columns: &[String],
     table_name: &str,
+    reader: tsquery::Reader,
     tsquery_func: &Function,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<String, crate::errors::Error> {
-    let query = extract_query_from_tsquery(tsquery_func).ok_or_else(|| {
-        crate::errors::Error::forward_refusal(
-            "Could not extract search query from to_tsquery expression. \
-             Only string literal arguments are supported (e.g., to_tsquery('search term')). \
-             Parameterized queries like to_tsquery($1) are not yet supported."
-                .to_string(),
-        )
+) -> Result<tsquery::Search, crate::errors::Error> {
+    // The text follows the configuration, when the call names one.
+    let text = function_argument_exprs(&tsquery_func.args)
+        .into_iter()
+        .next_back()
+        .and_then(single_quoted_literal)
+        .ok_or_else(|| {
+            crate::errors::Error::forward_refusal(
+                "Could not extract search query from to_tsquery expression. \
+                 Only string literal arguments are supported (e.g., to_tsquery('search term')). \
+                 Parameterized queries like to_tsquery($1) are not yet supported."
+                    .to_string(),
+            )
+        })?;
+    let mut search = tsquery::read(reader, text).map_err(|error| {
+        crate::errors::Error::forward_refusal(format!(
+            "The full-text search {tsquery_func} cannot be translated. {error}."
+        ))
     })?;
-    let query = translate_tsquery_to_fts5(&query);
     let searches_whole_index = options
         .fts_columns(table_name)
         .all(|indexed| columns.iter().any(|column| column.eq_ignore_ascii_case(indexed)));
-    if searches_whole_index {
-        return Ok(query);
+    if !searches_whole_index && let Some(query) = &mut search.query {
+        let columns = columns
+            .iter()
+            .map(|column| quoted_ident(column).to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        *query = format!("{{{columns}}} : ({query})");
     }
-    let columns =
-        columns.iter().map(|column| quoted_ident(column).to_string()).collect::<Vec<_>>().join(" ");
-    Ok(format!("{{{columns}}} : ({query})"))
+    Ok(search)
+}
+
+/// Reports where FTS5 finds other rows than PostgreSQL for `search`.
+fn warn_of_other_matches<DB: sql_traits::traits::DatabaseLike>(
+    search: &tsquery::Search,
+    columns: &[String],
+    tsvector_func: &Function,
+    tsquery_func: &Function,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) {
+    let location = || {
+        crate::warnings::DowngradeLocation::Expression {
+            object: options.declared_object(),
+            text: format!("{tsvector_func} @@ {tsquery_func}"),
+        }
+    };
+    if let Some(word) = &search.split_word {
+        emit(crate::warnings::TranslationWarning::LossyDowngrade {
+            construct: "full-text search word".to_string(),
+            from: word.clone(),
+            to: "its parts in a row".to_string(),
+            location: location(),
+            reason: "PostgreSQL keeps a hyphenated word, a path, a host or a decimal number \
+                     whole. FTS5 splits it, so the search also finds its parts written as \
+                     separate words."
+                .to_string(),
+        });
+    }
+    let one_column = columns.iter().all(|column| column.eq_ignore_ascii_case(columns[0].as_str()));
+    if search.has_phrase && !one_column {
+        emit(crate::warnings::TranslationWarning::LossyDowngrade {
+            construct: "full-text search phrase".to_string(),
+            from: tsvector_func.to_string(),
+            to: "each column on its own".to_string(),
+            location: location(),
+            reason: "FTS5 finds no phrase running from one column into the next, which \
+                     PostgreSQL finds in the concatenated text."
+                .to_string(),
+        });
+    }
 }
 
 /// Check if a function is to_tsvector.
@@ -155,23 +174,28 @@ fn is_to_tsvector(func: &Function) -> bool {
     postgres_catalog_function_name(&func.name).is_some_and(|name| name == "to_tsvector")
 }
 
-/// Check if a function is to_tsquery or plainto_tsquery or phraseto_tsquery.
-fn is_to_tsquery(func: &Function) -> bool {
-    postgres_catalog_function_name(&func.name).is_some_and(|name| {
-        matches!(name.as_str(), "to_tsquery" | "plainto_tsquery" | "phraseto_tsquery")
-    })
+/// How `func` reads the text of a search, `None` for any other function.
+fn tsquery_reader(func: &Function) -> Option<tsquery::Reader> {
+    match postgres_catalog_function_name(&func.name)?.as_str() {
+        "to_tsquery" => Some(tsquery::Reader::Operators),
+        "plainto_tsquery" => Some(tsquery::Reader::Words),
+        "phraseto_tsquery" => Some(tsquery::Reader::Phrase),
+        _ => None,
+    }
 }
 
 /// Translate a full-text search expression (to_tsvector @@ to_tsquery) to FTS5
 /// MATCH. Returns `pk IN (SELECT rowid FROM table_fts WHERE table_fts MATCH
 /// 'query')` for a key that is the FTS5 rowid, and `(key, ...) IN (SELECT key,
 /// ... FROM keys WHERE rowid IN (...))` through the keys table otherwise.
+/// `reader` is how `tsquery_func` reads its text.
 fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     tsvector_func: &Function,
     tsquery_func: &Function,
+    reader: tsquery::Reader,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    _emit: crate::warnings::WarningSink<'_>,
+    emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
     let unresolved_table = || {
         crate::errors::Error::forward_refusal(
@@ -230,9 +254,10 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
 
     let key = FtsKey::of(table, schema, &table_name)?;
 
-    let fts5_query = fts5_query_over(&columns, &table_name, tsquery_func, options)?;
-    let fts_name = fts_table_name(&table_name);
+    let search = search_over(&columns, &table_name, reader, tsquery_func, options)?;
+    warn_of_other_matches(&search, &columns, tsvector_func, tsquery_func, options, emit);
 
+    let qualifier = key_qualifier(&references[0], table, schema, options)?;
     let key_reference = |column: &str| {
         match &references[0] {
             Expr::CompoundIdentifier(parts) => {
@@ -242,13 +267,41 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
                 }
                 Expr::CompoundIdentifier(parts)
             }
-            _ => Expr::Identifier(quoted_ident(column)),
+            _ => {
+                qualifier.as_ref().map_or_else(
+                    || Expr::Identifier(quoted_ident(column)),
+                    |table| Expr::CompoundIdentifier(vec![table.clone(), quoted_ident(column)]),
+                )
+            }
         }
     };
-    let matching = single_expr_query(
+    let Some(fts5_query) = search.query else {
+        let answer = integer_literal(i64::from(search.negated));
+        return Ok(of_whole_document(&columns, key_reference, answer));
+    };
+    let matching = matching_rowids(&fts_table_name(&table_name), fts5_query);
+    let refused = RefusedToSearch::of(&columns, table, schema, options)?;
+    if search.negated {
+        let found = found_by(&key, key_reference, matching, refused);
+        return Ok(of_whole_document(&columns, key_reference, not_predicate(found)));
+    }
+    // A search reads the index past the refusal of it, so it names every
+    // searched column for the role to be held to them.
+    let tested = if matches!(refused, RefusedToSearch::Nothing) {
+        nullable_columns(&columns, table, schema)?
+    } else {
+        columns
+    };
+    let found = found_by(&key, &key_reference, matching, refused);
+    Ok(of_whole_document(&tested, key_reference, found))
+}
+
+/// The rowids `fts5_query` matches in the FTS5 table `fts_name`.
+fn matching_rowids(fts_name: &str, fts5_query: String) -> Query {
+    single_expr_query(
         Expr::Identifier(Ident::new("rowid")),
         from_relation(plain_table_factor(ObjectName(vec![ObjectNamePart::Identifier(
-            Ident::new(fts_name.clone()),
+            Ident::new(fts_name),
         )]))),
         Some(Expr::BinaryOp {
             left: Box::new(Expr::Identifier(Ident::new(fts_name))),
@@ -258,23 +311,95 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
                 span: sqlparser::tokenizer::Span::empty(),
             })),
         }),
-    );
-    let refused = RefusedToSearch::of(&columns, table, schema, options)?;
-    Ok(search_condition(&key, key_reference, &columns, matching, refused))
+    )
+}
+
+/// Those of `columns`, columns of `table`, that take NULL.
+///
+/// # Errors
+///
+/// Returns the lookup errors reading the columns meets.
+fn nullable_columns<DB: sql_traits::traits::DatabaseLike>(
+    columns: &[String],
+    table: &DB::Table,
+    schema: &DB,
+) -> Result<Vec<String>, crate::errors::Error> {
+    let mut nullable = Vec::new();
+    for column in table.columns(schema)? {
+        let name = column.column_name();
+        if columns.iter().any(|searched| searched.eq_ignore_ascii_case(name))
+            && column.is_nullable(schema)?
+        {
+            nullable.push(name.to_owned());
+        }
+    }
+    Ok(nullable)
+}
+
+/// `answer` for a row whose `columns` are all set. PostgreSQL answers NULL for
+/// a document holding a NULL column.
+fn of_whole_document(
+    columns: &[String],
+    key_reference: impl Fn(&str) -> Expr,
+    answer: Expr,
+) -> Expr {
+    let set = columns.iter().map(|column| is_not_null(key_reference(column))).reduce(and);
+    match set {
+        Some(set) => case_when(set, answer, None),
+        None => answer,
+    }
+}
+
+/// The name the key of `table` needs ahead of it where `searched`, a column of
+/// `table` written without one, is read. `None` where the key's own name reads
+/// the same row.
+///
+/// # Errors
+///
+/// Refuses a search in which a nearer table took that name.
+fn key_qualifier<DB: sql_traits::traits::DatabaseLike>(
+    searched: &Expr,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Ident>, crate::errors::Error> {
+    let row_of = |reference: &Expr| {
+        let (level, binding) = options.column_binding(reference)?;
+        Some((level, binding.relation()?.0.to_owned()))
+    };
+    let Some(row) = row_of(searched) else { return Ok(None) };
+    let key: Vec<Ident> = table
+        .primary_key_columns(schema)?
+        .map(|column| quoted_ident(column.column_name()))
+        .collect();
+    let reads_row = |reference: Expr| row_of(&reference).as_ref() == Some(&row);
+    if key.iter().all(|column| reads_row(Expr::Identifier(column.clone()))) {
+        return Ok(None);
+    }
+    let name = quoted_ident(&row.1);
+    if key
+        .iter()
+        .all(|column| reads_row(Expr::CompoundIdentifier(vec![name.clone(), column.clone()])))
+    {
+        return Ok(Some(name));
+    }
+    Err(crate::errors::Error::forward_refusal(format!(
+        "The full-text search over {searched} cannot be translated, because it reads the primary \
+         key of {name} where another table has the name {name}. Give one of them another alias."
+    )))
 }
 
 /// The condition that a row is among those `matching` answers the FTS5 rowids
 /// of, for roles the record refuses what `refused` names.
-fn search_condition(
+fn found_by(
     key: &FtsKey<'_>,
     key_reference: impl Fn(&str) -> Expr,
-    columns: &[String],
     matching: Query,
     refused: RefusedToSearch,
 ) -> Expr {
     let search = |query| cte::named(Ident::new(FULL_TEXT_SEARCH), query, None);
-    let found = match refused {
-        RefusedToSearch::Nothing => return key.matched_by(key_reference, matching, |query| query),
+    match refused {
+        RefusedToSearch::Nothing => key.matched_by(key_reference, matching, |query| query),
         RefusedToSearch::Index => key.matched_by(&key_reference, matching, search),
         // Kept to this case, since SQLite finds no row by a key compared in
         // here.
@@ -282,18 +407,7 @@ fn search_condition(
             let matched = key.matched_by(&key_reference, matching, |query| query);
             Expr::Subquery(Box::new(search(single_expr_query(matched, Vec::new(), None))))
         }
-    };
-    // The search reads the index past the refusal of it, so it names the
-    // searched columns for the role to be held to them. A document holding a
-    // NULL column matches nothing.
-    let condition = columns.iter().fold(found, |condition, column| {
-        Expr::BinaryOp {
-            left: Box::new(condition),
-            op: BinaryOperator::And,
-            right: Box::new(is_not_null(key_reference(column))),
-        }
-    });
-    Expr::Nested(Box::new(condition))
+    }
 }
 
 /// Translate PostgreSQL EXTRACT(field FROM expr) to SQLite
@@ -519,8 +633,8 @@ fn boolean_literal_word(expr: &Expr) -> Option<&'static str> {
     }
 }
 
-/// True when `expr` is boolean, either by construction or by the declared type
-/// of the column it names.
+/// True when `expr` is boolean, either by construction or by the type the
+/// statement settles for it.
 ///
 /// SQLite has no boolean type, so a translated boolean is the integer 1 or 0
 /// and nothing downstream can tell it from a count. Anything this does not
@@ -540,9 +654,10 @@ pub(crate) fn is_boolean_expression<DB: sql_traits::traits::DatabaseLike>(
         }
         _ if answers_boolean(expr) => true,
         _ => {
-            declared_type_matches(expr, schema, options, |declared| {
-                matches!(declared.to_ascii_lowercase().as_str(), "boolean" | "bool")
-            })?
+            matches!(
+                crate::impls::scope_context::expression_type(expr, schema, options)?,
+                Some(sqlparser_expr_eval::Type::Builtin(BuiltinType::Boolean))
+            )
         }
     })
 }
@@ -554,11 +669,9 @@ pub(crate) fn is_boolean_expression<DB: sql_traits::traits::DatabaseLike>(
 /// `'x1'`. A literal folds straight to its word. Anything else becomes a CASE
 /// with no ELSE, so a NULL boolean stays NULL rather than reading as false.
 ///
-/// The condition is the value's own truthiness rather than a comparison
-/// against 1, because a translated boolean column is a bare `INTEGER` with no
-/// CHECK and can hold any integer. Measured on 3.46.0: over 1, 0, NULL and 5
-/// this answers true, false, NULL and true, matching PostgreSQL's truthiness,
-/// where `CASE x WHEN 1 ... WHEN 0 ...` answers NULL for the 5.
+/// The CASE compares `NOT x`, which reads a volatile operand once and answers
+/// 0, 1 or NULL for any integer a translated boolean column can hold, since
+/// that column is a bare `INTEGER` with no CHECK.
 pub(crate) fn render_boolean_as_text<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
@@ -577,10 +690,10 @@ pub(crate) fn boolean_text(value: Expr) -> Expr {
     Expr::Case {
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),
-        operand: None,
+        operand: Some(Box::new(not_predicate(value))),
         conditions: vec![
-            CaseWhen { condition: value.clone(), result: string_literal("true") },
-            CaseWhen { condition: not_predicate(value), result: string_literal("false") },
+            CaseWhen { condition: number_literal("0"), result: string_literal("true") },
+            CaseWhen { condition: number_literal("1"), result: string_literal("false") },
         ],
         else_result: None,
     }
@@ -3829,9 +3942,16 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     if *op == BinaryOperator::AtAt {
         if let (Expr::Function(tsvector_func), Expr::Function(tsquery_func)) = (left, right)
             && is_to_tsvector(tsvector_func)
-            && is_to_tsquery(tsquery_func)
+            && let Some(reader) = tsquery_reader(tsquery_func)
         {
-            return translate_fts_expression(tsvector_func, tsquery_func, schema, options, emit);
+            return translate_fts_expression(
+                tsvector_func,
+                tsquery_func,
+                reader,
+                schema,
+                options,
+                emit,
+            );
         }
         return Err(crate::errors::Error::forward_refusal(
             "The @@ operator is supported only for to_tsvector(...) @@ to_tsquery(...) \
@@ -4066,6 +4186,21 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                     Some(text) => text,
                     None => right.translate_with_warnings(schema, options, emit)?,
                 }),
+            });
+        }
+    }
+
+    if *op == BinaryOperator::StringConcat {
+        let left_text = crate::impls::float_text::float_as_text(left, schema, options, emit)?;
+        let right_text = crate::impls::float_text::float_as_text(right, schema, options, emit)?;
+        if left_text.is_some() || right_text.is_some() {
+            let mut rendered = |side: &Expr, text: Option<Expr>| {
+                text.map_or_else(|| side.translate_with_warnings(schema, options, emit), Ok)
+            };
+            return Ok(Expr::BinaryOp {
+                left: Box::new(rendered(left, left_text)?),
+                op: BinaryOperator::StringConcat,
+                right: Box::new(rendered(right, right_text)?),
             });
         }
     }
@@ -5257,6 +5392,12 @@ impl TranslateUnfinished for Expr {
                             op: BinaryOperator::Divide,
                             right: Box::new(number_literal(&10_i128.pow(scale).to_string())),
                         })));
+                    }
+                    if matches!(translated_type, sqlparser::ast::DataType::Text)
+                        && let Some(text) =
+                            crate::impls::float_text::float_as_text(expr, schema, options, emit)?
+                    {
+                        return Ok(text);
                     }
                     // A boolean rendered as text reads `true` or `false` in
                     // PostgreSQL, and the translated integer would give `1`.

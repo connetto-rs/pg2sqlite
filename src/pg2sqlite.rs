@@ -1371,7 +1371,9 @@ impl Pg2Sqlite {
 
     pub(crate) fn schema_statement_is_ignored(statement: &Statement) -> bool {
         match statement {
-            Statement::CreateTrigger(_) | Statement::DropTrigger(_) => true,
+            Statement::CreateTrigger(_)
+            | Statement::AlterTrigger(_)
+            | Statement::DropTrigger(_) => true,
             Statement::Drop { object_type, .. } => {
                 !matches!(object_type, ObjectType::Table | ObjectType::View | ObjectType::Index)
             }

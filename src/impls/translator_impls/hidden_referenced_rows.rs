@@ -107,6 +107,7 @@ use crate::{
         session_variable,
         translator_impls::{
             column_option::parenthesize_default,
+            create_trigger::merge_conditions,
             deferred_constraint::{self, DeferredEvent, DeferredTrigger, QueuedEvent},
             definer,
             generated_update::update_of,
@@ -2015,11 +2016,8 @@ impl Parts {
         delivered_skips: bool,
         options: &TranslationContext<'_, DB>,
     ) -> Result<QueuedEvent, Error> {
-        let mut conditions: Vec<String> = delivery_condition_expr(None, options)
-            .filter(|_| delivered_skips)
-            .map(|guard| guard.to_string())
-            .into_iter()
-            .collect();
+        let delivery = delivery_condition_expr(None, options).filter(|_| delivered_skips);
+        let mut conditions = Vec::new();
         let fired = match event {
             Event::Delete => TriggerEvent::Delete,
             Event::Update => {
@@ -2046,7 +2044,7 @@ impl Parts {
             table: self.referenced.clone(),
             kind: event.deferred(),
             event: fired,
-            condition,
+            condition: merge_conditions(delivery, condition),
             body: sqlite(body, |parser| parser.parse_statements())?,
         })
     }

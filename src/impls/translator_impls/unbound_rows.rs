@@ -143,10 +143,13 @@ pub(crate) fn markers<DB: sql_traits::traits::DatabaseLike>(
             markers.push(marker);
         }
     };
-    for key in table.unique_indices(schema)?.filter(|key| !key.nulls_distinct()) {
+    for key in table.unique_indices(schema)? {
         let columns: Vec<_> = key.keys(schema)?.collect();
-        let keys = columns.iter().map(|column| column.expression());
-        keep(Marker::of_key(keys, None, true, &withheld, options));
+        let keys = || columns.iter().map(|column| column.expression());
+        keep(Marker::of_key(keys(), None, false, &withheld, options));
+        if !key.nulls_distinct() {
+            keep(Marker::of_key(keys(), None, true, &withheld, options));
+        }
     }
     for index in table.indices(schema)?.filter(|index| index.is_unique()) {
         let columns: Vec<_> = index.keys(schema)?.collect();

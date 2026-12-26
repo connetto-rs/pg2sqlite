@@ -25,6 +25,7 @@ use sqlparser_plpgsql::embedded::{
 use super::{
     columns::{Columns, columns_read},
     is_builtin, parsed_body,
+    values::value_relations,
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -32,9 +33,11 @@ use crate::{
     errors::Error,
     impls::{
         batch_cache::address,
+        object_name::last_ident,
         translator_impls::{
+            off_replica::row_write,
             plpgsql::{fold, relations_read, written_relations},
-            sql_helper::{in_pg_catalog, resolved_call},
+            sql_helper::{calls_destination, in_pg_catalog, resolved_call},
         },
     },
     options::TranslationContext,
@@ -55,6 +58,11 @@ pub(super) struct Read {
     /// function assigns or returns, or `FOUND`. A read that only picks the
     /// rows a write changes or inserts decides none of these.
     pub(super) decides: bool,
+    /// Whether what the read finds settles a value the statement writes, as
+    /// [`value_relations`] answers.
+    pub(super) valued: bool,
+    /// The table, folded, whose rows the statement writes.
+    pub(super) target: Option<String>,
 }
 
 /// What a trigger function does, read in the order PostgreSQL runs it.
@@ -192,7 +200,7 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
             super::Body::Sql(statements) => {
                 statements
                     .iter()
-                    .try_for_each(|statement| self.kept(statement, returns_rows(statement)))
+                    .try_for_each(|statement| self.statement(statement, returns_rows(statement)))
             }
         };
         self.functions.pop();
@@ -228,6 +236,8 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
                 through: names.iter().chain(&read.through[recorded.depth..]).cloned().collect(),
                 definer: caller_definer.or(own_definer),
                 decides: read.decides,
+                valued: read.valued,
+                target: read.target.clone(),
             };
             self.chain.reads.push(repeated);
         }
@@ -274,7 +284,7 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
         }
         match &node.kind {
             NodeKind::Statement { statement, into } => {
-                self.kept(statement, into.is_some() || returns_rows(statement))?;
+                self.statement(statement, into.is_some() || returns_rows(statement))?;
             }
             // `PERFORM` discards its rows, so they decide only `FOUND`.
             NodeKind::Perform { query } => self.kept(query.as_ref(), false)?,
@@ -359,12 +369,31 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
         self.nodes(&looped.statements)
     }
 
+    /// Reads `statement` as [`Self::kept_where`] does.
+    fn statement(&mut self, statement: &Statement, decides: bool) -> Result<(), Error> {
+        let values = value_relations(statement, self.schema);
+        let target = row_write(statement).and_then(|(target, _)| last_ident(target)).map(fold);
+        self.kept_where(statement, decides, &values, target.as_deref())
+    }
+
+    /// Reads a node writing no value, as [`Self::kept_where`] does.
+    fn kept<N: Walk>(&mut self, node: &N, decides: bool) -> Result<(), Error> {
+        self.kept_where(node, decides, &BTreeSet::new(), None)
+    }
+
     /// Reads a statement or expression: whether it writes rows, the fields
     /// of `OLD` and `NEW` the trigger's own function reads in it, the
     /// helpers it calls, which run before it, the relations it names, and
     /// whether the function reads `FOUND`. Its reads decide an outcome when
-    /// `decides` says.
-    fn kept<N: Walk>(&mut self, node: &N, decides: bool) -> Result<(), Error> {
+    /// `decides` says, and those of `values` settle a value it writes to
+    /// `target`.
+    fn kept_where<N: Walk>(
+        &mut self,
+        node: &N,
+        decides: bool,
+        values: &BTreeSet<String>,
+        target: Option<&str>,
+    ) -> Result<(), Error> {
         let written = written_relations(node);
         self.chain.writes |= !written.is_empty();
         self.chain.written.extend(written);
@@ -382,11 +411,13 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
         for relation in relations {
             let columns = columns.remove(&relation).unwrap_or(Columns::Row);
             self.chain.reads.push(Read {
+                valued: values.contains(&relation),
                 relation,
                 columns,
                 through: names.clone(),
                 definer,
                 decides,
+                target: target.map(str::to_owned),
             });
         }
         Ok(())
@@ -448,9 +479,7 @@ struct Calls<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
 
 impl<'schema, DB: sql_traits::traits::DatabaseLike> Calls<'schema, '_, '_, DB> {
     fn call(&mut self, call: &sqlparser::ast::Function) -> Result<(), Error> {
-        if let [ObjectNamePart::Identifier(name)] = call.name.0.as_slice()
-            && self.options.declares_user_defined_function(&name.value)
-        {
+        if calls_destination(call, self.schema, self.options) {
             return Ok(());
         }
         if !self

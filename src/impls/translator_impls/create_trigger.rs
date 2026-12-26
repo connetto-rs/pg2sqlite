@@ -8,16 +8,16 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, ConditionalStatements, CreateTrigger, DropTrigger, Expr, FromTable, Ident,
-        ObjectName, ObjectNamePart, Query, SetExpr, Statement, TableFactor, TableObject,
-        TriggerEvent, TriggerExecBodyType, TriggerObject, TriggerObjectKind, TriggerPeriod, Update,
-        Value, ValueWithSpan,
+        BinaryOperator, CaseWhen, ConditionalStatements, CreateTrigger, DropTrigger, Expr,
+        FromTable, Ident, ObjectName, ObjectNamePart, Query, SetExpr, Statement, TableFactor,
+        TableObject, TriggerEvent, TriggerExecBodyType, TriggerObject, TriggerObjectKind,
+        TriggerPeriod, Update, Value, ValueWithSpan, helpers::attached_token::AttachedToken,
     },
     keywords::Keyword,
     tokenizer::Span,
 };
 
-use super::trigger_slots;
+use super::{trigger_slots, unfired::never_firing_as_itself};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -30,7 +30,8 @@ use crate::{
         },
         privileges::names_table_with_backing,
         query_builder::{plain_table_with_joins, single_expr_query},
-        role_set::for_roles,
+        role_arms::in_force_among,
+        role_set::{RoleSet, for_roles},
         shared_helpers::ColumnRewrites,
     },
     traits::translator::TranslatorWithContext,
@@ -353,6 +354,9 @@ struct TriggerPart<'a> {
     /// The body of a statement trigger reading transition tables, read as the
     /// body of a row trigger, which stands in for the function's own.
     per_row_body: Option<&'a sqlparser_plpgsql::embedded::Block>,
+    /// The acting roles whose own writes fire the trigger, `None` for every
+    /// one.
+    writers: Option<&'a RoleSet>,
 }
 
 /// Translates the trigger function's body into the shape `part` asks for.
@@ -415,22 +419,50 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
             emit,
         )?;
         let statements =
-            super::definer::run_as_owner(function, owner, translated, schema, options)?;
+            super::definer::run_as_fired(function, owner, translated, part.guard, schema, options)?;
         return Ok(Some(begin_end(statements, part, options)));
     }
+    let relation = (table_name, table);
+    let statements =
+        invoker_statements(function_name, (&body, &facts), part, relation, schema, options, emit)?;
+    Ok(Some(begin_end(statements, part, options)))
+}
+
+/// The statements of `body`, the body of the invoker trigger function
+/// `function_name`, run once for the acting roles writing the table and once
+/// for each other owner whose write fires it, the running bodies choosing
+/// among them.
+///
+/// # Errors
+///
+/// Fails as the body's translation and [`firing_owners`] do.
+fn invoker_statements<DB: sql_traits::traits::DatabaseLike>(
+    function_name: &ObjectName,
+    (body, facts): (&sqlparser_plpgsql::embedded::Block, &super::plpgsql::TriggerFacts),
+    part: &TriggerPart<'_>,
+    (table_name, table): (&ObjectName, Option<&DB::Table>),
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Vec<Statement>, crate::errors::Error> {
     let firing_owners = firing_owners(table_name, table, schema, options)?;
     let frames: Vec<&str> =
         firing_owners.iter().flat_map(|(frames, _)| frames.iter().copied()).collect();
-    let acting_guard = and_guards(part.guard, super::definer::outside_owners(&frames));
-    let mut statements = super::plpgsql::PlPgSqlTranslator::translate_body(
-        &function_name.to_string(),
-        body.clone(),
-        facts.clone(),
-        acting_guard.as_ref(),
-        schema,
-        &options.with_trigger_events(part.events),
-        emit,
-    )?;
+    let acting_guard = and_guards(part.guard, super::definer::outside_bodies(&frames));
+    let acting = as_writers(part.writers, options, |options| {
+        super::plpgsql::PlPgSqlTranslator::translate_body(
+            &function_name.to_string(),
+            body.clone(),
+            facts.clone(),
+            acting_guard.as_ref(),
+            schema,
+            &options.with_trigger_events(part.events),
+            &mut *emit,
+        )
+    })
+    .transpose()?;
+    let mut reported = acting.is_some();
+    let mut statements = acting.unwrap_or_default();
     for statement in &mut statements {
         route_trigger_statement_writes(statement, schema, options)?;
     }
@@ -454,7 +486,8 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
             }
             None => body.clone(),
         };
-        // The acting translation already reported what the body warns of.
+        // The first translation reports what the body warns of.
+        let first = !core::mem::replace(&mut reported, true);
         let translated = super::plpgsql::PlPgSqlTranslator::translate_body(
             &function_name.to_string(),
             body,
@@ -462,7 +495,11 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
             Some(&guard),
             schema,
             &running_as.with_trigger_events(part.events),
-            &mut |_| {},
+            &mut |warning| {
+                if first {
+                    emit(warning);
+                }
+            },
         )?;
         statements.extend(super::definer::run_as_firing_owner(
             function_name,
@@ -473,7 +510,44 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
             options,
         )?);
     }
-    Ok(Some(begin_end(statements, part, options)))
+    Ok(statements)
+}
+
+/// What `translate` answers in a context translating what `writers` alone
+/// run, `options` itself where that is `None`. `None` where it holds no role.
+fn as_writers<T, DB: sql_traits::traits::DatabaseLike>(
+    writers: Option<&RoleSet>,
+    options: &crate::options::TranslationContext<'_, DB>,
+    translate: impl FnOnce(&crate::options::TranslationContext<'_, DB>) -> T,
+) -> Option<T> {
+    match writers {
+        None => Some(translate(options)),
+        Some(writers) if writers.is_none() => None,
+        Some(writers) => {
+            Some(translate(&in_force_among(writers, options).firing_for(writers, false)))
+        }
+    }
+}
+
+/// The acting roles, of those `options` fire `trigger` for, whose own writes
+/// fire it, `None` for every one, as where no other owner's write does.
+///
+/// # Errors
+///
+/// Fails as [`firing_owners`] and [`never_firing_as_itself`] do.
+fn writers_of<DB: sql_traits::traits::DatabaseLike>(
+    trigger: &CreateTrigger,
+    (table_name, table): (&ObjectName, Option<&DB::Table>),
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<RoleSet>, crate::errors::Error> {
+    if firing_owners(table_name, table, schema, options)?.is_empty() {
+        return Ok(None);
+    }
+    let never = never_firing_as_itself(trigger, schema, options)?;
+    Ok(never.map(|never| {
+        options.firing_roles().map_or_else(|| never.complement(), |firing| firing.without(&never))
+    }))
 }
 
 /// An owner an invoker body runs as, after the frames it runs in.
@@ -597,6 +671,69 @@ pub(crate) fn translate_when<DB: sql_traits::traits::DatabaseLike>(
         rows.unstar(&mut condition, &|_| None, schema)?;
     }
     condition.translate_with_warnings(schema, &options, emit)
+}
+
+/// Translates one expression under the role a context names.
+pub(super) type TranslateAs<'t, DB> = dyn Fn(
+        &crate::options::TranslationContext<'_, DB>,
+        crate::warnings::WarningSink<'_>,
+    ) -> Result<Expr, crate::errors::Error>
+    + 't;
+
+/// The expression `translate` answers for each role whose write can fire a
+/// trigger on `table_name`, the running bodies choosing among them. `writers`
+/// are the acting roles whose own writes do. PostgreSQL evaluates a trigger's
+/// `WHEN` and a column's default as the role making the write, which is the
+/// owner of the `SECURITY DEFINER` body or of the foreign key action writing.
+///
+/// # Errors
+///
+/// Fails as `translate` and [`firing_owners`] do.
+pub(super) fn translate_for_writers<DB: sql_traits::traits::DatabaseLike>(
+    translate: &TranslateAs<'_, DB>,
+    (table_name, table): (&ObjectName, Option<&DB::Table>),
+    writers: Option<&RoleSet>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    let acting =
+        as_writers(writers, options, |options| translate(options, &mut *emit)).transpose()?;
+    let mut reported = acting.is_some();
+    let mut owned = Vec::new();
+    for (frames, owner) in firing_owners(table_name, table, schema, options)? {
+        // The first translation reports what the condition warns of.
+        let first = !core::mem::replace(&mut reported, true);
+        let read = translate(&options.with_running_as(owner), &mut |warning| {
+            if first {
+                emit(warning);
+            }
+        });
+        let result = match read {
+            Ok(read) => read,
+            Err(error) => {
+                match error.denial() {
+                    Some(message) => super::expr::raised_error(message),
+                    None => return Err(error),
+                }
+            }
+        };
+        if acting.as_ref() != Some(&result) {
+            let condition = super::definer::running_among(&frames);
+            owned.push(CaseWhen { condition, result });
+        }
+    }
+    let acting = match acting {
+        Some(acting) if owned.is_empty() => return Ok(acting),
+        acting => acting,
+    };
+    Ok(Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: owned,
+        else_result: acting.map(Box::new),
+    })
 }
 
 /// The condition a `BEFORE` or `AFTER` trigger translated from PostgreSQL
@@ -950,9 +1087,20 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
         if let (Some(rows), Some(condition)) = (options.trigger_rows(), condition.as_mut()) {
             rows.unstar(condition, &|_| None, schema)?;
         }
+        let relation = (&normalized_source_table_name, trigger_table);
+        let writers = writers_of(self, relation, schema, options)?;
         let translated_cond = condition
             .as_ref()
-            .map(|cond| cond.translate_with_warnings(schema, options, emit))
+            .map(|condition| {
+                translate_for_writers(
+                    &|options, emit| condition.translate_with_warnings(schema, options, emit),
+                    relation,
+                    writers.as_ref(),
+                    schema,
+                    options,
+                    emit,
+                )
+            })
             .transpose()?;
         let translated_cond = match options.tested_firing_roles() {
             Some(roles) => for_roles(roles, translated_cond, options),
@@ -1044,6 +1192,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
                         && matches!(period, Some(TriggerPeriod::Before)))
                     .then(|| (super::reentry::record_table(&source_table_name), identity)),
                     per_row_body: per_row_body.as_ref(),
+                    writers: writers.as_ref(),
                 },
                 (&normalized_source_table_name, source_table),
                 maintenance_refusal.as_ref().and_then(Option::as_ref),

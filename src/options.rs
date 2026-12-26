@@ -2477,6 +2477,14 @@ impl Pg2SqliteOptions {
 
     #[must_use]
     /// Declares function names that the destination provides.
+    ///
+    /// A name covers the functions the schema holds under it in every schema,
+    /// so a call written `public.f(..)` translates to `f(..)`.
+    ///
+    /// A declared function PostgreSQL holds in a language other than SQL and
+    /// PL/pgSQL, such as `LANGUAGE c`, must neither read nor write a table nor
+    /// run code of the schema, since the translation cannot read its body and
+    /// keeps the triggers calling it on that ground.
     pub fn with_user_defined_functions<S: Into<String>>(
         mut self,
         names: impl IntoIterator<Item = S>,

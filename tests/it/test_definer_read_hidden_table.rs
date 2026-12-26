@@ -68,7 +68,7 @@ fn a_read_policy_calling_a_value_helper_over_a_hidden_table_is_refused() {
         "Unsupported SQLite feature: secret_count() cannot be translated in place of the call: it \
          reads secret, on which app holds no privilege, so the translation leaves it out of the \
          replica. Grant app SELECT on it, under a policy hiding its rows if they are not the \
-         role's to read. If the destination registers the function, write the call unqualified \
-         and declare the bare name with with_user_defined_functions([\"secret_count\"])."
+         role's to read. If the destination registers the function, declare its name \
+         with with_user_defined_functions([\"secret_count\"])."
     );
 }

@@ -59,7 +59,7 @@ SELECT "RANDOM"();
 
 const QUALIFIED_RANDOM: &str = "
 CREATE SCHEMA app;
-CREATE FUNCTION app.random() RETURNS INT AS $$ SELECT 7 $$ LANGUAGE sql;
+CREATE FUNCTION app.random() RETURNS INT AS $$ BEGIN RETURN 7; END $$ LANGUAGE plpgsql;
 SELECT app.random();
 ";
 
@@ -118,9 +118,13 @@ fn builtin_identity_respects_quoted_case_declarations_and_catalog_prefixes() {
 fn a_schema_qualified_call_is_refused_for_want_of_syntax() {
     let message = refusal(QUALIFIED_RANDOM, &Pg2SqliteOptions::default());
     assert!(
-        message.contains("app.random") && message.contains("qualified"),
+        message.contains("app.random") && message.contains("schema-qualified"),
         "the refusal should name the call and why SQLite cannot carry it, got: {message}"
     );
+
+    let declared = Pg2SqliteOptions::default().with_user_defined_functions(["random"]);
+    let emitted = translate(QUALIFIED_RANDOM, &declared).expect("the destination registers it");
+    assert_eq!(emitted.last().map(String::as_str), Some("SELECT random()"));
 }
 
 #[test]

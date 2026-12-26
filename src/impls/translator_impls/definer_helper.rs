@@ -80,9 +80,8 @@ use crate::{
 /// and `f` is a function the schema declares.
 ///
 /// `None` leaves the subquery to the ordinary translation, for a call the
-/// schema does not declare and for an unqualified call the destination
-/// registers under `with_user_defined_functions`, which is a claim the caller
-/// made about that very name.
+/// schema does not declare and for one the destination registers under
+/// `with_user_defined_functions`.
 ///
 /// # Errors
 ///
@@ -579,6 +578,19 @@ impl SharedSets {
         let name = Ident::new(format!("pg2sqlite_set_{}", items.len()));
         items.push(with_item(name.clone(), columns, body, None));
         name
+    }
+
+    /// Whether one of the items is called `name`.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.items.borrow().iter().any(|item| item.alias.name.value == name)
+    }
+
+    /// The columns and the query of the item called `name`.
+    pub(crate) fn set(&self, name: &str) -> Option<(Vec<Ident>, Query)> {
+        let items = self.items.borrow();
+        let item = items.iter().find(|item| item.alias.name.value == name)?;
+        let columns = item.alias.columns.iter().map(|column| column.name.clone()).collect();
+        Some((columns, (*item.query).clone()))
     }
 
     /// Whether `query` reads one of the items.

@@ -35,6 +35,7 @@ use crate::{
         transaction_blocks::Disposition,
         translator_impls::{
             create_index::FtsKey,
+            policy_reads::refused_policy_read,
             rls::{
                 NAME_LENGTH, generated_key_column, generated_text_column, non_empty_at_most, one_of,
             },
@@ -50,6 +51,11 @@ use crate::{
 /// The record's columns, in the order a row lists them.
 const COLUMNS: [&str; 6] =
     ["role", "database_name", "relation", "command", "column_name", "message"];
+
+/// The rows one `INSERT` of the record writes at most. SQLite compiles 7
+/// opcodes a row and refuses a statement over a connection's limit, so the
+/// size of a statement may not follow the schema's.
+const ROWS_AN_INSERT: usize = 500;
 
 /// The record of what each acting role may not write or read on each relation
 /// of the schema a translation leaves, before the translation places the
@@ -127,6 +133,16 @@ impl Record {
             )?);
             let message = permission_denied(table.table_name());
             let grants = RoleTable::kept(table, role, schema, options)?;
+            if grants.reads_any()
+                && let Some(message) = refused_policy_read(table, role, schema, options)?
+            {
+                refusals.push(Refusal {
+                    relation: relation.clone(),
+                    command: Command::Select,
+                    column: None,
+                    message,
+                });
+            }
             let mut refuse = |command, column: Option<&str>| {
                 refusals.push(Refusal {
                     relation: relation.clone(),
@@ -191,28 +207,32 @@ impl Record {
     pub(crate) fn into_statements(self, placed: &Placed) -> (usize, Vec<Statement>) {
         let Some(roles) = self.roles else { return (self.at, Vec::new()) };
         let mut rows = Vec::new();
+        // The row naming a role alone says the record covers it, so it follows
+        // every refusal, and a record cut short covers no role.
+        let mut covered = Vec::with_capacity(roles.len());
         for (role, refusals) in roles {
             let named = |cells: [Expr; 5]| {
                 core::iter::once(text(role.clone())).chain(cells).collect::<Vec<_>>()
             };
-            rows.push(named(core::array::from_fn(|_| Expr::value(Value::Null))));
+            covered.push(named(core::array::from_fn(|_| Expr::value(Value::Null))));
             rows.extend(refusals.into_iter().map(|refusal| named(refusal.cells(placed))));
         }
+        rows.append(&mut covered);
         // An earlier translation may have left the record with other columns,
         // and an unqualified `DROP` reaches an attached database's record.
         let record = ObjectName::from(vec![Ident::new("main"), Ident::new(TABLE)]);
-        let statements = vec![
-            ast_builder::drop_table(record, true),
-            table(),
-            ast_builder::insert(
+        let mut statements = vec![ast_builder::drop_table(record, true), table()];
+        let mut rows = rows.into_iter().peekable();
+        while rows.peek().is_some() {
+            statements.push(ast_builder::insert(
                 record_name(),
                 COLUMNS
                     .into_iter()
                     .map(|column| ObjectName::from(vec![Ident::new(column)]))
                     .collect(),
-                ast_builder::values(rows),
-            ),
-        ];
+                ast_builder::values(rows.by_ref().take(ROWS_AN_INSERT).collect()),
+            ));
+        }
         (self.at, statements)
     }
 }

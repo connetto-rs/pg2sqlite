@@ -3,7 +3,8 @@
 //!
 //! A trigger is emitted again, after a drop, at every statement changing its
 //! translation. Between two statements that may fire it, only the last
-//! version is ever seen.
+//! version is ever seen. The view and triggers running an oversized trigger's
+//! steps ([`super::trigger_steps`]) belong to its version.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 
@@ -12,14 +13,18 @@ use sqlparser::ast::{
     Statement, TableConstraint,
 };
 
-use super::{held_views::key, hidden_referenced_rows::writes_rows, plpgsql::written_relations};
+use super::{
+    held_views::key, hidden_referenced_rows::writes_rows, overlay::is_steps_copy,
+    plpgsql::written_relations, trigger_steps::is_steps_view,
+};
 use crate::history::placement::is_transaction_control;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 
 /// Removes from `translated`, the statements each of `sources` emits, every
 /// `CREATE TRIGGER` a later `DROP TRIGGER` takes back before a statement that
-/// may fire the trigger, with that drop.
+/// may fire the trigger, with that drop, and the same for the views its steps
+/// fire on.
 ///
 /// A transaction boundary keeps the triggers created before it, since undoing
 /// the transaction undoes the drop.
@@ -31,9 +36,7 @@ pub(crate) fn leave_out(sources: &[Statement], translated: &mut [Vec<Statement>]
             versions.fire_all();
         }
         for (position, statement) in statements.iter().enumerate() {
-            if let Some(created) = versions.apply(statement, (unit, position)) {
-                left_out.extend([created, (unit, position)]);
-            }
+            left_out.extend(versions.apply(statement, (unit, position)));
         }
     }
     for (unit, statements) in translated.iter_mut().enumerate() {
@@ -70,15 +73,19 @@ struct Versions {
     /// The tables whose rows a foreign key action writes when a row of the
     /// table they reference changes.
     referencing: BTreeMap<String, Vec<String>>,
+    /// Where each view steps fire on is created, `None` for one the script has
+    /// dropped. A view in neither state may exist.
+    steps: BTreeMap<String, Option<At>>,
     /// The tables a write reached since the last trigger or foreign key was
     /// added, whose triggers may all have fired.
     reached: BTreeSet<String>,
 }
 
 impl Versions {
-    /// Applies `statement`, emitted at `at`, and answers where the trigger it
-    /// drops was created when nothing could fire it.
-    fn apply(&mut self, statement: &Statement, at: At) -> Option<At> {
+    /// Applies `statement`, emitted at `at`, and answers the statements to
+    /// leave out, itself and those creating what it drops when nothing could
+    /// fire it.
+    fn apply(&mut self, statement: &Statement, at: At) -> Vec<At> {
         match statement {
             Statement::CreateTrigger(create) => {
                 let (name, owner) = (key(&create.name), key(&create.table_name));
@@ -89,8 +96,22 @@ impl Versions {
             }
             Statement::DropTrigger(drop) => {
                 let name = key(&drop.trigger_name);
-                let owner = self.owners.remove(&name)?;
-                return self.on.get_mut(&owner)?.remove(&name)?.unfired;
+                let created = self
+                    .owners
+                    .remove(&name)
+                    .and_then(|owner| self.on.get_mut(&owner)?.remove(&name)?.unfired);
+                return created.map_or_else(Vec::new, |created| vec![created, at]);
+            }
+            Statement::CreateView(view)
+                if is_steps_view(&view.name) || is_steps_copy(&view.name) =>
+            {
+                self.steps.insert(key(&view.name), Some(at));
+            }
+            Statement::Drop { object_type: ObjectType::View, names, .. }
+                if let [view] = names.as_slice()
+                    && (is_steps_view(view) || is_steps_copy(view)) =>
+            {
+                return self.drop_steps(key(view), at);
             }
             Statement::CreateTable(create) => {
                 self.reference(&create.name, &create.columns, &create.constraints);
@@ -116,7 +137,28 @@ impl Versions {
             | Statement::Drop { object_type: ObjectType::View | ObjectType::Index, .. } => {}
             _ => self.fire_all(),
         }
-        None
+        Vec::new()
+    }
+
+    /// Applies the drop, emitted at `at`, of the view `view` steps fire on,
+    /// and answers the statements to leave out as [`Self::apply`] does.
+    fn drop_steps(&mut self, view: String, at: At) -> Vec<At> {
+        let steps = self.on.remove(&view).unwrap_or_default();
+        for step in steps.keys() {
+            self.owners.remove(step);
+        }
+        match self.steps.insert(view, None) {
+            Some(Some(created)) => {
+                steps
+                    .values()
+                    .map(|step| step.unfired)
+                    .chain([Some(created), Some(at)])
+                    .collect::<Option<_>>()
+                    .unwrap_or_default()
+            }
+            Some(None) => vec![at],
+            None => Vec::new(),
+        }
     }
 
     /// Records the foreign keys of `table` among `columns` and `constraints`
@@ -169,6 +211,8 @@ impl Versions {
         for version in self.on.values_mut().flat_map(BTreeMap::values_mut) {
             version.unfired = None;
         }
+        // Undoing a transaction brings back a view dropped in it.
+        self.steps.retain(|_, created| created.is_some());
     }
 }
 

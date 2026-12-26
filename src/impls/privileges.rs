@@ -14,7 +14,7 @@ pub(crate) mod statement_refusals;
 
 use alloc::rc::Rc;
 
-pub(crate) use needs::{Checked, columns_read, unheld_table};
+pub(crate) use needs::{Checked, columns_read, unheld_by_policy, unheld_table};
 use sql_traits::traits::{ColumnLike, DatabaseLike, RoleLike, SequenceLike, TableLike};
 use sqlparser::ast::{ForeignKeyConstraint, ObjectName};
 

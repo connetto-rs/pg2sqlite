@@ -290,6 +290,80 @@ fn derived_writes_stay_in_the_writing_identitys_overlay() {
 }
 
 #[test]
+fn an_oversized_trigger_runs_its_steps_on_the_overlay() {
+    const LOGGERS: usize = 120;
+    let loggers: String = (0..LOGGERS).fold(NOTES.to_owned(), |sql, logger| {
+        sql + &format!(
+            "CREATE FUNCTION log_update_{logger}() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               INSERT INTO note_log (note_id, event)
+                 SELECT NEW.id, 'update {logger} ' || OLD.body || '>' || NEW.body
+                 WHERE EXISTS (SELECT 1 FROM notes WHERE id = NEW.id AND stamp = 'stamped');
+               RETURN NULL;
+             END $$;
+             CREATE TRIGGER notes_updated_{logger:03} AFTER UPDATE ON notes
+               FOR EACH ROW EXECUTE FUNCTION log_update_{logger}();\n"
+        )
+    });
+    let script = translate(&loggers, &options()).expect("translate");
+    let second_steps = script
+        .iter()
+        .filter(|statement| {
+            statement.starts_with("CREATE TEMPORARY TRIGGER")
+                && statement.contains("_pg2sqlite_steps_2")
+        })
+        .count();
+    assert_eq!(second_steps, 2, "the trigger and its copy run their steps, created once each");
+    let (files, mut alice, _bob) = two_identities("steps", &script);
+    let updates = |connection: &mut SqliteConnection| -> Vec<String> {
+        note_log::table
+            .filter(note_log::event.like("update %"))
+            .order(note_log::id)
+            .select(note_log::event)
+            .load(connection)
+            .expect("read the log")
+    };
+    let logged = |change: &str| -> Vec<String> {
+        (0..LOGGERS).map(|logger| format!("update {logger} {change}")).collect()
+    };
+
+    // The derived update of a shared row enters the overlay as an insert.
+    derive(&mut alice, 5);
+    diesel::delete(note_log::table).execute(&mut alice).expect("clear the log");
+    // The next one updates the overlay's own row.
+    diesel::insert_into(notes_pg2sqlite_overlay::table)
+        .values((
+            notes_pg2sqlite_overlay::id.eq(900),
+            notes_pg2sqlite_overlay::body.eq("mine"),
+            notes_pg2sqlite_overlay::pg2sqlite_tombstone.eq(0),
+        ))
+        .execute(&mut alice)
+        .expect("a row of alice's overlay");
+    diesel::update(notes_pg2sqlite_overlay::table.find(900))
+        .set(notes_pg2sqlite_overlay::body.eq("changed"))
+        .execute(&mut alice)
+        .expect("update the overlay's row");
+    assert_eq!(updates(&mut alice), logged("mine>changed"));
+
+    diesel::delete(note_log::table).execute(&mut alice).expect("clear the log");
+    diesel::update(notes::table.find(1))
+        .set(notes::body.eq("written"))
+        .execute(&mut alice)
+        .expect("update note 1");
+    assert_eq!(updates(&mut alice).len(), LOGGERS, "every trigger runs once");
+
+    drop(alice);
+    let mut alice = files.open(&files.alice, &script);
+    run(&mut alice, script.connect().expect("reconnect"));
+    diesel::delete(note_log::table).execute(&mut alice).expect("clear the log");
+    diesel::update(notes_pg2sqlite_overlay::table.find(900))
+        .set(notes_pg2sqlite_overlay::body.eq("reopened"))
+        .execute(&mut alice)
+        .expect("update the overlay's row after reopening");
+    assert_eq!(updates(&mut alice), logged("changed>reopened"));
+}
+
+#[test]
 fn an_index_on_an_overlaid_table_indexes_the_shared_rows() {
     let pg = format!("{NOTES}CREATE INDEX notes_body ON notes (body);");
     let script = translate(&pg, &options()).expect("translate");

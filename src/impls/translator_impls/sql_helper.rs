@@ -95,15 +95,29 @@ use crate::{
 
 type Role<DB> = <DB as DatabaseLike>::Role;
 
+/// Whether `call` runs a function the destination registers under
+/// `with_user_defined_functions`: an unqualified call of a declared name, or
+/// a call qualified by a schema holding a function of that name. A name
+/// PostgreSQL cannot look up runs none.
+pub(crate) fn calls_destination<DB: sql_traits::traits::DatabaseLike>(
+    call: &Function,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
+    last_ident(&call.name).is_some_and(|name| options.declares_user_defined_function(&name.value))
+        && (call.name.0.len() == 1
+            || schema
+                .functions_reached_by(call, IdentifierCase::AsWritten)
+                .is_ok_and(|mut reached| reached.any(|function| !in_pg_catalog(function))))
+}
+
 /// The declared overload selected by `call`, excluding destination functions.
 pub(crate) fn declared_helper<'s, DB: sql_traits::traits::DatabaseLike>(
     call: &Function,
     schema: &'s DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<&'s DB::Function>, Error> {
-    if let [ObjectNamePart::Identifier(name)] = call.name.0.as_slice()
-        && options.declares_user_defined_function(&name.value)
-    {
+    if calls_destination(call, schema, options) {
         return Ok(None);
     }
     schema_helper(call, schema, options)
@@ -3465,7 +3479,7 @@ fn refused_call(name: &ObjectName, reason: &str) -> String {
     let bare = crate::impls::object_name::last_ident(name).map_or("...", |ident| &ident.value);
     format!(
         "{name}() cannot be translated in place of the call: it {reason}. If the destination \
-         registers the function, write the call unqualified and declare the bare name with \
+         registers the function, declare its name with \
          with_user_defined_functions([\"{bare}\"])."
     )
 }

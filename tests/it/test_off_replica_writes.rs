@@ -472,32 +472,36 @@ fn notes_after_a_kind(pg: &str) -> Result<Vec<Option<String>>, String> {
 #[test]
 fn a_definer_statement_reading_a_table_no_role_reads_finds_it_empty() {
     let mut failures = Vec::new();
-    for (body, expected) in [
-        (
-            "INSERT INTO marks SELECT NEW.id, g.kind FROM grantees g WHERE g.kind = NEW.label;",
-            vec![],
-        ),
-        // PostgreSQL stores the greatest kind, connetto-rs/pg2sqlite#924.
-        ("INSERT INTO marks VALUES (NEW.id, (SELECT max(g.kind) FROM grantees g));", vec![None]),
-        ("UPDATE marks SET note = g.kind FROM grantees g WHERE g.kind = marks.note;", vec![]),
-        ("DELETE FROM marks WHERE note IN (SELECT g.kind FROM grantees g);", vec![]),
-        ("PERFORM 1 FROM grantees g WHERE g.kind = NEW.label;", vec![]),
-        ("PERFORM copy_grantees(NEW.id);", vec![]),
-        (
-            "IF NEW.id < 0 THEN
-                 RAISE EXCEPTION 'negative kind beside %', (SELECT max(g.kind) FROM grantees g);
-             END IF;",
-            vec![],
-        ),
+    for body in [
+        "INSERT INTO marks SELECT NEW.id, g.kind FROM grantees g WHERE g.kind = NEW.label;",
+        "UPDATE marks SET note = g.kind FROM grantees g WHERE g.kind = marks.note;",
+        "DELETE FROM marks WHERE note IN (SELECT g.kind FROM grantees g);",
+        "PERFORM 1 FROM grantees g WHERE g.kind = NEW.label;",
+        "PERFORM copy_grantees(NEW.id);",
+        "IF NEW.id < 0 THEN
+             RAISE EXCEPTION 'negative kind beside %', (SELECT max(g.kind) FROM grantees g);
+         END IF;",
     ] {
         let pg = noting(body);
         let notes = notes_after_a_kind(&pg);
         let reasons = note_left_to_server(&pg);
-        if notes != Ok(expected) || !reasons.is_empty() {
+        if notes != Ok(Vec::new()) || !reasons.is_empty() {
             failures.push(format!("{body}\n{notes:?}\n{reasons:?}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// PostgreSQL stores the greatest kind, which the replica cannot compute.
+#[test]
+fn a_definer_value_from_a_table_no_role_reads_is_left_to_the_server() {
+    let pg = noting("INSERT INTO marks VALUES (NEW.id, (SELECT max(g.kind) FROM grantees g));");
+    assert_eq!(notes_after_a_kind(&pg), Ok(Vec::new()));
+    let reasons = note_left_to_server(&pg);
+    assert!(
+        matches!(reasons.as_slice(), [reason] if reason.contains("reads of grantees")),
+        "{reasons:?}"
+    );
 }
 
 #[test]

@@ -10,7 +10,9 @@
 //! therefore leaves the table, as does `NOT NULL` on such a column, and
 //! [`check_triggers`](super::check_triggers) judges each on the stored row
 //! after the triggers have written it. The row-security guards of the table
-//! do so too for a policy reading a column [`filled_on`] answers.
+//! do so too for a policy reading a column [`filled_on`] answers, and every
+//! `CHECK` and `NOT NULL` of the table then leaves it, since PostgreSQL judges
+//! a row's policies before its constraints.
 
 use alloc::{borrow::Cow, collections::BTreeSet};
 
@@ -48,19 +50,27 @@ use crate::{
     warnings::WarningSink,
 };
 
-/// The columns of a table, folded, that a `BEFORE` row trigger the replica
-/// runs may assign, with the generated columns computed from them.
-pub(crate) struct Filled(BTreeSet<String>);
+/// What the replica knows of a written row only once it is stored.
+pub(crate) struct Filled {
+    /// The columns, folded, that a `BEFORE` row trigger the replica runs may
+    /// assign, with the generated columns computed from them.
+    columns: BTreeSet<String>,
+    /// Whether a policy judges the stored row, so that every constraint waits
+    /// for it.
+    after_policies: bool,
+}
 
 impl Filled {
     /// The filled columns of `create_table`, whose triggers' functions
-    /// `schema` holds.
+    /// `schema` holds, `after_policies` where its row-security guards judge
+    /// the stored row.
     ///
     /// # Errors
     ///
     /// Fails as [`replica_filled`] does.
     pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
         create_table: &CreateTable,
+        after_policies: bool,
         schema: &DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
@@ -91,16 +101,16 @@ impl Filled {
             }
             filled.extend(computed);
         }
-        Ok(Self(filled))
+        Ok(Self { columns: filled, after_policies })
     }
 
-    /// Whether one of `columns` is filled.
-    pub(crate) fn reads_any(&self, columns: &[Ident]) -> bool {
-        columns.iter().any(|column| self.0.contains(&fold(column)))
+    /// Whether a constraint reading `columns` is judged on the stored row.
+    pub(crate) fn judges_stored(&self, columns: &[Ident]) -> bool {
+        self.after_policies || columns.iter().any(|column| self.columns.contains(&fold(column)))
     }
 
-    /// Takes out of `create_table` the checks reading a filled column and
-    /// `NOT NULL` on each filled column, answering the definition the table is
+    /// Takes out of `create_table` the checks and the `NOT NULL`s
+    /// [`Self::judges_stored`] picks, answering the definition the table is
     /// created from and those constraints, judged on the stored row.
     ///
     /// `stored` is the table as `written` holds it, the schema the statement
@@ -122,9 +132,9 @@ impl Filled {
         options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<(Cow<'t, CreateTable>, Vec<TriggerConstraint>), Error> {
-        let Some(_) = stored.filter(|_| !self.0.is_empty()) else {
+        if stored.is_none() || (self.columns.is_empty() && !self.after_policies) {
             return Ok((Cow::Borrowed(create_table), Vec::new()));
-        };
+        }
         let columns: Vec<&Ident> = create_table.columns.iter().map(|column| &column.name).collect();
         let reads = |expression: &Expr| -> Vec<Ident> {
             columns
@@ -138,7 +148,7 @@ impl Filled {
         let check_options = subquery_free.with_catalog_expression();
         let mut taken = Vec::new();
         let mut take = |slot: Slot, check: &CheckConstraint| {
-            if check.enforced != Some(false) && self.reads_any(&reads(&check.expr)) {
+            if check.enforced != Some(false) && self.judges_stored(&reads(&check.expr)) {
                 taken.push(slot);
             }
         };
@@ -165,7 +175,7 @@ impl Filled {
             let Some(check) = *held else { continue };
             let expression = check.expression(written);
             let reads = reads(expression);
-            if !check.is_enforced() || !self.reads_any(&reads) {
+            if !check.is_enforced() || !self.judges_stored(&reads) {
                 continue;
             }
             let mut condition =
@@ -208,14 +218,16 @@ impl Filled {
         Ok((Cow::Owned(without(create_table, slots)), constraints))
     }
 
-    /// The slots of `NOT NULL` on each filled column of `create_table` that
-    /// is not its primary key.
+    /// The slots of each `NOT NULL` of `create_table` judged on the stored
+    /// row, never that of its primary key.
     fn not_null(&self, create_table: &CreateTable) -> Vec<(usize, usize)> {
         create_table
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| self.0.contains(&fold(&column.name)) && !is_primary_key(column))
+            .filter(|(_, column)| {
+                self.judges_stored(core::slice::from_ref(&column.name)) && !is_primary_key(column)
+            })
             .filter_map(|(column_index, column)| {
                 column
                     .options
@@ -378,13 +390,17 @@ pub(crate) fn refuse_moved_row<DB: sql_traits::traits::DatabaseLike>(
 /// SQLite fires the newest first and the guard judges what they store.
 ///
 /// A guard follows its table's triggers when it waits for a relation it reads
-/// or when a change of the table creates it anew.
+/// or when a change of the table creates it anew. The triggers created with
+/// the table enforce its constraints, which PostgreSQL judges after the
+/// policies, so they stay behind the guard.
 pub(crate) fn fire_fills_first(translated: &mut [Vec<Statement>]) {
     let mut live: Vec<&CreateTrigger> = Vec::new();
     let mut refired: Vec<(usize, usize, Vec<Statement>)> = Vec::new();
     for (unit, statements) in translated.iter().enumerate() {
+        let mut tables: Vec<String> = Vec::new();
         for (position, statement) in statements.iter().enumerate() {
             match statement {
+                Statement::CreateTable(table) => tables.push(key(&table.name)),
                 Statement::DropTrigger(drop) => {
                     let dropped = key(&drop.trigger_name);
                     live.retain(|trigger| key(&trigger.name) != dropped);
@@ -428,7 +444,9 @@ pub(crate) fn fire_fills_first(translated: &mut [Vec<Statement>]) {
                             refired.push((unit, position + 1, again));
                         }
                     }
-                    live.push(created);
+                    if !tables.contains(&key(&created.table_name)) {
+                        live.push(created);
+                    }
                 }
                 _ => {}
             }

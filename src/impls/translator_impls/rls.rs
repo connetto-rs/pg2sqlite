@@ -65,6 +65,7 @@ use crate::{
         },
         replay::{is_replayable, reject_duplicated_operand},
         role_arms::{self, Arm, Arms},
+        role_merge::merged,
         role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test, unless_roles},
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
         session_variable,
@@ -77,6 +78,7 @@ use crate::{
             column::declared_default,
             data_type::translate_data_type,
             definer_helper::{SharedSets, with_item},
+            policy_reads::read_in_place,
             reentry::MaintainedEvent,
             replica_filled::{filled_on, moved_row, numbered_key},
         },
@@ -668,7 +670,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
             *bound = bound.without(&closed);
         }
     }
-    let restrictive: Vec<Expr> = by_roles(restrictive)
+    let restrictive: Vec<Expr> = by_roles(merged(restrictive, options))
         .into_iter()
         .flat_map(|(bound, terms)| {
             if bound.is_every() {
@@ -685,7 +687,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         .then(|| role_test(&open, options))
         .flatten()
         .into_iter()
-        .chain(by_roles(permissive).into_iter().flat_map(|(bound, terms)| {
+        .chain(by_roles(merged(permissive, options)).into_iter().flat_map(|(bound, terms)| {
             if bound.is_every() {
                 return terms;
             }
@@ -841,7 +843,7 @@ fn translate_term<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// `conditions` joined by `op`, `None` where there is none.
-fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
+pub(crate) fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
     conditions.into_iter().reduce(|left, right| {
         Expr::BinaryOp { left: Box::new(left), op: op.clone(), right: Box::new(right) }
     })
@@ -2714,9 +2716,47 @@ fn generate_rls_view_statement_with_context<DB: sql_traits::traits::DatabaseLike
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Statement, Error> {
-    let predicate = rls_read_predicate(table, schema, options, emit)?;
-    let selection = acting_read_filter(predicate, table, schema, options)?;
+    let selection = shown_selection(table, schema, options, emit)?;
     Ok(backing_view(&RlsTriggerContext::new(table, options), grants, selection))
+}
+
+/// The rows of `table` its view shows the acting roles.
+///
+/// # Errors
+///
+/// Fails as [`shown_selection`] does.
+pub(super) fn shown_rows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Query, Error> {
+    let grants = RoleTable::acting(table, schema, options)?;
+    let selection = if table.has_row_level_security(schema)? {
+        shown_selection(table, schema, options, &mut |_| {})?
+    } else {
+        None
+    };
+    Ok(backing_rows(&RlsTriggerContext::new(table, options), &grants, selection))
+}
+
+/// The condition the view of `table`, which has row-level security, shows a
+/// row under.
+///
+/// # Errors
+///
+/// Fails as [`rls_read_predicate`] and [`read_in_place`] do.
+fn shown_selection<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Option<Expr>, Error> {
+    let predicate = rls_read_predicate(table, schema, options, emit)?;
+    let mut selection = acting_read_filter(predicate, table, schema, options)?;
+    if let Some(selection) = &mut selection {
+        read_in_place(selection, table, schema, options)?;
+    }
+    Ok(selection)
 }
 
 /// The relations standing for `table`, which no acting role reads, a backing
@@ -3129,11 +3169,11 @@ pub(crate) fn locking_read_rows<DB: sql_traits::traits::DatabaseLike>(
         }
     };
     let grants = RoleTable::acting(table, schema, options)?;
-    Ok(Some(backing_rows(
-        &RlsTriggerContext::new(table, options),
-        &grants,
-        acting_read_filter(selection, table, schema, options)?,
-    )))
+    let mut selection = acting_read_filter(selection, table, schema, options)?;
+    if let Some(selection) = &mut selection {
+        read_in_place(selection, table, schema, options)?;
+    }
+    Ok(Some(backing_rows(&RlsTriggerContext::new(table, options), &grants, selection)))
 }
 
 /// The view standing for `table` until every relation its policy view and
@@ -3590,7 +3630,7 @@ fn backing_abort_trigger(
     period: TriggerPeriod,
     event: sqlparser::ast::TriggerEvent,
     condition: Option<Expr>,
-    definer_owners: &[&str],
+    definer_owners: &[alloc::borrow::Cow<'_, str>],
     message: &str,
 ) -> Statement {
     let condition = super::definer::unless_running(condition, definer_owners);

@@ -11,7 +11,10 @@
 //! triggers refuse the client's writes PostgreSQL refuses through the view.
 
 use sql_traits::{
-    structs::{ColumnPrivilege, ExpressionContext, IdentifierCase, OperandType, TargetName},
+    structs::{
+        ColumnPrivilege, ExpressionContext, IdentifierCase, OperandType, TablePrivileges,
+        TargetName,
+    },
     traits::{ColumnLike, DataTypeLike, DatabaseLike, RoleLike, TableLike, ViewLike},
 };
 use sqlparser::ast::{
@@ -75,6 +78,14 @@ enum ViewForm {
     Off,
 }
 
+/// Whether a role holding `privileges` on a view may read or write it.
+pub(super) fn reaches(privileges: &TablePrivileges<usize>) -> bool {
+    privileges.select.on_any_column()
+        || privileges.insert.on_any_column()
+        || privileges.update.on_any_column()
+        || privileges.delete
+}
+
 impl ViewForm {
     /// The form `role` gets `view` in.
     fn of<DB: sql_traits::traits::DatabaseLike>(
@@ -92,10 +103,7 @@ impl ViewForm {
             return Ok(if privileges.select.on_any_column() { Self::Table } else { Self::Off });
         }
         if let Some(owner) = owner
-            && !(privileges.select.on_any_column()
-                || privileges.insert.on_any_column()
-                || privileges.update.on_any_column()
-                || privileges.delete)
+            && !reaches(&privileges)
             && policies_bind(view, owner, schema, options)?
         {
             return Ok(Self::Off);

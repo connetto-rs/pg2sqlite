@@ -75,23 +75,27 @@ impl core::ops::BitOr for Files {
 }
 
 /// Where each created table, view and index lives, keyed as SQLite folds
-/// names.
+/// names, an index apart from the tables and views.
 pub(crate) type Homes = BTreeMap<HomeKey, Placement>;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct HomeKey {
+    /// Whether the key names an index, which may share its name with a table
+    /// of another schema.
+    index: bool,
+    /// Whether the name is qualified with `main`, or an index is permanent.
     main: bool,
     name: String,
 }
 
-/// Where the table, view or index named `name` lives, `Main` for an object
-/// the batch does not create.
+/// Where the table or view named `name` lives, `Main` for an object the batch
+/// does not create.
 pub(crate) fn home(homes: &Homes, name: &str) -> Placement {
     homes.get(&unqualified_key(name)).copied().unwrap_or(Placement::Main)
 }
 
-/// Where the table, view or index `name` lives, `Main` for an object the
-/// batch does not create.
+/// Where the table or view `name` lives, `Main` for an object the batch does
+/// not create.
 pub(crate) fn home_of(homes: &Homes, name: &ObjectName) -> Placement {
     if name.0.len() > 1
         && name.0[0].as_ident().is_some_and(|schema| schema.value.eq_ignore_ascii_case("temp"))
@@ -99,6 +103,24 @@ pub(crate) fn home_of(homes: &Homes, name: &ObjectName) -> Placement {
         Placement::Temp
     } else {
         homes.get(&key_of(name)).copied().unwrap_or(Placement::Main)
+    }
+}
+
+/// Where the index `name` lives, an unqualified name reaching a temporary
+/// index first and `Main` standing for an index the batch does not create.
+pub(crate) fn index_home(homes: &Homes, name: &ObjectName) -> Placement {
+    let qualifier = (name.0.len() > 1).then(|| name.0[0].as_ident()).flatten();
+    let key = |main| HomeKey { index: true, main, name: key(&last_ident_value_or_display(name)) };
+    let temporary = match qualifier {
+        Some(schema) => {
+            ["temp", "pg_temp"].iter().any(|name| schema.value.eq_ignore_ascii_case(name))
+        }
+        None => homes.contains_key(&key(false)),
+    };
+    if temporary {
+        Placement::Temp
+    } else {
+        homes.get(&key(true)).copied().unwrap_or(Placement::Main)
     }
 }
 
@@ -121,13 +143,13 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
-    /// Where the table, view or index named `name` lives.
+    /// Where the table or view named `name` lives.
     pub(crate) fn home(&self, name: &str) -> Placement {
         home(&self.homes, name)
     }
 
-    /// The SQLite database the table, view or index named `name` lives in,
-    /// `main`, `temp` or the name the attached database is attached under.
+    /// The SQLite database the table or view named `name` lives in, `main`,
+    /// `temp` or the name the attached database is attached under.
     pub(crate) fn database(&self, name: &str) -> &str {
         match self.home(name) {
             Placement::Main => "main",
@@ -221,7 +243,8 @@ fn layout<DB: sql_traits::traits::DatabaseLike>(
     let mut logical_storage = Homes::new();
     for table in schema.tables() {
         let physical = resolve_trigger_table_name(table.table_name(), table, schema, options)?;
-        let mut physical_key = HomeKey { main: !table.is_temporary(), name: key(&physical) };
+        let mut physical_key =
+            HomeKey { index: false, main: !table.is_temporary(), name: key(&physical) };
         if !homes.contains_key(&physical_key) {
             physical_key.main = false;
         }
@@ -235,7 +258,8 @@ fn layout<DB: sql_traits::traits::DatabaseLike>(
                 Placement::Main
             }
         });
-        let logical_key = HomeKey { main: physical_key.main, name: key(table.table_name()) };
+        let logical_key =
+            HomeKey { index: false, main: physical_key.main, name: key(table.table_name()) };
         homes.insert(physical_key, placement);
         logical_storage.insert(logical_key, placement);
     }
@@ -585,8 +609,10 @@ fn homes<DB: sql_traits::traits::DatabaseLike>(
         if let Statement::CreateIndex(index) = statement
             && let Some(name) = &index.name
         {
-            let placement = homes.get(&key_of(&index.table_name)).copied();
-            homes.insert(key_of(name), placement.unwrap_or(Placement::Main));
+            let placement = home_of(&homes, &index.table_name);
+            let name = key(&last_ident_value_or_display(name));
+            let main = placement != Placement::Temp;
+            homes.insert(HomeKey { index: true, main, name }, placement);
         }
     }
     // A listed table no unit creates, an earlier batch's, is attached too.
@@ -629,15 +655,20 @@ fn statement_placement(
         Statement::CreateTable(create) => home(&create.name),
         Statement::CreateVirtualTable { name, .. } => home(name),
         Statement::CreateIndex(index) => {
-            index.name.as_ref().map_or_else(|| home(&index.table_name), home)
+            // Placing an index moves its table's qualifier onto its name.
+            match &index.name {
+                Some(name) if name.0.len() > 1 => index_home(homes, name),
+                _ => home(&index.table_name),
+            }
         }
         Statement::AlterTable(alter) => home(&alter.name),
         Statement::CreateView(view) => home(&view.name),
-        Statement::Drop {
-            object_type: ObjectType::Table | ObjectType::View | ObjectType::Index,
-            names,
-            ..
-        } => names.first().map_or(Placement::Main, home),
+        Statement::Drop { object_type: ObjectType::Index, names, .. } => {
+            names.first().map_or(Placement::Main, |name| index_home(homes, name))
+        }
+        Statement::Drop { object_type: ObjectType::Table | ObjectType::View, names, .. } => {
+            names.first().map_or(Placement::Main, home)
+        }
         Statement::DropTrigger(drop) => {
             trigger_homes.get(&key_of(&drop.trigger_name)).copied().unwrap_or(Placement::Main)
         }
@@ -916,6 +947,7 @@ fn key(name: &str) -> String {
 
 fn key_of(name: &ObjectName) -> HomeKey {
     HomeKey {
+        index: false,
         main: (name.0.len() == 1 && is_marker_table(name))
             || (name.0.len() > 1
                 && name.0[0]
@@ -926,7 +958,7 @@ fn key_of(name: &ObjectName) -> HomeKey {
 }
 
 fn unqualified_key(name: &str) -> HomeKey {
-    HomeKey { main: false, name: key(name) }
+    HomeKey { index: false, main: false, name: key(name) }
 }
 
 fn relation_names<Node: Walk>(node: &Node) -> Vec<HomeKey> {

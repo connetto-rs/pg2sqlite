@@ -372,6 +372,8 @@ fn stored_reads<DB: sql_traits::traits::DatabaseLike>(
             through: through.to_vec(),
             definer: None,
             decides: true,
+            valued: false,
+            target: None,
         }];
     }
     let mut beneath = BTreeSet::new();
@@ -385,6 +387,8 @@ fn stored_reads<DB: sql_traits::traits::DatabaseLike>(
                 through: through.to_vec(),
                 definer: None,
                 decides: true,
+                valued: false,
+                target: None,
             }
         })
         .collect()
@@ -466,6 +470,8 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
             through: Vec::new(),
             definer: None,
             decides: true,
+            valued: false,
+            target: None,
         }];
         // A key into rows no acting role reads in full keeps only its
         // referenced side, which reads the referencing rows.
@@ -481,6 +487,8 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
                 through: Vec::new(),
                 definer: None,
                 decides: true,
+                valued: false,
+                target: None,
             });
         }
         readers.push(Reader {
@@ -514,7 +522,15 @@ fn expression_reads<DB: sql_traits::traits::DatabaseLike>(
     let mut reads: Vec<Read> = direct
         .into_iter()
         .map(|(relation, columns)| {
-            Read { relation, columns, through: Vec::new(), definer: None, decides: true }
+            Read {
+                relation,
+                columns,
+                through: Vec::new(),
+                definer: None,
+                decides: true,
+                valued: false,
+                target: None,
+            }
         })
         .collect();
     for helper in helpers(expression, schema, options)? {
