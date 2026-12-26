@@ -13,7 +13,11 @@ use diesel::{
 };
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs, support::transaction::transaction};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+    support::transaction::transaction,
+};
 
 diesel::table! {
     /// The referenced table.
@@ -96,7 +100,7 @@ fn options() -> Pg2SqliteOptions {
         .with_deployment(helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("key_action_exempt")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// Runs `sql` as the server applies its rows, exempt from the generated

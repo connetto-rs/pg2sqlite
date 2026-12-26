@@ -4,7 +4,7 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 use pg2sqlite::prelude::{Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 fn translated(schema: &str, body: &str, options: &Pg2SqliteOptions) -> Vec<String> {
     let source = format!(
@@ -181,7 +181,7 @@ fn a_key_into_a_withheld_column_has_no_body_check() {
         .with_deployment(crate::helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("key_write_exempt")
-        .with_acting_role("app");
+        .acting_as("app");
     let statements = translated(
         "CREATE ROLE app;
          CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE);

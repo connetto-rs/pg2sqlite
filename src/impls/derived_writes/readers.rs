@@ -19,7 +19,7 @@ use sqlparser::ast::{CreateTrigger, Expr, ReferentialAction, Statement};
 
 use super::{
     Event, action_writes_rows,
-    chain::{self, Chain, Emitted, Read, helpers, record_reads},
+    chain::{self, Chain, Read, helpers, record_reads},
     columns::{Columns, columns_read, row_columns_read},
     firing::live_triggers,
     foreign_key_left_to_server, key_name, left_to_server, trigger_chain, written_trigger_function,
@@ -139,10 +139,7 @@ pub(crate) fn reads_left_to_server<DB: sql_traits::traits::DatabaseLike>(
     statements: &[Statement],
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<TranslationWarning>, Error> {
-    if !leaves_key_actions(options)
-        && options.get_runtime_role_function().is_none()
-        && options.role_in_force().is_none()
-    {
+    if !leaves_key_actions(options) && options.get_runtime_role_function().is_none() {
         return Ok(Vec::new());
     }
     stale_reads(schema, &live_triggers(statements), options)
@@ -376,7 +373,7 @@ fn stored_reads<DB: sql_traits::traits::DatabaseLike>(
             definer: None,
             decides: true,
             valued: false,
-            emitted: Emitted::Always,
+            target: None,
         }];
     }
     let mut beneath = BTreeSet::new();
@@ -391,7 +388,7 @@ fn stored_reads<DB: sql_traits::traits::DatabaseLike>(
                 definer: None,
                 decides: true,
                 valued: false,
-                emitted: Emitted::Always,
+                target: None,
             }
         })
         .collect()
@@ -474,7 +471,7 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
             definer: None,
             decides: true,
             valued: false,
-            emitted: Emitted::Always,
+            target: None,
         }];
         // A key into rows no acting role reads in full keeps only its
         // referenced side, which reads the referencing rows.
@@ -491,7 +488,7 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
                 definer: None,
                 decides: true,
                 valued: false,
-                emitted: Emitted::Always,
+                target: None,
             });
         }
         readers.push(Reader {
@@ -532,7 +529,7 @@ fn expression_reads<DB: sql_traits::traits::DatabaseLike>(
                 definer: None,
                 decides: true,
                 valued: false,
-                emitted: Emitted::Always,
+                target: None,
             }
         })
         .collect();

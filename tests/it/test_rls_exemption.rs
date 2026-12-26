@@ -14,7 +14,11 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, deployment::deployment},
+    helpers::{
+        acting::{ActingAs, authorize, denied},
+        catalogs::BothCatalogs,
+        deployment::deployment,
+    },
 };
 
 const EXEMPTION_FUNCTION: &str = "write_is_exempt";
@@ -369,7 +373,7 @@ fn grant_gates_honour_exemption() {
     use schema::{column_items, column_items_rls, gated_items};
     let role_options = Pg2SqliteOptions::default()
         .with_deployment(deployment(["app_user"], []))
-        .with_acting_role("app_user")
+        .acting_as("app_user")
         .with_rls_exemption_function(EXEMPTION_FUNCTION);
     let (mut connection, exempt) = apply_with_exemption(GRANT_GATED_SCHEMA, &role_options);
 
@@ -516,7 +520,7 @@ fn hardened_connection_accepts_only_innocuous_exemption_function() {
 fn role_options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function(EXEMPTION_FUNCTION)
 }
@@ -562,22 +566,19 @@ fn load_exempt_script(
     (connection, exempt)
 }
 
-/// An exempt update or delete through a view hiding the key is refused, since
-/// the trigger cannot name the backing row.
+/// The exemption lifts the generated guards, and the authorizer still holds
+/// the role to its privileges.
 #[test]
-fn exempt_writes_through_a_view_hiding_the_key_are_refused() {
+fn exempt_writes_the_role_holds_no_privilege_for_are_refused() {
     let (mut connection, _exempt) = load_exempt_parserdb(HIDDEN_KEY_SCHEMA);
-    let unfound = "cannot update or delete a row of notes";
+    let authorizer = authorize(&mut connection, "app");
 
-    let error = diesel::update(schema::notes::table)
+    let updated = diesel::update(schema::notes::table)
         .set(schema::notes::body.eq("edited"))
-        .execute(&mut connection)
-        .expect_err("the view hides the key");
-    assert!(error.to_string().contains(unfound), "{error}");
-    let error = diesel::delete(schema::notes::table)
-        .execute(&mut connection)
-        .expect_err("the view hides the key");
-    assert!(error.to_string().contains(unfound), "{error}");
+        .execute(&mut connection);
+    assert_eq!(denied(&authorizer, updated), "permission denied for table notes");
+    let deleted = diesel::delete(schema::notes::table).execute(&mut connection);
+    assert_eq!(denied(&authorizer, deleted), "permission denied for table notes");
     assert_eq!(
         schema::notes::table
             .select(schema::notes::body)

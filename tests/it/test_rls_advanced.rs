@@ -13,6 +13,7 @@ use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 use crate::{
     helpers,
     helpers::{
+        acting::ActingAs,
         catalogs::BothCatalogs,
         deployment::{caller, deployment, scalar},
     },
@@ -21,7 +22,7 @@ use crate::{
 fn make_options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(deployment(["authenticated"], [caller("app.user_id", "integer")]))
-        .with_acting_role("authenticated".to_string())
+        .acting_as("authenticated")
         .with_rls_audit_table_name("rls_audit".to_string())
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
 }
@@ -133,7 +134,7 @@ fn missing_one_of_multiple_current_setting_mappings_errors() {
             ["authenticated"],
             [caller("app.user_id", "text"), scalar("app.org_id", "text")],
         ))
-        .with_acting_role("authenticated".to_string())
+        .acting_as("authenticated")
         .with_rls_audit_table_name("rls_audit".to_string())
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
 
@@ -334,7 +335,7 @@ fn missing_audit_table_name_error() {
     "#;
     let options = Pg2SqliteOptions::default()
         .with_deployment(deployment(["authenticated"], [caller("app.user_id", "integer")]))
-        .with_acting_role("authenticated".to_string())
+        .acting_as("authenticated")
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
     // No audit table name configured
     let result = BothCatalogs::default()

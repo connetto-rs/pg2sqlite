@@ -8,7 +8,10 @@ use pg2sqlite::{
 };
 use sqlstate::pg;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+};
 
 diesel::table! {
     /// The referenced table.
@@ -29,7 +32,7 @@ diesel::table! {
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(helpers::deployment::deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 fn translated(pg: &str) -> Result<Vec<String>, Error> {

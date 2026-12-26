@@ -6,7 +6,9 @@ use std::sync::{
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, establish_connection};
+use crate::helpers::{
+    acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, establish_connection,
+};
 
 diesel::table! {
     inputs (id) {
@@ -283,7 +285,7 @@ fn deployed_standalone_generated_table_function_is_refused() {
     let source = format!("{STANDALONE_FUNCTION} SELECT * FROM generated_pair();");
     let configured = options(UuidRepresentation::Text)
         .with_deployment(deployment(["postgres"], []))
-        .with_acting_role("postgres");
+        .acting_as("postgres");
     let error = BothCatalogs::default().sql(&source).unwrap().translate(&configured).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("generated_pair"), "{message}");

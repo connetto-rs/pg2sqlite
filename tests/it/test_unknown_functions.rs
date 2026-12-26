@@ -11,7 +11,7 @@ use diesel_dynamic_schema::dynamic_value::{DynamicRow, NamedField};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::structs::Deployment;
 
-use crate::helpers::{catalogs::BothCatalogs, run_translated::TextCell};
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs, run_translated::TextCell};
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT, payload JSONB);";
 
@@ -154,7 +154,7 @@ fn guarded_by(call: &str) -> Result<Vec<String>, String> {
         ),
         &Pg2SqliteOptions::default()
             .with_deployment(deployment)
-            .with_acting_role("app")
+            .acting_as("app")
             .with_user_defined_functions(["same_unit"]),
     )
 }

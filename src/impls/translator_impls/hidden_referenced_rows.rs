@@ -188,11 +188,6 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> UnheldKey<'s, DB> {
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        if options.get_runtime_role_function().is_none() {
-            return Ok(hidden_rows(target, schema, options)?.map(|(parent, policies)| {
-                Self { parent, policies: Some(policies), lifted: RoleSet::single(true) }
-            }));
-        }
         if options.is_foreign_keys_omitted()
             || session_variable::first_served(schema, options)?.is_none()
         {

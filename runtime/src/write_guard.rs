@@ -18,9 +18,6 @@ const NO_POLICY_ON: &str = " policy on ";
 const READ_ONLY: &str = " is read-only for this role";
 const PERMISSION_DENIED_FOR_TABLE: &str = "permission denied for table ";
 const PERMISSION_DENIED_FOR_SEQUENCE: &str = "permission denied for sequence ";
-const UNREADABLE_KEY: &str = "cannot update or delete a row of ";
-const UNREADABLE_KEY_ROLE: &str =
-    " on the replica, since the acting role cannot read its key column ";
 
 /// A write command a table may lack a policy or a privilege for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,20 +77,12 @@ pub fn sequence_permission_denied(sequence: &str) -> String {
     format!("{PERMISSION_DENIED_FOR_SEQUENCE}{sequence}")
 }
 
-/// The refusal for an `UPDATE` or `DELETE` on `table` when the session role
-/// cannot read `column`, part of the key the replica finds the row by.
-#[must_use]
-pub fn unreadable_key(table: &str, column: &str) -> String {
-    format!("{UNREADABLE_KEY}{table}{UNREADABLE_KEY_ROLE}{column}")
-}
-
 /// A write a pg2sqlite write guard refused, read from its message by
 /// [`guard_refusal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardRefusal<'a> {
     /// The session role lacks the privilege for the command or a column on
-    /// `table`, may only read it, or cannot read the key the replica finds the
-    /// row by.
+    /// `table`, or may only read it.
     Privilege {
         /// The table the write targeted.
         table: &'a str,
@@ -170,12 +159,6 @@ pub fn guard_refusal(message: &str) -> Option<GuardRefusal<'_>> {
     if let Some(sequence) = named(message.strip_prefix(PERMISSION_DENIED_FOR_SEQUENCE)) {
         return Some(GuardRefusal::SequencePrivilege { sequence });
     }
-    if let Some((table, column)) =
-        message.strip_prefix(UNREADABLE_KEY).and_then(|rest| rest.split_once(UNREADABLE_KEY_ROLE))
-    {
-        return (!table.is_empty() && !column.is_empty())
-            .then_some(GuardRefusal::Privilege { table });
-    }
     let denial = message.strip_prefix(PERMISSION_DENIED)?;
     if let Some(table) = named(denial.strip_suffix(READ_ONLY)) {
         return Some(GuardRefusal::Privilege { table });
@@ -195,7 +178,7 @@ pub fn guard_refusal(message: &str) -> Option<GuardRefusal<'_>> {
 mod tests {
     use super::{
         GuardRefusal, RLS_VIOLATION, WriteCommand, guard_refusal, no_policy, permission_denied,
-        read_only, sequence_permission_denied, unreadable_key,
+        read_only, sequence_permission_denied,
     };
 
     const PRIVILEGE: Option<GuardRefusal<'_>> = Some(GuardRefusal::Privilege { table: "orders" });
@@ -219,11 +202,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_key_is_a_privilege_refusal_on_its_table() {
-        assert_eq!(guard_refusal(&unreadable_key("orders", "id")), PRIVILEGE);
-    }
-
-    #[test]
     fn a_missing_policy_is_a_policy_refusal_on_its_table() {
         for command in WriteCommand::ALL {
             assert_eq!(
@@ -244,8 +222,6 @@ mod tests {
         assert_eq!(guard_refusal(&no_policy(WriteCommand::Insert, "")), None);
         assert_eq!(guard_refusal(&permission_denied("")), None);
         assert_eq!(guard_refusal(&sequence_permission_denied("")), None);
-        assert_eq!(guard_refusal(&unreadable_key("", "id")), None);
-        assert_eq!(guard_refusal(&unreadable_key("orders", "")), None);
         assert_eq!(guard_refusal("permission denied: no TRUNCATE policy on orders"), None);
         assert_eq!(guard_refusal("permission denied: orders"), None);
         assert_eq!(

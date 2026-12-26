@@ -1,7 +1,8 @@
 //! Test for grant-based table filtering in SQLite generation.
 //!
-//! Tables without grants are omitted, SELECT-only tables get a read-only view
-//! with exemptible backing guards, and writable tables get full RLS triggers.
+//! Tables without grants stay empty and refuse every read, SELECT-only tables
+//! get a read-only view with exemptible backing guards, and writable tables
+//! get full RLS triggers.
 //!
 //! ```text
 //!                      ┌─────────────────────────────────────────────────────────────┐
@@ -20,19 +21,19 @@
 //!                                ▼                ▼                ▼
 //!                      ┌─────────────────────────────────────────────────────────────┐
 //!                      │                 pg2sqlite Translation                       │
-//!                      │              (with_acting_role("app_user"))                 │
+//!                      │                 (serving app_user)                          │
 //!                      └─────────────────────────────────────────────────────────────┘
 //!                                │                │                │
 //!                                ▼                ▼                ▼
 //!                           ┌────────┐      ┌──────────┐     ┌──────────┐
-//!                           │  SKIP  │      │ READ-ONLY│     │ FULL RLS │
+//!                           │ EMPTY  │      │ READ-ONLY│     │ FULL RLS │
 //!                           └────────┘      └──────────┘     └──────────┘
 //!                                │                │                │
 //!                                ▼                ▼                ▼
 //!                      ┌─────────────────────────────────────────────────────────────┐
 //!                      │                     SQLite Output                           │
 //!                      │                                                             │
-//!                      │   (nothing)         ┌─────────────┐  ┌─────────────┐        │
+//!                      │   (reads refused)   ┌─────────────┐  ┌─────────────┐        │
 //!                      │                     │ users (TBL) │  │posts_rls(TBL│        │
 //!                      │                     │             │  │             │        │
 //!                      │                     │  Backing    │  │  Backing    │        │
@@ -74,7 +75,11 @@ use rosetta_uuid::Uuid;
 
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, deployment::deployment},
+    helpers::{
+        acting::{ActingAs, authorize, denied},
+        catalogs::BothCatalogs,
+        deployment::deployment,
+    },
 };
 
 diesel::define_sql_function! {
@@ -107,6 +112,30 @@ diesel::table! {
         username -> Text,
         /// Email address.
         email -> Text,
+    }
+}
+
+diesel::table! {
+    /// The logs `app_user` holds no privilege on.
+    audit_logs (id) {
+        /// Log ID (UUID as BLOB).
+        id -> Binary,
+    }
+}
+
+diesel::table! {
+    /// A table created before the default privileges.
+    before (id) {
+        /// Primary key.
+        id -> Integer,
+    }
+}
+
+diesel::table! {
+    /// A table the default privileges reach.
+    t (id) {
+        /// Primary key.
+        id -> Integer,
     }
 }
 
@@ -159,7 +188,7 @@ fn translation_options() -> Pg2SqliteOptions {
         .with_rls_audit_table_name("rls_audit".to_string())
         .with_user_defined_functions(["current_app_user"])
         .with_deployment(deployment(["app_user"], []))
-        .with_acting_role("app_user")
+        .acting_as("app_user")
         .with_rls_exemption_function("write_is_exempt")
 }
 
@@ -208,12 +237,7 @@ fn test_grant_based_filtering_execution() -> Result<(), Box<dyn std::error::Erro
 
     let table_names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
 
-    // audit_logs should NOT exist (no grants to app_user)
-    assert!(
-        !table_names.contains(&"audit_logs"),
-        "audit_logs should not be created (no grants to app_user)"
-    );
-    assert!(!table_names.contains(&"audit_logs_rls"), "audit_logs_rls should not be created");
+    assert!(table_names.contains(&"audit_logs_rls"), "audit_logs should be a view, empty");
 
     // users should exist as read-only (backing table for sync)
     assert!(
@@ -236,6 +260,13 @@ fn test_grant_based_filtering_execution() -> Result<(), Box<dyn std::error::Erro
 
     // posts view should exist (with RLS filtering)
     assert!(view_names.contains(&"posts"), "posts view should exist with RLS");
+
+    let authorizer = authorize(&mut conn, "app_user");
+    assert_eq!(
+        denied(&authorizer, audit_logs::table.select(audit_logs::id).load::<Vec<u8>>(&mut conn)),
+        "permission denied for table audit_logs"
+    );
+    assert_eq!(users::table.count().get_result::<i64>(&mut conn)?, 0);
 
     Ok(())
 }
@@ -308,14 +339,21 @@ fn default_table_privileges_reach_only_tables_created_afterwards() {
         .translate_with_report(
             &Pg2SqliteOptions::default()
                 .with_deployment(deployment(["app_user"], []))
-                .with_acting_role("app_user"),
+                .acting_as("app_user"),
         )
         .expect("translate");
-    let emitted: Vec<String> = report.script.iter().map(ToString::to_string).collect();
-    assert!(emitted.iter().any(|statement| statement.starts_with("CREATE TABLE t")), "{emitted:?}");
-    assert!(
-        !emitted.iter().any(|statement| statement.starts_with("CREATE TABLE before")),
-        "{emitted:?}"
+    let mut connection = establish_connection();
+    for statement in report.script.iter() {
+        // The emitted script is the artifact under test.
+        diesel::sql_query(statement.to_string())
+            .execute(&mut connection)
+            .unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    let authorizer = authorize(&mut connection, "app_user");
+    assert_eq!(t::table.count().get_result::<i64>(&mut connection).expect("t is granted"), 0);
+    assert_eq!(
+        denied(&authorizer, before::table.select(before::id).load::<i32>(&mut connection)),
+        "permission denied for table before"
     );
     assert!(report.warnings.iter().any(|warning| matches!(
         warning,

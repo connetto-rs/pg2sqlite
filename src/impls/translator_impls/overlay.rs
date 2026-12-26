@@ -446,7 +446,7 @@ pub(crate) fn overlay_statements<DB: sql_traits::traits::DatabaseLike>(
         key,
         derived,
     };
-    let columns = trigger_columns(table, schema, options, None)?;
+    let columns = trigger_columns(table, schema, options)?;
     let written: Vec<&TriggerColumn> =
         columns.iter().filter(|column| column.is_forwarded()).collect();
     let defaulted = written

@@ -11,7 +11,7 @@ use translate_helpers::translate_default as translate;
 
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, translate as translate_helpers},
+    helpers::{acting::ActingAs, catalogs::BothCatalogs, translate as translate_helpers},
     support,
 };
 
@@ -109,7 +109,7 @@ fn before_trigger_on_rls_table() {
     "#;
     let options = Pg2SqliteOptions::default()
         .with_deployment(deployment(["authenticated"], [caller("app.user_id", "integer")]))
-        .with_acting_role("authenticated")
+        .acting_as("authenticated")
         .with_rls_audit_table_name("rls_audit".to_string())
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
     let output = BothCatalogs::default()

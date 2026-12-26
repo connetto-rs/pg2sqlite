@@ -128,24 +128,6 @@ impl OnServer<'_, '_, '_> {
         batch.translate_with_manifest_over(options, |options| ServerIngestor::open(server, options))
     }
 
-    /// What [`Pg2Sqlite::translate_with_manifest_as`] answers.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the server refuses a statement, if reading its
-    /// catalog fails, or the first error translating as each role in turn
-    /// meets.
-    pub fn translate_with_manifest_as<'r>(
-        self,
-        options: &Pg2SqliteOptions,
-        roles: impl IntoIterator<Item = &'r str>,
-    ) -> Result<Vec<(TranslationReport, TranslationManifest)>, Error> {
-        let Self { batch, server } = self;
-        batch.translate_with_manifest_as_over(options, roles, |options| {
-            ServerIngestor::open(server, options)
-        })
-    }
-
     /// The catalog the batch ends at beside what
     /// [`Self::translate_with_manifest`] answers.
     ///

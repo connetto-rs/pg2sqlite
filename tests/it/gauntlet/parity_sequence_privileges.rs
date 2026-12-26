@@ -18,7 +18,7 @@ use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{errors::Error, manifest::WrapperKind, prelude::Pg2SqliteOptions};
 
 use crate::helpers::{
-    catalogs::BothCatalogs, deployment::deployment, establish_connection,
+    acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, establish_connection,
     postgres as postgres_harness,
 };
 
@@ -265,7 +265,7 @@ impl Replica {
         let options = Pg2SqliteOptions::default()
             .with_rls_audit_table_name("rls_audit")
             .with_deployment(deployment([acting], []))
-            .with_acting_role(acting);
+            .acting_as(acting);
         let options = if strict { options.with_strict_rls_validation() } else { options };
         let translator = BothCatalogs::default().sql(&source).expect("parse");
         let wrapper = translator
@@ -515,7 +515,7 @@ fn assert_view_draw_checks_the_caller(grants: &str) {
     let options = Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment(["alice"], []))
-        .with_acting_role("alice");
+        .acting_as("alice");
     let mut replica =
         crate::helpers::apply_with_options(&format!("{ROLES}{SERIAL}{grants}"), &options)
             .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"));

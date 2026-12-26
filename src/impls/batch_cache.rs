@@ -104,59 +104,6 @@ impl BatchCache {
     pub(crate) fn holds(&self, schema: usize) -> bool {
         self.schemas.contains(&schema)
     }
-
-    /// Takes the results every acting role reads alike, for the translation
-    /// of the same batch under another role, which holds the same schemas
-    /// alive.
-    pub(crate) fn take_role_independent(&mut self) -> RoleIndependent {
-        RoleIndependent {
-            returned_values: core::mem::take(&mut self.returned_values),
-            never_raises: core::mem::take(&mut self.never_raises),
-            chains: core::mem::take(&mut self.chains),
-            role_tables: core::mem::take(&mut self.role_tables),
-            row_answers: core::mem::take(&mut self.row_answers),
-            unconfined_definer_reads: core::mem::take(&mut self.unconfined_definer_reads),
-            keys: core::mem::take(&mut self.keys),
-            key_indexes: core::mem::take(&mut self.key_indexes),
-            key_classes: core::mem::take(&mut self.key_classes),
-        }
-    }
-
-    /// Adopts the results [`Self::take_role_independent`] took from the
-    /// translation of the same batch under another role.
-    pub(crate) fn adopt(&mut self, kept: RoleIndependent) {
-        self.returned_values = kept.returned_values;
-        self.never_raises = kept.never_raises;
-        self.chains = kept.chains;
-        self.role_tables = kept.role_tables;
-        self.row_answers = kept.row_answers;
-        self.unconfined_definer_reads = kept.unconfined_definer_reads;
-        self.keys = kept.keys;
-        self.key_indexes = kept.key_indexes;
-        self.key_classes = kept.key_classes;
-    }
-}
-
-/// The results of a [`BatchCache`] that read nothing of the acting role.
-#[derive(Default)]
-pub(crate) struct RoleIndependent {
-    returned_values: ReturnedValues,
-    never_raises: NeverRaises,
-    chains: Chains,
-    role_tables: RoleTables,
-    row_answers: RowAnswers,
-    unconfined_definer_reads: UnconfinedDefinerReads,
-    keys: KeptKeys,
-    key_indexes: KeyIndexes,
-    key_classes: KeyClasses,
-}
-
-impl RoleIndependent {
-    /// The classes of the keys schemas bind bodies against, which preparing
-    /// a batch fills before any translation reads them.
-    pub(crate) const fn key_classes(&mut self) -> &mut KeyClasses {
-        &mut self.key_classes
-    }
 }
 
 /// The class of the keys each schema bodies bind against binds, by the

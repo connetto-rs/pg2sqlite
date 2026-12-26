@@ -19,6 +19,7 @@ use sql_traits::structs::SetPacking;
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{caller, deployment, scalar, set},
     postgres as postgres_harness,
@@ -215,7 +216,7 @@ fn options() -> Pg2SqliteOptions {
                 set("app.links", "uuid", SetPacking::Delimited(",".into())),
             ],
         ))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 fn policy(predicate: &str) -> String {

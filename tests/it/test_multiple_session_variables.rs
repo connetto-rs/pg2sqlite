@@ -10,6 +10,7 @@
 use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
 use crate::helpers::{
+    acting::ActingAs,
     apply_statements,
     catalogs::BothCatalogs,
     deployment::{caller, deployment},
@@ -23,12 +24,12 @@ fn make_options() -> Pg2SqliteOptions {
         // UUID-based identity mapping
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
         .with_deployment(deployment(["authenticated"], [caller("app.user_id", "uuid")]))
-        .with_acting_role("authenticated")
+        .acting_as("authenticated")
 }
 
 /// Verify that the policy's two session readings resolve in the generated SQL,
-/// the setting to its mapped function and `current_user` to the acting role's
-/// name.
+/// the setting to its mapped function and `current_user` to the name of the
+/// role the connection acts as.
 #[test]
 fn test_both_session_readings_are_applied() {
     let sql = concat!(
@@ -47,9 +48,11 @@ fn test_both_session_readings_are_applied() {
         sql_output.contains("current_app_user()"),
         "current_setting('app.user_id') should be mapped to current_app_user(), got:\n{sql_output}"
     );
-    // current_user → the acting role's name
+    // current_user → the name of the role acting_role() answers
     assert!(
-        sql_output.contains("recipient_username = 'authenticated'"),
+        sql_output.contains(
+            "recipient_username = CASE acting_role() WHEN 'authenticated' THEN 'authenticated'"
+        ),
         "current_user should become the acting role's name, got:\n{sql_output}"
     );
     // No raw current_setting(...) references should remain
@@ -79,7 +82,7 @@ fn test_missing_session_variable_for_current_setting_fails() {
         .with_uuid_v7_function_name("uuidv7")
         .with_rls_audit_table_name("rls_audit".to_string())
         .with_deployment(deployment(["authenticated"], [caller("app.user_id", "uuid")]))
-        .with_acting_role("authenticated");
+        .acting_as("authenticated");
 
     let result = BothCatalogs::default()
         .sql(sql)

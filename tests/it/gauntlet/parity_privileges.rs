@@ -9,11 +9,14 @@
 //! PostgreSQL does are spelled out step by step, with both answers.
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::{manifest::WrapperKind, prelude::Pg2SqliteOptions, warnings::TranslationWarning};
+use pg2sqlite::{manifest::WrapperKind, prelude::Pg2SqliteOptions};
+use pg2sqlite_runtime::statement_refusals::Authorizer;
 
 use crate::helpers::{
-    catalogs::BothCatalogs, deployment::deployment, establish_connection,
-    postgres as postgres_harness,
+    acting::{ActingAs, authorize, denial},
+    catalogs::BothCatalogs,
+    deployment::deployment,
+    establish_connection, postgres as postgres_harness,
 };
 
 mod schema {
@@ -105,13 +108,23 @@ struct Shown {
     owner: Option<String>,
 }
 
-fn answer<T>(result: QueryResult<T>, read: impl FnOnce(T) -> Answer) -> Answer {
-    match result {
-        Ok(value) => read(value),
-        Err(diesel::result::Error::DatabaseError(_, information)) => {
+fn answer<T>(
+    authorizer: Option<&Authorizer>,
+    result: QueryResult<T>,
+    read: impl FnOnce(T) -> Answer,
+) -> Answer {
+    let error = match result {
+        Ok(value) => return read(value),
+        Err(error) => error,
+    };
+    if let Some(message) = authorizer.and_then(|authorizer| denial(authorizer, &error)) {
+        return Answer::Refused(message);
+    }
+    match error {
+        diesel::result::Error::DatabaseError(_, information) => {
             Answer::Refused(information.message().to_owned())
         }
-        Err(error) => panic!("not a database answer: {error}"),
+        error => panic!("not a database answer: {error}"),
     }
 }
 
@@ -122,15 +135,19 @@ macro_rules! runner {
     ($name:ident, $conn:ty $(, $access:ident)?) => {
         struct $name {
             connection: $conn,
+            /// The authorizer installed on the connection.
+            authorizer: Option<Authorizer>,
         }
 
         impl $name {
             fn run(&mut self, statement: Statement) -> Answer {
                 let connection = (&mut self.connection)$(.$access())?;
+                let authorizer = self.authorizer.as_ref();
                 let wrote = |_: usize| Answer::Wrote;
                 match statement {
                     Statement::SelectReadable => {
                         answer(
+                            authorizer,
                             t::table
                                 .select((t::id, t::owner))
                                 .order(t::id)
@@ -142,6 +159,7 @@ macro_rules! runner {
                     // what this step measures.
                     Statement::SelectStar => {
                         answer(
+                            authorizer,
                             diesel::sql_query("SELECT * FROM t ORDER BY id")
                                 .load::<Shown>(connection),
                             |shown| {
@@ -153,6 +171,7 @@ macro_rules! runner {
                     }
                     Statement::UpdateOwner(id, owner) => {
                         answer(
+                            authorizer,
                             diesel::update(t::table.filter(t::id.eq(id)))
                                 .set(t::owner.eq(owner))
                                 .execute(connection),
@@ -161,6 +180,7 @@ macro_rules! runner {
                     }
                     Statement::UpdateSecret(id, secret) => {
                         answer(
+                            authorizer,
                             diesel::update(t::table.filter(t::id.eq(id)))
                                 .set(t::secret.eq(secret))
                                 .execute(connection),
@@ -169,6 +189,7 @@ macro_rules! runner {
                     }
                     Statement::InsertReadable(id, owner) => {
                         answer(
+                            authorizer,
                             diesel::insert_into(t::table)
                                 .values((t::id.eq(id), t::owner.eq(owner)))
                                 .execute(connection),
@@ -177,6 +198,7 @@ macro_rules! runner {
                     }
                     Statement::InsertSecret(id, owner, secret) => {
                         answer(
+                            authorizer,
                             diesel::insert_into(t::table)
                                 .values((t::id.eq(id), t::owner.eq(owner), t::secret.eq(secret)))
                                 .execute(connection),
@@ -185,12 +207,14 @@ macro_rules! runner {
                     }
                     Statement::Delete(id) => {
                         answer(
+                            authorizer,
                             diesel::delete(t::table.filter(t::id.eq(id))).execute(connection),
                             wrote,
                         )
                     }
                     Statement::InsertSelected(id) => {
                         answer(
+                            authorizer,
                             diesel::insert_into(t::table)
                                 .values(t::table.filter(t::id.eq(id)).select((t::id, t::owner)))
                                 .into_columns((t::id, t::owner))
@@ -223,7 +247,8 @@ impl Source {
             .values((t::id.eq(1), t::owner.eq("a"), t::secret.eq("s")))
             .execute(connection.connection())
             .expect("seed the row");
-        let mut source = Self { runner: PgRunner { connection }, acting: acting.to_owned() };
+        let mut source =
+            Self { runner: PgRunner { connection, authorizer: None }, acting: acting.to_owned() };
         source.act();
         source
     }
@@ -258,7 +283,6 @@ impl Source {
 struct Replica {
     runner: SqliteRunner,
     wrapper: WrapperKind,
-    warnings: Vec<TranslationWarning>,
 }
 
 impl Replica {
@@ -268,7 +292,7 @@ impl Replica {
         let options = Pg2SqliteOptions::default()
             .with_rls_audit_table_name("rls_audit")
             .with_deployment(deployment([acting], []))
-            .with_acting_role(acting);
+            .acting_as(acting);
         let translator = BothCatalogs::default().sql(&source).expect("parse");
         let wrapper = translator
             .translation_manifest(&options)
@@ -278,11 +302,10 @@ impl Replica {
             .find(|entry| entry.logical == "t")
             .map(|entry| entry.wrapper)
             .expect("t reaches the replica");
-        let report = translator
-            .translate_with_report(&options)
-            .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"));
-        let warnings = report.warnings;
-        let translated = report.script.into_vec();
+        let translated = translator
+            .translate(&options)
+            .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"))
+            .into_vec();
         let mut connection = establish_connection();
         let (triggers, base): (Vec<_>, Vec<_>) = translated
             .iter()
@@ -296,7 +319,7 @@ impl Replica {
                 .execute(&mut connection)
                 .unwrap_or_else(|error| panic!("{error}\n{statement}"));
         }
-        let mut replica = Self { runner: SqliteRunner { connection }, wrapper, warnings };
+        let mut replica = Self { runner: SqliteRunner { connection, authorizer: None }, wrapper };
         replica.seed();
         for statement in &triggers {
             diesel::sql_query(statement)
@@ -304,6 +327,13 @@ impl Replica {
                 .unwrap_or_else(|error| panic!("{error}\n{statement}"));
         }
         replica
+    }
+
+    /// This replica, its connection refusing every statement `acting` holds no
+    /// privilege for.
+    fn authorized(mut self, acting: &str) -> Self {
+        self.runner.authorizer = Some(authorize(&mut self.runner.connection, acting));
+        self
     }
 
     const fn is_split(&self) -> bool {
@@ -325,15 +355,21 @@ impl Replica {
         .expect("seed the row");
     }
 
+    /// The rows as the owner reads them.
     fn stored(&mut self) -> Vec<Stored> {
         let split = self.is_split();
         let connection = &mut self.runner.connection;
-        if split {
+        connection.remove_authorizer();
+        let stored = if split {
             t_rls::table.order(t_rls::id).load(connection)
         } else {
             t::table.order(t::id).load(connection)
         }
-        .expect("read the storage")
+        .expect("read the storage");
+        if let Some(authorizer) = &self.runner.authorizer {
+            authorizer.install(connection);
+        }
+        stored
     }
 
     /// Writes a row past the view, as the owner's load does.
@@ -367,17 +403,35 @@ const fn diverge(statement: Statement, postgres: Answer, replica: Answer) -> Ste
 /// engines answer alike, the storage.
 fn assert_parity(grants: &str, acting: &str, steps: &[Step]) {
     for row_security in [false, true] {
-        let mut postgres = Source::new(grants, row_security, acting);
         let mut replica = Replica::new(grants, row_security, acting);
-        for step in steps {
-            let context =
-                format!("{:?} as {acting} under {grants:?}, RLS {row_security}", step.statement);
-            assert_eq!(postgres.run(step.statement), step.postgres, "PostgreSQL, {context}");
-            let expected = step.replica.as_ref().unwrap_or(&step.postgres);
-            assert_eq!(&replica.runner.run(step.statement), expected, "the replica, {context}");
-            if step.replica.is_none() {
-                assert_eq!(replica.stored(), postgres.stored(), "the storage, {context}");
-            }
+        assert_steps(&mut replica, (grants, row_security, acting), steps);
+    }
+}
+
+/// [`assert_parity`] on a replica whose authorizer holds `acting` to its
+/// privileges.
+fn assert_authorized_parity(grants: &str, acting: &str, steps: &[Step]) {
+    for row_security in [false, true] {
+        let mut replica = Replica::new(grants, row_security, acting).authorized(acting);
+        assert_steps(&mut replica, (grants, row_security, acting), steps);
+    }
+}
+
+/// Runs `steps` on `replica` and on the source it was made from.
+fn assert_steps(
+    replica: &mut Replica,
+    (grants, row_security, acting): (&str, bool, &str),
+    steps: &[Step],
+) {
+    let mut postgres = Source::new(grants, row_security, acting);
+    for step in steps {
+        let context =
+            format!("{:?} as {acting} under {grants:?}, RLS {row_security}", step.statement);
+        assert_eq!(postgres.run(step.statement), step.postgres, "PostgreSQL, {context}");
+        let expected = step.replica.as_ref().unwrap_or(&step.postgres);
+        assert_eq!(&replica.runner.run(step.statement), expected, "the replica, {context}");
+        if step.replica.is_none() {
+            assert_eq!(replica.stored(), postgres.stored(), "the storage, {context}");
         }
     }
 }
@@ -422,28 +476,19 @@ fn a_policy_reads_a_column_the_role_cannot() {
 
 /// The measured table: PostgreSQL 18.6 with `SELECT (id, owner)`,
 /// `UPDATE (owner)` and `INSERT (id, owner)` on `t (id, owner, secret)`
-/// answers each statement as listed. `SELECT *` is the one the replica answers
-/// differently, with the readable columns, as decided.
+/// answers each statement as listed.
 #[test]
 fn column_grants_gate_each_column() {
-    assert_parity(
+    assert_authorized_parity(
         "GRANT SELECT (id, owner), INSERT (id, owner), UPDATE (owner) ON t TO alice;",
         "alice",
         &[
             agree(Statement::SelectReadable, rows(&[(1, "a")])),
-            diverge(Statement::SelectStar, refused(DENIED), rows(&[(1, "a")])),
+            agree(Statement::SelectStar, refused(DENIED)),
             agree(Statement::UpdateOwner(1, "b"), Answer::Wrote),
-            diverge(
-                Statement::UpdateSecret(1, "x"),
-                refused(DENIED),
-                refused("no such column: secret"),
-            ),
+            agree(Statement::UpdateSecret(1, "x"), refused(DENIED)),
             agree(Statement::InsertReadable(2, "c"), Answer::Wrote),
-            diverge(
-                Statement::InsertSecret(3, "c", Some("z")),
-                refused(DENIED),
-                refused("table t has no column named secret"),
-            ),
+            agree(Statement::InsertSecret(3, "c", Some("z")), refused(DENIED)),
             agree(Statement::Delete(1), refused(DENIED)),
             agree(Statement::SelectReadable, rows(&[(1, "b"), (2, "c")])),
         ],
@@ -528,35 +573,16 @@ fn a_refused_write_matching_no_row_succeeds_with_zero_rows() {
     }
 }
 
-/// The replica finds the row an `UPDATE` or `DELETE` names by its primary key,
-/// read through the view. A role that cannot read the key reads as PostgreSQL
-/// lets it, and the replica refuses its updates and deletes by name, with a
-/// warning when it translates.
+/// A role updates and deletes the rows of a table whose key it cannot read,
+/// finding them by the columns it reads.
 #[test]
-fn a_role_that_cannot_read_the_key_cannot_update_or_delete_on_the_replica() {
+fn a_role_that_cannot_read_the_key_updates_and_deletes_by_what_it_reads() {
     let grants = "GRANT SELECT (owner), UPDATE (owner), DELETE ON t TO alice;";
-    let refusal = "cannot update or delete a row of t on the replica, since the acting role \
-                   cannot read its key column id";
     for row_security in [false, true] {
         let mut postgres = Source::new(grants, row_security, "alice");
-        let mut replica = Replica::new(grants, row_security, "alice");
-        let warning = replica
-            .warnings
-            .iter()
-            .find(|warning| matches!(warning, TranslationWarning::UnreadableRowKey { .. }))
-            .unwrap_or_else(|| panic!("the translation warns, RLS {row_security}"));
-        assert_eq!(
-            warning,
-            &TranslationWarning::UnreadableRowKey {
-                table: "t".to_owned(),
-                column: "id".to_owned()
-            }
-        );
-        assert_eq!(
-            warning.to_string(),
-            "the acting role cannot read key column id of t, so the replica refuses its updates \
-             and deletes"
-        );
+        let mut replica = Replica::new(grants, row_security, "alice").authorized("alice");
+        assert_eq!(replica.runner.run(Statement::Delete(1)), refused(DENIED));
+        assert_eq!(postgres.run(Statement::Delete(1)), refused(DENIED));
         let owners = t::table.select(t::owner).order(t::owner);
         assert_eq!(
             owners.load::<Option<String>>(&mut replica.runner.connection).expect("read owners"),
@@ -565,28 +591,15 @@ fn a_role_that_cannot_read_the_key_cannot_update_or_delete_on_the_replica() {
                 .expect("read owners"),
         );
         let rename = || diesel::update(t::table.filter(t::owner.eq("a"))).set(t::owner.eq("b"));
-        let remove = diesel::delete(t::table.filter(t::owner.eq("a")));
-        assert_eq!(
-            answer(remove.execute(&mut replica.runner.connection), |_| Answer::Wrote),
-            refused(refusal)
-        );
-        assert_eq!(
-            answer(rename().execute(&mut replica.runner.connection), |_| Answer::Wrote),
-            refused(refusal)
-        );
-        assert_eq!(
-            answer(rename().execute(postgres.runner.connection.connection()), |_| Answer::Wrote),
-            Answer::Wrote
-        );
-        let remove = diesel::delete(t::table.filter(t::owner.eq("b")));
-        assert_eq!(
-            answer(remove.execute(postgres.runner.connection.connection()), |_| Answer::Wrote),
-            Answer::Wrote
-        );
-        assert_eq!(
-            replica.stored(),
-            vec![(1, Some("a".to_owned()), Some("s".to_owned()))],
-            "the replica wrote nothing, RLS {row_security}"
-        );
+        rename().execute(&mut replica.runner.connection).expect("rename on the replica");
+        rename().execute(postgres.runner.connection.connection()).expect("rename");
+        let renamed = vec![(1, Some("b".to_owned()), Some("s".to_owned()))];
+        assert_eq!(postgres.stored(), renamed);
+        assert_eq!(replica.stored(), renamed, "RLS {row_security}");
+        let remove = || diesel::delete(t::table.filter(t::owner.eq("b")));
+        remove().execute(&mut replica.runner.connection).expect("delete on the replica");
+        remove().execute(postgres.runner.connection.connection()).expect("delete");
+        assert_eq!(postgres.stored(), []);
+        assert_eq!(replica.stored(), [], "RLS {row_security}");
     }
 }

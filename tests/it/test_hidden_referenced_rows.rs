@@ -11,7 +11,7 @@ use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationWarning};
 
 use crate::{
     helpers,
-    helpers::catalogs::BothCatalogs,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
     support::{refusal::refusal, transaction::transaction},
 };
 
@@ -69,7 +69,7 @@ fn options() -> Pg2SqliteOptions {
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("key_write_exempt")
         .with_delivery_function("key_write_exempt")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// Runs `sql` as the server applies its rows, exempt from the generated

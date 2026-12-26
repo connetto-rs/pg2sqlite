@@ -11,7 +11,7 @@
 use diesel::prelude::*;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers;
+use crate::{helpers, helpers::acting::ActingAs};
 
 diesel::table! {
     /// The read-only reference table.
@@ -45,7 +45,7 @@ CREATE TABLE audit_logs (id INTEGER PRIMARY KEY, msg TEXT NOT NULL);
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(crate::helpers::deployment::deployment(["app_user"], []))
-        .with_acting_role("app_user")
+        .acting_as("app_user")
 }
 
 fn translate(schema: &str) -> Vec<String> {

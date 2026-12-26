@@ -14,6 +14,8 @@ use diesel::{
 use pg2sqlite::prelude::{GuardRefusal, Pg2SqliteOptions, guard_refusal, postgres_error};
 use sqlstate::pg;
 
+use crate::helpers::acting::ActingAs;
+
 const POLICY_SCHEMA: &str = "
 CREATE TABLE orders (
     id INTEGER PRIMARY KEY,
@@ -38,11 +40,9 @@ ALTER TABLE secure_reference_items ENABLE ROW LEVEL SECURITY;
 CREATE POLICY secure_reference_items_select ON secure_reference_items
     FOR SELECT USING (true);
 CREATE TABLE ledger (id INTEGER PRIMARY KEY);
-CREATE TABLE keyed (id INTEGER PRIMARY KEY, owner TEXT NOT NULL);
 GRANT SELECT ON reference_items TO app_user;
 GRANT SELECT ON secure_reference_items TO app_user;
 GRANT SELECT, INSERT ON ledger TO app_user;
-GRANT SELECT (owner), UPDATE (owner), DELETE ON keyed TO app_user;
 ";
 
 mod schema {
@@ -86,17 +86,6 @@ mod schema {
             id -> Integer,
         }
     }
-    diesel::table! {
-        keyed (owner) {
-            owner -> Text,
-        }
-    }
-    diesel::table! {
-        keyed_rls (id) {
-            id -> Integer,
-            owner -> Text,
-        }
-    }
 }
 
 diesel::define_sql_function! {
@@ -130,7 +119,7 @@ fn policy_connection() -> (SqliteConnection, Arc<AtomicBool>) {
 fn role_connection() -> (SqliteConnection, Arc<AtomicBool>) {
     let options = Pg2SqliteOptions::default()
         .with_deployment(crate::helpers::deployment::deployment(["app_user"], []))
-        .with_acting_role("app_user")
+        .acting_as("app_user")
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("write_is_exempt");
     apply(ROLE_SCHEMA, &options)
@@ -155,7 +144,7 @@ const FAILED_CHECK: GuardRefusal<'static> = GuardRefusal::Policy { table: None }
 
 #[test]
 fn every_guard_refusal_is_recognised_with_its_kind_and_table() {
-    use schema::{keyed, ledger, locked, locked_rls, orders, orders_rls, reference_items};
+    use schema::{ledger, locked, locked_rls, orders, orders_rls, reference_items};
 
     let (mut connection, exempt) = policy_connection();
     diesel::insert_into(orders::table)
@@ -218,17 +207,11 @@ fn every_guard_refusal_is_recognised_with_its_kind_and_table() {
         }),
     ];
 
-    let (mut role, role_exempt) = role_connection();
+    let (mut role, _exempt) = role_connection();
     diesel::insert_into(ledger::table)
         .values(ledger::id.eq(1))
         .execute(&mut role)
         .expect("an insert the role holds the privilege for");
-    role_exempt.store(true, Ordering::Relaxed);
-    diesel::insert_into(schema::keyed_rls::table)
-        .values((schema::keyed_rls::id.eq(1), schema::keyed_rls::owner.eq("anna")))
-        .execute(&mut role)
-        .expect("an exempt insert into the backing table");
-    role_exempt.store(false, Ordering::Relaxed);
     let privilege_refusals = [
         ("an insert into a read-only table", privilege("reference_items"), {
             diesel::insert_into(reference_items::table)
@@ -242,9 +225,6 @@ fn every_guard_refusal_is_recognised_with_its_kind_and_table() {
         }),
         ("a delete the role holds no privilege for", privilege("ledger"), {
             diesel::delete(ledger::table).execute(&mut role)
-        }),
-        ("an update by a role that cannot read the key", privilege("keyed"), {
-            diesel::update(keyed::table).set(keyed::owner.eq("anna")).execute(&mut role)
         }),
     ];
 

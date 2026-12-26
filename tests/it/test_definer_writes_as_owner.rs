@@ -11,7 +11,7 @@ use diesel::prelude::*;
 use pg2sqlite::prelude::{Pg2SqliteOptions, guard_refusal};
 use sql_traits::structs::Deployment;
 
-use crate::helpers;
+use crate::{helpers, helpers::acting::ActingAs};
 
 diesel::table! {
     /// The entries the acting role inserts.
@@ -89,7 +89,7 @@ fn audit_script(grants: &str) -> String {
 fn audit_replica(grants: &str) -> SqliteConnection {
     let options = Pg2SqliteOptions::default()
         .with_deployment(Deployment::new("app", ["app"], []).expect("a valid deployment"))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name("rls_audit");
     helpers::apply_with_options(&audit_script(grants), &options).expect("the script applies")
 }

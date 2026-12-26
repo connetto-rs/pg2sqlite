@@ -37,7 +37,7 @@ use crate::{
             nulls_not_distinct::{companion_index, index_column},
             postgis,
             rls::{generated_key_column, generated_table_column, resolve_trigger_table_name},
-            unbound_rows::UnboundPart,
+            unbound_rows::Marker,
         },
         type_kind::TypeKind,
     },
@@ -821,18 +821,14 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
         let withheld = super::withheld::Withheld::of_named(&self.table_name, schema, options)?;
         let unbound = |nulls_collide| {
             let keys = self.columns.iter().map(|key| &key.column.expr);
-            UnboundPart::of_key(keys, self.predicate.as_ref(), nulls_collide, &withheld, options)
+            Marker::of_key(keys, self.predicate.as_ref(), nulls_collide, &withheld, options)
         };
-        let companion_end = unbound(true);
-        let companion = if self.unique
-            && self.nulls_distinct == Some(false)
-            && !matches!(companion_end, Some(UnboundPart::Null))
-        {
+        let companion = if self.unique && self.nulls_distinct == Some(false) {
             companion_index(
                 &last_ident_value_or_display(name),
                 &backing_table,
                 &columns,
-                companion_end.as_ref(),
+                unbound(true).as_ref(),
                 indexed_source,
                 schema,
                 predicate.clone(),
@@ -844,7 +840,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
         if self.unique
             && let Some(end) = unbound(false)
         {
-            columns.push(index_column(end.expression()));
+            columns.push(index_column(Expr::Identifier(end.ident())));
         }
 
         // Regular index - translate normally, explicitly dropping PG-only

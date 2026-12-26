@@ -17,7 +17,7 @@ use core::ops::ControlFlow;
 
 use pg2sqlite_runtime::write_guard::{
     RLS_VIOLATION, WriteCommand, no_policy, permission_denied, read_only,
-    sequence_permission_denied, unreadable_key,
+    sequence_permission_denied,
 };
 use sql_traits::{
     errors::{LookupError, RowSecurityError},
@@ -104,8 +104,6 @@ pub(super) struct TriggerColumn {
     guard_default: Option<Expr>,
     /// The expression SQLite computes the column from, for a generated column.
     generated: Option<Expr>,
-    /// Whether the view holds the column, so a trigger on it can read `NEW`.
-    projected: bool,
 }
 
 impl TriggerColumn {
@@ -138,12 +136,11 @@ impl TriggerColumn {
 
     /// Whether the forwarding write supplies this column.
     pub(super) const fn is_forwarded(&self) -> bool {
-        self.projected && !self.is_generated()
+        !self.is_generated()
     }
 }
 
-/// Reads every column of the guarded table the way the write triggers need it,
-/// on the view `grants` projects, or on the backing table when it is `None`.
+/// Reads every column of the guarded table the way the write triggers need it.
 ///
 /// # Errors
 ///
@@ -153,7 +150,6 @@ pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: Option<&RoleTable>,
 ) -> Result<Vec<TriggerColumn>, Error> {
     table
         .columns(schema)?
@@ -176,10 +172,8 @@ pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
             } else {
                 declared.clone()
             };
-            let name = column.column_name().to_owned();
             Ok(TriggerColumn {
-                projected: grants.is_none_or(|grants| grants.shows(&name)),
-                name,
+                name: column.column_name().to_owned(),
                 default: declared,
                 guard_default,
                 generated,
@@ -213,9 +207,6 @@ struct PolicyBindings<'a> {
     /// Folded before translation, so a default lands as the SQL the backing
     /// table declares.
     substitutions: &'a [GuardSubstitution],
-    /// Reads of a column the view does not hold, folded after translation
-    /// since they are already in the stored representation.
-    stored: &'a [GuardSubstitution],
     /// The columns a trigger the replica leaves to the server fills before
     /// PostgreSQL judges the row `prefix` names, as
     /// [`ServerFilled::of_roles`](super::key_derived::ServerFilled::of_roles)
@@ -383,19 +374,8 @@ fn guard_substitutions<DB: sql_traits::traits::DatabaseLike>(
     let supplied: Vec<GuardSubstitution> = if kind == GuardKind::Insert {
         columns
             .iter()
-            .filter(|column| !column.is_generated())
-            .filter_map(|column| {
-                if column.projected {
-                    column
-                        .guard_default
-                        .is_some()
-                        .then(|| (column.name.clone(), column.guard_coalesce()))
-                } else {
-                    // A column the view does not hold takes its default.
-                    let default = column.guard_default.clone().unwrap_or_else(null_literal);
-                    Some((column.name.clone(), default))
-                }
-            })
+            .filter(|column| !column.is_generated() && column.guard_default.is_some())
+            .map(|column| (column.name.clone(), column.guard_coalesce()))
             .collect()
     } else {
         Vec::new()
@@ -426,43 +406,6 @@ fn guard_substitutions<DB: sql_traits::traits::DatabaseLike>(
     Ok(substitutions)
 }
 
-/// The stored value of every column the view does not hold, read from the
-/// backing row the trigger's `OLD` names, which is also its `NEW`, since such
-/// a column cannot be assigned.
-///
-/// # Errors
-///
-/// Propagates a schema lookup failure.
-fn stored_substitutions<DB: sql_traits::traits::DatabaseLike>(
-    columns: &[TriggerColumn],
-    table: &DB::Table,
-    schema: &DB,
-    options: &Pg2SqliteOptions,
-) -> Result<Vec<GuardSubstitution>, Error> {
-    if columns.iter().all(|column| column.projected) {
-        return Ok(Vec::new());
-    }
-    let ctx = RlsTriggerContext::new(table, options);
-    let names = collect_column_names(table, schema)?;
-    let identity = build_row_identity_clause(&names, &collect_pk_column_names(table, schema)?);
-    Ok(columns
-        .iter()
-        .filter(|column| !column.projected)
-        .map(|column| {
-            let read = single_expr_query(
-                Expr::Identifier(quoted_ident(&column.name)),
-                from_relation(plain_table_factor(generated_object_name(&ctx.inner_table_name))),
-                Some(identity.clone()),
-            );
-            (column.name.clone(), Expr::Subquery(Box::new(read)))
-        })
-        .collect())
-}
-
-fn null_literal() -> Expr {
-    Expr::Value(ValueWithSpan { value: Value::Null, span: sqlparser::tokenizer::Span::empty() })
-}
-
 fn refuse_computed_write_statements(
     columns: &[TriggerColumn],
     table_name: &str,
@@ -470,7 +413,7 @@ fn refuse_computed_write_statements(
 ) -> Vec<Statement> {
     columns
         .iter()
-        .filter(|column| column.is_generated() && column.projected)
+        .filter(|column| column.is_generated())
         .map(|column| {
             let new_value = prefixed_column_expr("NEW", &column.name);
             let supplied = match guard {
@@ -785,7 +728,7 @@ fn translated_term<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
-    let PolicyBindings { prefix, substitutions, stored, filled } = bindings;
+    let PolicyBindings { prefix, substitutions, filled } = bindings;
     let mut transformed =
         unfilled_term(term, (prefix, substitutions), options, table, schema, emit)?;
     if let Some(prefix) = prefix {
@@ -799,7 +742,6 @@ fn translated_term<DB: sql_traits::traits::DatabaseLike>(
         {
             emit(warning);
         }
-        fold_guard(&mut transformed, prefix, stored);
     }
     Ok(transformed)
 }
@@ -1190,26 +1132,22 @@ fn refuse_redrawn_policies<'g, 'db: 'g, DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// Builds the write-guard predicates for one DML event from `rows`, the
-/// answer for the statement the event stands for, on the view `grants`
-/// projects, or on the backing table when `grants` is `None`. The stored row a
-/// guard judges already holds its defaults and generated columns.
+/// answer for the statement the event stands for, on the view or, when
+/// `on_backing` holds, on the backing table. The stored row a guard judges
+/// already holds its defaults and generated columns.
 fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
     rows: &Rows<'_, DB>,
     (kind, judged): (GuardKind, Judged),
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: Option<&RoleTable>,
+    on_backing: bool,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<WriteGuard, Error> {
-    let columns = trigger_columns(table, schema, options, grants)?;
+    let columns = trigger_columns(table, schema, options)?;
     let subs = match judged {
         Judged::Written => guard_substitutions(&columns, kind, options, table, schema)?,
         Judged::Stored => Vec::new(),
-    };
-    let stored = match kind {
-        GuardKind::Update => stored_substitutions(&columns, table, schema, options)?,
-        GuardKind::Insert => Vec::new(),
     };
     let (using_gate, check_gate, read_back_gate) = match kind {
         GuardKind::Insert => {
@@ -1231,7 +1169,7 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
     // UPDATE has to hold the row it updates to the SELECT policies the view
     // reads through.
     let visible_gate =
-        (kind == GuardKind::Update && grants.is_none() && options.is_strict_rls_validation())
+        (kind == GuardKind::Update && on_backing && options.is_strict_rls_validation())
             .then(|| rows.gate(GatedCommand::Select, RowVersion::Existing))
             .flatten();
     if kind == GuardKind::Insert {
@@ -1249,7 +1187,7 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
         let filled = if fills { filled.as_slice() } else { &[] };
         combine_with_denied(
             gate,
-            PolicyBindings { prefix: Some(prefix), substitutions, stored: &stored, filled },
+            PolicyBindings { prefix: Some(prefix), substitutions, filled },
             options,
             table,
             schema,
@@ -1385,11 +1323,11 @@ fn build_backing_guard<DB: sql_traits::traits::DatabaseLike>(
     let written = (kind, Judged::Written);
     let filled = filled_on(table, event, schema, options)?;
     if filled.is_empty() {
-        let guard = build_write_guard(rows, written, table, schema, options, None, emit)?;
+        let guard = build_write_guard(rows, written, table, schema, options, true, emit)?;
         return Ok((guard, Judged::Written));
     }
     let mut raised = Vec::new();
-    let guard = build_write_guard(rows, written, table, schema, options, None, &mut |warning| {
+    let guard = build_write_guard(rows, written, table, schema, options, true, &mut |warning| {
         raised.push(warning);
     })?;
     let mut reads_filled = false;
@@ -1435,7 +1373,7 @@ fn build_backing_guard<DB: sql_traits::traits::DatabaseLike>(
     let judging = options.with_judging(&relations, &shared);
     let stored = (kind, Judged::Stored);
     let WriteGuard { mut check, mut read_back, .. } =
-        build_write_guard(rows, stored, table, schema, &judging, None, emit)?;
+        build_write_guard(rows, stored, table, schema, &judging, true, emit)?;
     let shown = rls_read_predicate(table, schema, &judging, &mut |_| {})?;
     let shown = acting_read_filter(shown, table, schema, &judging)?;
     let grants = RoleTable::acting(table, schema, options)?;
@@ -1622,7 +1560,7 @@ pub(crate) fn row_security_for<'s, DB: sql_traits::traits::DatabaseLike>(
         Err(RowSecurityError::RoleRequired { policy }) => {
             refusal(format!(
                 "policy '{policy}' on table '{}' is scoped to a specific role. Call \
-                 with_acting_role to specify which role this translation targets.",
+                 with_runtime_role_function to serve the deployment's acting roles.",
                 table.table_name()
             ))
         }
@@ -1865,7 +1803,7 @@ fn collect_session_variable_patterns(expr: &Expr, patterns: &mut Vec<SessionRead
 
 /// Validates that everything an expression reads of the session is declared:
 /// each setting by the deployment and paired by a mapping, the acting role by
-/// `with_acting_role`, and the login role by the deployment.
+/// `with_runtime_role_function`, and the login role by the deployment.
 ///
 /// # Errors
 ///
@@ -2554,7 +2492,7 @@ fn rls_read_predicate<DB: sql_traits::traits::DatabaseLike>(
     let rows = row_security(table, schema, RowStatement::Select, options)?;
     combine_policy_predicates(
         rows.gate(GatedCommand::Select, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] },
+        PolicyBindings { prefix: None, substitutions: &[], filled: &[] },
         options,
         table,
         schema,
@@ -2679,8 +2617,7 @@ fn read_roles_missing_rows<DB: sql_traits::traits::DatabaseLike>(
     };
     // The roles `term` binds, by whether it passes them every row.
     let passing = |term: &GateTerm<'_, DB>| {
-        let bindings =
-            PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] };
+        let bindings = PolicyBindings { prefix: None, substitutions: &[], filled: &[] };
         term_arms(term, schema, options, &mut |_| {}, |options, emit| {
             translated_term(term, bindings, options, table, schema, emit)
                 .map(|condition| constant_truth(&condition) == Some(true))
@@ -2849,8 +2786,8 @@ pub(crate) fn unread_table<DB: sql_traits::traits::DatabaseLike>(
     Ok(vec![Statement::CreateTable(backing), backing_view(&ctx, grants, None)])
 }
 
-/// The view named after the table, reading the columns `grants` lets it read
-/// from the backing table, filtered by `selection`.
+/// The view named after the table, reading the columns `grants` list from the
+/// backing table, filtered by `selection`.
 fn backing_view(
     ctx: &RlsTriggerContext<'_>,
     grants: &RoleTable,
@@ -2863,8 +2800,7 @@ fn backing_view(
     )
 }
 
-/// The columns of the backing table the view shows under `grants`, filtered
-/// by `selection`.
+/// The columns of the backing table `grants` list, filtered by `selection`.
 fn backing_rows(
     ctx: &RlsTriggerContext<'_>,
     grants: &RoleTable,
@@ -2873,15 +2809,14 @@ fn backing_rows(
     rows_of(generated_object_name(&ctx.inner_table_name), grants, selection)
 }
 
-/// The columns of `relation` the view shows under `grants`, filtered by
-/// `selection`.
+/// The columns of `relation` that `grants` list, filtered by `selection`.
 fn rows_of(
     relation: ObjectName,
     grants: &RoleTable,
     selection: Option<Expr>,
 ) -> sqlparser::ast::Query {
     let projection = grants
-        .shown()
+        .column_names()
         .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(quoted_ident(column))))
         .collect();
     make_query(
@@ -2920,7 +2855,7 @@ pub(crate) fn owner_read_rows<DB: sql_traits::traits::DatabaseLike>(
     }
     let predicate = combine_policy_predicates(
         rows.gate(GatedCommand::Select, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] },
+        PolicyBindings { prefix: None, substitutions: &[], filled: &[] },
         options,
         table,
         schema,
@@ -2982,7 +2917,7 @@ impl<DB: sql_traits::traits::DatabaseLike> OwnerWrite<'_, DB> {
         let mut combine = |command, row| {
             combine_policy_predicates(
                 rows.gate(command, row),
-                PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] },
+                PolicyBindings { prefix: None, substitutions: &[], filled: &[] },
                 options,
                 self.table,
                 schema,
@@ -3172,7 +3107,7 @@ pub(crate) fn owner_lock_narrows<DB: sql_traits::traits::DatabaseLike>(
     }
     let update = combine_policy_predicates(
         rows.gate(GatedCommand::Update, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] },
+        PolicyBindings { prefix: None, substitutions: &[], filled: &[] },
         options,
         table,
         schema,
@@ -3200,7 +3135,7 @@ pub(crate) fn locking_read_rows<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Query>, Error> {
     let rows = row_security(table, schema, RowStatement::SelectLocking, options)?;
-    let bindings = || PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: &[] };
+    let bindings = || PolicyBindings { prefix: None, substitutions: &[], filled: &[] };
     let gate = |command| rows.gate(command, RowVersion::Existing);
     let update = match combine_policy_predicates(
         gate(GatedCommand::Update),
@@ -3256,7 +3191,7 @@ pub(crate) fn generate_pass_through_view_statements<DB: sql_traits::traits::Data
 ) -> Result<Vec<Statement>, Error> {
     let grants = RoleTable::of(table, None, schema)?;
     let mut statements = vec![backing_view(&RlsTriggerContext::new(table, options), &grants, None)];
-    statements.extend(forwarding_view_triggers(table, schema, options, &grants, None, emit)?);
+    statements.extend(forwarding_view_triggers(table, schema, options, None, emit)?);
     Ok(statements)
 }
 
@@ -3303,19 +3238,13 @@ fn insert_permission_gate(
 
 /// Refuses an insert drawing a default from a sequence a role may not
 /// advance. A view hands the trigger an omitted column as `NULL`, so a key
-/// left `NULL` draws, and a column the view does not hold always does.
+/// left `NULL` draws.
 fn sequence_draw_gates<'a>(
-    columns: &'a [TriggerColumn],
     grants: &'a RoleTable,
     options: &'a Pg2SqliteOptions,
 ) -> impl Iterator<Item = Statement> + 'a {
     grants.undrawn_defaults().map(move |(column, sequence, refused)| {
-        let drawn = columns
-            .iter()
-            .find(|candidate| {
-                candidate.is_forwarded() && candidate.name.eq_ignore_ascii_case(column)
-            })
-            .map(|_| is_null(prefixed_column_expr("NEW", column)));
+        let drawn = Some(is_null(prefixed_column_expr("NEW", column)));
         ast_builder::raise_statement(
             "ABORT",
             Some(&sequence_permission_denied(sequence)),
@@ -3324,8 +3253,8 @@ fn sequence_draw_gates<'a>(
     })
 }
 
-/// The insert an `INSTEAD OF INSERT` trigger hands `backing`, leaving a column
-/// the view does not hold to the backing table's default.
+/// The insert an `INSTEAD OF INSERT` trigger hands `backing`, leaving the
+/// generated columns to it.
 ///
 /// # Errors
 ///
@@ -3397,7 +3326,7 @@ fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
             table,
             schema,
             options,
-            Some(grants),
+            false,
             emit,
         )?;
         let violation = if rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted) {
@@ -3420,14 +3349,14 @@ fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         });
         (columns, guard)
     } else {
-        (trigger_columns(table, schema, options, Some(grants))?, None)
+        (trigger_columns(table, schema, options)?, None)
     };
 
     // PostgreSQL checks privileges before policies, and draws the defaults
     // before it checks the row against them.
     let mut body = insert_permission_gate(&columns, table_name, grants, options)
         .into_iter()
-        .chain(sequence_draw_gates(&columns, grants, options))
+        .chain(sequence_draw_gates(grants, options))
         .chain(guard)
         .collect::<Vec<_>>();
     body.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Insert));
@@ -3963,7 +3892,7 @@ fn generate_delete_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         write_trigger_prologue(table, schema, RowStatement::Delete { reads: true }, options)?;
     let using = combine_policy_predicates(
         rows.gate(GatedCommand::Delete, RowVersion::Existing),
-        PolicyBindings { prefix: Some("OLD"), substitutions: &[], stored: &[], filled: &[] },
+        PolicyBindings { prefix: Some("OLD"), substitutions: &[], filled: &[] },
         options,
         table,
         schema,
@@ -4043,24 +3972,6 @@ fn strict_denial(
     ))
 }
 
-/// The first key column the view does not show, which leaves an `INSTEAD OF`
-/// trigger on the view no way to name the backing row. A table without a
-/// primary key is keyed by every column.
-///
-/// # Errors
-///
-/// Propagates a schema lookup failure.
-fn unreadable_key_column<DB: sql_traits::traits::DatabaseLike>(
-    table: &DB::Table,
-    schema: &DB,
-    grants: &RoleTable,
-) -> Result<Option<String>, Error> {
-    let primary_key = collect_pk_column_names(table, schema)?;
-    let key =
-        if primary_key.is_empty() { collect_column_names(table, schema)? } else { primary_key };
-    Ok(key.into_iter().find(|column| !grants.shows(column)))
-}
-
 fn view_trigger(
     name: &str,
     table_name: &str,
@@ -4097,26 +4008,13 @@ fn generate_update_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Vec<Statement>, Error> {
     let ctx = RlsTriggerContext::new(table, options);
     let table_name = ctx.table_name;
-    let trigger_name = format!("{table_name}_update_trigger");
-    let event = || TriggerEvent::Update(Vec::new());
-    let main = if let Some(column) = unreadable_key_column(table, schema, grants)? {
-        let refusal = unreadable_key(table_name, &column);
-        view_trigger(
-            &trigger_name,
-            table_name,
-            event(),
-            vec![ast_builder::raise_statement("ABORT", Some(&refusal), None)],
-        )
-    } else {
-        view_trigger(
-            &trigger_name,
-            table_name,
-            event(),
-            update_body(table, schema, options, grants, emit)?,
-        )
-    };
-    let mut triggers = vec![main];
-    for (index, (roles, unwritable)) in grants.shown_not_updatable().into_iter().enumerate() {
+    let mut triggers = vec![view_trigger(
+        &format!("{table_name}_update_trigger"),
+        table_name,
+        TriggerEvent::Update(Vec::new()),
+        update_body(table, schema, options, emit)?,
+    )];
+    for (index, (roles, unwritable)) in grants.not_updatable().into_iter().enumerate() {
         triggers.push(view_trigger(
             &numbered(format!("{table_name}_update_grant_trigger"), index),
             table_name,
@@ -4131,7 +4029,6 @@ fn update_body<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     // Triggers cannot tell a blind write from one reading a column.
@@ -4146,7 +4043,7 @@ fn update_body<DB: sql_traits::traits::DatabaseLike>(
         table,
         schema,
         options,
-        Some(grants),
+        false,
         emit,
     )?;
     let assignments = assigned
@@ -4227,15 +4124,7 @@ fn generate_delete_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         .then(|| permission_gate(table_name, for_roles(&refused, None, options), options))
         .into_iter()
         .collect();
-    if let Some(column) = unreadable_key_column(table, schema, grants)? {
-        body.push(ast_builder::raise_statement(
-            "ABORT",
-            Some(&unreadable_key(table_name, &column)),
-            None,
-        ));
-    } else {
-        body.extend(delete_body(table, schema, options, grants, emit)?);
-    }
+    body.extend(delete_body(table, schema, options, emit)?);
     Ok(view_trigger(
         &format!("{table_name}_delete_trigger"),
         table_name,
@@ -4248,7 +4137,6 @@ fn delete_body<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let (ctx, rows) =
@@ -4256,11 +4144,9 @@ fn delete_body<DB: sql_traits::traits::DatabaseLike>(
     let table_name = ctx.table_name;
     let columns = collect_column_names(table, schema)?;
     let primary_key = collect_pk_column_names(table, schema)?;
-    let on_view = trigger_columns(table, schema, options, Some(grants))?;
-    let stored = stored_substitutions(&on_view, table, schema, options)?;
     let (using, denied) = combine_with_denied(
         rows.gate(GatedCommand::Delete, RowVersion::Existing),
-        PolicyBindings { prefix: Some("OLD"), substitutions: &[], stored: &stored, filled: &[] },
+        PolicyBindings { prefix: Some("OLD"), substitutions: &[], filled: &[] },
         options,
         table,
         schema,
@@ -4322,7 +4208,6 @@ fn generate_readonly_view_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     if options.get_rls_exemption_function().is_none() {
@@ -4333,7 +4218,7 @@ fn generate_readonly_view_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         Some(&read_only(table.table_name())),
         write_guard_condition_expr(None, options),
     );
-    forwarding_view_triggers(table, schema, options, grants, Some(&refusal), emit)
+    forwarding_view_triggers(table, schema, options, Some(&refusal), emit)
 }
 
 /// The `INSTEAD OF` triggers forwarding a write on the view to the backing
@@ -4346,47 +4231,39 @@ fn forwarding_view_triggers<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: &RoleTable,
     refusal: Option<&Statement>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let ctx = RlsTriggerContext::new(table, options);
     let table_name = ctx.table_name;
     let backing = || generated_object_name(&ctx.inner_table_name);
-    let columns = trigger_columns(table, schema, options, Some(grants))?;
+    let columns = trigger_columns(table, schema, options)?;
     let mut insert: Vec<Statement> = refusal.into_iter().cloned().collect();
     insert.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Insert));
     insert.push(forwarding_insert(&ctx.inner_table_name, &columns, schema, options, emit)?);
 
     let mut update: Vec<Statement> = refusal.into_iter().cloned().collect();
     let mut delete: Vec<Statement> = refusal.into_iter().cloned().collect();
-    if let Some(column) = unreadable_key_column(table, schema, grants)? {
-        let unfound =
-            ast_builder::raise_statement("ABORT", Some(&unreadable_key(table_name, &column)), None);
-        update.push(unfound.clone());
-        delete.push(unfound);
-    } else {
-        let identity = build_row_identity_clause(
-            &collect_column_names(table, schema)?,
-            &collect_pk_column_names(table, schema)?,
-        );
-        update.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Update));
-        update.push(ast_builder::update(
-            backing(),
-            columns
-                .iter()
-                .filter(|column| column.is_forwarded())
-                .map(|column| {
-                    Assignment {
-                        target: AssignmentTarget::ColumnName(generated_object_name(&column.name)),
-                        value: prefixed_column_expr("NEW", &column.name),
-                    }
-                })
-                .collect(),
-            Some(identity.clone()),
-        ));
-        delete.push(ast_builder::delete(backing(), Some(identity)));
-    }
+    let identity = build_row_identity_clause(
+        &collect_column_names(table, schema)?,
+        &collect_pk_column_names(table, schema)?,
+    );
+    update.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Update));
+    update.push(ast_builder::update(
+        backing(),
+        columns
+            .iter()
+            .filter(|column| column.is_forwarded())
+            .map(|column| {
+                Assignment {
+                    target: AssignmentTarget::ColumnName(generated_object_name(&column.name)),
+                    value: prefixed_column_expr("NEW", &column.name),
+                }
+            })
+            .collect(),
+        Some(identity.clone()),
+    ));
+    delete.push(ast_builder::delete(backing(), Some(identity)));
 
     Ok(vec![
         view_trigger(
@@ -4492,7 +4369,6 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
     } else {
         None
     };
-    let unreadable_key = unreadable_key_column(table, schema, grants)?;
 
     let mut statements =
         vec![generate_rls_view_statement_with_context(table, schema, options, grants, emit)?];
@@ -4510,18 +4386,9 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
 
     let readers = grants.read_only_roles();
     if readers.is_every() {
-        statements
-            .extend(generate_readonly_view_trigger_sql(table, schema, options, grants, emit)?);
+        statements.extend(generate_readonly_view_trigger_sql(table, schema, options, emit)?);
         statements.extend(generate_readonly_backing_guard_sql(table, schema, options, &readers)?);
     } else {
-        if let Some(column) = &unreadable_key
-            && (grants.updates_any() || grants.deletes())
-        {
-            emit(crate::warnings::TranslationWarning::UnreadableRowKey {
-                table: table.table_name().to_owned(),
-                column: column.clone(),
-            });
-        }
         statements.extend(generate_insert_trigger_sql(table, schema, options, grants, emit)?);
 
         // Backing-table guards cover the writes that reach the backing table
@@ -4548,8 +4415,7 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         emit(crate::warnings::TranslationWarning::RlsDeniesEveryRow {
             table: table.table_name().to_owned(),
         });
-    } else if unreadable_key.is_none() {
-        // The monitor finds a written row in the view by its key.
+    } else {
         let validation_stmts =
             generate_rls_validation_statements(table, schema, options, audit_table_name)?;
         statements.extend(validation_stmts);

@@ -11,6 +11,7 @@ use sql_traits::structs::{
 use sqlparser::ast::DataType;
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{caller, delimited, set},
 };
@@ -21,9 +22,14 @@ const TABLE: &str = "CREATE TABLE t (id UUID, owner TEXT, team INTEGER, price NU
 
 /// Requests log in as `web`, act as `alice` or `bob`, and carry these settings.
 fn deployment() -> Deployment {
+    deployment_of(&["alice", "bob"])
+}
+
+/// [`deployment`] where requests act as one of `roles`.
+fn deployment_of(roles: &[&str]) -> Deployment {
     Deployment::new(
         "web",
-        ["alice", "bob"],
+        roles.iter().copied(),
         [
             caller("app.user_id", "uuid"),
             delimited("app.tags", ","),
@@ -111,7 +117,7 @@ fn base() -> Pg2SqliteOptions {
 }
 
 fn options() -> Pg2SqliteOptions {
-    mapped(base().with_deployment(deployment()).with_acting_role("alice"))
+    mapped(base().with_deployment(deployment()).acting_as("alice"))
 }
 
 fn translate(query: &str, options: &Pg2SqliteOptions) -> Result<String, Error> {
@@ -147,7 +153,10 @@ fn the_acting_role_without_an_acting_role_is_refused() {
             matches!(&error, Error::ActingRoleRequired { reading } if reading == keyword),
             "{keyword}: {error}"
         );
-        assert!(error.to_string().contains("with_acting_role"), "names the option: {error}");
+        assert!(
+            error.to_string().contains("with_runtime_role_function"),
+            "names the option: {error}"
+        );
     }
 }
 
@@ -157,12 +166,6 @@ fn a_role_without_a_deployment_is_refused() {
     assert!(
         matches!(&error, Error::DeploymentRequired { reading } if reading == "session_user"),
         "{error}"
-    );
-    let acting = base().with_acting_role("alice");
-    let error = refusal("SELECT current_user;", &acting);
-    assert!(
-        matches!(&error, Error::DeploymentRequired { reading } if reading.contains("'alice'")),
-        "an acting role needs the deployment declaring it: {error}"
     );
 }
 
@@ -213,7 +216,7 @@ fn a_server_setting_without_a_faithful_answer_is_refused() {
 fn the_selected_role_of_an_acting_login_role_is_refused() {
     let options = base()
         .with_deployment(Deployment::new("web", ["web"], []).expect("a valid deployment"))
-        .with_acting_role("web");
+        .acting_as("web");
     let error = refusal("SELECT current_setting('role');", &options);
     assert!(
         matches!(&error, Error::TranslationRefusal(_))
@@ -258,6 +261,7 @@ fn wrapped_over(argument: &str, body: &str) -> String {
 
 #[test]
 fn decided_conditions_preserve_errors_and_result_types() {
+    let options = mapped(base().with_deployment(deployment_of(&["alice"])).acting_as("alice"));
     enum Expected {
         Translates,
         Query(&'static str),
@@ -312,7 +316,7 @@ fn decided_conditions_preserve_errors_and_result_types() {
             Expected::Query("SELECT owner FROM t WHERE false"),
         ),
     ] {
-        let translated = translate_parserdb(body, &options());
+        let translated = translate_parserdb(body, &options);
         match expected {
             Expected::Translates => {
                 translated.unwrap_or_else(|error| panic!("{name} {error}"));
@@ -575,7 +579,7 @@ fn an_uncast_read_of_a_type_without_a_text_rule_is_refused() {
             .expect("a valid deployment");
     let options = base()
         .with_deployment(deployment)
-        .with_acting_role("alice")
+        .acting_as("alice")
         .with_session_variable(SessionVariableMapping::new("app.amount", "app_amount"));
     let error =
         refusal_parserdb("SELECT id FROM t WHERE owner = current_setting('app.amount');", &options);
@@ -626,7 +630,7 @@ fn a_field_read_without_jsonb_functions_is_refused() {
             .with_uuid_representation(UuidRepresentation::Blob)
             .with_deployment(deployment()),
     )
-    .with_acting_role("alice");
+    .acting_as("alice");
     let error = refusal_parserdb(
         "SELECT id FROM t WHERE owner = (current_setting('request.jwt.claims')::jsonb -> 'app' ->> 'role');",
         &options,

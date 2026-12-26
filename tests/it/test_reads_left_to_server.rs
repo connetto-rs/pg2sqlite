@@ -8,7 +8,10 @@ use pg2sqlite::{
 };
 use sql_traits::structs::Deployment;
 
-use crate::helpers::catalogs::{BothCatalogs, on_server};
+use crate::helpers::{
+    acting::ActingAs,
+    catalogs::{BothCatalogs, on_server},
+};
 
 /// Removing a user clears invitation acceptance, which the membership policy
 /// reads through a helper.
@@ -42,7 +45,7 @@ fn owner_options() -> Pg2SqliteOptions {
 }
 
 fn options() -> Pg2SqliteOptions {
-    owner_options().with_acting_role("app")
+    owner_options().acting_as("app")
 }
 
 /// Returns each kept reader, the columns and table it reads, and the foreign
@@ -226,7 +229,7 @@ GRANT SELECT ON invitations TO app;",
     let marking = Pg2SqliteOptions::default()
         .with_server_derived_write_function("derived")
         .with_deployment(deployment)
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name("rls_audit");
     let warnings = stored_warnings(&pg, &marking);
     assert_eq!(

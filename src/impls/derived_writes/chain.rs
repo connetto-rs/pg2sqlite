@@ -61,26 +61,8 @@ pub(super) struct Read {
     /// Whether what the read finds settles a value the statement writes, as
     /// [`value_relations`] answers.
     pub(super) valued: bool,
-    pub(super) emitted: Emitted,
-}
-
-/// When the replica's trigger holds the statement making a read.
-#[derive(Clone)]
-pub(super) enum Emitted {
-    Always,
-    /// Where the replica holds the table, folded, whose rows the statement
-    /// writes.
-    WithTarget(String),
-    Never,
-}
-
-impl Emitted {
-    /// When the replica's trigger holds `statement`.
-    fn of(statement: &Statement) -> Self {
-        row_write(statement)
-            .and_then(|(target, _)| last_ident(target))
-            .map_or(Self::Always, |target| Self::WithTarget(fold(target)))
-    }
+    /// The table, folded, whose rows the statement writes.
+    pub(super) target: Option<String>,
 }
 
 /// What a trigger function does, read in the order PostgreSQL runs it.
@@ -255,7 +237,7 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
                 definer: caller_definer.or(own_definer),
                 decides: read.decides,
                 valued: read.valued,
-                emitted: read.emitted.clone(),
+                target: read.target.clone(),
             };
             self.chain.reads.push(repeated);
         }
@@ -353,15 +335,14 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
                     self.kept(value.as_ref(), true)?;
                 }
             }
-            // The arguments of a raise shape only its message, and the
-            // emitted raise carries no option reading a table.
+            // The arguments and options of a raise shape only its message.
             NodeKind::Raise(raise) => {
                 if matches!(raise.level, RaiseLevel::Exception) {
                     for argument in &raise.arguments {
                         self.kept(argument, false)?;
                     }
                     for option in &raise.options {
-                        self.kept_where(&option.value, false, &BTreeSet::new(), &Emitted::Never)?;
+                        self.kept(&option.value, false)?;
                     }
                 }
             }
@@ -391,27 +372,27 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
     /// Reads `statement` as [`Self::kept_where`] does.
     fn statement(&mut self, statement: &Statement, decides: bool) -> Result<(), Error> {
         let values = value_relations(statement, self.schema);
-        self.kept_where(statement, decides, &values, &Emitted::of(statement))
+        let target = row_write(statement).and_then(|(target, _)| last_ident(target)).map(fold);
+        self.kept_where(statement, decides, &values, target.as_deref())
     }
 
-    /// Reads a node the replica's trigger always holds, as
-    /// [`Self::kept_where`] does.
+    /// Reads a node writing no value, as [`Self::kept_where`] does.
     fn kept<N: Walk>(&mut self, node: &N, decides: bool) -> Result<(), Error> {
-        self.kept_where(node, decides, &BTreeSet::new(), &Emitted::Always)
+        self.kept_where(node, decides, &BTreeSet::new(), None)
     }
 
     /// Reads a statement or expression: whether it writes rows, the fields
     /// of `OLD` and `NEW` the trigger's own function reads in it, the
     /// helpers it calls, which run before it, the relations it names, and
     /// whether the function reads `FOUND`. Its reads decide an outcome when
-    /// `decides` says, those of `values` settle a value it writes, and the
-    /// replica's trigger holds it as `emitted` says.
+    /// `decides` says, and those of `values` settle a value it writes to
+    /// `target`.
     fn kept_where<N: Walk>(
         &mut self,
         node: &N,
         decides: bool,
         values: &BTreeSet<String>,
-        emitted: &Emitted,
+        target: Option<&str>,
     ) -> Result<(), Error> {
         let written = written_relations(node);
         self.chain.writes |= !written.is_empty();
@@ -436,7 +417,7 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
                 through: names.clone(),
                 definer,
                 decides,
-                emitted: emitted.clone(),
+                target: target.map(str::to_owned),
             });
         }
         Ok(())

@@ -11,6 +11,7 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, Script};
 use sqlparser::ast::Statement;
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::{BothCatalogs, translate_on_server},
     deployment::deployment,
 };
@@ -82,7 +83,7 @@ CREATE POLICY notes_mine ON notes TO app USING (owner = 'app');
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("write_is_exempt")
         .with_delivery_function("write_is_exempt")
@@ -124,8 +125,9 @@ fn translated(sql: &str) -> Script {
 
 /// `sql` translated and loaded under the exemption.
 fn loaded(sql: &str) -> (SqliteConnection, Arc<AtomicBool>) {
+    let script = translated(sql);
     let (mut connection, exempt) = connection();
-    apply(&mut connection, translated(sql).iter());
+    apply(&mut connection, script.iter());
     (connection, exempt)
 }
 
@@ -241,8 +243,8 @@ CREATE TRIGGER notes_stamp AFTER INSERT ON notes FOR EACH ROW EXECUTE FUNCTION s
     }
 }
 
-/// A table the batch revokes every privilege on is off the replica, without
-/// the vector companion its granted form holds.
+/// A table the batch revokes every privilege on holds no row on the replica,
+/// and goes without the vector companion its granted form holds.
 #[test]
 fn a_table_revoked_in_its_batch_has_no_vector_companion() {
     let embeddings = "
@@ -255,11 +257,13 @@ GRANT SELECT, INSERT ON embeddings TO app;
         let script = translate_on_server(sql, &options()).expect("translates");
         script.iter().map(ToString::to_string).collect()
     };
-    let companion = |statement: &String| statement.contains("embeddings_embedding_vec");
+    let companion = |statement: &str| {
+        statement.starts_with("CREATE") && statement.contains("embeddings_embedding_vec")
+    };
     let granted = script(embeddings);
-    assert!(granted.iter().any(companion), "{granted:#?}");
+    assert!(granted.iter().map(String::as_str).any(companion), "{granted:#?}");
     let revoked = script(&format!("{embeddings}REVOKE ALL ON embeddings FROM app;"));
-    assert!(!revoked.iter().any(companion), "{revoked:#?}");
+    assert!(!revoked.iter().map(String::as_str).any(companion), "{revoked:#?}");
 }
 
 diesel::table! {

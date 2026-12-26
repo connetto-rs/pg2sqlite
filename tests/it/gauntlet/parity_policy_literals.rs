@@ -9,7 +9,7 @@ use diesel::{prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{deployment::deployment, postgres as postgres_harness};
+use crate::helpers::{acting::ActingAs, deployment::deployment, postgres as postgres_harness};
 
 /// The policy reads `'2026-01-01 12:00'` in the session's zone, so in Rome it
 /// is 11:00 UTC and in UTC it is 12:00 UTC.
@@ -78,7 +78,7 @@ fn sqlite(zone: &str) -> Vec<i32> {
     let options = Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment)
-        .with_acting_role("app");
+        .acting_as("app");
     let statements = crate::helpers::catalogs::BothCatalogs::default()
         .sql(&format!("CREATE ROLE app;{SCHEMA}"))
         .and_then(|translator| translator.translate(&options))

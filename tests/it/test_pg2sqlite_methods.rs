@@ -10,7 +10,7 @@ use std::io::Write;
 use pg2sqlite::{options::Pg2SqliteOptions, pg2sqlite::Pg2Sqlite};
 use tempfile::{NamedTempFile, TempDir};
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 /// Each statement keeps the exact text it was written as and its byte offset
 /// in the text of the `sql` call that parsed it, past multi-byte characters
@@ -129,7 +129,7 @@ fn test_index_skipped_for_role_without_access() {
     "#;
     let options = Pg2SqliteOptions::default()
         .with_deployment(crate::helpers::deployment::deployment(["app_user"], []))
-        .with_acting_role("app_user");
+        .acting_as("app_user");
     let stmts = BothCatalogs::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
     assert!(
         stmts.iter().all(|s| !s.to_string().contains("CREATE INDEX private_docs_title_idx")),

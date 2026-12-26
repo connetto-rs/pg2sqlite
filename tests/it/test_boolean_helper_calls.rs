@@ -13,6 +13,7 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresent
 
 use crate::helpers::{
     self,
+    acting::ActingAs,
     deployment::{deployment, scalar},
 };
 
@@ -51,7 +52,7 @@ CREATE POLICY resources_read ON resources FOR SELECT TO app USING (NOT authz.is_
 ";
 
 fn options() -> Pg2SqliteOptions {
-    without_acting_role().with_deployment(deployment(["app"], [])).with_acting_role("app")
+    without_acting_role().with_deployment(deployment(["app"], [])).acting_as("app")
 }
 
 fn without_acting_role() -> Pg2SqliteOptions {

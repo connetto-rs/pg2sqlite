@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, raw_query::query};
+use crate::helpers::{
+    acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, raw_query::query,
+};
 
 diesel::define_sql_function! {
     /// Whether the connection applies rows the server delivers.
@@ -58,7 +60,7 @@ fn replica(children: usize) -> SqliteConnection {
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("cascade_delivery")
         .with_delivery_function("cascade_delivery")
-        .with_acting_role("app");
+        .acting_as("app");
     let script = BothCatalogs::default()
         .sql(&schema(children))
         .expect("parse")

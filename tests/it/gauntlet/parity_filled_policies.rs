@@ -12,7 +12,7 @@ use sqlparser::{dialect::SQLiteDialect, parser::Parser};
 use super::harness::execute_ddl;
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+    helpers::{acting::ActingAs, catalogs::BothCatalogs, postgres as postgres_harness},
 };
 
 diesel::table! {
@@ -227,7 +227,7 @@ fn a_policy_reads_its_own_table_as_it_was_before_the_write() {
                tag LIKE '%*' AND EXISTS (
                    SELECT 1 FROM items AS other WHERE other.note = items.note));";
     let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
-    let options = audited().with_deployment(deployment).with_acting_role("app");
+    let options = audited().with_deployment(deployment).acting_as("app");
     let mut engines = Engines::new(&batch, options);
     engines.agree("INSERT INTO items VALUES (1, 'a', 'x')", None);
     engines.agree("INSERT INTO items VALUES (2, 'a', 'y')", VIOLATION);
@@ -280,7 +280,7 @@ fn helpers_calling_each_other_over_the_judged_table_are_written_once() {
                   tag LIKE '%*' AND (id = 1 OR note IN (SELECT even_6())
                       OR note IN (SELECT odd_6())));";
     let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
-    let options = audited().with_deployment(deployment).with_acting_role("app");
+    let options = audited().with_deployment(deployment).acting_as("app");
 
     let translated = Pg2Sqlite::default()
         .sql(&format!("CREATE ROLE app;{batch}"))
@@ -332,7 +332,7 @@ fn a_policy_counts_its_own_table_as_it_was_before_the_write() {
                tag LIKE '%*' AND (held() = 0 OR held() = 2 OR seen_count() = 1)
                AND (seen_count() < 2));";
     let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
-    let options = audited().with_deployment(deployment).with_acting_role("app");
+    let options = audited().with_deployment(deployment).acting_as("app");
     let mut engines = Engines::new(&batch, options);
     engines.agree("INSERT INTO items VALUES (1, 'a', 'hidden')", None);
     engines.agree("INSERT INTO items VALUES (2, 'b')", VIOLATION);
@@ -361,7 +361,7 @@ fn a_helper_reaching_the_judged_table_through_another_reads_it_before_the_write(
            CREATE POLICY put ON items FOR INSERT WITH CHECK (
                tag LIKE '%*' AND (id = 1 OR note IN (SELECT linked())));";
     let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
-    let options = audited().with_deployment(deployment).with_acting_role("app");
+    let options = audited().with_deployment(deployment).acting_as("app");
     let mut engines = Engines::new(&batch, options);
     engines.agree("INSERT INTO items VALUES (1, 'a', 'root')", None);
     engines.agree("INSERT INTO items VALUES (2, 'b', 'root')", VIOLATION);
