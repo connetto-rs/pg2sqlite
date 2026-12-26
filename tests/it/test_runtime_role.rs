@@ -6,7 +6,7 @@ use core::cell::{Cell, RefCell};
 use diesel::{SqliteConnection, connection::SimpleConnection};
 use pg2sqlite::prelude::{
     Error, Pg2Sqlite, Pg2SqliteOptions, Placement, RolePermissions, Script, TranslationManifest,
-    Translator,
+    Translator, UuidRepresentation,
 };
 use pg2sqlite_runtime::statement_refusals::Authorizer;
 use sql_traits::structs::Deployment;
@@ -1859,4 +1859,114 @@ fn a_view_still_writes_what_its_owner_alone_may() {
     execute(&mut connection, "INSERT INTO w VALUES (3)", []).expect("own may write log");
     execute(&mut connection, "INSERT INTO log VALUES (4)", []).expect_err("alice may not");
     assert_eq!(count(&mut connection, "SELECT count(*) FROM log"), 1);
+}
+
+/// `log`, whose `who` takes `default`, written through `w` of `own`, a body of
+/// `own` on `u` writing `w` too.
+fn defaulted_through_the_view(default: &str, rest: &str) -> String {
+    format!(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE FUNCTION only_alice() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT 'hers'::TEXT $$;
+         REVOKE EXECUTE ON FUNCTION only_alice() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION only_alice() TO alice, bob;
+         CREATE TABLE log (id INT PRIMARY KEY, who TEXT DEFAULT {default});
+         GRANT SELECT, INSERT ON log TO own;
+         GRANT SELECT ON log TO alice, bob;
+         CREATE VIEW w AS SELECT id, who FROM log;
+         ALTER VIEW w OWNER TO own;
+         GRANT SELECT, INSERT ON w TO alice, bob;
+         {THROUGH_THE_VIEW}
+         {rest}"
+    )
+}
+
+/// What `log` holds once `alice` makes `writes`.
+fn logged(sql: &str, writes: &[&str]) -> String {
+    let mut connection = replica(sql);
+    act_as(Some("alice"));
+    for write in writes {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    query_value(
+        &mut connection,
+        "SELECT group_concat(id || ' ' || who, ', ') FROM (SELECT * FROM log ORDER BY id)",
+        [],
+    )
+    .expect("read the log")
+}
+
+#[test]
+fn a_default_drawn_through_a_view_reads_the_caller_as_the_role() {
+    let views = "CREATE VIEW x AS SELECT id, who FROM w; ALTER VIEW x OWNER TO own;
+        CREATE VIEW unowned AS SELECT id, who FROM log;
+        GRANT SELECT, INSERT ON x, unowned TO alice, bob;";
+    let sql = defaulted_through_the_view("current_user", views);
+    let writes = [
+        "INSERT INTO w (id) VALUES (1)",
+        "INSERT INTO w (id, who) VALUES (2, 'given')",
+        "INSERT INTO x (id) VALUES (3)",
+        "INSERT INTO u VALUES (4)",
+        "INSERT INTO unowned (id) VALUES (5)",
+    ];
+    assert_eq!(logged(&sql, &writes), "1 alice, 2 given, 3 alice, 4 own, 5 alice");
+}
+
+#[test]
+fn a_default_drawn_through_a_view_calls_what_the_caller_may() {
+    let sql = defaulted_through_the_view("only_alice()", "");
+    let writes = ["INSERT INTO w (id) VALUES (1)", "INSERT INTO w (id, who) VALUES (2, 'given')"];
+    assert_eq!(logged(&sql, &writes), "1 hers, 2 given");
+    let mut connection = replica(&sql);
+    act_as(Some("alice"));
+    let refused = execute(&mut connection, "INSERT INTO u VALUES (4)", [])
+        .expect_err("own may not call only_alice")
+        .to_string();
+    assert!(refused.contains("permission denied for function only_alice"), "{refused}");
+}
+
+#[test]
+fn a_default_drawn_through_a_view_raises_for_the_role_denied_its_function() {
+    let sql = defaulted_through_the_view("only_alice()", "")
+        .replace("only_alice() TO alice, bob;", "only_alice() TO alice, own;");
+    let mut connection = replica(&sql);
+    act_as(Some("bob"));
+    let refused = execute(&mut connection, "INSERT INTO w (id) VALUES (1)", [])
+        .expect_err("bob may not call only_alice")
+        .to_string();
+    assert!(refused.contains("permission denied for function only_alice"), "{refused}");
+    for (role, write) in [
+        ("bob", "INSERT INTO w (id, who) VALUES (2, 'given')"),
+        ("bob", "INSERT INTO u VALUES (3)"),
+        ("alice", "INSERT INTO w (id) VALUES (4)"),
+    ] {
+        act_as(Some(role));
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    let log: String = query_value(
+        &mut connection,
+        "SELECT group_concat(id || ' ' || who, ', ') FROM (SELECT * FROM log ORDER BY id)",
+        [],
+    )
+    .expect("read the log");
+    assert_eq!(log, "2 given, 3 hers, 4 hers");
+}
+
+#[test]
+fn a_uuid_default_drawn_through_a_view_is_stored_as_the_table_stores_it() {
+    let nil = "00000000-0000-0000-0000-00000000000";
+    let sql = format!(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE TABLE log (id INT PRIMARY KEY, v UUID DEFAULT
+           CASE WHEN current_user = 'own' THEN '{nil}1'::uuid ELSE '{nil}2'::uuid END);
+         GRANT SELECT, INSERT ON log TO own, alice, bob;
+         {LOG_VIEW}"
+    )
+    .replace("SELECT id FROM log", "SELECT id, v FROM log");
+    let options = options().with_uuid_representation(UuidRepresentation::Blob);
+    let mut connection = hosting(&batch(&sql).translate(&options).expect("translate"));
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO w (id) VALUES (1)", []).expect("write the view");
+    let stored: String = query_value(&mut connection, "SELECT hex(v) FROM log", []).expect("read");
+    assert_eq!(stored, format!("{nil}2").replace('-', ""));
 }
