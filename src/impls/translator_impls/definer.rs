@@ -871,6 +871,7 @@ fn backed<DB: sql_traits::traits::DatabaseLike>(
             row_write(statement).is_some()
                 && !super::body_storage::is_internal_write(statement, options)
         });
+    let running_as = options.with_running_as(owner);
     for statement in &mut statements {
         super::unbound_rows::name_declared_columns(statement, schema, options)?;
         let outcome = walk_relations_mut(statement, |name: &mut ObjectName| {
@@ -889,7 +890,7 @@ fn backed<DB: sql_traits::traits::DatabaseLike>(
         if let ControlFlow::Break(error) = outcome {
             return Err(error);
         }
-        super::create_view::read_refused_views_in_statement(statement, schema, options)?;
+        super::create_view::read_refused_views_in_statement(statement, schema, &running_as)?;
     }
     Ok((statements, guarded))
 }
