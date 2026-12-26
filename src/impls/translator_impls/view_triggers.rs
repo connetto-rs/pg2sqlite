@@ -25,6 +25,7 @@ use super::{
     definer,
     expr::raised_error,
     plpgsql::{PlPgSqlTranslator, TriggerFacts},
+    trigger_slots,
     view_table::{SplitRoles, ViewShape, writes_past_replica},
     view_writes::{
         Unwritable, instead_of_takes, output_names, rewritten_base, unwritable, written_relation,
@@ -493,6 +494,37 @@ pub(super) fn view_owners<'s, DB: sql_traits::traits::DatabaseLike>(
         }
     }
     Ok((roles, superuser))
+}
+
+/// Whether a view writes the relation `name`, `table` when it is one, with the
+/// privileges of a role other than the caller.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving a view runs into.
+pub(super) fn written_past_caller<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    table: Option<&DB::Table>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    let name = trigger_slots::folded(name);
+    for view in schema.views() {
+        let Some(base) = view.updatable_base(schema)? else { continue };
+        let written = match base.relation {
+            WrittenRelation::Table { table: written, .. }
+            | WrittenRelation::ForeignTable { table: written, .. } => {
+                table.is_some_and(|table| core::ptr::eq(table, written))
+            }
+            WrittenRelation::View { view: written, .. } => {
+                table.is_none() && written.stored_view_name() == name.as_str()
+            }
+        };
+        if written && !matches!(runner(view, schema, options)?, Runner::Caller) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What `role` holds on the output columns of `view`, `width` of them.
